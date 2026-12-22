@@ -244,6 +244,8 @@ struct ImageTables {
     /// every static dispatch table check (see [`pe_loader_writes`]).
     pe_loader_writes: OnceLock<Result<Vec<Range<u64>>, String>>,
     import_slots: OnceLock<BTreeMap<u64, ImportSlot>>,
+    /// See [`Image::system_import`].
+    versioned_slots: OnceLock<BTreeMap<u64, VersionedName>>,
     /// Mach-O symbol stubs, read with the import slots.
     macho_stubs: OnceLock<Vec<(u64, u64)>>,
     /// See [`Image::unwind_facts`].
@@ -346,6 +348,19 @@ pub(crate) struct ImportSlot {
     /// shares the one copy of its name.
     pub library: Option<(Arc<str>, u64)>,
 }
+
+/// The symbol an ELF relocation names, with the version the entry asks for
+/// and the library it asks it of (`.gnu.version_r`), both empty where it
+/// asks for none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VersionedName {
+    name: String,
+    version: String,
+    library: String,
+}
+
+/// Import slots [`Image::system_import`] knows of an ELF image.
+const MAX_VERSIONED_SLOTS: usize = 1 << 20;
 
 /// Addresses whose well-known name says control does not come back.
 #[derive(Default)]
@@ -4516,8 +4531,46 @@ impl Image {
         })
         .unwrap_or_default()
         .into_iter()
-        .map(|(address, _, name, version)| (address, name, version))
+        .map(|(address, _, named)| (address, named.name, named.version))
         .collect()
+    }
+
+    /// The function a PE, or an x86-64 ELF, import slot is bound to, where
+    /// it is proven to be the system library's own
+    /// ([`crate::known_imports::system_function`]): its library and its
+    /// name. A name alone proves nothing: a program's own library may
+    /// export a `roundf` with other parameters.
+    pub(crate) fn system_import(&self, slot: u64) -> Option<(&str, &str)> {
+        let (library, version, name) = match self.info.format.as_str() {
+            "pe" => {
+                let target = self.pe_import_index().ok()??.get(&slot)?;
+                let name = target.name.as_ref()?;
+                (target.library.text.as_str(), "", name.text.as_str())
+            }
+            "elf" => {
+                let named = self
+                    .function_evidence
+                    .versioned_slots
+                    .get_or_init(|| {
+                        self.read_elf_import_versions(MAX_VERSIONED_SLOTS, |r_type, undefined| {
+                            undefined && matches!(r_type, 6 | 7)
+                        })
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(address, _, named)| (address, named))
+                        .collect()
+                    })
+                    .get(&slot)?;
+                (
+                    named.library.as_str(),
+                    named.version.as_str(),
+                    named.name.as_str(),
+                )
+            }
+            _ => return None,
+        };
+        crate::known_imports::system_function(&self.info.format, library, version, name)
+            .then_some((library, name))
     }
 
     /// The variables of other modules the loader copies into an x86-64 ELF
@@ -4529,16 +4582,19 @@ impl Image {
         // one the entry asks for.
         self.read_elf_import_versions(limit, |r_type, _| r_type == 5)
             .unwrap_or_default()
+            .into_iter()
+            .map(|(address, size, named)| (address, size, named.name, named.version))
+            .collect()
     }
 
     /// The places the relocations `wanted` picks bind by name, with the
-    /// symbol's size, its name and the version the entry asks for. `wanted`
+    /// symbol's size, its name, and the version the entry asks for. `wanted`
     /// takes the relocation's type and whether its symbol is undefined.
     fn read_elf_import_versions(
         &self,
         limit: usize,
         wanted: impl Fn(u32, bool) -> bool,
-    ) -> Result<Vec<(u64, u64, String, String)>> {
+    ) -> Result<Vec<(u64, u64, VersionedName)>> {
         use object::{Object, ObjectSymbol, ObjectSymbolTable, RelocationFlags, RelocationTarget};
         let mut slots = Vec::new();
         if self.info.format != "elf" || self.info.architecture != "x86_64" {
@@ -4588,16 +4644,22 @@ impl Image {
             if name.is_empty() {
                 continue;
             }
-            let version = versions
-                .as_ref()
-                .and_then(|versions| {
-                    let at = versions.version_index(endian, index);
-                    versions.version(at.index()).ok().flatten()
-                })
-                .and_then(|version| std::str::from_utf8(version.name()).ok())
-                .map(str::to_owned)
-                .unwrap_or_default();
-            slots.push((address, symbol.size(), name.to_owned(), version));
+            let version = versions.as_ref().and_then(|versions| {
+                let at = versions.version_index(endian, index);
+                versions.version(at.index()).ok().flatten()
+            });
+            let text = |bytes: Option<&[u8]>| {
+                bytes
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .map(str::to_owned)
+                    .unwrap_or_default()
+            };
+            let named = VersionedName {
+                name: name.to_owned(),
+                version: text(version.map(|version| version.name())),
+                library: text(version.and_then(|version| version.file())),
+            };
+            slots.push((address, symbol.size(), named));
         }
         Ok(slots)
     }

@@ -2814,8 +2814,9 @@ pub(crate) enum Bound {
 }
 
 /// The import the loader binds to `slot`, where its declaration is known: a
-/// row of the library prototype database, or the parameters its Itanium C++
-/// symbol encodes. None for a variadic one.
+/// row of the library prototype database, for a function proven to be the
+/// system library's own ([`Image::system_import`]), or the parameters its
+/// Itanium C++ symbol encodes. None for a variadic one.
 pub(crate) fn declared_import(
     image: &Image,
     slot: u64,
@@ -2823,29 +2824,17 @@ pub(crate) fn declared_import(
 ) -> Option<Bound> {
     use super::{callees, protos};
     let format = image.info.format.as_str();
-    let (library, name) = match format {
-        "pe" => {
-            let target = image.pe_import_index().ok()??.get(&slot)?;
-            (
-                Some(target.library.text.as_str()),
-                target.name.as_ref()?.text.as_str(),
-            )
-        }
-        "elf" => (
-            None,
-            image.import_slots().get(&slot)?.name.as_ref()?.0.as_str(),
-        ),
-        _ => return None,
-    };
     let registers = argument_registers(convention).len();
-    let known = protos::Family::for_format(format)
-        .and_then(|family| protos::lookup(family, library, name))
-        .filter(|found| found.name.stack_bytes_agree != Some(false))
-        .and_then(|found| callees::convert(found.prototype, format, &image.info.architecture));
+    let known = image.system_import(slot).and_then(|(library, name)| {
+        let found = protos::lookup(protos::Family::for_format(format)?, Some(library), name)?;
+        (found.name.stack_bytes_agree != Some(false))
+            .then(|| callees::convert(found.prototype, format, &image.info.architecture))?
+    });
     let parameters = match known {
         Some(known) if known.variadic => return None,
         Some(known) => usize::from(known.parameters),
         None if convention == CallConvention::SysvAmd64 => {
+            let name = image.import_slots().get(&slot)?.name.as_ref()?.0.as_str();
             let symbol = name.split_once('@').map_or(name, |(base, _)| base);
             let shape = crate::classes::demangle::itanium_call_shape(symbol)?;
             if shape.variadic {

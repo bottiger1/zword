@@ -4278,11 +4278,16 @@ impl Context<'_> {
         removed: &mut Vec<(usize, usize)>,
     ) {
         let (kept, kept_removed) = (out.len(), removed.len());
+        let kept_enums = self.enum_arguments.borrow().len();
         let folds = self.unseen_folds.borrow().clone();
         self.prototyped_call(text, after, callee, signature, out, removed);
         // The callee's code is read only where the prototype changes the
         // call.
-        if signature.variadic || out.len() == kept && removed.len() == kept_removed {
+        if signature.variadic
+            || out.len() == kept
+                && removed.len() == kept_removed
+                && self.enum_arguments.borrow().len() == kept_enums
+        {
             return;
         }
         let parameters = signature.params.len();
@@ -4308,6 +4313,17 @@ impl Context<'_> {
             out.truncate(kept);
             removed.truncate(kept_removed);
             self.unseen_folds.replace(folds);
+            // Microsoft x64 numbers an argument by its position: those the
+            // prototype has are where it says, whatever comes after them.
+            let placed = self.abi.name == "win64" && reads.is_none_or(|reads| fits(&reads));
+            let mut index = 0;
+            self.enum_arguments.borrow_mut().retain(|argument| {
+                index += 1;
+                index <= kept_enums
+                    || placed
+                        && !text[argument.start..argument.end].contains("/*")
+                        && !text[..argument.start].trim_end().ends_with("*/")
+            });
         }
     }
 
@@ -4398,6 +4414,20 @@ impl Context<'_> {
                     .iter()
                     .all(|&(from, to)| pure_argument(&text[from..to]))
             {
+                if self.abi.name == "win64" {
+                    for (&(from, to), (_, float, _, ty)) in spans.iter().zip(&params) {
+                        let argument = &text[from..to];
+                        if !*float && !argument.contains("/*") && self.enum_of_type(ty).is_some() {
+                            let lead = argument.len() - argument.trim_start().len();
+                            self.enum_arguments.borrow_mut().push(own::EnumArgument {
+                                start: from + lead,
+                                end: from + argument.trim_end().len(),
+                                ty: ty.clone(),
+                                callee,
+                            });
+                        }
+                    }
+                }
                 return;
             }
             let from = match params.len() {
@@ -12007,7 +12037,6 @@ mod tests {
             &[("0x5000", "long f(long a)"), ("0x6000", "long one(long a)")];
         let code = Code::new(&[(0x6000, 1, true)]);
         let rests = "a callee's prototype lists every parameter it reads";
-        let lists = "the prototype the declaration gives lists every parameter";
         let run = |caller_left: &[&str], texts: &[&str]| {
             flagged_texts(
                 Abi::SYSV_X86_64,
@@ -12029,7 +12058,8 @@ mod tests {
                 "    return one((uint64_t)a);".to_owned(),
             ],
         );
-        // It is still read by another call.
+        // It is still read by another call: the declared header has no
+        // parameter for it, so the stored one stays.
         let shown = run(
             &[],
             &[
@@ -12041,10 +12071,7 @@ mod tests {
         );
         assert_eq!(
             shown[0],
-            format!(
-                "long f(long a) {{ // assumes: rsi read as the caller left it; no parameter \
-                 carries it; {lists}; {rests}"
-            )
+            format!("long f(uint64_t a, uint64_t rsi) {{ // assumes: {rests}")
         );
         // Registers of the `// assumes:` line, one of them still read.
         let one = "uint64_t sub_5000(uint64_t rdi) {";

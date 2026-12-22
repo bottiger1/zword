@@ -84,6 +84,18 @@ pub(crate) fn windows_system(library: &str) -> bool {
     ) || library.starts_with("api-ms-win-core-")
 }
 
+/// Whether `library`, in lower case, is a file of the Microsoft C runtime:
+/// the API sets of the universal one, and every name it had before.
+fn msvc_runtime(library: &str) -> bool {
+    matches!(
+        library,
+        "msvcrt.dll" | "msvcrtd.dll" | "crtdll.dll" | "ucrtbase.dll" | "ucrtbased.dll"
+    ) || library.starts_with("api-ms-win-crt-")
+        || versioned(library, "msvcr")
+        || versioned(library, "msvcp")
+        || versioned(library, "vcruntime")
+}
+
 /// Whether the function `name` of the PE import library `library` does not
 /// return.
 pub(crate) fn pe_does_not_return(library: &str, name: &str) -> bool {
@@ -92,15 +104,7 @@ pub(crate) fn pe_does_not_return(library: &str, name: &str) -> bool {
     }
     let library = library.to_ascii_lowercase();
     let library = library.as_str();
-    // The API sets of the universal C runtime, and every name it had before.
-    let msvc = matches!(
-        library,
-        "msvcrt.dll" | "msvcrtd.dll" | "crtdll.dll" | "ucrtbase.dll" | "ucrtbased.dll"
-    ) || library.starts_with("api-ms-win-crt-")
-        || versioned(library, "msvcr")
-        || versioned(library, "msvcp")
-        || versioned(library, "vcruntime");
-    if msvc {
+    if msvc_runtime(library) {
         return C_NAMES.contains(&name) || MSVC_NAMES.contains(&name);
     }
     match library {
@@ -167,6 +171,48 @@ pub(crate) fn elf_does_not_return(library: &str, version: &str, name: &str) -> b
             .any(|prefix| library.starts_with(prefix))
         || version.starts_with("GCC_") && library.starts_with("libgcc_s.so.");
     runtime && itanium_runtime(name)
+}
+
+/// Whether an import named `name` is the system library's own function, so
+/// that what is published about the name (its parameters) holds for it.
+/// `library` is the file the image asks for it, `version` its ELF symbol
+/// version, empty where it has none.
+///
+/// PE: `library` is an API set, or a library whose export list the prototype
+/// database has, with `name` in it, or a file name of the Microsoft C
+/// runtime. ELF: the version is one the C library gives and is asked of one
+/// of its files. The linker found the name there; that no object loaded
+/// before it defines the name differently is not checked.
+pub(crate) fn system_function(format: &str, library: &str, version: &str, name: &str) -> bool {
+    use crate::decompile::protos::{self, Family, MatchBasis};
+    match format {
+        "pe" => {
+            msvc_runtime(&library.to_ascii_lowercase())
+                || protos::lookup(Family::Windows, Some(library), name).is_some_and(|found| {
+                    matches!(
+                        found.basis,
+                        MatchBasis::LibrarySymbol | MatchBasis::ApiSetSymbol
+                    )
+                })
+        }
+        "elf" => {
+            libc_version(library, version)
+                || version.starts_with("GLIBC_")
+                    && [
+                        "libm.so.6",
+                        "libmvec.so.1",
+                        "libdl.so.2",
+                        "librt.so.1",
+                        "libutil.so.1",
+                        "libresolv.so.2",
+                        "libanl.so.1",
+                    ]
+                    .contains(&library)
+                || version.starts_with("FBSD_") && library == "libm.so.5"
+                || version == "LIBC" && ["libm.so", "libdl.so"].contains(&library)
+        }
+        _ => false,
+    }
 }
 
 /// Whether `version` of `library` is one the C library of a GNU, FreeBSD or
@@ -316,6 +362,45 @@ mod tests {
         ] {
             assert!(
                 !elf_does_not_return(library, version, name),
+                "{library} {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_function_is_the_systems_by_its_library_not_by_its_name() {
+        for (format, library, version, name) in [
+            ("elf", "libm.so.6", "GLIBC_2.2.5", "roundf"),
+            ("elf", "libc.so.6", "GLIBC_2.2.5", "atoll"),
+            ("elf", "libm.so.5", "FBSD_1.0", "roundf"),
+            ("elf", "libm.so", "LIBC", "roundf"),
+            ("pe", "api-ms-win-crt-math-l1-1-0.dll", "", "roundf"),
+            ("pe", "ucrtbase.dll", "", "roundf"),
+            ("pe", "MSVCR120.dll", "", "roundf"),
+            ("pe", "KERNEL32.dll", "", "Sleep"),
+            ("pe", "api-ms-win-core-synch-l1-2-0.dll", "", "Sleep"),
+        ] {
+            assert!(
+                system_function(format, library, version, name),
+                "{library} {name}"
+            );
+        }
+        for (format, library, version, name) in [
+            // No version: any library may have given it.
+            ("elf", "", "", "roundf"),
+            ("elf", "libm.so.6", "", "roundf"),
+            // A library of the program's own.
+            ("elf", "libown.so.1", "OWN_1", "roundf"),
+            ("elf", "libown.so.1", "GLIBC_2.2.5", "roundf"),
+            ("elf", "libm.so.6", "OWN_1", "roundf"),
+            ("pe", "own.dll", "", "roundf"),
+            ("pe", "own.dll", "", "atoll"),
+            ("pe", "own.dll", "", "Sleep"),
+            ("pe", "msvcrown.dll", "", "roundf"),
+            ("pe", "libm.dll", "", "roundf"),
+        ] {
+            assert!(
+                !system_function(format, library, version, name),
                 "{library} {name}"
             );
         }

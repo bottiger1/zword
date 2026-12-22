@@ -900,29 +900,33 @@ fn a_typed_call_shows_the_same_arguments_whatever_was_decompiled_before() {
 /// parameters, declared with the first only. The second argument of a call
 /// goes only where the source of the callee shows that nothing takes it: not
 /// where it reaches code that is not in the image, by a jump or by a call,
-/// from the function itself or from one it jumps to.
+/// from the function itself or from one it jumps to. What the C library's
+/// functions take is known; a function of that name in the program's own
+/// library is not the C library's.
 #[test]
 fn an_extra_argument_goes_only_where_no_unread_code_can_take_it() {
     type Row = (&'static str, [(u64, u64); 2], bool);
     // Address of the function and its caller in the ELF and the PE, and
     // whether something may take `b * 3`. What follows a trap is not read,
     // so it stays there too.
-    let rows: [Row; 15] = [
-        ("returns", [(0x1050, 0x1230), (0x1110, 0x1360)], false),
-        ("switches", [(0x1060, 0x1250), (0x1140, 0x13a0)], false),
-        ("traps", [(0x1100, 0x1270), (0x11d0, 0x13c0)], true),
-        ("jumps_read", [(0x1120, 0x1290), (0x10c0, 0x12e0)], false),
-        ("sets_other", [(0x1130, 0x12b0), (0x1120, 0x1380)], false),
-        ("jumps_import", [(0x1150, 0x12d0), (0x1090, 0x1280)], true),
-        ("jumps_pointer", [(0x1160, 0x12f0), (0x10b0, 0x12c0)], true),
-        ("jumps_slot", [(0x1170, 0x1310), (0x10e0, 0x1320)], true),
-        ("jumps_read_on", [(0x1180, 0x1330), (0x10d0, 0x1300)], true),
-        ("calls_import", [(0x1190, 0x1350), (0x1010, 0x1200)], true),
-        ("calls_pointer", [(0x11b0, 0x1370), (0x1050, 0x1240)], true),
-        ("calls_twice", [(0x11d0, 0x1390), (0x1070, 0x1260)], true),
-        ("reads_after", [(0x11f0, 0x13b0), (0x10f0, 0x1340)], true),
-        ("jumps_known", [(0x1200, 0x13d0), (0x10a0, 0x12a0)], false),
-        ("calls_known", [(0x1210, 0x13f0), (0x1030, 0x1220)], false),
+    let rows: [Row; 17] = [
+        ("returns", [(0x1060, 0x1270), (0x1140, 0x13d0)], false),
+        ("switches", [(0x1070, 0x1290), (0x1170, 0x1410)], false),
+        ("traps", [(0x1110, 0x12b0), (0x1200, 0x1430)], true),
+        ("jumps_read", [(0x1130, 0x12d0), (0x10f0, 0x1350)], false),
+        ("sets_other", [(0x1140, 0x12f0), (0x1150, 0x13f0)], false),
+        ("jumps_import", [(0x1160, 0x1310), (0x10b0, 0x12d0)], true),
+        ("jumps_pointer", [(0x1170, 0x1330), (0x10e0, 0x1330)], true),
+        ("jumps_slot", [(0x1180, 0x1350), (0x1110, 0x1390)], true),
+        ("jumps_read_on", [(0x1190, 0x1370), (0x1100, 0x1370)], true),
+        ("calls_import", [(0x11a0, 0x1390), (0x1010, 0x1230)], true),
+        ("calls_pointer", [(0x11c0, 0x13b0), (0x1070, 0x1290)], true),
+        ("calls_twice", [(0x11e0, 0x13d0), (0x1090, 0x12b0)], true),
+        ("reads_after", [(0x1200, 0x13f0), (0x1120, 0x13b0)], true),
+        ("jumps_known", [(0x1210, 0x1410), (0x10c0, 0x12f0)], false),
+        ("calls_known", [(0x1220, 0x1430), (0x1030, 0x1250)], false),
+        ("jumps_own", [(0x1240, 0x1450), (0x10d0, 0x1310)], true),
+        ("calls_own", [(0x1250, 0x1470), (0x1050, 0x1270)], true),
     ];
     let mut wrong = Vec::new();
     for (image, (file, base)) in [("exits.so", 0), ("exits.dll", 0x1_8000_0000u64)]
@@ -1929,24 +1933,12 @@ fn parameter_records_out_of_order_name_the_positions_they_are_proven_for() {
             .to_owned();
         (header, text)
     };
-    // `kept`: where a call's inferred arguments read whole registers, the
-    // stored header declares them, with the names at the same positions.
-    for (name, params, kept) in [
-        (
-            "dead_first",
-            "(int unused, enum tier t, enum gait g)",
-            "(uint64_t unused, uint64_t t, uint64_t g)",
-        ),
-        (
-            "dead_middle",
-            "(enum tier t, int unused, enum gait g)",
-            "(uint32_t t, uint64_t unused, uint64_t g)",
-        ),
-        (
-            "dead_last",
-            "(enum tier t, enum gait g, int unused)",
-            "(uint32_t t, uint64_t g)",
-        ),
+    // The callee's code reads its one parameter only, so no register goes to
+    // the calls beside it and the declared header stands.
+    for (name, params) in [
+        ("dead_first", "(int unused, enum tier t, enum gait g)"),
+        ("dead_middle", "(enum tier t, int unused, enum gait g)"),
+        ("dead_last", "(enum tier t, enum gait g, int unused)"),
     ] {
         let (header, shown) = text(name);
         let stored = run(
@@ -1967,7 +1959,7 @@ fn parameter_records_out_of_order_name_the_positions_they_are_proven_for() {
                 .is_some_and(|decl| decl.contains(&format!("{name}{params}"))),
             "{stored}"
         );
-        assert!(header.contains(&format!("{name}{kept}")), "{header}");
+        assert!(header.contains(&format!("{name}{params}")), "{header}");
         // The dead parameter is compared with nothing.
         assert!(
             !shown.lines().any(|line| line.contains("unused")
