@@ -1784,6 +1784,170 @@ fn a_table_the_code_indexes_is_the_same_only_when_all_of_it_is() {
 }
 
 #[test]
+fn a_symbol_table_on_one_side_alone_changes_no_table() {
+    // Each function of bare_table.c indexes one table, and build `edit`
+    // changes one entry of bt_tab (which bt_index reads, and bt_row through
+    // bt_rows) and of the writable bt_seed. Stripping an image changes no
+    // byte its code reads: no table is changed by it, and what is left
+    // without sizes proves none of them the same. The edited entry lies in
+    // what both builds say of the tables, so it shows.
+    let all = ["bt_same", "bt_index", "bt_row", "bt_count"];
+    for ext in ["so", "dll"] {
+        let scratch = Scratch::new(&format!("bindiff-data-bare-{ext}"));
+        let store = scratch.0.join("store");
+        let class = |old: &str, new: &str, function: &str| -> Vec<&'static str> {
+            // By no name of the data: a stripped build has none.
+            let (old, new) = (
+                fixture(&format!("bare_table_{old}.{ext}")),
+                fixture(&format!("bare_table_{new}.{ext}")),
+            );
+            ["identical", "same_code", "changed"]
+                .into_iter()
+                .filter(|view| {
+                    let answer = zword(&store, &["diff", &old, &new, "--view", view, "--no-names"]);
+                    answer["rows"]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("{answer}"))
+                        .iter()
+                        .any(|row| row["old"]["name"] == function || row["new"]["name"] == function)
+                })
+                .collect()
+        };
+        for (old, new) in [
+            ("base", "base_s"),
+            ("base_s", "base"),
+            ("edit", "edit_s"),
+            ("edit_s", "edit"),
+        ] {
+            for function in all {
+                assert_eq!(
+                    class(old, new, function),
+                    ["same_code"],
+                    "{ext} {old} {new} {function}"
+                );
+            }
+        }
+        for (old, new) in [
+            ("base", "edit_s"),
+            ("base_s", "edit"),
+            ("edit", "base_s"),
+            ("edit_s", "base"),
+            ("base", "edit"),
+            ("base_s", "edit_s"),
+        ] {
+            for function in ["bt_index", "bt_row", "bt_count"] {
+                assert_eq!(
+                    class(old, new, function),
+                    ["changed"],
+                    "{ext} {old} {new} {function}"
+                );
+            }
+            let same = if ext == "so" && (old, new) == ("base", "edit") {
+                "identical"
+            } else {
+                "same_code"
+            };
+            assert_eq!(
+                class(old, new, "bt_same"),
+                [same],
+                "{ext} {old} {new} bt_same"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_change_past_what_a_stripped_build_shows_of_a_table_is_never_identical() {
+    // lut_2 changes t_tab[5]. Without a symbol table t_tab ends at t_tab[3],
+    // which t_third reads: nothing both builds say shows the change, and
+    // nothing proves there is none. Against its own stripped copy the same.
+    let scratch = Scratch::new("bindiff-data-bare-past");
+    let store = scratch.0.join("store");
+    let (one, two) = (fixture("lut_1.so"), fixture("lut_2.so"));
+    let (one_s, two_s) = (
+        stripped(&scratch, "lut_1.so"),
+        stripped(&scratch, "lut_2.so"),
+    );
+    for (old, new) in [
+        (&one, &one_s),
+        (&one_s, &one),
+        (&one, &two_s),
+        (&two_s, &one),
+    ] {
+        let same = rows_by_name(&store, old, new, "same_code");
+        for indexer in ["t_index", "t_sum"] {
+            assert!(same.contains_key(indexer), "{old} {new}: {same:?}");
+        }
+        let identical = rows_by_name(&store, old, new, "identical");
+        assert!(
+            identical.contains_key("t_third"),
+            "{old} {new}: {identical:?}"
+        );
+    }
+    // With both symbol tables the whole table compares.
+    let changed = rows_by_name(&store, &one, &two, "changed");
+    for indexer in ["t_index", "t_sum"] {
+        assert!(changed.contains_key(indexer), "{changed:?}");
+    }
+}
+
+#[test]
+fn twins_paired_without_one_symbol_table_prove_no_call() {
+    // `edit` makes ca and cb each call the other of fa and fb, whose tables
+    // differ where only a symbol table says they reach. A pairing of the
+    // two may be the callers' choice: it proves no call the same, and the
+    // edited calls are not shown as the same.
+    let scratch = Scratch::new("bindiff-data-bare-twins");
+    let store = scratch.0.join("store");
+    let (base, edit) = (fixture("bare_twins_base.so"), fixture("bare_twins_edit.so"));
+    let (base_s, edit_s) = (
+        stripped(&scratch, "bare_twins_base.so"),
+        stripped(&scratch, "bare_twins_edit.so"),
+    );
+    for (old, new) in [(&base, &base_s), (&base_s, &base)] {
+        let same = rows_by_name(&store, old, new, "same_code");
+        for caller in ["ca", "cb"] {
+            assert!(same.contains_key(caller), "{old} {new}: {same:?}");
+        }
+    }
+    for (old, new) in [(&base, &edit_s), (&base_s, &edit)] {
+        let changed = rows_by_name(&store, old, new, "changed");
+        for caller in ["ca", "cb"] {
+            assert!(changed.contains_key(caller), "{old} {new}: {changed:?}");
+        }
+    }
+}
+
+/// The path of a copy of a fixture without its symbol table.
+fn stripped(scratch: &Scratch, name: &str) -> String {
+    let out = scratch.0.join(format!("stripped_{name}"));
+    let image = std::fs::read(fixture(name)).unwrap();
+    std::fs::write(&out, without_symbol_table(&image)).unwrap();
+    out.to_str().unwrap().to_owned()
+}
+
+/// An ELF64 image as if stripped: its `SHT_SYMTAB` section is of no type.
+fn without_symbol_table(image: &[u8]) -> Vec<u8> {
+    let mut out = image.to_vec();
+    let word = |at: usize, size: usize| -> usize {
+        image[at..at + size]
+            .iter()
+            .rev()
+            .fold(0, |value, byte| value << 8 | usize::from(*byte))
+    };
+    let (table, size, count) = (word(0x28, 8), word(0x3a, 2), word(0x3c, 2));
+    let mut found = 0;
+    for section in (0..count).map(|at| table + at * size) {
+        if word(section + 4, 4) == 2 {
+            out[section + 4..section + 8].copy_from_slice(&0u32.to_le_bytes());
+            found += 1;
+        }
+    }
+    assert_eq!(found, 1);
+    out
+}
+
+#[test]
 fn a_switch_table_is_the_same_only_through_every_entry_its_range_check_admits() {
     // wide_sw's range check admits 580 entries, and the builds differ only
     // in two of them past the 512th; narrow_sw's small switch is the same.

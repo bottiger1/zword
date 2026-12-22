@@ -18,7 +18,8 @@ use super::{
     },
     matcher::{
         DataMap, DeepKeys, Identity, KeyContext, QUALIFIERS, READ_ONLY_VALUE, Resolver, Target,
-        UNPROVEN, combined_tokens, dice, name_hash, observed_name, reference_keys, thunk_import,
+        UNPROVEN, combined_tokens, dice, name_hash, observed_name, one_sided, reference_keys,
+        settle, thunk_import,
     },
     result::Diff,
 };
@@ -246,11 +247,9 @@ fn decode(side: &PairSide<'_>, isa: Isa) -> Decoded {
     decoded
 }
 
-/// Per instruction: the strict token combined with what its references
-/// name, as [`super::matcher::combined_tokens`] does from stored features;
-/// and the key of each reference.
+/// The key of each reference of one body.
 #[allow(clippy::too_many_arguments)]
-fn tokens(
+fn keys(
     decoded: &Decoded,
     side: &PairSide<'_>,
     resolver: &Resolver<'_>,
@@ -260,7 +259,8 @@ fn tokens(
     map: &DataMap,
     slot_only: &dyn Fn(u32) -> bool,
     dependent: &dyn Fn(u32) -> bool,
-) -> (Vec<u32>, Vec<(u8, u64)>) {
+    bare: bool,
+) -> Vec<(u8, u64)> {
     let references = &decoded.references;
     let identities: Vec<Identity> = references
         .iter()
@@ -286,14 +286,20 @@ fn tokens(
         // the classification found every member the same.
         group_key: &|_| None,
         dependent,
+        bare,
     };
-    let keys = reference_keys(&identities, references, &context);
+    reference_keys(&identities, references, &context)
+}
+
+/// Per instruction: the strict token combined with what its references
+/// name, as [`super::matcher::combined_tokens`] does from stored features.
+fn tokens(decoded: &Decoded, keys: &[(u8, u64)]) -> Vec<u32> {
     let strict: Vec<u32> = decoded
         .instructions
         .iter()
         .map(|instruction| instruction.strict)
         .collect();
-    (combined_tokens(&strict, references, &keys), keys)
+    combined_tokens(&strict, &decoded.references, keys)
 }
 
 /// The data places one body refers to that the other does not refer to
@@ -630,28 +636,25 @@ pub(crate) fn code(
             .get(pair as usize)
             .is_some_and(super::matcher::rests_on_callers)
     };
-    let (old_tokens, old_keys) = tokens(
-        &old_decoded,
-        old,
-        &old_resolver,
-        pairs,
-        false,
-        use_names,
-        &map,
-        &slot_only,
-        &dependent,
-    );
-    let (new_tokens, new_keys) = tokens(
-        &new_decoded,
-        new,
-        &new_resolver,
-        pairs,
-        true,
-        use_names,
-        &map,
-        &slot_only,
-        &dependent,
-    );
+    let both = |bare: bool| {
+        [
+            (&old_decoded, old, &old_resolver, false),
+            (&new_decoded, new, &new_resolver, true),
+        ]
+        .map(|(decoded, side, resolver, is_new)| {
+            keys(
+                decoded, side, resolver, pairs, is_new, use_names, &map, &slot_only, &dependent,
+                bare,
+            )
+        })
+    };
+    let [mut old_keys, mut new_keys] = both(false);
+    // As in the matcher, where one build alone has a symbol table.
+    if one_sided(old.features, new.features) {
+        settle(&mut old_keys, &mut new_keys, Some(&|| both(true)));
+    }
+    let old_tokens = tokens(&old_decoded, &old_keys);
+    let new_tokens = tokens(&new_decoded, &new_keys);
     let labeller = Labeller::new(diff, pairs, old, new);
     let (old_calls, [old_strings, old_constants]) =
         references(&old_decoded, old, &old_resolver, &labeller, false);

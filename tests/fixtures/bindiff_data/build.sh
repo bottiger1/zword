@@ -703,3 +703,16 @@ for e in base edit; do
   gcc -O2 -fcf-protection=none -Wl,--build-id=none $def -o label_offsets_${e}_n.elf label_offsets.c
   x86_64-w64-mingw32-gcc -O2 -Wl,--no-insert-timestamp,--strip-debug $def -o label_offsets_$e.exe label_offsets.c
 done
+# bare_table.c: tables whose extents a symbol table gives, with it and
+# stripped, as an ELF image and as a PE one (MinGW; its symbols give none).
+for e in base edit; do
+  def=; [ $e = edit ] && def=-DEDIT
+  gcc -O2 -fPIC -fno-toplevel-reorder -shared -nostdlib -g0 -Wl,--build-id=none $def -o bare_table_$e.so bare_table.c
+  x86_64-w64-mingw32-gcc -O2 -fno-toplevel-reorder -shared -nostdlib -g0 -Wl,--no-insert-timestamp,-e,0 $def -o bare_table_$e.dll bare_table.c
+  for x in so dll; do strip -o bare_table_${e}_s.$x bare_table_$e.$x; done
+done
+# bare_twins.c: two functions of one code over two tables, and their callers.
+for e in base edit; do
+  def=; [ $e = edit ] && def=-DEDIT
+  gcc -O2 -fPIC -shared -nostdlib -g0 -fvisibility=hidden -Wl,--build-id=none $def -o bare_twins_$e.so bare_twins.c
+done

@@ -11,7 +11,7 @@
 //! batches and continues on the next call.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     time::Instant,
 };
@@ -1889,6 +1889,11 @@ pub(crate) struct FeaturesHeader {
     /// read of it is not proven by where it lies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub headerless_code: Vec<(u64, u64)>,
+    /// The image has a symbol table that stripping removes (see
+    /// `Image::names_kept_when_stripped`): places may end where it says
+    /// (see [`Place::bare`]).
+    #[serde(default)]
+    pub symbols: bool,
     /// Executable bytes of an ELF image the loader's own structures
     /// account for (see `Image::elf_loader_executable_bytes`).
     #[serde(default)]
@@ -2035,6 +2040,22 @@ pub(crate) struct Place {
     /// text's key, as a string's is, whole or not: text one build proves
     /// whole and the other does not compares equal, and unproven.
     pub text: bool,
+    /// The place as it reads without the symbol table that stripping
+    /// removes: a row of its own beside the full one, where the two
+    /// differ, read only against a build without such a table (see
+    /// [`Features::bare_place_at`]).
+    pub bare: bool,
+}
+
+/// The bit of a stored place's access word that marks a bare row (see
+/// [`Place::bare`]).
+const BARE: u32 = 1 << 8;
+
+impl Place {
+    /// What the place table is sorted by.
+    fn key(&self) -> PlaceKey {
+        (self.address, self.width, self.view, self.bare)
+    }
 }
 
 impl Features {
@@ -2058,18 +2079,40 @@ impl Features {
     /// at a time (zero: its address taken or indexed), through `view`.
     pub fn place_at(&self, address: u64, (width, view): (u8, u16)) -> Option<&Place> {
         self.places
-            .binary_search_by_key(&(address, width, view), |place| {
-                (place.address, place.width, place.view)
-            })
+            .binary_search_by_key(&(address, width, view, false), Place::key)
             .ok()
             .map(|at| &self.places[at])
+    }
+
+    /// [`Self::place_at`] without what the image's symbol table says (see
+    /// [`Place::bare`]).
+    pub fn bare_place_at(&self, address: u64, (width, view): (u8, u16)) -> Option<&Place> {
+        self.places
+            .binary_search_by_key(&(address, width, view, true), Place::key)
+            .ok()
+            .map(|at| &self.places[at])
+            .or_else(|| self.place_at(address, (width, view)))
     }
 
     /// Any place at `address`: the one every reference that takes the
     /// address shares, where there is one, as for every address data holds.
     pub fn place_any(&self, address: u64) -> Option<&Place> {
         let at = self.places.partition_point(|place| place.address < address);
-        self.places.get(at).filter(|place| place.address == address)
+        self.places[at..]
+            .iter()
+            .take_while(|place| place.address == address)
+            .find(|place| !place.bare)
+    }
+
+    /// [`Self::place_any`] without what the image's symbol table says (see
+    /// [`Place::bare`]).
+    pub fn bare_place_any(&self, address: u64) -> Option<&Place> {
+        let at = self.places.partition_point(|place| place.address < address);
+        let place = self
+            .places
+            .get(at)
+            .filter(|place| place.address == address)?;
+        self.bare_place_at(address, (place.width, place.view))
     }
 
     pub fn pointers_of(&self, place: &Place) -> &[u64] {
@@ -2260,17 +2303,16 @@ fn open(loaded: nav_file::Loaded, binary_id: &str, function_index_id: &str) -> R
             width: u32_at(row, 28) as u8,
             view: (u32_at(row, 28) >> 16) as u16,
             open: u64_at(row, 32),
+            bare: u32_at(row, 28) & BARE != 0,
         })
         .collect();
     ensure!(
-        places.windows(2).all(|pair| {
-            (pair[0].address, pair[0].width, pair[0].view)
-                < (pair[1].address, pair[1].width, pair[1].view)
-        }) && places.iter().all(|place| {
-            (place.pointer_start as usize)
-                .checked_add(place.pointer_count as usize)
-                .is_some_and(|end| end <= pointers.len())
-        }),
+        places.windows(2).all(|pair| pair[0].key() < pair[1].key())
+            && places.iter().all(|place| {
+                (place.pointer_start as usize)
+                    .checked_add(place.pointer_count as usize)
+                    .is_some_and(|end| end <= pointers.len())
+            }),
         "diff feature place table is not sorted or out of range"
     );
     let mut functions = Vec::with_capacity(table.len() / FUNC_BYTES);
@@ -2610,6 +2652,7 @@ pub(crate) fn build(
     let unproven_texts = whole_texts(image, &decoder.layout, index, &mut targets);
     let strings = string_rows(&targets, false);
     coverage.strings = strings.len() / STRING_BYTES;
+    let kept_names = image.names_kept_when_stripped(MAX_RELATIVE_RELOCATIONS);
     let (places, pointers, vtables, vtable_slots, table_landings) = place_rows(
         image,
         index,
@@ -2618,6 +2661,7 @@ pub(crate) fn build(
         &piece_references,
         &targets,
         &unproven_texts,
+        kept_names.as_ref(),
     );
     let header = FeaturesHeader {
         profile: FEATURES_PROFILE.to_owned(),
@@ -2643,6 +2687,7 @@ pub(crate) fn build(
         irelative: image.elf_irelative_slots(MAX_RELATIVE_RELOCATIONS),
         needed: image.elf_needed_libraries().unwrap_or_default(),
         headerless_code: headerless_code(image),
+        symbols: kept_names.is_some(),
         loader_executable_bytes: image.elf_loader_executable_bytes(),
     };
     nav_file::write(
@@ -2968,6 +3013,7 @@ fn place_starts(
     index: &FunctionIndex,
     references: &[Reference],
     strings: &HashMap<u64, Option<u64>>,
+    kept: Option<&HashSet<u64>>,
 ) -> Vec<u64> {
     let mut starts: Vec<u64> = references
         .iter()
@@ -2982,9 +3028,11 @@ fn place_starts(
         )
         .chain((0..index.name_count()).filter_map(|ordinal| {
             let name = index.name(ordinal);
-            (name.kind == crate::function_index::NameKind::Data).then_some(name.address)
+            (name.kind == crate::function_index::NameKind::Data
+                && kept.is_none_or(|kept| kept.contains(&name.address)))
+            .then_some(name.address)
         }))
-        .chain(image.data_object_bounds(MAX_RELATIVE_RELOCATIONS))
+        .chain(image.data_object_bounds(MAX_RELATIVE_RELOCATIONS, kept.is_some()))
         .collect();
     starts.sort_unstable();
     starts.dedup();
@@ -2998,8 +3046,10 @@ fn place_starts(
 /// an object of a size the image gives (an alias or a label within it).
 /// A reference, of any width, says where code or data reads, which may
 /// be inside an object: never where one starts.
-fn object_bounds(image: &Image, index: &FunctionIndex) -> Vec<u64> {
-    let objects = image.data_objects(MAX_RELATIVE_RELOCATIONS);
+/// With `kept`, only the names at those addresses count, and the objects
+/// that stay when the image is stripped.
+fn object_bounds(image: &Image, index: &FunctionIndex, kept: Option<&HashSet<u64>>) -> Vec<u64> {
+    let objects = image.data_objects(MAX_RELATIVE_RELOCATIONS, kept.is_some());
     let mut reach = Vec::with_capacity(objects.len());
     let mut furthest = 0;
     for object in &objects {
@@ -3013,9 +3063,11 @@ fn object_bounds(image: &Image, index: &FunctionIndex) -> Vec<u64> {
     let mut bounds: Vec<u64> = (0..index.name_count())
         .filter_map(|ordinal| {
             let name = index.name(ordinal);
-            (name.kind == crate::function_index::NameKind::Data).then_some(name.address)
+            (name.kind == crate::function_index::NameKind::Data
+                && kept.is_none_or(|kept| kept.contains(&name.address)))
+            .then_some(name.address)
         })
-        .chain(image.data_object_bounds(MAX_RELATIVE_RELOCATIONS))
+        .chain(image.data_object_bounds(MAX_RELATIVE_RELOCATIONS, kept.is_some()))
         .filter(|address| !inside(*address))
         .chain(
             image
@@ -3133,7 +3185,7 @@ fn whole_texts(
     index: &FunctionIndex,
     targets: &mut HashMap<u64, Option<u64>>,
 ) -> HashMap<u64, u64> {
-    let bounds = object_bounds(image, index);
+    let bounds = object_bounds(image, index, None);
     let texts: Vec<(u64, String)> = targets
         .iter()
         .filter(|(_, key)| key.is_some())
@@ -3328,6 +3380,10 @@ fn locator_end(image: &Image, base: u64, target: u64) -> Option<u64> {
     .then_some(target + 24)
 }
 
+/// What the place table is sorted by: the address, the access width, the
+/// view and whether the row is bare (see [`Place`]).
+type PlaceKey = (u64, u8, u16, bool);
+
 /// The sections [`place_rows`] gives: places, their pointers, virtual
 /// tables, their slots and table landings.
 type PlaceSections = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
@@ -3428,13 +3484,14 @@ fn place_rows(
     piece_references: &[u8],
     strings: &HashMap<u64, Option<u64>>,
     unproven_texts: &HashMap<u64, u64>,
+    kept_names: Option<&HashSet<u64>>,
 ) -> PlaceSections {
     let read_only = ReadOnly::new(image);
     let sections = image.section_ranges();
     // Objects of a known extent, and where the one that starts at an
     // address ends (the longest, where symbols of other sizes share it).
-    let objects = image.data_objects(MAX_RELATIVE_RELOCATIONS);
-    let object_end = |address: u64| {
+    let objects = image.data_objects(MAX_RELATIVE_RELOCATIONS, false);
+    let end_among = |objects: &[(u64, u64)], address: u64| {
         let at = objects.partition_point(|object| object.0 < address);
         objects[at..]
             .iter()
@@ -3442,6 +3499,7 @@ fn place_rows(
             .map(|object| object.1)
             .max()
     };
+    let object_end = |address: u64| end_among(&objects, address);
     // The end of the section holding `address`; with no section headers,
     // the end of the read-only range. An address outside every section
     // (a symbol at the end of an empty array, the file header) holds
@@ -3458,9 +3516,18 @@ fn place_rows(
             .or(Some(address))
     };
     let mut references = reference_rows(tables, piece_references);
-    let starts = place_starts(image, index, &references, strings);
+    let starts = place_starts(image, index, &references, strings, None);
     // Where text that only data points to may end (see `whole_texts`).
-    let text_ends = object_bounds(image, index);
+    let text_ends = object_bounds(image, index, None);
+    // The same three without what stripping the image removes (see
+    // `Place::bare`).
+    let bare_extents = kept_names.map(|kept| {
+        (
+            image.data_objects(MAX_RELATIVE_RELOCATIONS, true),
+            place_starts(image, index, &references, strings, Some(kept)),
+            object_bounds(image, index, Some(kept)),
+        )
+    });
     // The end of the data segment holding `address`.
     let data_end = |address: u64| {
         if let Some(end) = read_only.in_code_end(address) {
@@ -4064,7 +4131,7 @@ fn place_rows(
     // locator slot) or up to the next place: a linker may lay other data
     // right after the table, such as a table of function pointers, which
     // is a place of its own. The locator and every slot are what it holds.
-    let virtual_table = |target: u64| -> Option<(u64, Vec<u64>)> {
+    let virtual_table_among = |starts: &[u64], target: u64| -> Option<(u64, Vec<u64>)> {
         if !relocations_listed || !target.is_multiple_of(8) {
             return None;
         }
@@ -4093,6 +4160,7 @@ fn place_rows(
         }
         (!functions.is_empty()).then_some((locator, functions))
     };
+    let virtual_table = |target: u64| virtual_table_among(&starts, target);
     // A type descriptor: the address of type_info's virtual table (one as
     // above), a word the runtime fills (zero in the image), then the
     // decorated name. Its extent ends with the name.
@@ -4110,267 +4178,275 @@ fn place_rows(
         Some((table, name))
     };
     let mut pointers: Vec<u8> = Vec::new();
-    let mut rows: Vec<((u64, u8, u16), Vec<u8>)> = Vec::new();
+    let mut rows: Vec<(PlaceKey, Vec<u8>)> = Vec::new();
     // What the pointers stored in places point to.
     let mut pointees: Vec<u64> = Vec::new();
     // One place: its bytes up to the next place, or the access width,
     // with each pointer left out and recorded. An address taken or indexed
     // at the start of an object of known extent: that whole object, past
     // any place inside it. A place only data points to that holds a string
-    // is that string.
-    let mut place =
-        |(target, width, view): (u64, u8, u16), pointed: bool, pointees: &mut Vec<u64>| {
-            let thread_local = tls_offset(target);
-            let code_table_end = in_code.get(&target).copied();
-            let writable = thread_local.is_some()
-                || (read_only.end_of(target).is_none() && code_table_end.is_none());
-            let pointer_start = (pointers.len() / 8) as u32;
-            let mut hash = Hash::new(b'P');
-            // What a switch says of the table bounds one a running program may
-            // write no more than the image does.
-            let table = view
-                .checked_sub(1)
-                .filter(|_| width == 0 && !writable)
-                .and_then(|at| views.get(&target)?.get(usize::from(at)));
-            let (jump, proven) = match table {
-                Some(TableView::Jump {
-                    landing,
-                    outside,
-                    all,
-                }) => (Some((landing, outside, all)), None),
-                Some(TableView::Bytes(end)) => (None, Some(*end)),
-                None => (None, None),
+    // is that string. A `bare` one is told nothing of the symbol table that
+    // stripping removes, and is no row where that says the same.
+    let mut place = |(target, width, view, bare): PlaceKey,
+                     pointed: bool,
+                     pointees: &mut Vec<u64>| {
+        let (objects, starts, text_ends) = match &bare_extents {
+            Some((objects, starts, text_ends)) if bare => (objects, starts, text_ends),
+            _ => (&objects, &starts, &text_ends),
+        };
+        let thread_local = tls_offset(target);
+        let code_table_end = in_code.get(&target).copied();
+        let writable = thread_local.is_some()
+            || (read_only.end_of(target).is_none() && code_table_end.is_none());
+        let pointer_start = (pointers.len() / 8) as u32;
+        let mut hash = Hash::new(b'P');
+        // What a switch says of the table bounds one a running program may
+        // write no more than the image does.
+        let table = view
+            .checked_sub(1)
+            .filter(|_| width == 0 && !writable)
+            .and_then(|at| views.get(&target)?.get(usize::from(at)));
+        let (jump, proven) = match table {
+            Some(TableView::Jump {
+                landing,
+                outside,
+                all,
+            }) => (Some((landing, outside, all)), None),
+            Some(TableView::Bytes(end)) => (None, Some(*end)),
+            None => (None, None),
+        };
+        // Text: data points to it, or code takes it and it is not whole
+        // (see `whole_texts`). Read-only text is keyed by its text alone,
+        // as a string is, whole or not (see `Place::text`).
+        let text = (pointed && thread_local.is_none())
+            .then(|| string_at(image, target))
+            .flatten()
+            .map(|text| {
+                let whole = text_tail(
+                    image,
+                    &decoder.layout,
+                    next_after(text_ends, target),
+                    target,
+                    &text,
+                )
+                .is_some();
+                (text_key(&text), whole)
+            })
+            .or_else(|| {
+                (!pointed && width == 0)
+                    .then(|| unproven_texts.get(&target).map(|key| (*key, false)))
+                    .flatten()
+            })
+            .filter(|(_, whole)| *whole || !writable);
+        let mut content = None;
+        let mut whole = true;
+        let mut sized = false;
+        let mut open = 0u64;
+        let mut is_text = false;
+        if let Some((offset, tls)) = thread_local {
+            // Each thread's copy starts as the template: its initial bytes
+            // (`.tdata`), then zeros (`.tbss`), up to the next place.
+            let next = starts
+                .get(starts.partition_point(|start| *start <= target))
+                .copied()
+                .unwrap_or(u64::MAX)
+                .min(TLS_SPACE + tls.memory_size)
+                .min(if width != 0 {
+                    target.saturating_add(u64::from(width))
+                } else {
+                    u64::MAX
+                });
+            let end = (next - TLS_SPACE).min(offset + MAX_TLS_PLACE_BYTES);
+            let initial = end.min(tls.file_size);
+            let mut bytes = if offset < initial {
+                mapped_bytes(image, tls.address + offset, tls.address + initial)
+            } else {
+                Vec::new()
             };
-            // Text: data points to it, or code takes it and it is not whole
-            // (see `whole_texts`). Read-only text is keyed by its text alone,
-            // as a string is, whole or not (see `Place::text`).
-            let text = (pointed && thread_local.is_none())
-                .then(|| string_at(image, target))
+            bytes.resize((end - offset) as usize, 0);
+            hash.byte(b'T');
+            hash.u32(bytes.len() as u32);
+            for byte in bytes {
+                hash.byte(byte);
+            }
+        } else if let Some((landing, outside, all)) = jump {
+            hash.byte(b'J');
+            for ordinal in landing {
+                hash.u32(*ordinal);
+            }
+            for start in outside {
+                pointers.extend_from_slice(&start.to_le_bytes());
+                pointees.push(*start);
+            }
+            whole = *all;
+        } else if let Some((locator, functions)) =
+            (width == 0 && !writable && thread_local.is_none())
+                .then(|| virtual_table_among(starts, target))
                 .flatten()
-                .map(|text| {
-                    let whole = text_tail(
-                        image,
-                        &decoder.layout,
-                        next_after(&text_ends, target),
-                        target,
-                        &text,
-                    )
-                    .is_some();
-                    (text_key(&text), whole)
-                })
-                .or_else(|| {
-                    (!pointed && width == 0)
-                        .then(|| unproven_texts.get(&target).map(|key| (*key, false)))
-                        .flatten()
-                })
-                .filter(|(_, whole)| *whole || !writable);
-            let mut content = None;
-            let mut whole = true;
-            let mut sized = false;
-            let mut open = 0u64;
-            let mut is_text = false;
-            if let Some((offset, tls)) = thread_local {
-                // Each thread's copy starts as the template: its initial bytes
-                // (`.tdata`), then zeros (`.tbss`), up to the next place.
-                let next = starts
+        {
+            hash.byte(b'V');
+            hash.u32(functions.len() as u32);
+            for pointee in std::iter::once(locator).chain(functions) {
+                pointers.extend_from_slice(&pointee.to_le_bytes());
+                pointees.push(pointee);
+            }
+        } else if let Some(material) = (width == 0 && !writable && thread_local.is_none())
+            .then(|| locator_material(target))
+            .flatten()
+        {
+            hash.byte(b'L');
+            hash.u32(material.len() as u32);
+            hash.bytes(&material);
+        } else if let Some((table, name)) = (width == 0 && thread_local.is_none())
+            .then(|| type_descriptor(target))
+            .flatten()
+        {
+            hash.byte(b'D');
+            hash.bytes(&name);
+            pointers.extend_from_slice(&table.to_le_bytes());
+            pointees.push(table);
+        } else if let Some((key, text_whole)) = text {
+            is_text = true;
+            whole = text_whole;
+            if writable {
+                hash.byte(b'S');
+                hash.u64(key);
+            } else {
+                content = Some(key);
+            }
+        } else if let Some((material, functions)) =
+            (!writable).then(|| throw_info(target)).flatten()
+        {
+            hash.byte(b'X');
+            hash.u32(material.len() as u32);
+            hash.bytes(&material);
+            for function in functions {
+                pointers.extend_from_slice(&function.to_le_bytes());
+                pointees.push(function);
+            }
+        } else {
+            // A table a proven switch reads ends where its range check
+            // says; otherwise a data symbol's size, taken as the object's
+            // extent on the stated assumption (see `Place::sized`).
+            let object = (width == 0)
+                .then(|| proven.or_else(|| end_among(objects, target)))
+                .flatten();
+            let next = object.unwrap_or_else(|| {
+                starts
                     .get(starts.partition_point(|start| *start <= target))
                     .copied()
                     .unwrap_or(u64::MAX)
-                    .min(TLS_SPACE + tls.memory_size)
-                    .min(if width != 0 {
-                        target.saturating_add(u64::from(width))
-                    } else {
-                        u64::MAX
-                    });
-                let end = (next - TLS_SPACE).min(offset + MAX_TLS_PLACE_BYTES);
-                let initial = end.min(tls.file_size);
-                let mut bytes = if offset < initial {
-                    mapped_bytes(image, tls.address + offset, tls.address + initial)
+            });
+            let end = read_only
+                .end_of(target)
+                .or_else(|| data_end(target))
+                .or(code_table_end)
+                .unwrap_or(target)
+                .min(section_end(target).unwrap_or(target))
+                .min(next)
+                .min(if width != 0 {
+                    target.saturating_add(u64::from(width))
                 } else {
-                    Vec::new()
-                };
-                bytes.resize((end - offset) as usize, 0);
-                hash.byte(b'T');
-                hash.u32(bytes.len() as u32);
-                for byte in bytes {
-                    hash.byte(byte);
-                }
-            } else if let Some((landing, outside, all)) = jump {
-                hash.byte(b'J');
-                for ordinal in landing {
-                    hash.u32(*ordinal);
-                }
-                for start in outside {
-                    pointers.extend_from_slice(&start.to_le_bytes());
-                    pointees.push(*start);
-                }
-                whole = *all;
-            } else if let Some((locator, functions)) =
-                (width == 0 && !writable && thread_local.is_none())
-                    .then(|| virtual_table(target))
-                    .flatten()
-            {
-                hash.byte(b'V');
-                hash.u32(functions.len() as u32);
-                for pointee in std::iter::once(locator).chain(functions) {
-                    pointers.extend_from_slice(&pointee.to_le_bytes());
-                    pointees.push(pointee);
-                }
-            } else if let Some(material) = (width == 0 && !writable && thread_local.is_none())
-                .then(|| locator_material(target))
-                .flatten()
-            {
-                hash.byte(b'L');
-                hash.u32(material.len() as u32);
-                hash.bytes(&material);
-            } else if let Some((table, name)) = (width == 0 && thread_local.is_none())
-                .then(|| type_descriptor(target))
-                .flatten()
-            {
-                hash.byte(b'D');
-                hash.bytes(&name);
-                pointers.extend_from_slice(&table.to_le_bytes());
-                pointees.push(table);
-            } else if let Some((key, text_whole)) = text {
-                is_text = true;
-                whole = text_whole;
-                if writable {
-                    hash.byte(b'S');
-                    hash.u64(key);
-                } else {
-                    content = Some(key);
-                }
-            } else if let Some((material, functions)) =
-                (!writable).then(|| throw_info(target)).flatten()
-            {
-                hash.byte(b'X');
-                hash.u32(material.len() as u32);
-                hash.bytes(&material);
-                for function in functions {
-                    pointers.extend_from_slice(&function.to_le_bytes());
-                    pointees.push(function);
-                }
-            } else {
-                // A table a proven switch reads ends where its range check
-                // says; otherwise a data symbol's size, taken as the object's
-                // extent on the stated assumption (see `Place::sized`).
-                let object = (width == 0)
-                    .then(|| proven.or_else(|| object_end(target)))
-                    .flatten();
-                let next = object.unwrap_or_else(|| {
-                    starts
-                        .get(starts.partition_point(|start| *start <= target))
-                        .copied()
-                        .unwrap_or(u64::MAX)
+                    u64::MAX
                 });
-                let end = read_only
-                    .end_of(target)
-                    .or_else(|| data_end(target))
-                    .or(code_table_end)
-                    .unwrap_or(target)
-                    .min(section_end(target).unwrap_or(target))
-                    .min(next)
-                    .min(if width != 0 {
-                        target.saturating_add(u64::from(width))
-                    } else {
-                        u64::MAX
-                    });
-                let (end, whole_end, by_symbol) = match (writable, locator_end(target)) {
-                    (false, Some(locator)) => (end.min(locator), Some(locator), false),
-                    _ => match width {
-                        0 => (end, object, proven.is_none()),
-                        width => (end, Some(target.saturating_add(u64::from(width))), false),
-                    },
-                };
-                whole = whole_end == Some(end);
-                sized = whole && by_symbol;
-                let mut bytes = mapped_bytes(image, target, end);
-                // A writable place holds what the loader puts there: the
-                // file's bytes, then zeros up to its extent. The zeros that end
-                // it are left out, so zeros the file holds and zeros the loader
-                // fills hash alike. The extent of an object of known size is
-                // its length; an extent that only runs to the next place is no
-                // length of the object's (the gap before a neighbour aligned
-                // apart counts in it), and is kept beside the content as
-                // `open`, which the two builds' keys check apart.
-                let mut length = bytes.len() as u64;
-                if writable {
-                    let extent = end.saturating_sub(target);
-                    let held = initial_bytes_end(target, &bytes, |slot, word| {
-                        named.contains_key(&slot) || pointer_at(slot, word).is_some()
-                    });
-                    bytes.truncate(held);
-                    if whole {
-                        length = length.max(extent);
-                    } else {
-                        length = u64::MAX;
-                        open = extent;
-                    }
+            let (end, whole_end, by_symbol) = match (writable, locator_end(target)) {
+                (false, Some(locator)) => (end.min(locator), Some(locator), false),
+                _ => match width {
+                    0 => (end, object, proven.is_none()),
+                    width => (end, Some(target.saturating_add(u64::from(width))), false),
+                },
+            };
+            whole = whole_end == Some(end);
+            sized = whole && by_symbol;
+            let mut bytes = mapped_bytes(image, target, end);
+            // A writable place holds what the loader puts there: the
+            // file's bytes, then zeros up to its extent. The zeros that end
+            // it are left out, so zeros the file holds and zeros the loader
+            // fills hash alike. The extent of an object of known size is
+            // its length; an extent that only runs to the next place is no
+            // length of the object's (the gap before a neighbour aligned
+            // apart counts in it), and is kept beside the content as
+            // `open`, which the two builds' keys check apart.
+            let mut length = bytes.len() as u64;
+            if writable {
+                let extent = end.saturating_sub(target);
+                let held = initial_bytes_end(target, &bytes, |slot, word| {
+                    named.contains_key(&slot) || pointer_at(slot, word).is_some()
+                });
+                bytes.truncate(held);
+                if whole {
+                    length = length.max(extent);
+                } else {
+                    length = u64::MAX;
+                    open = extent;
                 }
-                hash.u64(length);
-                let mut at = 0;
-                while at < bytes.len() {
-                    let slot = target + at as u64;
-                    if slot.is_multiple_of(8)
-                        && at + 8 <= bytes.len()
-                        && let Some(symbol) = named.get(&slot)
-                    {
-                        // A symbol this image defines: the name, and what the
-                        // object holds, as for any pointer; without the pointer
-                        // the slot is read as any other.
-                        let pointee = symbol
-                            .defined
-                            .then(|| pointer_at(slot, &bytes[at..at + 8]))
-                            .flatten();
-                        if !symbol.defined || pointee.is_some() {
-                            hash.byte(b'$');
-                            hash.u32(at as u32);
-                            hash.bytes(symbol.name.as_bytes());
-                            hash.byte(0);
-                            if let Some(version) = &symbol.version {
-                                hash.bytes(version.as_bytes());
-                            }
-                            hash.byte(0);
-                            hash.u64(symbol.addend as u64);
-                            hash.byte(u8::from(symbol.defined));
-                            if let Some(pointee) = pointee {
-                                pointers.extend_from_slice(&pointee.to_le_bytes());
-                                pointees.push(pointee);
-                            }
-                            at += 8;
-                            continue;
-                        }
-                    }
-                    if slot % 8 == 0
-                        && at + 8 <= bytes.len()
-                        && let Some(pointee) = pointer_at(slot, &bytes[at..at + 8])
-                    {
-                        hash.byte(b'*');
+            }
+            hash.u64(length);
+            let mut at = 0;
+            while at < bytes.len() {
+                let slot = target + at as u64;
+                if slot.is_multiple_of(8)
+                    && at + 8 <= bytes.len()
+                    && let Some(symbol) = named.get(&slot)
+                {
+                    // A symbol this image defines: the name, and what the
+                    // object holds, as for any pointer; without the pointer
+                    // the slot is read as any other.
+                    let pointee = symbol
+                        .defined
+                        .then(|| pointer_at(slot, &bytes[at..at + 8]))
+                        .flatten();
+                    if !symbol.defined || pointee.is_some() {
+                        hash.byte(b'$');
                         hash.u32(at as u32);
-                        pointers.extend_from_slice(&pointee.to_le_bytes());
-                        pointees.push(pointee);
+                        hash.bytes(symbol.name.as_bytes());
+                        hash.byte(0);
+                        if let Some(version) = &symbol.version {
+                            hash.bytes(version.as_bytes());
+                        }
+                        hash.byte(0);
+                        hash.u64(symbol.addend as u64);
+                        hash.byte(u8::from(symbol.defined));
+                        if let Some(pointee) = pointee {
+                            pointers.extend_from_slice(&pointee.to_le_bytes());
+                            pointees.push(pointee);
+                        }
                         at += 8;
                         continue;
                     }
-                    hash.byte(bytes[at]);
-                    at += 1;
                 }
+                if slot % 8 == 0
+                    && at + 8 <= bytes.len()
+                    && let Some(pointee) = pointer_at(slot, &bytes[at..at + 8])
+                {
+                    hash.byte(b'*');
+                    hash.u32(at as u32);
+                    pointers.extend_from_slice(&pointee.to_le_bytes());
+                    pointees.push(pointee);
+                    at += 8;
+                    continue;
+                }
+                hash.byte(bytes[at]);
+                at += 1;
             }
-            let mut row = Vec::with_capacity(PLACE_BYTES);
-            row.extend_from_slice(&target.to_le_bytes());
-            row.extend_from_slice(&content.unwrap_or_else(|| hash.finish()).to_le_bytes());
-            row.extend_from_slice(&pointer_start.to_le_bytes());
-            row.extend_from_slice(&((pointers.len() / 8) as u32 - pointer_start).to_le_bytes());
-            let flags = u32::from(jump.is_some())
-                | u32::from(writable) << 1
-                | u32::from(whole) << 2
-                | u32::from(sized) << 3
-                | u32::from(is_text) << 4;
-            row.extend_from_slice(&flags.to_le_bytes());
-            row.extend_from_slice(&(u32::from(width) | u32::from(view) << 16).to_le_bytes());
-            row.extend_from_slice(&open.to_le_bytes());
-            row
-        };
+        }
+        let mut row = Vec::with_capacity(PLACE_BYTES);
+        row.extend_from_slice(&target.to_le_bytes());
+        row.extend_from_slice(&content.unwrap_or_else(|| hash.finish()).to_le_bytes());
+        row.extend_from_slice(&pointer_start.to_le_bytes());
+        row.extend_from_slice(&((pointers.len() / 8) as u32 - pointer_start).to_le_bytes());
+        let flags = u32::from(jump.is_some())
+            | u32::from(writable) << 1
+            | u32::from(whole) << 2
+            | u32::from(sized) << 3
+            | u32::from(is_text) << 4;
+        row.extend_from_slice(&flags.to_le_bytes());
+        row.extend_from_slice(
+            &(u32::from(width) | if bare { BARE } else { 0 } | u32::from(view) << 16).to_le_bytes(),
+        );
+        row.extend_from_slice(&open.to_le_bytes());
+        row
+    };
     // One place per address and access width: an instruction that reads
     // a known width at exactly the target compares those bytes (a
     // constant); one that takes or indexes the address compares up to the
@@ -4382,8 +4458,9 @@ fn place_rows(
         .collect();
     targets.sort_unstable();
     targets.dedup();
-    for key in &targets {
-        rows.push((*key, place(*key, false, &mut pointees)));
+    for &(target, width, view) in &targets {
+        let key = (target, width, view, false);
+        rows.push((key, place(key, false, &mut pointees)));
     }
     // The data those places point to, so a pointer compares by what it
     // points to: one level deep, as the keys read them.
@@ -4394,8 +4471,67 @@ fn place_rows(
         // read through a pointer.
         let key = (pointee, 0, 0);
         if is_place(pointee) && targets.binary_search(&key).is_err() {
+            let key = (pointee, 0, 0, false);
             rows.push((key, place(key, true, &mut Vec::new())));
         }
+    }
+    // The bare rows of all of these, and of what they alone point to.
+    if bare_extents.is_some() {
+        let mut bare: Vec<(PlaceKey, Vec<u8>)> = Vec::new();
+        let mut known: HashSet<u64> = HashSet::new();
+        for ((target, width, view, _), _) in &rows {
+            let key = (*target, *width, *view);
+            if key.1 == 0 && key.2 == 0 {
+                known.insert(key.0);
+            }
+            // What data alone points to is read one level deep.
+            let row = if targets.binary_search(&key).is_ok() {
+                place((key.0, key.1, key.2, true), false, &mut pointees)
+            } else {
+                place((key.0, key.1, key.2, true), true, &mut Vec::new())
+            };
+            bare.push(((key.0, key.1, key.2, true), row));
+        }
+        pointees.sort_unstable();
+        pointees.dedup();
+        for pointee in std::mem::take(&mut pointees) {
+            if is_place(pointee) && !known.contains(&pointee) {
+                let key = (pointee, 0, 0, true);
+                bare.push((key, place(key, true, &mut Vec::new())));
+            }
+        }
+        let held = |row: &[u8]| -> Vec<u8> {
+            let (start, count) = (u32_at(row, 16) as usize, u32_at(row, 20) as usize);
+            pointers[start * 8..][..count * 8].to_vec()
+        };
+        let full: HashMap<PlaceKey, usize> = rows
+            .iter()
+            .enumerate()
+            .map(|(at, (key, _))| (*key, at))
+            .collect();
+        bare.retain(|((target, width, view, _), row)| {
+            full.get(&(*target, *width, *view, false)).is_none_or(|at| {
+                let full = &rows[*at].1;
+                // All but where the pointers lie and the mark itself.
+                full[8..16] != row[8..16]
+                    || full[24..28] != row[24..28]
+                    || full[32..] != row[32..]
+                    || held(full) != held(row)
+            })
+        });
+        // The pointers of the rows left out go too.
+        let end = rows
+            .iter()
+            .map(|(_, row)| u32_at(row, 16) as usize + u32_at(row, 20) as usize)
+            .max()
+            .unwrap_or(0);
+        let kept: Vec<Vec<u8>> = bare.iter().map(|(_, row)| held(row)).collect();
+        pointers.truncate(end * 8);
+        for ((_, row), held) in bare.iter_mut().zip(kept) {
+            row[16..20].copy_from_slice(&((pointers.len() / 8) as u32).to_le_bytes());
+            pointers.extend_from_slice(&held);
+        }
+        rows.append(&mut bare);
     }
     rows.sort_unstable_by_key(|row| row.0);
     let places = rows.into_iter().flat_map(|row| row.1).collect();
@@ -4836,6 +4972,7 @@ mod tests {
             irelative: Vec::new(),
             needed: Vec::new(),
             headerless_code: Vec::new(),
+            symbols: false,
             loader_executable_bytes: 0,
         };
         let mut row = vec![0_u8; FUNC_BYTES];
@@ -4917,6 +5054,7 @@ mod tests {
             irelative: Vec::new(),
             needed: Vec::new(),
             headerless_code: Vec::new(),
+            symbols: false,
             loader_executable_bytes: 0,
         };
         let file = directory.join(FILE_NAME);
