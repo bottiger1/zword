@@ -12595,7 +12595,14 @@ fn the_readable_view_names_stack_slots_as_variables() {
         ),
         (
             "home_parameter",
-            &[HOME, "home_10 = rdx;", "use(&home_10)", "+ home_10;"],
+            &[
+                HOME,
+                // An array only the callee writes may end where it starts.
+                "uint8_t pad_8[8];",
+                "home.home_10 = rdx;",
+                "use(&home.home_10)",
+                "+ home.home_10;",
+            ],
             false,
         ),
         // The end of the array is the address of the next slot.
@@ -12647,15 +12654,63 @@ fn the_readable_view_names_stack_slots_as_variables() {
         (
             "stack_argument",
             &[
-                "the 8-byte slot of a stack argument",
-                "use(&stack_38)",
-                "+ stack_30",
+                "*(uint64_t*)(rsp + 0x38) = ",
+                "use(rsp + 0x38)",
+                // `use` may be given the end of this one.
+                "+ *(uint64_t*)(rsp + 0x30)",
             ],
-            false,
+            true,
         ),
         (
             "unnamed",
             &["*(uint64_t*)(rsp + 0x18) = r8;", "use(rsp + 0x10)"],
+            true,
+        ),
+        // The object below the address is the parameter, spilled there.
+        (
+            "spill_end",
+            &[HOME, "home.home_8 = rcx;", "down(home.home_10)"],
+            false,
+        ),
+        (
+            "spill_end_shared",
+            &[
+                "home.home_8 = rcx;",
+                "use(&home.home_10)",
+                "down(&home.home_10)",
+            ],
+            false,
+        ),
+        // It is an argument of the caller, which the text does not name.
+        (
+            "argument_end",
+            &["*(uint64_t*)(rsp + 0x30) = rcx;", "down(rsp + 0x30)"],
+            true,
+        ),
+        // Below the return address, but for the index.
+        (
+            "home_index_below",
+            &["fill(rsp + 8, 8)", "rsp - 0x28 + rcx + 0x26"],
+            true,
+        ),
+        // The arguments of the tail call, not locals nothing reads.
+        (
+            "tail_argument",
+            &["*(uint64_t*)(rsp + 0x28) = rcx + 1;", "return five("],
+            true,
+        ),
+        (
+            "tail_through_table",
+            &["*(uint64_t*)(rsp + 0x28) = rdx + rdx;", "/* tail call */"],
+            true,
+        ),
+        (
+            "tail_two",
+            &[
+                "*(uint64_t*)(rsp + 0x40) = rcx;",
+                "*(uint64_t*)(rsp + 0x38) = 1;",
+                "return eight(",
+            ],
             true,
         ),
     ];
@@ -12683,6 +12738,15 @@ fn the_readable_view_names_stack_slots_as_variables() {
         ("variable_frame", &["= rsp - 0x18 - v1;"], true),
         // An object of any size may lie in the arguments of this convention.
         ("stack_argument", &["use(rsp + 8)"], true),
+        (
+            "tail_two",
+            &[
+                "*(uint64_t*)(rsp + 0x10) = rdi;",
+                "*(uint64_t*)(rsp + 8) = 1;",
+                "return eight(",
+            ],
+            true,
+        ),
     ];
     for (file, functions) in [("locals.dll", msvc), ("locals_gcc.so", gcc)] {
         let bytes = fs::read(

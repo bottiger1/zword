@@ -178,10 +178,12 @@ fn the_slots_above_the_return_address_are_told_apart() {
     assert!(facts.microsoft);
     assert_eq!(facts.lowest, -0x28);
     assert_eq!(facts.homed.iter().copied().collect::<Vec<_>>(), [8]);
+    assert_eq!(facts.saved.iter().copied().collect::<Vec<_>>(), [0x10]);
+    assert!(facts.only_saves(0x10) && !facts.only_saves(8));
     // 0x18 is the home slot of R8, not of R9.
     assert_eq!(
         facts.rewritten.iter().copied().collect::<Vec<_>>(),
-        [0x10, 0x18, 0x28]
+        [0x18, 0x28]
     );
     assert_eq!(
         facts.entry_reads.iter().copied().collect::<Vec<_>>(),
@@ -191,32 +193,75 @@ fn the_slots_above_the_return_address_are_told_apart() {
     assert_eq!(facts.addresses.iter().copied().collect::<Vec<_>>(), [0x20]);
 }
 
-/// A callee is handed a slot: one written before the call holds the
-/// function's value, one written after its address is made but read before
-/// that holds the caller's, and one not wholly written may.
+/// A callee handed the address of a slot may write it: what the function
+/// reads there after the call is not the caller's. A read before the call
+/// is, also where the address is made first.
 #[test]
-fn a_slot_handed_to_a_callee_may_hold_what_the_caller_left() {
-    let slots = |code: &[&[u8]]| {
+fn a_slot_a_callee_may_write_is_not_read_at_entry() {
+    let reads = |code: &[&[u8]]| {
         let facts = stack_facts(&graph(code)).unwrap();
-        (
-            facts.entry_reads.into_iter().collect::<Vec<_>>(),
-            facts.entry_escapes.into_iter().collect::<Vec<_>>(),
-        )
+        facts.entry_reads.into_iter().collect::<Vec<_>>()
     };
     let lea: &[u8] = &[0x48, 0x8d, 0x4c, 0x24, 0x30]; // lea rcx, [rsp + 0x30]
     let load: &[u8] = &[0x48, 0x8b, 0x44, 0x24, 0x30]; // mov rax, [rsp + 0x30]
     let store: &[u8] = &[0x48, 0x89, 0x44, 0x24, 0x30]; // mov [rsp + 0x30], rax
-    let half: &[u8] = &[0x89, 0x44, 0x24, 0x30]; // mov [rsp + 0x30], eax
-    let call: &[u8] = &[0xe8, 0, 0, 0, 0];
-    let ret: &[u8] = &[0xc3];
-    assert_eq!(
-        slots(&[lea, load, store, call, ret]),
-        (vec![0x30], Vec::new())
-    );
-    assert_eq!(
-        slots(&[store, lea, call, load, ret]),
-        (Vec::new(), Vec::new())
-    );
-    assert_eq!(slots(&[half, lea, call, load, ret]), (vec![], vec![0x30]));
-    assert_eq!(slots(&[lea, call, load, ret]), (vec![], vec![0x30]));
+    assert_eq!(reads(&[lea, load, store, CALL, RET]), [0x30]);
+    assert!(reads(&[store, lea, CALL, load, RET]).is_empty());
+    assert!(reads(&[lea, CALL, load, RET]).is_empty());
+}
+
+/// A jump out of the function hands its stack arguments on, not the home
+/// space, which the target owns; a return hands nothing on.
+#[test]
+fn the_stack_arguments_of_a_tail_call_are_handed_on() {
+    let home: &[u8] = &[0x48, 0x89, 0x44, 0x24, 0x18]; // mov [rsp + 0x18], rax
+    let fifth: &[u8] = &[0x48, 0x89, 0x44, 0x24, 0x28]; // mov [rsp + 0x28], rax
+    let sixth: &[u8] = &[0x0f, 0x11, 0x44, 0x24, 0x30]; // movups [rsp + 0x30], xmm0
+    let handed = |format: &str, jump: Option<&str>| {
+        let last: &[u8] = match jump {
+            Some("branch") => &[0xe9, 0, 0x10, 0, 0],
+            Some(_) => &[0xff, 0xe0],
+            None => RET,
+        };
+        let mut graph = graph(&[home, fifth, sixth, last]);
+        graph.format = format.to_owned();
+        if let Some(flow) = jump {
+            graph.blocks[0].instructions[3].flow = flow.to_owned();
+        }
+        let facts = stack_facts(&graph).unwrap();
+        assert_eq!(
+            facts.rewritten.into_iter().collect::<Vec<_>>(),
+            [0x18, 0x28, 0x30, 0x38]
+        );
+        facts.handed.into_iter().collect::<Vec<_>>()
+    };
+    for flow in ["branch", "indirect_branch"] {
+        assert_eq!(handed("pe", Some(flow)), [0x28, 0x30, 0x38]);
+        // System V has no home space.
+        assert_eq!(handed("elf", Some(flow)), [0x18, 0x28, 0x30, 0x38]);
+    }
+    assert!(handed("pe", None).is_empty());
+    // RDI and RCX are argument registers there, stored for the target.
+    for store in [
+        &[0x48, 0x89, 0x7c, 0x24, 0x08][..],
+        &[0x48, 0x89, 0x4c, 0x24, 0x08],
+    ] {
+        let mut graph = graph(&[store, &[0xe9, 0, 0x10, 0, 0]]);
+        graph.format = "elf".to_owned();
+        graph.blocks[0].instructions[1].flow = "branch".to_owned();
+        let facts = stack_facts(&graph).unwrap();
+        assert_eq!(facts.handed.into_iter().collect::<Vec<_>>(), [8]);
+    }
+}
+
+/// RBX is a saved register until the function changes it, and a slot that
+/// holds one of its values too has an object.
+#[test]
+fn a_changed_register_is_no_save() {
+    let save: &[u8] = &[0x48, 0x89, 0x5c, 0x24, 0x10]; // mov [rsp + 0x10], rbx
+    let change: &[u8] = &[0x48, 0x8b, 0xd9]; // mov rbx, rcx
+    let only = |code: &[&[u8]]| stack_facts(&graph(code)).unwrap().only_saves(0x10);
+    assert!(only(&[save, change, RET]));
+    assert!(!only(&[change, save, RET]));
+    assert!(!only(&[save, change, save, RET]));
 }

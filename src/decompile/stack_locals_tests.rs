@@ -41,18 +41,18 @@ fn unchanged(text: &str, facts: &StackFacts) {
 fn a_home_slot_a_callee_is_handed_is_declared_whole() {
     let text = readable(
         "uint64_t f(uint64_t rcx) {\n\
-         \x20   *(uint32_t*)(rsp + 0x10) = 7;\n\
-         \x20   g(rsp + 0x10);\n\
-         \x20   return *(uint32_t*)(rsp + 0x10) + *(uint32_t*)(rsp + 0x14);\n\
+         \x20   *(uint32_t*)(rsp + 8) = 7;\n\
+         \x20   g(rsp + 8);\n\
+         \x20   return *(uint32_t*)(rsp + 8) + *(uint32_t*)(rsp + 0xc);\n\
          }",
-        &windows(&[0x10], &[0x10]),
+        &windows(&[8], &[8]),
     );
     assert!(text.starts_with("// assumes: each 8-byte slot of the home space"));
     for line in [
-        "    uint32_t home_10[2];\n",
-        "    home_10[0] = 7;\n",
-        "    g(home_10);\n",
-        "    return home_10[0] + home_10[1];\n",
+        "    uint32_t home_8[2];\n",
+        "    home_8[0] = 7;\n",
+        "    g(home_8);\n",
+        "    return home_8[0] + home_8[1];\n",
     ] {
         assert!(text.contains(line), "{text}");
     }
@@ -109,29 +109,115 @@ fn slots_of_unnamed_arguments_keep_their_addresses() {
     );
 }
 
+/// `f = a; down(&e + 1); use(&f)`: the address of a stack argument is the
+/// end of the argument below it, which the caller filled whether or not the
+/// text names it.
 #[test]
-fn a_stack_argument_the_function_writes_is_its_parameter() {
-    let facts = windows(&[0x28], &[0x28]);
-    let body = "\x20   *(uint64_t*)(rsp + 0x28) = *(uint64_t*)(rsp + 0x28) + 1;\n\
-         \x20   return g(rsp + 0x28);\n\
+fn a_stack_argument_whose_address_is_used_keeps_it() {
+    let body = "\x20   *(uint64_t*)(rsp + 0x30) = rcx;\n\
+         \x20   v1 = down(rsp + 0x30);\n\
+         \x20   return use(rsp + 0x30) + v1;\n\
          }";
-    let text = readable(&format!("uint64_t f(uint64_t stack_28) {{\n{body}"), &facts);
+    let facts = windows(&[0x30], &[0x30]);
+    unchanged(&format!("uint64_t f(uint64_t rcx) {{\n{body}"), &facts);
+    unchanged(
+        &format!("uint64_t f(uint64_t rcx, uint64_t stack_30) {{\n{body}"),
+        &facts,
+    );
+    // The callee may write the argument below by the same address.
+    unchanged(
+        "uint64_t f(uint64_t rcx, uint64_t stack_28) {\n\
+         \x20   down(rsp + 0x30);\n\
+         \x20   return *(uint64_t*)(rsp + 0x28);\n\
+         }",
+        &windows(&[0x30], &[]),
+    );
+}
+
+/// `down(&a + 1)`: the header says that the spill of `a` is left out, so the
+/// callee walks down into bytes no variable holds.
+#[test]
+fn the_end_of_a_slot_the_text_does_not_show_keeps_its_address() {
+    let body = "uint64_t f(uint64_t rcx) {\n\
+         \x20   uint64_t v1 = down(rsp + 0x10);\n\
+         \x20   return v1 + rcx;\n\
+         }";
+    let mut facts = windows(&[0x10], &[]);
+    facts.homed = BTreeSet::from([8]);
+    unchanged(
+        &format!("// assumes: spills of rcx to the home space not shown\n{body}"),
+        &facts,
+    );
+    // Nor where no line says so, or where the slot has a value of its own.
+    unchanged(body, &facts);
+    facts.homed.clear();
+    facts.rewritten = BTreeSet::from([8, 0x10]);
+    unchanged(
+        &body.replace(") {\n", ") {\n    *(uint64_t*)(rsp + 0x10) = 5;\n"),
+        &facts,
+    );
+}
+
+/// The object below may be one only the callee writes; a slot that holds a
+/// saved register is no object.
+#[test]
+fn an_unused_slot_below_is_part_of_the_structure() {
+    let source = "uint64_t f(uint64_t rcx) {\n\
+         \x20   *(uint64_t*)(rsp + 0x10) = rcx;\n\
+         \x20   return g(rsp + 0x10);\n\
+         }";
+    let text = readable(source, &windows(&[0x10], &[0x10]));
+    for line in [
+        "struct home_f {\n    uint8_t pad_8[8];\n    uint64_t home_10;\n};\n",
+        "    home.home_10 = rcx;\n",
+        "    return g(&home.home_10);\n",
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
+    let mut facts = windows(&[0x10], &[0x10]);
+    facts.saved = BTreeSet::from([8]);
+    let text = readable(source, &facts);
     assert!(
-        text.contains("    stack_28 = stack_28 + 1;\n    return g(&stack_28);\n"),
+        text.contains("    home_10 = rcx;\n    return g(&home_10);\n"),
         "{text}"
     );
-    // No parameter carries what the slot holds at entry.
-    let mut facts = facts;
-    facts.entry_reads = BTreeSet::from([0x28]);
-    unchanged(&format!("uint64_t f() {{\n{body}"), &facts);
-    facts.entry_reads.clear();
-    facts.entry_escapes = BTreeSet::from([0x28]);
-    unchanged(&format!("uint64_t f() {{\n{body}"), &facts);
-    // One narrower than its slot does not hold all a callee may read.
-    unchanged(
-        &format!("uint64_t f(uint32_t stack_28) {{\n{body}"),
-        &windows(&[0x28], &[0x28]),
+}
+
+/// `return five(a, b, c, d, a + 1);`: the store is the fifth argument of the
+/// call, not a local.
+#[test]
+fn a_stack_argument_of_a_tail_call_keeps_its_address() {
+    let source = "/*?*/ auto f(uint64_t rcx) {\n\
+         \x20   *(uint64_t*)(rsp + 0x28) = rcx + 1;\n\
+         \x20   return five(?); /* tail call */\n\
+         }";
+    let mut facts = windows(&[], &[0x28]);
+    facts.handed = BTreeSet::from([0x28]);
+    unchanged(source, &facts);
+    unchanged(&source.replace("rcx)", "rcx, uint64_t stack_28)"), &facts);
+    // Where it stays in the function it is a local.
+    facts.handed.clear();
+    assert!(readable(source, &facts).contains("    stack_28 = rcx + 1;\n"));
+}
+
+/// `t[i - 10]` of an array in a home slot: the address without the index
+/// lies in the frame.
+#[test]
+fn an_index_from_below_an_array_in_the_home_space_keeps_its_address() {
+    let source = "uint64_t f(uint64_t rcx) {\n\
+         \x20   *(uint64_t*)(rsp - 8) = rdi;\n\
+         \x20   fill(rsp + 8, 8);\n\
+         \x20   return *(uint8_t*)(rsp - 0x28 + rcx + 0x26);\n\
+         }";
+    unchanged(source, &windows(&[8], &[]));
+    // An index from the start of a frame array is one into that array.
+    let text = readable(
+        &source
+            .replace("fill(rsp + 8, 8)", "fill(rsp + 8, rsp - 0x20)")
+            .replace("+ 0x26", "+ 8"),
+        &windows(&[8, -0x20], &[]),
     );
+    assert!(text.contains("fill(home_8, &frame.obj_20)"), "{text}");
 }
 
 /// Bytes used at two types are one variable, read through casts.

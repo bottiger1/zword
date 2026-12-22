@@ -18,6 +18,8 @@ void fill(void *, u32);
 u64 sum(const u32 *, const u32 *);
 u64 down(const u32 *end);
 u64 other(u64);
+u64 five(u64, u64, u64, u64, u64);
+u64 eight(u64, u64, u64, u64, u64, u64, u64, u64);
 
 /* A local of 4 bytes whose address goes to a callee: MSVC puts it in a home
  * slot. */
@@ -100,6 +102,43 @@ EXPORT u64 stack_argument(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 g, u64 h
     g += e;
     h = use(&g) + h;
     return other(a + b + c + d) + e + f + g + h;
+}
+
+/* The end of a parameter spilled to its home slot, from which the callee reads
+ * down. */
+EXPORT u64 spill_end(u64 a) {
+    return down((const u32 *)(&a + 1)) + a;
+}
+
+/* The same address is the slot of another parameter. */
+EXPORT u64 spill_end_shared(u64 a, u64 b) {
+    use(&b);
+    return down((const u32 *)(&a + 1)) + b;
+}
+
+/* The end of a stack argument the function does not name otherwise. */
+EXPORT u64 argument_end(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) {
+    f = a;
+    return down((const u32 *)(&e + 1)) + use(&f);
+}
+
+/* An element counted from past the array: the address without the index lies
+ * below the return address. */
+EXPORT u64 home_index_below(u64 a, u64 b) {
+    unsigned char bytes[8];
+    fill(bytes, sizeof bytes);
+    return bytes[a - 10] + b;
+}
+
+/* Tail calls whose stack arguments are stored in this function's own. */
+EXPORT u64 tail_argument(u64 a, u64 b, u64 c, u64 d, u64 e) {
+    return five(a, b, c, d, a + 1);
+}
+EXPORT u64 tail_through_table(u64 **a, u64 b, u64 c, u64 d, u64 e) {
+    return ((u64(*)(u64 **, u64, u64, u64, u64))(*a)[2])(a, b, c, d, b * 2);
+}
+EXPORT u64 tail_two(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 g, u64 h) {
+    return eight(a, b, c, d, e, f, 1, a);
 }
 
 #ifdef _MSC_VER

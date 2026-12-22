@@ -16,15 +16,17 @@
 //!   says so ([`HOME`]) where the address of one is used. Such a slot is
 //!   declared 8 bytes wide, whatever part of it the function names. A
 //!   slot whose address is used and the one below it, whose end that may be,
-//!   are members of one structure. A slot whose value at entry may be read
-//!   keeps its address, and so do the slots from which a variable argument
-//!   list may start.
+//!   are members of one structure, unless the one below only saves a register
+//!   ([`StackFacts::saved`]). Where the function uses the slot below in a way
+//!   the text does not show (a spill the header names), both keep their
+//!   addresses. So does a slot whose value at entry may be read, and
+//!   the slots from which a variable argument list may start.
 //! - `stack_<hex>`: a stack argument the declaration lists, or a slot of one
-//!   the function writes before it reads it. Where the address of one is used
-//!   it takes a Windows image and a store of the function to the slot, as a
-//!   list of variable arguments may lie there otherwise ([`ARGUMENT`]).
-//!   The parameter, or the function's own stores before a call, must fill
-//!   the slot: the callee may read what the caller left there.
+//!   the function writes before it reads it. One whose address is used keeps
+//!   it, as the address may be the end of the argument below, which the
+//!   caller filled; so does that argument. One the function stores in before
+//!   a tail call keeps its address too: the store is an argument of that
+//!   call ([`StackFacts::handed`]).
 //!
 //! A variable has the type of the slot's accesses when they agree. Bytes
 //! used at several types are one variable of the widest access's type, and
@@ -44,10 +46,6 @@ use crate::classes::fields::{canonical, spelling_bytes};
 /// The `// assumes:` clause of home slots whose address is used.
 pub(super) const HOME: &str = "each 8-byte slot of the home space (rsp + 8 to rsp + 0x27) taken \
      as an object of its own, as MSVC lays it out";
-
-/// The same of the slots of stack arguments.
-const ARGUMENT: &str = "the 8-byte slot of a stack argument taken as an object of its own, as MSVC \
-     lays it out";
 
 /// The end of the home space.
 const HOME_END: i64 = 0x28;
@@ -285,7 +283,7 @@ fn address_taken(before: &str) -> bool {
 /// Whether the address between `start` and `end` is used only as it is: a
 /// call argument, an assigned or returned value or a choice of `?:`, through
 /// casts and parentheses. Any other use may step it.
-fn whole_value(line: &str, start: usize, end: usize) -> bool {
+pub(super) fn whole_value(line: &str, start: usize, end: usize) -> bool {
     let (mut start, mut end) = (start, end);
     loop {
         if call_argument(line, start, end) {
@@ -471,9 +469,6 @@ fn parameter(line: &str, name: &str) -> Option<(String, i64)> {
     (bytes <= 8).then(|| (spelling.to_owned(), bytes))
 }
 
-/// A variable, its name, and its declaration when it is no parameter.
-type Declared = (Storage, String, Option<(String, String)>);
-
 /// The home slots whose store of their own register the header says is left
 /// out: a variable for one the text still reads would have no value.
 fn unshown_spills(lines: &[String]) -> BTreeSet<i64> {
@@ -497,33 +492,6 @@ fn unshown_spills(lines: &[String]) -> BTreeSet<i64> {
             Some(8 * at as i64 + 8)
         })
         .collect()
-}
-
-/// The object of the stack argument slot at `at`, whose address is used.
-fn argument(
-    lines: &[String],
-    declaration: usize,
-    at: i64,
-    accesses: &[(i64, String, i64)],
-    facts: &StackFacts,
-) -> Option<Declared> {
-    let header = &lines[declaration];
-    let name = format!("stack_{at:x}");
-    let mut variable = Storage::slot(accesses, at);
-    if !names(std::slice::from_ref(header), &name) {
-        let local = variable.local(&name);
-        let unread = !facts.read_at_entry(at) && !facts.entry_escapes.contains(&at);
-        return unread.then_some((variable, name, Some(local)));
-    }
-    let (spelling, bytes) = parameter(header, &name)?;
-    // A callee may read past a parameter narrower than its slot, whose other
-    // bytes no variable has.
-    if bytes != 8 || names(&lines[declaration + 1..], &name) {
-        return None;
-    }
-    variable.spelling = spelling;
-    variable.elements = None;
-    Some((variable, name, None))
 }
 
 /// The bytes above the return address: home slots as locals and stack
@@ -602,10 +570,21 @@ pub(super) fn caller(
         || (8..HOME_END)
             .step_by(8)
             .any(|at| names(std::slice::from_ref(header), &format!("stack_{at:x}")));
+    // The address of a slot may be the end of the object in the slot below
+    // it, from which a callee walks down. Which slots exist is what the
+    // instructions say, not the text: a spill may be left out of it, and the
+    // caller filled every stack argument.
+    let joined = |left: i64| left >= 8 && escaped.contains(&(left + 8)) && !facts.only_saves(left);
     let slots: BTreeSet<i64> = above
         .iter()
         .map(|occurrence| slot(occurrence.offset))
         .chain(escaped.iter().copied())
+        .chain(
+            escaped
+                .iter()
+                .map(|&at| at - 8)
+                .filter(|&left| joined(left)),
+        )
         .collect();
     let of = |at: i64| -> Vec<&Occurrence> {
         above
@@ -615,14 +594,19 @@ pub(super) fn caller(
             .collect()
     };
     let unshown = unshown_spills(lines);
-    let usable = |at: i64| at < open && !(at < home_end && (sysv || unshown.contains(&at)));
-    // The address of a slot may be the end of the object in the slot below
-    // it, from which a callee walks down. A stack argument that is only read
-    // is a parameter, no object of which goes anywhere.
-    let joined = |left: i64| {
-        escaped.contains(&(left + 8))
-            && (left + 8 < home_end || escaped.contains(&left) || facts.rewritten.contains(&left))
+    // A home slot the function uses in a way the text does not show has no
+    // value there.
+    let hidden = |at: i64| {
+        let uses = of(at);
+        unshown.contains(&at)
+            || facts.uses(at) && uses.is_empty()
+            || facts.stores(at)
+                && !uses.iter().any(|occurrence| {
+                    matches!(occurrence.kind, Kind::Access { .. }) && is_stored(lines, occurrence)
+                })
     };
+    let usable =
+        |at: i64| at < open && !facts.handed_on(at) && !(at < home_end && (sysv || hidden(at)));
     let mut runs: Vec<Vec<i64>> = Vec::new();
     for &at in &slots {
         match runs.last_mut() {
@@ -638,23 +622,6 @@ pub(super) fn caller(
         if run.iter().any(|&at| !usable(at)) {
             continue;
         }
-        if let [at] = run[..]
-            && at >= home_end
-        {
-            let uses = of(at);
-            let Some(accesses) = typed(&uses) else {
-                return Edits::default();
-            };
-            if let Some((variable, name, copied)) =
-                argument(lines, declaration, at, &accesses, facts)
-                && !uses.is_empty()
-            {
-                edits.clauses.insert(ARGUMENT);
-                edits.locals.extend(copied);
-                paths.push((variable, name, uses));
-            }
-            continue;
-        }
         if run
             .iter()
             .any(|&at| at >= home_end || facts.read_at_entry(at))
@@ -668,7 +635,12 @@ pub(super) fn caller(
                 return Edits::default();
             };
             let variable = Storage::slot(&accesses, at);
-            let name = format!("home_{at:x}");
+            let prefix = if uses.is_empty() && !escaped.contains(&at) {
+                "pad"
+            } else {
+                "home"
+            };
+            let name = format!("{prefix}_{at:x}");
             let path = if run.len() > 1 {
                 format!("home.{name}")
             } else {

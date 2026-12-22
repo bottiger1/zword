@@ -25,8 +25,13 @@ struct State {
     /// The 8-byte slots of those bytes no register had the address of on any
     /// path to here, one bit each.
     unaddressed: u64,
+    /// The 8-byte slots of those bytes the function stored in on some path
+    /// to here, one bit each.
+    stored: u64,
     /// Which of [`ARGUMENTS`] still hold what the caller left in them.
     own: [bool; 4],
+    /// Which of [`PRESERVED`] do, one bit each.
+    preserved: u8,
 }
 
 /// Bytes above the entry stack pointer whose writes are followed.
@@ -35,6 +40,18 @@ const TRACKED: usize = 0x200;
 /// The integer argument registers of the Microsoft x64 convention; the home
 /// slot of the one at index `i` is at `8 * i + 8`.
 const ARGUMENTS: [Register; 4] = [Register::RCX, Register::RDX, Register::R8, Register::R9];
+
+/// The registers a Microsoft x64 function leaves to its caller as they were.
+const PRESERVED: [Register; 8] = [
+    Register::RBX,
+    Register::RBP,
+    Register::RSI,
+    Register::RDI,
+    Register::R12,
+    Register::R13,
+    Register::R14,
+    Register::R15,
+];
 
 /// What a function's graph says about its stack.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -49,24 +66,55 @@ pub struct StackFacts {
     /// written every byte read or called anything with the slot's address
     /// at hand: their value may be the caller's.
     pub entry_reads: BTreeSet<i64>,
-    /// The slots whose address a callee may have on some path before the
-    /// function has written all 8 bytes: it may read what the caller left.
-    pub entry_escapes: BTreeSet<i64>,
     /// The stack addresses (never 0) some register other than RSP, RBP and
     /// R11, which hold frame bases, takes.
     pub addresses: BTreeSet<i64>,
     /// The home slots the function stores their own argument register in.
     pub homed: BTreeSet<i64>,
+    /// The home slots it stores a register in that its caller must get back,
+    /// as the caller left it: a value the program has no name for.
+    pub saved: BTreeSet<i64>,
     /// The slots above the return address it stores anything else in: a
     /// parameter or a local, never an unnamed argument, which a program has
     /// no name to write by.
     pub rewritten: BTreeSet<i64>,
+    /// The slots it may have stored in when it jumps out of its graph: they
+    /// are the arguments of a tail call then, which the target reads. The
+    /// home space is the target's own.
+    pub handed: BTreeSet<i64>,
 }
 
 impl StackFacts {
     /// Whether what the slot at `offset` holds at entry may be read.
     pub fn read_at_entry(&self, offset: i64) -> bool {
         offset + 8 > TRACKED as i64 || self.entry_reads.contains(&offset)
+    }
+
+    /// Whether a tail call may take the slot at `offset`, which the function
+    /// stored in, as an argument.
+    pub fn handed_on(&self, offset: i64) -> bool {
+        self.handed.contains(&offset)
+            || offset + 8 > TRACKED as i64 && self.rewritten.contains(&offset)
+    }
+
+    /// Whether the function reads or writes the slot at `offset`.
+    pub fn uses(&self, offset: i64) -> bool {
+        self.entry_reads.contains(&offset) || self.stores(offset)
+    }
+
+    /// Whether the function stores in the slot at `offset`.
+    pub fn stores(&self, offset: i64) -> bool {
+        [&self.homed, &self.saved, &self.rewritten]
+            .iter()
+            .any(|slots| slots.contains(&offset))
+    }
+
+    /// Whether the slot at `offset` holds a saved register and nothing else,
+    /// so that no object of the program lies there.
+    pub fn only_saves(&self, offset: i64) -> bool {
+        self.saved.contains(&offset)
+            && !self.homed.contains(&offset)
+            && !self.rewritten.contains(&offset)
     }
 }
 
@@ -106,7 +154,9 @@ impl State {
             registers,
             written,
             unaddressed,
+            stored: self.stored | other.stored,
             own,
+            preserved: self.preserved & other.preserved,
         }
     }
 
@@ -175,7 +225,9 @@ fn walk(graph: &FunctionGraph, mut facts: Option<&mut StackFacts>) -> Option<i64
         registers: [None; 16],
         written: [0; TRACKED / 64],
         unaddressed: u64::MAX,
+        stored: 0,
         own: [facts.is_some(); 4],
+        preserved: if facts.is_some() { u8::MAX } else { 0 },
     };
     let limit = if facts.is_some() { 256 } else { 32 };
     start_state.set(Register::RSP, Some(0));
@@ -229,7 +281,33 @@ fn walk(graph: &FunctionGraph, mut facts: Option<&mut StackFacts>) -> Option<i64
             lowest = lowest.min(state.rsp()?);
             decoded.push(instruction);
         }
-        for &next in successors.get(&start).copied().unwrap_or(&[]) {
+        let targets = successors.get(&start).copied().unwrap_or(&[]);
+        if let Some(facts) = facts.as_deref_mut()
+            && records.last().is_some_and(|last| {
+                matches!(
+                    last.flow.as_str(),
+                    "branch" | "conditional_branch" | "indirect_branch"
+                ) && (targets.is_empty()
+                    || targets
+                        .iter()
+                        .chain(&last.successors)
+                        .any(|target| !blocks.contains_key(target)))
+            })
+        {
+            // Code that is not in the graph has the home space too where the
+            // frame is still there.
+            let first = if facts.microsoft && state.rsp()? == 0 {
+                5
+            } else {
+                1
+            };
+            facts.handed.extend(
+                (first..64)
+                    .filter(|at| state.stored >> at & 1 != 0)
+                    .map(|at| 8 * at),
+            );
+        }
+        for &next in targets {
             if !blocks.contains_key(&next) {
                 // A tail jump or a target outside the graph.
                 continue;
@@ -296,20 +374,44 @@ fn follow_memory(
     }
     for memory in used.used_memory() {
         if let Some((offset, bytes)) = place(state, memory)
-            && matches!(memory.access(), OpAccess::Write | OpAccess::ReadWrite)
+            && matches!(
+                memory.access(),
+                OpAccess::Write
+                    | OpAccess::ReadWrite
+                    | OpAccess::CondWrite
+                    | OpAccess::ReadCondWrite
+            )
         {
-            let own = ARGUMENTS.iter().enumerate().any(|(at, &register)| {
-                offset == 8 * at as i64 + 8
-                    && state.own[at]
-                    && instruction.op1_kind() == OpKind::Register
-                    && instruction.op1_register().full_register() == register
-            });
-            if own && instruction.code() == Code::Mov_rm64_r64 {
+            let own = facts.microsoft
+                && ARGUMENTS.iter().enumerate().any(|(at, &register)| {
+                    offset == 8 * at as i64 + 8
+                        && state.own[at]
+                        && instruction.op1_kind() == OpKind::Register
+                        && instruction.op1_register().full_register() == register
+                });
+            let whole = instruction.code() == Code::Mov_rm64_r64;
+            let saves = facts.microsoft
+                && whole
+                && (8..0x28).contains(&offset)
+                && offset % 8 == 0
+                && PRESERVED.iter().enumerate().any(|(at, &register)| {
+                    state.preserved >> at & 1 != 0 && instruction.op1_register() == register
+                });
+            if own && whole {
                 facts.homed.insert(offset);
-            } else if !own && offset >= 8 {
-                facts.rewritten.insert(offset & !7);
+            } else if saves {
+                facts.saved.insert(offset);
+            } else if !own {
+                for at in (offset.max(8) / 8)..=((offset + bytes.max(1) - 1).div_euclid(8)) {
+                    facts.rewritten.insert(8 * at);
+                    if at < 64 {
+                        state.stored |= 1 << at;
+                    }
+                }
             }
-            state.mark(offset, bytes);
+            if matches!(memory.access(), OpAccess::Write | OpAccess::ReadWrite) {
+                state.mark(offset, bytes);
+            }
         }
     }
     let taken = plain_lea(instruction)
@@ -324,19 +426,23 @@ fn follow_memory(
     if called {
         for at in (8..TRACKED as i64).step_by(8) {
             if state.unaddressed >> (at / 8) & 1 == 0 {
-                if !state.marked(at, 8) {
-                    facts.entry_escapes.insert(at);
-                }
                 state.mark(at, 8);
             }
         }
     }
-    for (at, &argument) in ARGUMENTS.iter().enumerate() {
-        let changed = used.used_registers().iter().any(|used| {
-            used.register().full_register() == argument
+    let changed = |register: Register| {
+        used.used_registers().iter().any(|used| {
+            used.register().full_register() == register
                 && !matches!(used.access(), OpAccess::Read | OpAccess::CondRead)
-        });
-        state.own[at] &= !called && !changed;
+        })
+    };
+    for (at, &argument) in ARGUMENTS.iter().enumerate() {
+        state.own[at] &= !called && !changed(argument);
+    }
+    for (at, &register) in PRESERVED.iter().enumerate() {
+        if changed(register) {
+            state.preserved &= !(1 << at);
+        }
     }
 }
 

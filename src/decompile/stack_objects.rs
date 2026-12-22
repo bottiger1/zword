@@ -544,7 +544,39 @@ pub fn apply(
         .iter()
         .filter(|occurrence| matches!(occurrence.kind, Kind::Register { .. }))
         .collect();
+    // An array in the home space may be indexed from below the return address
+    // (`t[i - 10]`), which looks like an index into the frame.
+    let home = 8..0x28;
+    let home_object = facts.microsoft
+        && (facts.addresses.iter().any(|at| home.contains(at))
+            || all.iter().any(|occurrence| {
+                matches!(occurrence.kind, Kind::Address { .. }) && home.contains(&occurrence.offset)
+            }));
+    let whole = |occurrence: &Occurrence| {
+        stack_locals::whole_value(
+            &lines[occurrence.line],
+            occurrence.span.start,
+            occurrence.span.end,
+        )
+    };
+    // An index from where another address says that an object starts is one
+    // into that object.
+    let starts = |at: i64| {
+        facts.addresses.contains(&at)
+            || all.iter().any(|occurrence| {
+                matches!(occurrence.kind, Kind::Address { .. })
+                    && occurrence.offset == at
+                    && whole(occurrence)
+            })
+    };
+    let indexed = |occurrence: &Occurrence| match occurrence.kind {
+        Kind::Address { reach, .. } => {
+            occurrence.offset < 0 && !whole(occurrence) && !starts(reach)
+        }
+        _ => false,
+    };
     if across
+        || home_object && all.iter().any(indexed)
         || register_written(lines, &registers)
         || !registers.is_empty() && all.iter().any(above)
     {
