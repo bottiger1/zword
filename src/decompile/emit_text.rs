@@ -1195,6 +1195,16 @@ impl Printer<'_> {
             // The value just put into the variable, printed in its place.
             self.note_other_read(var);
             self.substitute = None;
+            let (Returned::Operand(_, source) | Returned::Operation(_, source)) = returned;
+            let operation = matches!(returned, Returned::Operation(..));
+            if (operation || (self.is_inline(source) && !self.pointer_expression(source)))
+                && self.prints_pointer(source)
+            {
+                // The reader takes the variable as an integer, and its
+                // offsets are bytes: `(uint64_t)p + 8` for a value that
+                // prints as a pointer.
+                self.cast(line, source, "uint64_t");
+            }
             match returned {
                 // A name or a constant needs no brackets.
                 Returned::Operand(_, source) if !self.is_inline(source) => {

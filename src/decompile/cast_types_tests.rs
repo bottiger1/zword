@@ -260,3 +260,49 @@ fn a_difference_of_byte_pointers_returned_is_the_pointer_difference() {
     assert!(before.contains("(uint64_t)rcx - (uint64_t)rdx"), "{before}");
     has(&after, "return rcx - rdx;");
 }
+
+#[test]
+fn a_pointer_returned_through_in_place_of_a_variable_is_stepped_in_bytes() {
+    // 1000: test r8b, 1; 1004: je 100c; 1006: mov rax, [rcx+0x10];
+    // 100a: jmp 1010; 100c: mov rax, [rdx+0x10]; 1010: and r8d, 3;
+    // 1014: mov eax, [rax+r8*4]; 1018: ret. Each path returns the element
+    // 0, 4, 8 or 12 bytes behind the pointer it loaded.
+    let mut graph = block(&[
+        &[0x41, 0xf6, 0xc0, 0x01],
+        &[0x74, 0x06],
+        &[0x48, 0x8b, 0x41, 0x10],
+        &[0xeb, 0x04],
+        &[0x48, 0x8b, 0x42, 0x10],
+        &[0x41, 0x83, 0xe0, 0x03],
+        &[0x42, 0x8b, 0x04, 0x80],
+        RET,
+    ]);
+    let mut code = std::mem::take(&mut graph.blocks[0].instructions);
+    code[1].flow = "conditional_branch".to_owned();
+    code[1].successors = vec![ENTRY + 0xc, ENTRY + 6];
+    code[3].flow = "branch".to_owned();
+    code[3].successors = vec![ENTRY + 0x10];
+    let exit = code.split_off(5);
+    let other = code.split_off(4);
+    let one = code.split_off(2);
+    graph.blocks = [
+        (code, vec![ENTRY + 0xc, ENTRY + 6]),
+        (one, vec![ENTRY + 0x10]),
+        (other, vec![ENTRY + 0x10]),
+        (exit, Vec::new()),
+    ]
+    .into_iter()
+    .map(|(instructions, successors)| Block {
+        start: instructions[0].address,
+        instructions,
+        successors,
+    })
+    .collect();
+    let text = run_with(&graph, profile::current()).decompilation.text();
+    println!("{text}");
+    for base in ["rcx", "rdx"] {
+        // `(uint32_t *)p + i * 4` would step 16 bytes at a time.
+        let pointer = format!("(*(uint32_t **)({base} + 2 /* 0x10 bytes */)) + ");
+        assert!(text.contains(&format!("(uint64_t){pointer}")), "{text}");
+    }
+}

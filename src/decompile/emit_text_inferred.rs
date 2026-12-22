@@ -995,6 +995,20 @@ impl Printer<'_> {
                 .is_some_and(|(base, _)| self.typed_pointer(base).is_some())
     }
 
+    /// Whether the operation of `id`, printed in place, is a pointer in C:
+    /// a load of one, a step of one, or the address of a named slot.
+    pub(super) fn prints_pointer(&self, id: ValueId) -> bool {
+        self.inferred()
+            && (self.decls.pointer_loads.contains_key(&id)
+                || self.pointer_field_load(id).is_some()
+                || self.pointer_step_of(id)
+                || self.decls.taken_slot(id).is_some()
+                || matches!(
+                    self.named_slot_load(id),
+                    Some(Decl::Pointer(_) | Decl::Struct(_) | Decl::String)
+                ))
+    }
+
     /// An access of `bits` at `address` through a typed pointer: `*p` at
     /// the pointer, `p[k]` at a step of whole elements, `p[x]` at a byte
     /// pointer plus an integer. False when the address is no such pointer.
