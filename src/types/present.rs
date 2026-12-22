@@ -1357,6 +1357,7 @@ pub(crate) fn apply(
             results.join(", ")
         ));
     }
+    clauses.extend(context.register_clause(&edits));
     for callee in context.unseen_folds.borrow().iter() {
         clauses.push(format!(
             "the callee at 0x{callee:x} is the function its PDB names \
@@ -4975,6 +4976,45 @@ impl Context<'_> {
             }
             _ => None,
         }
+    }
+
+    /// The clause that says which `float` or `double` parameter each XMM
+    /// register or stack slot holds that `edits` show as itself beside a
+    /// header that declares the parameter by its name (`v2 = xmm2;` under
+    /// `f(int a, int b, double x)`): the text sets it nowhere, so nothing
+    /// else would tie the two. None where there is no such read. A register
+    /// the stored header does not declare is in the clause of those the
+    /// caller left ([`reassume`]).
+    fn register_clause(&self, edits: &[Vec<LineEdit>]) -> Option<String> {
+        let mut said: Vec<String> = Vec::new();
+        for edit in edits.iter().flatten() {
+            if edit.kind != "register" || self.caller_left_floats.contains_key(&edit.was) {
+                continue;
+            }
+            let Some(Ty::Base {
+                encoding: Encoding::Float,
+                size,
+                ..
+            }) = self.vars.get(&edit.was).map(|var| self.strip(&var.ty))
+            else {
+                continue;
+            };
+            let holds = format!(
+                "{} holds {} in its low {} bits",
+                edit.was,
+                self.display(&edit.was),
+                size * 8
+            );
+            if !said.contains(&holds) {
+                said.push(holds);
+            }
+        }
+        (!said.is_empty()).then(|| {
+            format!(
+                "{}, the bits above as the caller left them",
+                said.join(", ")
+            )
+        })
     }
 
     /// Whether the token at `start..end` of `text` is read only for its low
@@ -12298,6 +12338,39 @@ mod tests {
 
     /// C converts an integer argument to the `double` parameter: the bits
     /// an XMM register passes are to be read as the number they are.
+    #[test]
+    fn a_register_shown_beside_its_parameter_is_said_to_hold_it() {
+        // `double f(int a, int b, double x) { return k() > 3 ? x : -x; }`:
+        // MSVC keeps x in a register over the call, all 128 bits of it.
+        let windows = Abi::WIN64;
+        let prototypes = [("0x2000", "double f(int a, int b, double x)")];
+        let body = |read: &str| {
+            [
+                "uint64_t sub_2000(uint64_t rcx, uint64_t rdx, uint128_t xmm2) {".to_owned(),
+                "    uint128_t v2;".to_owned(),
+                format!("    v2 = {read};"),
+                "    return /*double*/ (uint64_t)v2;".to_owned(),
+                "}".to_owned(),
+            ]
+        };
+        let shown = |read: &str| {
+            let texts = body(read);
+            let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+            caller_left_texts(windows, &prototypes, 0x2000, &[], &texts)
+        };
+        let whole = shown("xmm2");
+        assert_eq!(
+            whole[0],
+            "double f(int a, int b, double x) { // assumes: xmm2 holds x in its low \
+             64 bits, the bits above as the caller left them",
+            "{whole:#?}"
+        );
+        assert_eq!(whole[2], "    v2 = xmm2;", "{whole:#?}");
+        // Read for the number alone, the register does not show.
+        let low = shown("(uint64_t)xmm2");
+        assert!(!low.join("\n").contains("xmm2"), "{low:#?}");
+    }
+
     #[test]
     fn a_float_argument_is_never_the_number_of_its_bits() {
         for (stored, expected) in [
