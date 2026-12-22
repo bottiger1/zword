@@ -35,6 +35,76 @@ fn image(
     Ok((Image::open(&path)?, layout))
 }
 
+/// The image of `code` with an `.eh_frame` that has one row, without a
+/// handler, for the function at `offset` of `size` bytes.
+fn image_with_unwind_row(
+    scratch: &Scratch,
+    code: &[u8],
+    symbols: &[(&str, u64, u64)],
+    (offset, size): (u64, u32),
+) -> Result<Image> {
+    const PT_DYNAMIC: u32 = 2;
+    const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
+    /// The CIE and the FDE follow the header and its one row.
+    const CIE: u64 = 20;
+    const FDE: u64 = CIE + 24;
+    let symbols: Vec<_> = symbols
+        .iter()
+        .map(|&(name, offset, size)| (name.to_owned(), offset, size))
+        .collect();
+    let unwind = |at: u64| {
+        let mut bytes = vec![1, 0x1b, 0x03, 0x3b];
+        let from = |place: u64, target: u64| (target.wrapping_sub(place) as i32).to_le_bytes();
+        bytes.extend(from(at + 4, at + CIE));
+        bytes.extend(1_u32.to_le_bytes());
+        bytes.extend(from(at, TEXT + offset));
+        bytes.extend(from(at, at + FDE));
+        // "zR", code alignment 1, data alignment -8, return column 16,
+        // pcrel|sdata4; def_cfa rsp+8, offset r16 cfa-8.
+        bytes.extend(20_u32.to_le_bytes());
+        bytes.extend([0, 0, 0, 0, 1, b'z', b'R', 0, 1, 0x78, 16, 1, 0x1b]);
+        bytes.extend([0x0c, 7, 8, 0x90, 1, 0, 0]);
+        bytes.extend(16_u32.to_le_bytes());
+        bytes.extend(((FDE + 4 - CIE) as u32).to_le_bytes());
+        bytes.extend(from(at + FDE + 8, TEXT + offset));
+        bytes.extend(size.to_le_bytes());
+        bytes.extend([0, 0, 0, 0]); // no augmentation data: no handler
+        bytes.extend([0; 4]);
+        bytes
+    };
+    let build = |at: u64| {
+        let section = corpus::ElfSection {
+            name: ".eh_frame_hdr",
+            kind: 1,
+            flags: 2,
+            data: unwind(at),
+        };
+        corpus::elf64(62, code, &symbols, vec![section], true)
+    };
+    let (place, length) = build(0).extra[0];
+    let mut layout = build(corpus::ELF_BASE + place as u64);
+    let headers = usize::from(u16::from_le_bytes([layout.bytes[56], layout.bytes[57]]));
+    for header in (0..headers).map(|index| 64 + 56 * index) {
+        let kind = u32::from_le_bytes(layout.bytes[header..header + 4].try_into()?);
+        if kind == PT_DYNAMIC {
+            layout.bytes[header..header + 4].fill(0);
+        } else if kind == PT_GNU_EH_FRAME {
+            for (field, value) in [
+                (8, place as u64),
+                (16, corpus::ELF_BASE + place as u64),
+                (24, corpus::ELF_BASE + place as u64),
+                (32, length as u64),
+                (40, length as u64),
+            ] {
+                layout.bytes[header + field..header + field + 8]
+                    .copy_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
+    let path = scratch.file("fixture.elf", &layout.bytes);
+    Image::open(&path)
+}
+
 fn addresses(graph: &analysis::FunctionGraph) -> Vec<u64> {
     graph
         .blocks
@@ -81,7 +151,8 @@ fn noreturn_code() -> Vec<u8> {
 #[test]
 fn calls_with_noreturn_evidence_do_not_fall_through() -> Result<()> {
     let scratch = Scratch::new("noreturn");
-    let (image, _) = image(
+    // The unwind table shows that nothing in `fail` catches its fault.
+    let image = image_with_unwind_row(
         &scratch,
         &noreturn_code(),
         &[
@@ -90,7 +161,7 @@ fn calls_with_noreturn_evidence_do_not_fall_through() -> Result<()> {
             ("fail", 0x30, 2),
             ("wrapper", 0x40, 8),
         ],
-        Vec::new(),
+        (0x30, 2),
     )?;
     let graph = analysis::analyze_function(&image, TEXT, LIMITS)?;
     // The three calls end their paths: the padding at 0x17 is not reached.
@@ -229,8 +300,10 @@ fn boundary_confidence_follows_the_declared_ranges() -> Result<()> {
     assert_eq!(confidence(0x50)?, BoundaryConfidence::Unknown);
 
     let graph = analysis::analyze_function(&image, TEXT, LIMITS)?;
-    // main's blocks are contiguous from 0x00 to the end of the call at 0x12.
-    assert_eq!(graph.extents(), [TEXT..TEXT + 0x17]);
+    // main's blocks are contiguous from 0x00 to the padding after the call at
+    // 0x12: no unwind row covers `fail`, so nothing shows that its fault is
+    // not caught, and `wrapper`, which calls it, may return.
+    assert_eq!(graph.extents(), [TEXT..TEXT + 0x18]);
     Ok(())
 }
 

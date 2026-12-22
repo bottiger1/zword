@@ -3732,8 +3732,10 @@ fn only_cleanups(image: &Image, entry: u64) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NoReturnProof {
     pub instructions: usize,
-    /// The traversed code makes no call of any kind, so nothing it runs can
-    /// hand control back to its caller.
+    /// The traversed code makes no call of any kind, and the unwind tables
+    /// show that nothing in it catches a fault of its own
+    /// ([`nothing_catches`]; never in Go), so nothing it runs can hand
+    /// control back to its caller.
     ///
     /// A callee that does make calls can have no return path and still
     /// resume its caller at the instruction after the call: it saves its
@@ -4248,6 +4250,17 @@ fn proves_no_return(
                 .iter()
                 .all(|record| closes_proof(record, isa) || exits.contains(&record.address))
         });
+        // Only where the unwind tables show that no handler covers the
+        // traversed code ([`nothing_catches`]), and not in Go: a function
+        // that defers a recovering function returns after a panic through
+        // its own deferred return, which is not in the graph.
+        let mut uncaught = None;
+        let mut uncaught = || {
+            *uncaught.get_or_insert_with(|| {
+                image.go_call_index().is_none() && nothing_catches(image, &graph, target, rules)
+            })
+        };
+        // A loop that writes on and on, or a trap, raises without a call.
         let call_free = graph
             .blocks
             .iter()
@@ -4255,19 +4268,15 @@ fn proves_no_return(
             .all(|record| {
                 !matches!(record.flow.as_str(), "call" | "indirect_call")
                     && !exits.contains(&record.address)
-            });
+            })
+            && uncaught();
         // Grounded: every path ends in a call with evidence of its own, or
         // in the `__fastfail` of a Windows image; no other trap and no
         // other indirect branch is reachable. (A call on the way may
         // return or not; either way the path ends in one that does not.)
-        // Only where the unwind tables show that no handler covers the
-        // traversed code ([`nothing_catches`]), and not in Go: a function
-        // that defers a recovering function returns after a panic through
-        // its own deferred return, which is not in the graph.
         let grounded = all_strong
             && ends_somewhere
-            && image.go_call_index().is_none()
-            && nothing_catches(image, &graph, target, rules)
+            && uncaught()
             && graph
                 .blocks
                 .iter()
