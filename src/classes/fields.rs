@@ -44,6 +44,11 @@
 //! comparison with 0) or `(T)this` with its declared type elsewhere, so
 //! each expression keeps its value and type. The declaration becomes
 //! `struct Class_<name> *this`.
+//!
+//! The methods' texts are those of a finished sweep ([`sweep_texts`]).
+//! Without one the structure holds what the function shown accesses alone
+//! ([`Texts::Shown`]): which methods the store happens to hold never
+//! changes a text.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1461,6 +1466,29 @@ type Slot<T> = Arc<OnceLock<T>>;
 
 /// The structures of one class model, built class by class as rows ask.
 struct Family {
+    methods_of: Arc<Methods>,
+    /// The texts the accesses are read from.
+    texts: Texts,
+    /// Accesses of each class's own methods.
+    own: Mutex<HashMap<usize, Slot<Arc<Accesses>>>>,
+    /// What the loaded types of one annotation revision say of each class
+    /// ([`class_loaded`]), and each class's layout without the bases they
+    /// lay out ([`shown_layout`]): every row of a class asks again.
+    loaded: Mutex<(TypesKey, HashMap<usize, Option<Loaded>>)>,
+    shown: Mutex<(TypesKey, HashMap<usize, Arc<Layout>>)>,
+    layouts: Mutex<HashMap<usize, Slot<Option<Arc<Layout>>>>>,
+}
+
+impl std::ops::Deref for Family {
+    type Target = Methods;
+
+    fn deref(&self) -> &Methods {
+        &self.methods_of
+    }
+}
+
+/// The methods of each class of one model: no function's text is read.
+struct Methods {
     binary_id: String,
     model: Arc<ClassModel>,
     register: &'static str,
@@ -1476,8 +1504,6 @@ struct Family {
     /// table's offset.
     held: HashMap<usize, Vec<(u64, i64)>>,
     names: Vec<String>,
-    /// Accesses of each class's own methods.
-    own: Mutex<HashMap<usize, Slot<Arc<Accesses>>>>,
     /// The classes of each name ([`Family::namesakes`]).
     by_name: OnceLock<HashMap<String, Vec<usize>>>,
     /// The classes a symbol names each function a member of.
@@ -1486,12 +1512,6 @@ struct Family {
     placed: OnceLock<HashMap<u64, usize>>,
     /// The function each GOT slot of the image holds ([`Family::got_function`]).
     got: OnceLock<HashMap<u64, u64>>,
-    /// What the loaded types of one annotation revision say of each class
-    /// ([`class_loaded`]), and each class's layout without the bases they
-    /// lay out ([`shown_layout`]): every row of a class asks again.
-    loaded: Mutex<(TypesKey, HashMap<usize, Option<Loaded>>)>,
-    shown: Mutex<(TypesKey, HashMap<usize, Arc<Layout>>)>,
-    layouts: Mutex<HashMap<usize, Slot<Option<Arc<Layout>>>>>,
     /// The classes [`class_header`] considers, in its order
     /// ([`Family::header_order`]).
     header: OnceLock<(Vec<usize>, HashSet<usize>)>,
@@ -1508,6 +1528,11 @@ fn slot<T>(map: &Mutex<HashMap<usize, Slot<T>>>, class: usize) -> Slot<T> {
 fn families() -> &'static Mutex<Vec<Arc<Family>>> {
     static FAMILIES: OnceLock<Mutex<Vec<Arc<Family>>>> = OnceLock::new();
     FAMILIES.get_or_init(Default::default)
+}
+
+fn all_methods() -> &'static Mutex<Vec<Arc<Methods>>> {
+    static METHODS: OnceLock<Mutex<Vec<Arc<Methods>>>> = OnceLock::new();
+    METHODS.get_or_init(Default::default)
 }
 
 /// The constructors and destructors a symbol of the image names for
@@ -1539,18 +1564,51 @@ fn function_class(model: &ClassModel, index: &FunctionIndex, entry: u64) -> Opti
     classes.next().is_none().then_some((class, 0))
 }
 
+/// The structures of the classes of `model` as an answer that shows the
+/// function at `shown` reads them.
 fn family(
     session: &Session<'_>,
     index: &FunctionIndex,
     model: &Arc<ClassModel>,
+    shown: u64,
 ) -> Option<Arc<Family>> {
-    let register = this_register(model)?;
+    let methods_of = methods(session, index, model)?;
+    let texts = Texts::of(session, shown);
     let mut known = families().lock().unwrap_or_else(|error| error.into_inner());
     if let Some(family) = known
         .iter()
-        .find(|family| family.binary_id == session.binary_id && Arc::ptr_eq(&family.model, model))
+        .find(|family| Arc::ptr_eq(&family.methods_of, &methods_of) && family.texts.same(&texts))
     {
         return Some(family.clone());
+    }
+    let family = Arc::new(Family {
+        methods_of,
+        texts,
+        own: Mutex::default(),
+        loaded: Mutex::default(),
+        shown: Mutex::default(),
+        layouts: Mutex::default(),
+    });
+    if known.len() >= MAX_FAMILIES {
+        known.remove(0);
+    }
+    known.push(family.clone());
+    Some(family)
+}
+
+fn methods(
+    session: &Session<'_>,
+    index: &FunctionIndex,
+    model: &Arc<ClassModel>,
+) -> Option<Arc<Methods>> {
+    let register = this_register(model)?;
+    let mut known = all_methods()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(methods) = known.iter().find(|methods| {
+        methods.binary_id == session.binary_id && Arc::ptr_eq(&methods.model, model)
+    }) {
+        return Some(methods.clone());
     }
     let mut entries: BTreeSet<u64> = model.slot_functions.keys().copied().collect();
     for class in &model.classes {
@@ -1622,7 +1680,7 @@ fn family(
             }
         }
     }
-    let family = Arc::new(Family {
+    let methods_of = Arc::new(Methods {
         binary_id: session.binary_id.to_owned(),
         model: model.clone(),
         register,
@@ -1630,21 +1688,17 @@ fn family(
         shared,
         held,
         names: struct_names(model),
-        own: Mutex::default(),
         by_name: OnceLock::new(),
         named: OnceLock::new(),
         placed: OnceLock::new(),
         got: OnceLock::new(),
-        loaded: Mutex::default(),
-        shown: Mutex::default(),
-        layouts: Mutex::default(),
         header: OnceLock::new(),
     });
     if known.len() >= MAX_FAMILIES {
         known.remove(0);
     }
-    known.push(family.clone());
-    Some(family)
+    known.push(methods_of.clone());
+    Some(methods_of)
 }
 
 impl Family {
@@ -1893,7 +1947,7 @@ impl Family {
             if !fixed.contains(&offset) {
                 continue;
             }
-            let Some(lines) = stored_lines(session, entry) else {
+            let Some(lines) = self.texts.lines(session, entry) else {
                 continue;
             };
             // Code inlined behind a test of a vtable slot counts only
@@ -1978,7 +2032,26 @@ impl Family {
 /// Decompilation and graph artifacts of each function of a sweep, by
 /// binary: what an export shows for each row.
 type Pins = HashMap<u64, (String, String)>;
-type Pinned = Mutex<Option<(String, Arc<Pins>)>>;
+
+/// A finished sweep and what it says of each function.
+///
+/// The read-time layers read other functions' texts and graphs only from
+/// one: what single `decompile` calls left in the store depends on what was
+/// asked before, and an answer would change with it.
+#[derive(Debug)]
+pub(crate) struct SweepTexts {
+    pub sweep_id: String,
+    pins: Pins,
+}
+
+impl SweepTexts {
+    /// The decompilation and graph artifacts of the function at `entry`.
+    pub(crate) fn pin(&self, entry: u64) -> Option<&(String, String)> {
+        self.pins.get(&entry)
+    }
+}
+
+type Pinned = Mutex<Option<(String, Arc<SweepTexts>)>>;
 
 fn pins() -> &'static Pinned {
     static PINS: OnceLock<Pinned> = OnceLock::new();
@@ -1987,9 +2060,14 @@ fn pins() -> &'static Pinned {
 
 /// The artifacts a sweep export shows for each function of `binary_id`:
 /// methods' texts are then read from them, not looked up one by one.
-pub(crate) fn use_sweep_pins(binary_id: &str, pins_of: Pins) {
-    *pins().lock().unwrap_or_else(|error| error.into_inner()) =
-        Some((binary_id.to_owned(), Arc::new(pins_of)));
+pub(crate) fn use_sweep_pins(binary_id: &str, sweep_id: &str, pins_of: Pins) {
+    *pins().lock().unwrap_or_else(|error| error.into_inner()) = Some((
+        binary_id.to_owned(),
+        Arc::new(SweepTexts {
+            sweep_id: sweep_id.to_owned(),
+            pins: pins_of,
+        }),
+    ));
 }
 
 /// Drops what [`use_sweep_pins`] registered for `binary_id`.
@@ -2000,83 +2078,137 @@ pub(crate) fn forget_sweep_pins(binary_id: &str) {
     }
 }
 
-/// Sweeps of one binary tried, newest first, for [`latest_sweep_pins`].
-const MAX_SWEEPS_TRIED: usize = 3;
-
-/// The artifacts of the newest finished sweep of the session's binary in
-/// its store, read once per process and binary: outside an export the
-/// methods of a class are read from them, so `decompile` shows what that
-/// sweep's export shows.
-fn latest_sweep_pins(session: &Session<'_>) -> Option<Arc<Pins>> {
-    type Latest = Mutex<HashMap<String, Arc<OnceLock<Option<Arc<Pins>>>>>>;
-    static LATEST: OnceLock<Latest> = OnceLock::new();
-    let slot = LATEST
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .entry(session.binary_id.to_owned())
-        .or_default()
-        .clone();
-    slot.get_or_init(|| {
-        let directory = session.root.join("sweeps").join(session.binary_id);
-        let mut sweeps: Vec<(std::time::SystemTime, String)> = std::fs::read_dir(&directory)
-            .ok()?
-            .filter_map(|entry| {
-                let entry = entry.ok()?;
-                let name = entry.file_name().into_string().ok()?;
-                let modified = entry
-                    .path()
-                    .join("manifest.json")
-                    .metadata()
-                    .ok()?
-                    .modified()
-                    .ok()?;
-                Some((modified, name))
-            })
-            .collect();
-        sweeps.sort_by(|a, b| b.cmp(a));
-        sweeps
-            .into_iter()
-            .filter(|(_, sweep_id)| {
-                crate::sweep::is_current_sweep(session.root, session.binary_id, sweep_id)
-            })
-            .take(MAX_SWEEPS_TRIED)
-            .find_map(|(_, sweep_id)| {
-                crate::sweep::sweep_pins(session.root, session.binary_id, &sweep_id)
-                    .ok()
-                    .flatten()
-                    .filter(|pins| !pins.is_empty())
-            })
-            .map(Arc::new)
-    })
-    .clone()
-}
-
-/// The stored lines of the current decompilation of the function at
-/// `entry`, when the store has one: the sweep's during an export, else
-/// the newest finished sweep's, else the store's current one.
-fn stored_lines(session: &Session<'_>, entry: u64) -> Option<Vec<SourceLine>> {
-    stored_text(session, entry).map(|(_, lines)| lines)
-}
-
-/// [`stored_lines`] with the decompilation artifact they are read from.
-pub(crate) fn stored_text(session: &Session<'_>, entry: u64) -> Option<(String, Vec<SourceLine>)> {
-    let (artifact, graph) = stored_pin(session, entry)?;
-    let lines = pinned_lines(session, entry, &artifact, &graph)?;
-    Some((artifact, lines))
-}
-
-/// The decompilation and graph artifacts of the function's current text.
-pub(crate) fn stored_pin(session: &Session<'_>, entry: u64) -> Option<(String, String)> {
+/// The finished sweep the layers of `session` read other functions from:
+/// the exported one during an export, else the newest finished one, so
+/// that `decompile` shows what that sweep's export shows. `None` when the
+/// store has no finished sweep: other functions are then not read.
+pub(crate) fn sweep_texts(session: &Session<'_>) -> Option<Arc<SweepTexts>> {
     let registered = pins()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .as_ref()
         .filter(|(binary_id, _)| binary_id == session.binary_id)
-        .map(|(_, pins)| pins.clone())
-        .or_else(|| latest_sweep_pins(session));
-    match registered {
-        Some(pins) => pins.get(&entry).cloned(),
+        .map(|(_, texts)| texts.clone());
+    registered.or_else(|| {
+        session
+            .sweep_texts
+            .get_or_init(|| latest_sweep_texts(session))
+            .clone()
+    })
+}
+
+/// Sweeps of one binary tried, newest first, for [`latest_sweep_texts`].
+const MAX_SWEEPS_TRIED: usize = 3;
+/// Sweeps whose artifacts one process keeps.
+const MAX_KEPT_SWEEPS: usize = 4;
+
+/// The newest finished sweep of the session's binary in its store. A
+/// finished sweep's artifacts are read once per process; one still running
+/// is looked at again for the next answer.
+fn latest_sweep_texts(session: &Session<'_>) -> Option<Arc<SweepTexts>> {
+    type Kept = Mutex<Vec<(std::path::PathBuf, Arc<SweepTexts>)>>;
+    static KEPT: OnceLock<Kept> = OnceLock::new();
+    let directory = session.root.join("sweeps").join(session.binary_id);
+    let mut sweeps: Vec<(std::time::SystemTime, String)> = std::fs::read_dir(&directory)
+        .ok()?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            let modified = entry
+                .path()
+                .join("manifest.json")
+                .metadata()
+                .ok()?
+                .modified()
+                .ok()?;
+            Some((modified, name))
+        })
+        .collect();
+    sweeps.sort_by(|a, b| b.cmp(a));
+    let kept = KEPT.get_or_init(Default::default);
+    let known = |path: &std::path::Path| {
+        kept.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .find(|(of, _)| of == path)
+            .map(|(_, texts)| texts.clone())
+    };
+    sweeps
+        .into_iter()
+        .filter(|(_, sweep_id)| {
+            known(&directory.join(sweep_id)).is_some()
+                || crate::sweep::is_current_sweep(session.root, session.binary_id, sweep_id)
+        })
+        .take(MAX_SWEEPS_TRIED)
+        .find_map(|(_, sweep_id)| {
+            let path = directory.join(&sweep_id);
+            if let Some(texts) = known(&path) {
+                return Some(texts);
+            }
+            let pins = crate::sweep::sweep_pins(session.root, session.binary_id, &sweep_id)
+                .ok()
+                .flatten()
+                .filter(|pins| !pins.is_empty())?;
+            let texts = Arc::new(SweepTexts { sweep_id, pins });
+            let mut kept = kept.lock().unwrap_or_else(|error| error.into_inner());
+            if kept.len() >= MAX_KEPT_SWEEPS {
+                kept.remove(0);
+            }
+            kept.push((path, texts.clone()));
+            Some(texts)
+        })
+}
+
+/// What an answer's JSON says of where other functions were read from.
+pub(crate) fn other_functions(session: &Session<'_>) -> Value {
+    match sweep_texts(session) {
+        Some(texts) => json!({"sweep_id": texts.sweep_id}),
+        None => json!("not read: the store has no finished sweep of this binary"),
+    }
+}
+
+/// The function texts one [`Family`] reads its accesses from.
+#[derive(Clone)]
+enum Texts {
+    /// A finished sweep's, of every function.
+    Sweep(Arc<SweepTexts>),
+    /// Without one, only the function the answer shows: its address and
+    /// its decompilation and graph artifacts.
+    Shown(u64, Option<(String, String)>),
+}
+
+impl Texts {
+    fn of(session: &Session<'_>, shown: u64) -> Self {
+        match sweep_texts(session) {
+            Some(texts) => Self::Sweep(texts),
+            None => Self::Shown(shown, shown_pin(session, shown)),
+        }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Sweep(a), Self::Sweep(b)) => Arc::ptr_eq(a, b),
+            (Self::Shown(a, pin), Self::Shown(b, other)) => a == b && pin == other,
+            _ => false,
+        }
+    }
+
+    /// The stored lines of the function at `entry`, when it is one of these.
+    fn lines(&self, session: &Session<'_>, entry: u64) -> Option<Vec<SourceLine>> {
+        let (artifact, graph) = match self {
+            Self::Sweep(texts) => texts.pin(entry)?,
+            Self::Shown(shown, pin) if *shown == entry => pin.as_ref()?,
+            Self::Shown(..) => return None,
+        };
+        pinned_lines(session, entry, artifact, graph)
+    }
+}
+
+/// The decompilation and graph artifacts of the text shown for the
+/// function at `entry` itself: the sweep's, else the store's current ones.
+pub(crate) fn shown_pin(session: &Session<'_>, entry: u64) -> Option<(String, String)> {
+    match sweep_texts(session) {
+        Some(texts) => texts.pin(entry).cloned(),
         None => crate::lookup::stored_current(session.root, session.binary_id, entry).ok()?,
     }
 }
@@ -2341,7 +2473,8 @@ fn names(text: &str, name: &str) -> bool {
 }
 
 /// The structure the classes header ([`class_header`]) defines for
-/// `class` (`Class_<name>`), or why it defines none: `Err(Some(name))`
+/// `class` (`Class_<name>`) as the answer that shows the function at
+/// `shown` reads it, or why it defines none: `Err(Some(name))`
 /// where the loaded type `name` gives its layout, `Err(None)` where the
 /// header lays out no structure for it or only declares one without
 /// fields. `None` without a class family.
@@ -2350,8 +2483,9 @@ pub(crate) fn header_struct(
     index: &FunctionIndex,
     model: &Arc<ClassModel>,
     class: usize,
+    shown: u64,
 ) -> Option<Result<String, Option<String>>> {
-    let family = family(session, index, model)?;
+    let family = family(session, index, model, shown)?;
     if !family.header_order().1.contains(&class) {
         return Some(Err(None));
     }
@@ -2386,7 +2520,7 @@ pub(crate) fn class_register(
     if offset != 0 {
         return None;
     }
-    let family = family(session, &index, &model)?;
+    let family = family(session, &index, &model, entry)?;
     // A class the loaded types lay out is left to the types layer.
     if matches!(class_loaded(session, &family, class), Some(Loaded::Fits(_))) {
         return None;
@@ -2464,7 +2598,7 @@ pub(super) fn apply(
         return None;
     }
     let (index, model) = (index.as_ref(), &model);
-    let family = family(session, index, model)?;
+    let family = family(session, index, model, entry)?;
     let register = family.register;
     let mut typings = Vec::new();
     if header(lines, entry, register).is_some() {
@@ -2647,6 +2781,7 @@ pub(super) fn apply(
             "note": NOTE,
         }),
     };
+    value["other_functions"] = other_functions(session);
     if guesses.total() > 0 {
         value["readable"] = guesses.candidates_json();
         value["guessed"] = json!(guessed);
@@ -3745,7 +3880,7 @@ fn stated_variable(session: &Session<'_>, entry: u64, register: &str) -> bool {
     };
     let value = crate::types::store::unpack(&stated.value);
     match value["pin"].as_str() {
-        Some(pin) => stored_pin(session, entry).is_some_and(|(artifact, _)| artifact == pin),
+        Some(pin) => shown_pin(session, entry).is_some_and(|(artifact, _)| artifact == pin),
         None => true,
     }
 }
@@ -4112,7 +4247,8 @@ pub(crate) fn class_header(session: &Session<'_>) -> Option<Vec<String>> {
     if model.is_empty() {
         return None;
     }
-    let family = family(session, index.as_ref(), &model)?;
+    // An export reads every function from its sweep: none is shown alone.
+    let family = family(session, index.as_ref(), &model, 0)?;
     let mut structs = BTreeSet::new();
     let mut bodies = Vec::new();
     let mut vectors = false;

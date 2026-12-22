@@ -22,7 +22,8 @@
 //! An answer reads at most [`MAX_SUMMARIES`] functions' summaries, counted
 //! the same whether this process has them already or not, so that it does
 //! not depend on what ran before. It is a function of the image, the class
-//! model and the stored graphs of the functions it read: [`Answer::inputs`]
+//! model and the graphs a finished sweep has of the functions it read (what
+//! single decompilations left in the store is not read): [`Answer::inputs`]
 //! lists those, and a record kept beyond the process is checked against
 //! them before it is used again.
 
@@ -105,7 +106,7 @@ pub struct ParamClass {
 }
 
 /// A function whose summary an answer read, and the stored graph it was
-/// read from (`None`: the store had none).
+/// read from (`None`: no finished sweep had one).
 pub type Input = (u64, Option<String>);
 
 /// The class of a parameter from its callers, and what it was read from.
@@ -207,6 +208,10 @@ pub fn param_class(
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .get(&key)
+        && known
+            .inputs
+            .iter()
+            .all(|(function, graph)| graph_of(session, *function) == *graph)
     {
         return known.clone();
     }
@@ -216,7 +221,7 @@ pub fn param_class(
         class,
         inputs: Arc::new(reads.inputs),
     };
-    // A function the store has no graph for may get one later in this
+    // A function no finished sweep has a graph of may get one later in this
     // process: an answer that read none is computed again.
     if found.inputs.iter().all(|(_, graph)| graph.is_some()) {
         let mut cache = answers().lock().unwrap_or_else(|error| error.into_inner());
@@ -426,39 +431,50 @@ fn summary_of(
     model: &ClassModel,
     entry: u64,
 ) -> (Option<String>, Option<Arc<Summary>>) {
+    let Some(graph) = graph_of(session, entry) else {
+        return (None, None);
+    };
     let key = (
         session.binary_id.to_owned(),
         index.index_id().to_owned(),
         entry,
     );
-    if let Some((graph, known)) = summaries()
+    if let Some((of, known)) = summaries()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .get(&key)
+        && *of == graph
     {
-        return (Some(graph.clone()), known.clone());
+        return (Some(graph), known.clone());
     }
     if let Some(classes) = super::sweep_time::active(session.binary_id)
         && classes.same_inputs(model, index)
-        && let Some((graph, summary)) = classes.summary(entry)
+        && let Some((of, summary)) = classes.summary(entry)
+        && of == graph
     {
         return (Some(graph), Some(summary));
     }
-    let Ok((graph, found)) = super::virtual_calls::summary_of(session, model, entry) else {
+    let Ok(found) = super::virtual_calls::summary_of(session, model, entry, &graph) else {
         return (None, None);
     };
     let found = found.map(Arc::new);
-    // No graph is not kept: the store may get one later.
-    if let Some(graph) = &graph {
-        let mut cache = summaries()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if cache.len() >= MAX_CACHED_SUMMARIES {
-            cache.clear();
-        }
-        cache.insert(key, (graph.clone(), found.clone()));
+    let mut cache = summaries()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if cache.len() >= MAX_CACHED_SUMMARIES {
+        cache.clear();
     }
-    (graph, found)
+    cache.insert(key, (graph.clone(), found.clone()));
+    (Some(graph), found)
+}
+
+/// The graph an answer reads the function at `entry` from: the one the
+/// newest finished sweep (or the exported one) recorded. Without a finished
+/// sweep no other function is read ([`super::fields::sweep_texts`]).
+pub(crate) fn graph_of(session: &Session<'_>, entry: u64) -> Option<String> {
+    super::fields::sweep_texts(session)?
+        .pin(entry)
+        .map(|(_, graph)| graph.clone())
 }
 
 /// The classes whose subobject starts at offset 0 of `class`: itself and

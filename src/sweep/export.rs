@@ -1231,14 +1231,14 @@ fn write_sweep(
     let results = directory.join("results");
     let index = sweep_results::scan_for_store(root, &results, count)?;
     let cache = crate::onecall::IndexCache::default();
-    // The class layer reads the methods of each class from the sweep's
+    // The class and type layers read other functions from the sweep's
     // artifacts.
     if let ExportText::Read { layers, .. } = text
-        && layers.classes
+        && layers.any()
     {
         let pins = sweep_pins(root, binary_id, sweep_id)?
             .with_context(|| format!("sweep {sweep_id} has pending results"))?;
-        crate::classes::fields::use_sweep_pins(binary_id, pins);
+        crate::classes::fields::use_sweep_pins(binary_id, sweep_id, pins);
     }
     let written =
         std::thread::scope(|scope| {

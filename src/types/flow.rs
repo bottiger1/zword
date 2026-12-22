@@ -36,6 +36,13 @@
 //! it lands in, when the image enters the function only through those
 //! calls. Each function is read at most [`MAX_DEPTH`] calls away from the
 //! one shown, and at most [`MAX_BODIES`] functions per answer.
+//!
+//! The other functions' texts are those of a finished sweep
+//! (`fields::sweep_texts`), never what the store happens to hold: an answer
+//! does not depend on which functions were decompiled before it. Without a
+//! finished sweep no type travels between functions, and the answer says
+//! so. What a callee reads of its arguments comes from its code
+//! ([`World::parameters_read`]), with or without a sweep.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
@@ -46,9 +53,10 @@ use crate::{
     annotations::inferred_names::{bare, group, identifiers, statement_start, written},
     classes::fields::{self, Declared, LocalStructs, Use},
     decompile::{
-        SourceLine,
+        SourceLine, callee_reads,
         tokens::{EntityRef, Token, TokenKind},
     },
+    ir::CallConvention,
 };
 
 /// Calls away from the function shown that a type travels.
@@ -1152,6 +1160,24 @@ pub(crate) trait World {
     fn bound(&self, _address: u64) -> Option<u64> {
         None
     }
+    /// The parameters the code of the function at `entry` reads under the
+    /// ABI named `abi`, whether or not [`World::text`] gives its text. Of a
+    /// long function only the first part is read, unless `all` asks for it.
+    fn parameters_read(&self, _entry: u64, _abi: &str, _all: bool) -> Option<ParametersRead> {
+        None
+    }
+}
+
+/// How many parameters a function's own code reads, up to the last one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ParametersRead {
+    pub count: usize,
+    /// Its code, and that of the functions it hands its registers on to,
+    /// was read whole: it reads no more. A jump to a destination that is
+    /// not known may leave registers in place that the function itself
+    /// reads nowhere: that its prototype would list them is what the text
+    /// assumes (`present::PROTOTYPE_ARGUMENTS`).
+    pub whole: bool,
 }
 
 /// What a solved function was solved with.
@@ -1261,13 +1287,31 @@ impl<'w> Propagator<'w> {
         }
         let count = self.text(entry)?.body.params.len();
         let mut found: Option<Fact> = None;
-        for (site, caller) in callers {
+        for (position, &(site, caller)) in callers.iter().enumerate() {
             let text = self.text(caller)?;
-            let mut calls = text
-                .body
-                .calls
-                .iter()
-                .filter(|call| call.callee == entry && call.sites.contains(&site));
+            let to_entry = text.body.calls.iter().filter(|call| call.callee == entry);
+            // A sweep's texts say of no call which instruction it is. The
+            // calls such a text prints are the caller's sites where there
+            // are as many of one as of the other; which is which does not
+            // matter, since all of them must agree.
+            let printed = if text.body.calls.iter().all(|call| call.sites.is_empty()) {
+                let of_caller = |sites: &[(u64, u64)]| {
+                    sites.iter().filter(|&&(_, other)| other == caller).count()
+                };
+                if to_entry.clone().count() != of_caller(&callers) {
+                    return None;
+                }
+                Some(of_caller(&callers[..position]))
+            } else {
+                None
+            };
+            let mut calls = to_entry
+                .enumerate()
+                .filter(|(number, call)| match printed {
+                    Some(printed) => *number == printed,
+                    None => call.sites.contains(&site),
+                })
+                .map(|(_, call)| call);
             let call = calls.next()?.clone();
             // A call printed twice (a duplicated block) must say the same.
             if calls.any(|other| *other != call) {
@@ -1304,9 +1348,17 @@ impl<'w> Propagator<'w> {
                 Some(known) if !self.stated.same(&known.ty, &fact.ty) => return None,
                 Some(_) => {}
                 None => {
+                    // Which of several calls a sweep's text prints this is
+                    // is not known.
+                    let at = match printed {
+                        Some(_) if callers.iter().filter(|(_, by)| *by == caller).count() > 1 => {
+                            String::new()
+                        }
+                        _ => format!(" at 0x{site:x}"),
+                    };
                     found = Some(match index {
-                        Some(_) => fact.then(format!("{var} of 0x{caller:x} at 0x{site:x}")),
-                        None => fact.then(format!("kept in {var} of 0x{caller:x} at 0x{site:x}")),
+                        Some(_) => fact.then(format!("{var} of 0x{caller:x}{at}")),
+                        None => fact.then(format!("kept in {var} of 0x{caller:x}{at}")),
                     })
                 }
             }
@@ -1413,31 +1465,130 @@ impl Facts for Function<'_, '_> {
     }
 }
 
-/// The image and the store of a session, for [`Propagator`]: functions'
-/// current texts, and their callers when the image enters them only
-/// through direct calls and jumps.
 /// The most GOT slots read for the definitions they bind.
 const MAX_BOUND_SLOTS: usize = 1 << 20;
 
+/// The image and the store of a session, for [`Propagator`]: functions'
+/// texts in the newest finished sweep (or the exported one,
+/// `fields::sweep_texts`), and their callers when the image enters them
+/// only through direct calls and jumps. Without a finished sweep there are
+/// neither: which other functions the store holds depends on what was
+/// decompiled before.
 pub(crate) struct Stored<'s> {
     session: &'s crate::onecall::Session<'s>,
-    index: Arc<crate::function_index::FunctionIndex>,
-    callers: Option<Arc<crate::decompile::return_uses::CallerIndex>>,
+    sweep: Option<Swept>,
     pointer_bytes: u64,
 }
 
+struct Swept {
+    texts: Arc<fields::SweepTexts>,
+    index: Arc<crate::function_index::FunctionIndex>,
+    callers: Option<Arc<crate::decompile::return_uses::CallerIndex>>,
+}
+
 impl<'s> Stored<'s> {
-    pub(crate) fn new(
-        session: &'s crate::onecall::Session<'s>,
-        pointer_bytes: u64,
-    ) -> Option<Self> {
-        let index = session.stored_function_index().ok()??;
-        Some(Stored {
+    pub(crate) fn new(session: &'s crate::onecall::Session<'s>, pointer_bytes: u64) -> Self {
+        let sweep = fields::sweep_texts(session).and_then(|texts| {
+            Some(Swept {
+                texts,
+                index: match session.stored_function_index().ok()? {
+                    Some(index) => index,
+                    None => session.functions(0, 1).ok()?.ok()?,
+                },
+                callers: crate::classes::propagate::caller_index(session),
+            })
+        });
+        Stored {
             session,
-            index,
-            callers: crate::classes::propagate::caller_index(session),
+            sweep,
             pointer_bytes,
-        })
+        }
+    }
+
+    /// The evidence of decompilation `artifact` of the function at `entry`.
+    fn body(&self, entry: u64, artifact: &str, graph: &str) -> Option<Arc<Body>> {
+        // A text never changes under its artifact ID, so its evidence is
+        // read once per process for every answer that reaches it.
+        type Key = (String, u64, String, u64);
+        type Bodies = std::sync::Mutex<HashMap<Key, Option<Arc<Body>>>>;
+        static BODIES: std::sync::OnceLock<Bodies> = std::sync::OnceLock::new();
+        let key = (
+            self.session.binary_id.to_owned(),
+            entry,
+            artifact.to_owned(),
+            self.pointer_bytes,
+        );
+        let bodies = BODIES.get_or_init(Default::default);
+        let known = bodies
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&key)
+            .cloned();
+        if let Some(body) = known {
+            return body;
+        }
+        let body = fields::pinned_lines(self.session, entry, artifact, graph)
+            .filter(|lines| lines.len() <= MAX_LINES)
+            .map(|lines| Arc::new(Body::read(&lines, entry, self.pointer_bytes)));
+        let mut bodies = bodies.lock().unwrap_or_else(|error| error.into_inner());
+        if bodies.len() >= MAX_CACHED_BODIES {
+            bodies.clear();
+        }
+        bodies.insert(key, body.clone());
+        body
+    }
+
+    /// What the code of the function at `entry` does with its argument
+    /// registers ([`callee_reads::analyze_whole`]), read once per process.
+    fn body_reads(
+        &self,
+        entry: u64,
+        convention: CallConvention,
+        large: bool,
+    ) -> Option<(callee_reads::BodyReads, bool)> {
+        type Key = (String, u64, std::mem::Discriminant<CallConvention>, bool);
+        type Reads = std::sync::Mutex<HashMap<Key, Option<(callee_reads::BodyReads, bool)>>>;
+        static READS: std::sync::OnceLock<Reads> = std::sync::OnceLock::new();
+        let key = (
+            self.session.binary_id.to_owned(),
+            entry,
+            std::mem::discriminant(&convention),
+            large,
+        );
+        let reads = READS.get_or_init(Default::default);
+        let known = reads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&key)
+            .cloned();
+        if let Some(known) = known {
+            return known;
+        }
+        let opened = crate::decompile::callees::analyze_opened(
+            self.session.root,
+            self.session.binary_id,
+            entry,
+            convention,
+            large,
+        );
+        let (found, sound) = match opened {
+            Some(found) => (found, true),
+            None => {
+                let Ok(Ok((_, image))) = self.session.image() else {
+                    return None;
+                };
+                let found = callee_reads::analyze_whole(image, entry, convention, large);
+                (found, image.capture_failure().is_none())
+            }
+        };
+        if sound {
+            let mut reads = reads.lock().unwrap_or_else(|error| error.into_inner());
+            if reads.len() >= MAX_CACHED_BODIES {
+                reads.clear();
+            }
+            reads.insert(key, found.clone());
+        }
+        found
     }
 }
 
@@ -1469,49 +1620,57 @@ impl World for Stored<'_> {
     }
 
     fn text(&self, entry: u64) -> Option<Text> {
-        // A text never changes under its artifact ID, so its evidence is
-        // read once per process for every answer that reaches it.
-        type Key = (String, u64, String, u64);
-        type Bodies = std::sync::Mutex<HashMap<Key, Option<Arc<Body>>>>;
-        static BODIES: std::sync::OnceLock<Bodies> = std::sync::OnceLock::new();
-        let (artifact, graph) = fields::stored_pin(self.session, entry)?;
-        let key = (
-            self.session.binary_id.to_owned(),
-            entry,
-            artifact.clone(),
-            self.pointer_bytes,
-        );
-        let bodies = BODIES.get_or_init(Default::default);
-        let known = bodies
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(&key)
-            .cloned();
-        let body = match known {
-            Some(body) => body,
-            None => {
-                let body = fields::pinned_lines(self.session, entry, &artifact, &graph)
-                    .filter(|lines| lines.len() <= MAX_LINES)
-                    .map(|lines| Arc::new(Body::read(&lines, entry, self.pointer_bytes)));
-                let mut bodies = bodies.lock().unwrap_or_else(|error| error.into_inner());
-                if bodies.len() >= MAX_CACHED_BODIES {
-                    bodies.clear();
-                }
-                bodies.insert(key, body.clone());
-                body
+        let (artifact, graph) = self.sweep.as_ref()?.texts.pin(entry)?;
+        Some(Text {
+            artifact: artifact.clone(),
+            body: self.body(entry, artifact, graph)?,
+        })
+    }
+
+    /// From the image alone: the answer is the same whichever functions
+    /// were decompiled before.
+    fn parameters_read(&self, entry: u64, abi: &str, all: bool) -> Option<ParametersRead> {
+        let (convention, registers) = match abi {
+            "win64" => (CallConvention::MicrosoftX64, 4),
+            "sysv-x86_64" => (CallConvention::SysvAmd64, 6),
+            _ => return None,
+        };
+        let mut whole = true;
+        let mut body = |address: u64| {
+            let mut found = self.body_reads(address, convention, false);
+            if all && found.as_ref().is_none_or(|(_, whole)| !whole) {
+                found = self.body_reads(address, convention, true).or(found);
             }
-        }?;
-        Some(Text { artifact, body })
+            whole &= found.as_ref().is_some_and(|(_, whole)| *whole);
+            found.map(|(reads, _)| reads)
+        };
+        let reads = callee_reads::resolve_reads(entry, &mut body)?;
+        let stack = callee_reads::resolve_stack_reads(entry, &mut body)?;
+        let highest = |mask: u32| (32 - mask.leading_zeros()) as usize;
+        let integers = (1u32 << registers) - 1;
+        let floats = reads >> callee_reads::FLOAT_READS_SHIFT & 0xff;
+        let count = if abi == "win64" {
+            // By position: a float takes its position's register.
+            highest((reads | floats) & integers)
+        } else {
+            highest(reads & integers) + floats.count_ones() as usize
+        };
+        let count = match highest(stack) {
+            0 => count,
+            slots => count.max(registers + slots),
+        };
+        Some(ParametersRead { count, whole })
     }
 
     fn callers(&self, entry: u64) -> Option<Vec<(u64, u64)>> {
         use crate::function_index::Containing;
-        let callers = self.callers.as_ref()?;
+        let swept = self.sweep.as_ref()?;
+        let callers = swept.callers.as_ref()?;
         if callers.may_be_taken(entry) {
             return None;
         }
         let (calls, jumps) = callers.sites_of(entry, MAX_CALLERS)?;
-        let holder = |site: u64| match self.index.containing(site) {
+        let holder = |site: u64| match swept.index.containing(site) {
             Containing::Inside(holder) => Some(holder.address),
             _ => None,
         };

@@ -1550,8 +1550,46 @@ pub(crate) fn signature_of_output(
 /// `convention`, without following what it forwards. `None` when the
 /// function cannot be traversed, lifted or built.
 pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<BodyReads> {
+    analyze_within(image, entry, convention, LIMITS, WORK_BUDGET).map(|(reads, _)| reads)
+}
+
+/// [`analyze`], and whether the graph holds all of the function's code (an
+/// indirect call or jump without a known target aside: what reaches one is
+/// in [`BodyReads::handed_unknown`] and [`BodyReads::unknown_exit`]). A body
+/// that is not whole may read more. With `large`, within the bounds a
+/// callee's signature is read with, many times the usual ones.
+pub(crate) fn analyze_whole(
+    image: &Image,
+    entry: u64,
+    convention: CallConvention,
+    large: bool,
+) -> Option<(BodyReads, bool)> {
+    let (limits, work) = if large {
+        (SIGNATURE_LIMITS, WORK_BUDGET * WHOLE_WORK)
+    } else {
+        (LIMITS, WORK_BUDGET)
+    };
+    analyze_within(image, entry, convention, limits, work)
+}
+
+/// How much more work a `large` [`analyze_whole`] may do than [`analyze`].
+const WHOLE_WORK: u64 = 8;
+
+fn analyze_within(
+    image: &Image,
+    entry: u64,
+    convention: CallConvention,
+    limits: Limits,
+    work_budget: u64,
+) -> Option<(BodyReads, bool)> {
     let profile = super::profile::profile(super::profile::NATIVE_HIR_PROFILE)?;
-    let graph = crate::analysis::analyze_function(image, entry, LIMITS).ok()?;
+    let graph = crate::analysis::analyze_function(image, entry, limits).ok()?;
+    let whole = graph.status == crate::analysis::AnalysisStatus::Complete
+        || (!graph.warnings.is_empty()
+            && graph.warnings.iter().all(|warning| {
+                warning.starts_with("unresolved indirect call at ")
+                    || warning.starts_with("unresolved indirect branch at ")
+            }));
     let mut ir = lift_function_for_schema(&graph, profile.ir_schema);
     // A stack probe hands back every register (the pipeline's contract):
     // `sub rsp, rax` after it lowers the stack by the size the function
@@ -1605,7 +1643,7 @@ pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<
     });
     drop(graph);
     let options = BuildOptions {
-        work_budget: WORK_BUDGET,
+        work_budget,
         call_results: true,
         ..BuildOptions::default()
     };
@@ -1643,7 +1681,7 @@ pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<
         reads.handed_unknown = (1 << argument_registers(convention).len()) - 1;
     }
     reads.results = paths;
-    Some(reads)
+    Some((reads, whole))
 }
 
 /// Whether `ir` starts (after an `endbr64`) with a call into a
@@ -1799,6 +1837,19 @@ impl StoredReads {
             .copied()
             .flatten()
             .or_else(|| image.unwind_facts().ranges.get(&entry).copied())
+    }
+
+    /// [`analyze_whole`] with the image this reader has open; `None` when
+    /// it has opened none.
+    pub(super) fn analyze_opened(
+        &self,
+        entry: u64,
+        convention: CallConvention,
+        large: bool,
+    ) -> Option<Option<(BodyReads, bool)>> {
+        let image = self.image.get()?.as_deref()?;
+        let found = analyze_whole(image, entry, convention, large);
+        image.capture_failure().is_none().then_some(found)
     }
 
     fn image(&self) -> Option<&Image> {
