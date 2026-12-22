@@ -723,19 +723,22 @@ pub(crate) fn code(
         },
         "instructions": {"old": old_decoded.instructions.len(), "new": new_decoded.instructions.len()},
     });
-    let correspondence = Correspondence::new(
+    let mut correspondence = Correspondence::new(
         map,
         [
             (&old_decoded, &old_keys, &old_resolver),
             (&new_decoded, &new_keys, &new_resolver),
         ],
     );
+    correspondence.own = pairs.of(false, old.ordinal);
     (value, correspondence)
 }
 
 /// Which data places and callees of the two bodies correspond.
 pub(crate) struct Correspondence {
     map: DataMap,
+    /// The pair the bodies are of, whose own votes say nothing here.
+    own: Option<u32>,
     /// Old, then new.
     sides: [Places; 2],
     /// The number a place both builds have goes by, per key that proves it:
@@ -779,6 +782,7 @@ impl Correspondence {
     fn new(map: DataMap, bodies: [Keyed<'_>; 2]) -> Self {
         let mut out = Self {
             map,
+            own: None,
             sides: Default::default(),
             ids: Default::default(),
             next_id: Default::default(),
@@ -1388,6 +1392,10 @@ impl<'a> Normaliser<'a> {
                 let class = Class::Place {
                     key,
                     address: value,
+                    other: self
+                        .places
+                        .map
+                        .elsewhere(self.is_new, value, self.places.own),
                 };
                 self.entity(class, text, word)
             }

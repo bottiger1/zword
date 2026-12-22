@@ -1512,6 +1512,9 @@ pub(crate) struct DataMap {
     /// Each new place some vote names, with the old place that names it
     /// (`None` when several do).
     claimed: HashMap<u64, Option<u64>>,
+    /// Per build (old, new), for each place whose votes disagree: every
+    /// vote, as the place of the other build and the pair that cast it.
+    disputed: [HashMap<u64, Vec<(u64, u32)>>; 2],
     /// Per build (old, new): the open extent of each writable place that
     /// has one, by address and width (see `Place::open`).
     open: [HashMap<(u64, u8), u64>; 2],
@@ -1778,6 +1781,19 @@ impl DataMap {
             }
         }
         voted.retain(|place, _| !conflicted.contains(place));
+        let mut disputed: [HashMap<u64, Vec<(u64, u32)>>; 2] = Default::default();
+        for (place, list) in &votes {
+            for (target, pair) in list {
+                if conflicted.contains(place) {
+                    let votes = disputed[0].entry(*place).or_default();
+                    votes.push((*target, *pair));
+                }
+                if claimed[target].is_none_or(|by| conflicted.contains(&by)) {
+                    let votes = disputed[1].entry(*target).or_default();
+                    votes.push((*place, *pair));
+                }
+            }
+        }
         let anchors: BTreeMap<u64, u64> = voted
             .iter()
             .filter(|(place, _)| {
@@ -1797,6 +1813,7 @@ impl DataMap {
             anchors,
             targets,
             claimed,
+            disputed,
             open: Default::default(),
             open_named: Default::default(),
         }
@@ -1838,6 +1855,30 @@ impl DataMap {
             return None;
         }
         Some(target)
+    }
+
+    /// Where the votes of the pairs other than `own` put a place in the
+    /// other build, for one the mapping does not place: at the address more
+    /// of them name than any other, or (`Some(None)`) at several alike.
+    /// `None` when none of them names the place. That proves nothing; it
+    /// says which place is not to be taken for it.
+    pub fn elsewhere(&self, is_new: bool, place: u64, own: Option<u32>) -> Option<Option<u64>> {
+        let Some(list) = self.disputed[usize::from(is_new)].get(&place) else {
+            let by = if is_new {
+                self.claimed.get(&place).copied().flatten()
+            } else {
+                self.voted.get(&place).copied()
+            };
+            return by.map(Some);
+        };
+        let mut counts: BTreeMap<u64, usize> = BTreeMap::new();
+        for (other, _) in list.iter().filter(|(_, pair)| Some(*pair) != own) {
+            *counts.entry(*other).or_default() += 1;
+        }
+        let most = *counts.values().max()?;
+        let mut best = counts.iter().filter(|(_, count)| **count == most);
+        let first = best.next().map(|(other, _)| *other);
+        Some(first.filter(|_| best.next().is_none()))
     }
 
     /// The old place the mapping puts at the new place `new`, if any.
@@ -7039,6 +7080,26 @@ mod tests {
         // A pair's own vote alone is no evidence.
         let alone = self::map(&[(0x6000, 0x9200, 4)]);
         assert_eq!(alone.mapped(0x6000), None);
+    }
+
+    /// A pair whose body took another place is told by the others' votes;
+    /// its own do not speak for it.
+    #[test]
+    fn the_other_pairs_votes_say_where_a_disputed_place_is_not() {
+        let map = map(&[
+            (0x5000, 0x9000, 1),
+            (0x5000, 0x9000, 2),
+            (0x5000, 0x9100, 3),
+            (0x5100, 0x9100, 1),
+            (0x5100, 0x9000, 3),
+            (0x5200, 0x9200, 4),
+        ]);
+        assert_eq!(map.elsewhere(false, 0x5000, Some(3)), Some(Some(0x9000)));
+        assert_eq!(map.elsewhere(true, 0x9100, Some(3)), Some(Some(0x5100)));
+        assert_eq!(map.elsewhere(true, 0x9000, Some(3)), Some(Some(0x5000)));
+        assert_eq!(map.elsewhere(false, 0x5100, Some(9)), Some(None));
+        assert_eq!(map.elsewhere(false, 0x5200, Some(4)), Some(Some(0x9200)));
+        assert_eq!(map.elsewhere(false, 0x5300, None), None);
     }
 
     #[test]

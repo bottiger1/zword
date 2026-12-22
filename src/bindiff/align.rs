@@ -49,10 +49,14 @@ pub(crate) enum Class {
     /// An offset below the stack pointer the code is entered with.
     Stack(u64),
     /// A place at an address, by what it holds: nothing else says that it
-    /// is the place of the other build.
+    /// is the place of the other build. `other` is where the rest of the
+    /// code puts it in the other build, when some of it does: at an
+    /// address, or (`Some(None)`) at several, so that no one place of the
+    /// other build may stand for it.
     Place {
         key: u64,
         address: u64,
+        other: Option<Option<u64>>,
     },
     /// A callee: `exact` says which, `key` what may stand for it in the
     /// other build (the same code, or the same symbol bound to the image's
@@ -376,7 +380,22 @@ fn compatible(old: &Class, new: &Class) -> bool {
         (Class::Variable, Class::Variable)
         | (Class::Label, Class::Label)
         | (Class::Structure, Class::Structure) => true,
-        (Class::Place { key: left, .. }, Class::Place { key: right, .. }) => left == right,
+        (
+            Class::Place {
+                key: left,
+                address: from,
+                other: forward,
+            },
+            Class::Place {
+                key: right,
+                address: to,
+                other: back,
+            },
+        ) => {
+            left == right
+                && forward.is_none_or(|place| place == Some(*to))
+                && back.is_none_or(|place| place == Some(*from))
+        }
         (
             Class::Callee {
                 exact: a,
@@ -1410,7 +1429,23 @@ mod tests {
                     ("v", Ok(_)) => Class::Variable,
                     ("L", Ok(_)) => Class::Label,
                     ("#", Ok(offset)) => Class::Stack(offset),
-                    ("p", Ok(address)) => Class::Place { key: 7, address },
+                    ("p", Ok(address)) => Class::Place {
+                        key: 7,
+                        address,
+                        other: None,
+                    },
+                    // A place the rest of the code puts at 50.
+                    ("q", Ok(address)) => Class::Place {
+                        key: 7,
+                        address,
+                        other: Some(Some(50)),
+                    },
+                    // One it puts at several.
+                    ("r", Ok(address)) => Class::Place {
+                        key: 7,
+                        address,
+                        other: Some(None),
+                    },
                     ("g", Ok(place)) => Class::Shared(place as u32),
                     ("x", Ok(_)) => Class::Differs,
                     _ => {
@@ -1531,6 +1566,25 @@ mod tests {
         assert_eq!((got.removed, got.added), (0, 0));
         assert!(got.doubtful);
         assert_eq!(got.summary["lines_equal_by_use"], 1);
+    }
+
+    /// The function writes another place than the one the rest of the code
+    /// has for it.
+    #[test]
+    fn a_place_the_other_code_puts_elsewhere_is_not_matched_by_use() {
+        let new = "void f(int a) {\n    *p30 = a;\n    done(a);\n}";
+        for old in ["q10", "r10"] {
+            let got = compared(
+                &format!("void f(int a) {{\n    *{old} = a;\n    done(a);\n}}"),
+                new,
+            );
+            assert_eq!((got.removed, got.added), (1, 1), "{old}: {:?}", got.lines);
+        }
+        let got = compared(
+            "void f(int a) {\n    *q10 = a;\n    done(a);\n}",
+            &new.replace("p30", "p50"),
+        );
+        assert_eq!((got.removed, got.added), (0, 0));
     }
 
     /// The error block stands before the rest in one build, after it in the
