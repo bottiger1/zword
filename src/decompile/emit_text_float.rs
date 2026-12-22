@@ -39,7 +39,7 @@ fn math_name(name: &str, bits: u16) -> String {
 }
 
 /// The name of the helper that gives a lane's bits as an integer.
-fn bits_helper(bits: u16) -> &'static str {
+pub(super) fn bits_helper(bits: u16) -> &'static str {
     match bits {
         32 => "__float_bits",
         80 => "__long_double_bits",
@@ -48,7 +48,7 @@ fn bits_helper(bits: u16) -> &'static str {
 }
 
 /// The name of the helper that reads an integer's bits as a lane.
-fn from_bits_helper(bits: u16) -> &'static str {
+pub(super) fn from_bits_helper(bits: u16) -> &'static str {
     match bits {
         32 => "__float_from_bits",
         _ => "__double_from_bits",
@@ -351,7 +351,54 @@ impl Printer<'_> {
         }
         match self.tree.var(id) {
             Some(var) => self.float_vars.get(var as usize).copied().flatten(),
-            None => lane_bits(self.function, id),
+            None => lane_bits(self.function, id)
+                .or_else(|| self.narrowed_lane(id).map(|(_, bits)| bits)),
+        }
+    }
+
+    /// The value a read of `id`, for a lane, prints in place of its
+    /// variable, and whether as its operation: what was just put there
+    /// ([`Printer::substitute`]), or a packed conversion that prints as the
+    /// scalar one. The variable is read then.
+    fn lane_in_place(&mut self, id: ValueId) -> Option<(ValueId, bool)> {
+        let var = self.tree.var(id)?;
+        if !self.floats
+            || self
+                .float_vars
+                .get(var as usize)
+                .copied()
+                .flatten()
+                .is_some()
+        {
+            return None;
+        }
+        if let Some(position) = self.folded.iter().position(|&(folded, ..)| folded == var) {
+            let (_, _, bind) = self.folded[position];
+            crate::decompile::calls::packed_conversion(self.function, bind)?;
+            self.folded.remove(position);
+            return Some((bind, true));
+        }
+        let returned = self.substitute.filter(|returned| returned.var() == var)?;
+        let (source, operation) = match returned {
+            Returned::Operand(_, source) => (source, false),
+            Returned::Operation(_, source) => (source, true),
+        };
+        if self.bits(source) != self.bits(id) || self.prints_pointer(source) {
+            return None;
+        }
+        self.substitute = None;
+        Some((source, operation))
+    }
+
+    /// `id` was printed as an integer operand: where it is the low lane of
+    /// a register parameter, the parameter holds integers, not a float.
+    fn note_integer_lane(&mut self, id: ValueId) {
+        let function = self.function;
+        if self.tree.var(id).is_none()
+            && let Op::Extract { lo: 0, v } = function.value(id).op
+            && let Op::LiveIn(var) = function.value(v).op
+        {
+            self.note_param_read(var, v);
         }
     }
 
@@ -407,20 +454,36 @@ impl Printer<'_> {
             self.operation(line, id, TERNARY);
             return;
         }
-        let value = self.function.value(id);
-        let name = from_bits_helper(bits);
-        self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
-        line.text.push('(');
-        self.operation(line, id, TOP);
-        line.text.push(')');
+        if self.bits(id) == 128 && bits != 80 {
+            self.low_lane_in(line, id, bits, TERNARY, true);
+        } else {
+            self.lane_operand_in(line, id, bits, TERNARY, true);
+        }
     }
 
     /// A value read as a lane of `bits`, binding at least as tightly as
     /// `min`.
     pub(super) fn lane_operand(&mut self, line: &mut Line, id: ValueId, bits: u16, min: u8) {
+        let mark = self.lane_read_as(id, super::lanes::LaneRead::Lane(bits));
+        self.lane_operand_in(line, id, bits, min, false);
+        self.lane_read_done(mark);
+    }
+
+    /// [`Self::lane_operand`], or with `define` the value being assigned to
+    /// its variable: its expression.
+    fn lane_operand_in(&mut self, line: &mut Line, id: ValueId, bits: u16, min: u8, define: bool) {
+        if !define && let Some((source, operation)) = self.lane_in_place(id) {
+            if operation && lane_bits(self.function, source) == Some(bits) {
+                self.operation(line, source, min);
+            } else {
+                self.lane_operand_in(line, source, bits, min, operation);
+            }
+            return;
+        }
+        let inline = define || self.tree.var(id).is_none();
         // A double extended load: through a `long double *`.
         if bits == 80
-            && self.tree.var(id).is_none()
+            && inline
             && self.function.value(id).bits == 80
             && let Op::Load { addr, .. } = self.function.value(id).op
             && !self.decls.pointer_loads.contains_key(&id)
@@ -430,7 +493,7 @@ impl Printer<'_> {
             self.deref_float = None;
             return;
         }
-        if self.float_bits(id) == Some(bits) {
+        if !define && self.float_bits(id) == Some(bits) {
             self.float_ok = true;
             self.operand(line, id, min);
             return;
@@ -438,14 +501,14 @@ impl Printer<'_> {
         let function = self.function;
         let value = function.value(id);
         if let Some(constant) = self.constant(id)
-            && self.tree.var(id).is_none()
+            && inline
             && let Some(text) = float_literal(constant, bits)
         {
             self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
             return;
         }
         // A load of a read-only constant: its value, with its address.
-        if self.tree.var(id).is_none()
+        if inline
             && value.bits == bits
             && let Op::Load { addr, .. } = value.op
             && let Some(constant) = function.read_only.get(&id).copied()
@@ -459,7 +522,7 @@ impl Printer<'_> {
             }
             return;
         }
-        if self.tree.var(id).is_none() && value.bits == bits {
+        if inline && value.bits == bits {
             match value.op {
                 // A load of the lane: through a pointer to its type.
                 Op::Load { addr, .. } if !self.decls.pointer_loads.contains_key(&id) => {
@@ -486,7 +549,11 @@ impl Printer<'_> {
         let name = from_bits_helper(bits);
         self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
         line.text.push('(');
-        self.operand(line, id, TOP);
+        if define {
+            self.operation(line, id, TOP);
+        } else {
+            self.operand(line, id, TOP);
+        }
         line.text.push(')');
     }
 
@@ -494,9 +561,35 @@ impl Printer<'_> {
     /// `fabsf(x)` for the sign idioms (`calls::sign_idiom`), the lane an
     /// instruction wrote, else `_mm_cvtss_f32(id)` / `_mm_cvtsd_f64(id)`.
     pub(super) fn low_lane(&mut self, line: &mut Line, id: ValueId, bits: u16, min: u8) {
+        let mark = self.lane_read_as(id, super::lanes::LaneRead::Lane(bits));
+        if self.tree.var(id).is_some() && self.float_bits(id) == Some(bits) {
+            // The variable holds that lane.
+            self.float_ok = true;
+            self.operand(line, id, min);
+        } else {
+            self.low_lane_in(line, id, bits, min, false);
+        }
+        self.lane_read_done(mark);
+    }
+
+    /// [`Self::low_lane`], or with `define` that lane of the value being
+    /// assigned to its variable: of its expression.
+    pub(super) fn low_lane_in(
+        &mut self,
+        line: &mut Line,
+        id: ValueId,
+        bits: u16,
+        min: u8,
+        define: bool,
+    ) {
+        if !define && let Some((source, operation)) = self.lane_in_place(id) {
+            self.low_lane_in(line, source, bits, min, operation);
+            return;
+        }
         let function = self.function;
         let value = function.value(id);
-        if self.floats && self.tree.var(id).is_none() {
+        let inline = define || self.tree.var(id).is_none();
+        if self.floats && inline {
             if let Some((sign, operand, lane)) = crate::decompile::calls::sign_idiom(function, id)
                 && lane.bits() == bits
             {
@@ -534,6 +627,23 @@ impl Printer<'_> {
                 self.lane_operand(line, v, bits, min);
                 return;
             }
+            // A constant register read for its low lane: the number there.
+            if value.bits == 128
+                && let Some(constant) = self
+                    .constant(id)
+                    .or_else(|| function.read_only.get(&id).copied())
+                && let Some(text) = exact_float_literal(constant & mask(bits), bits)
+            {
+                self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
+                if let Op::Load { addr, .. } = value.op {
+                    self.read_only_literal = true;
+                    self.cite(line, addr);
+                    if let Some(address) = self.constant(addr) {
+                        let _ = write!(line.text, " /* {address:#x} */");
+                    }
+                }
+                return;
+            }
             // A shuffle read for its low lane: the lane it moved there.
             if value.bits == 128
                 && let Some(source) = super::vector::low_lane_source(function, self.tree, id, bits)
@@ -543,7 +653,7 @@ impl Printer<'_> {
                 return;
             }
         }
-        if self.floats && self.tree.var(id).is_none() {
+        if self.floats && inline {
             // The low lane of a packed conversion: the scalar conversion of
             // the source's low lane.
             if let Some((op, source, to)) = crate::decompile::calls::packed_conversion(function, id)
@@ -571,6 +681,7 @@ impl Printer<'_> {
                             {
                                 self.cite(line, source);
                                 self.operand(line, v, UNARY);
+                                self.note_integer_lane(v);
                             }
                             _ => self.operand(line, source, UNARY),
                         }
@@ -592,7 +703,7 @@ impl Printer<'_> {
         // A register parameter: noted as read for its low lane, and
         // itself where it is declared that `float` or `double`.
         let parameter = match value.op {
-            Op::LiveIn(var) if self.tree.var(id).is_none() => Some(var),
+            Op::LiveIn(var) if inline => Some(var),
             _ => None,
         };
         if let Some(var) = parameter
@@ -614,6 +725,9 @@ impl Printer<'_> {
             self.lane_read = Some((id, bits));
         }
         match super::vector::Domain::of_float(bits) {
+            Some(domain) if define && !value.op.is_leaf() => {
+                self.vector_definition(line, id, domain)
+            }
             Some(domain) => self.vector_operand(line, id, domain, TOP),
             None => self.operand(line, id, TOP),
         }
@@ -868,6 +982,7 @@ impl Printer<'_> {
                 self.cast(line, id, &format!("int{width}_t"));
                 if !self.signed_truncation(line, a, width) {
                     self.operand(line, a, UNARY);
+                    self.note_integer_lane(a);
                 }
                 if parens {
                     line.text.push(')');

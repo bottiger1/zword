@@ -27,6 +27,9 @@ mod casts;
 #[path = "emit_text_float.rs"]
 mod float;
 
+#[path = "emit_text_lanes.rs"]
+mod lanes;
+
 #[path = "emit_text_vector.rs"]
 mod vector;
 
@@ -244,6 +247,10 @@ const MAX_HANDED_OVER: usize = 16;
 /// Stores one chained assignment holds (`store_chain`): a longer run is
 /// printed over several lines, and the search for a run stays linear.
 const MAX_CHAINED_STORES: usize = 8;
+
+/// Printings with improved declarations before the text gives up lanes: a
+/// place that became `float` can make a variable it feeds one as well.
+const MAX_RETYPED: usize = 4;
 
 /// The `// assumes:` clause of a function whose indexed stores from an
 /// address below the saves could reach the return address only by rising
@@ -945,6 +952,11 @@ struct Printer<'a> {
     floats: bool,
     /// The lane type of each variable (`float::float_vars`).
     float_vars: Vec<Option<u16>>,
+    /// The part of it the operations give (`float::float_vars`), without
+    /// what [`lanes`] adds.
+    own_lanes: Vec<Option<u16>>,
+    /// How this printing read its variables, as lanes (`lanes`).
+    lanes: lanes::LaneLog,
     /// The next operand is read as a lane: a lane prints as itself.
     float_ok: bool,
     /// Some operand printed as the literal a load of read-only image data
@@ -1185,6 +1197,7 @@ impl Printer<'_> {
         if let Some(position) = self.folded.iter().position(|&(folded, ..)| folded == var) {
             // The call that put the value there, printed in its place.
             self.note_other_read(var);
+            self.note_lane_other(var);
             let (_, effect, bind) = self.folded.remove(position);
             self.effect_expression(line, effect, bind);
             return;
@@ -1194,6 +1207,7 @@ impl Printer<'_> {
         {
             // The value just put into the variable, printed in its place.
             self.note_other_read(var);
+            self.note_lane_other(var);
             self.substitute = None;
             let (Returned::Operand(_, source) | Returned::Operation(_, source)) = returned;
             let operation = matches!(returned, Returned::Operation(..));
@@ -1232,6 +1246,7 @@ impl Printer<'_> {
             self.escaped[var as usize] = true;
         }
         self.note_var_read(var, value);
+        self.note_lane_read(var, value);
         let name = self.var_name(var);
         let source = self.function.value(value);
         let number = self.names[var as usize];
@@ -1690,6 +1705,33 @@ impl Printer<'_> {
             self.float_as_bits(line, id, bits, false);
             return;
         }
+        // The low lane of a register that prints as that lane.
+        if self.tree.var(id).is_none()
+            && let Some((register, bits)) = self.narrowed_lane(id)
+        {
+            self.cite(line, id);
+            match self.tree.var(register) {
+                Some(var) => {
+                    let mark = self.lane_read_as(register, lanes::LaneRead::Lane(bits));
+                    self.var_read(line, var, register);
+                    self.lane_read_done(mark);
+                }
+                None => self.low_lane(line, register, bits, min),
+            }
+            return;
+        }
+        // The low lane of an XMM register the function received: a read of
+        // the parameter for that lane.
+        if self.floats
+            && self.tree.var(id).is_none()
+            && let Op::Extract { lo: 0, v } = self.function.value(id).op
+            && matches!(self.bits(id), 32 | 64)
+            && self.bits(v) == 128
+            && self.tree.var(v).is_none()
+            && matches!(self.function.value(v).op, Op::LiveIn(_))
+        {
+            self.lane_read = Some((v, self.bits(id)));
+        }
         // The inferred-types layer: a typed pointer read as an integer is
         // converted to one (`(uint64_t)p`), as C requires; where a pointer
         // is read as a pointer the reader says so first (`pointer_ok`).
@@ -1801,6 +1843,17 @@ impl Printer<'_> {
     /// The lane of a floating-point value: `id` itself when it is the
     /// lane or the lane is not known, its low bits otherwise.
     fn float_operand(&mut self, line: &mut Line, id: ValueId, lane: FloatLane, min: u8) {
+        let mark = match lane {
+            FloatLane::Register => None,
+            _ => Some(self.lane_read_as(id, lanes::LaneRead::Lane(lane.bits()))),
+        };
+        self.float_operand_in(line, id, lane, min);
+        if let Some(mark) = mark {
+            self.lane_read_done(mark);
+        }
+    }
+
+    fn float_operand_in(&mut self, line: &mut Line, id: ValueId, lane: FloatLane, min: u8) {
         // A sign idiom or a packed conversion on a register: the bits of
         // `-x`, `fabsf(x)` or `(float)(int32_t)x`.
         if self.floats
@@ -1873,7 +1926,10 @@ impl Printer<'_> {
             line.text.push('(');
             self.low_lane(line, id, lane.bits(), TOP);
             line.text.push(')');
-        } else if lane != FloatLane::Register && self.bits(id) > lane.bits() {
+        } else if lane != FloatLane::Register
+            && self.bits(id) > lane.bits()
+            && self.float_bits(id) != Some(lane.bits())
+        {
             self.cast(line, id, &type_name(lane.bits()));
             self.operand(line, id, UNARY);
         } else {
@@ -2974,7 +3030,15 @@ impl Printer<'_> {
                     }
                 } else {
                     let name = format!("__insert{width}_into{bits}_at{lo}");
+                    let mark = if *lo == 0 {
+                        Some(self.lane_insert(id, *into, *v))
+                    } else {
+                        None
+                    };
                     self.call_like(line, id, &name, &[*into, *v]);
+                    if let Some(mark) = mark {
+                        self.lane_read_done(mark);
+                    }
                 }
             }
             Op::Flags {
@@ -3281,7 +3345,13 @@ impl Printer<'_> {
         // an aligned address (MOVAPS, an SSE operand: `*(__m128*)rcx`), as
         // the unaligned form of its type otherwise (MOVUPS, MOVDQU:
         // `*(__m128_u*)rcx`).
-        let float = self.deref_float.take().map(float::float_type).or_else(|| {
+        let lane = self.deref_float.take();
+        let place = self.lane_place(id, bits, address);
+        let declared = place.and_then(|place| self.declared_lane(place));
+        if let Some(place) = place {
+            self.note_lane_place(place, id, lane);
+        }
+        let float = lane.map(float::float_type).or_else(|| {
             self.deref_vector.take().map(|domain| {
                 if self.vector_access_aligned(value.origin) {
                     domain.type_name()
@@ -3290,12 +3360,19 @@ impl Printer<'_> {
                 }
             })
         });
+        // A place declared `float` is read and written as its bits through
+        // a pointer to the integer (`*(uint32_t*)&local_18`).
         let float_prefix = |printer: &mut Self, line: &mut Line| {
-            if let Some(float) = float {
-                let text = format!("*({float}*)&");
-                printer.token(line, &text, TokenKind::Operator, value.origin, value.basis);
-            }
+            let text = match (float, declared) {
+                (Some(_), Some(_)) if lane == declared => return,
+                (Some(float), _) => format!("*({float}*)&"),
+                (None, Some(_)) => format!("*({}*)&", type_name(bits)),
+                (None, None) => return,
+            };
+            printer.token(line, &text, TokenKind::Operator, value.origin, value.basis);
         };
+        // An access that needs no conversion, or one to the place's bits.
+        let direct = float.is_none() || (lane.is_some() && lane == declared);
         // The struct-types layer: a field of a frame object laid out as a
         // structure.
         if self.inferred()
@@ -3311,11 +3388,13 @@ impl Printer<'_> {
         {
             let name = named.name();
             let field = format!("field_{offset:x}");
-            float_prefix(self, line);
             // A load the layer types as a pointer's value is that pointer.
-            if let Some(&width) = self.decls.pointer_loads.get(&id) {
+            if float.is_none()
+                && let Some(&width) = self.decls.pointer_loads.get(&id)
+            {
                 self.cast(line, id, &format!("uint{width}_t *"));
             }
+            float_prefix(self, line);
             self.cite(line, address);
             self.token(line, &name, TokenKind::Local, value.origin, value.basis);
             self.token(line, ".", TokenKind::Operator, value.origin, value.basis);
@@ -3330,7 +3409,12 @@ impl Printer<'_> {
         {
             let name = param.name.clone();
             // A load the layer types as a pointer's value is that pointer.
-            if float.is_some() {
+            if float.is_some() || declared.is_some() {
+                if float.is_none()
+                    && let Some(&width) = self.decls.pointer_loads.get(&id)
+                {
+                    self.cast(line, id, &format!("uint{width}_t *"));
+                }
                 float_prefix(self, line);
             } else if let Some(&width) = self.decls.pointer_loads.get(&id) {
                 self.cast(line, id, &format!("uint{width}_t *"));
@@ -3368,10 +3452,11 @@ impl Printer<'_> {
         }
         // A field of a structure the struct-types layer recovered.
         if self.inferred()
-            && float.is_none()
+            && direct
             && let Some((base, index, field)) = self.decls.struct_field(address, bits)
             && self.struct_pointer(base) == Some(index as u16)
         {
+            float_prefix(self, line);
             let computed = self.function.value(address);
             self.pointer_ok = Some(base);
             self.operand(line, base, PRIMARY);
@@ -3394,9 +3479,10 @@ impl Printer<'_> {
         }
         // An element of an array at a fixed address (array-types layer).
         if self.inferred()
-            && float.is_none()
+            && direct
             && let Some(&(array, element)) = self.decls.array_at.get(&address)
         {
+            float_prefix(self, line);
             let computed = self.function.value(address);
             let base = self.decls.global_arrays[array].0;
             self.token(
@@ -5086,12 +5172,13 @@ impl Printer<'_> {
                     self.deref_vector = None;
                     line.text.push_str(" = ");
                     self.vector_operand(&mut line, *v, domain, TERNARY);
-                } else if self.float_bits(*v) == Some(bits) {
+                } else if let (mark, Some(lane)) = self.lane_store(id, *addr, *v) {
                     // A lane stored as its type.
-                    self.deref_float = Some(bits);
+                    self.deref_float = Some(lane);
                     self.dereference(&mut line, id, bits, *addr);
                     line.text.push_str(" = ");
-                    self.lane_operand(&mut line, *v, bits, TERNARY);
+                    self.lane_operand(&mut line, *v, lane, TERNARY);
+                    self.lane_read_done(mark);
                 } else if is_standard(bits) || bits == 128 {
                     self.dereference(&mut line, id, bits, *addr);
                     line.text.push_str(" = ");
@@ -5143,6 +5230,7 @@ impl Printer<'_> {
                         Dest::Other
                     };
                     self.give(&mut line, *v, dest, TERNARY, false);
+                    self.lane_read_done(0);
                 } else {
                     let name = format!("__store{bits}");
                     self.call_like(&mut line, id, &name, &[*addr, *v]);
@@ -5349,6 +5437,12 @@ impl Printer<'_> {
                     && self.memcmp.contains_key(bind)
                 {
                     self.memcmp_call(&mut line, id);
+                } else if let [(bind, var)] = results.as_slice()
+                    && self.bits(*bind) == 128
+                    && let Some(bits) = self.float_vars.get(*var as usize).copied().flatten()
+                {
+                    // A packed conversion read for its low lane: the scalar.
+                    self.low_lane_in(&mut line, *bind, bits, TERNARY, true);
                 } else {
                     self.intrinsic_effect(&mut line, id, &results);
                 }
@@ -5407,8 +5501,18 @@ impl Printer<'_> {
             self.var_write(&mut line, var, source.origin, source.basis);
             self.note_typed_write(var);
             line.text.push_str(" = ");
+            let lane = self.float_vars.get(var as usize).copied().flatten();
+            // The register's low lane.
+            if let Some(bits) = lane {
+                line.text.push_str(if bits == 32 {
+                    "_mm_cvtss_f32((__m128)"
+                } else {
+                    "_mm_cvtsd_f64((__m128d)"
+                });
+            }
             // A register's bits given to a vector variable.
             if self.floats
+                && lane.is_none()
                 && let Some(domain) = self.vectors.vars.get(var as usize).copied().flatten()
             {
                 self.cast(&mut line, bind, domain.type_name());
@@ -5421,6 +5525,9 @@ impl Printer<'_> {
                 source.origin,
                 source.basis,
             );
+            if lane.is_some() {
+                line.text.push(')');
+            }
             line.text.push(';');
             self.push(line);
         }
@@ -5561,10 +5668,24 @@ impl Printer<'_> {
                 line.text.push_str(" = ");
                 self.named(*src);
                 self.note_other_read(*src);
+                self.note_lane_move(*dst, *src);
                 let name = self.var_name(*src);
                 // Between a vector and a `uint128_t` variable, or two
                 // vector types: the conversion that keeps every bit.
+                let lane = |var: VarIx| self.float_vars.get(var as usize).copied().flatten();
                 let close = match (self.var_vector(*dst), self.var_vector(*src)) {
+                    // Between a lane's variable and one of its bits.
+                    _ if self.floats && lane(*dst) != lane(*src) => {
+                        let _ = match (lane(*dst), lane(*src)) {
+                            (Some(bits), None) => {
+                                write!(line.text, "{}(", float::from_bits_helper(bits))
+                            }
+                            (_, bits) => {
+                                write!(line.text, "{}(", float::bits_helper(bits.unwrap_or(32)))
+                            }
+                        };
+                        ")"
+                    }
                     (Some(Some(to)), Some(None)) => {
                         let _ = write!(line.text, "({})", to.type_name());
                         ""
@@ -5597,6 +5718,7 @@ impl Printer<'_> {
                 let source = function.value(*value);
                 self.var_write(line, *var, source.origin, source.basis);
                 line.text.push_str(" = ");
+                let mark = self.lane_assignment(*var, *value);
                 match self.float_vars.get(*var as usize).copied().flatten() {
                     Some(bits) if self.floats => self.lane_value(line, *value, bits),
                     _ => {
@@ -5605,12 +5727,20 @@ impl Printer<'_> {
                         self.note_typed_write(*var);
                     }
                 }
+                self.lane_assignment_done(mark);
             }
             Stmt::Copy { var, source } => {
                 let value = function.value(*source);
                 self.var_write(line, *var, value.origin, value.basis);
                 line.text.push_str(" = ");
+                let mark = match self.tree.var(*source) {
+                    Some(_) => self.lane_read_as(*source, lanes::LaneRead::Into(*var)),
+                    None => self.lane_assignment(*var, *source),
+                };
                 match self.float_vars.get(*var as usize).copied().flatten() {
+                    Some(bits) if self.floats && self.bits(*source) == 128 => {
+                        self.low_lane(line, *source, bits, TERNARY)
+                    }
                     Some(bits) if self.floats => self.lane_operand(line, *source, bits, TERNARY),
                     _ => {
                         let dest = self.var_dest(*var);
@@ -5618,6 +5748,7 @@ impl Printer<'_> {
                         self.note_typed_write(*var);
                     }
                 }
+                self.lane_assignment_done(mark);
             }
             _ => {}
         }
@@ -7112,11 +7243,27 @@ impl Printer<'_> {
                 .then(|| printer.vector_domain(v))
                 .flatten()
         };
+        // One type for the line: a lane where the value is one or some
+        // place is declared as one.
+        let stores = |printer: &Self, node: &Node| match node {
+            Node::Stmt(Stmt::Effect { value, .. }) => match printer.function.value(*value).op {
+                Op::Store { addr, v, .. } => Some((*value, addr, v)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let mark = self.lane_mark();
+        let mut lane = None;
         for node in run {
-            if let Node::Stmt(Stmt::Effect { value, .. }) = node
-                && let Op::Store { addr, v, .. } = self.function.value(*value).op
-            {
-                self.deref_float = self.float_bits(v).filter(|&bits| bits == self.bits(v));
+            if let Some((value, addr, v)) = stores(self, node) {
+                lane = lane.or(self.lane_store(value, addr, v).1);
+            }
+        }
+        self.lane_stores_joined(mark);
+        for node in run {
+            if let Some((value, addr, v)) = stores(self, node) {
+                let value = &value;
+                self.deref_float = lane;
                 self.deref_vector = vector(self, v);
                 self.dereference(&mut line, *value, self.bits(v), addr);
                 self.deref_vector = None;
@@ -7125,15 +7272,15 @@ impl Printer<'_> {
             }
         }
         if let Some(v) = last {
-            match (
-                self.float_bits(v).filter(|&bits| bits == self.bits(v)),
-                vector(self, v),
-            ) {
+            match (lane, vector(self, v)) {
                 (Some(bits), _) => self.lane_operand(&mut line, v, bits, TERNARY),
                 (None, Some(domain)) => self.vector_operand(&mut line, v, domain, TERNARY),
-                (None, None) => self.operand(&mut line, v, TERNARY),
+                (None, None) => {
+                    self.operand(&mut line, v, TERNARY);
+                }
             }
         }
+        self.lane_read_done(mark);
         line.text.push(';');
         let mark = self.lines.len();
         self.push(line);
@@ -8047,6 +8194,13 @@ impl Printer<'_> {
                     .map(|param| type_name(param.bits)),
                 _ => None,
             };
+            let inferred = match param.place {
+                ParamPlace::Stack { offset } => self
+                    .declared_lane(lanes::LanePlace::Stack(i64::from(offset)))
+                    .map(|bits| float::float_type(bits).to_owned())
+                    .or(inferred),
+                _ => inferred,
+            };
             let ty = if float {
                 match param.place {
                     ParamPlace::Register(var) => self.vector_param_type(var),
@@ -8357,7 +8511,8 @@ impl Printer<'_> {
         // The frame slots and globals the inferred-types layer names, by
         // width: `uint64_t local_28, local_30;`, `extern uint32_t g_6b094;`.
         for global in [false, true] {
-            for bits in [8u16, 16, 32, 64] {
+            let widths = [8u16, 16, 32, 64].map(|bits| (bits, false));
+            for (bits, lane) in widths.into_iter().chain([(32, true), (64, true)]) {
                 let names: Vec<String> = self
                     .decls
                     .named
@@ -8366,6 +8521,7 @@ impl Printer<'_> {
                     .filter(|&(index, named)| {
                         self.named_used[index]
                             && named.bits == bits
+                            && self.declared_lane(lanes::LanePlace::Named(index)).is_some() == lane
                             && named.array == 0
                             && !self.decls.named_types.contains_key(&index)
                             && matches!(named.place, super::inferred_types::Place::Global(_))
@@ -8380,7 +8536,10 @@ impl Printer<'_> {
                 if global {
                     line.text.push_str("extern ");
                 }
-                line.text.push_str(&type_name(bits));
+                match lane {
+                    true => line.text.push_str(float::float_type(bits)),
+                    false => line.text.push_str(&type_name(bits)),
+                }
                 for (index, name) in names.iter().enumerate() {
                     line.text.push_str(if index == 0 { " " } else { ", " });
                     let kind = if global {
@@ -8438,7 +8597,10 @@ impl Printer<'_> {
             }
             let mut line = Line::new(1);
             line.text.push_str("extern ");
-            line.text.push_str(&type_name(bits));
+            match self.declared_lane(lanes::LanePlace::Array(index)) {
+                Some(bits) => line.text.push_str(float::float_type(bits)),
+                None => line.text.push_str(&type_name(bits)),
+            }
             line.text.push(' ');
             self.token(
                 &mut line,
@@ -9083,6 +9245,11 @@ fn emit_tree(
     } else {
         vector::Vectors::default()
     };
+    let own_lanes = if profile.has_readable_text() {
+        float::float_vars(function, &tree)
+    } else {
+        Vec::new()
+    };
     let print = |hoisted: Vec<bool>,
                  condensed: condense::Plan,
                  vectors: vector::Vectors,
@@ -9170,11 +9337,12 @@ fn emit_tree(
             array_types: profile.has_array_types(),
             cast_types: profile.has_exact_casts() && profile.has_cast_types(),
             floats: profile.has_readable_text(),
-            float_vars: if profile.has_readable_text() {
-                float::float_vars(function, &tree)
-            } else {
-                Vec::new()
+            float_vars: match &vectors.lanes {
+                Some(lanes) => lanes.vars.clone(),
+                None => own_lanes.clone(),
             },
+            own_lanes: own_lanes.clone(),
+            lanes: lanes::LaneLog::new(tree.vars.len()),
             float_ok: false,
             read_only_literal: false,
             bare_signed: None,
@@ -9257,27 +9425,42 @@ fn emit_tree(
         printer = print(hoisted, plan, vectors, printed);
     }
     // A `uint128_t` variable or parameter that the text reads only as one
-    // vector type is declared as that type: the text is printed again with
+    // vector type is declared as that type, and a variable it reads as a
+    // lane as `float` or `double` (`lanes`): the text is printed again with
     // it (the reads lose their casts), which may let another one follow.
     // Only one printing is held at a time: the one replaced is released
     // first, and printed again from its inputs in the rare case that the
     // new one is given up.
-    for _ in 0..3 {
+    for _ in 0..MAX_RETYPED {
         let Some(retyped) = printer.retyped() else {
             break;
         };
         let hoisted = printer.hoisted.clone();
         let condensed = printer.condensed.clone();
         let escaped = std::mem::take(&mut printer.escaped);
-        let kept = std::mem::replace(&mut printer.vectors, retyped.clone());
+        let holds = printer.lanes_hold();
+        let mut kept = std::mem::replace(&mut printer.vectors, retyped.clone());
         drop(printer);
         let next = print(hoisted.clone(), condensed.clone(), retyped, printed);
         if next.fold_failed || next.escaped != escaped {
             drop(next);
+            if !holds {
+                kept.lanes = None;
+            }
             printer = print(hoisted, condensed, kept, printed);
             break;
         }
         printer = next;
+    }
+    // The last printing holds a register as its low lane that some reader
+    // takes whole: without the lanes.
+    if !printer.lanes_hold() {
+        let hoisted = printer.hoisted.clone();
+        let condensed = printer.condensed.clone();
+        let mut vectors = printer.vectors.clone();
+        drop(printer);
+        vectors.lanes = None;
+        printer = print(hoisted, condensed, vectors, printed);
     }
     let Printer {
         mut lines,
@@ -9292,15 +9475,25 @@ fn emit_tree(
         params_shown,
         var_types,
         unforwarded,
+        vectors,
         ..
     } = printer;
+    // The places the text declares `float` or `double` (`lanes`).
+    let lane_of = |place: lanes::LanePlace| {
+        let lanes = vectors.lanes.as_ref()?;
+        lanes.places.get(&place).copied()
+    };
     let mut library_types = rendered
         .as_ref()
         .and_then(|rendered| rendered.report(function, summary, &names));
     // The types the inferred-types layer printed, each labelled inferred.
     let mut inferred = Vec::new();
     for (var, &number) in names.iter().enumerate() {
-        if let Some(decl) = decls.var(var as VarIx).filter(|_| number != 0) {
+        let lane = vectors
+            .lanes
+            .as_ref()
+            .is_some_and(|lanes| lanes.vars[var].is_some());
+        if let Some(decl) = decls.var(var as VarIx).filter(|_| number != 0 && !lane) {
             inferred.push((format!("v{number}"), "local", decl));
         }
     }
@@ -9351,6 +9544,7 @@ fn emit_tree(
                 .stack_params
                 .at(i64::from(offset))
                 .filter(|stack| stack.bits < 64)
+            && lane_of(lanes::LanePlace::Stack(stack.offset)).is_none()
         {
             inferred.push((
                 param.name.clone(),
@@ -9596,11 +9790,24 @@ fn emit_tree(
     let definitions: Vec<SourceLine> = decls
         .structs
         .iter()
-        .filter(|structure| {
+        .enumerate()
+        .filter(|(_, structure)| {
             let spelled = format!("struct {} ", structure.name);
             lines.iter().any(|line| line.text.contains(&spelled))
         })
-        .flat_map(|structure| decls.definition(structure))
+        .flat_map(|(index, structure)| {
+            let mut definition = decls.definition(structure);
+            for field in &structure.fields {
+                if let Some(bits) = lane_of(lanes::LanePlace::Field(index, field.offset)) {
+                    let name = field.name();
+                    let integer = format!("    {} {name};", type_name(field.bits));
+                    if let Some(line) = definition.iter_mut().find(|line| **line == integer) {
+                        *line = format!("    {} {name};", float::float_type(bits));
+                    }
+                }
+            }
+            definition
+        })
         .map(|text| SourceLine {
             frame_store: None,
             text,

@@ -514,7 +514,7 @@ fn a_value_that_cannot_be_placed_stays_partial_with_its_reason() {
         &block(&[&[0xf3, 0x0f, 0xe6, 0xc0], RET]),
         (Return, ENTRY),
         "/*?*/ /*double*/ uint64_t sub_140001000(__m128i xmm0)",
-        &["return /*?*/ /*double*/ __double_bits(_mm_cvtsd_f64(_mm_cvtepi32_pd(xmm0)));"],
+        &["return /*?*/ /*double*/ __double_bits((double)(int32_t)xmm0);"],
     );
     // movups xmm0, [rcx]; ret: sixteen bytes, of no known lane.
     kept(&block(&[&[0x0f, 0x10, 0x01], RET]), (Return, ENTRY));
@@ -751,11 +751,11 @@ fn a_value_that_is_an_argument_on_one_path_and_returned_on_the_other() {
     assert_eq!(
         after.body(),
         [
-            "uint128_t v1 = (uint128_t)*(uint32_t*)rcx;",
-            "if ((uint32_t)rdx == 0) return /*float*/ (uint32_t)v1;",
+            "float v1 = *(float*)rcx;",
+            "if ((uint32_t)rdx == 0) return /*float*/ __float_bits(v1);",
             "sub_14000200d(/*float*/ *(uint32_t*)rcx) /* arguments inferred */;",
-            "v1 = __result_xmm0();",
-            "return /*float*/ (uint32_t)v1;",
+            "v1 = _mm_cvtss_f32((__m128)__result_xmm0());",
+            "return /*float*/ __float_bits(v1);",
         ]
     );
 }

@@ -104,6 +104,9 @@ pub(super) struct Vectors {
     pub(super) scalar_params: HashMap<VarId, u16>,
     /// The values that move whole 32-bit lanes of others, with the lanes.
     pub(super) shuffles: HashMap<ValueId, [Lane; 4]>,
+    /// The variables that hold lanes, once a printing showed how the text
+    /// reads them ([`super::lanes`]).
+    pub(super) lanes: Option<super::lanes::LaneVars>,
 }
 
 /// The result type of a packed operation that fixes it.
@@ -562,6 +565,7 @@ pub(super) fn vectors(function: &Function, tree: &Tree) -> Vectors {
         params: HashMap::new(),
         scalar_params: HashMap::new(),
         shuffles,
+        lanes: None,
     }
 }
 
@@ -770,7 +774,10 @@ impl Printer<'_> {
     /// Note a read of the register parameter `var` through its entry value
     /// `id`.
     pub(super) fn note_param_read(&mut self, var: VarId, id: ValueId) {
-        let lane = self.lane_read.take().filter(|&(at, _)| at == id);
+        let lane = self.lane_read.filter(|&(at, _)| at == id);
+        if lane.is_some() {
+            self.lane_read = None;
+        }
         let read = self.take_vector_read(id);
         let reads = self.reads.params.entry(var).or_default();
         match lane {
@@ -834,6 +841,17 @@ impl Printer<'_> {
         }
         let mut vectors = self.vectors.clone();
         let mut changed = false;
+        if let Some(lanes) = self.lane_types() {
+            vectors.lanes = Some(lanes);
+            changed = true;
+        }
+        let lane = |var: usize| match &vectors.lanes {
+            Some(lanes) => lanes.vars.get(var).copied().flatten(),
+            None => self.float_vars.get(var).copied().flatten(),
+        };
+        let lanes: Vec<bool> = (0..self.reads.vars.len())
+            .map(|var| lane(var).is_some())
+            .collect();
         for (var, reads) in self.reads.vars.iter().enumerate() {
             let Reads::Only(domain) = *reads else {
                 continue;
@@ -842,7 +860,7 @@ impl Printer<'_> {
             let integer = info.bits == 128
                 && info.class == Class::Int
                 && vectors.vars.get(var).copied().flatten().is_none()
-                && self.float_vars.get(var).copied().flatten().is_none()
+                && !lanes[var]
                 && self.memcmp_vars.get(var) != Some(&true);
             if integer && self.reads.untyped_writes[var] == 0 {
                 vectors.vars[var] = Some(domain);
@@ -919,6 +937,26 @@ impl Printer<'_> {
                 }
             }
             _ => self.operand(line, id, min),
+        }
+    }
+
+    /// The expression of `id`, which is being assigned, as a vector of type
+    /// `want`.
+    pub(super) fn vector_definition(&mut self, line: &mut Line, id: ValueId, want: Domain) {
+        match self.shown_vector(id, true) {
+            Shown::Vector(have) if have != want => {
+                let value = self.function.value(id);
+                let name = format!("_mm_cast{}_{}", have.suffix(), want.suffix());
+                self.token(line, &name, TokenKind::Intrinsic, value.origin, value.basis);
+                line.text.push('(');
+                self.operation(line, id, TOP);
+                line.text.push(')');
+            }
+            Shown::Vector(_) => self.operation(line, id, TOP),
+            _ => {
+                self.cast(line, id, want.type_name());
+                self.operation(line, id, UNARY);
+            }
         }
     }
 

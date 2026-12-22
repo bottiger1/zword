@@ -300,10 +300,10 @@ struct Context<'a> {
     unseen_folds: std::cell::RefCell<BTreeSet<u64>>,
     /// The bytes of each field the struct-types layer's definitions name
     /// (`field_10`); `None` when two structures give one name two widths.
-    struct_fields: HashMap<String, Option<(u64, bool)>>,
+    struct_fields: StructFields,
     /// The bytes of the frame slots and globals the inferred-types layer
     /// names, from their declarations on the page (`named_widths`).
-    named_widths: HashMap<String, (u64, bool)>,
+    named_widths: HashMap<String, (u64, Read)>,
     /// How the function's text declares each variable.
     decls: HashMap<String, flow::Decl>,
     /// The struct-types layer's structures of the function, by name.
@@ -388,13 +388,46 @@ fn return_bytes<'l>(mut lines: impl Iterator<Item = &'l str>) -> Option<u64> {
 
 /// The fields of the structures the struct-types layer defines above a
 /// function (`struct s_<entry>_<n> {` ... `uint32_t field_10;` ... `};`),
-/// with their bytes and whether they are pointers; a name two definitions
-/// declare otherwise is `None`.
-fn struct_fields<'l>(lines: impl Iterator<Item = &'l str>) -> HashMap<String, Option<(u64, bool)>> {
-    let mut fields: HashMap<String, Option<(u64, bool)>> = HashMap::new();
+/// with their bytes and what the declared type reads them as.
+#[derive(Default)]
+struct StructFields {
+    /// Under the name of the structure and of the field.
+    own: HashMap<(String, String), (u64, Read)>,
+    /// Under the name of the field alone; one two definitions declare
+    /// otherwise is `None`.
+    any: HashMap<String, Option<(u64, Read)>>,
+}
+
+impl StructFields {
+    fn is_empty(&self) -> bool {
+        self.any.is_empty()
+    }
+
+    /// The field `name` of what a pointer declared `spelling`
+    /// (`struct s_1000_1 *`) points to; without a declaration, of every
+    /// structure that has one of that name, where they agree.
+    fn get(&self, spelling: Option<&str>, name: &str) -> Option<(u64, Read)> {
+        spelling
+            .and_then(|spelling| spelling.strip_prefix("struct ")?.strip_suffix('*'))
+            .and_then(|structure| {
+                self.own
+                    .get(&(structure.trim_end().to_owned(), name.to_owned()))
+                    .copied()
+            })
+            .or_else(|| *self.any.get(name)?)
+    }
+}
+
+/// The definitions among `lines`.
+fn struct_fields<'l>(lines: impl Iterator<Item = &'l str>) -> StructFields {
+    let mut fields = StructFields::default();
+    let mut structure = String::new();
     let mut inside = false;
     for line in lines {
-        if line.starts_with("struct s_") && line.ends_with(" {") {
+        if line.starts_with("struct s_")
+            && let Some(head) = line.strip_suffix(" {")
+        {
+            structure = head["struct ".len()..].to_owned();
             inside = true;
             continue;
         }
@@ -419,15 +452,24 @@ fn struct_fields<'l>(lines: impl Iterator<Item = &'l str>) -> HashMap<String, Op
         let bytes = match ty {
             "uint8_t" => 1,
             "uint16_t" => 2,
-            "uint32_t" => 4,
-            "uint64_t" | "pointer" => 8,
+            "uint32_t" | "float" => 4,
+            "uint64_t" | "double" | "pointer" => 8,
             _ => continue,
         };
         if !name.starts_with("field_") {
             continue;
         }
-        let declared = (bytes, ty == "pointer");
+        let read = match ty {
+            "pointer" => Read::Pointer { step: None },
+            "float" | "double" => Read::Float,
+            _ => Read::Integer { signed: false },
+        };
+        let declared = (bytes, read);
         fields
+            .own
+            .insert((structure.clone(), name.to_owned()), declared);
+        fields
+            .any
             .entry(name.to_owned())
             .and_modify(|known| {
                 if *known != Some(declared) {
@@ -751,12 +793,12 @@ fn is_identifier(text: &str) -> bool {
 /// (`local_<hex>`, `local_<hex>_<bits>`, `home_<hex>`, `g_<hex>`), read from their
 /// declarations: `uint32_t local_24, local_c;`, `extern uint64_t g_6b4f0;`,
 /// or a pointer on a line of its own (`const char *local_30;`), and
-/// whether they are pointers. A name two declarations declare otherwise
-/// has none.
+/// what the declared type reads them as. A name two declarations declare
+/// otherwise has none.
 fn named_widths<'l>(
     lines: impl Iterator<Item = &'l str>,
     pointer_size: u64,
-) -> HashMap<String, (u64, bool)> {
+) -> HashMap<String, (u64, Read)> {
     let named = |name: &str| {
         let hex =
             |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_hexdigit());
@@ -773,20 +815,23 @@ fn named_widths<'l>(
             None => name.strip_prefix("g_").is_some_and(hex),
         }
     };
-    let mut widths: HashMap<String, Option<(u64, bool)>> = HashMap::new();
+    let mut widths: HashMap<String, Option<(u64, Read)>> = HashMap::new();
     for line in lines {
         let Some(declaration) = line.trim().strip_suffix(';') else {
             continue;
         };
         let declaration = declaration.strip_prefix("extern ").unwrap_or(declaration);
-        let (bytes, pointer, names): (u64, bool, Vec<&str>) = match declaration.split_once(' ') {
-            Some(("uint8_t", names)) => (1, false, names.split(", ").collect()),
-            Some(("uint16_t", names)) => (2, false, names.split(", ").collect()),
-            Some(("uint32_t", names)) => (4, false, names.split(", ").collect()),
-            Some(("uint64_t", names)) => (8, false, names.split(", ").collect()),
+        let integer = Read::Integer { signed: false };
+        let (bytes, read, names): (u64, Read, Vec<&str>) = match declaration.split_once(' ') {
+            Some(("uint8_t", names)) => (1, integer, names.split(", ").collect()),
+            Some(("uint16_t", names)) => (2, integer, names.split(", ").collect()),
+            Some(("uint32_t", names)) => (4, integer, names.split(", ").collect()),
+            Some(("uint64_t", names)) => (8, integer, names.split(", ").collect()),
+            Some(("float", names)) => (4, Read::Float, names.split(", ").collect()),
+            Some(("double", names)) => (8, Read::Float, names.split(", ").collect()),
             _ => match declaration.rsplit_once(" *") {
                 Some((_, name)) if !name.contains([' ', ',', '*']) => {
-                    (pointer_size, true, vec![name])
+                    (pointer_size, Read::Pointer { step: None }, vec![name])
                 }
                 _ => continue,
             },
@@ -798,11 +843,11 @@ fn named_widths<'l>(
             widths
                 .entry(name.to_owned())
                 .and_modify(|known| {
-                    if *known != Some((bytes, pointer)) {
+                    if *known != Some((bytes, read)) {
                         *known = None;
                     }
                 })
-                .or_insert(Some((bytes, pointer)));
+                .or_insert(Some((bytes, read)));
         }
     }
     widths
@@ -4437,8 +4482,9 @@ impl Context<'_> {
                         })
                         .map_or(Kind::Unknown, value::spelled)
                 },
-                field: &|name| match self.struct_fields.get(name) {
-                    Some(Some((_, false))) => Kind::Integer,
+                field: &|base, name| match self.struct_fields.get(spelled(base), name) {
+                    Some((_, Read::Integer { .. })) => Kind::Integer,
+                    Some((bytes, Read::Float)) => Kind::Float(bytes),
                     _ => Kind::Unknown,
                 },
                 result: &|name| {
@@ -5414,7 +5460,7 @@ impl Context<'_> {
         } else {
             self.named_widths
                 .get(place)
-                .filter(|(_, pointer)| !pointer)
+                .filter(|(_, read)| matches!(read, Read::Integer { .. }))
                 .map(|(size, _)| *size)
         };
         if !width.is_some_and(|width| width <= bytes) {
@@ -5562,7 +5608,7 @@ impl Context<'_> {
             Some(name) => (true, name),
             None => (false, original),
         };
-        let (size, pointer) = *self.named_widths.get(name)?;
+        let (size, read) = *self.named_widths.get(name)?;
         let (shown, ty, kind) = match kind {
             TokenKind::Local => {
                 let var = self.slots.get(&slot_offset(name)?)?.clone();
@@ -5587,14 +5633,7 @@ impl Context<'_> {
         let text = if taken {
             format!("&{shown}")
         } else {
-            let (read, spelled) = if pointer {
-                (Read::Pointer { step: None }, "void *".to_owned())
-            } else {
-                (
-                    Read::Integer { signed: false },
-                    format!("uint{}_t", size * 8),
-                )
-            };
+            let spelled = declared_spelling(size, read);
             self.exact(
                 line_text,
                 start,
@@ -5751,7 +5790,8 @@ impl Context<'_> {
         let end = field_at + usize::from(field.len);
         let name = text.get(field_at..end)?;
         let offset = i64::from_str_radix(name.strip_prefix("field_")?, 16).ok()?;
-        let (size, pointer) = (*self.struct_fields.get(name)?)?;
+        let declared = self.spellings.get(ident).map(String::as_str);
+        let (size, read) = self.struct_fields.get(declared, name)?;
         let ty = self.vars.get(ident)?.ty.clone();
         let pointee = match self.strip(&ty) {
             Ty::Pointer { to, .. } => *to,
@@ -5764,14 +5804,7 @@ impl Context<'_> {
             shown
         };
         let (member, member_ty) = self.member(&base_text, &pointee, offset, size)?;
-        let (read, spelled) = if pointer {
-            (Read::Pointer { step: None }, "void *".to_owned())
-        } else {
-            (
-                Read::Integer { signed: false },
-                format!("uint{}_t", size * 8),
-            )
-        };
+        let spelled = declared_spelling(size, read);
         let shown = self.exact(text, start, end, member, &member_ty, read, &spelled)?;
         Some(LineEdit {
             start,
@@ -7217,6 +7250,17 @@ enum Read {
     },
 }
 
+/// The type the text declares a field, a slot or a global of `size` bytes
+/// read as `read` with.
+fn declared_spelling(size: u64, read: Read) -> String {
+    match read {
+        Read::Integer { .. } => format!("uint{}_t", size * 8),
+        Read::Float if size == 4 => "float".to_owned(),
+        Read::Float => "double".to_owned(),
+        Read::Pointer { .. } => "void *".to_owned(),
+    }
+}
+
 /// Where the shown expression stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Standing {
@@ -8594,6 +8638,31 @@ mod tests {
             shown(&set, "    v1 = rdi->field_4;"),
             "    v1 = c->field_4;"
         );
+    }
+
+    /// A field is what the structure its pointer is declared with has:
+    /// two definitions may declare fields of one name otherwise.
+    #[test]
+    fn an_inferred_field_is_the_one_of_its_pointer_s_structure() {
+        let fields = struct_fields(
+            [
+                "struct s_1000_1 {",
+                "    uint32_t field_4;",
+                "    float field_8;",
+                "};",
+                "struct s_1000_2 {",
+                "    float field_4;",
+                "    float field_8;",
+                "};",
+            ]
+            .into_iter(),
+        );
+        let integer = Some((4, Read::Integer { signed: false }));
+        let float = Some((4, Read::Float));
+        assert_eq!(fields.get(Some("struct s_1000_1 *"), "field_4"), integer);
+        assert_eq!(fields.get(Some("struct s_1000_2 *"), "field_4"), float);
+        assert_eq!(fields.get(None, "field_4"), None);
+        assert_eq!(fields.get(None, "field_8"), float);
     }
 
     /// A parameter typed as a structure pointer that the text indexes,

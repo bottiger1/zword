@@ -982,9 +982,10 @@ fn a_call_s_floating_point_result_is_handed_to_a_callee_that_reads_it() {
     let (status, text) = answer(&pe, "0x1400010e0");
     assert_eq!(status, "complete", "{text}");
     for line in [
-        "        v1 = (uint128_t)rcx[1];\n",
-        "        v1 = __result_xmm0();\n",
-        " = sub_140001030(/*float*/ (uint32_t)v1, rcx + 4 /* 0x10 bytes */);\n",
+        "    float v1;\n",
+        "        v1 = *(float*)(rcx + 1 /* 4 bytes */);\n",
+        "        v1 = _mm_cvtss_f32((__m128)__result_xmm0());\n",
+        " = sub_140001030(/*float*/ __float_bits(v1), rcx + 4 /* 0x10 bytes */);\n",
     ] {
         assert!(text.contains(line), "{text}");
     }
@@ -992,7 +993,7 @@ fn a_call_s_floating_point_result_is_handed_to_a_callee_that_reads_it() {
     let (status, text) = answer(&pe, "0x140001120");
     assert_eq!(status, "complete", "{text}");
     assert!(
-        text.contains(" = sub_140001030(/*float*/ (uint32_t)v2, rcx + 2 /* 8 bytes */);\n"),
+        text.contains(" = sub_140001030(/*float*/ __float_bits(v2), rcx + 2 /* 8 bytes */);\n"),
         "{text}"
     );
     // pass_pair: both of get_pair's results go on to sum_pair.
@@ -1014,7 +1015,7 @@ fn a_call_s_floating_point_result_is_handed_to_a_callee_that_reads_it() {
         "{text}"
     );
     assert!(
-        text.contains("(rdi, /*double*/ __double_bits((double)*(float*)((uint64_t)rdi + 4)));\n"),
+        text.contains("(rdi, /*double*/ __double_bits((double)rdi->field_4));\n"),
         "{text}"
     );
     assert!(!text.contains("xmm1"), "{text}");
@@ -1023,7 +1024,10 @@ fn a_call_s_floating_point_result_is_handed_to_a_callee_that_reads_it() {
     // keeps it), which the call does not show: partial.
     let (status, text) = answer(&elf, "0x13a0");
     assert_eq!(status, "partial", "{text}");
-    assert!(text.contains("(?, /*float*/ (uint32_t)v1);\n"), "{text}");
+    assert!(
+        text.contains("(?, /*float*/ __float_bits(v1));\n"),
+        "{text}"
+    );
     assert!(
         text.contains("floating-point call argument is not rendered (at 0x13b4)"),
         "{text}"
@@ -1084,7 +1088,7 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         "complete",
         &[
             "    sub_1400010e0(/*xmm0*/ xmm0, rsp - 0x2008);\n",
-            "    return /*double*/ __double_bits(_mm_cvtsd_f64(v1) + 1.0 /* 0x140002000 */);\n",
+            "    return /*double*/ __double_bits(v1 + 1.0 /* 0x140002000 */);\n",
         ],
         &["__result_xmm0();\n    sub_1400010e0"],
     );
@@ -1094,7 +1098,7 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         "complete",
         &[
             "    sub_1400010c0(/*xmm0*/ xmm0, rdx, r8);\n",
-            "    return /*double*/ __double_bits(_mm_cvtsd_f64(v1) + 1.0 /* 0x140002000 */);\n",
+            "    return /*double*/ __double_bits(v1 + 1.0 /* 0x140002000 */);\n",
         ],
         &["__result_xmm0();\n    sub_1400010c0"],
     );
@@ -1238,7 +1242,7 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         &elf,
         "0x16e0",
         "complete",
-        &["    return /*?*/ sub_15b0(rdi, /*float*/ (uint32_t)v1);\n"],
+        &["    return /*?*/ sub_15b0(rdi, /*float*/ __float_bits(v1));\n"],
         &[],
     );
 }
@@ -4192,10 +4196,11 @@ fn scalar_float_code_prints_as_c_operators() {
             pick_differ.contains("if (xmm0 == xmm1) return 4;"),
             "{file}: {pick_differ}"
         );
-        // Lanes stored through a pointer are stored as their type.
+        // Lanes stored through a pointer are stored as their type, and the
+        // field is declared with it.
         let scale = text(scale);
-        assert!(scale.contains("*(float*)"), "{file}: {scale}");
-        assert!(scale.contains("+ 8) / (double)xmm"), "{file}: {scale}");
+        assert!(scale.contains("    float field_4;\n"), "{file}: {scale}");
+        assert!(scale.contains("->field_8 / (double)xmm"), "{file}: {scale}");
         // System V returns the result in XMM0 (`lerp`); XORPS leaves a
         // whole register there.
         if file == "float.so" {
@@ -4225,11 +4230,10 @@ fn variables_read_only_as_one_vector_type_are_declared_with_it() {
         .expect("row 0x180002730");
     let text = &row.2;
     for expected in [
-        "    __m128d v44;",
-        "    __m128d v84;",
-        "        v44 = _mm_setzero_pd();",
-        "v84 = (__m128d)v88;",
-        "if (_mm_cvtsd_f64(v84) != 0.0) {",
+        "    __m128d v74;",
+        "    double v44;",
+        "    double v84;",
+        "        v44 = 0.0;",
     ] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
@@ -4535,6 +4539,244 @@ fn float_idioms_print_as_the_c_they_compile_from() {
                 "{file} {address}: {text}"
             );
         }
+    }
+}
+
+/// `tests/fixtures/float_places` (see its README): a struct field, a global,
+/// a local or a stack slot whose reads and writes are a scalar float's is
+/// declared `float`, its sign change and absolute value print as such, and
+/// what the code uses as an integer beside it stays one.
+#[test]
+fn places_that_hold_a_scalar_float_are_declared_float() {
+    let read = |file: &str| {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/float_places")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-float-places-{file}"), &bytes);
+        sweep_export(&cold, "store", "rows.tsv", true)
+    };
+    let check = |rows: &[ExportRow], file: &str, address: &str, lines: &[&str], absent: &[&str]| {
+        let text = complete_row(rows, file, address);
+        for line in lines {
+            assert!(text.contains(line), "{file} {address}: {line:?} in {text}");
+        }
+        for line in absent {
+            assert!(
+                !text.contains(line),
+                "{file} {address}: no {line:?} in {text}"
+            );
+        }
+        // No float is converted from its bits as a number.
+        assert!(!text.contains("(float)*(uint32_t"), "{file}: {text}");
+    };
+    const HELPERS: [&str; 5] = ["_from_bits", "__insert", "_mm_", "uint128_t", "*(float*)"];
+    // MSVC: the addresses after `thrust` do not move with `/fp:fast`.
+    for (file, thrust, turn) in [
+        ("places.dll", "0x180001170", "1.5f"),
+        ("fast.dll", "0x180001160", "6.0f"),
+    ] {
+        let rows = read(file);
+        // b->speed = b->scale * b->mass + b->drag;
+        check(
+            &rows,
+            file,
+            thrust,
+            &[
+                "    float field_0;\n    float field_4;\n    float field_8;\n",
+                "    rcx->field_10 = rcx->field_4 * rcx->field_0 + rcx->field_8;\n",
+            ],
+            &HELPERS,
+        );
+        // b->scale = -b->mass; b->span = fabs(b->span);
+        check(
+            &rows,
+            file,
+            "0x180001080",
+            &[
+                "    double field_18;\n",
+                "fabs(rcx->field_18)",
+                "    rcx->field_0 = -rcx->field_4;\n",
+            ],
+            &[
+                "_from_bits",
+                "uint128_t",
+                " ^ ",
+                " & ",
+                "(double)",
+                "(float)",
+            ],
+        );
+        // b->id is copied and nothing else: no float.
+        check(
+            &rows,
+            file,
+            "0x180001030",
+            &["    uint32_t field_c;\n", "    float field_4;\n"],
+            &["float field_c"],
+        );
+        // The product is of the float's bits, read back from the slot.
+        check(
+            &rows,
+            file,
+            "0x1800010c0",
+            &[
+                "    float home_8;\n",
+                "return *(uint32_t*)&home_8 * 0x9e3779b1;\n",
+            ],
+            &["(uint32_t)home_8"],
+        );
+        // Both change places, and one is added to.
+        check(
+            &rows,
+            file,
+            "0x180001100",
+            &[
+                " steps(float xmm0, float xmm1, ",
+                turn,
+                "__float_bits(v1 - v3);\n",
+            ],
+            &HELPERS,
+        );
+        check(
+            &rows,
+            file,
+            if file == "fast.dll" {
+                "0x180001190"
+            } else {
+                "0x1800011a0"
+            },
+            &[
+                "        float v7 = v2;\n        float v8 = v1;\n        v1 = v7;\n        v2 = v8;\n",
+            ],
+            &["_from_bits", "__insert", "uint128_t"],
+        );
+        // The sign mask is loaded as a lane is.
+        check(
+            &rows,
+            file,
+            if file == "fast.dll" {
+                "0x180001210"
+            } else {
+                "0x180001220"
+            },
+            &["__float_bits(-*(float*)(rcx + 1"],
+            &["uint128_t", " ^ "],
+        );
+        // MINSS picks the second operand where either is a NaN.
+        check(
+            &rows,
+            file,
+            "0x1800010b0",
+            &["*(float*)rcx < *(float*)rdx ? *(float*)rcx : *(float*)rdx"],
+            &["!("],
+        );
+        // The upper lanes are returned: the whole register.
+        check(
+            &rows,
+            file,
+            "0x1800010f0",
+            &[
+                "/*xmm0*/ uint128_t scale_low(",
+                "__insert32_into128_at0(v1, ",
+            ],
+            &["float v1"],
+        );
+        // Writable: named, not its first value.
+        check(
+            &rows,
+            file,
+            "0x180001050",
+            &[
+                "    extern float g_180003000;\n",
+                "    rcx->field_10 = g_180003000 * rcx->field_4;\n",
+                "    g_180003000 = g_180003000 + 0.5f ",
+            ],
+            &["1.25f"],
+        );
+        check(
+            &rows,
+            file,
+            "0x180001000",
+            &[
+                "    float v1 = xmm1 * rcx->field_0;\n",
+                "    rcx->field_10 = v1 + rcx->field_8;\n",
+            ],
+            &HELPERS,
+        );
+    }
+    for (file, lower) in [
+        (
+            "places.so",
+            "*(float*)rdi < *(float*)rsi ? *(float*)rdi : *(float*)rsi",
+        ),
+        // `-ffast-math` lets gcc exchange the operands: the text keeps the
+        // instruction's order.
+        (
+            "fast.so",
+            "*(float*)rsi < *(float*)rdi ? *(float*)rsi : *(float*)rdi",
+        ),
+    ] {
+        let rows = read(file);
+        // Both lanes are stored at once: the register is not its low one.
+        check(
+            &rows,
+            file,
+            "0x11e0",
+            &["    *(uint64_t*)(rdi + v1) = v", "_mm_cvtss_f32((__m128)v"],
+            &["__float_bits", "float v1", "float v2"],
+        );
+        check(
+            &rows,
+            file,
+            "0x1020",
+            &[
+                "rdi->field_0 * rdi->field_4 + rdi->field_8;\n",
+                "    rdi->field_10 = v1;\n",
+            ],
+            &HELPERS,
+        );
+        check(
+            &rows,
+            file,
+            "0x1040",
+            &["    rdi->field_0 = -rdi->field_4;\n", "fabs(rdi->field_18)"],
+            &["_from_bits", "uint128_t", " ^ ", " & "],
+        );
+        check(
+            &rows,
+            file,
+            "0x1070",
+            &["    uint32_t field_c;\n"],
+            &["float field_c"],
+        );
+        check(
+            &rows,
+            file,
+            "0x1090",
+            &["return __float_bits(v1) * 0x9e3779b1;\n"],
+            &["(uint32_t)v1"],
+        );
+        check(&rows, file, "0x1150", &[lower], &["!("]);
+        check(
+            &rows,
+            file,
+            "0x1170",
+            &["gain /* 0x4000 */ + 0.5f "],
+            &["1.25f"],
+        );
+        check(
+            &rows,
+            file,
+            "0x11a0",
+            &[
+                "    float v1 = xmm0 * rdi->field_0;\n",
+                "    rdi->field_10 = v1 + rdi->field_8;\n",
+            ],
+            &HELPERS,
+        );
     }
 }
 
@@ -6102,7 +6344,7 @@ fn simd_scalars_print_as_the_c_they_compile_from() {
                 ("0x180001020", "return (uint64_t)_mm_cvtsi128_si64(v1) & 3;"),
                 ("0x180001060", "uint64_t truncate_sse(double xmm0) {"),
                 ("0x180001070", "uint64_t truncate_vex(double xmm0) {"),
-                ("0x180001090", "uint64_t widen_vex(__m128 xmm0) {"),
+                ("0x180001090", "uint64_t widen_vex(float xmm0) {"),
                 (
                     "0x1800010b0",
                     "_mm_movemask_epi8(_mm_cmpeq_epi8(*(__m128i*)rcx, *(__m128i*)rdx))",
@@ -6216,7 +6458,7 @@ fn sse_shuffles_print_as_their_intrinsics() {
                 // code of a `__m128` result, shown whole.
                 (
                     "0x2820",
-                    "return /*xmm0*/ __insert32_into128_at0((uint128_t)v2, __float_bits(_mm_cvtss_f32(v2) + _mm_cvtss_f32(v3)));",
+                    "return /*xmm0*/ __insert32_into128_at0((uint128_t)v2, __float_bits(_mm_cvtss_f32(v2) + v3));",
                 ),
             ],
         ),
@@ -6361,7 +6603,7 @@ fn avx_and_fma_forms_print_as_c() {
                 ),
                 (
                     "0x180001190",
-                    "fma(*(double*)rcx, *(double*)rdx, *(double*)((uint64_t)rcx + 8) * *(double*)((uint64_t)rdx + 8))",
+                    "fma(rcx->field_0, rdx->field_0, rcx->field_8 * rdx->field_8)",
                 ),
             ],
         ),

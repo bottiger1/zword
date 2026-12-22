@@ -1150,7 +1150,7 @@ fn a_pdb_member_signature_names_this_and_then_the_declared_parameters() {
         // The result's buffer in RDX after `this`: `k` is R8, and the
         // stored header stays.
         ("Grid::corner", "uint32_t k) {"),
-        ("Grid::corner", "*(float*)rdx = v1 * this->scale;"),
+        ("Grid::corner", "rdx->field_0 = v1 * this->scale;"),
         // A variadic member: `this` in RCX, `n` in RDX.
         (
             "Grid::sum",

@@ -38,7 +38,7 @@ pub(super) struct Names<'n> {
     /// What a variable the text declares as a pointer or an array holds.
     pub element: &'n dyn Fn(&str) -> Kind,
     /// A field of an inferred structure.
-    pub field: &'n dyn Fn(&str) -> Kind,
+    pub field: &'n dyn Fn(&str, &str) -> Kind,
     /// A function's result.
     pub result: &'n dyn Fn(&str) -> Kind,
 }
@@ -204,7 +204,7 @@ pub(super) fn kind(code: &str, from: usize, to: usize, names: &Names<'_>, depth:
                 };
             }
             if let Some(field) = after.strip_prefix("->") {
-                return (names.field)(field);
+                return (names.field)("", field);
             }
             if after.starts_with('.') {
                 return Kind::Unknown;
@@ -241,7 +241,7 @@ pub(super) fn kind(code: &str, from: usize, to: usize, names: &Names<'_>, depth:
         return (names.element)(name);
     }
     match after.strip_prefix("->") {
-        Some(field) => (names.field)(field),
+        Some(field) => (names.field)(name, field),
         None => Kind::Unknown,
     }
 }
@@ -558,7 +558,7 @@ mod tests {
                     "p" => Kind::Integer,
                     _ => Kind::Unknown,
                 },
-                field: &|name| match name {
+                field: &|_, name| match name {
                     "field_8" => Kind::Integer,
                     _ => Kind::Unknown,
                 },
