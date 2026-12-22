@@ -156,7 +156,7 @@ pub(super) fn enclosing(
 
 /// The conversion that stands right before `at` (`(uint32_t)`): where it
 /// opens and the type it names.
-fn conversion(code: &str, at: usize) -> Option<(usize, &str)> {
+pub(super) fn conversion(code: &str, at: usize) -> Option<(usize, &str)> {
     let inner = code[..at].strip_suffix(')')?;
     let (open, _) = enclosing(code, inner.len(), inner.len()).ok()??;
     Some((open, inner[open + 1..].trim()))

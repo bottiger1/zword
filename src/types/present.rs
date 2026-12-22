@@ -766,6 +766,24 @@ const VOID_RESULT: &str = "a value is taken from a call of a function that retur
 const RAX_KEPT: &str = "an integer is taken from a call of a function that returns a float: its \
      caller may keep one in RAX over the call";
 
+/// An integer or pointer the prototype returns and the text does not.
+const NO_RESULT_SHOWN: &str = "the result of the prototype is not shown: the text returns nothing";
+
+/// A structure returned in two registers of which the text returns one.
+const HALF_RESULT: &str = "the prototype returns a structure in two registers: the text returns \
+     one of them";
+
+/// A call's argument the text shows as `?`.
+const ARGUMENT_UNKNOWN: &str = "an argument of a call is not known: it is shown as `?`";
+
+/// Whether a line of code passes an argument the text does not know.
+fn unknown_argument(code: &str) -> bool {
+    code.match_indices('?').any(|(at, _)| {
+        code[..at].ends_with(['(', ',']) && code[at + 1..].starts_with([')', ','])
+            || code[..at].ends_with(", ") && code[at + 1..].starts_with([')', ','])
+    })
+}
+
 /// Where the frame slot the text calls `local_<hex>` or `home_<hex>` lies.
 fn slot_offset(name: &str) -> Option<i64> {
     let (hex, above) = match name.strip_prefix("home_") {
@@ -1227,6 +1245,21 @@ pub(crate) fn apply(
         {
             context.unproven.set(Some(NO_FLOAT_SHOWN));
         }
+    }
+    if context.unproven.get().is_none() {
+        let whole = if function.is_empty() { lines } else { function };
+        context.unproven.set(
+            signature
+                .as_ref()
+                .and_then(|(_, sig, _)| context.result_missing(sig, whole))
+                .or_else(|| {
+                    whole
+                        .iter()
+                        .filter_map(|line| operand::code(&line.text))
+                        .any(|code| unknown_argument(&code))
+                        .then_some(ARGUMENT_UNKNOWN)
+                }),
+        );
     }
     // Constants compared with, switched on or returned as a value of an
     // enum the function states: the enumerator of exactly that value.
@@ -2179,6 +2212,38 @@ impl Context<'_> {
             out.push((register, index));
         }
         out
+    }
+
+    /// What the text `whole` of the function leaves out of the result
+    /// `signature` states, where it says that it does not know the
+    /// function's return type: all of it, for code that keeps the value in
+    /// RAX over its last call, or the second of two registers.
+    fn result_missing(&self, signature: &Signature, whole: &[SourceLine]) -> Option<&'static str> {
+        const UNKNOWN: &str = "// return type: unknown";
+        let ret = signature.ret.as_ref()?;
+        let note = whole
+            .iter()
+            .find(|line| line.text.starts_with(UNKNOWN))?
+            .text
+            .as_str();
+        if matches!(self.strip(ret), Ty::Void) || self.hidden_return(signature) != Ok(None) {
+            return None;
+        }
+        let returns = whole
+            .iter()
+            .filter_map(|line| operand::code(&line.text))
+            .any(|code| {
+                code.match_indices("return ").any(|(at, _)| {
+                    !code[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                })
+            });
+        if !returns {
+            return Some(NO_RESULT_SHOWN);
+        }
+        let two = self.aggregate(ret).is_some()
+            && self.size_of(ret).is_some_and(|size| size > 8)
+            && note.contains("may hold a two-register result");
+        two.then_some(HALF_RESULT)
     }
 
     /// The argument position of the hidden pointer a caller passes for a
@@ -5880,6 +5945,239 @@ enum Object {
     Global(u64, u64),
 }
 
+/// Where an address points.
+#[derive(Debug, Clone, PartialEq)]
+enum Place {
+    /// Into the object a typed pointer points to: the bytes past its start
+    /// (`None`: not known), and whether a variable is added to them.
+    Object(Ty, Option<i64>, bool),
+    /// To a global, or past its start by a variable.
+    Global(u64, bool),
+    /// To a `_Bool` of the frame ([`BoolAccess::place`]).
+    Local(Option<String>),
+}
+
+/// The addresses a value of the text may be ([`Context::addresses`]).
+#[derive(Debug, Clone, Default)]
+struct Addresses {
+    places: Vec<Place>,
+    /// It may be a value nothing says more of.
+    unknown: bool,
+    /// It may be such a value and something added to it.
+    stepped: bool,
+    /// What C adds 1 to it as, where the text makes that known.
+    step: Option<i64>,
+    /// It depends on itself: a loop's.
+    cyclic: bool,
+}
+
+impl Addresses {
+    /// One of either.
+    fn or(mut self, other: Self) -> Self {
+        for place in other.places {
+            if !self.places.contains(&place) {
+                self.places.push(place);
+            }
+        }
+        self.unknown |= other.unknown;
+        self.stepped |= other.stepped;
+        self.cyclic |= other.cyclic;
+        if self.step != other.step {
+            self.step = None;
+        }
+        self
+    }
+
+    /// Something not known added to it.
+    fn moved(mut self) -> Self {
+        for place in &mut self.places {
+            if let Place::Object(_, _, moved) | Place::Global(_, moved) = place {
+                *moved = true;
+            }
+        }
+        self.stepped |= self.unknown;
+        self
+    }
+}
+
+/// A value the text gives a variable.
+struct Given {
+    line: usize,
+    value: (usize, usize),
+    /// Added to what it holds (`v1 += 8`), or combined with it.
+    updates: bool,
+}
+
+/// What the variables of a function are given, to follow an address through
+/// them.
+struct Origins<'l> {
+    lines: &'l [SourceLine],
+    codes: Vec<Option<String>>,
+    given: HashMap<String, Vec<Given>>,
+    found: std::cell::RefCell<HashMap<String, Addresses>>,
+    /// Expressions looked at.
+    steps: std::cell::Cell<usize>,
+}
+
+impl<'l> Origins<'l> {
+    /// Expressions looked at before every further address may be any.
+    const STEPS: usize = 20_000;
+
+    fn new(lines: &'l [SourceLine]) -> Self {
+        let codes: Vec<Option<String>> =
+            lines.iter().map(|line| operand::code(&line.text)).collect();
+        let mut given: HashMap<String, Vec<Given>> = HashMap::new();
+        for (line, code) in codes.iter().enumerate() {
+            let Some(code) = code.as_deref() else {
+                continue;
+            };
+            for (name, value, updates) in assignments(code) {
+                given.entry(name.to_owned()).or_default().push(Given {
+                    line,
+                    value,
+                    updates,
+                });
+            }
+        }
+        Self {
+            lines,
+            codes,
+            given,
+            found: std::cell::RefCell::default(),
+            steps: std::cell::Cell::new(0),
+        }
+    }
+}
+
+/// The names `code` gives a value, with where it is written and whether it
+/// is combined with what they hold: `v1 = x`, `uint8_t *v1 = x`, `v1 += x`,
+/// `v1++`.
+fn assignments(code: &str) -> Vec<(&str, (usize, usize), bool)> {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(start) = code[at..].find(word).map(|found| at + found) {
+        let end = code[start..]
+            .find(|c: char| !word(c))
+            .map_or(code.len(), |length| start + length);
+        at = end;
+        let name = &code[start..end];
+        let before = &code[..start];
+        if !is_identifier(name) || before.ends_with("->") || before.ends_with('.') {
+            continue;
+        }
+        let after = &code[end..];
+        if after.starts_with("++")
+            || after.starts_with("--")
+            || before.ends_with("++")
+            || before.ends_with("--")
+        {
+            out.push((name, (end, end), true));
+            continue;
+        }
+        let Some((operator, _)) = after
+            .strip_prefix(' ')
+            .and_then(|rest| rest.split_once(' '))
+            .filter(|(operator, _)| {
+                operator.ends_with('=') && !matches!(*operator, "==" | "!=" | "<=" | ">=")
+            })
+        else {
+            continue;
+        };
+        // `*v1 = x` stores through it, `uint8_t *v1 = x` declares it.
+        if let Some(rest) = before.strip_suffix('*') {
+            let rest = rest.trim_end_matches(['*', ' ']);
+            let kind = rest.rsplit(|c: char| !word(c)).next().unwrap_or("");
+            if kind.is_empty() || matches!(kind, "else" | "do" | "return") {
+                continue;
+            }
+        }
+        let from = end + 1 + operator.len() + 1;
+        let mut depth = 0usize;
+        let to = code[from..]
+            .find(|c: char| match c {
+                '(' | '[' => {
+                    depth += 1;
+                    false
+                }
+                ')' | ']' if depth > 0 => {
+                    depth -= 1;
+                    false
+                }
+                ')' | ']' | ';' | ',' => depth == 0,
+                _ => false,
+            })
+            .map_or(code.len(), |length| from + length);
+        out.push((name, (from, to), operator != "="));
+    }
+    out
+}
+
+/// Whether the arguments that open at `open` of `code` are those of a call
+/// through a pointer (`((*v1)(x))`), not a conversion's operand.
+fn through_pointer(code: &str, open: usize) -> bool {
+    let Some(inner) = code[..open].strip_suffix(')') else {
+        return false;
+    };
+    match operand::enclosing(code, inner.len(), inner.len()) {
+        Ok(Some((start, _))) => code[start + 1..].starts_with('*'),
+        _ => false,
+    }
+}
+
+/// Whether what `code` does with the byte at `from..to` is nothing a
+/// compiler makes of a `_Bool`, which is 0 or 1 to it: comparing it with
+/// another number, looking at its other bits, or reading it as signed.
+fn read_as_byte(code: &str, mut from: usize, mut to: usize) -> bool {
+    loop {
+        if code[..from].ends_with('(')
+            && code[to..].starts_with(')')
+            && !code[..from - 1]
+                .ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | ')'))
+        {
+            (from, to) = (from - 1, to + 1);
+            continue;
+        }
+        match operand::conversion(code, from) {
+            Some((_, "int8_t" | "signed char")) => return true,
+            Some((open, spelling)) if operand::integer(spelling).is_some() => from = open,
+            _ => break,
+        }
+    }
+    let before = code[..from].trim_end();
+    if before.ends_with("switch") {
+        return true;
+    }
+    // Of more than the byte (`v1 + s->flag == 2`).
+    if before.ends_with(['+', '-', '*', '/', '%', '<', '>', '~', '!', '^'])
+        || before.ends_with('&') && !before.ends_with("&&")
+        || before.ends_with('|') && !before.ends_with("||")
+        || before.ends_with("==")
+        || before.ends_with("!=")
+    {
+        return false;
+    }
+    let Some((operator, rest)) = code[to..]
+        .strip_prefix(' ')
+        .and_then(|rest| rest.split_once(' '))
+    else {
+        return false;
+    };
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(rest.len());
+    let Some(number) = operand::number(&rest[..end]) else {
+        return false;
+    };
+    match operator {
+        "==" | "!=" | "<" | ">=" => number > 1,
+        "<=" | ">" => number > 0,
+        "&" => number & 0xff != 0xff && number & 0xfe != 0,
+        ">>" => (1..8).contains(&number),
+        _ => false,
+    }
+}
+
 /// An assignment or update on a line ([`operand::code`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Store<'c> {
@@ -6269,7 +6567,9 @@ impl Context<'_> {
     /// not known to be 0 or 1: C converts what is assigned to a `_Bool`
     /// with `!= 0`, the code stores the byte. Such a `_Bool` is then read as
     /// its byte in the function too: a compiler takes a `_Bool` it reads to
-    /// be 0 or 1. `bools` are those [`Self::line`] found on each of `lines`.
+    /// be 0 or 1. So is one the function reads as no `_Bool`
+    /// ([`Self::bools_read_as_bytes`]). `bools` are those [`Self::line`]
+    /// found on each of `lines`.
     fn settle_bools(
         &mut self,
         lines: &[SourceLine],
@@ -6298,8 +6598,10 @@ impl Context<'_> {
         if function.is_empty() {
             covered.push(None);
         }
+        let origins = Origins::new(texts);
+        covered.extend(Self::bools_read_as_bytes(&origins, accesses));
         for (line, accesses) in texts.iter().zip(accesses) {
-            for place in self.covered_bools(line, accesses, &calls) {
+            for place in self.covered_bools(line, accesses, &calls, &origins) {
                 if !covered.contains(&place) {
                     covered.push(place);
                 }
@@ -6374,25 +6676,25 @@ impl Context<'_> {
     /// naming them ([`BoolAccess::place`]; `None` for any): by a store of
     /// other bytes (`*(uint64_t*)((uint64_t)s + 0x28) = v`), by a block
     /// function or an atomic operation, or by a callee that takes an address
-    /// in a typed object as one of something else. A store to a member of
+    /// in a typed object or global as one of something else, or as an
+    /// integer ([`Self::covered_by_callee`]). A store to a member of
     /// another type is of that member alone; one whose place is not known
     /// may be to any `_Bool`. Bytes known to be 0 or 1 and the same bytes of
     /// another object of the type leave 0 or 1. `accesses` are the `_Bool`s
     /// shown on the line, `calls` the functions that return one.
     ///
-    /// Taken as given: a pointer to a structure points to such a structure,
-    /// and a callee leaves 0 or 1 in the `_Bool`s of an object it is handed
-    /// as that object.
-    ///
-    /// Not seen, so such a `_Bool` stays shown as one: what a callee covers
-    /// that takes the address as an integer, as that of a global, at a
-    /// variable index, through a condition or through a variable, and a
-    /// block function on a global reached through an unnamed jump.
+    /// Taken as given: a pointer to a structure points to such a structure;
+    /// a callee leaves 0 or 1 in the `_Bool`s of an object it is handed as
+    /// that object or, where its prototype is not known, handed the address
+    /// of another member of; one handed an array of characters stays in it;
+    /// a pointer loaded from memory (`put(s->text, 2)`) does not point into
+    /// the object. `origins` is what the function gives its variables.
     fn covered_bools(
         &mut self,
         line: &SourceLine,
         accesses: &[BoolAccess],
         calls: &HashSet<String>,
+        origins: &Origins<'_>,
     ) -> Vec<Option<String>> {
         if line.text.trim_end().ends_with(") {") && !line.text.starts_with(' ') {
             return Vec::new();
@@ -6404,7 +6706,7 @@ impl Context<'_> {
         for store in stores(&code) {
             out.extend(self.covered_by_store(line, &code, &store, accesses, calls));
         }
-        out.extend(self.covered_by_calls(line, &code));
+        out.extend(self.covered_by_calls(line, &code, origins));
         out
     }
 
@@ -6562,7 +6864,12 @@ impl Context<'_> {
 
     /// What the calls and memory operations of `line` cover
     /// ([`Self::covered_bools`]).
-    fn covered_by_calls(&mut self, line: &SourceLine, code: &str) -> Vec<Option<String>> {
+    fn covered_by_calls(
+        &mut self,
+        line: &SourceLine,
+        code: &str,
+        origins: &Origins<'_>,
+    ) -> Vec<Option<String>> {
         let mut out = Vec::new();
         for (open, _) in code.match_indices('(') {
             let head = &code[..open];
@@ -6571,6 +6878,13 @@ impl Context<'_> {
                 .map_or(0, |at| at + 1);
             let name = &head[start..];
             if name.is_empty() {
+                // `((*v1)(p))`, a call through a pointer.
+                if through_pointer(code, open) {
+                    let arguments = call_arguments(code, open).unwrap_or_default();
+                    out.extend(
+                        self.covered_by_callee(line, code, &arguments, None, false, origins),
+                    );
+                }
                 continue;
             }
             let callee = line
@@ -6619,38 +6933,606 @@ impl Context<'_> {
                 }
                 continue;
             }
-            // A callee may write through what it is passed as other than
-            // the object it is.
             let signature = callee.and_then(|address| self.callee_signature(address));
-            let arguments = arguments.unwrap_or_default();
-            for (index, &argument) in arguments.iter().enumerate() {
-                let Some((pointee, offset)) = self.address_in(code, argument) else {
+            let unnamed = known.is_none() && name.starts_with("sub_");
+            out.extend(self.covered_by_callee(
+                line,
+                code,
+                &arguments.unwrap_or_default(),
+                signature.as_ref(),
+                unnamed,
+                origins,
+            ));
+        }
+        out
+    }
+
+    /// The `_Bool`s a callee may leave another byte in through one of
+    /// `arguments`, given an address in an object as other than that object:
+    /// as bytes, as another type or as an integer. Where the type of a
+    /// parameter is not known, an address of a `_Bool` is one it may, and so
+    /// is any address an `unnamed` function takes with two more arguments,
+    /// as a block function does.
+    fn covered_by_callee(
+        &mut self,
+        line: &SourceLine,
+        code: &str,
+        arguments: &[(usize, usize)],
+        signature: Option<&Signature>,
+        unnamed: bool,
+        origins: &Origins<'_>,
+    ) -> Vec<Option<String>> {
+        let mut out = Vec::new();
+        for (index, &argument) in arguments.iter().enumerate() {
+            let param = signature
+                .and_then(|signature| flow::Stated::param(self, signature, index, arguments.len()))
+                .map(|param| self.strip(&param));
+            let pointer = match &param {
+                // Its own type, a structure or a `_Bool`.
+                Some(Ty::Pointer { to, .. })
+                    if self.aggregate(to).is_some() || self.is_bool(to) =>
+                {
                     continue;
-                };
-                let param = signature.as_ref().map(|signature| {
-                    flow::Stated::param(self, signature, index, arguments.len())
-                        .map(|param| self.strip(&param))
-                });
+                }
+                Some(Ty::Pointer { .. }) => true,
+                // Too narrow for an address, or a value.
+                Some(ty)
+                    if self.floating(ty)
+                        || self.aggregate(ty).is_some()
+                        || self.size_of(ty).is_some_and(|size| size < 8) =>
+                {
+                    continue;
+                }
+                _ => false,
+            };
+            let found = self.addresses(line, code, argument, origins, &mut Vec::new());
+            for place in &found.places {
+                let characters = matches!(place, Place::Object(pointee, Some(offset), _)
+                    if self.characters_at(pointee, *offset));
                 let raw = match param {
-                    // Its own type, a structure or a `_Bool`.
-                    Some(Some(Ty::Pointer { to, .. })) => {
-                        self.aggregate(&to).is_none()
-                            && !self.is_bool(&to)
-                            && !self.characters_at(&pointee, offset)
-                    }
-                    Some(Some(_)) => false,
-                    // Its type not known: an address of a `_Bool`, and what a
-                    // function without a name does that takes as many as a
-                    // block function.
-                    _ => {
-                        known.is_none() && name.starts_with("sub_") && arguments.len() == 3
-                            || !self
-                                .bools_at(&pointee, offset, Some(1), &|_| false)
-                                .is_empty()
+                    Some(_) => !characters,
+                    None => {
+                        unnamed && arguments.len() == 3 || !self.bools_from(place, true).is_empty()
                     }
                 };
                 if raw {
-                    out.extend(self.bools_at(&pointee, offset, None, &|_| false));
+                    out.extend(self.bools_from(place, false));
+                }
+            }
+            if pointer && found.stepped {
+                out.push(None);
+            }
+        }
+        out
+    }
+
+    /// The `_Bool`s at `place`: that whose address it is (`first`), or any
+    /// from there to the end of the object. Past a variable number of bytes,
+    /// any of the object.
+    fn bools_from(&mut self, place: &Place, first: bool) -> Vec<Option<String>> {
+        match place {
+            Place::Local(name) => vec![name.clone()],
+            Place::Object(pointee, Some(offset), false) if first => {
+                self.bools_at(pointee, *offset, Some(1), &|_| false)
+            }
+            // A variable steps through the array the constant is of; from
+            // any other member it goes anywhere.
+            Place::Object(pointee, Some(offset), true)
+                if first && self.other_array_at(pointee, *offset) =>
+            {
+                Vec::new()
+            }
+            Place::Object(pointee, Some(offset), false) => {
+                self.bools_at(pointee, *offset, None, &|_| false)
+            }
+            Place::Object(pointee, ..) => self.bools_at(pointee, 0, None, &|_| false),
+            &Place::Global(address, moved) => {
+                let Some((start, ty)) = self.typed_global(address) else {
+                    return Vec::new();
+                };
+                let mut element = self.strip(&ty);
+                let mut array = false;
+                while let Ty::Array { of, .. } = element {
+                    element = self.strip(&of);
+                    array = true;
+                }
+                if self.is_bool(&element) {
+                    let used_types = self.used_types.clone();
+                    let named = self.global(address, 1);
+                    self.used_types = used_types;
+                    return vec![named.and_then(|(name, _)| bool_place(&name).map(str::to_owned))];
+                }
+                let Some(size) = self
+                    .size_of(&element)
+                    .filter(|&size| size > 0 && self.aggregate(&element).is_some())
+                else {
+                    return Vec::new();
+                };
+                let offset = i64::try_from((address - start) % size).unwrap_or(0);
+                if first {
+                    self.bools_at(&element, offset, Some(1), &|_| false)
+                } else if moved || array {
+                    self.bools_at(&element, 0, None, &|_| false)
+                } else {
+                    let rest = u64::try_from(offset).map_or(size, |offset| size - offset);
+                    self.bools_at(&element, offset, Some(rest), &|_| false)
+                }
+            }
+        }
+    }
+
+    /// Whether an array of something else than `_Bool`s is at `offset` of a
+    /// `pointee`.
+    fn other_array_at(&mut self, pointee: &Ty, offset: i64) -> bool {
+        let used_types = self.used_types.clone();
+        let cut = self.member_lookups_cut;
+        let member = [1, 2, 4, 8, 16]
+            .into_iter()
+            .find_map(|bytes| self.member("p", pointee, offset, bytes));
+        self.used_types = used_types;
+        self.member_lookups_cut = cut;
+        member.is_some_and(|(member, ty)| member.contains('[') && !self.is_bool(&ty))
+    }
+
+    /// The addresses the expression at `span` of `line` may be: in the
+    /// object of a typed pointer, of a global or of the frame, also as one
+    /// of two (`c ? p : q`), at a variable index and through the variables
+    /// it is held in. `within`: the variables being followed.
+    fn addresses(
+        &mut self,
+        line: &SourceLine,
+        code: &str,
+        span: (usize, usize),
+        origins: &Origins<'_>,
+        within: &mut Vec<String>,
+    ) -> Addresses {
+        let any = || Addresses {
+            unknown: true,
+            stepped: true,
+            ..Addresses::default()
+        };
+        origins.steps.set(origins.steps.get() + 1);
+        if origins.steps.get() > Origins::STEPS || within.len() > MAX_EXPR_DEPTH {
+            return any();
+        }
+        let trim = |(from, to): (usize, usize)| {
+            let text = &code[from..to];
+            let from = from + text.len() - text.trim_start().len();
+            (from, from + text.trim().len())
+        };
+        let (mut from, mut to) = trim(span);
+        // `rdi=v1`
+        if let Some((name, value)) = code[from..to].split_once('=')
+            && is_identifier(name)
+            && !value.starts_with([' ', '='])
+        {
+            from += name.len() + 1;
+        }
+        // The conversion nearest the outside.
+        let mut step = None;
+        let mut converted = false;
+        while code[from..to].starts_with('(') {
+            let Ok(Some((_, close))) = operand::enclosing(code, from + 1, from + 1) else {
+                return any();
+            };
+            if close + 1 >= to {
+                (from, to) = trim((from + 1, close.min(to)));
+                continue;
+            }
+            let spelling = code[from + 1..close].trim();
+            if !operand::operators(code, from, to).is_empty() {
+                break;
+            }
+            let bytes = operand::integer(spelling);
+            let element = spelling.strip_suffix('*').map(str::trim);
+            if bytes.is_none() && element.is_none() {
+                break;
+            }
+            if bytes.is_some_and(|bytes| bytes < 8) {
+                return Addresses::default();
+            }
+            if !converted {
+                converted = true;
+                step = match element {
+                    None => Some(1),
+                    Some("void" | "char") => Some(1),
+                    Some(element) => {
+                        operand::integer(element).and_then(|bytes| i64::try_from(bytes).ok())
+                    }
+                };
+            }
+            (from, to) = trim((close + 1, to));
+        }
+        let mut found = if operand::operators(code, from, to).is_empty() {
+            self.address_of(line, code, (from, to), origins, within)
+        } else {
+            self.address_sum(line, code, (from, to), origins, within)
+        };
+        if converted {
+            found.step = step;
+        }
+        found
+    }
+
+    /// [`Self::addresses`] of an expression with an operator in it.
+    fn address_sum(
+        &mut self,
+        line: &SourceLine,
+        code: &str,
+        (from, to): (usize, usize),
+        origins: &Origins<'_>,
+        within: &mut Vec<String>,
+    ) -> Addresses {
+        let all = operand::operators(code, from, to);
+        if let Some(question) = all.iter().position(|operator| operator.text == "?") {
+            let mut open = 0usize;
+            let Some(colon) = all[question + 1..].iter().find(|operator| {
+                match operator.text {
+                    "?" => open += 1,
+                    ":" if open == 0 => return true,
+                    ":" => open -= 1,
+                    _ => {}
+                }
+                false
+            }) else {
+                return Addresses::default();
+            };
+            let one = (all[question].end(), colon.at);
+            let other = (colon.end(), to);
+            let one = self.addresses(line, code, one, origins, within);
+            return one.or(self.addresses(line, code, other, origins, within));
+        }
+        // `p & ~7`: an address in the same object.
+        if let Some(mask) = all
+            .iter()
+            .find(|operator| matches!(operator.text, "&" | "|" | "^"))
+        {
+            if all.iter().any(|operator| {
+                operator.precedence() < mask.precedence() || operator.text != mask.text
+            }) {
+                return Addresses::default();
+            }
+            let one = self.addresses(line, code, (from, mask.at), origins, within);
+            let other = self.addresses(line, code, (mask.end(), to), origins, within);
+            return Addresses {
+                step: Some(1),
+                ..one.or(other).moved()
+            };
+        }
+        if all
+            .iter()
+            .any(|operator| operator.precedence() < operand::ADD)
+        {
+            return Addresses::default();
+        }
+        let mut at = from;
+        let mut minus = false;
+        let mut constant = 0i64;
+        let mut moved = false;
+        let mut base: Option<Addresses> = None;
+        let mut unknown = false;
+        let mut stepped = false;
+        let mut cyclic = false;
+        let ends = all
+            .iter()
+            .filter(|operator| matches!(operator.text, "+" | "-"))
+            .map(|operator| (operator.at, operator.end(), operator.text == "-"))
+            .chain([(to, to, false)]);
+        for (end, next, negative) in ends {
+            let term = (at, end);
+            let sign = std::mem::replace(&mut minus, negative);
+            at = next;
+            let number = operand::number(code[term.0..term.1].trim())
+                .filter(|&number| self.typed_global(number).is_none());
+            if let Some(number) = number {
+                let number = number as i64;
+                constant = if sign {
+                    constant.wrapping_sub(number)
+                } else {
+                    constant.wrapping_add(number)
+                };
+                continue;
+            }
+            // `v1 * 4`
+            if !operand::operators(code, term.0, term.1).is_empty() {
+                moved = true;
+                continue;
+            }
+            if !sign
+                && code[term.0..term.1].trim() == self.stack_pointer
+                && all.len() == 1
+                && let Some(slot) = self
+                    .slots
+                    .get(&(operand::number(code[next..to].trim()).unwrap_or(0) as i64))
+                    .cloned()
+            {
+                return self.local_address(&slot.name.clone().unwrap_or_default(), &slot.ty);
+            }
+            let found = self.addresses(line, code, term, origins, within);
+            cyclic |= found.cyclic;
+            if found.places.is_empty() {
+                moved |= !matches!(code[term.0..term.1].trim(), "0");
+                unknown |= found.unknown && !sign;
+                stepped |= found.stepped && !sign;
+            } else if sign || base.is_some() {
+                // The difference of two.
+                return Addresses::default();
+            } else {
+                stepped |= found.stepped;
+                base = Some(found);
+            }
+        }
+        let Some(mut base) = base else {
+            return Addresses {
+                unknown,
+                stepped: unknown || stepped,
+                step: Some(1),
+                cyclic,
+                ..Addresses::default()
+            };
+        };
+        let bytes = base.step.and_then(|step| constant.checked_mul(step));
+        let mut own = Vec::new();
+        for place in &mut base.places {
+            match place {
+                Place::Object(_, offset, _) => {
+                    *offset = offset
+                        .zip(bytes)
+                        .and_then(|(at, more)| at.checked_add(more));
+                }
+                Place::Global(address, past) => match bytes {
+                    Some(bytes) => *address = address.wrapping_add_signed(bytes),
+                    None => *past = true,
+                },
+                Place::Local(_) => {}
+            }
+            own.push(place.clone());
+        }
+        base.places = own;
+        base.stepped |= stepped || base.unknown;
+        base.cyclic = cyclic;
+        if moved { base.moved() } else { base }
+    }
+
+    /// The typed global `address` is in: where it starts, and its type.
+    fn typed_global(&self, address: u64) -> Option<(u64, Ty)> {
+        let (&start, global) = self.globals.range(..=address).next_back()?;
+        (address - start < global.size).then(|| (start, global.ty.clone()))
+    }
+
+    /// The address of the frame's variable shown as `name`, of type `ty`.
+    fn local_address(&self, name: &str, ty: &Ty) -> Addresses {
+        let mut element = self.strip(ty);
+        while let Ty::Array { of, .. } = element {
+            element = self.strip(&of);
+        }
+        let places = if self.is_bool(&element) {
+            vec![Place::Local(bool_place(name).map(str::to_owned))]
+        } else if self.aggregate(&element).is_some() {
+            vec![Place::Object(element, Some(0), false)]
+        } else {
+            Vec::new()
+        };
+        Addresses {
+            places,
+            ..Addresses::default()
+        }
+    }
+
+    /// [`Self::addresses`] of one operand: `v1`, `&g_4020`, a load, a call.
+    fn address_of(
+        &mut self,
+        line: &SourceLine,
+        code: &str,
+        (from, to): (usize, usize),
+        origins: &Origins<'_>,
+        within: &mut Vec<String>,
+    ) -> Addresses {
+        let text = &code[from..to];
+        let found = |places: Vec<Place>, step: Option<i64>| Addresses {
+            places,
+            step,
+            ..Addresses::default()
+        };
+        // A pointer to a structure is an address in it; what another
+        // pointer points to may be a part of one the text took before.
+        let object = |context: &Self, ty: &Ty| match context.strip(ty) {
+            Ty::Pointer { to, .. } if context.aggregate(&to).is_some() || context.is_bool(&to) => {
+                Some(vec![Place::Object(*to, Some(0), false)])
+            }
+            _ => None,
+        };
+        if let Some(number) = operand::number(text) {
+            let known = self.typed_global(number).is_some();
+            let places = known.then_some(Place::Global(number, false));
+            return found(places.into_iter().collect(), Some(1));
+        }
+        if text.is_empty() || text.starts_with('"') {
+            return found(Vec::new(), Some(1));
+        }
+        let global = |start: usize, name: &str| {
+            line.tokens
+                .iter()
+                .find(|token| token.start as usize == start && token.kind == TokenKind::Global)
+                .and_then(|token| match token.entity {
+                    Some(EntityRef::Address { address }) => Some(address),
+                    _ => None,
+                })
+                .or_else(|| u64::from_str_radix(name.strip_prefix("g_")?, 16).ok())
+        };
+        let word = |text: &str| {
+            text.find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(text.len())
+        };
+        if let Some(inner) = text.strip_prefix('&') {
+            let name = &inner[..word(inner)];
+            // `&g_cur /* 0x5018 */`: the note is the address, whatever the
+            // data is called.
+            if let Some(address) = line.text[to..]
+                .trim_start()
+                .strip_prefix("/* 0x")
+                .and_then(|note| note.split_once(" */"))
+                .and_then(|(digits, _)| u64::from_str_radix(digits, 16).ok())
+            {
+                return found(vec![Place::Global(address, false)], None);
+            }
+            if let Some(address) = global(from + 1, name) {
+                return found(vec![Place::Global(address, name.len() < inner.len())], None);
+            }
+            if is_identifier(name)
+                && !inner[name.len()..].starts_with("->")
+                && let Some(ty) = self.vars.get(name).map(|var| var.ty.clone())
+                && !matches!(self.strip(&ty), Ty::Pointer { .. })
+            {
+                return self.local_address(&self.display(name), &ty);
+            }
+            // `&((struct s_1000_1 *)rdi)->field_10`
+            let mut places = Vec::new();
+            for word in inner.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                if let Some(pointee) = self.pointee_of(word) {
+                    places.push(Place::Object(pointee, None, true));
+                    break;
+                }
+            }
+            return found(places, None);
+        }
+        if is_identifier(text) {
+            if text == self.stack_pointer {
+                return found(Vec::new(), Some(1));
+            }
+            let step = self
+                .declared_as(text)
+                .and_then(|declared| declared.step())
+                .and_then(|step| i64::try_from(step).ok());
+            let ty = match self.vars.get(text) {
+                Some(var) => Some(var.ty.clone()),
+                None => global(from, text)
+                    .and_then(|address| self.globals.get(&address))
+                    .map(|global| global.ty.clone()),
+            };
+            if let Some(places) = ty.as_ref().and_then(|ty| object(self, ty)) {
+                return found(places, step);
+            }
+            if within.iter().any(|name| name == text) {
+                return Addresses {
+                    cyclic: true,
+                    step,
+                    ..Addresses::default()
+                };
+            }
+            let known = origins.found.borrow().get(text).cloned();
+            let mut held = known.unwrap_or_else(|| {
+                let mut held = Addresses {
+                    step,
+                    ..Addresses::default()
+                };
+                let mut updated = false;
+                within.push(text.to_owned());
+                for given in origins.given.get(text).into_iter().flatten() {
+                    updated |= given.updates;
+                    if let Some(code) = &origins.codes[given.line] {
+                        let line = &origins.lines[given.line];
+                        let value = self.addresses(line, code, given.value, origins, within);
+                        held = held.or(value);
+                    }
+                }
+                within.pop();
+                if updated || held.cyclic {
+                    held = held.moved();
+                }
+                if !held.cyclic || within.is_empty() {
+                    held.cyclic = false;
+                    origins
+                        .found
+                        .borrow_mut()
+                        .insert(text.to_owned(), held.clone());
+                }
+                held
+            });
+            held.step = step;
+            // The caller's, of a type that is not a pointer to one.
+            if !origins.given.contains_key(text) && ty.is_none() {
+                held.unknown = true;
+            }
+            return held;
+        }
+        // What is loaded, or a call's result, by its type.
+        let ty = if text.ends_with(')') && !text.starts_with('*') {
+            let name = &text[..word(text)];
+            line.tokens
+                .iter()
+                .find(|token| token.start as usize == from && usize::from(token.len) == name.len())
+                .and_then(called)
+                .and_then(|address| self.callee_signature(address))
+                .and_then(|signature| signature.ret)
+        } else {
+            let used_types = self.used_types.clone();
+            let cut = self.member_lookups_cut;
+            let ty = Parser::new(&line.text, from)
+                .deref(0)
+                .filter(|(end, _)| *end >= to)
+                .and_then(|(_, node)| self.eval(&node, 0))
+                .and_then(|shown| shown.ty);
+            self.used_types = used_types;
+            self.member_lookups_cut = cut;
+            ty
+        };
+        match ty {
+            Some(ty) => found(object(self, &ty).unwrap_or_default(), Some(1)),
+            None => Addresses {
+                unknown: true,
+                step: Some(1),
+                ..Addresses::default()
+            },
+        }
+    }
+
+    /// The `_Bool`s whose byte the function reads as no `_Bool` is
+    /// ([`read_as_byte`]), where it is loaded or in the variable that holds
+    /// it: the source reads the byte, whatever wrote it.
+    fn bools_read_as_bytes(
+        origins: &Origins<'_>,
+        accesses: &[Vec<BoolAccess>],
+    ) -> Vec<Option<String>> {
+        let mut out = Vec::new();
+        for (index, (code, accesses)) in origins.codes.iter().zip(accesses).enumerate() {
+            let Some(code) = code.as_deref() else {
+                continue;
+            };
+            for access in accesses
+                .iter()
+                .filter(|access| access.memory && !access.written())
+            {
+                let holds = |given: &Given| {
+                    let (from, to) = given.value;
+                    given.line == index
+                        && !given.updates
+                        && access.start >= from
+                        && access.end <= to
+                        && code[access.end..to].trim_matches([' ', ')']).is_empty()
+                        && code[from..access.start].split('(').all(|part| {
+                            part.is_empty() || {
+                                part.strip_suffix(')')
+                                    .is_some_and(|cast| operand::integer(cast).is_some())
+                            }
+                        })
+                };
+                let raw = read_as_byte(code, access.start, access.end)
+                    || origins.given.iter().any(|(name, given)| {
+                        given.iter().any(holds)
+                            && origins.codes.iter().flatten().any(|code| {
+                                code.match_indices(name.as_str()).any(|(at, _)| {
+                                    let end = at + name.len();
+                                    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+                                    !code[..at].ends_with(word)
+                                        && !code[end..].starts_with(word)
+                                        && read_as_byte(code, at, end)
+                                })
+                            })
+                    });
+                let place = access.place().map(str::to_owned);
+                if raw && !out.contains(&place) {
+                    out.push(place);
                 }
             }
         }
@@ -11202,10 +12084,10 @@ mod tests {
             "    uint64_t v3 = v1;",
             "    uint32_t *v3 = rdi;",
             "    *(uint32_t*)(rdi + 0x2c) = v2;",
-            "    if (v1 > 2) *(uint32_t*)(rdi + 0x2c) += v2;",
+            "    if (v2 > 2) *(uint32_t*)(rdi + 0x2c) += v2;",
             "    *(uint32_t*)&g_5000 /* 0x5000 */ = v1;",
             "    *(uint32_t*)&g_503c /* 0x503c */ = v1;",
-            "    *(uint8_t*)(v2 + 3) = v1 > 3;",
+            "    *(uint8_t*)(v2 + 3) = v2 > 3;",
             "    *(uint32_t*)(v2 + 8) = 0;",
             "    *(uint32_t*)(((v2 & 1) != 0 ? rdi : rsi) + 0x30) = 0x10001;",
             "    sub_2200(v2, 0, v1);",
@@ -11215,9 +12097,220 @@ mod tests {
             "    sub_2500(rdi, 3);",
             "    sub_9000(rdi);",
             "    sub_9000(rdi=rdi, rsi=v2);",
-            "    if (v1 == 3 && v2 <= 4) sub_9000(v1 >= 2, v2 != 3);",
+            "    if (v2 == 3 && v2 <= 4) sub_9000(v2 >= 2, v2 != 3);",
         ] {
             assert_eq!(shown(store), "    v1 = s->flag;", "{store}");
+        }
+    }
+
+    /// The source of each is a call that stores its last argument's byte
+    /// where the first one points, `put((uint8_t *)&s->on, a)`, in the ways
+    /// gcc and cl compile the address: the callee takes it as an integer, it
+    /// is that of a global, at a variable index, one of two, or held in a
+    /// variable. The function reads the byte after it.
+    #[test]
+    fn a_bool_a_callee_may_have_covered_is_read_as_the_byte() {
+        let shown = |lines: &[&str], read: &str| {
+            let mut texts = vec!["uint64_t sub_1000(uint64_t rdi, uint64_t rsi, uint32_t rdx) {"];
+            texts.push("    uint64_t v1;");
+            texts.extend(lines);
+            texts.push(read);
+            texts.push("}");
+            let (shown, unproven) = rec_texts(
+                &[
+                    (
+                        "0x1000",
+                        "unsigned long own(struct rec *s, struct rec *n, int a)",
+                    ),
+                    ("0x2200", "void puti(unsigned long to, int byte)"),
+                    ("0x2300", "void put(unsigned char *to, int byte)"),
+                    ("0x2400", "void any(void *to, int byte)"),
+                    ("0x2500", "void look(struct rec *s, int k)"),
+                    ("0x2600", "void count(int k, unsigned char byte)"),
+                ],
+                &texts,
+            );
+            assert_eq!(unproven, None, "{lines:?}");
+            shown[lines.len() + 1].clone()
+        };
+        let read = "    v1 = *(uint8_t*)(rdi + 0x30);";
+        let byte = "    v1 = *(uint8_t*)&s->flag;";
+        for lines in [
+            &["    sub_2200(rdi + 0x30, rdx);"][..],
+            &["    sub_2200((uint64_t)rdi + 0x30, rdx) /* arguments inferred */;"],
+            &["    sub_2200(rdi=rdi + 0x30, rsi=rdx);"],
+            &["    sub_2300(rdi + (uint64_t)(rdx & 1) + 0x30, rdx);"],
+            &["    sub_2300(rdi + 0x28 + rdx, 2);"],
+            &["    sub_2300(((rdx & 1) != 0 ? rdi : rsi) + 0x30, rdx >> 1);"],
+            &["    sub_2300((rdx & 1) != 0 ? rdi + 0x30 : rsi + 0x31, rdx);"],
+            // gcc -O0, and a loop.
+            &["    uint64_t v2 = rdi + 0x30;", "    sub_2200(v2, rdx);"],
+            &[
+                "    uint64_t v2 = rdi;",
+                "    uint64_t v3 = v2 + 0x30;",
+                "    sub_2400(v3, rdx);",
+            ],
+            &[
+                "    uint64_t v2 = rdi + 0x20;",
+                "    do { sub_2300(v2, rdx); v2 = v2 + 1; } while (v2 != rdi + 0x34);",
+            ],
+            &[
+                "    uint64_t v2 = rdi + 0x20;",
+                "    sub_2300(v2, rdx);",
+                "    v2 += 8;",
+            ],
+            &["    ((*(uint64_t*)(rsi + 0x18))(rdi + 0x30, rdx));"],
+            &["    sub_9000((uint64_t)(rdx & 1) + rdi + 0x30, rdx);"],
+            &["    sub_9000(rdi + (uint64_t)(uint32_t)((int32_t)rdx <= 3 ? 0x30 : 0x31), rdx);"],
+        ] {
+            assert_eq!(shown(lines, read), byte, "{lines:?}");
+        }
+        for lines in [
+            // As the object it is, and nothing of it.
+            &["    sub_2500(((rdx & 1) != 0 ? rdi : rsi), rdx);"][..],
+            &["    uint64_t v2 = rdi;", "    sub_2500(v2, rdx);"],
+            &["    sub_2600(rdx, *(uint8_t*)(rdi + 0x31));"],
+            &["    sub_2200(rdi - rsi, rdx);"],
+            &["    sub_2200(rdx + 0x30, rdx);"],
+            &["    sub_2300(*(uint64_t*)(rdi + 0x18), rdx);"],
+        ] {
+            assert_eq!(shown(lines, read), "    v1 = s->flag;", "{lines:?}");
+        }
+        // `kept_rec`'s own, and one only a store through `s` reaches.
+        let read = "    v1 = *(uint8_t*)&g_5040 /* 0x5040 */;";
+        let global = |line: &str| shown(&[line], read);
+        for line in [
+            "    sub_2300(&g_5040 /* 0x5040 */, rdx);",
+            "    sub_2200(&g_5038 /* 0x5038 */, rdx);",
+            "    sub_2300(&kept_flag /* 0x5040 */, rdx);",
+            "    sub_2300(&g_5010 + rdx, 2);",
+            // `memset(&kept_rec.flag, a, 8)` through a jump without a name.
+            "    sub_9000(&g_5040 /* 0x5040 */, rdx, 8);",
+            "    sub_9000(&g_5038 /* 0x5038 */, rdx, 16);",
+            "    sub_9000(0x5040, rdx);",
+            "    sub_2300(0x5010 + rdx, 2);",
+        ] {
+            assert_eq!(
+                global(line),
+                "    v1 = *(uint8_t*)&kept_rec.flag;",
+                "{line}"
+            );
+        }
+        for line in [
+            "    sub_2200(&g_5044 /* 0x5044 */, rdx);",
+            "    sub_2300(&g_5000 /* 0x5000 */, rdx);",
+        ] {
+            assert_eq!(global(line), "    v1 = kept_rec.flag;", "{line}");
+        }
+    }
+
+    /// To a compiler a `_Bool` it loads is 0 or 1: code that asks whether it
+    /// is 2, or for its other bits, is compiled from a read of the byte,
+    /// whatever wrote it.
+    #[test]
+    fn a_bool_no_compiler_reads_as_one_is_read_as_the_byte() {
+        let byte = "*(uint8_t*)&s->flag";
+        let load = "*(uint8_t*)(rdi + 0x30)";
+        for (line, raw) in [
+            ("return @ == 2;", true),
+            ("return @ != 2 ? 7 : 9;", true),
+            ("return (uint32_t)@ > 1;", true),
+            ("return (@ & 4) != 0;", true),
+            ("return @ >> 1;", true),
+            ("if (*(int8_t*)(rdi + 8) == 0 && @ == 0xff) return 1;", true),
+            ("return @ == 0;", false),
+            ("return @ != 1;", false),
+            ("return @ >= 1;", false),
+            ("return @ < 1;", false),
+            ("return @ & 1;", false),
+            ("return @ ^ 1;", false),
+            ("return (uint64_t)@ << 2;", false),
+            ("return @ * 5;", false),
+            ("return @ + 2;", false),
+            ("return rdx == 2 && @;", false),
+            ("return rsi + @ == 2;", false),
+            ("return @ + rsi == 2;", false),
+        ] {
+            let (shown, unproven) = returned_as(
+                "unsigned long",
+                &[&format!("    {}", line.replace('@', load))],
+            );
+            assert_eq!(unproven, None, "{line}");
+            assert_eq!(shown.join("\n").contains(byte), raw, "{line}: {shown:?}");
+        }
+        for (test, raw) in [
+            ("    if (v1 == 2) return 1;", true),
+            ("    if ((uint8_t)v1 > 1) return 1;", true),
+            ("    switch (v1) {", true),
+            ("    if (v1 != 0) return 1;", false),
+            ("    if (v11 == 2) return 1;", false),
+            ("    if (p->v1 == 2) return 1;", false),
+        ] {
+            let (shown, _) = returned_as(
+                "unsigned long",
+                &[
+                    &format!("    uint64_t v1 = (uint64_t){load};"),
+                    test,
+                    "    return 0;",
+                ],
+            );
+            assert_eq!(shown.join("\n").contains(byte), raw, "{test}: {shown:?}");
+        }
+    }
+
+    /// The function returns a value and the text says it does not know
+    /// which: `int f(int k) { int t = g; put(k); return t; }` where gcc
+    /// keeps `t` in RAX over a callee it knows to leave it there, half of a
+    /// `struct both`, and a call with an argument nothing gives.
+    #[test]
+    fn a_text_without_the_result_or_an_argument_is_partial() {
+        let unproven = |ret: &str, note: &str, body: &[&str]| {
+            let own = format!("{ret} own(struct rec *s, struct rec *n)");
+            let mut texts = Vec::new();
+            if !note.is_empty() {
+                texts.push(note);
+            }
+            texts.push("uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {");
+            texts.extend(body);
+            texts.push("}");
+            rec_texts(
+                &[
+                    ("0x1000", own.as_str()),
+                    ("0x2600", "struct both both(struct rec *s)"),
+                    ("0x2700", "void note(int x)"),
+                ],
+                &texts,
+            )
+            .1
+        };
+        let nothing = "// return type: unknown (void, or its first double argument unchanged)";
+        let pair = "// return type: unknown (XMM0:XMM1 may hold a two-register result; XMM0 may \
+                    hold a double result)";
+        let call = &["    sub_2700(3);"][..];
+        let value = &["    return *(uint64_t*)(rdi + 8);"][..];
+        assert_eq!(unproven("int", nothing, call), Some(NO_RESULT_SHOWN));
+        assert_eq!(
+            unproven("struct rec *", nothing, call),
+            Some(NO_RESULT_SHOWN)
+        );
+        assert_eq!(unproven("void", nothing, call), None);
+        // A function that never returns states nothing about a type.
+        assert_eq!(unproven("int", "", call), None);
+        assert_eq!(unproven("int", nothing, value), None);
+        assert_eq!(unproven("struct both", pair, value), Some(HALF_RESULT));
+        assert_eq!(unproven("struct one", pair, value), None);
+        for (line, unknown) in [
+            ("    sub_2100(?);", true),
+            ("    sub_2100(rdi, ?) /* arguments inferred */;", true),
+            ("    sub_2100(?, rsi);", true),
+            ("    sub_2100(rdi == 0 ? 3 : 4);", false),
+            ("    sub_2100(\"a, ?, b\") /* f(?) */;", false),
+        ] {
+            assert_eq!(
+                unproven("void", "", &[line]),
+                unknown.then_some(ARGUMENT_UNKNOWN),
+                "{line}"
+            );
         }
     }
 
