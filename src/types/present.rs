@@ -1190,8 +1190,9 @@ pub(crate) fn apply(
             }
             line_edits.push(edit);
         } else {
-            // The stored parameters stay; the return type the signature
-            // gives may still replace the stored one.
+            // The stored parameters stay, their pointers declared as the
+            // body shows them; the return type the signature gives may
+            // still replace the stored one.
             // Only a prototype a user declared or the matched debug
             // information gives: another tool's export is not checked
             // against the code.
@@ -1207,6 +1208,7 @@ pub(crate) fn apply(
                 line_edits.push(edit);
             }
             context.line(line, &mut line_edits);
+            context.pointer_parameters(line, &mut line_edits);
             context.float_return(line, &mut line_edits);
             context.float_argument_values(line, &mut line_edits);
             context.void_result(
@@ -2772,6 +2774,53 @@ impl Context<'_> {
         })
     }
 
+    /// The pointer parameters of a stored header that stays (its parameters
+    /// are not the prototype's) in the types the body shows them with.
+    fn pointer_parameters(&self, line: &SourceLine, edits: &mut Vec<LineEdit>) {
+        let text = line.text.as_str();
+        if text.starts_with([' ', '}'])
+            || text.starts_with("//")
+            || !text.trim_end().ends_with(") {")
+        {
+            return;
+        }
+        for token in &line.tokens {
+            let start = token.start as usize;
+            let end = start + usize::from(token.len);
+            let Some(ident) = text.get(start..end) else {
+                continue;
+            };
+            if token.kind != TokenKind::Param || !self.typed_params.contains(&ident) {
+                continue;
+            }
+            let Some(var) = self.vars.get(ident) else {
+                continue;
+            };
+            let Some(open) = text[..start].rfind(['(', ',']) else {
+                continue;
+            };
+            let spelled = &text[open + 1..start];
+            let from = open + 1 + (spelled.len() - spelled.trim_start().len());
+            let spelled = spelled.trim();
+            if !matches!(self.strip(&var.ty), Ty::Pointer { .. })
+                || !(spelled.ends_with('*')
+                    || spelled == format!("uint{}_t", self.abi.pointer_size * 8))
+                || spelled.contains("/*")
+            {
+                continue;
+            }
+            edits.retain(|edit| edit.end <= from || end <= edit.start);
+            edits.push(LineEdit {
+                start: from,
+                end,
+                text: c::render(&var.ty, &self.display(ident)),
+                kind: "parameter",
+                was: text[from..end].to_owned(),
+            });
+        }
+        edits.sort_by_key(|edit| (edit.start, edit.end));
+    }
+
     fn line(&mut self, line: &SourceLine, edits: &mut Vec<LineEdit>) {
         let text = line.text.as_str();
         self.float_reads.borrow_mut().clear();
@@ -4157,8 +4206,23 @@ impl Context<'_> {
             return None;
         }
         let step = declared.map_or(Some(1), |declared| declared.step());
-        // The same element: the text steps as the type does.
+        // The same element: the text steps as the type does, and what it
+        // reads or writes there is of the type's kind.
+        let same = match (declared, form) {
+            (Some(fields::Declared::Pointer { element, .. }), PointerUse::Indexed)
+                if !address_taken(text, start) =>
+            {
+                self.element_use(text, start, end, &to, element)
+            }
+            (Some(fields::Declared::Pointer { element, .. }), PointerUse::Value)
+                if unary_star(&text[..start]) || text[..start].ends_with(")*") =>
+            {
+                self.element_use(text, start, end, &to, element)
+            }
+            _ => ElementUse::Same,
+        };
         if matches!(self.strip(&to), Ty::Base { .. })
+            && same != ElementUse::Other
             && step.is_some()
             && self.size_of(&to) == step
             && (matches!(
@@ -4174,7 +4238,16 @@ impl Context<'_> {
                     converted: Some(format!("(uint64_t){shown}")),
                 });
             }
-            return None;
+            let ElementUse::Converted(element) = same else {
+                return None;
+            };
+            return Some(LineEdit {
+                start,
+                end,
+                text: format!("({element}){shown}"),
+                kind: "parameter",
+                was: ident.to_owned(),
+            });
         }
         let spelled = declared.map_or_else(
             || {
@@ -4201,6 +4274,79 @@ impl Context<'_> {
             kind: "parameter",
             was: ident.to_owned(),
         })
+    }
+
+    /// How `p[k]` or `*p`, with `p` at `start..end` of `text` declared to
+    /// point to `element`, reads or writes the same once `p` points to `to`.
+    fn element_use(
+        &self,
+        text: &str,
+        start: usize,
+        end: usize,
+        to: &Ty,
+        element: &str,
+    ) -> ElementUse {
+        let Ty::Base { encoding, .. } = self.strip(to) else {
+            return ElementUse::Same;
+        };
+        let floats = matches!(element, "float" | "double");
+        if (encoding == Encoding::Float) != floats {
+            return ElementUse::Other;
+        }
+        if floats {
+            return ElementUse::Same;
+        }
+        let Some(close) = (if text[end..].starts_with('[') {
+            element_end(text, end)
+        } else {
+            Some(end)
+        }) else {
+            return ElementUse::Other;
+        };
+        let after = &text[close..];
+        if encoding == Encoding::Bool {
+            // Only 0 and 1 are the same bytes in a `bool`.
+            let kept = matches!(element, "bool" | "_Bool")
+                || [" = 0;", " = 1;", " == 0", " != 0"]
+                    .iter()
+                    .any(|same| after.starts_with(same));
+            return if kept {
+                ElementUse::Same
+            } else {
+                ElementUse::Other
+            };
+        }
+        let signed = element.starts_with("int");
+        if matches!(encoding, Encoding::Signed | Encoding::SignedChar) == signed {
+            return ElementUse::Same;
+        }
+        let start = if text[end..].starts_with('[') {
+            start
+        } else {
+            start - 1
+        };
+        if pointer_use(text, start, close) == Some(PointerUse::Updated) {
+            return ElementUse::Other;
+        }
+        let bytes = self.size_of(to).unwrap_or(0);
+        // A conversion no wider than the element gives the same bits.
+        let converted = text[..start]
+            .strip_suffix(')')
+            .and_then(|rest| rest.rsplit_once('('))
+            .and_then(|(_, cast)| operand::integer(cast))
+            .is_some_and(|cast| cast <= bytes);
+        if converted
+            || matches!(standing(text, start, close), Standing::Stored)
+            || self.truncated(text, start, close, bytes)
+        {
+            return ElementUse::Same;
+        }
+        // `(uint32_t)p[k]`; the star of `*p` stands before the name.
+        if text[end..].starts_with('[') {
+            ElementUse::Converted(element.to_owned())
+        } else {
+            ElementUse::Other
+        }
     }
 
     /// The bytes of the `float` or `double` `sig` returns in XMM0 under
@@ -8624,6 +8770,43 @@ enum PointerUse {
     Updated,
 }
 
+/// How an element the text reads or writes through a pointer it declares
+/// itself stands once the pointer is declared with its own type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ElementUse {
+    /// The same value and the same bytes.
+    Same,
+    /// The same bytes: the value read is converted to this type.
+    Converted(String),
+    /// Only through a pointer to the type the text declares.
+    Other,
+}
+
+/// Whether the variable at `start` of `text` stands behind an `&`, whose
+/// operand is a place and not its value.
+fn address_taken(text: &str, start: usize) -> bool {
+    let before = &text[..start];
+    before.ends_with('&') && !before.ends_with("&&")
+}
+
+/// The end of the index that opens at `open` of `text`.
+fn element_end(text: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (at, byte) in text.bytes().enumerate().skip(open) {
+        match byte {
+            b'[' => depth += 1,
+            b']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(at + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// How the token at `start..end` of `text` is used, as the printer writes
 /// it (a binary operator has spaces on both sides; a unary one has none
 /// after it), when the text computes with it, there or further out
@@ -10963,6 +11146,160 @@ mod tests {
         }
     }
 
+    /// An element is `p[k]` only where the declared pointer's element is
+    /// of the kind the text reads or writes: C converts a float stored
+    /// through an `int *`, and an integer read through a `float *` is the
+    /// value, not the bits. Between integers of the same size the sign
+    /// matters only to `/`, `>>`, `<` and conversions.
+    #[test]
+    fn an_element_of_another_kind_keeps_its_own_pointer() {
+        let prototypes: &[(&str, &str)] = &[
+            ("0x2600", "void put(int *p, unsigned long long k)"),
+            ("0x2700", "int bits(float *p, unsigned long long k)"),
+            ("0x2800", "int half(double *p, unsigned long long k)"),
+            ("0x2900", "void flag(bool *p, unsigned long long k)"),
+            ("0x2a00", "int third(short *p, unsigned long long k)"),
+        ];
+        let run = |entry: u64, texts: &[&str]| {
+            flagged_texts(Abi::WIN64, prototypes, &[], entry, &[], texts, None)
+        };
+        let shown = run(
+            0x2600,
+            &[
+                "void sub_2600(float *rcx, uint64_t rdx) {",
+                "    rcx[rdx] = 1.5f;",
+                "    rcx[rdx + 1] = rcx[rdx] * 2.0f;",
+                "    g_180001000 = &rcx[rdx];",
+                "}",
+            ],
+        );
+        assert_eq!(
+            shown,
+            [
+                "void put(int *p, unsigned long long k) {",
+                "    ((float *)p)[k] = 1.5f;",
+                "    ((float *)p)[k + 1] = ((float *)p)[k] * 2.0f;",
+                "    g_180001000 = &p[k];",
+                "}",
+            ],
+            "{shown:#?}"
+        );
+        let shown = run(
+            0x2600,
+            &[
+                "void sub_2600(uint32_t *rcx, uint64_t rdx) {",
+                "    rcx[rdx] = rcx[rdx + 1] / 7;",
+                "    rcx[rdx] = rcx[rdx + 1] + 7;",
+                "    rcx[rdx + 2] >>= 3;",
+                "    if (rcx[rdx] < 9) return;",
+                "}",
+            ],
+        );
+        assert_eq!(
+            shown,
+            [
+                "void put(int *p, unsigned long long k) {",
+                "    p[k] = (uint32_t)p[k + 1] / 7;",
+                "    p[k] = (uint32_t)p[k + 1] + 7;",
+                "    ((uint32_t *)p)[k + 2] >>= 3;",
+                "    if ((uint32_t)p[k] < 9) return;",
+                "}",
+            ],
+            "{shown:#?}"
+        );
+        let shown = run(
+            0x2700,
+            &[
+                "uint32_t sub_2700(uint32_t *rcx, uint64_t rdx) {",
+                "    return rcx[rdx] >> 23 & 0xff;",
+                "}",
+            ],
+        );
+        assert_eq!(
+            shown[1], "    return ((uint32_t *)p)[k] >> 23 & 0xff;",
+            "{shown:#?}"
+        );
+        let shown = run(
+            0x2800,
+            &[
+                "uint64_t sub_2800(uint64_t *rcx, uint64_t rdx) {",
+                "    return rcx[rdx] & 0x7fffffffffffffff;",
+                "}",
+            ],
+        );
+        assert_eq!(
+            shown[1], "    return ((uint64_t *)p)[k] & 0x7fffffffffffffff;",
+            "{shown:#?}"
+        );
+        let shown = run(
+            0x2900,
+            &[
+                "void sub_2900(uint8_t *rcx, uint64_t rdx) {",
+                "    rcx[rdx] = 1;",
+                "    rcx[rdx + 1] = rdx;",
+                "}",
+            ],
+        );
+        assert_eq!(
+            shown[1..3],
+            ["    p[k] = 1;", "    ((uint8_t *)p)[k + 1] = k;",],
+            "{shown:#?}"
+        );
+        // A star after a conversion reads through the pointer too.
+        let shown = run(
+            0x2a00,
+            &[
+                "uint32_t sub_2a00(uint16_t *rcx, uint64_t rdx) {",
+                "    return (uint32_t)*rcx * 0xaaab >> 0x11;",
+                "}",
+            ],
+        );
+        assert_eq!(
+            shown[1], "    return (uint32_t)*(uint16_t *)p * 0xaaab >> 0x11;",
+            "{shown:#?}"
+        );
+    }
+
+    /// Where the stored parameters stay, a pointer the body shows as the
+    /// prototype's is declared so: `p[1]` steps by the header's element.
+    #[test]
+    fn a_kept_header_declares_the_pointers_the_body_steps_with() {
+        let prototypes: &[(&str, &str)] = &[(
+            "0x2600",
+            "void put(int *p, unsigned long long k, long long n)",
+        )];
+        let shown = flagged_texts(
+            Abi::WIN64,
+            prototypes,
+            &[],
+            0x2600,
+            &[],
+            &[
+                "void sub_2600(float *rcx, uint64_t rdx) {",
+                "    rcx[rdx] = 1.5f;",
+                "}",
+            ],
+            None,
+        );
+        assert!(shown[0].contains("(int *p, uint64_t "), "{shown:#?}");
+        assert!(shown[1].starts_with("    ((float *)p)["), "{shown:#?}");
+        // Also behind the note of an unproven return type.
+        let shown = flagged_texts(
+            Abi::WIN64,
+            prototypes,
+            &[],
+            0x2600,
+            &[],
+            &[
+                "/*?*/ uint64_t sub_2600(uint32_t *rcx, uint64_t rdx) {",
+                "    return /*?*/ rcx[rdx];",
+                "}",
+            ],
+            None,
+        );
+        assert!(shown[0].contains("(int *p, uint64_t "), "{shown:#?}");
+    }
+
     /// A call whose callee's prototype has fewer parameters than the code
     /// sets shows only the parameters' arguments, where the others are
     /// computed without a load, a call or an assignment (the statement
@@ -12082,9 +12419,10 @@ mod tests {
         let header = "uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {";
         assert_eq!(shown(&set, header), "long handle(struct conn *c, int n) {");
         // A count that differs keeps the parameters and renames them by
-        // register; the return type is the prototype's.
+        // register; the return type is the prototype's, and so is the type
+        // of a pointer, whose members the body names.
         let other = "uint64_t sub_1000(uint64_t rdi) {";
-        assert_eq!(shown(&set, other), "long handle(uint64_t c) {");
+        assert_eq!(shown(&set, other), "long handle(struct conn *c) {");
     }
 
     #[test]
