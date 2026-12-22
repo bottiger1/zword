@@ -344,6 +344,8 @@ pub(crate) struct ImportSlot {
 pub(crate) struct NoreturnNames {
     /// Import slots: ELF GOT entries with a dynamic relocation.
     pub slots: BTreeMap<u64, String>,
+    /// The ELF import slots of glibc's `error` and `error_at_line`.
+    pub exits_with_status: BTreeMap<u64, String>,
     /// Function entries named by a symbol or runtime table.
     pub entries: BTreeMap<u64, String>,
 }
@@ -489,6 +491,8 @@ pub(crate) struct FunctionSymbol {
     pub size: Option<u64>,
     pub name: Option<String>,
     pub dynamic: bool,
+    /// The symbol has local binding.
+    pub local: bool,
 }
 
 #[derive(Default)]
@@ -1482,9 +1486,12 @@ impl Image {
                         .entries
                         .into_values()
                         .map(|symbol| {
-                            let noreturn = symbol
-                                .name
-                                .filter(|name| crate::analysis::is_noreturn_name(name, true));
+                            let noreturn = symbol.name.filter(|name| {
+                                crate::known_imports::elf_definition_does_not_return(
+                                    name,
+                                    symbol.local,
+                                )
+                            });
                             (symbol.address, symbol.size, noreturn)
                         })
                         .collect()
@@ -1611,14 +1618,15 @@ impl Image {
                         names.entries.insert(*address, name.clone());
                     }
                 }
-                names.slots = self.elf_noreturn_slots().unwrap_or_default();
+                (names.slots, names.exits_with_status) =
+                    self.elf_noreturn_slots().unwrap_or_default();
             }
             if let Some(go) = self.go_call_index() {
                 for function in &go.table.entries {
                     if let Some(name) = function
                         .name
                         .as_ref()
-                        .filter(|name| crate::analysis::is_noreturn_name(name, true))
+                        .filter(|name| crate::analysis::is_noreturn_name(name))
                     {
                         names.entries.insert(function.address, name.clone());
                     }
@@ -1628,26 +1636,25 @@ impl Image {
         })
     }
 
-    /// The well-known noreturn name bound to an import slot, if any.
+    /// The name bound to an import slot, when it and the library it comes
+    /// from are known not to return ([`crate::known_imports`]).
     pub(crate) fn noreturn_slot_name(&self, slot: u64) -> Option<String> {
         if self.info.format == "pe" {
-            return self
-                .pe_import_index()
-                .ok()
-                .flatten()
-                .and_then(|imports| imports.get(&slot))
-                .and_then(|target| target.name.as_ref())
-                .map(|name| name.text.clone())
-                .filter(|name| crate::analysis::is_noreturn_name(name, false));
+            if !self.pe_import_does_not_return(slot) {
+                return None;
+            }
+            let import = self.pe_import_index().ok().flatten()?.get(&slot)?;
+            return import.name.as_ref().map(|name| name.text.clone());
         }
         if self.info.format == "macho" {
+            let slots = self.import_slots();
+            let import = slots.get(&slot)?;
+            let (library, _) = import.library.as_ref()?;
+            let (name, _) = import.name.as_ref()?;
             // Mach-O C symbols carry a leading underscore.
-            return self
-                .import_slots()
-                .get(&slot)
-                .and_then(|import| import.name.as_ref())
-                .map(|(name, _)| name.strip_prefix('_').unwrap_or(name).to_owned())
-                .filter(|name| crate::analysis::is_noreturn_name(name, false));
+            let name = name.strip_prefix('_').unwrap_or(name);
+            return crate::known_imports::macho_does_not_return(library, name)
+                .then(|| name.to_owned());
         }
         self.noreturn_names().slots.get(&slot).cloned()
     }
@@ -1919,19 +1926,84 @@ impl Image {
         Ok(needed)
     }
 
+    /// The `(library, version)` each symbol version index of an ELF64 image
+    /// requires (`DT_VERNEED`).
+    fn elf_required_versions(
+        &self,
+        tags: &BTreeMap<u64, u64>,
+        endian: u8,
+    ) -> Result<BTreeMap<u16, (String, String)>> {
+        const MAX_ENTRIES: u64 = 4096;
+        const MAX_NAME_BYTES: u64 = 256;
+        let mut versions = BTreeMap::new();
+        let (Some(&strings), Some(&strings_size), Some(&start), Some(&count)) = (
+            tags.get(&5),
+            tags.get(&10),
+            tags.get(&0x6fff_fffe),
+            tags.get(&0x6fff_ffff),
+        ) else {
+            return Ok(versions);
+        };
+        let string = |offset: u32| -> Option<String> {
+            let offset = u64::from(offset);
+            let length = strings_size.checked_sub(offset)?.min(MAX_NAME_BYTES);
+            let bytes = self
+                .read_elf_metadata(strings.checked_add(offset)?, length)
+                .ok()?;
+            let end = bytes.iter().position(|&byte| byte == 0)?;
+            Some(std::str::from_utf8(&bytes[..end]).ok()?.to_owned())
+        };
+        let step = |from: u64, by: u32| {
+            from.checked_add(u64::from(by))
+                .context("an ELF version table leaves the address space")
+        };
+        let mut entry = start;
+        let mut read = 0;
+        for _ in 0..count.min(MAX_ENTRIES) {
+            // Elf64_Verneed: version, count, file, first aux, next.
+            let row = self.read_elf_metadata(entry, 16)?;
+            let library = string(u32_at(&row, 4, endian)?);
+            let mut aux = step(entry, u32_at(&row, 8, endian)?)?;
+            for _ in 0..u16_at(&row, 2, endian)? {
+                read += 1;
+                ensure!(read <= MAX_ENTRIES, "an ELF version table is too long");
+                // Elf64_Vernaux: hash, flags, index, name, next.
+                let row = self.read_elf_metadata(aux, 16)?;
+                if let (Some(library), Some(version)) = (&library, string(u32_at(&row, 8, endian)?))
+                {
+                    let index = u16_at(&row, 6, endian)? & 0x7fff;
+                    versions.insert(index, (library.clone(), version));
+                }
+                match u32_at(&row, 12, endian)? {
+                    0 => break,
+                    next => aux = step(aux, next)?,
+                }
+            }
+            match u32_at(&row, 12, endian)? {
+                0 => break,
+                next => entry = step(entry, next)?,
+            }
+        }
+        Ok(versions)
+    }
+
     /// GOT slots of an ELF64 image whose dynamic relocation binds a symbol
-    /// with a well-known noreturn name. Every relocation is read (in pages),
-    /// one symbol row and at most 64 name bytes for each.
-    fn elf_noreturn_slots(&self) -> Result<BTreeMap<u64, String>> {
+    /// known not to return, by its name and the version it requires of a
+    /// known library ([`crate::known_imports`]), and those of glibc's
+    /// `error`. Every relocation is read (in pages), one symbol row and at
+    /// most 64 name bytes for each.
+    #[allow(clippy::type_complexity)]
+    fn elf_noreturn_slots(&self) -> Result<(BTreeMap<u64, String>, BTreeMap<u64, String>)> {
         const RELA_BYTES: u64 = 24;
         const SYMBOL_BYTES: u64 = 24;
         const MAX_NAME_BYTES: u64 = 64;
         let mut slots = BTreeMap::new();
+        let mut exits_with_status = BTreeMap::new();
         if !self.elf_metadata.little_endian_elf64 {
-            return Ok(slots);
+            return Ok((slots, exits_with_status));
         }
         let Some((dynamic, endian)) = self.elf_dynamic_bytes()? else {
-            return Ok(slots);
+            return Ok((slots, exits_with_status));
         };
         let mut tags = BTreeMap::new();
         for row in dynamic.chunks_exact(16) {
@@ -1941,10 +2013,10 @@ impl Image {
         let (Some(&symbols), Some(&strings), Some(&strings_size)) =
             (tags.get(&6), tags.get(&5), tags.get(&10))
         else {
-            return Ok(slots);
+            return Ok((slots, exits_with_status));
         };
         if tags.get(&11).is_some_and(|size| *size != SYMBOL_BYTES) {
-            return Ok(slots);
+            return Ok((slots, exits_with_status));
         }
         // x86-64 GLOB_DAT and JUMP_SLOT; AArch64 GLOB_DAT and JUMP_SLOT.
         let wanted: &[u64] = match self.info.architecture.as_str() {
@@ -1952,9 +2024,14 @@ impl Image {
             "aarch64" => &[1025, 1026],
             // RISC-V R_RISCV_64 (GOT data) and R_RISCV_JUMP_SLOT.
             crate::riscv::RV64_ARCHITECTURE => &[2, 5],
-            _ => return Ok(slots),
+            _ => return Ok((slots, exits_with_status)),
         };
-        let mut names: BTreeMap<u64, Option<String>> = BTreeMap::new();
+        let versions = self.elf_required_versions(&tags, endian)?;
+        let Some(&version_rows) = tags.get(&0x6fff_fff0).filter(|_| !versions.is_empty()) else {
+            return Ok((slots, exits_with_status));
+        };
+        // Each symbol's name, and whether it always or with its status exits.
+        let mut names: BTreeMap<u64, Option<(String, bool)>> = BTreeMap::new();
         // Every row is read, in pages: a table cannot hold more rows than
         // the file has bytes for, and one it does not hold fails the read.
         let mut remaining = self.source_size(0)? / RELA_BYTES;
@@ -1985,27 +2062,41 @@ impl Image {
                     }
                     let name = names.entry(symbol).or_insert_with(|| {
                         let row = symbols.checked_add(symbol.checked_mul(SYMBOL_BYTES)?)?;
-                        let offset = u64::from(
-                            u32_at(&self.read_elf_metadata(row, 4).ok()?, 0, endian).ok()?,
-                        );
+                        let bytes = self.read_elf_metadata(row, 8).ok()?;
+                        // A symbol the image defines is not the library's.
+                        if u16_at(&bytes, 6, endian).ok()? != 0 {
+                            return None;
+                        }
+                        let offset = u64::from(u32_at(&bytes, 0, endian).ok()?);
+                        let version = self
+                            .read_elf_metadata(version_rows.checked_add(symbol.checked_mul(2)?)?, 2)
+                            .ok()?;
+                        let (library, version) =
+                            versions.get(&(u16_at(&version, 0, endian).ok()? & 0x7fff))?;
                         let length = strings_size.checked_sub(offset)?.min(MAX_NAME_BYTES);
                         let bytes = self
                             .read_elf_metadata(strings.checked_add(offset)?, length)
                             .ok()?;
                         let end = bytes.iter().position(|&byte| byte == 0)?;
                         let name = std::str::from_utf8(&bytes[..end]).ok()?;
-                        // A versioned name such as `exit@GLIBC_2.2.5` is not
-                        // stored here; the string table holds the bare name.
-                        crate::analysis::is_noreturn_name(name, false).then(|| name.to_owned())
+                        let always =
+                            crate::known_imports::elf_does_not_return(library, version, name);
+                        (always
+                            || crate::known_imports::elf_exits_with_status(library, version, name))
+                        .then(|| (name.to_owned(), always))
                     });
-                    if let Some(name) = name {
-                        slots.insert(slot, name.clone());
+                    if let Some((name, always)) = name {
+                        if *always {
+                            slots.insert(slot, name.clone());
+                        } else {
+                            exits_with_status.insert(slot, name.clone());
+                        }
                     }
                 }
                 row += batch;
             }
         }
-        Ok(slots)
+        Ok((slots, exits_with_status))
     }
 
     /// Loader-bound import slots of an ELF64 or 64-bit Mach-O image, keyed by
@@ -2453,6 +2544,7 @@ impl Image {
                     size: (size != 0).then_some(size),
                     name: name.map(str::to_owned),
                     dynamic: true,
+                    local: false,
                 },
             );
         }
@@ -2925,6 +3017,7 @@ impl Image {
                     size: (size != 0).then_some(size),
                     name: name.map(str::to_owned),
                     dynamic,
+                    local: symbol.is_local(),
                 },
             );
             if target.is_some() {
@@ -9422,6 +9515,7 @@ fn macho_discovery_symbols(
                 size: None,
                 name: Some(name.to_owned()),
                 dynamic: external,
+                local: false,
             },
         );
         if target.is_some() && external {

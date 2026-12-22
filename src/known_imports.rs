@@ -125,6 +125,114 @@ pub(crate) fn pe_does_not_return(library: &str, name: &str) -> bool {
     }
 }
 
+/// Whether the function `name`, imported by an ELF image from `library`
+/// with the symbol version `version`, does not return. The version is what
+/// ties the name to a library: an unversioned one is bound to whichever
+/// object defines the name first.
+pub(crate) fn elf_does_not_return(library: &str, version: &str, name: &str) -> bool {
+    if libc_version(library, version) {
+        return C_NAMES.contains(&name)
+            || matches!(
+                name,
+                "pthread_exit"
+                    | "siglongjmp"
+                    | "__longjmp_chk"
+                    | "err"
+                    | "errx"
+                    | "verr"
+                    | "verrx"
+                    | "__stack_chk_fail"
+                    | "__assert_fail"
+                    | "__assert"
+                    | "__assert2"
+                    | "__assert_perror_fail"
+                    | "__fortify_fail"
+                    | "__chk_fail"
+                    | "__libc_fatal"
+            );
+    }
+    let runtime = ["GLIBCXX_", "CXXABI_"]
+        .iter()
+        .any(|prefix| version.starts_with(prefix))
+        && ["libstdc++.so.", "libcxxrt.so."]
+            .iter()
+            .any(|prefix| library.starts_with(prefix))
+        || version.starts_with("GCC_") && library.starts_with("libgcc_s.so.");
+    runtime && itanium_runtime(name)
+}
+
+/// Whether `version` of `library` is one the C library of a GNU, FreeBSD or
+/// Android system gives its functions.
+fn libc_version(library: &str, version: &str) -> bool {
+    let named = |names: &[&str]| names.iter().any(|name| library.starts_with(name));
+    version.starts_with("GLIBC_") && named(&["libc.so.6", "libpthread.so.0", "ld-linux", "ld64.so"])
+        || version.starts_with("FBSD_") && named(&["libc.so.7", "libthr.so.3"])
+        || version == "LIBC" && library == "libc.so"
+}
+
+/// Whether `name` is glibc's `error` or `error_at_line`, which call `exit`
+/// when their first argument is not zero.
+pub(crate) fn elf_exits_with_status(library: &str, version: &str, name: &str) -> bool {
+    matches!(name, "error" | "error_at_line")
+        && version.starts_with("GLIBC_")
+        && library.starts_with("libc.so.6")
+}
+
+/// Whether the function `name` (without the leading underscore of a C
+/// symbol) of the Mach-O library `library`, the install name the two-level
+/// namespace binds it to, does not return.
+pub(crate) fn macho_does_not_return(library: &str, name: &str) -> bool {
+    let Some(file) = library.strip_prefix("/usr/lib/") else {
+        return false;
+    };
+    if file == "libSystem.B.dylib" || file.starts_with("system/libsystem_") {
+        return C_NAMES.contains(&name)
+            || itanium_runtime(name)
+            || matches!(
+                name,
+                "pthread_exit"
+                    | "siglongjmp"
+                    | "err"
+                    | "errx"
+                    | "verr"
+                    | "verrx"
+                    | "__stack_chk_fail"
+                    | "__assert_rtn"
+                    | "__chk_fail"
+            );
+    }
+    match file {
+        "libc++.1.dylib"
+        | "libc++abi.dylib"
+        | "libstdc++.6.dylib"
+        | "libgcc_s.1.dylib"
+        | "system/libunwind.dylib" => itanium_runtime(name),
+        "libobjc.A.dylib" => matches!(
+            name,
+            "objc_exception_throw" | "objc_exception_rethrow" | "objc_terminate"
+        ),
+        _ => false,
+    }
+}
+
+/// Whether a function an ELF image defines under `name` does not return by
+/// its name. A program may give its own function any name but those the
+/// language keeps for its runtime: `exit` with external linkage is the C
+/// library's, linked in, and a `static void quick_exit(int)` is not. Names of
+/// another system (`ExitThread`) are a program's own here. A function whose
+/// name says nothing is still found by the traversal of its code.
+pub(crate) fn elf_definition_does_not_return(name: &str, local: bool) -> bool {
+    let external = C_NAMES.contains(&name)
+        || matches!(
+            name,
+            "pthread_exit" | "siglongjmp" | "rust_begin_unwind" | "rust_panic"
+        );
+    let reserved = name.starts_with("__")
+        || (name.starts_with('_') && name.as_bytes().get(1).is_some_and(u8::is_ascii_uppercase));
+    (reserved || name.contains('.') || (external && !local))
+        && crate::analysis::is_noreturn_name(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,6 +268,71 @@ mod tests {
             ("libstdc++-6.dll", "exit"),
         ] {
             assert!(!pe_does_not_return(library, name), "{library} {name}");
+        }
+    }
+
+    #[test]
+    fn an_elf_import_counts_with_the_version_of_its_library() {
+        for (library, version, name) in [
+            ("libc.so.6", "GLIBC_2.2.5", "abort"),
+            ("libc.so.6", "GLIBC_2.4", "__stack_chk_fail"),
+            ("libpthread.so.0", "GLIBC_2.2.5", "pthread_exit"),
+            ("libstdc++.so.6", "CXXABI_1.3", "__cxa_throw"),
+            (
+                "libstdc++.so.6",
+                "GLIBCXX_3.4",
+                "_ZSt20__throw_length_errorPKc",
+            ),
+            ("libgcc_s.so.1", "GCC_3.0", "_Unwind_Resume"),
+            ("libc.so", "LIBC", "abort"),
+            ("libc.so.7", "FBSD_1.0", "err"),
+        ] {
+            assert!(
+                elf_does_not_return(library, version, name),
+                "{library} {name}"
+            );
+        }
+        for (library, version, name) in [
+            ("liblog.so", "", "err"),
+            ("liblog.so", "LOG_1.0", "err"),
+            ("liblog.so", "GLIBC_2.2.5", "err"),
+            ("libc.so.6", "LOG_1.0", "err"),
+            ("libc.so.6", "GLIBC_2.2.5", "terminate"),
+            ("libc.so.6", "GLIBC_2.2.5", "printf"),
+        ] {
+            assert!(
+                !elf_does_not_return(library, version, name),
+                "{library} {name}"
+            );
+        }
+        assert!(elf_exits_with_status("libc.so.6", "GLIBC_2.2.5", "error"));
+        assert!(!elf_exits_with_status("liblog.so", "", "error"));
+    }
+
+    #[test]
+    fn a_mach_o_import_counts_with_its_install_name() {
+        assert!(macho_does_not_return("/usr/lib/libSystem.B.dylib", "abort"));
+        assert!(macho_does_not_return(
+            "/usr/lib/libc++abi.dylib",
+            "__cxa_throw"
+        ));
+        assert!(!macho_does_not_return("@rpath/libSystem.B.dylib", "abort"));
+        assert!(!macho_does_not_return("@rpath/liblog.dylib", "err"));
+    }
+
+    /// C 7.1.3: `exit` is reserved as an identifier with external linkage
+    /// only; names with two underscores always.
+    #[test]
+    fn a_program_may_define_names_that_are_not_reserved() {
+        for name in ["exit", "quick_exit", "pthread_exit"] {
+            assert!(elf_definition_does_not_return(name, false), "{name}");
+            assert!(!elf_definition_does_not_return(name, true), "{name}");
+        }
+        for name in ["__cxa_throw", "_Unwind_Resume", "runtime.throw"] {
+            assert!(elf_definition_does_not_return(name, true), "{name}");
+        }
+        for name in ["ExitThread", "FatalExit", "err", "terminate", "_exit_hook"] {
+            assert!(!elf_definition_does_not_return(name, false), "{name}");
         }
     }
 }

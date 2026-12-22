@@ -119,21 +119,15 @@ impl TableProposals {
     }
 }
 
-/// Whether a symbol or import name is a well-known function that does not
-/// return to its caller. The list is evidence, not proof: a program can
-/// define its own function with one of these names.
-///
-/// `defined` says the name belongs to a function defined in the image (a
-/// symbol or runtime table row) rather than to an import. Short names that
-/// programs commonly give their own, returning, helpers are trusted only
-/// for imports; a defined function that really never returns is still found
-/// by the bounded return-path traversal.
-pub(crate) fn is_noreturn_name(name: &str, defined: bool) -> bool {
-    /// `err(3)` and friends of BSD libc, and the C++ `terminate`.
-    const IMPORT_ONLY: &[&str] = &["err", "errx", "verr", "verrx", "terminate"];
-    if defined && IMPORT_ONLY.contains(&name) {
-        return false;
-    }
+/// Whether a function an image defines under this name is a well-known one
+/// that does not return to its caller. The list is evidence, not proof: a
+/// program can define its own function with some of these names
+/// ([`crate::known_imports::elf_definition_does_not_return`]). Imports have
+/// lists of their own there, by library. `err`, `terminate` and the like are
+/// left out: programs commonly give them to helpers that return, and a
+/// defined function that really never returns is still found by the bounded
+/// return-path traversal.
+pub(crate) fn is_noreturn_name(name: &str) -> bool {
     // Go bounds, nil and arithmetic panics: `runtime.panicIndex`,
     // `runtime.goPanicSliceAcap`, `runtime.panicdivide`. Not a method or
     // closure (a further `.`), and not `runtime.panicCheck1` or
@@ -155,10 +149,6 @@ pub(crate) fn is_noreturn_name(name: &str, defined: bool) -> bool {
         "_longjmp",
         "siglongjmp",
         "__longjmp_chk",
-        "err",
-        "errx",
-        "verr",
-        "verrx",
         // Compiler and libc support
         "__stack_chk_fail",
         "__stack_chk_fail_local",
@@ -180,31 +170,6 @@ pub(crate) fn is_noreturn_name(name: &str, defined: bool) -> bool {
         "_Unwind_Resume",
         "_ZSt9terminatev",
         "_ZSt10unexpectedv",
-        "?terminate@@YAXXZ",
-        "terminate",
-        "__std_terminate",
-        "_CxxThrowException",
-        "__ExceptionPtrRethrow",
-        // Objective-C runtime (declared `__attribute__((noreturn))` in
-        // `objc/objc-exception.h`)
-        "objc_exception_throw",
-        "objc_exception_rethrow",
-        "objc_terminate",
-        // Windows
-        "ExitProcess",
-        "ExitThread",
-        // Not FatalAppExitA/W: the SDK does not declare them noreturn and
-        // documents a debug kernel that lets the caller continue.
-        "FatalExit",
-        "RaiseFailFastException",
-        "RtlRaiseStatus",
-        "RtlExitUserProcess",
-        "RtlExitUserThread",
-        "_invoke_watson",
-        "_invalid_parameter_noinfo_noreturn",
-        "__report_rangecheckfailure",
-        "__report_gsfailure",
-        "_amsg_exit",
         // Rust
         "rust_begin_unwind",
         "__rust_start_panic",
@@ -3897,8 +3862,8 @@ fn import_stub(image: &Image, target: u64, isa: InstructionSet) -> Option<(u64, 
 }
 
 /// Why a call at `block.instructions[index]` to `target` does not return
-/// when the callee is glibc's `error` or `error_at_line` (an ELF or Mach-O
-/// import stub of that name) and the block sets the first argument, the
+/// when the callee is glibc's `error` or `error_at_line` (an ELF import stub
+/// of that name with glibc's version) and the block sets the first argument, the
 /// status, to a nonzero constant before the call: with a nonzero status
 /// both call `exit` (glibc manual, "Error Messages"). x86-64 only.
 fn exiting_error_call(
@@ -3909,19 +3874,11 @@ fn exiting_error_call(
     isa: InstructionSet,
 ) -> Option<String> {
     use iced_x86::Register;
-    if isa != InstructionSet::X86 || !matches!(image.info.format.as_str(), "elf" | "macho") {
+    if isa != InstructionSet::X86 || image.info.format != "elf" {
         return None;
     }
     let slot = stub_slot(image, target, isa)?;
-    let (name, _) = image.import_slots().get(&slot)?.name.as_ref()?;
-    let name = name.split('@').next().unwrap_or(name);
-    let name = name
-        .strip_prefix('_')
-        .filter(|_| image.info.format == "macho")
-        .unwrap_or(name);
-    if !matches!(name, "error" | "error_at_line") {
-        return None;
-    }
+    let name = image.noreturn_names().exits_with_status.get(&slot)?;
     let (_, instruction) = last_write(block, index, isa, Register::RDI)?;
     let constant = low_constant(&instruction, Register::RDI)?;
     (constant != 0).then(|| {
@@ -6437,7 +6394,7 @@ mod tests {
             "runtime.gopanic",
             "runtime.throw",
         ] {
-            assert!(is_noreturn_name(name, true), "{name}");
+            assert!(is_noreturn_name(name), "{name}");
         }
         // panicCheck1 and panicCheck2 return unless the fault is inside the
         // runtime; a closure of a noreturn function is its own function.
@@ -6448,31 +6405,22 @@ mod tests {
             "runtime.panicmem.func1",
             "runtime.printpanics",
         ] {
-            assert!(!is_noreturn_name(name, true), "{name}");
+            assert!(!is_noreturn_name(name), "{name}");
         }
-        // Names a program gives its own helpers are import evidence only.
-        for name in ["err", "errx", "verr", "verrx", "terminate"] {
-            assert!(is_noreturn_name(name, false), "{name}");
-            assert!(!is_noreturn_name(name, true), "{name}");
+        // Names a program gives its own helpers are no evidence.
+        for name in ["err", "errx", "verr", "verrx", "terminate", "ExitProcess"] {
+            assert!(!is_noreturn_name(name), "{name}");
         }
-        for name in ["abort", "exit", "__stack_chk_fail", "ExitProcess"] {
-            assert!(is_noreturn_name(name, false), "{name}");
-            assert!(is_noreturn_name(name, true), "{name}");
+        for name in ["abort", "exit", "__stack_chk_fail"] {
+            assert!(is_noreturn_name(name), "{name}");
         }
-        // The SDK does not declare FatalAppExit noreturn: its caller's
-        // fallthrough is real code.
-        assert!(!is_noreturn_name("FatalAppExitA", false));
-        assert!(!is_noreturn_name("FatalAppExitW", false));
-        assert!(is_noreturn_name("RaiseFailFastException", false));
         // core::panicking::panic_fmt does not return; the Debug
         // implementation of core::panicking::AssertKind does.
         assert!(is_noreturn_name(
-            "_ZN4core9panicking9panic_fmt17h0123456789abcdefE",
-            true
+            "_ZN4core9panicking9panic_fmt17h0123456789abcdefE"
         ));
         assert!(!is_noreturn_name(
-            "_RNvXs_NtCs1234_4core9panickingNtB5_10AssertKindNtNtB7_3fmt5Debug3fmt",
-            true
+            "_RNvXs_NtCs1234_4core9panickingNtB5_10AssertKindNtNtB7_3fmt5Debug3fmt"
         ));
     }
 

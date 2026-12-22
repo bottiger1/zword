@@ -3632,6 +3632,7 @@ mod tests {
                         size: None,
                         name: Some("_named".into()),
                         dynamic: false,
+                        local: false,
                     },
                 )]
                 .into(),
@@ -4340,6 +4341,7 @@ mod tests {
                         size: None,
                         name: None,
                         dynamic: false,
+                        local: false,
                     },
                 );
             }

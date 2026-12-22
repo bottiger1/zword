@@ -17,16 +17,26 @@ fn text(store: &std::path::Path, image: &str, callee: &str) -> String {
     ))
 }
 
-/// Each function ends in a jump to an import that returns.
+/// The caller stores `value + 11` after the call.
 #[test]
 fn a_name_alone_does_not_end_a_path() {
     let store = fixtures::Scratch::new("own_ends");
-    for callee in ["stop_job", "log_err", "leave"] {
-        let text = text(&store.0, "calls.dll", callee);
-        assert!(
-            !text.contains("__no_fallthrough()") && text.contains("return"),
-            "calls.dll {callee}:\n{text}"
-        );
+    for (image, more) in [("calls.dll", None), ("calls.so", Some("leave_quickly"))] {
+        let callees = [
+            "stop_job",
+            "log_err",
+            "log_error",
+            "leave",
+            "terminate",
+            "errx",
+        ];
+        for callee in callees.into_iter().chain(more) {
+            let text = text(&store.0, image, callee);
+            assert!(
+                !text.contains("__no_fallthrough()") && text.contains("return"),
+                "{image} {callee}:\n{text}"
+            );
+        }
     }
 }
 
@@ -34,6 +44,8 @@ fn a_name_alone_does_not_end_a_path() {
 #[test]
 fn the_c_library_s_function_does() {
     let store = fixtures::Scratch::new("own_ends_abort");
-    let text = text(&store.0, "calls.dll", "stop");
-    assert!(text.contains("__no_fallthrough()"), "{text}");
+    for image in ["calls.dll", "calls.so"] {
+        let text = text(&store.0, image, "stop");
+        assert!(text.contains("__no_fallthrough()"), "{image}:\n{text}");
+    }
 }

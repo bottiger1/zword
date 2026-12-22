@@ -239,6 +239,7 @@ impl CacheAware {
                                 size: None,
                                 name: Some(name.name.clone()),
                                 dynamic: name.external,
+                                local: false,
                             },
                         );
                     }
