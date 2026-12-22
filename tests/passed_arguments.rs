@@ -171,7 +171,7 @@ fn a_value_kept_over_a_call_is_an_argument() {
     for (fixture, plain, stays, five) in [
         (
             &msvc,
-            "(1, 2, 3, /*?*/ r9, g_180003018)",
+            "v1 = g_180003018;\n    return /*?*/ sub_1800010e0(1, 2, 3, /*?*/ r9, v1)",
             "(g_180003018, 3, 4, /*?*/ r9, rcx",
             "sub_1800010e0(1, 2, 3, /*?*/ r9, 5",
         ),
@@ -196,12 +196,13 @@ fn a_value_kept_over_a_call_is_an_argument() {
 fn a_number_read_in_memory_is_an_argument() {
     let msvc = Fixture::of("passed_arguments", "stacked.dll");
     // `sixth(a + 1, b, c, d, 2.0, e) + a`; `e` is at [rsp + 0x28] on entry.
-    let shown = "(uint32_t)(v1 + 1), rdx, /*?*/ r8, /*?*/ r9, /*?*/ g_";
-    let sixth = [shown, ", stack_28)"];
+    let shown = "(uint32_t)(v2 + 1), rdx, /*?*/ r8, /*?*/ r9, /*?*/ g_";
+    let sixth = [shown, "v1 = stack_28;", ", v1)"];
     msvc.check("passes_sixth", &sixth, &sixth);
+    let shown = shown.replace("v2", "v1");
     let text = msvc.text("passes_constants", &[]);
     let list = text
-        .split_once(shown)
+        .split_once(&shown)
         .and_then(|(_, rest)| rest.split_once(')'))
         .unwrap_or_else(|| panic!("{text}"))
         .0;
@@ -225,7 +226,7 @@ fn a_library_function_takes_what_its_declaration_says() {
         (
             "numbers_gcc.so",
             "below_root",
-            &["sqrtf(/*float*/ *(uint32_t*)&rsi->field_4)"],
+            &["v2 = rsi->field_4;", "sqrtf(/*float*/ __float_bits(v2))"],
         ),
         (
             "numbers_o0.so",
@@ -235,7 +236,7 @@ fn a_library_function_takes_what_its_declaration_says() {
         (
             "numbers.dll",
             "below_root",
-            &["sqrtf(/*float*/ *(uint32_t*)&rdx->field_4)"],
+            &["v1 = rdx->field_4;", "sqrtf(/*float*/ __float_bits(v1))"],
         ),
         (
             "numbers_od.dll",
@@ -305,7 +306,7 @@ fn a_number_does_not_vouch_for_the_integers_before_it() {
 fn a_number_read_before_a_call_through_a_pointer_may_be_its_argument() {
     let list = "/*?*/ /*float*/ __float_bits(v1), ";
     Fixture::of("passed_arguments", "numbers_gcc.so").check("asked", &[list], &[list]);
-    let list = "(*v1)(rdi, rsi, /*?*/ v1, /*float*/ *(uint32_t*)&local_c, ";
+    let list = "(*v3)(rdi, rsi, /*?*/ v3, /*float*/ *(uint32_t*)&local_c, ";
     Fixture::of("passed_arguments", "numbers_o0.so").check("asked", &[list], &[list]);
 }
 
