@@ -72,12 +72,36 @@ STATIC U held(U a, U b, U c, U d, U e, U f, U g) {
     return x + a;
 }
 
+// gcc gives the helper the one table it is called with, and so the labels'
+// addresses, which are then nowhere in the code of `resumed`.
+STATIC void *picks(void *const *labels, U i) {
+    sum++;
+    return i & 1 ? labels[2] : labels[1];
+}
+
+API U resumed(void **pc, U a, U **out, struct words s) {
+    static void *const labels[] = {&&add, &&end, &&fail};
+    if (!pc[0]) {
+        pc[0] = picks(labels, a);
+        return 0;
+    }
+    *out = &s.word[1];
+    goto *pc[0];
+add:
+    return a * 5 + s.word[2];
+end:
+    return a;
+fail:
+    FAIL;
+}
+
 // Ends in a jump to an address it is given.
 STATIC U passes(U (*function)(U), U a) {
     return function(a * 3);
 }
 
-// Held by the table too, but its unwind row is next after that of `passes`:
+// Held by the table too, but its unwind row is next after that of
+// `passes_more`:
 // it could be a part of it.
 STATIC U behind(U a, U b, U c, U d, U e, U f, U g) {
     U x = g * 7;
@@ -89,8 +113,7 @@ STATIC U passes_more(U (*function)(U), U a) {
     return function(a * 5);
 }
 
-// Directly behind `passes_more`, but `gives` has its address, which no other
-// function could have of a label.
+// Given to `call` by `gives`; its unwind row is next after that of `held`.
 STATIC U given(U a, U b, U c, U d, U e, U f, U g) {
     U x = g;
     use(&x);

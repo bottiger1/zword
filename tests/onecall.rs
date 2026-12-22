@@ -12924,6 +12924,13 @@ fn the_readable_view_names_no_slots_of_a_part_of_a_function() {
                 "= *(uint64_t*)(rsp + 0x10) * 3;",
             ],
         ),
+        (
+            "0x1079",
+            &[
+                "*(uint64_t*)(rsp + 0x10) = 5;",
+                "= *(uint64_t*)(rsp + 0x10) * 3;",
+            ],
+        ),
     ];
     for (file, called, functions) in [
         ("parts.dll", 2, msvc),

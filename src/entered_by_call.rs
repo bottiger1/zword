@@ -15,10 +15,11 @@
 //!   function that keeps no frame has the same rules, so where other code
 //!   may jump there ([`Transfers::may_be_jumped_to`]) a function symbol or a
 //!   direct call is needed as well. A function may also jump to a label
-//!   whose address it took or keeps in a table (`goto *p`). Only the row
-//!   whose FDE is directly before can do that: an address that other code
-//!   has is a callback's. The image's own entry has no return address (the
-//!   System V ABI starts a process with the argument count there).
+//!   whose address it took or keeps in a table (`goto *p`), so a row whose
+//!   FDE is next after that of a row with a computed jump needs them too,
+//!   also when other code has its address: gcc may move a label's address
+//!   into a helper that gets it. The image's own entry has no return address
+//!   (the System V ABI starts a process with the argument count there).
 //! - PE: an exception-directory row that starts there, continues no other
 //!   and whose record is made by the code of the row
 //!   ([`crate::register_saves::pe_entered_by_call`]). Funclets and exception
@@ -114,9 +115,6 @@ pub(crate) struct Transfers {
     indirect: BTreeSet<u64>,
     /// The image has retpolines, so any jump may be such a jump.
     retpolines: bool,
-    /// The starts of ELF rows whose address is in the code of a row that
-    /// they are no part of.
-    handed: BTreeSet<u64>,
     /// The rows with bytes that could encode a direct call of a row's start,
     /// or of code outside every row, by that address: any byte may start one
     /// here, and [`Self::is_called`] asks whether an instruction does.
@@ -231,8 +229,6 @@ impl Transfers {
                 if other != row || constant == start {
                     into.push(other);
                 }
-            } else if constant == other.0 && found.decoded {
-                self.handed.insert(constant);
             }
         }
         if found.indirect {
@@ -246,8 +242,8 @@ impl Transfers {
 
     /// Whether the row at `entry` may be a part of a function that the
     /// function jumps to. A jump to an address that code computes shows no
-    /// target, so a row behind such a jump is one unless other code has its
-    /// address: only a function's own code can name its labels.
+    /// target, so a row next after one with such a jump may be a part,
+    /// whatever other code has its address.
     fn may_be_jumped_to(&self, entry: u64) -> bool {
         let Some(jumped) = &self.jumped else {
             return true;
@@ -256,10 +252,9 @@ impl Transfers {
             return true;
         };
         jumped.contains(&entry)
-            || !self.handed.contains(&entry)
-                && (self.retpolines
-                    || self.indirect.contains(before)
-                    || self.indirect.contains(&entry))
+            || self.retpolines
+            || self.indirect.contains(before)
+            || self.indirect.contains(&entry)
     }
 
     /// Whether an instruction that the code of an unwind row reaches calls
@@ -287,7 +282,8 @@ fn order(image: &Image) -> BTreeMap<u64, u64> {
         .collect()
 }
 
-/// What the code of a row jumps to and names.
+/// What the code of a row jumps to and names. When some byte does not decode,
+/// any byte is taken for the start of a jump.
 struct Jumps {
     /// The targets of its direct jumps.
     targets: Vec<u64>,
@@ -295,9 +291,6 @@ struct Jumps {
     constants: Vec<u64>,
     /// It may jump to an address it computes.
     indirect: bool,
-    /// All of it decodes. When some byte does not, any byte is taken for the
-    /// start of a jump.
-    decoded: bool,
 }
 
 fn jumps(start: u64, code: &[u8]) -> Jumps {
@@ -305,7 +298,6 @@ fn jumps(start: u64, code: &[u8]) -> Jumps {
         targets: Vec::new(),
         constants: Vec::new(),
         indirect: false,
-        decoded: true,
     };
     let mut decoder = Decoder::with_ip(64, code, start, DecoderOptions::NONE);
     let mut instruction = Instruction::default();
@@ -314,7 +306,6 @@ fn jumps(start: u64, code: &[u8]) -> Jumps {
         if instruction.is_invalid() {
             found.targets = any_jumps(start, code);
             found.indirect = true;
-            found.decoded = false;
             break;
         }
         match instruction.flow_control() {
@@ -427,11 +418,16 @@ mod tests {
                 "the cold part of `threaded`, an address only",
             ),
             (0x1058, false, "the cold part of `stepped`, in a table"),
-            (0x1080, true, "`passes`, which `calls_passes` calls"),
-            (0x10a0, false, "`behind`, in a table, next after a jump"),
-            (0x10e0, true, "`held`, in a table"),
-            (0x1110, true, "`given`, whose address `gives` has"),
-            (0x1140, true, "`threaded`, exported"),
+            (
+                0x1079,
+                false,
+                "the cold part of `resumed`, in a helper's code",
+            ),
+            (0x10b0, true, "`passes`, which `calls_passes` calls"),
+            (0x10d0, false, "`behind`, in a table, next after a jump"),
+            (0x1110, true, "`held`, in a table"),
+            (0x1140, true, "`given`, whose address `gives` has"),
+            (0x11a0, true, "`threaded`, exported"),
         ];
         for (file, expected) in [
             ("parts_gcc.so", elf),
