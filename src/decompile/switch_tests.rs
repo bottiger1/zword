@@ -617,6 +617,75 @@ fn join_tail() -> Vec<Effect> {
     effects
 }
 
+/// The dispatch loads the table entry into the selector's own register,
+/// which the join behind the switch reads:
+///
+/// ```text
+/// 0x00: rax = rcx & 7; if (rax > 3) goto 0x100
+/// 0x02: rax = [0x5000 + rax * 8]; jmp rax    0, 2 -> 0x10; 1, 3 -> 0x20
+/// 0x10: [0x7000] = 1; goto 0x100
+/// 0x20: [0x7008] = 2; goto 0x100
+/// 0x100: [0x6000] = rax; ... [0x6078] = rax; return
+/// ```
+///
+/// Behind the switch RAX holds the case's address, or the selector where it
+/// was out of range, so all three are one variable if nothing says that the
+/// `switch` still reads the selector once the entry is loaded.
+#[test]
+fn a_switch_reads_its_selector_after_the_table_entry_takes_its_register() {
+    let table = EffectiveAddress::from(EffectiveAddressParts {
+        index: Some(slice("rax", 0, 64)),
+        scale: 8,
+        base: None,
+        displacement: TABLE as i64,
+        ..based("rcx", 0).into_parts()
+    });
+    let case = |value: u64| {
+        vec![
+            store(
+                EffectiveAddress::from(EffectiveAddressParts {
+                    absolute: Some(0x7000 + 8 * (value - 1)),
+                    ..based("rcx", 0).into_parts()
+                }),
+                constant(value),
+            ),
+            branch(0x100, None),
+        ]
+    };
+    let ir = function(vec![
+        block(
+            0,
+            &[0x100, 3],
+            vec![
+                write("rax", and(read("rcx"), constant(7))),
+                compare(read("rax"), constant(3)),
+                branch(0x100, Some("a")),
+            ],
+        ),
+        block(
+            3,
+            &[0x10, 0x20],
+            vec![
+                write("rax", load(table)),
+                Effect::Branch {
+                    target: ControlTarget::Indirect { value: read("rax") },
+                    condition: None,
+                },
+            ],
+        ),
+        block(0x10, &[0x100], case(1)),
+        block(0x20, &[0x100], case(2)),
+        block(0x100, &[], join_tail()),
+    ]);
+    let output = run(&ir, Some(pe_side(4, evidence(&[0x10, 0x20, 0x10, 0x20]))));
+    let text = text(&output);
+    assert!(text.contains("switch ("), "{text}");
+    assert!(text.contains("case 0: case 2:"), "{text}");
+    // Each seed stores what the machine code stores: 1 or 2 by the selector
+    // in range, and the case's address or the selector behind the switch.
+    traces(&ir, &output);
+}
+
 #[test]
 fn a_guard_that_skips_to_the_join_prints_no_empty_default() {
     let rcx = Variable::Register { root: "rcx".into() };

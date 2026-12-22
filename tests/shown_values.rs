@@ -1,0 +1,44 @@
+//! Which value a variable of the text holds where it is read, and how often
+//! the text reads memory, on `tests/fixtures/shown_values`.
+
+#[path = "common/named_exports.rs"]
+mod exports;
+#[path = "common/native_fixtures.rs"]
+mod fixtures;
+
+fn text(store: &std::path::Path, image: &str, function: &str) -> String {
+    let image = format!("shown_values/{image}");
+    exports::body(&exports::decompile(store, &image, function, &[]))
+}
+
+/// The code loads the table entry into the register that held the selector,
+/// which a call behind the dispatch is entered with: the `switch` tests the
+/// value the range check bounds, not the address of the case.
+#[test]
+fn a_switch_tests_the_value_its_range_check_bounds() {
+    let store = fixtures::Scratch::new("shown_selector");
+    // The two sources of a case that meet in one line of the text: `case 9:
+    // case 10:` less the 3 the code takes off, and `case 12:`.
+    for (image, function, bound, case) in [
+        ("sel.dll", "bytes", " > 0xc) {", "case 6: case 7:"),
+        ("sel.so", "pick", " > 0xc) {", "case 0xc:"),
+    ] {
+        let text = text(&store.0, image, function);
+        let start = text.find("switch (").expect("a switch");
+        let selector = text[start + 8..].split(')').next().unwrap();
+        assert!(
+            selector.starts_with('v') && selector[1..].bytes().all(|b| b.is_ascii_digit()),
+            "{image} {function}: the selector is a variable:\n{text}"
+        );
+        // The variable is the one the range check compares, and nothing is
+        // assigned to it between the two.
+        let check = text
+            .find(&format!("if ({selector}{bound}"))
+            .unwrap_or_else(|| panic!("{image} {function}: no range check of {selector}:\n{text}"));
+        assert!(
+            check < start && !text[check..start].contains(&format!("{selector} = ")),
+            "{image} {function}: {selector} is overwritten:\n{text}"
+        );
+        assert!(text[start..].contains(case), "{image} {function}:\n{text}");
+    }
+}

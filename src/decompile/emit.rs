@@ -609,6 +609,24 @@ pub fn terminator_operands(
     }
 }
 
+/// The values the text reads at the end of a block: a dispatch laid out as
+/// a `switch` shows its selector, not the computed address.
+pub(super) fn shown_at_end(
+    function: &Function,
+    calls: &CallTable,
+    switches: &Switches,
+    block: BlockId,
+    out: &mut Vec<ValueId>,
+) {
+    match switches.get(&block) {
+        Some(switch) => {
+            out.clear();
+            out.push(switch.sel);
+        }
+        None => terminator_operands(function, calls, block, out),
+    }
+}
+
 /// Every value the statement `id` reads: the operands of the operation and
 /// those the text shows for it. The two differ where the text looks through
 /// a wrapper: a call shows the scalar in an XMM argument register, while the
@@ -4271,14 +4289,7 @@ fn plan(
                 work.push(id);
             }
         }
-        match switches.get(&(number as u32)) {
-            // A switch shows its selector, not the computed address.
-            Some(switch) => {
-                operands.clear();
-                operands.push(switch.sel);
-            }
-            None => terminator_operands(function, calls, number as u32, &mut operands),
-        }
+        shown_at_end(function, calls, switches, number as u32, &mut operands);
         for &operand in &operands {
             read(
                 operand,
@@ -7145,7 +7156,9 @@ impl Builder<'_> {
             return Ok(false);
         }
         let function = self.function;
+        let (calls, switches) = (self.calls, self.switches);
         let var_of = &self.plan.var_of;
+        let mut shown = Vec::new();
         let reads_written = |id: ValueId| {
             let var = var_of[id as usize];
             var != NONE && written.contains(&var)
@@ -7161,10 +7174,16 @@ impl Builder<'_> {
                 function.value(id).op.for_each_operand(|operand| {
                     read |= reads_written(operand);
                 });
+                if matches!(function.value(id).op, Op::Call(_)) {
+                    printed_operands(function, calls, id, &mut shown);
+                    read |= shown.iter().any(|&operand| reads_written(operand));
+                }
             }
             block
                 .term
                 .for_each_operand(|operand| read |= reads_written(operand));
+            shown_at_end(function, calls, switches, index, &mut shown);
+            read |= shown.iter().any(|&operand| reads_written(operand));
             // A join reads its input at the end of the edge's source.
             for &next in &block.succs {
                 if next == header {
