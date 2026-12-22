@@ -471,6 +471,7 @@ fn a_binary_without_imports_gets_no_import_fields() {
             "abi",
             "applied",
             "note",
+            "other_functions",
             "revision",
             "signature",
             "substitution_count",
