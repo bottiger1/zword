@@ -1251,7 +1251,15 @@ pub(crate) trait World {
     /// The parameters the code of the function at `entry` reads under the
     /// ABI named `abi`, whether or not [`World::text`] gives its text. Of a
     /// long function only the first part is read, unless `all` asks for it.
-    fn parameters_read(&self, _entry: u64, _abi: &str, _all: bool) -> Option<ParametersRead> {
+    /// `extra`: the positions of the arguments a call passes that its
+    /// prototype does not list, the ones [`ParametersRead::whole`] is about.
+    fn parameters_read(
+        &self,
+        _entry: u64,
+        _abi: &str,
+        _extra: std::ops::Range<usize>,
+        _all: bool,
+    ) -> Option<ParametersRead> {
         None
     }
 }
@@ -1261,10 +1269,9 @@ pub(crate) trait World {
 pub(crate) struct ParametersRead {
     pub count: usize,
     /// Its code, and that of the functions it hands its registers on to,
-    /// was read whole: it reads no more. A jump to a destination that is
-    /// not known may leave registers in place that the function itself
-    /// reads nowhere: that its prototype would list them is what the text
-    /// assumes (`present::PROTOTYPE_ARGUMENTS`).
+    /// was read whole, and none of the extra arguments asked about can reach
+    /// code that was not (`callee_reads::unread_may_take`): it takes no
+    /// more.
     pub whole: bool,
 }
 
@@ -1720,7 +1727,13 @@ impl World for Stored<'_> {
 
     /// From the image alone: the answer is the same whichever functions
     /// were decompiled before.
-    fn parameters_read(&self, entry: u64, abi: &str, all: bool) -> Option<ParametersRead> {
+    fn parameters_read(
+        &self,
+        entry: u64,
+        abi: &str,
+        extra: std::ops::Range<usize>,
+        all: bool,
+    ) -> Option<ParametersRead> {
         let (convention, registers) = match abi {
             "win64" => (CallConvention::MicrosoftX64, 4),
             "sysv-x86_64" => (CallConvention::SysvAmd64, 6),
@@ -1742,6 +1755,34 @@ impl World for Stored<'_> {
         };
         let (reads, stack, followed) = callee_reads::resolve_all_reads(entry, depth, &mut body)?;
         whole &= followed;
+        // Under Microsoft x64 a float takes its position's register, and an
+        // argument passed in one is not looked for in unread code: calls
+        // with one after the parameters keep it (`present`).
+        let registers_after = extra
+            .take_while(|&position| position < registers)
+            .fold(0u32, |mask, position| mask | 1 << position);
+        let slot = |slot| {
+            if let Some(definition) = self.bound(slot) {
+                return Some(callee_reads::Bound::Function(definition));
+            }
+            let Ok(Ok((_, image))) = self.session.image() else {
+                return None;
+            };
+            callee_reads::declared_import(image, slot, convention)
+        };
+        let read = |address| {
+            // A call through the image's own import stub reaches the
+            // definition it is bound to.
+            let address = self.bound(address).unwrap_or(address);
+            let read = |large| {
+                self.body_reads(address, convention, large)
+                    .filter(|(_, whole)| *whole)
+            };
+            read(false)
+                .or_else(|| all.then(|| read(true)).flatten())
+                .map(|(reads, _)| reads)
+        };
+        whole = whole && !callee_reads::unread_may_take(entry, registers_after, depth, read, slot);
         let highest = |mask: u32| (32 - mask.leading_zeros()) as usize;
         let integers = (1u32 << registers) - 1;
         let floats = reads >> callee_reads::FLOAT_READS_SHIFT & 0xff;

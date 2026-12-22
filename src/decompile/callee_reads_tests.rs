@@ -10,7 +10,7 @@ use crate::decompile::ssa_build::tests::{
     absolute, add, based, block, branch, call, compare, constant, function, instruction, load,
     read, read_bits, store, straight_line, write,
 };
-use crate::ir::{Effect, FunctionIr, LiftStatus, Value};
+use crate::ir::{Effect, EffectiveAddress, FunctionIr, LiftStatus, Value};
 
 fn ret() -> Effect {
     Effect::Return { stack_pop_bytes: 0 }
@@ -950,9 +950,18 @@ fn a_register_never_named_is_not_handed_on_after_an_unmodeled_instruction() {
         )
     };
     assert_eq!(jump(Vec::new()).forwarded, vec![(0x5000, 0b1111)]);
-    let found = jump(vec![Effect::Opaque {
+    let mut found = jump(vec![Effect::Opaque {
         reason: "not modeled".to_owned(),
     }]);
+    // They may still be there, and the instruction may read them.
+    assert!(found.handed_on.open);
+    assert_eq!(
+        found.handed_on.registers,
+        (0..4)
+            .map(|bit| (Destination::Function(0x5000), 1 << bit, 1 << bit))
+            .collect::<Vec<_>>()
+    );
+    found.handed_on = HandedOn::default();
     assert_eq!(found, BodyReads::default());
 }
 
@@ -1283,4 +1292,120 @@ fn all_reads_say_when_the_walk_was_cut() {
         })
     };
     assert_eq!(resolve_all_reads(0, 64, settled), Some((0b10, 0, true)));
+}
+
+/// [`unread_may_take`] by each way a body ends or hands a register on. Bit 0
+/// is the register its prototype lists, bit 1 the one asked about.
+#[test]
+fn a_register_may_be_taken_unless_every_way_out_is_read() {
+    const REGISTERS: CallConvention = CallConvention::SysvAmd64;
+    let calls = |address: u64| Effect::AbiCall {
+        target: crate::ir::ControlTarget::Direct { address },
+        convention: REGISTERS,
+        link_address: None,
+        go_evidence: None,
+    };
+    // 0x10 does not read the second register, 0x20 does, 0x30 has no body.
+    let taken = |ir: &FunctionIr, jumps: &[u64]| {
+        let own = jump_reads(ir, REGISTERS, jumps);
+        unread_may_take(
+            0x1000,
+            0b10,
+            MAX_DEPTH,
+            |address| match address {
+                0x1000 => Some(own.clone()),
+                0x10 => Some(BodyReads::default()),
+                0x20 => Some(BodyReads {
+                    direct: 0b10,
+                    ..BodyReads::default()
+                }),
+                _ => None,
+            },
+            |slot| (slot == 0x5000).then_some(Bound::Takes(1)),
+        )
+    };
+    let to = |address: u64, before: Vec<Effect>| {
+        let mut effects = before;
+        effects.push(calls(address));
+        effects.push(ret());
+        program(effects)
+    };
+    assert!(!taken(
+        &program(vec![write("rax", read("rdi")), ret()]),
+        &[]
+    ));
+    assert!(!taken(&to(0x10, vec![]), &[]));
+    assert!(taken(&to(0x20, vec![]), &[]));
+    assert!(taken(&to(0x30, vec![]), &[]));
+    // Another value in the register at the call, also after a first call,
+    // which leaves at most that value.
+    let eight = || write("rsi", constant(8));
+    assert!(!taken(&to(0x30, vec![eight()]), &[]));
+    assert!(!taken(&to(0x30, vec![eight(), calls(0x10)]), &[]));
+    // Its own value after a first call, which may leave it.
+    assert!(taken(&to(0x30, vec![calls(0x10)]), &[]));
+    // Read after a call, which may leave it, or another value put there.
+    let after = |first: Vec<Effect>| {
+        let mut effects = first;
+        effects.extend([calls(0x10), write("rax", load(based("rsi", 0))), ret()]);
+        program(effects)
+    };
+    assert!(taken(&after(vec![]), &[]));
+    assert!(!taken(&after(vec![eight()]), &[]));
+    // Kept in another register over a call.
+    let kept = vec![
+        write("rbx", read("rsi")),
+        calls(0x10),
+        write("rsi", read("rbx")),
+    ];
+    assert!(taken(&to(0x30, kept), &[]));
+    let other = vec![
+        write("rax", read("rsi")),
+        calls(0x10),
+        write("rsi", read("rax")),
+    ];
+    assert!(taken(&to(0x30, other), &[]));
+    // An instruction that is not modeled.
+    let opaque = Effect::Opaque {
+        reason: "not modeled".to_owned(),
+    };
+    assert!(taken(&program(vec![opaque, ret()]), &[]));
+    // Jumps: to an address the graph names as a function's, and one it does
+    // not (a traversal cut short), which goes on in unread code.
+    let jump = |address: u64| {
+        function(vec![block(
+            0,
+            &[],
+            vec![Effect::Branch {
+                target: crate::ir::ControlTarget::Direct { address },
+                condition: None,
+            }],
+        )])
+    };
+    assert!(!taken(&jump(0x10), &[0]));
+    assert!(taken(&jump(0x20), &[0]));
+    assert!(taken(&jump(0x30), &[0]));
+    assert!(taken(&jump(0x10), &[]));
+    // Through a pointer, whatever is in the registers.
+    let through = |address: EffectiveAddress, before: Vec<Effect>| {
+        let mut effects = before;
+        effects.push(Effect::Branch {
+            target: crate::ir::ControlTarget::Indirect {
+                value: load(address),
+            },
+            condition: None,
+        });
+        function(vec![block(0, &[], effects)])
+    };
+    assert!(taken(&through(absolute(0x4000), vec![eight()]), &[]));
+    assert!(taken(&through(based("rdi", 0x10), vec![eight()]), &[]));
+    // Through a slot the loader binds to a function of one parameter.
+    assert!(!taken(&through(absolute(0x5000), vec![]), &[]));
+    let moved = vec![write("rdi", read("rsi"))];
+    assert!(taken(&through(absolute(0x5000), moved), &[]));
+    // A call that does not come back ends the path.
+    let mut ends = program(vec![calls(0x10), ret()]);
+    ends.blocks[0].instructions.truncate(1);
+    ends.blocks[0].successors.clear();
+    assert!(!taken(&ends, &[]));
 }
