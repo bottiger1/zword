@@ -11279,7 +11279,7 @@ fn the_msvc_stack_probe_makes_a_fixed_frame() {
     let cold = Cold::new("onecall-stack-probe", &bytes);
     let rows = sweep_export(&cold, "store", "rows.tsv", true);
     let big = complete_row(&rows, "probe.dll", "0x180001000");
-    assert!(big.contains("    __chkstk(?);\n"), "{big}");
+    assert!(big.contains("    __chkstk();\n"), "{big}");
     assert!(big.contains("sub_180001150(rsp - 0x2018, rcx)"), "{big}");
     assert!(
         big.contains("the stack cookie is intact: 1 check and its store not shown"),

@@ -243,6 +243,11 @@ pub struct Sites {
     /// (`return_uses::result_pair`): every return also observes the
     /// second one (RDX or XMM1), so the text shows what it holds.
     pub pair: Option<super::return_uses::PairProof>,
+    /// A call or a jump out of the function, by its address, with the
+    /// integer argument registers of the convention (bit N for the Nth)
+    /// that no path reaches it with a value written and not read since
+    /// ([`read_integers`]).
+    pub read_integers: BTreeMap<u64, u8>,
 }
 
 impl Sites {
@@ -254,6 +259,7 @@ impl Sites {
         sysv: false,
         shared: false,
         pair: None,
+        read_integers: BTreeMap::new(),
     };
 
     pub fn is_empty(&self) -> bool {
@@ -341,6 +347,110 @@ pub(crate) fn sites_for(ir: &FunctionIr, abi: Abi) -> Sites {
     results.retain(|_, mask| *mask != 0);
     sites.results = results;
     sites
+}
+
+/// [`Sites::read_integers`]: at each call and each jump out of the blocks,
+/// the integer argument registers of `abi` that hold nothing written for
+/// that place alone. On every path from the last write of such a register
+/// an instruction read it (the base of a load, an operand, a compare), or
+/// nothing wrote it since the entry or the last call. A read says no more
+/// than that the value had another use: it may be an argument as well.
+/// Empty when the analysis does not settle.
+pub(crate) fn read_integers(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, u8> {
+    let registers = super::calls::argument_registers(match abi {
+        Abi::Microsoft => crate::ir::CallConvention::MicrosoftX64,
+        Abi::SystemV => crate::ir::CallConvention::SysvAmd64,
+    });
+    let bit = |variable: &Variable| {
+        let Variable::Register { root } = variable else {
+            return 0;
+        };
+        registers
+            .iter()
+            .position(|name| root == name)
+            .map_or(0u8, |index| 1 << index)
+    };
+    let all = ((1u16 << registers.len()) - 1) as u8;
+    let index: BTreeMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    // The registers some path reaches a place with a value written and not
+    // read since: grows to the fixed point.
+    let mut unread_in = vec![0u8; ir.blocks.len()];
+    let mut found = BTreeMap::new();
+    let mut settled = false;
+    for _ in 0..=MAX_PASSES {
+        let report = settled;
+        let mut changed = false;
+        for (position, block) in ir.blocks.iter().enumerate() {
+            let mut unread = unread_in[position];
+            for instruction in &block.instructions {
+                let (mut reads, mut writes) = (0u8, 0u8);
+                let mut call = false;
+                let mut unknown = false;
+                for effect in &instruction.effects {
+                    if matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. }) {
+                        call = true;
+                    }
+                    match effect_variables(effect, ir.schema_version) {
+                        Some((read, written)) => {
+                            reads |= read.iter().map(bit).fold(0, |mask, bit| mask | bit);
+                            writes |= written.iter().map(bit).fold(0, |mask, bit| mask | bit);
+                        }
+                        None => unknown = !call,
+                    }
+                }
+                // A call's target is read before the call.
+                if report {
+                    found.insert(instruction.address, all & !unread);
+                }
+                unread = if call {
+                    0
+                } else if unknown {
+                    // An unmodeled instruction may have written any.
+                    all
+                } else {
+                    (unread & !reads) | writes
+                };
+            }
+            for next in block
+                .successors
+                .iter()
+                .filter_map(|start| index.get(start).copied())
+            {
+                let merged = unread_in[next] | unread;
+                if merged != unread_in[next] {
+                    unread_in[next] = merged;
+                    changed = true;
+                }
+            }
+        }
+        if report {
+            break;
+        }
+        settled = !changed;
+    }
+    // Only the places the callers ask about.
+    let mut places: BTreeSet<u64> = BTreeSet::new();
+    for block in &ir.blocks {
+        for instruction in &block.instructions {
+            if instruction
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. }))
+            {
+                places.insert(instruction.address);
+            }
+        }
+        if let Some(last) = block.instructions.last() {
+            places.insert(last.address);
+        }
+    }
+    found.retain(|address, mask| *mask != 0 && places.contains(address));
+    found
 }
 
 /// [`Sites::results`]: at each direct call, the result registers of `abi`

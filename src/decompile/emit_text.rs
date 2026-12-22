@@ -42,7 +42,9 @@ use crate::ir::{
 use crate::jump_table::JumpTableEvidence;
 use crate::ssa::Variable;
 
-use super::calls::{ArgPlace, CallTable, CalleeKind, FloatLane, RecoveredCall, Source};
+use super::calls::{
+    ArgPlace, CallTable, CalleeKind, FloatLane, RecoveredCall, Source, argument_registers,
+};
 use super::condense;
 use super::confidence::Confidence;
 use super::emit::{self, Cond, EmitError, Kind, Node, Stmt, SwitchCase, Tree, TreeStats, VarIx};
@@ -7444,6 +7446,75 @@ impl Printer<'_> {
         }
     }
 
+    /// The clauses naming the registers the text lists as arguments that
+    /// may only be left over from an earlier read (`calls::leftovers`):
+    /// `sub_X r9` for a callee proven not to use them, and the base
+    /// address a register still holds. A register some call sets for a
+    /// callee, or a base some call passes any other way, is an argument at
+    /// every call here and is not named. The readable view takes the named
+    /// ones out of the lists (`guesses::leftover_arguments`).
+    fn leftover_arguments(&self) -> Vec<String> {
+        let shown = |call: &RecoveredCall| call.displayed_arguments().len();
+        let mut parts = Vec::new();
+        let mut unread: Vec<String> = Vec::new();
+        for call in self.calls.calls.iter().filter(|call| call.unread > 0) {
+            let (Some(target), Some(registers)) =
+                (call.target, call.convention.map(argument_registers))
+            else {
+                continue;
+            };
+            let callee = call
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("sub_{target:x}"));
+            let same = || {
+                self.calls
+                    .calls
+                    .iter()
+                    .filter(|other| other.target == call.target)
+            };
+            let kept = same()
+                .map(|other| shown(other) - other.unread.min(shown(other)))
+                .max()
+                .unwrap_or(0);
+            let listed = same().map(shown).max().unwrap_or(0);
+            let Some(names) = registers
+                .get(kept..listed)
+                .filter(|names| !names.is_empty())
+            else {
+                continue;
+            };
+            let entry = format!("{callee} {}", names.join(" "));
+            if !unread.contains(&entry) {
+                unread.push(entry);
+            }
+        }
+        if !unread.is_empty() {
+            parts.push(format!("{}: {}", super::guesses::UNREAD, unread.join(", ")));
+        }
+        let mut bases: Vec<u64> = Vec::new();
+        for call in self.calls.calls.iter().filter(|call| call.bases > 0) {
+            for arg in &call.args[call.args.len() - call.bases..] {
+                bases.extend(super::calls::base_address(self.function, arg.value));
+            }
+        }
+        bases.sort_unstable();
+        bases.dedup();
+        bases.retain(|&base| {
+            self.calls.calls.iter().all(|call| {
+                let args = call.displayed_arguments();
+                args[..args.len() - call.bases.min(args.len())]
+                    .iter()
+                    .all(|arg| super::calls::base_address(self.function, arg.value) != Some(base))
+            })
+        });
+        if !bases.is_empty() {
+            let bases: Vec<String> = bases.iter().map(|base| format!("0x{base:x}")).collect();
+            parts.push(format!("{}: {}", super::guesses::BASES, bases.join(", ")));
+        }
+        parts
+    }
+
     fn header(&mut self) {
         let function = self.function;
         let assumed: Vec<&RecoveredCall> = self
@@ -7740,6 +7811,7 @@ impl Printer<'_> {
                 resembling.join(", ")
             ));
         }
+        parts.extend(self.leftover_arguments());
         let plural = |count: usize| if count == 1 { "" } else { "s" };
         let register_of = |call: &RecoveredCall| {
             call.convention
