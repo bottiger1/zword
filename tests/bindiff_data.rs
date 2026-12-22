@@ -2513,6 +2513,98 @@ fn code_only_one_functions_conditional_jump_enters_is_compared_as_its_own() {
 }
 
 #[test]
+fn a_cold_part_with_no_pair_is_compared_with_the_one_its_functions_pair_enters() {
+    // The .cold parts of tw_a, tw_b, tw_c and tw_d are the same two
+    // instructions, so the matching leaves those of tw_b, tw_c and tw_d a
+    // tie. That is no change in tw_b: what its jump enters is compared.
+    let scratch = Scratch::new("bindiff-data-cold-twin");
+    let store = scratch.0.join("store");
+    let row = |old: &str, new: &str, names: &str, function: &str| {
+        let (old, new) = (fixture(old), fixture(new));
+        let names = symbols(&fixture(names));
+        let found: Vec<(&str, Vec<String>)> = ["identical", "same_code", "changed"]
+            .into_iter()
+            .filter_map(|view| {
+                let mut listed = rows(&store, &old, &new, view, &[], &names);
+                Some((view, listed.remove(function)?))
+            })
+            .collect();
+        assert_eq!(found.len(), 1, "{old} {new} {function}: {found:?}");
+        found.into_iter().next().unwrap()
+    };
+    let base = "cold_twin_value_base.elf";
+    let names = "cold_twin_value_base_n.elf";
+    // The part has no pair here; else this proves nothing.
+    for view in ["identical", "same_code", "changed"] {
+        let listed = rows(
+            &store,
+            &fixture(base),
+            &fixture(base),
+            view,
+            &[],
+            &symbols(&fixture(names)),
+        );
+        assert!(!listed.contains_key("tw_b.cold"), "{view}: {listed:?}");
+        assert!(view != "changed" || listed.is_empty(), "{listed:?}");
+    }
+    // One file compared with itself: both parts are xor eax,eax; ret.
+    for function in ["tw_a", "tw_b"] {
+        assert_eq!(row(base, base, names, function).0, "identical");
+    }
+    // Each part returns the address of an object that nothing else names,
+    // so nothing proves the two objects correspond: neither where they are
+    // the same (one file) nor where they are not (the edit), and both hold
+    // zeros. Never identical, and no change is proven either.
+    let base = "cold_twin_place_base.elf";
+    let names = "cold_twin_place_base_n.elf";
+    for new in [base, "cold_twin_place_edit.elf"] {
+        assert_eq!(row(base, new, names, "tw_b").0, "same_code", "{new}");
+    }
+    // The part of tw_b returns 1 instead of 0, its head is the same: too
+    // unlike to pair, and proven different.
+    let (view, kinds) = row(
+        "cold_twin_alone_base.elf",
+        "cold_twin_alone_edit.elf",
+        "cold_twin_alone_base_n.elf",
+        "tw_b",
+    );
+    assert_eq!(view, "changed");
+    assert!(
+        kinds.iter().any(|kind| kind == "may_enter_changed_part"),
+        "{kinds:?}"
+    );
+    let same = row(
+        "cold_twin_alone_base.elf",
+        "cold_twin_alone_edit.elf",
+        "cold_twin_alone_base_n.elf",
+        "tw_a",
+    );
+    assert_eq!(same.0, "identical");
+}
+
+#[test]
+fn a_function_a_symbol_names_is_no_cold_part_of_those_that_jump_there() {
+    // clang ends ct_one and ct_two in a conditional tail call to ct_many,
+    // which the edit changes. A symbol says ct_many is a function, so its
+    // callers, whose code is the same, are identical. Stripped, nothing
+    // tells it from a cold part, so they may enter changed code.
+    let scratch = Scratch::new("bindiff-data-cond-tail");
+    let store = scratch.0.join("store");
+    let names = symbols(&fixture("cond_tail_base_n.elf"));
+    for (suffix, named) in [("_n", true), ("", false)] {
+        let old = fixture(&format!("cond_tail_base{suffix}.elf"));
+        let new = fixture(&format!("cond_tail_edit{suffix}.elf"));
+        let changed = rows(&store, &old, &new, "changed", &[], &names);
+        assert!(changed.contains_key("ct_many"), "{old}: {changed:?}");
+        let identical = rows(&store, &old, &new, "identical", &[], &names);
+        for caller in ["ct_one", "ct_two"] {
+            assert_eq!(identical.contains_key(caller), named, "{old} {caller}");
+            assert_eq!(changed.contains_key(caller), !named, "{old} {caller}");
+        }
+    }
+}
+
+#[test]
 fn code_a_function_jumps_to_that_jumps_back_into_it_is_compared_as_its_own() {
     // jb_one and jb_two both jump to the block jb_rare, which jumps back
     // into the middle of jb_one: nothing ties the block to one function as

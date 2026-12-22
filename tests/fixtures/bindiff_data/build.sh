@@ -712,3 +712,34 @@ for e in base edit; do
     -Wl,--build-id=none -Wl,-e,ce_sink $def -o cold_exit_${e}_n.elf cold_exit.c
   strip --strip-all -o cold_exit_$e.elf cold_exit_${e}_n.elf
 done
+# cold_twin.c: position-dependent, .cold parts of two instructions that a
+# profile makes gcc split off, the same code in several functions (each pair
+# stripped; value is compared with itself only).
+T="-O2 -fno-pie -no-pie -g0 -fno-stack-protector -fcf-protection=none -fno-ipa-icf -fno-toplevel-reorder"
+for k in value alone place; do
+  kind=; [ $k = alone ] && kind=-DALONE; [ $k = place ] && kind=-DPLACES
+  rm -f cold_twin.gcda
+  gcc $T $kind -DTRAIN -fprofile-generate -c -o cold_twin.o cold_twin.c
+  gcc $T -fprofile-generate -o cold_twin.train cold_twin.o
+  ./cold_twin.train
+  for e in base edit; do
+    [ $k$e = valueedit ] && continue
+    def=; [ $e = edit ] && def=-DEDIT
+    gcc $T $kind $def -fprofile-use -c -o cold_twin.o cold_twin.c
+    gcc $T -nostdlib -Wl,--build-id=none -Wl,-e,0x401000 -o cold_twin_${k}_${e}_n.elf cold_twin.o
+    strip --strip-all -o cold_twin_${k}_$e.elf cold_twin_${k}_${e}_n.elf
+  done
+  rm -f cold_twin.gcda cold_twin.o cold_twin.train
+done
+rm -f cold_twin_*_edit_n.elf
+# cond_tail.c: clang (zig 0.17.1) makes the tail calls of ct_one and ct_two
+# conditional; the edit changes ct_many, which they call (stripped and not).
+for e in base edit; do
+  def=; [ $e = edit ] && def=-DEDIT
+  zig cc -target x86_64-linux-musl -Os -fomit-frame-pointer -fno-pie \
+    -fno-stack-protector $def -c -o cond_tail.o cond_tail.c
+  gcc -no-pie -nostdlib -Wl,--build-id=none -Wl,-e,ct_one -o cond_tail_${e}_n.elf cond_tail.o
+  strip -g cond_tail_${e}_n.elf
+  strip --strip-all -o cond_tail_$e.elf cond_tail_${e}_n.elf
+  rm -f cond_tail.o
+done

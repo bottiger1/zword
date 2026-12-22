@@ -66,11 +66,14 @@ pub(crate) struct Owners {
     /// code found enter: no direct call names the start, no unconditional
     /// jump lands there, no reached instruction names it as an address, and
     /// the row is neither linker stub code nor a part its unwind row shows.
-    /// A compiler's tail call is no conditional jump, so the code that
-    /// jumps there runs such a row as its own whether or not the row is
-    /// proven a part (a position-dependent image proves none: an absolute
-    /// address in its data needs no relocation). A diff takes a change in
-    /// such a row as one the function that jumps there may run.
+    /// gcc's tail call is no conditional jump, so in its code the function
+    /// that jumps there runs such a row as its own whether or not the row
+    /// is proven a part (a position-dependent image proves none: an
+    /// absolute address in its data needs no relocation). clang does make a
+    /// tail call conditional where it optimises for size, so such a row may
+    /// also be a function of its own. A diff takes a change in such a row
+    /// as one the function that jumps there may run, unless a symbol names
+    /// the row as a function.
     pub branched: BTreeSet<u64>,
 }
 
@@ -328,8 +331,8 @@ pub(crate) fn owners(image: &Image) -> Owners {
     // code, whatever its unwind row says. A function's last act may be a
     // jump to another function (a tail call), which stays a function of
     // its own; so the row is the code of its owner only when every jump to
-    // its start is conditional (a compiler's tail call is a jump of the
-    // function's end, and gcc does not make one conditional) or the row
+    // its start is conditional (gcc's tail call is a jump of the function's
+    // end, never a conditional one; clang's may be) or the row
     // jumps back into the middle of that function. The owner a row would
     // have decides the second test; a row that fails it is a function, and
     // the owners are settled again without it (a part it enters is then
