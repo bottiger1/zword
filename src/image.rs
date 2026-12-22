@@ -5564,20 +5564,6 @@ impl Image {
         pe_eh::handler_callbacks(self)
     }
 
-    /// Whether `address` starts a row of the AMD64 PE exception directory
-    /// that is not chained to another and whose unwind information declares
-    /// no handler: no exception handler or termination handler covers the
-    /// function, so nothing it calls raises into code of its own. `false`
-    /// when the directory is not indexed. Observed: the image states it.
-    pub(crate) fn pe_x64_handler_free(&self, address: u64) -> bool {
-        self.info.format == "pe"
-            && self.info.architecture == "x86_64"
-            && self.function_extents().contains_key(&address)
-            && self.pe_x64_chained_owners_read()
-            && self.pe_x64_chained_owner(address).is_none()
-            && pe_eh::handler_free(self, address)
-    }
-
     /// Whether no unwind row of a PE x64 image that covers `address` declares
     /// a language handler or could not be read; code no row covers (a leaf
     /// function's) has none. `false` when the exception directory is not

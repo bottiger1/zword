@@ -3432,7 +3432,7 @@ fn noreturn_calls(
     isa: InstructionSet,
     rules: NoReturnRules,
 ) -> Vec<(u64, String)> {
-    noreturn_calls_with_strength(image, graph, isa, rules)
+    noreturn_calls_with_strength(image, graph, isa, rules, false)
         .into_iter()
         .map(|(address, evidence, _)| (address, evidence))
         .collect()
@@ -3440,12 +3440,16 @@ fn noreturn_calls(
 
 /// [`noreturn_calls`], each with whether its evidence stands without the
 /// call site: a noreturn name, an import stub of one, or a callee proof
-/// that [`NoReturnProof::stands_alone`].
+/// that [`NoReturnProof::stands_alone`]. `in_proof` says the graph is of a
+/// callee being examined: only there do the arguments of an import that may
+/// return ([`ending_import`]) end a path. The text of the function that
+/// makes such a call keeps the code after it.
 fn noreturn_calls_with_strength(
     image: &Image,
     graph: &FunctionGraph,
     isa: InstructionSet,
     rules: NoReturnRules,
+    in_proof: bool,
 ) -> Vec<(u64, String, bool)> {
     let mut found = Vec::new();
     for block in &graph.blocks {
@@ -3502,6 +3506,11 @@ fn noreturn_calls_with_strength(
                                 true,
                             )
                         })
+                    })
+                    .or_else(|| {
+                        let reason = ending_import(image, block, index, isa)
+                            .filter(|_| in_proof && rules.deep)?;
+                        Some((format!("call at 0x{address:x}: {reason}"), true))
                     })
                 }
                 _ => None,
@@ -3698,11 +3707,21 @@ fn closes_proof(record: &InstructionRecord, isa: InstructionSet) -> bool {
     }
 }
 
+/// `__fastfail` (INT 29h) in a PE x64 image: the kernel ends the process
+/// and nothing can handle it. Compilers emit it only for the intrinsic.
+fn fails_fast(image: &Image, isa: InstructionSet, record: &InstructionRecord) -> bool {
+    isa == InstructionSet::X86
+        && image.info.format == "pe"
+        && record.flow == "trap"
+        && record.bytes == "cd29"
+}
+
 /// Whether a record that cannot stand in a proof ([`closes_proof`]) is
 /// reachable from the entry of `graph` along a path that passes no call.
 /// Evidence about callees removes only edges after calls, so no such
 /// evidence can then show that the function does not return.
-fn open_before_any_call(graph: &FunctionGraph, isa: InstructionSet) -> bool {
+/// The jumps of `exits` ([`ending_jumps`]) end their path.
+fn open_before_any_call(graph: &FunctionGraph, isa: InstructionSet, exits: &BTreeSet<u64>) -> bool {
     let mut seen = BTreeSet::new();
     let mut work = vec![graph.entry];
     while let Some(start) = work.pop() {
@@ -3718,7 +3737,7 @@ fn open_before_any_call(graph: &FunctionGraph, isa: InstructionSet) -> bool {
         let block = &graph.blocks[at];
         let mut passes_call = false;
         for record in &block.instructions {
-            if !closes_proof(record, isa) {
+            if !closes_proof(record, isa) && !exits.contains(&record.address) {
                 return true;
             }
             if matches!(record.flow.as_str(), "call" | "indirect_call") {
@@ -3763,8 +3782,9 @@ pub(crate) struct NoReturnProof {
     pub call_free: bool,
     /// Every path of the traversed code ends in a call whose own evidence
     /// stands without a call site (a noreturn name, an import stub of one,
-    /// or a callee proof that stands alone), and the code holds no trap and
-    /// no indirect transfer. What `call_free` guards against is a callee
+    /// or a callee proof that stands alone) or in the `__fastfail` of a
+    /// Windows image, and the code holds no other trap and no other
+    /// indirect transfer. What `call_free` guards against is a callee
     /// that ends in a trap after a call that does return (Go's
     /// `BL runtime.newstack; UNDEF`), where control comes back another
     /// way. Here no path ends in a trap: every path hands control to a
@@ -3888,7 +3908,7 @@ fn exiting_error_call(
     target: u64,
     isa: InstructionSet,
 ) -> Option<String> {
-    use iced_x86::{InstructionInfoFactory, OpAccess, Register};
+    use iced_x86::Register;
     if isa != InstructionSet::X86 || !matches!(image.info.format.as_str(), "elf" | "macho") {
         return None;
     }
@@ -3902,8 +3922,25 @@ fn exiting_error_call(
     if !matches!(name, "error" | "error_at_line") {
         return None;
     }
+    let (_, instruction) = last_write(block, index, isa, Register::RDI)?;
+    let constant = low_constant(&instruction, Register::RDI)?;
+    (constant != 0).then(|| {
+        format!("{name} with the nonzero status {constant} does not return (it calls exit)")
+    })
+}
+
+/// The instruction of `block` that last writes the x86-64 `register` (a
+/// 64-bit one) before `block.instructions[index]`, with its position, when
+/// no call lies between the two.
+fn last_write(
+    block: &Block,
+    index: usize,
+    isa: InstructionSet,
+    register: iced_x86::Register,
+) -> Option<(usize, iced_x86::Instruction)> {
+    use iced_x86::{InstructionInfoFactory, OpAccess};
     let mut factory = InstructionInfoFactory::new();
-    for record in block.instructions[..index].iter().rev() {
+    for (position, record) in block.instructions[..index].iter().enumerate().rev() {
         if matches!(record.flow.as_str(), "call" | "indirect_call") {
             return None;
         }
@@ -3914,33 +3951,166 @@ fn exiting_error_call(
         else {
             return None;
         };
-        let writes_rdi = factory
+        let writes = factory
             .info(&instruction)
             .used_registers()
             .iter()
             .any(|used| {
-                used.register().full_register() == Register::RDI
+                used.register().full_register() == register
                     && !matches!(
                         used.access(),
                         OpAccess::Read | OpAccess::CondRead | OpAccess::None
                     )
             });
-        if !writes_rdi {
-            continue;
+        if writes {
+            return Some((position, instruction));
         }
-        let constant = (instruction.mnemonic() == Mnemonic::Mov
-            && instruction.op0_kind() == OpKind::Register
-            && matches!(instruction.op0_register(), Register::EDI | Register::RDI)
-            && matches!(
-                instruction.op1_kind(),
-                OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64
-            ))
-        .then(|| instruction.immediate(1) as u32)?;
-        return (constant != 0).then(|| {
-            format!("{name} with the nonzero status {constant} does not return (it calls exit)")
-        });
     }
     None
+}
+
+/// The low 32 bits of the constant `instruction` moves into `register` or
+/// its low half.
+fn low_constant(instruction: &iced_x86::Instruction, register: iced_x86::Register) -> Option<u32> {
+    let written = instruction.op0_register();
+    (instruction.mnemonic() == Mnemonic::Mov
+        && instruction.op0_kind() == OpKind::Register
+        && written.full_register() == register
+        && written.size() >= 4
+        && matches!(
+            instruction.op1_kind(),
+            OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64
+        ))
+    .then(|| instruction.immediate(1) as u32)
+}
+
+/// Why the call or jump `block.instructions[index]` through an import slot
+/// of a PE x64 image ends the path it is on, when the import may return but
+/// not with these arguments:
+///
+/// - `RaiseException` with the code of a C++ exception (0xE06D7363) and
+///   `EXCEPTION_NONCONTINUABLE`: the body of `_CxxThrowException`, which
+///   the C++ runtime declares `noreturn`, linked into the image;
+/// - `TerminateProcess(GetCurrentProcess(), status)` with the status of an
+///   invalid parameter (0xC0000417) or a failed security check
+///   (0xC0000409): the end of the C runtime's `_invoke_watson` and
+///   `__report_gsfailure`, which it declares `noreturn`.
+///
+/// Other codes and statuses are left alone: a program's own helper may be
+/// written with code after its calls.
+fn ending_import(
+    image: &Image,
+    block: &Block,
+    index: usize,
+    isa: InstructionSet,
+) -> Option<String> {
+    use iced_x86::Register;
+    const CXX_EXCEPTION: u32 = 0xe06d_7363;
+    const EXCEPTION_NONCONTINUABLE: u32 = 1;
+    const RUNTIME_STATUSES: [u32; 2] = [0xc000_0417, 0xc000_0409];
+    if isa != InstructionSet::X86 || image.info.format != "pe" {
+        return None;
+    }
+    let imports = image.pe_import_index().ok()??;
+    let import = |index: usize| {
+        let slot = pe_import_calls::find_slot(isa, block, index)?;
+        let name = imports.get(&slot.slot_address)?.name.as_ref()?;
+        Some(name.text.as_str())
+    };
+    let constant = |register| {
+        let (_, instruction) = last_write(block, index, isa, register)?;
+        low_constant(&instruction, register)
+    };
+    match import(index)? {
+        "RaiseException" => (constant(Register::RCX)? == CXX_EXCEPTION
+            && constant(Register::RDX)? & EXCEPTION_NONCONTINUABLE != 0)
+            .then(|| "it raises a C++ exception that cannot be continued".to_owned()),
+        "TerminateProcess" => {
+            let status =
+                constant(Register::RDX).filter(|status| RUNTIME_STATUSES.contains(status))?;
+            // The process is what GetCurrentProcess returned.
+            let (moved, instruction) = last_write(block, index, isa, Register::RCX)?;
+            let moves = instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op0_register() == Register::RCX
+                && instruction.op1_kind() == OpKind::Register
+                && instruction.op1_register() == Register::RAX;
+            let returned = (0..moved).rev().find(|&at| {
+                matches!(
+                    block.instructions[at].flow.as_str(),
+                    "call" | "indirect_call"
+                )
+            })?;
+            (moves
+                && last_write(block, moved, isa, Register::RAX).is_none()
+                && import(returned)? == "GetCurrentProcess")
+                .then(|| format!("it ends this process with status 0x{status:x}"))
+        }
+        _ => None,
+    }
+}
+
+/// The jumps of a PE x64 graph through an import slot that end their path:
+/// a tail call of an import that does not return, or of one that does not
+/// with its arguments ([`ending_import`]).
+fn ending_jumps(image: &Image, graph: &FunctionGraph, isa: InstructionSet) -> BTreeSet<u64> {
+    let mut found = BTreeSet::new();
+    if isa != InstructionSet::X86 || image.info.format != "pe" {
+        return found;
+    }
+    for block in &graph.blocks {
+        let Some(index) = block.instructions.len().checked_sub(1) else {
+            continue;
+        };
+        let record = &block.instructions[index];
+        if record.flow == "indirect_branch"
+            && pe_import_calls::find_slot(isa, block, index).is_some_and(|slot| {
+                image.noreturn_slot_name(slot.slot_address).is_some()
+                    || ending_import(image, block, index, isa).is_some()
+            })
+        {
+            found.insert(record.address);
+        }
+    }
+    found
+}
+
+/// Whether the unwind tables show that no handler catches what is raised
+/// anywhere in the traversed code of the callee at `target`. A function
+/// with a landing pad or an exception filter may catch what a call on its
+/// way raises and return, none of which is in the graph. The code of a
+/// function the callee jumps to in tail position is in the graph, and
+/// counts by its own rows.
+fn nothing_catches(
+    image: &Image,
+    graph: &FunctionGraph,
+    target: u64,
+    rules: NoReturnRules,
+) -> bool {
+    let records = || graph.blocks.iter().flat_map(|block| &block.instructions);
+    if image.info.format == "pe" {
+        // A leaf that only jumps on has no row, and so no handler.
+        return rules.deep
+            && image.pe_x64_chained_owners_read()
+            && image.pe_x64_chained_owner(target).is_none()
+            && records().all(|record| image.pe_x64_no_handler_covers(record.address));
+    }
+    let facts = image.unwind_facts();
+    let free = |start: u64| {
+        facts.without_handlers.contains(&start) || (rules.deep && only_cleanups(image, start))
+    };
+    let mut checked = None;
+    free(target)
+        && records().all(|record| {
+            let Some((&start, &end)) = facts.ranges.range(..=record.address).next_back() else {
+                return false;
+            };
+            if checked == Some(start) {
+                return record.address < end;
+            }
+            checked = Some(start);
+            record.address < end && free(start)
+        })
 }
 
 /// The import slot a stub at `target` jumps through.
@@ -4044,10 +4214,15 @@ fn proves_no_return(
             )
         };
         let mut graph = analyze(&BTreeMap::new()).ok()?;
-        if rules.deep && open_before_any_call(&graph, isa) {
+        let exits = if rules.deep {
+            ending_jumps(image, &graph, isa)
+        } else {
+            BTreeSet::new()
+        };
+        if rules.deep && open_before_any_call(&graph, isa, &exits) {
             return None;
         }
-        let strengths = noreturn_calls_with_strength(image, &graph, isa, rules);
+        let strengths = noreturn_calls_with_strength(image, &graph, isa, rules, true);
         let weak: BTreeSet<u64> = strengths
             .iter()
             .filter(|(_, _, strong)| !strong)
@@ -4078,7 +4253,14 @@ fn proves_no_return(
                 .collect();
             (
                 ended.iter().all(|address| !weak.contains(address)),
-                !ended.is_empty(),
+                !ended.is_empty()
+                    || graph
+                        .blocks
+                        .iter()
+                        .flat_map(|block| &block.instructions)
+                        .any(|record| {
+                            exits.contains(&record.address) || fails_fast(image, isa, record)
+                        }),
                 ended.iter().any(layout),
             )
         } else {
@@ -4092,6 +4274,9 @@ fn proves_no_return(
             warning.starts_with(NORETURN_WARNING_PREFIX)
                 || warning.starts_with("unresolved indirect call at")
                 || warning.starts_with("interrupt or exception at")
+                || exits.iter().any(|address| {
+                    *warning == format!("unresolved indirect branch at 0x{address:x}")
+                })
         });
         let closed = graph.blocks.iter().all(|block| {
             block.successors.iter().all(|successor| {
@@ -4102,28 +4287,28 @@ fn proves_no_return(
             }) && block
                 .instructions
                 .iter()
-                .all(|record| closes_proof(record, isa))
+                .all(|record| closes_proof(record, isa) || exits.contains(&record.address))
         });
         let call_free = graph
             .blocks
             .iter()
             .flat_map(|block| &block.instructions)
-            .all(|record| !matches!(record.flow.as_str(), "call" | "indirect_call"));
-        // Grounded: every path ends in a call with evidence of its own; no
-        // trap and no indirect branch is reachable. (A call on the way may
+            .all(|record| {
+                !matches!(record.flow.as_str(), "call" | "indirect_call")
+                    && !exits.contains(&record.address)
+            });
+        // Grounded: every path ends in a call with evidence of its own, or
+        // in the `__fastfail` of a Windows image; no other trap and no
+        // other indirect branch is reachable. (A call on the way may
         // return or not; either way the path ends in one that does not.)
-        // Only where the unwind table shows that no handler covers the
-        // function (an x86-64 ELF row without a language-specific data
-        // area): a function with a landing pad or an exception filter may
-        // catch what a call on its way raises and return, and a Go function
+        // Only where the unwind tables show that no handler covers the
+        // traversed code ([`nothing_catches`]), and not in Go: a function
         // that defers a recovering function returns after a panic through
-        // its own deferred return. None of that is in the graph.
+        // its own deferred return, which is not in the graph.
         let grounded = all_strong
             && ends_somewhere
             && image.go_call_index().is_none()
-            && (image.unwind_facts().without_handlers.contains(&target)
-                || (rules.deep
-                    && (image.pe_x64_handler_free(target) || only_cleanups(image, target))))
+            && nothing_catches(image, &graph, target, rules)
             && graph
                 .blocks
                 .iter()
@@ -4132,7 +4317,8 @@ fn proves_no_return(
                     matches!(
                         record.flow.as_str(),
                         "next" | "call" | "indirect_call" | "conditional_branch" | "branch"
-                    )
+                    ) || exits.contains(&record.address)
+                        || (rules.deep && fails_fast(image, isa, record))
                 });
         (explained && closed && graph.instruction_count != 0).then_some(NoReturnProof {
             instructions: graph.instruction_count,
