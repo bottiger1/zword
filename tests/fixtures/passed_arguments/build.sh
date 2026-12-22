@@ -2,6 +2,8 @@
 # Build the fixtures of this directory from passed.cpp and stacked.cpp:
 # - passed_gcc.so (g++ 13) with `./build.sh gcc`;
 # - stacked_gcc.so and stacked.dll from stacked.cpp, the same way;
+# - numbers_gcc.so (-O2), numbers_o0.so (-O0), numbers.dll (/O2) and
+#   numbers_od.dll (/Od) from numbers.c, the same way;
 # - passed.dll (/O2) and passed_o1.dll (/O1) (MSVC cl.exe, x64, under Wine
 #   with msvc-wine, FH3 tables, no PDB) with `./build.sh msvc`, MSVC's bin/x64 on PATH and WINEPREFIX set.
 set -eu
@@ -14,6 +16,11 @@ gcc)
     g++-13 -O2 -fPIC -shared -nostdlib -fvisibility=hidden -fno-exceptions \
         -fno-stack-protector -fcf-protection=none \
         -Wl,--build-id=none -o stacked_gcc.so stacked.cpp
+    for level in 2:numbers_gcc 0:numbers_o0; do
+        gcc-13 -O${level%%:*} -fwrapv -fPIC -shared -nostdlib -fvisibility=hidden \
+            -fno-stack-protector -fcf-protection=none \
+            -Wl,--build-id=none -o ${level##*:}.so numbers.c -lm
+    done
     ;;
 msvc)
     cl /nologo /O2 /EHs /MD /LD /GS- /GR- /d2FH4- /Brepro passed.cpp \
@@ -22,6 +29,9 @@ msvc)
         /Fe:passed_o1.dll /link /Brepro
     cl /nologo /O2 /EHs /MD /LD /GS- /GR- /Brepro stacked.cpp \
         /Fe:stacked.dll /link /Brepro
+    cl /nologo /O2 /MD /LD /GS- /Brepro numbers.c /Fe:numbers.dll /link /Brepro
+    cl /nologo /Od /MD /LD /GS- /Brepro numbers.c /Fe:numbers_od.dll /link /Brepro
+    rm -f numbers.obj numbers*.lib numbers*.exp
     rm -f stacked.obj stacked.lib stacked.exp
     rm -f passed.obj passed*.lib passed*.exp
     ;;

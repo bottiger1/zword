@@ -1495,10 +1495,11 @@ fn a_register_may_be_taken_unless_every_way_out_is_read() {
 }
 
 /// What a call that may leave a register alone comes before keeps the
-/// register from being unread, and proves no use of it.
+/// register from being unread, and proves a late read of it only where the
+/// call is shown to leave it alone.
 #[test]
 fn a_read_after_a_call_counts_unless_the_call_destroys_the_register() {
-    let answer = |late: LateUses, destroys: fn(u64, u8) -> bool| {
+    let answer = |late: LateUses, destroys: fn(u64, u8) -> bool, keeps: fn(u64, u8) -> bool| {
         let mut late = Some(Arc::new(late));
         let uses = resolve_argument_uses(
             1,
@@ -1522,8 +1523,10 @@ fn a_read_after_a_call_counts_unless_the_call_destroys_the_register() {
                 _ => None,
             },
             destroys,
+            keeps,
         );
-        (uses.unread & 0xf, uses.used & 0xf)
+        assert_eq!(uses.used, 0);
+        (uses.unread & 0xf, uses.late & 0xf)
     };
     // The fourth (R9 or RCX, whatever number 9 is) is read after a call of
     // function 7, the third handed on to function 2 after one of 7 and 8.
@@ -1536,9 +1539,13 @@ fn a_read_after_a_call_counts_unless_the_call_destroys_the_register() {
             (0b0010, Late::Passed(2, 0b0010), 0),
         ],
     };
-    assert_eq!(answer(late(), |_, _| false), (0b0011, 0));
-    assert_eq!(answer(late(), |callee, _| callee == 8), (0b0111, 0));
-    assert_eq!(answer(late(), |callee, _| callee == 7), (0b1111, 0));
+    let (none, seven): (fn(u64, u8) -> bool, _) = (|_, _| false, |callee, _| callee == 7);
+    assert_eq!(answer(late(), none, none), (0b0011, 0));
+    assert_eq!(answer(late(), |callee, _| callee == 8, none), (0b0111, 0));
+    assert_eq!(answer(late(), seven, none), (0b1111, 0));
+    // Function 7 is shown to leave both registers alone, or every callee is.
+    assert_eq!(answer(late(), none, seven), (0b0011, 0b1000));
+    assert_eq!(answer(late(), none, |_, _| true), (0b0011, 0b1100));
 }
 
 /// A body's address, and what it uses and passes on.
@@ -1562,7 +1569,7 @@ fn uses_of(bodies: &'static [Uses]) -> impl FnMut(u64) -> Option<BodyReads> {
 #[test]
 fn a_register_is_unread_only_where_every_function_it_reaches_leaves_it() {
     let answer = |bodies| {
-        let uses = resolve_argument_uses(1, uses_of(bodies), |_, _| false);
+        let uses = resolve_argument_uses(1, uses_of(bodies), |_, _| false, |_, _| false);
         (uses.unread & 0xf, uses.used & 0xf)
     };
     // Function 1 uses its first and hands its third on as 2's second.
