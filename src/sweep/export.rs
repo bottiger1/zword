@@ -1417,7 +1417,17 @@ fn write_read_row(
         );
         let mut readable = None;
         if presenter.readable() {
-            let mut texts: Vec<String> = rows.map(std::borrow::Cow::into_owned).collect();
+            let (mut texts, private_slots) = if quiet {
+                super::view::readable_lines(
+                    &lines.lines,
+                    shown.as_deref(),
+                    partial.as_deref(),
+                    &definition,
+                )
+            } else {
+                let texts = rows.map(std::borrow::Cow::into_owned).collect();
+                (texts, Vec::new())
+            };
             let lowest_stack_pointer = result.graph_artifact_id.as_deref().and_then(|graph| {
                 crate::decompile::stack_floor::stored_lowest_stack_pointer(
                     root,
@@ -1439,6 +1449,7 @@ fn write_read_row(
                 &prior,
                 lowest_stack_pointer,
                 convention,
+                &private_slots,
             );
             for (position, line) in texts.iter().enumerate() {
                 if position != 0 {
@@ -1650,6 +1661,7 @@ mod tests {
             return_type: None,
         };
         let make_line = |text| SourceLine {
+            frame_store: None,
             text,
             source: None,
             call_sites: Vec::new(),

@@ -12007,3 +12007,169 @@ fn half_loads_and_repeated_constants_under_a_float_are_the_whole_register() {
         }
     }
 }
+
+/// `tests/fixtures/private_saves` (its registers are those `objdump -d`
+/// shows pushed or stored at entry and restored at exit): a function that
+/// keeps preserved registers beside a local array, a parameter in its home
+/// slot, a `jmp_buf` or a variable argument area it steps over or indexes.
+/// The stored text prints the saves, which the index may reach as far as
+/// the code shows. The readable view leaves them out and names them in its
+/// header, and leaves out the -2 the FH3 `FuncInfo` places in the frame.
+/// It keeps what is no save: a register an `asm` put in a local array the
+/// function indexes, a slot a call is handed, a home slot that holds an
+/// argument, and a `volatile` local of the program's own set to -2. Where
+/// the frame is not known (an `alloca`) it keeps the saves. A sweep's
+/// export prints the same view.
+#[test]
+fn the_readable_view_names_the_saves_and_the_exception_state_it_leaves_out() {
+    const MINUS_TWO: &str = "= 0xfffffffffffffffe;";
+    struct Expected {
+        name: &'static str,
+        saves: &'static [&'static str],
+        /// Whether the readable view leaves the saves out.
+        left_out: bool,
+        /// Stores the readable view keeps.
+        kept: &'static [&'static str],
+    }
+    let expected = |name, saves, left_out, kept| Expected {
+        name,
+        saves,
+        left_out,
+        kept,
+    };
+    let gcc = [
+        expected("walk", &["r13", "r12", "rbp", "rbx"][..], true, &[][..]),
+        expected("pick", &["r14", "r13", "r12", "rbp", "rbx"], true, &[]),
+        expected("bytes_of", &["r13", "r12", "rbp", "rbx"], true, &["= rdi;"]),
+        expected("twice", &["r14", "rbx"], true, &["= rdi;", "= rsi;"]),
+        expected("dumped", &["r12", "rbp", "rbx"], true, &["= r15;"]),
+        expected("handed", &["rbx"], false, &[]),
+        expected(
+            "stack_room",
+            &["rbp", "r15", "r14", "r13", "r12", "rbx"],
+            false,
+            &[],
+        ),
+    ];
+    let msvc = [
+        expected("walk", &["rbp", "rsi", "rdi", "rbx"][..], true, &[][..]),
+        expected("pick", &["rbx", "rbp", "rsi", "rdi"], true, &[]),
+        expected("bytes_of", &["rbx", "rsi"], true, &["= rcx;"]),
+        expected("twice", &["rbx"], true, &["= rdx;"]),
+        expected(
+            "total",
+            &["rbp", "rsi", "rdi", "r14", "rbx"],
+            true,
+            &["= rdx;"],
+        ),
+        expected("caught", &["rdi", "rbx", "rsi"], true, &["= rdx;"]),
+        expected("filtered", &["rbx", "rsi", "rdi"], true, &[]),
+        expected("own_state", &[], true, &[MINUS_TWO]),
+        expected(
+            "stack_room",
+            &["rbp", "rbx", "rsi", "rdi", "r14", "r15"],
+            false,
+            &[],
+        ),
+    ];
+    for (file, functions) in [("private_gcc.so", &gcc[..]), ("private.dll", &msvc[..])] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/private_saves")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-private-{file}"), &bytes);
+        let store = cold.store("store");
+        let rows = sweep_export_with(&cold, "store", "rows.tsv", &["--readable"]);
+        for function in functions {
+            let name = function.name;
+            let text = |flags: &[&str]| {
+                let mut args = vec!["decompile", cold.path.as_str(), name];
+                args.extend_from_slice(flags);
+                ok(&store, &args)["pseudocode"].as_str().unwrap().to_owned()
+            };
+            // The body: exception continuations are routines of their own.
+            let body = |text: &str| {
+                let text = format!("{}\n", text.trim_end());
+                let end = text.find("\n}\n").unwrap_or(text.len());
+                text[..end].to_owned()
+            };
+            let stored = body(&text(&["--quiet"]));
+            let shown = text(&["--readable", "--quiet"]);
+            let readable = body(&shown);
+            let header = readable
+                .lines()
+                .find(|line| line.starts_with("// assumes: "))
+                .unwrap_or_default();
+            let clause = header
+                .split_once("saves of ")
+                .and_then(|(_, rest)| rest.split_once(" not shown, assuming"))
+                .map_or("", |(saves, _)| saves);
+            for register in function.saves {
+                let store = format!(" = {register};");
+                assert!(stored.contains(&store), "{file} {name}: {stored}");
+                assert_eq!(
+                    readable.contains(&store),
+                    !function.left_out,
+                    "{file} {name} {register}: {readable}"
+                );
+                assert_eq!(
+                    clause.split(", ").any(|named| named == *register),
+                    function.left_out,
+                    "{file} {name} {register}: {readable}"
+                );
+                let read = header
+                    .split("; ")
+                    .any(|part| part.contains(register) && part.contains("as the caller left"));
+                assert_eq!(read, !function.left_out, "{file} {name}: {readable}");
+            }
+            for kept in function.kept {
+                assert_eq!(
+                    readable.matches(kept).count(),
+                    1,
+                    "{file} {name} {kept}: {readable}"
+                );
+            }
+            if matches!(name, "caught" | "own_state") {
+                assert_eq!(
+                    stored.matches(MINUS_TWO).count(),
+                    1 + function
+                        .kept
+                        .iter()
+                        .filter(|kept| **kept == MINUS_TWO)
+                        .count(),
+                    "{stored}"
+                );
+                assert!(
+                    header.contains("the store of -2 at rsp - 0x")
+                        && header.contains("which only __CxxFrameHandler3 reads"),
+                    "{readable}"
+                );
+                let left = readable.matches(MINUS_TWO).count();
+                assert_eq!(left, usize::from(name == "own_state"), "{readable}");
+            }
+            // The export of the store prints the lines of the view.
+            let row = rows
+                .iter()
+                .find(|row| row.2.contains(&format!(" {name}(")))
+                .unwrap_or_else(|| panic!("{file}: no {name}"));
+            assert_eq!(body(&row.2), readable, "{file} {name}");
+        }
+    }
+    // The structure of a local ends where the saves above it begin.
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/private_saves/private_gcc.so"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-private-struct", &bytes);
+    let store = cold.store("store");
+    let text = |flag: &str| {
+        let args = ["decompile", cold.path.as_str(), "walk", flag];
+        ok(&store, &args)["pseudocode"].as_str().unwrap().to_owned()
+    };
+    assert!(text("--quiet").contains("field_60"));
+    let walk = text("--readable");
+    assert!(!walk.contains("field_48"), "{walk}");
+    assert!(walk.contains("    uint8_t pad_1[0x47];\n};"), "{walk}");
+}

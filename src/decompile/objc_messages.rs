@@ -586,6 +586,7 @@ pub fn annotate(
         decompilation.lines.insert(
             at,
             crate::decompile::SourceLine {
+                frame_store: None,
                 text: name,
                 source: None,
                 call_sites: Vec::new(),

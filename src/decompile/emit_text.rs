@@ -50,6 +50,7 @@ use super::hir::{
 use super::limits::Budget;
 use super::listing::issue_reason;
 use super::origin::{AssumptionId, Basis, EMPTY_ORIGIN, InsnIx, OriginId};
+use super::private_stores::FrameStore;
 use super::profile::SemanticProfile;
 use super::ssa_build::integer_return_register;
 use super::summary::{FunctionSummary, ParamPlace, Returns};
@@ -298,6 +299,8 @@ struct Line {
     text: String,
     tokens: Vec<Token>,
     call_sites: Vec<CallSiteEvidence>,
+    /// What the line's one store is, when only the compiler reads it back.
+    frame_store: Option<FrameStore>,
     /// What the line runs, kept only when the printer records.
     pieces: Vec<Piece>,
 }
@@ -407,6 +410,7 @@ impl Line {
             text: " ".repeat(indent * 4),
             tokens: Vec::new(),
             call_sites: Vec::new(),
+            frame_store: None,
             pieces: Vec::new(),
         }
     }
@@ -1115,6 +1119,7 @@ impl Printer<'_> {
         }
         let source = lowest.and_then(|(_, instruction)| self.span(instruction));
         self.lines.push(SourceLine {
+            frame_store: line.frame_store,
             text: line.text,
             source,
             call_sites: line.call_sites,
@@ -5352,6 +5357,20 @@ impl Printer<'_> {
             line.text.push_str(&comment);
         }
         self.notes(&mut line, condense::NoteHost::Effect(id));
+        line.frame_store = self
+            .tree
+            .private_stores
+            .iter()
+            .find(|private| private.store == id)
+            .map(|private| match &private.register {
+                Some(register) => FrameStore::SavedRegister {
+                    register: register.clone(),
+                    offset: private.offset,
+                },
+                None => FrameStore::ExceptionState {
+                    offset: private.offset,
+                },
+            });
         self.push(line);
         if self.atomics_printed.last() == Some(&id) {
             for (indent, statement) in std::mem::take(&mut self.after_atomic) {
@@ -8244,6 +8263,7 @@ impl Printer<'_> {
         self.lines.insert(
             at,
             SourceLine {
+                frame_store: None,
                 text: line.text,
                 source: None,
                 call_sites: Vec::new(),
@@ -8579,6 +8599,7 @@ impl Printer<'_> {
             self.lines.insert(
                 at + offset,
                 SourceLine {
+                    frame_store: None,
                     text: line.text,
                     source: None,
                     call_sites: Vec::new(),
@@ -9544,6 +9565,7 @@ fn emit_tree(
         result.coverage.output_limited = true;
         result.unknown(None, "pseudocode output limit reached");
         lines.push(SourceLine {
+            frame_store: None,
             text: "    /* output limit reached */".to_owned(),
             source: None,
             call_sites: Vec::new(),
@@ -9563,6 +9585,7 @@ fn emit_tree(
         })
         .flat_map(|structure| decls.definition(structure))
         .map(|text| SourceLine {
+            frame_store: None,
             text,
             source: None,
             call_sites: Vec::new(),

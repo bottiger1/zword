@@ -1782,6 +1782,7 @@ pub fn read_decompilation_page_with_tokens(
                 source.clone()
             } else {
                 SourceLine {
+                    frame_store: source.frame_store.clone(),
                     text: source.text.clone(),
                     source: source.source.clone(),
                     call_sites: source.call_sites.clone(),
@@ -3002,6 +3003,7 @@ fn compact_chunks_are_line_limited(lines: &[SourceLine]) -> bool {
             call_sites,
             stack_accesses,
             tokens,
+            frame_store,
         } in chunk
         {
             let source_bytes = source.as_ref().map_or(
@@ -3016,6 +3018,7 @@ fn compact_chunks_are_line_limited(lines: &[SourceLine]) -> bool {
                 .saturating_add(text.len().saturating_add(source_bytes).saturating_mul(6))
                 .saturating_add(stack_accesses.len().saturating_mul(STACK_ACCESS_BYTES))
                 .saturating_add(tokens.len().saturating_mul(TOKEN_BYTES))
+                .saturating_add(usize::from(frame_store.is_some()) * STACK_ACCESS_BYTES)
                 .saturating_add(call_sites.iter().fold(0usize, |total, site| {
                     total.saturating_add(128 + site.source.bytes.len().saturating_mul(6))
                 }));
@@ -5986,6 +5989,7 @@ mod tests {
         let ssa = ssa::build_ssa(&ir);
         let mut result = decompile::render(&ir, &ssa);
         result.lines.extend((0..260).map(|index| SourceLine {
+            frame_store: None,
             text: format!("line {index}"),
             source: Some(SourceSpan {
                 address: ENTRY + index,
@@ -6777,6 +6781,7 @@ mod tests {
         use crate::decompile::{StackAccess, StackAccessKind, StackRegister};
 
         let line = SourceLine {
+            frame_store: None,
             text: "\0\\\"é".to_owned(),
             source: Some(SourceSpan {
                 address: u64::MAX,

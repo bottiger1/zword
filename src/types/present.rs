@@ -6170,6 +6170,7 @@ mod tests {
             at += 1;
         }
         SourceLine {
+            frame_store: None,
             text: text.to_owned(),
             source: None,
             call_sites: Vec::new(),

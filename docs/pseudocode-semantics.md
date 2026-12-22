@@ -308,6 +308,13 @@ A guess only chooses among the renderings the evidence allows; it adds no operat
   - **one of several classes** (`class_candidate`): `this` of a function the vtables of several unrelated classes hold (`/* this: one of A, B, ... */`), typed with the class whose known fields (offset and type) more of its accesses fit than any other candidate's (of the first 16 the note lists). On a tie, it is not typed.
   - **member symbol** (`member_symbol`): `this` of a function whose symbol names it a member of class X and that nothing else places. Its symbol does not say whether it is static (a static member mangles like a non-static one), so the default text leaves the parameter untyped; a const member, a constructor or destructor, or a function a vtable holds is not static, and gets its class there. A thunk's `this` is the base subobject the vtable that holds it places.
 
+The view of a whole function also leaves out the stores that only the compiler's own code reads back. These are no guesses, so they are not marked: the `// assumes:` line names each one with what leaving it out rests on.
+
+- **Saves an index may reach.** The default text prints a save of a preserved register when a printed load or store goes through a computed stack address (`*(uint64_t*)(rsp - 0x48 + i * 8)`), which may reach the slot as far as the code shows. The view leaves the save out (`saves of rbx, rbp not shown, assuming each call reaches only the objects it is handed and an access through a computed stack address stays in the object it starts from`) where some exit restores the register from the slot (for `xmm6`-`xmm15` on Microsoft x64, where nothing else stores there), nothing printed reads or overwrites the slot, no address of it goes anywhere, and every such access starts from an object the function uses elsewhere (an address it hands to a call, or loads from or stores to at a constant offset). An access from any other address (`fp[i]` and `fp[i - 1]` with `fp = __builtin_frame_address(0)`), and an `alloca` whose address is not a known object, keep the saves printed.
+- **The exception state.** Microsoft's FH3 tables name 8 bytes of the frame (`dispUnwindHelp`) which the function sets to -2 at entry and `__CxxFrameHandler3` alone reads. The view leaves out that store, found by the address the `FuncInfo` gives (`the store of -2 at rsp - 0x18 not shown: ...`); any other store of -2 stays.
+
+A line that holds more than the store, or whose slot another line names, stays. A local and a structure's last members that only such lines name leave the declarations with them.
+
 ## Calls
 
 - `name(a, b)` calls the callee with the arguments in the convention's order. The convention is an assumption when the `// assumes:` line names it.

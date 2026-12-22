@@ -227,18 +227,52 @@ pub(super) fn row_lines<'l>(
             lines
                 .iter()
                 .enumerate()
-                .filter_map(move |(position, line)| {
-                    let text = shown.map_or(line.text.as_str(), |shown| shown[position].as_str());
-                    if text == crate::classes::fields::HIDDEN_LINE {
-                        return None;
-                    }
-                    if !quiet {
-                        Some(Cow::Borrowed(text))
-                    } else if shown.is_none() {
-                        crate::decompile::quiet::stored(line)
-                    } else {
-                        crate::decompile::quiet::project(line, text).map(Cow::Owned)
-                    }
-                }),
+                .filter_map(move |(position, line)| row_line(line, shown, position, quiet)),
         )
+}
+
+/// What a row shows of the stored line at `position` ([`row_lines`]).
+fn row_line<'l>(
+    line: &'l SourceLine,
+    shown: Option<&'l [String]>,
+    position: usize,
+    quiet: bool,
+) -> Option<std::borrow::Cow<'l, str>> {
+    use std::borrow::Cow;
+    let text = shown.map_or(line.text.as_str(), |shown| shown[position].as_str());
+    if text == crate::classes::fields::HIDDEN_LINE {
+        return None;
+    }
+    if !quiet {
+        Some(Cow::Borrowed(text))
+    } else if shown.is_none() {
+        crate::decompile::quiet::stored(line)
+    } else {
+        crate::decompile::quiet::project(line, text).map(Cow::Owned)
+    }
+}
+
+/// The quiet lines of a row of the `--readable` view, before its guesses:
+/// [`row_lines`] without the private stores
+/// (`crate::decompile::private_stores`), and the slots of those.
+pub(super) fn readable_lines(
+    lines: &[SourceLine],
+    shown: Option<&[String]>,
+    partial: Option<&str>,
+    definition: &[String],
+) -> (Vec<String>, Vec<i64>) {
+    let projected = lines
+        .iter()
+        .enumerate()
+        .map(|(position, line)| {
+            row_line(line, shown, position, true).map(std::borrow::Cow::into_owned)
+        })
+        .collect();
+    let body = crate::decompile::private_stores::leave_out(lines, projected);
+    let head = partial.map(str::to_owned).into_iter();
+    let texts = head
+        .chain(definition.iter().cloned())
+        .chain(body.lines)
+        .collect();
+    (texts, body.slots)
 }

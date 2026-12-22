@@ -284,37 +284,29 @@ impl Guesses {
 /// guesses are made only then. `prior` are the guesses other layers made
 /// in these lines. The count line goes before the declaration.
 pub fn apply(lines: &mut Vec<String>, whole: bool, prior: &Guesses) -> Guesses {
-    apply_framed(lines, whole, prior, None)
+    apply_framed_with(lines, whole, prior, None, None, &[])
 }
 
 /// [`apply`] given the lowest value the function sets the stack pointer to
-/// ([`super::stack_floor::lowest_stack_pointer`]); without it the frame is
-/// not guessed.
-pub fn apply_framed(
-    lines: &mut Vec<String>,
-    whole: bool,
-    prior: &Guesses,
-    lowest_stack_pointer: Option<i64>,
-) -> Guesses {
-    apply_framed_with(lines, whole, prior, lowest_stack_pointer, None)
-}
-
-/// [`apply_framed`] given the convention of the function's calls with
-/// inferred arguments, for a text whose `// assumes:` line no longer names
-/// it (the quiet view's).
+/// ([`super::stack_floor::lowest_stack_pointer`]; without it the frame is
+/// not guessed), the entry stack offsets of slots whose stores the view left
+/// out (`super::private_stores`), over which no object reaches, and the
+/// convention of the function's calls with inferred arguments, for a text
+/// whose `// assumes:` line no longer names it (the quiet view's).
 pub fn apply_framed_with(
     lines: &mut Vec<String>,
     whole: bool,
     prior: &Guesses,
     lowest_stack_pointer: Option<i64>,
     convention: Option<crate::ir::CallConvention>,
+    private_slots: &[i64],
 ) -> Guesses {
     let mut guesses = prior.clone();
     if whole {
         if let (Some(at), Some(lowest)) = (declaration(lines), lowest_stack_pointer) {
             guesses.add(
                 Candidate::StackFrame,
-                super::stack_objects::apply(lines, at, lowest),
+                super::stack_objects::apply(lines, at, lowest, private_slots),
             );
         }
         let unordered = unordered_operands(lines);
@@ -358,25 +350,38 @@ pub fn apply_framed_with(
 /// layer: the guesses of the class layer come from `classes.readable`.
 /// Adds the answer's `readable` object.
 pub fn apply_answer(answer: &mut Value) {
-    apply_answer_framed(answer, None, None);
+    apply_answer_framed(answer, None, None, &[]);
+}
+
+/// Whether a decompile answer holds the whole text of its function.
+pub fn is_whole(answer: &Value) -> bool {
+    answer["offset"].as_u64().unwrap_or(0) == 0
+        && answer.get("next_offset").is_none_or(Value::is_null)
+        && answer["complete_text"] != false
 }
 
 /// [`apply_answer`] given the lowest value the function sets the stack
-/// pointer to ([`apply_framed`]).
+/// pointer to and what else [`apply_framed_with`] takes.
 pub fn apply_answer_framed(
     answer: &mut Value,
     lowest_stack_pointer: Option<i64>,
     convention: Option<crate::ir::CallConvention>,
+    private_slots: &[i64],
 ) {
     let Some(text) = answer["pseudocode"].as_str() else {
         return;
     };
-    let whole = answer["offset"].as_u64().unwrap_or(0) == 0
-        && answer.get("next_offset").is_none_or(Value::is_null)
-        && answer["complete_text"] != false;
+    let whole = is_whole(answer);
     let prior = Guesses::from_json(&answer["classes"]["readable"]);
     let mut lines: Vec<String> = text.split_terminator('\n').map(str::to_owned).collect();
-    let guesses = apply_framed_with(&mut lines, whole, &prior, lowest_stack_pointer, convention);
+    let guesses = apply_framed_with(
+        &mut lines,
+        whole,
+        &prior,
+        lowest_stack_pointer,
+        convention,
+        private_slots,
+    );
     if guesses.total() > 0 {
         let mut out = String::with_capacity(text.len() + 64);
         for line in &lines {

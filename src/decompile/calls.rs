@@ -3326,7 +3326,7 @@ fn unplaced_stack_address(function: &Function, value: ValueId, sp: VarId) -> boo
 /// Stack bytes the function itself reads back or whose address it uses as
 /// a value. A slot among them is a local, not an outgoing argument.
 pub(crate) struct Frame {
-    sp: VarId,
+    pub(crate) sp: VarId,
     /// Entry-relative offset and width in bytes of every load.
     loaded: Vec<(i64, i64)>,
     /// The memory state each of those loads reads, in the same order.

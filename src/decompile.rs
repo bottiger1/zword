@@ -83,6 +83,9 @@ pub(crate) mod pad_entry;
 mod partial_causes_tests;
 pub(crate) mod pe_catch;
 pub mod pipeline;
+pub mod private_stores;
+#[cfg(test)]
+mod private_stores_tests;
 pub mod profile;
 pub mod protos;
 pub mod provenance;
@@ -220,6 +223,10 @@ pub struct SourceLine {
     /// legacy profiles, whose encoding is unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tokens: Vec<Token>,
+    /// What the line's one store is, when only the compiler's own code reads
+    /// the slot back; the readable view leaves such a line out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_store: Option<private_stores::FrameStore>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,6 +374,7 @@ impl Output {
         });
         self.result.coverage.stack_accesses += stack_accesses.len();
         self.result.lines.push(SourceLine {
+            frame_store: None,
             text,
             source,
             call_sites: call_site.into_iter().collect(),
@@ -449,6 +457,7 @@ fn render_with_call_site_evidence(
             .result
             .unknown(None, "pseudocode output limit reached");
         output.result.lines.push(SourceLine {
+            frame_store: None,
             text: "    /* output limit reached */".to_owned(),
             source: None,
             call_sites: Vec::new(),

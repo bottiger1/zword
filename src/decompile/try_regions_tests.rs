@@ -8,6 +8,7 @@ use crate::decompile::{CallSiteEvidence, SourceSpan};
 
 fn line(text: &str, calls: &[u64]) -> SourceLine {
     SourceLine {
+        frame_store: None,
         text: text.to_owned(),
         source: None,
         call_sites: calls

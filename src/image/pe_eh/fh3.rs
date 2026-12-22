@@ -294,6 +294,11 @@ pub(super) fn parse_scope<'a>(
 #[derive(Debug)]
 pub(crate) struct Fh3Data {
     pub function_info_address: u64,
+    /// `dispUnwindHelp`: the 8 bytes the compiler reserves for the state
+    /// the runtime keeps while it handles an exception, set to -2 at entry,
+    /// from the stack pointer after the prologue. `None` where it is not a
+    /// multiple of 8 above it.
+    pub exception_state: Option<u32>,
     /// Non-null unwind map actions: cleanup funclets the runtime calls.
     pub unwind_actions: Vec<u64>,
     /// `HandlerType.dispOfHandler` of every catch: catch funclets. Each
@@ -388,6 +393,10 @@ pub(super) fn parse_general<'a>(
         function_info_address: base
             .checked_add(info_rva)
             .ok_or("FH3 FuncInfo address overflow")?,
+        exception_state: evidence(&read_data, base, info_rva, 32, "FH3 FuncInfo is truncated")
+            .ok()
+            .map(|(info, _)| words::<8>(info)[7])
+            .filter(|state| *state != 0 && state % 8 == 0 && *state <= i32::MAX as u32),
         unwind_actions: Vec::new(),
         catch_functions: Vec::new(),
         continuations_decoded: false,

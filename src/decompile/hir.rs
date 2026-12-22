@@ -204,6 +204,11 @@ pub enum AssumptionKind {
         handler: u64,
         runtime: RuntimeHandler,
     },
+    /// The 8 bytes at `offset` from the entry stack pointer are the
+    /// exception state (`dispUnwindHelp`) the function's FH3 `FuncInfo`
+    /// names: the compiler reserves them, and `__CxxFrameHandler3` alone
+    /// reads them.
+    ExceptionState { offset: i64 },
 }
 
 /// A runtime language handler of the Microsoft x64 exception model.

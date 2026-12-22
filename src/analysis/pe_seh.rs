@@ -344,6 +344,12 @@ pub(crate) const HANDLER_KINDS_IN_CURRENT: bool = true;
 /// not a gap in the function, and a complete function carries it too.
 pub(crate) const HANDLER_PROVENANCE_PREFIX: &str = "Windows language handler provenance: ";
 
+/// The warning (a provenance one, so no gap) that says where the exception
+/// state of a function with FH3 data is: `dispUnwindHelp` of its `FuncInfo`
+/// in hexadecimal, from the stack pointer after the prologue.
+pub(crate) const EXCEPTION_STATE_PREFIX: &str =
+    "Windows language handler provenance: FH3 exception state above the stack pointer: 0x";
+
 /// In a provenance warning: the handler is identified by its owners' data
 /// alone (`image::pe_eh::kinds`), not by a name or by its code.
 pub(crate) const HANDLER_BY_OWNER_DATA: &str = "identified by its owners' data";
@@ -457,6 +463,12 @@ pub(super) fn append_by_kind(
                 return;
             }
         };
+    if let Some(state) = table.fh3.as_ref().and_then(|fh3| fh3.exception_state) {
+        push_warning(
+            &mut graph.warnings,
+            format!("{EXCEPTION_STATE_PREFIX}{state:x}"),
+        );
+    }
     if let Some(fh4) = table.fh4.as_ref() {
         let imported = fh4.rethrow_catches.len() - fh4.static_rethrow_catches.len();
         if let Some(first) = fh4

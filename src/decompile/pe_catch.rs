@@ -1063,6 +1063,7 @@ pub(super) fn routine_names(address: u64) -> (String, String) {
 
 pub(super) fn comment(text: String) -> SourceLine {
     SourceLine {
+        frame_store: None,
         text,
         source: None,
         call_sites: Vec::new(),

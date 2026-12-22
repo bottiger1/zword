@@ -715,6 +715,7 @@ mod tests {
 
     fn return_line(text: &str, at: u32) -> SourceLine {
         SourceLine {
+            frame_store: None,
             text: text.to_owned(),
             source: None,
             call_sites: Vec::new(),
@@ -784,6 +785,7 @@ mod tests {
             cursor = start + text_token.len();
         }
         SourceLine {
+            frame_store: None,
             text: text.to_owned(),
             source: None,
             call_sites: vec![CallSiteEvidence {

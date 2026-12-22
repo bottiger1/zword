@@ -38,6 +38,7 @@ fn stored(text: &str, tokens: &[(&str, TokenKind)]) -> SourceLine {
         })
         .collect();
     SourceLine {
+        frame_store: None,
         text: text.to_owned(),
         source: None,
         call_sites: Vec::new(),

@@ -302,9 +302,10 @@ pub fn finish_view(
     if let Some(named) = named {
         named.apply(session, &mut shaped);
     }
+    let mut private_slots = Vec::new();
     if let Some(page) = page {
         if view.quiet {
-            page.apply(session, &mut shaped);
+            private_slots = page.apply(session, &mut shaped, view.readable);
         } else if view.partial_line {
             page.head(session, &mut shaped);
         }
@@ -314,6 +315,7 @@ pub fn finish_view(
             &mut shaped,
             lowest_stack_pointer,
             convention,
+            &private_slots,
         );
     }
     shaped
@@ -392,14 +394,17 @@ impl QuietPage {
     /// per stored line), with the `// partial:` line first on the first
     /// page of a partial decompilation. Paging still counts stored lines.
     /// A text that does not line up with the stored page is left as it is.
-    fn apply(self, session: &Session<'_>, shaped: &mut Value) {
+    /// The `readable` view of a whole text leaves private stores out too
+    /// (`crate::decompile::private_stores`); returns their slots.
+    fn apply(self, session: &Session<'_>, shaped: &mut Value, readable: bool) -> Vec<i64> {
+        let whole = crate::decompile::guesses::is_whole(shaped);
         let Some(text) = shaped["pseudocode"].as_str() else {
             self.head(session, shaped);
-            return;
+            return Vec::new();
         };
         let shown: Vec<&str> = text.split_terminator('\n').collect();
         if shown.is_empty() {
-            return;
+            return Vec::new();
         }
         let Ok(lines) = onecall::answer_lines(
             session.root,
@@ -410,23 +415,33 @@ impl QuietPage {
             self.offset,
             shown.len(),
         ) else {
-            return;
+            return Vec::new();
         };
         if lines.len() != shown.len() {
-            return;
+            return Vec::new();
         }
         let mut out = String::with_capacity(text.len());
         if let Some(line) = self.partial_line(session) {
             out.push_str(&line);
             out.push('\n');
         }
-        for (line, shown) in lines.iter().zip(shown) {
-            if let Some(projected) = quiet::project(line, shown) {
-                out.push_str(&projected);
-                out.push('\n');
-            }
+        let projected: Vec<Option<String>> = lines
+            .iter()
+            .zip(shown)
+            .map(|(line, shown)| quiet::project(line, shown))
+            .collect();
+        let (projected, slots) = if readable && whole {
+            let shown = crate::decompile::private_stores::leave_out(&lines, projected);
+            (shown.lines, shown.slots)
+        } else {
+            (projected.into_iter().flatten().collect(), Vec::new())
+        };
+        for line in projected {
+            out.push_str(&line);
+            out.push('\n');
         }
         shaped["pseudocode"] = json!(out);
+        slots
     }
 }
 
@@ -1550,6 +1565,7 @@ mod tests {
         // v1 = sub_2000(v2, g_3000, "v1");
         let text = "v1 = sub_2000(v2, data_3000, \"v1 sub_2000\");".to_owned();
         let line = SourceLine {
+            frame_store: None,
             source: Some(SourceSpan {
                 address: 0x1004,
                 size: 5,
@@ -1645,6 +1661,7 @@ mod tests {
         set.revision = 1;
         let text = "v1 = sub_2000(data_3000);".to_owned();
         let line = SourceLine {
+            frame_store: None,
             source: Some(SourceSpan {
                 address: 0x1004,
                 size: 5,

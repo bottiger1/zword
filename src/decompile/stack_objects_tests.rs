@@ -1,6 +1,6 @@
 //! The `--readable` guess for a function's stack frame (`stack_objects`).
 
-use super::guesses::{Candidate, Guesses, apply_framed};
+use super::guesses::{Candidate, Guesses, apply_framed_with};
 
 /// The readable text of a function whose lowest stack pointer is the
 /// entry one (a leaf).
@@ -10,7 +10,14 @@ fn readable(text: &str) -> (String, Guesses) {
 
 fn framed(text: &str, lowest_stack_pointer: Option<i64>) -> (String, Guesses) {
     let mut shown: Vec<String> = text.lines().map(str::to_owned).collect();
-    let guesses = apply_framed(&mut shown, true, &Guesses::default(), lowest_stack_pointer);
+    let guesses = apply_framed_with(
+        &mut shown,
+        true,
+        &Guesses::default(),
+        lowest_stack_pointer,
+        None,
+        &[],
+    );
     (shown.join("\n"), guesses)
 }
 

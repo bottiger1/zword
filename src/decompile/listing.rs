@@ -86,6 +86,7 @@ impl Listing<'_> {
             Vec::new()
         };
         self.result.lines.push(SourceLine {
+            frame_store: None,
             text,
             source,
             call_sites: call_site.into_iter().collect(),
@@ -564,6 +565,7 @@ pub fn render(ir: &FunctionIr, function: &Function, profile: &SemanticProfile) -
             .result
             .unknown(None, "pseudocode output limit reached");
         listing.result.lines.push(SourceLine {
+            frame_store: None,
             text: "    /* output limit reached */".to_owned(),
             source: None,
             call_sites: Vec::new(),

@@ -24,8 +24,8 @@
 //!            the previous span, size, and, for hex span bytes, their count
 //!            relative to the size
 //! bytes      per span: the raw bytes of its hex `bytes` text
-//! extra      per line: non-hex span bytes, stack accesses and (layout 3)
-//!            call sites
+//! extra      per line: non-hex span bytes, stack accesses, (layouts 3 and
+//!            4) call sites and (layout 4) what its one frame store is
 //! ```
 //!
 //! Integers are LEB128 varints; signed deltas are zigzag encoded and wrap
@@ -42,9 +42,10 @@ use crate::decompile::{CallSiteEvidence, SourceLine, SourceSpan, StackAccess, To
 pub(crate) const LINE_ENCODING: u32 = 1;
 /// Layout 1 kept the byte count in the bytes stream. Layout 2 keeps it
 /// in the source stream and remains the encoding of chunks without calls.
-/// Layout 3 adds call spans to the extra stream.
+/// Layout 3 adds call spans to the extra stream, layout 4 frame stores.
 const VERSION: u8 = 2;
 const CALL_SITE_VERSION: u8 = 3;
+const FRAME_STORE_VERSION: u8 = 4;
 const FIRST_VERSION: u8 = 1;
 const STREAMS: usize = 7;
 const STRUCTURE: usize = 0;
@@ -61,6 +62,7 @@ const TEXT_BYTES: u8 = 2;
 const HAS_STACK: u8 = 4;
 const HAS_TOKENS: u8 = 8;
 const HAS_CALL_SITES: u8 = 16;
+const HAS_FRAME_STORE: u8 = 32;
 
 /// The token flag word bits of `decompile::tokens`.
 const TOKEN_ENTITY: u64 = 2;
@@ -257,7 +259,11 @@ pub(crate) fn encode(lines: &[SourceLine]) -> Result<[Vec<u8>; STREAMS + 1]> {
         }
         if !line.call_sites.is_empty() {
             flags |= HAS_CALL_SITES;
-            version = CALL_SITE_VERSION;
+            version = version.max(CALL_SITE_VERSION);
+        }
+        if line.frame_store.is_some() {
+            flags |= HAS_FRAME_STORE;
+            version = FRAME_STORE_VERSION;
         }
         streams[STRUCTURE].push(flags);
         if let Some(source) = &line.source {
@@ -297,6 +303,12 @@ pub(crate) fn encode(lines: &[SourceLine]) -> Result<[Vec<u8>; STREAMS + 1]> {
         if flags & HAS_CALL_SITES != 0 {
             scratch.clear();
             serde_json::to_writer(&mut scratch, &line.call_sites)?;
+            push_varint(&mut streams[EXTRA], scratch.len() as u64);
+            streams[EXTRA].extend_from_slice(&scratch);
+        }
+        if let Some(store) = &line.frame_store {
+            scratch.clear();
+            serde_json::to_writer(&mut scratch, store)?;
             push_varint(&mut streams[EXTRA], scratch.len() as u64);
             streams[EXTRA].extend_from_slice(&scratch);
         }
@@ -415,7 +427,10 @@ pub(crate) fn decode(bytes: &[u8], max_lines: usize) -> Result<Vec<SourceLine>> 
     let mut header = Reader(bytes);
     let version = header.byte()?;
     ensure!(
-        matches!(version, FIRST_VERSION | VERSION | CALL_SITE_VERSION),
+        matches!(
+            version,
+            FIRST_VERSION | VERSION | CALL_SITE_VERSION | FRAME_STORE_VERSION
+        ),
         "unsupported pseudocode line encoding"
     );
     let counts = if version == FIRST_VERSION {
@@ -427,10 +442,10 @@ pub(crate) fn decode(bytes: &[u8], max_lines: usize) -> Result<Vec<SourceLine>> 
         | TEXT_BYTES
         | HAS_STACK
         | HAS_TOKENS
-        | if version == CALL_SITE_VERSION {
-            HAS_CALL_SITES
-        } else {
-            0
+        | match version {
+            CALL_SITE_VERSION => HAS_CALL_SITES,
+            FRAME_STORE_VERSION => HAS_CALL_SITES | HAS_FRAME_STORE,
+            _ => 0,
         };
     let line_count = header.varint()?;
     ensure!(
@@ -456,7 +471,7 @@ pub(crate) fn decode(bytes: &[u8], max_lines: usize) -> Result<Vec<SourceLine>> 
     let mut origins = Origins::default();
     let (mut previous_entity, mut previous_end) = (0_u64, 0_u64);
     let mut numbers = Vec::new();
-    let mut has_call_sites = false;
+    let (mut has_call_sites, mut has_frame_store) = (false, false);
     for _ in 0..line_count {
         let text_len = streams[STRUCTURE].varint()?;
         ensure!(
@@ -522,6 +537,16 @@ pub(crate) fn decode(bytes: &[u8], max_lines: usize) -> Result<Vec<SourceLine>> 
             sites
         } else {
             Vec::new()
+        };
+        let frame_store = if flags & HAS_FRAME_STORE != 0 {
+            let length = streams[EXTRA].length()?;
+            has_frame_store = true;
+            Some(
+                serde_json::from_slice(streams[EXTRA].take(length)?)
+                    .context("decoding a frame store")?,
+            )
+        } else {
+            None
         };
         let mut tokens = Vec::new();
         if flags & HAS_TOKENS != 0 {
@@ -605,6 +630,7 @@ pub(crate) fn decode(bytes: &[u8], max_lines: usize) -> Result<Vec<SourceLine>> 
             }
         }
         lines.push(SourceLine {
+            frame_store,
             text,
             source,
             call_sites,
@@ -619,6 +645,10 @@ pub(crate) fn decode(bytes: &[u8], max_lines: usize) -> Result<Vec<SourceLine>> 
     ensure!(
         version != CALL_SITE_VERSION || has_call_sites,
         "call site layout has no call sites"
+    );
+    ensure!(
+        version != FRAME_STORE_VERSION || has_frame_store,
+        "frame store layout has no frame stores"
     );
     Ok(lines)
 }
@@ -661,6 +691,34 @@ mod tests {
         let empty = joined(&encode(&[]).unwrap());
         assert_eq!(empty, [2, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert!(decode(&empty, 128).unwrap().is_empty());
+    }
+
+    /// A line that says what its frame store is makes the chunk layout 4,
+    /// with or without call sites beside it; a chunk without one keeps the
+    /// layout it had.
+    #[test]
+    fn frame_stores_round_trip_in_a_layout_of_their_own() {
+        let mut lines = lines();
+        assert_eq!(joined(&encode(&lines).unwrap())[0], VERSION);
+        lines[3] = serde_json::from_str(
+            r#"{"text":"    x = rbx;","source":null,"frame_store":
+                {"kind":"saved_register","register":"rbx","offset":-16}}"#,
+        )
+        .unwrap();
+        lines[4] = serde_json::from_str(
+            r#"{"text":"    y = -2;","source":null,"frame_store":
+                {"kind":"exception_state","offset":-24}}"#,
+        )
+        .unwrap();
+        let mut encoded = joined(&encode(&lines).unwrap());
+        assert_eq!(encoded[0], FRAME_STORE_VERSION);
+        assert_eq!(
+            serde_json::to_string(&decode(&encoded, 128).unwrap()).unwrap(),
+            serde_json::to_string(&lines).unwrap()
+        );
+        // An older layout has no such field.
+        encoded[0] = CALL_SITE_VERSION;
+        assert!(decode(&encoded, 128).is_err());
     }
 
     /// A chunk of layout 1 keeps its span byte counts in the bytes stream

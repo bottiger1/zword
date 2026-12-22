@@ -339,12 +339,23 @@ fn offset_name(offset: i64) -> String {
 
 /// The objects starting at `bases`: each over the accesses above it, below
 /// the next base, each less than [`GAP`] past the last; overlapping ones
-/// merged. `[low, high)`.
-fn objects(bases: &BTreeSet<i64>, accesses: &[(i64, i64)], top: i64) -> Vec<(i64, i64)> {
+/// merged. None reaches over one of `private`, the slots only the compiler
+/// uses. `[low, high)`.
+fn objects(
+    bases: &BTreeSet<i64>,
+    accesses: &[(i64, i64)],
+    private: &[i64],
+    top: i64,
+) -> Vec<(i64, i64)> {
     let starts: Vec<i64> = bases.iter().copied().collect();
     let mut out: Vec<(i64, i64)> = Vec::new();
     for (index, &low) in starts.iter().enumerate() {
-        let next = starts.get(index + 1).copied().unwrap_or(top);
+        let next = private
+            .iter()
+            .copied()
+            .filter(|&slot| slot > low)
+            .chain(starts.get(index + 1).copied())
+            .fold(top, i64::min);
         let mut high = low;
         for &(at, bytes) in accesses {
             if at >= low && at < next && at < high + GAP {
@@ -439,7 +450,12 @@ fn function_name(line: &str) -> String {
 /// `declaration`) as one structure local, given the lowest value the
 /// function sets the stack pointer to, from the entry stack pointer
 /// ([`super::stack_floor::lowest_stack_pointer`]). Returns 1 when it does.
-pub fn apply(lines: &mut Vec<String>, declaration: usize, lowest_stack_pointer: i64) -> usize {
+pub fn apply(
+    lines: &mut Vec<String>,
+    declaration: usize,
+    lowest_stack_pointer: i64,
+    private_slots: &[i64],
+) -> usize {
     let body = routine(lines, declaration);
     let mut all = Vec::new();
     for index in body.clone() {
@@ -541,7 +557,7 @@ pub fn apply(lines: &mut Vec<String>, declaration: usize, lowest_stack_pointer: 
         })
         .map(|occurrence| occurrence.offset)
         .collect();
-    let objects = objects(&bases, &accesses, 0);
+    let objects = objects(&bases, &accesses, private_slots, 0);
     let typed: Vec<(i64, String, i64)> = found
         .iter()
         .filter_map(|occurrence| match &occurrence.kind {

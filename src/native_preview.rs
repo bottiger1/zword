@@ -1047,6 +1047,7 @@ mod tests {
             });
         }
         let line = SourceLine {
+            frame_store: None,
             text,
             source: Some(SourceSpan {
                 address: 0xffc,

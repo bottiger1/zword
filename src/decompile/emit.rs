@@ -36,7 +36,7 @@
 //! otherwise; the guard's out-of-range arm becomes its `default`. Every
 //! other edge is a `goto`. No block is emitted twice.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ir::{Aarch64PacOp, BinaryOp, CallConvention, Effect};
 use crate::ssa::Variable;
@@ -323,6 +323,8 @@ pub struct Tree {
     /// Preserved registers whose saves to the frame are not printed, in
     /// the order of their saves.
     pub hidden_saves: Vec<String>,
+    /// Printed stores only the compiler's own code reads ([`PrivateStore`]).
+    pub private_stores: Vec<PrivateStore>,
     /// Printed stores through a frame address that may write the return
     /// address (`hide_saves`), which leave the function partial.
     pub return_slot_stores: u32,
@@ -2572,6 +2574,7 @@ struct Plan {
     /// Results of each effect statement, in definition order.
     binds: HashMap<ValueId, Vec<ValueId>>,
     hidden_saves: Vec<String>,
+    private_stores: Vec<PrivateStore>,
     return_slot_stores: u32,
     bounded_stores: u32,
     bounded_through_calls: bool,
@@ -2697,15 +2700,15 @@ fn hide_saves(
     // Where frame addresses are stored: what a load may read one back
     // from, and whether one may be a call's stack argument.
     let memory = FrameMemory::of(function, calls, sp, &frame);
-    let accesses: Vec<(Option<ValueId>, Reach)> = function
+    let accesses: Vec<Access> = function
         .values
         .iter()
         .enumerate()
         .filter(|&(slot, _)| marked[slot])
         .filter_map(|(_, value)| {
             let (addr, bits, store) = match value.op {
-                Op::Load { addr, .. } => (addr, value.bits, None),
-                Op::Store { addr, v, .. } => (addr, function.value(v).bits, Some(addr)),
+                Op::Load { addr, .. } => (addr, value.bits, false),
+                Op::Store { addr, v, .. } => (addr, function.value(v).bits, true),
                 _ => return None,
             };
             variable_stack_reach(
@@ -2716,10 +2719,9 @@ fn hide_saves(
                 &memory,
                 i128::from(bits.div_ceil(8)),
             )
-            .map(|reach| (store, reach))
+            .map(|reach| Access { store, addr, reach })
         })
         .collect();
-    let reaches: Vec<Reach> = accesses.iter().map(|&(_, reach)| reach).collect();
     // On x86-64 the return address is the 8 bytes at the entry stack
     // pointer. A printed store through a frame address that may reach
     // them (`v = __builtin_frame_address(0); v[1] = x;`, `fp[i] = x`)
@@ -2733,20 +2735,24 @@ fn hide_saves(
     // left as they are: a save one may read stays shown.
     let (mut return_slot_stores, mut bounded_stores) = (0_u32, 0_u32);
     let mut bounded_through_calls = false;
+    // Whether every access whose reach is not known starts from an object
+    // that is no save (`local_origins`).
+    let mut within_locals = false;
     if matches!(
         convention,
         CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
     ) {
         // The lowest save of a preserved register's entry value, or the
         // return address where there is none below it.
-        let saves = function
+        let saved: Vec<(i64, i64)> = function
             .values
             .iter()
             .filter_map(|value| match value.op {
                 Op::Store { addr, v, .. } => match function.value(v).op {
                     Op::LiveIn(var) => match &function.vars.get(usize::from(var))?.variable {
                         Variable::Register { root } if convention.preserves_register(root) => {
-                            entry_stack_offset(function, addr, sp)
+                            let bytes = i64::from(function.value(v).bits.div_ceil(8));
+                            Some((entry_stack_offset(function, addr, sp)?, bytes))
                         }
                         _ => None,
                     },
@@ -2754,7 +2760,8 @@ fn hide_saves(
                 },
                 _ => None,
             })
-            .fold(0_i64, i64::min);
+            .collect();
+        let saves = saved.iter().fold(0_i64, |low, &(at, _)| low.min(at));
         // The frame addresses stored to memory, which a load may read back.
         let stored: Vec<ValueId> = function
             .values
@@ -2764,11 +2771,9 @@ fn hide_saves(
                 _ => None,
             })
             .collect();
-        for &(store, reach) in &accesses {
-            let Some(addr) = store else {
-                continue;
-            };
-            if !reach.is_none_or(|(low, high)| low < 8 && 0 < high) {
+        within_locals = local_origins(function, calls, &frame, &memory, &stored, &saved, &accesses);
+        for &Access { store, addr, reach } in &accesses {
+            if !store || !reach.is_none_or(|(low, high)| low < 8 && 0 < high) {
                 continue;
             }
             if let Some((_, through_calls)) =
@@ -2783,6 +2788,7 @@ fn hide_saves(
         }
     }
     let mut hidden = Vec::new();
+    let mut private = Vec::new();
     // The addresses of hidden saves into a realigned frame, which name a
     // value of their own.
     let mut aligned_addresses = Vec::new();
@@ -2940,15 +2946,41 @@ fn hide_saves(
                 || !(preserved || scratch)
                 || !kept
                 || aligned.is_none()
-                    && (read
+                    && read
                         .iter()
                         .any(|&(start, bytes)| start < end && offset < start.saturating_add(bytes))
-                        || reaches.iter().any(|reach| {
-                            reach.is_none_or(|(low, high)| {
-                                low < i128::from(end) && i128::from(offset) < high
-                            })
-                        }))
             {
+                continue;
+            }
+            // An access through a computed stack address may reach the slot
+            // as far as the code shows: the save stays printed. The readable
+            // view leaves it out, and says so, where the slot is known to be
+            // the register's save (some exit restores the register from it;
+            // the exits hold no Microsoft x64 XMM register, whose entry
+            // value a function has no other use for)
+            // and every such access starts from another object, within which
+            // valid C or C++ source stays.
+            if aligned.is_none()
+                && accesses.iter().any(|access| {
+                    access.reach.is_none_or(|(low, high)| {
+                        low < i128::from(end) && i128::from(offset) < high
+                    })
+                })
+            {
+                if preserved
+                    && !link
+                    && !back_chain
+                    && within_locals
+                    && !escapes
+                    && !written()
+                    && (vector || read_back(function, sp, var, offset, width))
+                {
+                    private.push(PrivateStore {
+                        store: id,
+                        offset,
+                        register: Some(root.clone()),
+                    });
+                }
                 continue;
             }
             kind[id as usize] = Kind::HiddenSave;
@@ -2995,12 +3027,380 @@ fn hide_saves(
             kind[address as usize] = Kind::Skip;
         }
     }
+    private.extend(exception_state(function, sp, &frame, &read, kind));
     Saves {
         hidden,
+        private,
         return_slot_stores,
         bounded_stores,
         bounded_through_calls,
     }
+}
+
+/// A printed load or store through a stack address that is not one constant
+/// offset from the entry stack pointer.
+struct Access {
+    store: bool,
+    addr: ValueId,
+    reach: Reach,
+}
+
+/// A printed store that only the compiler's own code reads back: the text
+/// prints it, as the code alone does not prove that no computed address
+/// reaches the slot, and the readable view leaves it out and says so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivateStore {
+    pub store: ValueId,
+    /// The slot's offset from the entry stack pointer.
+    pub offset: i64,
+    /// The preserved register the store saves; `None` for the exception
+    /// state of `__CxxFrameHandler3`.
+    pub register: Option<String>,
+}
+
+/// Whether every access of `accesses` starts from objects of the frame, none
+/// a save of `saves` or the return address: the frame addresses it is made
+/// from ([`object_origins`]) each are an address the function hands to a
+/// call (in a register or a slot it never reads), one in what it loads or stores at a constant offset or right after
+/// it (`*++p`), or one in the first element from such an address. Any other stack address (`fp - 2` of
+/// `__builtin_frame_address(0)`, one only stored or only indexed) is not
+/// known to be one of an object, and code may well use it to reach the
+/// saves.
+fn local_origins(
+    function: &Function,
+    calls: &CallTable,
+    frame: &Frame,
+    memory: &FrameMemory,
+    stored: &[ValueId],
+    saves: &[(i64, i64)],
+    accesses: &[Access],
+) -> bool {
+    if accesses.is_empty() {
+        return true;
+    }
+    let sp = frame.sp;
+    // Where each known object address is, with the bytes accessed there.
+    let mut objects: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut object = |addr: ValueId, bytes: i64| {
+        if let Some(offset) = entry_stack_offset(function, addr, sp) {
+            let known = objects.entry(offset).or_default();
+            *known = bytes.max(*known);
+        }
+    };
+    for value in &function.values {
+        match &value.op {
+            Op::Load { addr, .. } => object(*addr, i64::from(value.bits.div_ceil(8))),
+            Op::Store { addr, v, .. } => {
+                object(*addr, i64::from(function.value(*v).bits.div_ceil(8)));
+                // Handed on the stack: stored where the function never reads.
+                if entry_stack_offset(function, *addr, sp)
+                    .is_some_and(|at| frame.is_outgoing(at, 8))
+                {
+                    object(*v, 1);
+                }
+            }
+            Op::Call(site) => {
+                for arg in &site.args {
+                    let ArgLoc::Register(var) = arg.loc;
+                    if var != sp {
+                        object(arg.value, 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let kept = |at: i64| {
+        (0..8).contains(&at)
+            || saves
+                .iter()
+                .any(|&(start, bytes)| start <= at && at - start < bytes)
+    };
+    // A frame address mixed with data by XOR (the stack cookie) is no
+    // address until it is mixed back, which `object_origins` does not
+    // follow.
+    let stored: Vec<ValueId> = stored
+        .iter()
+        .copied()
+        .filter(|&id| match function.value(id).op {
+            Op::Bin(BinaryOp::Xor, a, b) => ![(a, b), (b, a)].iter().any(|&(address, data)| {
+                entry_stack_offset(function, address, sp).is_some()
+                    && matches!(function.value(data).op, Op::Load { .. })
+            }),
+            _ => true,
+        })
+        .collect();
+    accesses.iter().all(|access| {
+        object_origins(function, calls, access.addr, sp, memory, &stored).is_some_and(|origins| {
+            origins.iter().all(|&(origin, element)| {
+                !kept(origin)
+                    && objects
+                        .range(..=origin)
+                        .next_back()
+                        .is_some_and(|(&object, &bytes)| origin - object <= bytes.max(element))
+            })
+        })
+    })
+}
+
+/// The entry stack offsets the address `addr` is computed from, each with
+/// the size of the elements indexed from it (1 where no index is scaled).
+/// Reads a sum as C does, one pointer and indices: next to a stack address
+/// every other term is an index, and a scaled value or one narrower than a
+/// pointer always is. That a frame address is not scaled, narrowed or added
+/// to another one is what the readable view's assumption says of the
+/// address; [`frame_origins`] is the walk that takes nothing for granted.
+/// Empty for an address no stack address is found in. `None` for one made of two
+/// or of the negative of one, or one past [`MAX_ORIGIN_VALUES`] values.
+fn object_origins(
+    function: &Function,
+    calls: &CallTable,
+    addr: ValueId,
+    sp: VarId,
+    memory: &FrameMemory,
+    stored: &[ValueId],
+) -> Option<Vec<(i64, i64)>> {
+    let constant = |id: ValueId| match function.value(id) {
+        value if value.bits != 64 => None,
+        value => match value.op {
+            Op::Const(constant) => Some(constant.get() as u64 as i64),
+            _ => None,
+        },
+    };
+    let mut origins = Vec::new();
+    let mut seen = HashSet::new();
+    let mut steps = 0_usize;
+    let mut pointers = vec![addr];
+    while let Some(pointer) = pointers.pop() {
+        if !seen.insert(pointer) {
+            continue;
+        }
+        let mut base: Option<i64> = None;
+        let mut total: i64 = 0;
+        let mut element: i64 = 1;
+        let mut inner = Vec::new();
+        let mut terms = vec![(pointer, false)];
+        while let Some((id, negated)) = terms.pop() {
+            steps += 1;
+            if steps > MAX_ORIGIN_VALUES {
+                return None;
+            }
+            if let Some(offset) = entry_stack_offset(function, id, sp) {
+                if negated || base.is_some() {
+                    return None;
+                }
+                base = Some(offset);
+                continue;
+            }
+            if let Some(constant) = constant(id) {
+                total = if negated {
+                    total.checked_sub(constant)?
+                } else {
+                    total.checked_add(constant)?
+                };
+                continue;
+            }
+            match function.value(id).op {
+                Op::Bin(BinaryOp::Add, a, b) => {
+                    terms.push((a, negated));
+                    terms.push((b, negated));
+                }
+                Op::Bin(BinaryOp::Subtract, a, b) => {
+                    terms.push((a, negated));
+                    terms.push((b, !negated));
+                }
+                Op::Bin(BinaryOp::Multiply | BinaryOp::ShiftLeft, ..) => {
+                    element = element.max(scale(function, id));
+                }
+                // Rounded down: no higher than the value rounded.
+                Op::Bin(BinaryOp::And, a, b)
+                    if !negated && constant(b).is_some_and(|mask| mask < 0) =>
+                {
+                    terms.push((a, false));
+                }
+                _ => inner.push((id, negated)),
+            }
+        }
+        if let Some(base) = base {
+            for (id, _) in inner {
+                element = element.max(scale(function, id));
+            }
+            origins.push((base.checked_add(total)?, element));
+            continue;
+        }
+        for (id, negated) in inner {
+            if points_nowhere(function, calls, id, sp, memory) {
+                continue;
+            }
+            // What is taken off a pointer is an index.
+            if negated {
+                continue;
+            }
+            match &function.value(id).op {
+                // An index: a frame address does not fit.
+                Op::Ext { .. } => {}
+                // Any frame address stored may be read back.
+                Op::Load { .. } => pointers.extend(stored.iter().copied()),
+                Op::CallResult { call, .. } => pointers.push(*call),
+                // A call may hand back what it is handed.
+                Op::Call(site) => {
+                    match calls.of_value(id).filter(|call| fixed_arguments(call)) {
+                        Some(call) => pointers.extend(call.args.iter().map(|arg| arg.value)),
+                        None => pointers.extend(
+                            site.args
+                                .iter()
+                                .filter(|arg| arg.loc != ArgLoc::Register(sp))
+                                .map(|arg| arg.value),
+                        ),
+                    }
+                    pointers.extend(site.stack.iter().copied());
+                    if memory.stack_arguments {
+                        pointers.extend(stored.iter().copied());
+                    }
+                }
+                // Joins, vector lanes, masks: from any operand.
+                op => op.for_each_operand(|operand| pointers.push(operand)),
+            }
+        }
+    }
+    Some(origins)
+}
+
+/// What the index `id` counts by: the constants it is multiplied by, or the
+/// step of a value a loop counts up. 1 when not known.
+fn scale(function: &Function, id: ValueId) -> i64 {
+    const MAX_DEPTH: usize = 8;
+    let constant = |id: ValueId| match function.value(id).op {
+        Op::Const(constant) => i64::try_from(constant.get()).ok(),
+        _ => None,
+    };
+    let (mut id, mut scale) = (id, 1_i64);
+    for _ in 0..MAX_DEPTH {
+        match &function.value(id).op {
+            Op::Bin(BinaryOp::Multiply, a, b) => match (constant(*a), constant(*b)) {
+                (_, Some(factor)) => (id, scale) = (*a, scale.saturating_mul(factor)),
+                (Some(factor), _) => (id, scale) = (*b, scale.saturating_mul(factor)),
+                _ => break,
+            },
+            Op::Bin(BinaryOp::ShiftLeft, a, by) => match constant(*by) {
+                Some(by @ 0..32) => (id, scale) = (*a, scale.saturating_mul(1 << by)),
+                _ => break,
+            },
+            // `i * 3` as `i + i * 2`: at least the larger part.
+            Op::Bin(BinaryOp::Add, a, b) if constant(*b).is_none() => {
+                return scale.saturating_mul(
+                    [*a, *b]
+                        .into_iter()
+                        .map(|part| match function.value(part).op {
+                            Op::Bin(BinaryOp::Multiply | BinaryOp::ShiftLeft, _, by) => {
+                                constant(by).filter(|by| *by < 32).unwrap_or(1)
+                            }
+                            _ => 1,
+                        })
+                        .max()
+                        .unwrap_or(1),
+                );
+            }
+            Op::Ext { v, .. } => id = *v,
+            Op::Phi { inputs, .. } => {
+                let step = inputs
+                    .iter()
+                    .filter_map(|&(_, input)| match function.value(input).op {
+                        Op::Bin(BinaryOp::Add, a, by) if a == id => constant(by),
+                        _ => None,
+                    })
+                    .max();
+                return scale.saturating_mul(step.unwrap_or(1).max(1));
+            }
+            _ => break,
+        }
+    }
+    scale.max(1)
+}
+
+/// Whether the function reads the slot at `offset` back as a restore of the
+/// preserved register `var`: some exit gives the register back as a load of
+/// the slot (through joins, where only some paths saved it).
+fn read_back(function: &Function, sp: VarId, var: VarId, offset: i64, width: u16) -> bool {
+    let from_slot = |id: ValueId| {
+        let value = function.value(id);
+        value.bits == width
+            && matches!(value.op, Op::Load { addr, .. }
+                if entry_stack_offset(function, addr, sp) == Some(offset))
+    };
+    const MAX_JOINED: usize = 64;
+    function.blocks.iter().any(|block| {
+        let (Terminator::Return { values, .. } | Terminator::TailCall { values, .. }) = &block.term
+        else {
+            return false;
+        };
+        let mut work: Vec<ValueId> = values
+            .iter()
+            .filter(|(loc, _)| *loc == RetLoc::Preserved(var))
+            .map(|&(_, value)| value)
+            .collect();
+        let mut seen: Vec<ValueId> = Vec::new();
+        while let Some(id) = work.pop() {
+            if seen.contains(&id) || seen.len() >= MAX_JOINED {
+                continue;
+            }
+            seen.push(id);
+            if from_slot(id) {
+                return true;
+            }
+            if let Op::Phi { inputs, .. } = &function.value(id).op {
+                work.extend(inputs.iter().map(|&(_, input)| input));
+            }
+        }
+        false
+    })
+}
+
+/// The store of -2 to the slot the function's FH3 `FuncInfo` names as the
+/// runtime's exception state (`AssumptionKind::ExceptionState`), which
+/// `__CxxFrameHandler3` alone reads: the only store there, with no printed
+/// load of the slot and no address of it used.
+fn exception_state(
+    function: &Function,
+    sp: VarId,
+    frame: &Frame,
+    read: &[(i64, i64)],
+    kind: &[Kind],
+) -> Option<PrivateStore> {
+    let offset = function
+        .assumptions
+        .iter()
+        .find_map(|known| match known.kind {
+            super::hir::AssumptionKind::ExceptionState { offset } => Some(offset),
+            _ => None,
+        })?;
+    let over = |start: i64, bytes: i64| start < offset + 8 && offset < start.saturating_add(bytes);
+    let mut stores = function
+        .values
+        .iter()
+        .enumerate()
+        .filter(|(_, value)| match value.op {
+            Op::Store { addr, v, .. } => entry_stack_offset(function, addr, sp)
+                .is_some_and(|at| over(at, i64::from(function.value(v).bits.div_ceil(8)))),
+            _ => false,
+        });
+    let (id, store) = stores.next()?;
+    let Op::Store { addr, v, .. } = store.op else {
+        return None;
+    };
+    let state = function.value(v);
+    (stores.next().is_none()
+        && kind[id] == Kind::Effect
+        && entry_stack_offset(function, addr, sp) == Some(offset)
+        && state.bits == 64
+        && matches!(state.op, Op::Const(value) if value.get() as u64 as i64 == -2)
+        && !read.iter().any(|&(start, bytes)| over(start, bytes))
+        && !frame.escapes(offset))
+    .then_some(PrivateStore {
+        store: id as ValueId,
+        offset,
+        register: None,
+    })
 }
 
 /// What [`hide_saves`] finds.
@@ -3008,6 +3408,8 @@ fn hide_saves(
 struct Saves {
     /// The registers whose saves are hidden.
     hidden: Vec<String>,
+    /// The stores that stay printed and that the readable view leaves out.
+    private: Vec<PrivateStore>,
     /// Printed stores through a frame address that may write the return
     /// address.
     return_slot_stores: u32,
@@ -3982,6 +4384,7 @@ fn plan(
     )?;
     let Saves {
         hidden: hidden_saves,
+        private: private_stores,
         return_slot_stores,
         bounded_stores,
         bounded_through_calls,
@@ -4046,6 +4449,7 @@ fn plan(
         vars,
         binds,
         hidden_saves,
+        private_stores,
         return_slot_stores,
         bounded_stores,
         bounded_through_calls,
@@ -8051,6 +8455,7 @@ fn build_layout(
         vars: builder.plan.vars,
         label_used,
         hidden_saves: builder.plan.hidden_saves,
+        private_stores: builder.plan.private_stores,
         return_slot_stores: builder.plan.return_slot_stores,
         bounded_stores: builder.plan.bounded_stores,
         bounded_through_calls: builder.plan.bounded_through_calls,

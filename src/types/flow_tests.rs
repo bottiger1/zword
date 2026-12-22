@@ -119,6 +119,7 @@ pub(crate) fn stored(text: &str, site: Option<u64>) -> SourceLine {
         });
     }
     SourceLine {
+        frame_store: None,
         text: text.to_owned(),
         source: None,
         call_sites: site

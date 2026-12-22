@@ -1345,6 +1345,9 @@ fn a_statically_linked_fh3_handler_is_identified_by_its_code() {
                 .warnings
                 .iter()
                 .filter(|warning| warning.starts_with(HANDLER_PROVENANCE_PREFIX))
+                // Where the function's exception state is, whoever the
+                // handler is.
+                .filter(|warning| !warning.starts_with(crate::analysis::EXCEPTION_STATE_PREFIX))
                 .collect();
             assert!(!provenance.is_empty(), "0x{entry:x}: {:?}", graph.warnings);
             let from_data = provenance

@@ -146,6 +146,10 @@ pub struct GraphSideInfo {
     /// provenance warning). Not stored.
     #[serde(skip)]
     pub(crate) handler_by_data: Option<(u64, super::hir::RuntimeHandler)>,
+    /// Where the function's FH3 `FuncInfo` keeps the runtime's exception
+    /// state, from the entry stack pointer. Not stored.
+    #[serde(skip)]
+    pub(crate) exception_state: Option<i64>,
 }
 
 /// The handler a graph's provenance warning says only its owners' data
@@ -187,10 +191,25 @@ fn kept_across_calls(graph: &FunctionGraph) -> Vec<(u64, Vec<String>)> {
     kept
 }
 
+/// The entry stack offset of the exception state a function's FH3
+/// `FuncInfo` names (`analysis::EXCEPTION_STATE_PREFIX`). The record counts
+/// it from the stack pointer after the prologue, which is the lowest one of
+/// a function whose stack pointer is known everywhere.
+fn exception_state(graph: &FunctionGraph) -> Option<i64> {
+    let above = graph
+        .warnings
+        .iter()
+        .find_map(|warning| warning.strip_prefix(crate::analysis::EXCEPTION_STATE_PREFIX))?;
+    let above = i64::from_str_radix(above, 16).ok()?;
+    let offset = super::stack_floor::lowest_stack_pointer(graph)?.checked_add(above)?;
+    (offset <= -8).then_some(offset)
+}
+
 fn handler_by_data(warnings: &[String]) -> Option<(u64, super::hir::RuntimeHandler)> {
     use super::hir::RuntimeHandler;
     let provenance = warnings
         .iter()
+        .filter(|warning| !warning.starts_with(crate::analysis::EXCEPTION_STATE_PREFIX))
         .find_map(|warning| warning.strip_prefix(crate::analysis::HANDLER_PROVENANCE_PREFIX))?;
     let (before, after) = provenance.split_once(crate::analysis::HANDLER_BY_OWNER_DATA)?;
     let hex = &before[before.rfind("0x")? + 2..];
@@ -371,6 +390,7 @@ impl GraphSideInfo {
             continuation: false,
             pad_entry: None,
             handler_by_data: handler_by_data(&graph.warnings),
+            exception_state: exception_state(graph),
         }
     }
 
@@ -826,6 +846,7 @@ fn with_part_owner(mut output: Output, callees: &dyn CalleeSource) -> Output {
         decompilation.lines.insert(
             at,
             super::SourceLine {
+                frame_store: None,
                 text,
                 source: None,
                 call_sites: Vec::new(),
@@ -4077,6 +4098,13 @@ fn call_shapes(
 ) {
     if let Some((handler, runtime)) = side.and_then(|side| side.handler_by_data) {
         let kind = hir::AssumptionKind::LanguageHandlerByData { handler, runtime };
+        if !function.assumptions.iter().any(|known| known.kind == kind) {
+            let id = function.assumptions.len() as super::origin::AssumptionId;
+            function.assumptions.push(hir::Assumption { id, kind });
+        }
+    }
+    if let Some(offset) = side.and_then(|side| side.exception_state) {
+        let kind = hir::AssumptionKind::ExceptionState { offset };
         if !function.assumptions.iter().any(|known| known.kind == kind) {
             let id = function.assumptions.len() as super::origin::AssumptionId;
             function.assumptions.push(hir::Assumption { id, kind });
