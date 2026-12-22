@@ -60,20 +60,11 @@ pub(crate) mod source {
     /// The pair holds the same slot of the one virtual table of one class
     /// in each build (see `confirm_vtable_slots`): evidence from data.
     pub const SLOT: u8 = 16;
-    /// A late pair: one build alone has a symbol table, and the pair was
-    /// made after everything else was decided, among what that left tied,
-    /// on data that reads the same only without what that table says (see
-    /// [`one_sided`]), or because such a pair left no other candidate:
-    /// where an object ends was not compared. It shows two functions side
-    /// by side, is never identical, and decides nothing of any other pair
-    /// but what [`SETTLED`] says.
-    pub const BARE: u8 = 32;
     /// One build alone has a symbol table; the pair compared as changed,
     /// and is the same code because every reference that differed leads to
-    /// the two functions of a late pair that is the same code itself, or to
     /// two objects that hold the same over the extent that table gives (see
     /// [`settle`](super::settle)). That says nothing of its callers.
-    pub const SETTLED: u8 = 64;
+    pub const SETTLED: u8 = 32;
 
     pub fn names(bits: u8) -> Vec<&'static str> {
         [
@@ -82,7 +73,6 @@ pub(crate) mod source {
             (GAP, "address_gap_between_matches"),
             (SIGNATURE, "equal_signature"),
             (SLOT, "same_slot_of_class"),
-            (BARE, "data_as_read_without_symbols"),
             (SETTLED, "references_settled_with_one_symbol_table"),
         ]
         .iter()
@@ -529,20 +519,10 @@ impl<'a> Resolver<'a> {
     /// How a reference to a place that is no function, import or string
     /// compares: `access` is how the reference reads it (see
     /// [`Reference::access`]), None for a pointer stored in data.
-    /// `bare`: by what the image says without its symbol table (see
-    /// [`Place::bare`]).
-    pub fn place(
-        &self,
-        target: u64,
-        access: Option<(u8, u16)>,
-        use_names: bool,
-        bare: bool,
-    ) -> PlaceKind<'a> {
-        let place = match (access, bare) {
-            (Some(access), false) => self.features.place_at(target, access),
-            (Some(access), true) => self.features.bare_place_at(target, access),
-            (None, false) => self.features.place_any(target),
-            (None, true) => self.features.bare_place_any(target),
+    pub fn place(&self, target: u64, access: Option<(u8, u16)>, use_names: bool) -> PlaceKind<'a> {
+        let place = match access {
+            Some(access) => self.features.place_at(target, access),
+            None => self.features.place_any(target),
         };
         let initial = match place {
             Some(place) if !place.writable => return PlaceKind::ReadOnly(place),
@@ -852,8 +832,7 @@ fn same_initial(left: Option<&Place>, right: Option<&Place>) -> bool {
 
 /// Whether one of two builds alone has a symbol table that stripping
 /// removes: then a place may end elsewhere in each though both hold the
-/// same, and where they differ they compare by what each image says without
-/// that table (see [`Place::bare`]), which proves nothing of the rest.
+/// same (see [`super::extents`]).
 pub(crate) fn one_sided(old: &Features, new: &Features) -> bool {
     old.header.symbols != new.header.symbols
 }
@@ -1048,8 +1027,8 @@ impl DataMap {
                     continue;
                 }
                 let (PlaceKind::Plain(left_place), PlaceKind::Plain(right_place)) = (
-                    old.place(l.target, Some(l.access()), use_names, false),
-                    new.place(r.target, Some(r.access()), use_names, false),
+                    old.place(l.target, Some(l.access()), use_names),
+                    new.place(r.target, Some(r.access()), use_names),
                 ) else {
                     continue;
                 };
@@ -1068,7 +1047,7 @@ impl DataMap {
                 .features
                 .places
                 .iter()
-                .filter(|place| place.open != 0 && !place.bare)
+                .filter(|place| place.open != 0)
             {
                 map.open[side].insert((place.address, place.width), place.open);
                 if let Some(key) = resolver.data_name_key(place.address) {
@@ -1296,8 +1275,8 @@ pub(crate) struct KeyContext<'k, 'a> {
     pub map: &'k DataMap,
     /// The old build's side: places are keyed by where the map puts them.
     pub is_old: bool,
-    /// Keys of code with no pair already computed, by whether they are
-    /// bare, function ordinal or piece address, and depth.
+    /// Keys of code with no pair already computed, by function ordinal
+    /// or piece address and depth.
     pub deep: &'k DeepKeys,
     /// Whether a pair (by index) rests on a virtual table slot alone: it
     /// says which function the slot holds, so a table that points to it
@@ -1311,9 +1290,6 @@ pub(crate) struct KeyContext<'k, 'a> {
     /// proven by its own code and data (see [`rests_on_callers`]): a call
     /// or pointer to it is not proven to name the same function.
     pub dependent: &'k dyn Fn(u32) -> bool,
-    /// Places read as the image gives them without its symbol table (see
-    /// [`one_sided`]).
-    pub bare: bool,
     /// The pairs that key what code with no pair refers to, where they are
     /// not those of `pair_of`.
     pub within: Option<&'k dyn Fn(u32) -> Option<u32>>,
@@ -1322,7 +1298,7 @@ pub(crate) struct KeyContext<'k, 'a> {
 /// See [`KeyContext::deep`].
 #[derive(Default)]
 pub(crate) struct DeepKeys {
-    keys: RefCell<HashMap<(bool, bool, u64, u32), u64>>,
+    keys: RefCell<HashMap<(bool, u64, u32), u64>>,
     /// Whether code with no pair is keyed with where the data mapping
     /// puts the places it reads. Only to choose among rivals for a pair:
     /// the layout tells apart the copies of one function that each unit
@@ -1360,7 +1336,6 @@ fn member_key(
     map: &DataMap,
     is_old: bool,
     deep: &DeepKeys,
-    bare: bool,
 ) -> Option<(u64, bool)> {
     if !side.usable(ordinal as usize) {
         return None;
@@ -1384,7 +1359,6 @@ fn member_key(
         map,
         is_old,
         deep,
-        bare,
     ) {
         proven &= key.0 & UNPROVEN == 0;
         hash.byte(key.0);
@@ -1421,13 +1395,11 @@ fn group_keys(
             .map(|o| {
                 member_key(
                     old, *o, &old_of, &slot_only, &dependent, use_names, map, true, &old_deep,
-                    false,
                 )
             })
             .chain(news.iter().map(|n| {
                 member_key(
                     new, *n, &new_of, &slot_only, &dependent, use_names, map, false, &new_deep,
-                    false,
                 )
             }));
         let Some(Some((first, true))) = keys.next() else {
@@ -1486,8 +1458,7 @@ impl KeyContext<'_, '_> {
     /// Code keyed by `seed` (its instructions) and the keys of its
     /// references one level down.
     fn deep(&self, at: (bool, u64), seed: u64, references: &[Reference], level: u32) -> u64 {
-        let at = (self.bare, at.0, at.1, level);
-        if let Some(key) = self.deep.keys.borrow().get(&at) {
+        if let Some(key) = self.deep.keys.borrow().get(&(at.0, at.1, level)) {
             return *key;
         }
         let mut hash = Hash::new(b'K');
@@ -1516,7 +1487,7 @@ impl KeyContext<'_, '_> {
             }
         }
         let key = hash.finish();
-        self.deep.keys.borrow_mut().insert(at, key);
+        self.deep.keys.borrow_mut().insert((at.0, at.1, level), key);
         key
     }
 
@@ -1638,81 +1609,77 @@ impl KeyContext<'_, '_> {
         if target == TLS_UNKNOWN {
             return (UNPLACED | UNPROVEN, 0);
         }
-        let (tag, key, initial) =
-            match self
-                .resolver
-                .place(target, access, self.use_names, self.bare)
-            {
-                // Read-only bytes that may not be all the code reads (see
-                // `Place::whole`): equal content is not proven to correspond.
-                // Text, keyed as a string is (see `Place::text`).
-                PlaceKind::ReadOnly(place) if place.text => {
-                    let unproven = if place.whole { 0 } else { UNPROVEN };
-                    return (4 | TERMINATED | unproven, place.content);
+        let (tag, key, initial) = match self.resolver.place(target, access, self.use_names) {
+            // Read-only bytes that may not be all the code reads (see
+            // `Place::whole`): equal content is not proven to correspond.
+            // Text, keyed as a string is (see `Place::text`).
+            PlaceKind::ReadOnly(place) if place.text => {
+                let unproven = if place.whole { 0 } else { UNPROVEN };
+                return (4 | TERMINATED | unproven, place.content);
+            }
+            PlaceKind::ReadOnly(place) => {
+                let tag = if self.resolver.features.pointers_of(place).is_empty() {
+                    READ_ONLY_VALUE
+                } else {
+                    7
+                };
+                let tag = if place.whole { tag } else { tag | UNPROVEN };
+                (tag, 0, place)
+            }
+            PlaceKind::Named(key, initial) => match initial {
+                // As for a plain place below: open extents of different
+                // lengths prove nothing past the bytes that are equal.
+                Some(initial) if self.map.named_open_differs(key, initial.width) => {
+                    (6 | UNPROVEN, key, initial)
                 }
-                PlaceKind::ReadOnly(place) => {
-                    let tag = if self.resolver.features.pointers_of(place).is_empty() {
-                        READ_ONLY_VALUE
-                    } else {
-                        7
-                    };
-                    let tag = if place.whole { tag } else { tag | UNPROVEN };
-                    (tag, 0, place)
-                }
-                PlaceKind::Named(key, initial) => match initial {
-                    // As for a plain place below: open extents of different
-                    // lengths prove nothing past the bytes that are equal.
-                    Some(initial) if self.map.named_open_differs(key, initial.width) => {
-                        (6 | UNPROVEN, key, initial)
+                Some(initial) => (6, key, initial),
+                None => return (6, key),
+            },
+            PlaceKind::Plain(initial) => {
+                // Within the key of code no pair names (`level` above 0),
+                // which never proves that two references correspond, a
+                // place is keyed by what it holds alone: where the mapping
+                // puts it would tell apart the copies of one function that
+                // each unit defines with an object of its own (a function
+                // and the static object it returns, from a header many
+                // units include), when nothing says which copy is which.
+                // Choosing among rivals for a pair, it still may (see
+                // `DeepKeys::placed`).
+                // The old place and the new one the mapping puts it at.
+                let mapped = if level > 0 && !self.deep.placed {
+                    None
+                } else if self.is_old {
+                    self.map.mapped(target).map(|new| (target, new))
+                } else {
+                    self.map.covering(target).map(|old| (old, target))
+                };
+                let (tag, at) = match mapped {
+                    Some((_, new)) => (5, new),
+                    None => (UNPLACED | UNPROVEN, 0),
+                };
+                match initial {
+                    // Equal bytes over open extents of different lengths
+                    // (an object the next place follows after another
+                    // gap, or one that grew by trailing zeros): nothing
+                    // says what lies past them is the same.
+                    Some(initial)
+                        if mapped.is_some_and(|(old, new)| {
+                            self.map.open_differs(old, new, initial.width)
+                        }) =>
+                    {
+                        (tag | UNPROVEN, at, initial)
                     }
-                    Some(initial) => (6, key, initial),
-                    None => return (6, key),
-                },
-                PlaceKind::Plain(initial) => {
-                    // Within the key of code no pair names (`level` above 0),
-                    // which never proves that two references correspond, a
-                    // place is keyed by what it holds alone: where the mapping
-                    // puts it would tell apart the copies of one function that
-                    // each unit defines with an object of its own (a function
-                    // and the static object it returns, from a header many
-                    // units include), when nothing says which copy is which.
-                    // Choosing among rivals for a pair, it still may (see
-                    // `DeepKeys::placed`).
-                    // The old place and the new one the mapping puts it at.
-                    let mapped = if level > 0 && !self.deep.placed {
-                        None
-                    } else if self.is_old {
-                        self.map.mapped(target).map(|new| (target, new))
-                    } else {
-                        self.map.covering(target).map(|old| (old, target))
-                    };
-                    let (tag, at) = match mapped {
-                        Some((_, new)) => (5, new),
-                        None => (UNPLACED | UNPROVEN, 0),
-                    };
-                    match initial {
-                        // Equal bytes over open extents of different lengths
-                        // (an object the next place follows after another
-                        // gap, or one that grew by trailing zeros): nothing
-                        // says what lies past them is the same.
-                        Some(initial)
-                            if mapped.is_some_and(|(old, new)| {
-                                self.map.open_differs(old, new, initial.width)
-                            }) =>
-                        {
-                            (tag | UNPROVEN, at, initial)
-                        }
-                        Some(initial) => (tag, at, initial),
-                        // No place holds the target: data the code reads in an
-                        // executable segment of an image without section
-                        // headers, where nothing says where it ends. Where it
-                        // lies says nothing of what it holds, so the reference
-                        // is not proven to correspond.
-                        None if self.in_headerless_code(target) => return (tag | UNPROVEN, at),
-                        None => return (tag, at),
-                    }
+                    Some(initial) => (tag, at, initial),
+                    // No place holds the target: data the code reads in an
+                    // executable segment of an image without section
+                    // headers, where nothing says where it ends. Where it
+                    // lies says nothing of what it holds, so the reference
+                    // is not proven to correspond.
+                    None if self.in_headerless_code(target) => return (tag | UNPROVEN, at),
+                    None => return (tag, at),
                 }
-            };
+            }
+        };
         let mut tag = tag
             | if initial.sized { ASSUMED } else { 0 }
             | if initial.text { TERMINATED } else { 0 };
@@ -1838,9 +1805,9 @@ type Keys = Vec<(u8, u64)>;
 
 /// What one symbol table alone keeps apart, for [`settle`].
 pub(crate) struct OneTable<'l> {
-    /// The keys of the two bodies' references with the late pairs (see
-    /// [`source::BARE`]) and without the changed ones.
-    pub by_late: &'l dyn Fn() -> [Keys; 2],
+    /// The keys of the two bodies' references where a changed pair names
+    /// nothing.
+    pub unchanged: &'l dyn Fn() -> [Keys; 2],
     /// The key both bodies' reference of an ordinal takes where the two
     /// name objects that hold the same (see [`same_object`]).
     pub object: &'l dyn Fn(usize) -> Option<(u8, u64)>,
@@ -1850,26 +1817,19 @@ pub(crate) struct OneTable<'l> {
     /// Whether the two bodies' reference of an ordinal names an object no
     /// other in either image can be taken for (see [`Extents::only`]).
     pub only: &'l dyn Fn(usize) -> bool,
-    /// Whether the two bodies are a late pair themselves.
-    pub late: bool,
 }
 
 /// Settle the keys of two bodies' references, taken in order, that one build
 /// proves and the other does not. To what holds the same (text one build
 /// proves whole): unproven on both sides, not a change. With `one`, a
 /// reference that differs, and that not both builds prove, is the same,
-/// unproven, in two cases: it leads to the two functions of a late pair, or
-/// to two objects that hold the same over the extent a symbol gives. Any
-/// other stays as it is, and so do all where one of the references may name
-/// something else on the two sides whatever its keys say: then this is false.
-/// For a late pair that is told though nothing differs.
-pub(crate) fn settle(
-    old: &mut [(u8, u64)],
-    new: &mut [(u8, u64)],
-    one: Option<&OneTable<'_>>,
-) -> bool {
+/// unproven, where it leads to two objects that hold the same over the
+/// extent a symbol gives. Any other stays as it is, and so do all where one
+/// of the references may name something else on the two sides whatever its
+/// keys say.
+pub(crate) fn settle(old: &mut [(u8, u64)], new: &mut [(u8, u64)], one: Option<&OneTable<'_>>) {
     if old.len() != new.len() {
-        return true;
+        return;
     }
     for (left, right) in old.iter_mut().zip(new.iter_mut()) {
         if left.1 == right.1 && left.0 ^ right.0 == UNPROVEN {
@@ -1877,66 +1837,50 @@ pub(crate) fn settle(
             right.0 |= UNPROVEN;
         }
     }
-    let open =
-        |left: (u8, u64), right: (u8, u64)| left != right && (left.0 | right.0) & UNPROVEN != 0;
-    let Some(one) = one else { return true };
-    if !one.late && !old.iter().zip(new.iter()).any(|(l, r)| open(*l, *r)) {
-        return true;
-    }
-    let [old_late, new_late] = (one.by_late)();
-    let mut settled = Vec::new();
+    let Some(one) = one else { return };
+    let mut settled: BTreeMap<usize, (u8, u64)> = BTreeMap::new();
     for (at, (left, right)) in old.iter().zip(new.iter()).enumerate() {
-        if !open(*left, *right) {
+        if left == right || (left.0 | right.0) & UNPROVEN == 0 {
             continue;
         }
-        let (l, r) = (old_late[at], new_late[at]);
-        // A late pair gives both keys, or they are what they were.
-        let late = l.1 != left.1 && r.1 != right.1;
-        let key = if late && l.1 == r.1 && (l.0 ^ r.0) & !QUALIFIERS == 0 {
-            Some((l.0 | r.0, l.1))
-        } else {
-            (one.object)(at)
-        };
-        if let Some((tag, key)) = key {
-            settled.push((at, (tag | UNPROVEN, key)));
+        if let Some((tag, key)) = (one.object)(at) {
+            settled.insert(at, (tag | UNPROVEN, key));
         }
     }
-    if !one.late && settled.is_empty() {
-        return true;
+    if settled.is_empty() {
+        return;
     }
     // A changed pair may be two functions that are not each other's: what
     // names them is not settled beside it.
+    let [old_unchanged, new_unchanged] = (one.unchanged)();
     let alike = |at: usize| {
-        let (l, r) = (old_late[at], new_late[at]);
+        let (l, r) = (old_unchanged[at], new_unchanged[at]);
         l.1 == r.1 && (l.0 ^ r.0) & !QUALIFIERS == 0
     };
-    let is_settled = |at: usize| settled.iter().any(|(settled, _)| *settled == at);
-    if !(0..old.len()).all(|at| is_settled(at) || alike(at)) {
-        return false;
+    if !(0..old.len()).all(|at| settled.contains_key(&at) || alike(at)) {
+        return;
     }
     // What makes two bodies the same looks at all they name: a key may leave
     // out what only the extent shows, as the elements after a first one that
     // reads as text.
     if (0..old.len()).any(one.differs) {
-        return false;
-    }
-    let mut keys = [old.to_vec(), new.to_vec()];
-    for (at, key) in settled {
-        keys[0][at] = key;
-        keys[1][at] = key;
+        return;
     }
     // Nor may a variable the mapping of the builds places nowhere be another
     // that holds the same.
     let unplaced = |at: &usize| {
-        keys.iter()
-            .any(|keys| keys[*at].0 & !QUALIFIERS == UNPLACED)
+        let keys = settled
+            .get(at)
+            .map_or([old[*at], new[*at]], |key| [*key; 2]);
+        keys.iter().any(|key| key.0 & !QUALIFIERS == UNPLACED)
     };
     if !(0..old.len()).filter(unplaced).all(one.only) {
-        return false;
+        return;
     }
-    old.copy_from_slice(&keys[0]);
-    new.copy_from_slice(&keys[1]);
-    true
+    for (at, key) in settled {
+        old[at] = key;
+        new[at] = key;
+    }
 }
 
 /// Two references, one of each build, to objects the code takes or indexes,
@@ -1946,6 +1890,9 @@ struct TwoObjects<'l, 'c, 'k> {
     extents: &'l Extents<'l>,
     contexts: [&'l KeyContext<'c, 'k>; 2],
     targets: [u64; 2],
+    /// The assumptions (see [`ASSUMPTIONS`]) on which pointees found the
+    /// same are so.
+    assumed: std::cell::Cell<u8>,
 }
 
 impl<'l, 'c, 'k> TwoObjects<'l, 'c, 'k> {
@@ -1958,6 +1905,7 @@ impl<'l, 'c, 'k> TwoObjects<'l, 'c, 'k> {
             extents,
             contexts,
             targets: references.map(|reference| reference.target),
+            assumed: std::cell::Cell::new(0),
         };
         // Through a slot, the target is what the slot points to.
         references
@@ -1983,7 +1931,7 @@ impl<'l, 'c, 'k> TwoObjects<'l, 'c, 'k> {
         let context = self.contexts[side];
         context
             .resolver
-            .place(self.targets[side], Some((0, 0)), context.use_names, false)
+            .place(self.targets[side], Some((0, 0)), context.use_names)
     }
 
     fn pointees(&self, left: u64, right: u64) -> bool {
@@ -1991,10 +1939,14 @@ impl<'l, 'c, 'k> TwoObjects<'l, 'c, 'k> {
             self.contexts[0].pointee(left, 0),
             self.contexts[1].pointee(right, 0),
         );
-        (l.1 == r.1 && (l.0 ^ r.0) & !QUALIFIERS == 0)
-            || self.is_data(0, left)
-                && self.is_data(1, right)
-                && self.extents.same(left, right, true, &|_, _| false)
+        if l.1 == r.1 && (l.0 ^ r.0) & !QUALIFIERS == 0 {
+            let assumed = self.assumed.get() | (l.0 | r.0) & ASSUMPTIONS;
+            self.assumed.set(assumed);
+            return true;
+        }
+        self.is_data(0, left)
+            && self.is_data(1, right)
+            && self.extents.same(left, right, true, &|_, _| false)
     }
 }
 
@@ -2038,7 +1990,8 @@ pub(crate) fn same_object(
             let mut hash = Hash::new(b'E');
             hash.u64(targets[0]);
             hash.u64(targets[1]);
-            (tag | ASSUMED | UNPROVEN, hash.finish())
+            let assumed = ASSUMED | objects.assumed.get();
+            (tag | assumed | UNPROVEN, hash.finish())
         })
 }
 
@@ -2180,7 +2133,7 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
                     self.assumed.set(self.assumed.get() | TERMINATED);
                     content
                 }
-                Target::Other => match resolver.place(*pointee, None, true, false) {
+                Target::Other => match resolver.place(*pointee, None, true) {
                     PlaceKind::Named(name, initial) => {
                         let mut named = Hash::new(b'n');
                         named.u64(self.data_name(name, *pointee)?);
@@ -2250,7 +2203,7 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
                 }
                 Target::Other if reference.kind.is_transfer() => return None,
                 Target::Other => {
-                    match resolver.place(reference.target, Some(reference.access()), true, false) {
+                    match resolver.place(reference.target, Some(reference.access()), true) {
                         PlaceKind::ReadOnly(place) if place.whole => self.place(place)?,
                         PlaceKind::ReadOnly(_) => return None,
                         PlaceKind::Named(key, initial) => {
@@ -2671,7 +2624,6 @@ impl<'a> Side<'a> {
         map: &DataMap,
         is_old: bool,
         deep: &DeepKeys,
-        bare: bool,
         within: Option<&dyn Fn(u32) -> Option<u32>>,
         run: impl FnOnce(&KeyContext<'_, 'a>) -> R,
     ) -> R {
@@ -2687,7 +2639,6 @@ impl<'a> Side<'a> {
             deep,
             slot_only,
             dependent,
-            bare,
             within,
         })
     }
@@ -2705,7 +2656,6 @@ impl<'a> Side<'a> {
         map: &DataMap,
         is_old: bool,
         deep: &DeepKeys,
-        bare: bool,
     ) -> Keys {
         let function = &self.features.functions[ordinal as usize];
         self.keyed(
@@ -2717,7 +2667,6 @@ impl<'a> Side<'a> {
             map,
             is_old,
             deep,
-            bare,
             None,
             |context| {
                 reference_keys(
@@ -3300,281 +3249,88 @@ fn add_products(
 /// reach: the same rows, more slowly. Tests compare the two.
 const RECLASSIFY_ALL: &str = "ZWORD_DIFF_RECLASSIFY_ALL";
 
-/// Pair what is left tied by the data as both builds would read it without a
-/// symbol table (see [`source::BARE`]): the members of a group whose keys
-/// are alike then (see [`member_key`]), one on each side and no other with
-/// that key, and once there are no more, the last one left on each side.
-fn pair_late(
-    matching: &mut Matching<'_, '_>,
-    mut groups: Vec<(Vec<u32>, Vec<u32>)>,
-    use_names: bool,
-    map: &DataMap,
-) {
-    let mut last = false;
-    for _ in 0..MAX_ROUNDS {
-        // Every group is keyed before any of a round is paired, so that the
-        // order of the groups, which follows the old build, decides nothing.
-        let deep = [DeepKeys::placed(), DeepKeys::placed()];
-        let slot_only = |pair: u32| matching.pairs[pair as usize].basis == basis::VTABLE_SLOT;
-        let keys = |is_old: bool, members: &[u32]| {
-            let (side, pairs, deep) = if is_old {
-                (matching.old, &matching.old_pair, &deep[0])
-            } else {
-                (matching.new, &matching.new_pair, &deep[1])
-            };
-            let pair_of = |ordinal: u32| pairs[ordinal as usize];
-            let mut keys: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
-            for member in members {
-                if let Some((key, _)) = member_key(
-                    side,
-                    *member,
-                    &pair_of,
-                    &slot_only,
-                    &|_| false,
-                    use_names,
-                    map,
-                    is_old,
-                    deep,
-                    true,
-                ) {
-                    keys.entry(key).or_default().push(*member);
-                }
-            }
-            keys
-        };
-        let mut found: Vec<(u32, u32)> = Vec::new();
-        for (olds, news) in &groups {
-            if last {
-                if let ([o], [n]) = (olds.as_slice(), news.as_slice()) {
-                    found.push((*o, *n));
-                }
-                continue;
-            }
-            let new_keys = keys(false, news);
-            for (key, members) in keys(true, olds) {
-                if let ([o], Some([n])) =
-                    (members.as_slice(), new_keys.get(&key).map(Vec::as_slice))
-                {
-                    found.push((*o, *n));
-                }
-            }
-        }
-        if last && found.is_empty() {
-            break;
-        }
-        last = found.is_empty();
-        for (o, n) in found {
-            matching.accept(o, n, basis::STRUCTURE, MIN_SCORE as u16, source::BARE);
-        }
-        for (olds, news) in &mut groups {
-            olds.retain(|o| matching.old_pair[*o as usize].is_none());
-            news.retain(|n| matching.new_pair[*n as usize].is_none());
-        }
-        groups.retain(|(olds, news)| !olds.is_empty() && !news.is_empty());
-    }
-}
-
-/// What the matching decided, for [`add_late`].
-struct Decided<'d> {
-    extents: Option<&'d Extents<'d>>,
+/// How [`settle_changed`] classifies: the inputs of the last round.
+struct Judged<'d> {
     /// The pairs as they were before they were classified.
-    unclassified: Vec<Pair>,
-    slot_pairs: Vec<bool>,
-    dependent_pairs: Vec<bool>,
+    unclassified: &'d [Pair],
+    old_pair: &'d [Option<u32>],
+    new_pair: &'d [Option<u32>],
+    slot_pairs: &'d [bool],
+    dependent_pairs: &'d [bool],
     use_names: bool,
-    /// The data mapping that chose among rivals.
-    choosing: &'d DataMap,
-    /// The one the pairs were classified by.
     map: &'d DataMap,
+    groups: &'d (HashMap<u32, u64>, HashMap<u32, u64>),
 }
 
-/// Where one build alone has a symbol table, pair what the matching left
-/// tied (see [`pair_late`]). `matching` holds its pairs, classified, and
-/// nothing it decided changes but this: a pair that is changed becomes the
-/// same code, unproven, where all that differs is a reference that
-/// [`settle`] finds the same by the late pairs or by the extent a symbol
-/// gives (see [`source::SETTLED`]). A late pair that is changed is none: its
-/// functions stay tied.
-fn add_late(matching: &mut Matching<'_, '_>, outcome: &mut Outcome, decided: Decided<'_>) {
-    let Decided {
-        extents,
-        mut unclassified,
-        mut slot_pairs,
-        mut dependent_pairs,
-        use_names,
-        choosing,
-        map,
-    } = decided;
-    let (old, new) = (matching.old, matching.new);
-    let first = matching.pairs.len();
-    let tied = outcome.groups.clone();
-    let (old_pair, new_pair) = (matching.old_pair.clone(), matching.new_pair.clone());
-    pair_late(matching, tied.clone(), use_names, choosing);
-    pair_ifunc_stubs(matching);
-    for pair in &mut matching.pairs[first..] {
-        pair.sources |= source::BARE;
-    }
-    let decided = matching.pairs[..first].to_vec();
-    unclassified.extend_from_slice(&matching.pairs[first..]);
-    slot_pairs.resize(unclassified.len(), false);
-    dependent_pairs.resize(unclassified.len(), true);
-    let groups = group_keys(
-        old,
-        new,
-        &tied,
-        &old_pair,
-        &new_pair,
-        &slot_pairs,
-        &dependent_pairs,
+/// Where one build alone has a symbol table: a pair that is changed becomes
+/// the same code, unproven, where all that differs is references that
+/// [`settle`] finds the same by the extent a symbol gives (see
+/// [`source::SETTLED`]). No other pair changes for it.
+fn settle_changed(
+    old: &Side<'_>,
+    new: &Side<'_>,
+    extents: &Extents<'_>,
+    judged: &Judged<'_>,
+    decided: &mut [Pair],
+) {
+    let Judged {
+        unclassified,
+        old_pair,
+        new_pair,
+        slot_pairs,
+        dependent_pairs,
         use_names,
         map,
-    );
-    let deep = (DeepKeys::default(), DeepKeys::default());
-    // The pairs `todo` of `pairs` classified afresh, where those `unequal`
-    // marks are no pairs for what settles a reference.
-    let compare = |pairs: &mut Vec<Pair>, todo: &[usize], unequal: &[bool]| {
-        let known = |all: &[Option<u32>]| -> Vec<Option<u32>> {
-            let equal = |at: &u32| !unequal[*at as usize];
-            all.iter().map(|pair| pair.filter(equal)).collect()
-        };
-        let (known_old, known_new) = (known(&matching.old_pair), known(&matching.new_pair));
-        let late_deep = (DeepKeys::default(), DeepKeys::default());
-        let judge = |pair: &mut Pair| {
-            classify(
-                old,
-                new,
-                &old_pair,
-                &new_pair,
-                &slot_pairs,
-                &dependent_pairs,
-                use_names,
-                map,
-                (&deep.0, &deep.1),
-                (&groups.0, &groups.1),
-                Some(&Late {
-                    old_pair: &known_old,
-                    new_pair: &known_new,
-                    deep: (&late_deep.0, &late_deep.1),
-                    extents,
-                }),
-                pair,
-            );
-        };
-        for at in todo {
-            pairs[*at] = unclassified[*at];
-            judge(&mut pairs[*at]);
-        }
-        // Code entered in the middle, and parts, by every pair there is: a
-        // late one that is changed is a change to what runs it.
-        let parts = |old_part: u32, new_part: u32| {
-            let mut pair = Pair::unclassified(old_part, new_part);
-            judge(&mut pair);
-            pair
-        };
-        compare_parts(
-            old,
-            new,
-            &matching.old_pair,
-            &matching.new_pair,
-            &parts,
-            pairs,
-        );
-        // What was decided stays.
-        let mut stays = vec![true; first];
-        for at in todo.iter().filter(|at| **at < first) {
-            stays[*at] = false;
-        }
-        for at in (0..first).filter(|at| stays[*at]) {
-            pairs[at] = decided[at];
-        }
-    };
-    // Two late pairs may refer to each other: each is taken for the same
-    // code until one is found changed, and then none leads to it.
-    let late: Vec<usize> = (first..unclassified.len()).collect();
-    let mut unequal: Vec<bool> = decided
+        groups,
+    } = *judged;
+    let changed: Vec<bool> = decided
         .iter()
         .map(|pair| !(pair.identical || pair.same_code))
         .collect();
-    unequal.resize(unclassified.len(), false);
-    let mut pairs = matching.pairs.clone();
-    loop {
-        compare(&mut pairs, &late, &unequal);
-        let mut found = false;
-        for at in &late {
-            let pair = &pairs[*at];
-            if !(pair.identical || pair.same_code || unequal[*at]) {
-                unequal[*at] = true;
-                found = true;
-            }
-        }
-        if !found {
-            break;
-        }
+    let unchanged = |all: &[Option<u32>]| -> Vec<Option<u32>> {
+        all.iter()
+            .map(|pair| pair.filter(|at| !changed[*at as usize]))
+            .collect()
+    };
+    let one = OneSided {
+        old_pair: &unchanged(old_pair),
+        new_pair: &unchanged(new_pair),
+        deep: (&DeepKeys::default(), &DeepKeys::default()),
+        extents,
+    };
+    let deep = (DeepKeys::default(), DeepKeys::default());
+    let judge = |mut pair: Pair| {
+        classify(
+            old,
+            new,
+            old_pair,
+            new_pair,
+            slot_pairs,
+            dependent_pairs,
+            use_names,
+            map,
+            (&deep.0, &deep.1),
+            (&groups.0, &groups.1),
+            Some(&one),
+            &mut pair,
+        );
+        pair
+    };
+    let mut pairs = decided.to_vec();
+    for (at, _) in changed.iter().enumerate().filter(|(_, changed)| **changed) {
+        pairs[at] = judge(unclassified[at]);
     }
-    let late_pairs = pairs[first..].to_vec();
-    let changed: Vec<usize> = (0..first)
-        .filter(|at| !(decided[*at].identical || decided[*at].same_code))
-        .collect();
-    compare(&mut pairs, &changed, &unequal);
-    for at in changed {
-        if pairs[at].same_code {
-            pairs[at].sources |= source::SETTLED;
-            pairs[at].part = decided[at].part;
-        } else {
-            pairs[at] = decided[at];
-        }
-    }
-    // A late pair that is changed says nothing of two functions but that
-    // nothing tells them from their rivals: they stay tied.
-    pairs.truncate(first);
-    pairs.extend(
-        late_pairs
-            .into_iter()
-            .filter(|pair| pair.identical || pair.same_code),
-    );
-    let (mut paired_old, mut paired_new) = (vec![None; old.len()], vec![None; new.len()]);
-    for (at, pair) in pairs.iter().enumerate() {
-        paired_old[pair.old as usize] = Some(at);
-        paired_new[pair.new as usize] = Some(at);
-    }
-    for pair in &mut pairs[first..] {
-        pair.part = match (
-            old.part_of[pair.old as usize],
-            new.part_of[pair.new as usize],
-        ) {
-            (Some(old_owner), Some(new_owner)) => {
-                let owners = paired_old[old_owner as usize];
-                owners.is_some() && owners == paired_new[new_owner as usize]
-            }
-            _ => false,
-        };
-        // Nothing proves these two are each other's.
-        if pair.identical {
-            pair.identical = false;
-            pair.same_code = true;
-            pair.unproven |= unproven::DATA;
+    let parts = |old_part, new_part| judge(Pair::unclassified(old_part, new_part));
+    compare_parts(old, new, old_pair, new_pair, &parts, &mut pairs);
+    for (at, pair) in pairs.into_iter().enumerate() {
+        if changed[at] && pair.same_code {
+            decided[at] = Pair {
+                sources: pair.sources | source::SETTLED,
+                part: decided[at].part,
+                ..pair
+            };
         }
     }
-    // The rest of a group whose other side is used up has no candidate left.
-    outcome.groups.clear();
-    for (mut olds, mut news) in tied {
-        olds.retain(|o| paired_old[*o as usize].is_none());
-        news.retain(|n| paired_new[*n as usize].is_none());
-        match (olds.is_empty(), news.is_empty()) {
-            (false, false) => outcome.groups.push((olds, news)),
-            _ => {
-                outcome.removed.extend(olds);
-                outcome.added.extend(news);
-            }
-        }
-    }
-    outcome
-        .removed
-        .retain(|o| paired_old[*o as usize].is_none());
-    outcome.added.retain(|n| paired_new[*n as usize].is_none());
-    outcome.removed.sort_unstable();
-    outcome.added.sort_unstable();
-    matching.pairs = pairs;
 }
 
 /// Match the functions of two builds.
@@ -3934,7 +3690,6 @@ pub(crate) fn run(
                     &map,
                     true,
                     &old_deep,
-                    false,
                 ),
             ) != data(
                 new,
@@ -3949,7 +3704,6 @@ pub(crate) fn run(
                     &map,
                     false,
                     &new_deep,
-                    false,
                 ),
             )
         })
@@ -4070,7 +3824,6 @@ pub(crate) fn run(
                         &map,
                         is_old,
                         deep,
-                        false,
                     ) {
                         keys.entry(key).or_default().push(*member);
                     }
@@ -4139,7 +3892,6 @@ pub(crate) fn run(
     confirm_vtable_slots(&mut matching);
     // Classification.
     let mut pairs = std::mem::take(&mut matching.pairs);
-    let choosing = map;
     let map = DataMap::build(
         &old.resolver,
         &new.resolver,
@@ -4173,7 +3925,7 @@ pub(crate) fn run(
     // A check of the worklist: with this set, every round classifies every
     // pair, which must give the same rows (see `referring_pairs`).
     let reclassify_all = std::env::var_os(RECLASSIFY_ALL).is_some();
-    loop {
+    let groups = loop {
         let (old_deep, new_deep) = (DeepKeys::default(), DeepKeys::default());
         let groups = group_keys(
             old,
@@ -4246,7 +3998,7 @@ pub(crate) fn run(
             .map(|(pair, marked)| *marked || rests_on_callers(pair))
             .collect();
         if marked == dependent_pairs {
-            break;
+            break groups;
         }
         let newly: Vec<usize> = (0..marked.len())
             .filter(|at| marked[*at] && !dependent_pairs[*at])
@@ -4260,7 +4012,7 @@ pub(crate) fn run(
             (&matching.old_pair, &matching.new_pair),
         ));
         previous_groups = Some(groups);
-    }
+    };
     // A part pair whose owners are paired with each other is folded into
     // the owner pair, which compare_parts marked if the part differs.
     let parts: Vec<bool> = pairs
@@ -4286,22 +4038,18 @@ pub(crate) fn run(
             pair.similarity = pair.similarity.min(999);
         }
     }
-    if one_sided(old.features, new.features) {
-        matching.pairs = pairs;
-        add_late(
-            &mut matching,
-            &mut outcome,
-            Decided {
-                extents,
-                unclassified,
-                slot_pairs,
-                dependent_pairs,
-                use_names,
-                choosing: &choosing,
-                map: &map,
-            },
-        );
-        pairs = matching.pairs;
+    if let Some(extents) = extents {
+        let judged = Judged {
+            unclassified: &unclassified,
+            old_pair: &matching.old_pair,
+            new_pair: &matching.new_pair,
+            slot_pairs: &slot_pairs,
+            dependent_pairs: &dependent_pairs,
+            use_names,
+            map: &map,
+            groups: &groups,
+        };
+        settle_changed(old, new, extents, &judged, &mut pairs);
     }
     pairs.sort_unstable_by_key(|pair| pair.old);
     outcome.pairs = pairs;
@@ -4653,20 +4401,18 @@ fn compare_parts(
     }
 }
 
-/// The late pairs too (see [`source::BARE`]), for what differs without them.
-struct Late<'l> {
-    /// Per function: its pair if that is the same code or identical, late
-    /// ones included.
+/// What one symbol table on one side shows, for what differs without it.
+struct OneSided<'l> {
+    /// Per function: its pair if that is the same code or identical.
     old_pair: &'l [Option<u32>],
     new_pair: &'l [Option<u32>],
     deep: (&'l DeepKeys, &'l DeepKeys),
-    /// What the images hold.
-    extents: Option<&'l Extents<'l>>,
+    extents: &'l Extents<'l>,
 }
 
-/// What a pair's own code and references say of it. With `late`, a
+/// What a pair's own code and references say of it. With `one`, a
 /// reference that differs, and that not both builds prove, may still be
-/// equal by the late pairs, unproven (see [`settle`]).
+/// equal, unproven, by the object it names (see [`settle`]).
 #[allow(clippy::too_many_arguments)]
 fn classify(
     old: &Side<'_>,
@@ -4679,7 +4425,7 @@ fn classify(
     map: &DataMap,
     deep: (&DeepKeys, &DeepKeys),
     groups: (&HashMap<u32, u64>, &HashMap<u32, u64>),
-    late: Option<&Late<'_>>,
+    one: Option<&OneSided<'_>>,
     pair: &mut Pair,
 ) {
     let old_group = |ordinal: u32| groups.0.get(&ordinal).copied();
@@ -4708,20 +4454,17 @@ fn classify(
         return;
     }
     let mut old_keys = old.keys(
-        pair.old, &old_of, &slot_only, &old_group, &dependent, use_names, map, true, deep.0, false,
+        pair.old, &old_of, &slot_only, &old_group, &dependent, use_names, map, true, deep.0,
     );
     let mut new_keys = new.keys(
-        pair.new, &new_of, &slot_only, &new_group, &dependent, use_names, map, false, deep.1, false,
+        pair.new, &new_of, &slot_only, &new_group, &dependent, use_names, map, false, deep.1,
     );
-    let mut sure = true;
-    match late {
-        None => {
-            settle(&mut old_keys, &mut new_keys, None);
-        }
-        Some(late) => {
+    match one {
+        None => settle(&mut old_keys, &mut new_keys, None),
+        Some(one) => {
             let (decided_old, decided_new) = (old_of, new_of);
-            let old_of = |ordinal: u32| late.old_pair[ordinal as usize];
-            let new_of = |ordinal: u32| late.new_pair[ordinal as usize];
+            let old_of = |ordinal: u32| one.old_pair[ordinal as usize];
+            let new_of = |ordinal: u32| one.new_pair[ordinal as usize];
             old.keyed(
                 &old_of,
                 &slot_only,
@@ -4730,8 +4473,7 @@ fn classify(
                 use_names,
                 map,
                 true,
-                late.deep.0,
-                false,
+                one.deep.0,
                 Some(&decided_old),
                 |old_context| {
                     new.keyed(
@@ -4742,16 +4484,15 @@ fn classify(
                         use_names,
                         map,
                         false,
-                        late.deep.1,
-                        false,
+                        one.deep.1,
                         Some(&decided_new),
                         |new_context| {
                             let references = [
                                 old.features.references_of(of),
                                 new.features.references_of(nf),
                             ];
-                            let one = OneTable {
-                                by_late: &|| {
+                            let table = OneTable {
+                                unchanged: &|| {
                                     [
                                         reference_keys(
                                             old.identities(pair.old),
@@ -4767,28 +4508,25 @@ fn classify(
                                 },
                                 object: &|at| {
                                     same_object(
-                                        late.extents?,
+                                        one.extents,
                                         [old_context, new_context],
                                         references.map(|references| &references[at]),
                                     )
                                 },
                                 differs: &|at| {
-                                    late.extents.is_some_and(|extents| {
-                                        objects_differ(
-                                            extents,
-                                            [old_context, new_context],
-                                            references.map(|references| &references[at]),
-                                        )
-                                    })
+                                    objects_differ(
+                                        one.extents,
+                                        [old_context, new_context],
+                                        references.map(|references| &references[at]),
+                                    )
                                 },
                                 only: &|at| {
                                     let [old, new] =
                                         references.map(|references| references[at].target);
-                                    late.extents.is_some_and(|extents| extents.only(old, new))
+                                    one.extents.only(old, new)
                                 },
-                                late: decided_old(pair.old).is_none(),
                             };
-                            sure = settle(&mut old_keys, &mut new_keys, Some(&one));
+                            settle(&mut old_keys, &mut new_keys, Some(&table));
                         },
                     );
                 },
@@ -4904,10 +4642,6 @@ fn classify(
     }
     if old.constants[pair.old as usize] != new.constants[pair.new as usize] {
         changes |= change::CONSTANTS;
-    }
-    // Two left tied that may be rivals of each other's stay so.
-    if !sure && late.is_some() && old_of(pair.old).is_none() {
-        changes |= change::DATA;
     }
     pair.identical = left == right && changes & !change::SIZE == 0;
     pair.assumes = 0;
@@ -5032,10 +4766,12 @@ mod tests {
         // One build proves the first reference and the other does not.
         let old = [(READ_ONLY_VALUE, 1), (placed, 7)];
         let new = [(open, 2), (placed, 7)];
+        // The two holding the same is `object`; `unchanged` keys the second
+        // reference where a changed pair names nothing.
         let settled = |old: &[(u8, u64)],
                        new: &[(u8, u64)],
-                       late: [(u8, u64); 2],
                        object: Option<(u8, u64)>,
+                       unchanged: [u64; 2],
                        differs: Option<usize>,
                        only: bool| {
             let (mut left, mut right) = (old.to_vec(), new.to_vec());
@@ -5043,50 +4779,40 @@ mod tests {
                 &mut left,
                 &mut right,
                 Some(&OneTable {
-                    by_late: &|| {
+                    unchanged: &|| {
                         let mut keys = [old.to_vec(), new.to_vec()];
-                        keys[0][0] = late[0];
-                        keys[1][0] = late[1];
+                        for (keys, key) in keys.iter_mut().zip(unchanged) {
+                            if let Some(second) = keys.get_mut(1) {
+                                second.1 = key;
+                            }
+                        }
                         keys
                     },
-                    object: &|_| object,
+                    object: &|at| object.filter(|_| at == 0),
                     differs: &|at| differs == Some(at),
                     only: &|_| only,
-                    late: false,
                 }),
             );
             assert_eq!(right == new, left == old);
             left == right
         };
-        let as_is = [old[0], new[0]];
         // Nothing explains the difference: it stays.
-        assert!(!settled(&old, &new, as_is, None, None, true));
-        // Equal objects, or one late pair on both sides, do.
+        assert!(!settled(&old, &new, None, [7, 7], None, true));
+        // Equal objects do.
         let equal = Some((open, 3));
-        assert!(settled(&old, &new, as_is, equal, None, true));
-        assert!(settled(
-            &old,
-            &new,
-            [(1 | UNPROVEN, 4); 2],
-            None,
-            None,
-            true
-        ));
-        // Two different late pairs do not, nor one that a side alone leads to.
-        let two = [(1 | UNPROVEN, 4), (1 | UNPROVEN, 5)];
-        assert!(!settled(&old, &new, two, None, None, true));
-        let one = [(1 | UNPROVEN, 2), new[0]];
-        assert!(!settled(&old, &new, one, None, None, true));
-        // An object the other reference names differs, though its key does not.
-        assert!(!settled(&old, &new, as_is, equal, Some(1), true));
+        assert!(settled(&old, &new, equal, [7, 7], None, true));
+        // The other reference names a changed pair.
+        assert!(!settled(&old, &new, equal, [8, 9], None, true));
+        // The object it names differs, though its key does not.
+        assert!(!settled(&old, &new, equal, [7, 7], Some(1), true));
         // A variable the mapping does not place: only one of a kind.
         let unplaced = (UNPLACED | UNPROVEN, 9);
         let (old, new) = ([old[0], unplaced], [new[0], unplaced]);
-        assert!(!settled(&old, &new, as_is, equal, None, false));
-        assert!(settled(&old, &new, as_is, equal, None, true));
+        assert!(!settled(&old, &new, equal, [9, 9], None, false));
+        assert!(settled(&old, &new, equal, [9, 9], None, true));
         // Both builds prove what each names: a change, whatever explains it.
         let (old, new) = ([(READ_ONLY_VALUE, 1)], [(READ_ONLY_VALUE, 2)]);
-        assert!(!settled(&old, &new, [old[0], new[0]], equal, None, true));
+        assert!(!settled(&old, &new, equal, [0, 0], None, true));
     }
 
     #[test]

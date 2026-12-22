@@ -4822,17 +4822,14 @@ impl Image {
     /// may gather a section of any name and bound it with symbols of its
     /// own. Left out too are symbols in a section a `__start_` or `__stop_`
     /// symbol points into.
-    ///
-    /// With `kept`, only those the dynamic symbol table gives, which stays
-    /// when the image is stripped.
-    pub(crate) fn data_objects(&self, limit: usize, kept: bool) -> Vec<(u64, u64)> {
-        let mut objects = self.read_data_objects(limit, kept).unwrap_or_default();
+    pub(crate) fn data_objects(&self, limit: usize) -> Vec<(u64, u64)> {
+        let mut objects = self.read_data_objects(limit).unwrap_or_default();
         objects.sort_unstable();
         objects.dedup();
         objects
     }
 
-    fn read_data_objects(&self, limit: usize, kept: bool) -> Result<Vec<(u64, u64)>> {
+    fn read_data_objects(&self, limit: usize) -> Result<Vec<(u64, u64)>> {
         use object::{Object, ObjectSection, ObjectSymbol, ObjectSymbolTable};
         let mut objects = Vec::new();
         if self.info.format != "elf" {
@@ -4845,10 +4842,7 @@ impl Image {
         let cache = object::read::ReadCache::new(file.try_clone()?);
         let bounded = BoundedObjectRead::new(&cache, None);
         if let object::File::Elf64(image) = object::File::parse(&bounded)? {
-            let tables = [
-                image.symbol_table().filter(|_| !kept),
-                image.dynamic_symbol_table(),
-            ];
+            let tables = [image.symbol_table(), image.dynamic_symbol_table()];
             let sections: Vec<(object::SectionIndex, u64, u64, bool)> = image
                 .sections()
                 .filter(|section| section.address() != 0)
@@ -4913,36 +4907,25 @@ impl Image {
         Ok(objects)
     }
 
-    /// For an ELF image with a symbol table that stripping removes
-    /// (`.symtab`), the addresses whose names stay without it: those the
-    /// dynamic symbol table gives. `None` for an image without such a table
-    /// (a stripped one), where it cannot be read, and for other formats: a
-    /// PE image's COFF symbols name no place here, stripped or not.
-    pub(crate) fn names_kept_when_stripped(
-        &self,
-        limit: usize,
-    ) -> Option<std::collections::HashSet<u64>> {
+    /// Whether an ELF image has a symbol table that stripping removes
+    /// (`.symtab`) and that names anything. Not where it cannot be read, nor
+    /// for other formats: a PE image's COFF symbols name no place here.
+    pub(crate) fn has_symbol_table(&self) -> bool {
         use object::{Object, ObjectSymbol, ObjectSymbolTable, SymbolKind};
-        let file = self.file.lock().ok()?;
-        let cache = object::read::ReadCache::new(file.try_clone().ok()?);
-        let bounded = BoundedObjectRead::new(&cache, None);
-        let object::File::Elf64(image) = object::File::parse(&bounded).ok()? else {
-            return None;
+        let named = || {
+            let file = self.file.lock().ok()?;
+            let cache = object::read::ReadCache::new(file.try_clone().ok()?);
+            let bounded = BoundedObjectRead::new(&cache, None);
+            let object::File::Elf64(image) = object::File::parse(&bounded).ok()? else {
+                return None;
+            };
+            image.symbol_table()?.symbols().find_map(|symbol| {
+                (!matches!(symbol.kind(), SymbolKind::File | SymbolKind::Section)
+                    && symbol.name().is_ok_and(|name| !name.is_empty()))
+                .then_some(())
+            })
         };
-        image.symbol_table()?.symbols().find(|symbol| {
-            !matches!(symbol.kind(), SymbolKind::File | SymbolKind::Section)
-                && symbol.name().is_ok_and(|name| !name.is_empty())
-        })?;
-        Some(
-            image
-                .dynamic_symbol_table()
-                .into_iter()
-                .flat_map(|table| table.symbols())
-                .filter(|symbol| !symbol.is_undefined() && symbol.address() != 0)
-                .take(limit)
-                .map(|symbol| symbol.address())
-                .collect(),
-        )
+        named().is_some()
     }
 
     /// Where objects the image's own tables describe start and end in its
@@ -4952,18 +4935,15 @@ impl Image {
     /// names, and the start of each unwind record the x64 exception table
     /// names; for an ELF image, the bounds of each
     /// defined data symbol with a size. Data lies between such points;
-    /// none of it runs across one. At most `limit` points. `kept` as for
-    /// [`Self::data_objects`].
-    pub(crate) fn data_object_bounds(&self, limit: usize, kept: bool) -> Vec<u64> {
-        let mut bounds = self
-            .read_data_object_bounds(limit, kept)
-            .unwrap_or_default();
+    /// none of it runs across one. At most `limit` points.
+    pub(crate) fn data_object_bounds(&self, limit: usize) -> Vec<u64> {
+        let mut bounds = self.read_data_object_bounds(limit).unwrap_or_default();
         bounds.sort_unstable();
         bounds.dedup();
         bounds
     }
 
-    fn read_data_object_bounds(&self, limit: usize, kept: bool) -> Result<Vec<u64>> {
+    fn read_data_object_bounds(&self, limit: usize) -> Result<Vec<u64>> {
         use object::{ObjectSymbol, ObjectSymbolTable};
         let mut bounds = Vec::new();
         if !matches!(self.info.format.as_str(), "pe" | "elf") {
@@ -5031,10 +5011,7 @@ impl Image {
                 }
             }
             object::File::Elf64(image) => {
-                for table in [
-                    image.symbol_table().filter(|_| !kept),
-                    image.dynamic_symbol_table(),
-                ] {
+                for table in [image.symbol_table(), image.dynamic_symbol_table()] {
                     let Some(symbols) = table else { continue };
                     for symbol in symbols.symbols() {
                         if bounds.len() >= limit {

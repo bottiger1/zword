@@ -456,6 +456,35 @@ mod tests {
     }
 
     #[test]
+    fn what_a_pair_rests_on_round_trips_beside_what_it_assumes() {
+        // The two share a byte of the stored row.
+        use crate::bindiff::matcher::{ASSUMED, TERMINATED, source};
+        let scratch = Scratch::new("diff-result-sources");
+        let header = header(6);
+        let id = diff_id(&header.old, &header.new, header.use_names);
+        let rows = [
+            (source::SETTLED, 0),
+            (source::SETTLED, ASSUMED),
+            (source::SLOT, TERMINATED),
+            (0, ASSUMED | TERMINATED),
+        ];
+        let pairs: Vec<Pair> = (0..)
+            .zip(rows)
+            .map(|(at, (sources, assumes))| Pair {
+                sources,
+                assumes,
+                ..pair(at, at, 1000)
+            })
+            .collect();
+        let outcome = Outcome {
+            pairs: pairs.clone(),
+            ..Outcome::default()
+        };
+        write(&scratch.work, &id, header, outcome).unwrap();
+        assert_eq!(load(&scratch.work, &id).unwrap().unwrap().pairs, pairs);
+    }
+
+    #[test]
     fn a_diff_of_another_build_is_not_loaded() {
         let scratch = Scratch::new("other-build-diff-result");
         let root = &scratch.work;

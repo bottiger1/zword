@@ -711,22 +711,10 @@ for e in base edit; do
   x86_64-w64-mingw32-gcc -O2 -fno-toplevel-reorder -shared -nostdlib -g0 -Wl,--no-insert-timestamp,-e,0 $def -o bare_table_$e.dll bare_table.c
   for x in so dll; do strip -o bare_table_${e}_s.$x bare_table_$e.$x; done
 done
-# bare_twins.c: two functions of one code over two tables, and their callers.
-for e in base edit; do
-  def=; [ $e = edit ] && def=-DEDIT
-  gcc -O2 -fPIC -shared -nostdlib -g0 -fvisibility=hidden -Wl,--build-id=none $def -o bare_twins_$e.so bare_twins.c
-done
-# bare_left.c, bare_banks.c, bare_slots.cc, bare_doubt.c: what a pairing of twins, or a
-# place, that rests on tables read without a symbol table passes on.
-for e in base edit; do
-  def=; [ $e = edit ] && def=-DEDIT
-  gcc -O2 -fPIC -shared -nostdlib -g0 -fvisibility=hidden -Wl,--build-id=none $def -o bare_left_$e.so bare_left.c
-  gcc -O2 -fPIC -shared -nostdlib -g0 -fno-toplevel-reorder -Wl,--build-id=none $def -o bare_banks_$e.so bare_banks.c
-  g++ -O2 -fPIC -shared -nostdlib -g0 -fvisibility=hidden -Wl,--build-id=none,-z,undefs $def -o bare_slots_$e.so bare_slots.cc
-  gcc -O2 -fPIC -shared -nostdlib -g0 -fvisibility=hidden -fno-toplevel-reorder -Wl,--build-id=none $def -o bare_doubt_$e.so bare_doubt.c
-done
-# bare_move.c and bare_move_other.c: functions that move to another variable beside twins paired without a symbol table.
+# bare_move.c and bare_move_other.c: functions that move to another variable of the same value.
 for e in base edit; do
   def=; [ $e = edit ] && def=-DEDIT
   gcc -O2 -fPIC -shared -nostdlib -g0 -Wl,--build-id=none $def -o bare_move_$e.so bare_move.c bare_move_other.c
 done
+# bare_names.c: a table of pointers to text, of which a build without a symbol table shows less.
+gcc -O2 -fPIC -shared -nostdlib -g0 -Wl,--build-id=none -o bare_names.so bare_names.c

@@ -262,7 +262,6 @@ fn keyed<R>(
     slot_only: &dyn Fn(u32) -> bool,
     dependent: &dyn Fn(u32) -> bool,
     known: &dyn Fn(u32) -> bool,
-    decided: &dyn Fn(u32) -> bool,
     run: impl FnOnce(&[Identity], &KeyContext<'_, '_>) -> R,
 ) -> R {
     let identities: Vec<Identity> = decoded
@@ -276,7 +275,7 @@ fn keyed<R>(
             .flatten()
     };
     let pair_of = |ordinal| pairs.of(is_new, ordinal).filter(|pair| known(*pair));
-    let within = |ordinal| pairs.of(is_new, ordinal).filter(|pair| decided(*pair));
+    let within = |ordinal| pairs.of(is_new, ordinal);
     let context = KeyContext {
         resolver,
         pair_of: &pair_of,
@@ -290,7 +289,6 @@ fn keyed<R>(
         // the classification found every member the same.
         group_key: &|_| None,
         dependent,
-        bare: false,
         within: Some(&within),
     };
     run(&identities, &context)
@@ -626,8 +624,6 @@ pub(crate) fn code(
             .enumerate()
             // As in the matcher: a slot pairing casts no vote on data.
             .filter(|(_, pair)| pair.basis != super::matcher::basis::VTABLE_SLOT)
-            // Nor does a late one.
-            .filter(|(_, pair)| pair.sources & source::BARE == 0)
             .map(|(at, pair)| (at as u32, pair.old, pair.new, pair.basis)),
         use_names,
     );
@@ -643,10 +639,6 @@ pub(crate) fn code(
             .get(pair as usize)
             .is_some_and(super::matcher::rests_on_callers)
     };
-    let late = |pair: u32| {
-        let pair = diff.pairs.get(pair as usize);
-        pair.filter(|pair| pair.sources & source::BARE != 0)
-    };
     // The references of both bodies, where `known` says which pairs count.
     let old_keyed = |known: &dyn Fn(u32) -> bool,
                      run: &mut dyn FnMut(&[Identity], &KeyContext<'_, '_>)| {
@@ -661,7 +653,6 @@ pub(crate) fn code(
             &slot_only,
             &dependent,
             known,
-            &|pair| late(pair).is_none(),
             run,
         );
     };
@@ -678,25 +669,23 @@ pub(crate) fn code(
             &slot_only,
             &dependent,
             known,
-            &|pair| late(pair).is_none(),
             run,
         );
     };
     let (mut old_keys, mut new_keys) = (Vec::new(), Vec::new());
-    let not_late = |pair: u32| late(pair).is_none();
-    old_keyed(&not_late, &mut |identities, context| {
+    old_keyed(&|_| true, &mut |identities, context| {
         old_keys = reference_keys(identities, &old_decoded.references, context);
     });
-    new_keyed(&not_late, &mut |identities, context| {
+    new_keyed(&|_| true, &mut |identities, context| {
         new_keys = reference_keys(identities, &new_decoded.references, context);
     });
-    // As in the matcher: what one symbol table alone keeps apart, for a late
-    // pair and for one found the same without it. No other compares so.
+    // As in the matcher: what one symbol table alone keeps apart, for a pair
+    // settled by what it shows. No other compares so.
     let own = pairs
         .of(false, old.ordinal)
         .and_then(|pair| diff.pairs.get(pair as usize))
         .map_or(0, |pair| pair.sources);
-    if own & (source::BARE | source::SETTLED) != 0 {
+    if own & source::SETTLED != 0 {
         // A pair settled so is to the others the changed one it was.
         let known = |pair: u32| {
             diff.pairs.get(pair as usize).is_some_and(|pair| {
@@ -711,7 +700,7 @@ pub(crate) fn code(
         old_keyed(&known, &mut |old_identities, old_context| {
             new_keyed(&known, &mut |new_identities, new_context| {
                 let one = OneTable {
-                    by_late: &|| {
+                    unchanged: &|| {
                         [
                             reference_keys(old_identities, references[0], old_context),
                             reference_keys(new_identities, references[1], new_context),
@@ -735,7 +724,6 @@ pub(crate) fn code(
                         let [old, new] = references.map(|references| references[at].target);
                         extents.only(old, new)
                     },
-                    late: false,
                 };
                 settle(&mut old_keys, &mut new_keys, Some(&one));
             });

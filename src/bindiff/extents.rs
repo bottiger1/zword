@@ -40,7 +40,7 @@ impl<'i> Objects<'i> {
     pub fn new(image: &'i Image) -> Self {
         Self {
             image,
-            sized: image.data_objects(MAX_RELATIVE_RELOCATIONS, false),
+            sized: image.data_objects(MAX_RELATIVE_RELOCATIONS),
             read_only: ReadOnly::new(image),
             sections: image.section_ranges(),
             patched: image.elf_patched_fields(MAX_RELATIVE_RELOCATIONS),

@@ -1826,6 +1826,38 @@ fn a_symbol_table_on_one_side_alone_changes_no_table() {
                     "{ext} {old} {new} {function}"
                 );
             }
+            // bt_index is the same by the size of the table's symbol alone (it
+            // reads no text), and the pair view lists bt_tab as unproven on
+            // both sides, not as a change.
+            if ext == "so" {
+                let (old, new) = (
+                    fixture(&format!("bare_table_{old}.{ext}")),
+                    fixture(&format!("bare_table_{new}.{ext}")),
+                );
+                let answer = zword(&store, &["diff", &old, &new, "--view", "same_code"]);
+                let assumes = answer["rows"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|row| row["old"]["name"] == "bt_index")
+                    .map(|row| &row["assumes"]);
+                assert_eq!(
+                    assumes,
+                    Some(&serde_json::json!([
+                        "objects are read within their symbol size"
+                    ])),
+                    "{answer}"
+                );
+                let pair = ["--view", "pair", "--function", "bt_index"];
+                let view = zword(&store, &[&["diff", &old, &new], &pair[..]].concat());
+                let code = &view["code"];
+                for side in ["added", "removed"] {
+                    assert_eq!(code["constants"][side]["total"], 0, "{old} {new}: {code}");
+                }
+                for side in ["old", "new"] {
+                    assert_eq!(code["unproven"][side]["total"], 1, "{old} {new}: {code}");
+                }
+            }
         }
         for (old, new) in [
             ("base", "edit_s"),
@@ -1853,6 +1885,36 @@ fn a_symbol_table_on_one_side_alone_changes_no_table() {
                 "{ext} {old} {new} bt_same"
             );
         }
+    }
+}
+
+#[test]
+fn a_table_of_text_compared_whole_names_what_it_assumes() {
+    // bn_at reads any of eight names. A stripped build shows less of the
+    // table; the other build's symbol gives all of it, and its entries are the
+    // same as text, each read up to its terminator.
+    let scratch = Scratch::new("bindiff-data-bare-names");
+    let store = scratch.0.join("store");
+    let (full, bare) = (
+        fixture("bare_names.so"),
+        stripped(&scratch, "bare_names.so"),
+    );
+    for (old, new) in [(&full, &bare), (&bare, &full)] {
+        let answer = zword(&store, &["diff", old, new, "--view", "same_code"]);
+        let row = answer["rows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|row| row["old"]["name"] == "bn_at")
+            .unwrap_or_else(|| panic!("{answer}"));
+        assert_eq!(
+            row["assumes"],
+            serde_json::json!([
+                "objects are read within their symbol size",
+                "text is read up to its terminator"
+            ]),
+            "{answer}"
+        );
     }
 }
 
@@ -1918,110 +1980,6 @@ fn a_table_that_begins_as_text_is_compared_whole_beside_one_that_is_equal() {
     ] {
         let changed = rows_by_name(&store, old, new, "changed");
         assert!(changed.contains_key("tt_c"), "{old} {new}: {changed:?}");
-    }
-}
-
-#[test]
-fn twins_paired_without_one_symbol_table_prove_no_call() {
-    // `edit` makes ca and cb each call the other of fa and fb, whose tables
-    // differ where only a symbol table says they reach. A pairing of the
-    // two may be the callers' choice: it proves no call the same, and the
-    // edited calls are not shown as the same.
-    let scratch = Scratch::new("bindiff-data-bare-twins");
-    let store = scratch.0.join("store");
-    let (base, edit) = (fixture("bare_twins_base.so"), fixture("bare_twins_edit.so"));
-    let (base_s, edit_s) = (
-        stripped(&scratch, "bare_twins_base.so"),
-        stripped(&scratch, "bare_twins_edit.so"),
-    );
-    for (old, new) in [(&base, &base_s), (&base_s, &base)] {
-        let same = rows_by_name(&store, old, new, "same_code");
-        for caller in ["ca", "cb"] {
-            assert!(same.contains_key(caller), "{old} {new}: {same:?}");
-        }
-    }
-    for (old, new) in [(&base, &edit_s), (&base_s, &edit)] {
-        let changed = rows_by_name(&store, old, new, "changed");
-        for caller in ["ca", "cb"] {
-            assert!(changed.contains_key(caller), "{old} {new}: {changed:?}");
-        }
-    }
-}
-
-#[test]
-fn what_rests_on_tables_read_without_one_symbol_table_proves_nothing_on() {
-    // One build of each pair is stripped, either way round. By the source:
-    // in bare_left each caller calls another function, over another table,
-    // one of them the function left over once two others of its code pair;
-    // in bare_banks bb_bump counts in another variable, between tables that
-    // differ past what a stripped build shows of them; in bare_slots each
-    // caller calls the other of two virtual functions that also changed
-    // places in their table; in bare_doubt bd_bump counts in the variable
-    // beside one that twins of unproven pairing go on reading, and that
-    // counter's own function moved with it. None of these is the same, and
-    // the functions that refer to nothing that changed are.
-    for (stem, moved, same) in [
-        (
-            "bare_left",
-            &["bl_c0", "bl_c1"][..],
-            &["bl_r1", "bl_r2"][..],
-        ),
-        (
-            "bare_banks",
-            &[
-                "bb_bump",
-                "bb_four",
-                "bb_five",
-                "bb_look1",
-                "bb_look2",
-                "bb_look3",
-                "bb_look4",
-                "bb_report",
-            ],
-            &["bb_same"],
-        ),
-        ("bare_slots", &["bs_c0", "bs_c1", "bs_make"], &["bs_c2"]),
-        (
-            "bare_doubt",
-            &["bd_bump", "bd_inc", "bd_tail", "bd_k1", "bd_k2", "bd_j1"],
-            &["bd_same", "bd_q3", "bd_sum"],
-        ),
-    ] {
-        let scratch = Scratch::new(&format!("bindiff-data-{stem}"));
-        let store = scratch.0.join("store");
-        let names = [format!("{stem}_base.so"), format!("{stem}_edit.so")];
-        let [base, edit] = names.each_ref().map(|name| fixture(name));
-        let [base_s, edit_s] = names.each_ref().map(|name| stripped(&scratch, name));
-        for (old, new) in [
-            (&base, &edit_s),
-            (&base_s, &edit),
-            (&edit, &base_s),
-            (&edit_s, &base),
-        ] {
-            let answer = zword(
-                &store,
-                &["diff", old, new, "--view", "identical", "--no-names"],
-            );
-            let identical: Vec<&str> = answer["rows"]
-                .as_array()
-                .unwrap_or_else(|| panic!("{answer}"))
-                .iter()
-                .flat_map(|row| [&row["old"]["name"], &row["new"]["name"]])
-                .filter_map(Value::as_str)
-                .collect();
-            for function in moved {
-                assert!(
-                    !identical.contains(function),
-                    "{old} {new} {function}: {identical:?}"
-                );
-            }
-            for function in same {
-                assert!(
-                    identical.contains(function),
-                    "{old} {new} {function}: {identical:?}"
-                );
-            }
-        }
     }
 }
 
@@ -5368,7 +5326,7 @@ fn a_checked_goto_bounds_no_other_reader_of_the_sources_offsets() {
 }
 
 #[test]
-fn a_function_that_moves_to_another_variable_is_changed_beside_twins_paired_late() {
+fn a_function_that_moves_to_another_variable_is_changed_whichever_build_is_stripped() {
     // `edit` moves bv_w0, bv_w6 and the twin bv_f1 from one counter to
     // another of the same value, which other functions of both builds pin.
     // Both images show it, so stripping one of them hides none of it, nor
