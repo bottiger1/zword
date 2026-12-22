@@ -1494,8 +1494,55 @@ fn a_register_may_be_taken_unless_every_way_out_is_read() {
     assert!(!taken(&ends, &[]));
 }
 
+/// What a call that may leave a register alone comes before keeps the
+/// register from being unread, and proves no use of it.
+#[test]
+fn a_read_after_a_call_counts_unless_the_call_destroys_the_register() {
+    let answer = |late: LateUses, destroys: fn(u64, u8) -> bool| {
+        let mut late = Some(Arc::new(late));
+        let uses = resolve_argument_uses(
+            1,
+            |address| match address {
+                1 => Some(BodyReads {
+                    uses: Some(RegisterUses {
+                        late: late.take().unwrap(),
+                        ..RegisterUses::default()
+                    }),
+                    ..BodyReads::default()
+                }),
+                // Reads its first.
+                2 => Some(BodyReads {
+                    uses: Some(RegisterUses {
+                        used: 1,
+                        read: 1,
+                        ..RegisterUses::default()
+                    }),
+                    ..BodyReads::default()
+                }),
+                _ => None,
+            },
+            destroys,
+        );
+        (uses.unread & 0xf, uses.used & 0xf)
+    };
+    // The fourth (R9 or RCX, whatever number 9 is) is read after a call of
+    // function 7, the third handed on to function 2 after one of 7 and 8.
+    let late = || LateUses {
+        conditions: vec![(7, 9), (7, 8), (8, 8)],
+        facts: vec![
+            (0b1000, Late::Used, 0b001),
+            (0b0100, Late::Passed(2, 0b0001), 0b110),
+            // Function 2 does not use its second.
+            (0b0010, Late::Passed(2, 0b0010), 0),
+        ],
+    };
+    assert_eq!(answer(late(), |_, _| false), (0b0011, 0));
+    assert_eq!(answer(late(), |callee, _| callee == 8), (0b0111, 0));
+    assert_eq!(answer(late(), |callee, _| callee == 7), (0b1111, 0));
+}
+
 /// A body's address, and what it uses and passes on.
-type Uses = (u64, u32, &'static [(u64, u32, u32)]);
+type Uses = (u64, u32, &'static [(u64, u32, u32, bool)]);
 
 fn uses_of(bodies: &'static [Uses]) -> impl FnMut(u64) -> Option<BodyReads> {
     move |address| {
@@ -1503,7 +1550,9 @@ fn uses_of(bodies: &'static [Uses]) -> impl FnMut(u64) -> Option<BodyReads> {
         Some(BodyReads {
             uses: Some(RegisterUses {
                 used,
+                read: used,
                 passed: passed.to_vec(),
+                ..RegisterUses::default()
             }),
             ..BodyReads::default()
         })
@@ -1513,27 +1562,31 @@ fn uses_of(bodies: &'static [Uses]) -> impl FnMut(u64) -> Option<BodyReads> {
 #[test]
 fn a_register_is_unread_only_where_every_function_it_reaches_leaves_it() {
     let answer = |bodies| {
-        let uses = resolve_argument_uses(1, uses_of(bodies));
+        let uses = resolve_argument_uses(1, uses_of(bodies), |_, _| false);
         (uses.unread & 0xf, uses.used & 0xf)
     };
     // Function 1 uses its first and hands its third on as 2's second.
     assert_eq!(
-        answer(&[(1, 0b0001, &[(2, 0b0100, 0b0010)]), (2, 0b0001, &[])]),
+        answer(&[(1, 0b0001, &[(2, 0b0100, 0b0010, false)]), (2, 0b0001, &[])]),
         (0b1110, 0b0001)
     );
     assert_eq!(
-        answer(&[(1, 0b0001, &[(2, 0b0100, 0b0010)]), (2, 0b0010, &[])]),
+        answer(&[(1, 0b0001, &[(2, 0b0100, 0b0010, false)]), (2, 0b0010, &[])]),
         (0b1010, 0b0101)
     );
     // Function 2 has no body: neither.
     assert_eq!(
-        answer(&[(1, 0b0001, &[(2, 0b0100, 0b0010)])]),
+        answer(&[(1, 0b0001, &[(2, 0b0100, 0b0010, false)])]),
         (0b1010, 0b0001)
     );
     // Recursion: in its own place a register says nothing new, in another
     // it is not followed.
     assert_eq!(
-        answer(&[(1, 0b0001, &[(1, 0b0010, 0b0010), (1, 0b1000, 0b0100)])]),
+        answer(&[(
+            1,
+            0b0001,
+            &[(1, 0b0010, 0b0010, false), (1, 0b1000, 0b0100, false)]
+        )]),
         (0b0110, 0b0001)
     );
     // Nothing known of the function itself.
@@ -1639,10 +1692,10 @@ fn the_registers_a_body_uses_or_passes_on_are_all_listed() {
     assert_eq!(
         found.passed,
         vec![
-            (0x9000, 0b0001, 0b0001),
-            (0x9000, 0b0100, 0b0010),
-            (0x9000, 0b0100, 0b0100),
-            (0x9000, 0b1000, 0b1000),
+            (0x9000, 0b0001, 0b0001, false),
+            (0x9000, 0b0100, 0b0010, false),
+            (0x9000, 0b0100, 0b0100, false),
+            (0x9000, 0b1000, 0b1000, false),
         ]
     );
     // A jump through a pointer hands every register to code not known, and
