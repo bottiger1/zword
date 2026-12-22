@@ -1141,3 +1141,36 @@ fn a_square_of_a_16_bit_value_is_not_an_int_product() {
         "{text}"
     );
 }
+
+#[test]
+fn a_home_slot_read_as_a_double_is_the_parameter_whose_spill_is_hidden() {
+    // mov [rsp+0x10], rdx; movsd xmm0, [rsp+0x10]; addsd xmm0, xmm0; ret:
+    // `union { uint64_t u; double d; } g; g.u = b; return g.d + g.d;`
+    let graph = block(&[
+        &[0x48, 0x89, 0x54, 0x24, 0x10],
+        &[0xf2, 0x0f, 0x10, 0x44, 0x24, 0x10],
+        &[0xf2, 0x0f, 0x58, 0xc0],
+        RET,
+    ]);
+    let text = run_with(&graph, profile::current()).decompilation.text();
+    // The slot has no other store: a text that hides this one must not
+    // name the slot.
+    assert!(!text.contains("home_10"), "{text}");
+    assert!(!text.contains("rsp + 0x10"), "{text}");
+    assert!(text.contains("__double_from_bits(rdx)"), "{text}");
+}
+
+#[test]
+fn a_home_slot_reached_by_an_index_keeps_its_spill() {
+    // mov [rsp+0x10], rdx; and r8d, 1; mov eax, [rsp+r8*4+0x10]; ret:
+    // `union { uint64_t u; uint32_t w[2]; } g; g.u = b; return g.w[c & 1];`
+    let graph = block(&[
+        &[0x48, 0x89, 0x54, 0x24, 0x10],
+        &[0x41, 0x83, 0xe0, 0x01],
+        &[0x42, 0x8b, 0x44, 0x84, 0x10],
+        RET,
+    ]);
+    let text = run_with(&graph, profile::current()).decompilation.text();
+    has(&text, "*(uint64_t*)(rsp + 0x10) = rdx;");
+    assert!(!text.contains("spills of"), "{text}");
+}

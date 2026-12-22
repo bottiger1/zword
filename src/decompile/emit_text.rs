@@ -3338,6 +3338,25 @@ impl Printer<'_> {
     /// `*(type*)address` as a token of the load or store `id`.
     fn dereference(&mut self, line: &mut Line, id: ValueId, bits: u16, address: ValueId) {
         let value = self.function.value(id);
+        // A load of a parameter's home slot, whose store is not shown, is
+        // the parameter: `__double_from_bits(rdx)` where a lane is read.
+        if let Some(&entry) = self.tree.homes.loads.get(&id) {
+            self.cite(line, address);
+            match self.deref_float.take() {
+                Some(lane) => {
+                    let name = float::from_bits_helper(lane);
+                    self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
+                    line.text.push('(');
+                    self.operand(line, entry, TOP);
+                    line.text.push(')');
+                }
+                None => {
+                    self.cite(line, id);
+                    self.operand(line, entry, UNARY);
+                }
+            }
+            return;
+        }
         // A lane read or written through a named object is that object's
         // bits read as the lane type (`*(float*)&local_18`); a lane
         // through any other address is a `float *` dereference.

@@ -14,12 +14,13 @@
 //! store of the entry value of the slot's own register at the slot, every
 //! load that touches it is a 64-bit load at the slot that a store reaches
 //! on every path, no address in the home space at or below the slot is
-//! used as a value (a callee given one could reach the slot), and the
-//! function has no instruction whose effects are not modeled. Like a
-//! hidden save, this rests on no access through another pointer reaching
-//! the slot.
+//! used as a value (a callee given one could reach the slot), no address in
+//! or above the home space is computed with an index (`[rsp + rcx*4 + 16]`
+//! reads an array or union kept there), and the function has no instruction
+//! whose effects are not modeled. Like a hidden save, this rests on no
+//! access through another pointer reaching the slot.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::calls::entry_stack_offset;
 use super::hir::{Function, Op, ValueId, VarId};
@@ -488,7 +489,104 @@ fn frame_uses(function: &Function, sp: VarId) -> (Vec<Access>, Vec<i64>) {
             op => op.for_each_operand(escape),
         }
     }
+    if indexed_above(function, sp) {
+        let_go.push(0);
+    }
     (accesses, let_go)
+}
+
+/// Whether `function` uses an address that is the entry stack pointer plus
+/// a constant that is not negative plus an index: it may be any byte of the
+/// home space and the stack arguments, since an index may be negative too.
+/// A sum below another sum is no use of its own.
+fn indexed_above(function: &Function, sp: VarId) -> bool {
+    let sum = |op: &Op| {
+        matches!(
+            op,
+            Op::Bin(crate::ir::BinaryOp::Add | crate::ir::BinaryOp::Subtract, ..)
+        )
+    };
+    let on_stack = stack_sums(function, sp);
+    let mut found = false;
+    let mut check = |id: ValueId| {
+        found = found
+            || (on_stack.contains(&id)
+                && indexed_offset(function, id, sp).is_some_and(|offset| offset >= 0));
+    };
+    for block in &function.blocks {
+        for &id in block.phis.iter().chain(&block.body) {
+            match &function.value(id).op {
+                op if sum(op) => {}
+                Op::Call(site) => {
+                    for arg in &site.args {
+                        check(arg.value);
+                    }
+                    site.stack.iter().copied().for_each(&mut check);
+                }
+                op => op.for_each_operand(&mut check),
+            }
+        }
+        block.term.for_each_operand(&mut check);
+    }
+    found
+}
+
+/// The sums and differences the entry stack pointer is a term of.
+fn stack_sums(function: &Function, sp: VarId) -> HashSet<ValueId> {
+    let mut readers: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+    let mut work = Vec::new();
+    for (id, value) in (0..).zip(&function.values) {
+        match value.op {
+            Op::LiveIn(var) if var == sp => work.push(id),
+            Op::Bin(crate::ir::BinaryOp::Add | crate::ir::BinaryOp::Subtract, a, b) => {
+                readers.entry(a).or_default().push(id);
+                readers.entry(b).or_default().push(id);
+            }
+            _ => {}
+        }
+    }
+    let mut sums = HashSet::new();
+    while let Some(id) = work.pop() {
+        if sums.insert(id)
+            && let Some(readers) = readers.get(&id)
+        {
+            work.extend(readers);
+        }
+    }
+    sums
+}
+
+/// The constant part of `id`, a sum of the entry stack pointer, constants
+/// and at least one value that is not known. Zero for a sum too long to
+/// follow; None for anything else.
+fn indexed_offset(function: &Function, id: ValueId, sp: VarId) -> Option<i64> {
+    const MAX_TERMS: usize = 64;
+    let mut work = vec![(id, false)];
+    let (mut constant, mut index, mut base) = (0i64, false, false);
+    let mut terms = 0;
+    while let Some((term, negative)) = work.pop() {
+        terms += 1;
+        if terms > MAX_TERMS {
+            return Some(0);
+        }
+        match function.value(term).op {
+            Op::LiveIn(var) if var == sp && !negative => base = true,
+            Op::Const(value) => {
+                let value = value.get() as u64 as i64;
+                constant = constant.wrapping_add(if negative {
+                    value.wrapping_neg()
+                } else {
+                    value
+                });
+            }
+            Op::Bin(crate::ir::BinaryOp::Add, a, b) => work.extend([(a, negative), (b, negative)]),
+            Op::Bin(crate::ir::BinaryOp::Subtract, a, b) => {
+                work.extend([(a, negative), (b, !negative)])
+            }
+            _ => index = true,
+        }
+    }
+    (base && index).then_some(constant)
 }
 
 /// A stack parameter the header declares whose slot the text reads and
