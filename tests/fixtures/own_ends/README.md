@@ -15,9 +15,9 @@ Each `use_<name>` calls `<name>` when its value is negative, then goes on.
 Only `stop` never returns: it calls the C library's `abort`.
 
 `plug.so` (GCC 14) is `plug.c`, linked against the C library alone, so its
-`err`, `errx`, `error`, `pthread_exit` and so on have a version of the C
-library. It is written for a program that defines those names itself, with
+`err`, `errx`, `error` and so on have a version of the C library. It is written for a program that defines those names itself, with
 functions that return, and the loader binds them to that program: the version
-does not say whose function runs. A program may define them, as the C standard
-does not reserve them. It does reserve `abort`, `exit` and `_Exit`, which the
+does not say whose function runs. A program may define them, as neither
+the C nor the POSIX standard reserves them. C does reserve `abort`, `exit` and
+`_Exit`, and POSIX `_exit`, `pthread_exit` and `siglongjmp`, which the
 `stop_<name>` functions call.

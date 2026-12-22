@@ -3,7 +3,7 @@
    against, each of them gets a version of it here. */
 #include "ends.h"
 
-void err(int), errx(int), verr(int), verrx(int), error(int), error_at_line(int), pthread_exit(int), siglongjmp(int);
+void err(int), errx(int), verr(int), verrx(int), error(int), error_at_line(int);
 API int plug_last;
 
 #define USE(name) \
@@ -19,8 +19,6 @@ USE(verr)
 USE(verrx)
 USE(error)
 USE(error_at_line)
-USE(pthread_exit)
-USE(siglongjmp)
 
 NOINLINE static void warn_err(int value) {
     plug_last = value;
@@ -29,8 +27,9 @@ NOINLINE static void warn_err(int value) {
 }
 USE(warn_err)
 
-/* The C standard reserves these names: a program may not define them. */
-void abort(void), exit(int), _Exit(int);
+/* The C standard reserves the first three names and POSIX the others: a
+   program may not define them. */
+void abort(void), exit(int), _Exit(int), _exit(int), pthread_exit(void *), siglongjmp(long long *, int);
 API int stop_abort(int value) {
     if (value < 0)
         abort();
@@ -44,5 +43,20 @@ API int stop_exit(int value) {
 API int stop__Exit(int value) {
     if (value < 0)
         _Exit(4);
+    return value * 3;
+}
+API int stop__exit(int value) {
+    if (value < 0)
+        _exit(4);
+    return value * 3;
+}
+API int stop_pthread_exit(int value) {
+    if (value < 0)
+        pthread_exit(&plug_last);
+    return value * 3;
+}
+API int stop_siglongjmp(int value, long long *place) {
+    if (value < 0)
+        siglongjmp(place, 4);
     return value * 3;
 }

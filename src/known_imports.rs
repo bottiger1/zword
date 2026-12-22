@@ -133,18 +133,22 @@ pub(crate) fn pe_does_not_return(library: &str, name: &str) -> bool {
 /// No version settles whose function runs: the loader binds a versioned
 /// symbol to the first object that defines the name, also to a program whose
 /// own `err` has no version and returns. So a name counts only when a program
-/// may not define it (C 7.1.3, C++ [reserved.names]): one reserved to the
-/// implementation, which begins with an underscore, or a function of the C or
-/// C++ standard library, reserved as an external name. `err`, `errx`, `error`,
-/// `pthread_exit` and `siglongjmp` are neither, and a call of one keeps the
-/// code after it. The library and version are asked for as well, as what a
-/// reserved name does is known for these libraries only.
+/// may not define it: the names the C, C++ or POSIX standard reserves, or the
+/// implementation's own. C 7.1.3 and C++ [reserved.names] reserve the
+/// external names of the standard library and those that begin with an
+/// underscore, POSIX (XSH 2.2.2) those of its interfaces, as `pthread_exit`
+/// and `siglongjmp`. `err`, `errx`, `verr`, `verrx` and `error` are in none of
+/// them, and a call of one keeps the code after it. The library and version
+/// are asked for as well, as what a reserved name does is known for these
+/// libraries only.
 pub(crate) fn elf_does_not_return(library: &str, version: &str, name: &str) -> bool {
     if libc_version(library, version) {
         return C_NAMES.contains(&name)
             || matches!(
                 name,
-                "__longjmp_chk"
+                "pthread_exit"
+                    | "siglongjmp"
+                    | "__longjmp_chk"
                     | "__stack_chk_fail"
                     | "__assert_fail"
                     | "__assert"
@@ -275,6 +279,8 @@ mod tests {
             ("libpthread.so.0", "GLIBC_2.2.5", "longjmp"),
             ("libc.so.6", "GLIBC_2.2.5", "_exit"),
             ("libc.so.6", "GLIBC_2.10", "quick_exit"),
+            ("libpthread.so.0", "GLIBC_2.2.5", "pthread_exit"),
+            ("libc.so.6", "GLIBC_2.2.5", "siglongjmp"),
             ("libstdc++.so.6", "CXXABI_1.3", "__cxa_throw"),
             (
                 "libstdc++.so.6",
@@ -298,13 +304,12 @@ mod tests {
             ("libc.so.6", "GLIBC_2.2.5", "verrx"),
             ("libc.so.6", "GLIBC_2.2.5", "error"),
             ("libc.so.6", "GLIBC_2.2.5", "error_at_line"),
-            ("libpthread.so.0", "GLIBC_2.2.5", "pthread_exit"),
-            ("libc.so.6", "GLIBC_2.2.5", "siglongjmp"),
             ("libc.so.7", "FBSD_1.0", "err"),
             // Reserved, but not a library whose functions are known.
             ("liblog.so", "", "abort"),
             ("liblog.so", "LOG_1.0", "abort"),
             ("liblog.so", "GLIBC_2.2.5", "abort"),
+            ("libthreads.so", "", "pthread_exit"),
             ("libc.so.6", "LOG_1.0", "abort"),
             ("libc.so.6", "GLIBC_2.2.5", "terminate"),
             ("libc.so.6", "GLIBC_2.2.5", "printf"),
