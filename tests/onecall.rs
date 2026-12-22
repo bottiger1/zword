@@ -415,7 +415,9 @@ fn assert_brief_of(brief: &Value, full: &Value, path: &str) {
                 if path.is_empty()
                     && matches!(
                         key.as_str(),
-                        "detail" | "partial" | "partial_reasons" | "inferred"
+                        // The full answer needs the function index, so it
+                        // always reads the tables.
+                        "detail" | "partial" | "partial_reasons" | "inferred" | "tables_not_read"
                     )
                 {
                     continue;
