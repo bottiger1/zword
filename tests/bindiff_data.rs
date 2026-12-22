@@ -92,6 +92,16 @@ fn symbols(path: &str) -> HashMap<u64, String> {
         .collect()
 }
 
+/// Function names by address, from the dynamic symbols alone.
+fn dynamic_symbols(path: &str) -> HashMap<u64, String> {
+    let bytes = std::fs::read(path).unwrap();
+    let file = object::File::parse(&*bytes).unwrap();
+    file.dynamic_symbols()
+        .filter(|symbol| symbol.kind() == object::SymbolKind::Text)
+        .filter_map(|symbol| Some((symbol.address(), symbol.name().ok()?.to_owned())))
+        .collect()
+}
+
 /// The old names of the rows of one view, with each row's change kinds.
 fn rows(
     store: &Path,
@@ -2583,23 +2593,94 @@ fn a_cold_part_with_no_pair_is_compared_with_the_one_its_functions_pair_enters()
 }
 
 #[test]
-fn a_function_a_symbol_names_is_no_cold_part_of_those_that_jump_there() {
+fn a_function_a_symbol_names_leaves_those_that_jump_there_unproven() {
     // clang ends ct_one and ct_two in a conditional tail call to ct_many,
-    // which the edit changes. A symbol says ct_many is a function, so its
-    // callers, whose code is the same, are identical. Stripped, nothing
-    // tells it from a cold part, so they may enter changed code.
+    // which the edit changes. Their own code is the same, so with a symbol
+    // that names ct_many they are not changed; but such a name may also
+    // stand on a cold part of theirs (see the test below), so they are not
+    // proven identical either. Stripped, nothing tells ct_many from a cold
+    // part, so they may enter changed code.
     let scratch = Scratch::new("bindiff-data-cond-tail");
     let store = scratch.0.join("store");
     let names = symbols(&fixture("cond_tail_base_n.elf"));
-    for (suffix, named) in [("_n", true), ("", false)] {
+    for (suffix, view) in [("_n", "same_code"), ("", "changed")] {
         let old = fixture(&format!("cond_tail_base{suffix}.elf"));
         let new = fixture(&format!("cond_tail_edit{suffix}.elf"));
         let changed = rows(&store, &old, &new, "changed", &[], &names);
         assert!(changed.contains_key("ct_many"), "{old}: {changed:?}");
-        let identical = rows(&store, &old, &new, "identical", &[], &names);
-        for caller in ["ct_one", "ct_two"] {
-            assert_eq!(identical.contains_key(caller), named, "{old} {caller}");
-            assert_eq!(changed.contains_key(caller), !named, "{old} {caller}");
+        for other in ["changed", "same_code", "identical"] {
+            let listed = rows(&store, &old, &new, other, &[], &names);
+            for caller in ["ct_one", "ct_two"] {
+                assert_eq!(
+                    listed.contains_key(caller),
+                    other == view,
+                    "{old} {other} {caller}: {listed:?}"
+                );
+            }
+        }
+    }
+    // Nothing changed: they are identical. (Stripped, nothing else proves
+    // which object their stores name.)
+    let old = fixture("cond_tail_base_n.elf");
+    let identical = rows(&store, &old, &old, "identical", &[], &names);
+    for caller in ["ct_one", "ct_two"] {
+        assert!(identical.contains_key(caller), "{identical:?}");
+    }
+}
+
+#[test]
+fn another_functions_name_on_a_cold_part_hides_no_change() {
+    // The edit changes the value cn_run passes and returns on its rare path
+    // (and what cn_cold and cn_called, the same code, do), all of it outside
+    // cn_run's own bytes: its conditional jump enters that code. The name
+    // there is another function's: cn_empty, which has no code, so that the
+    // part follows at its address; or cn_cold, into which gold folded the
+    // part, being the same code; or cn_called, which is also called.
+    // cn_run runs other code in the two builds, so it is never identical;
+    // where the part's own symbol is left, it is changed. cn_plain, which
+    // the edit does not touch, is not changed, nor is anything in a build
+    // compared with itself; with symbols, which name the object cn_plain
+    // stores to, it is identical, and so is cn_run in the build itself.
+    let scratch = Scratch::new("bindiff-data-cold-name");
+    let store = scratch.0.join("store");
+    for (kind, stripped, views) in [
+        // All symbols: cn_empty and cn_run.cold at one address.
+        ("empty", "_n", &["changed"][..]),
+        // Only cn_empty is left, in .dynsym.
+        ("empty", "", &["changed", "same_code"][..]),
+        // Only cn_cold is left at the part's address.
+        ("fold", "_n", &["changed", "same_code"][..]),
+        // No symbols: only the jump enters the part.
+        ("fold", "", &["changed"][..]),
+        // cn_called is called too, with symbols or without.
+        ("called", "_n", &["changed", "same_code"][..]),
+        ("called", "", &["changed", "same_code"][..]),
+    ] {
+        let old = fixture(&format!("cold_name_{kind}_base{stripped}.elf"));
+        let names = if (kind, stripped) == ("empty", "") {
+            dynamic_symbols(&old)
+        } else {
+            symbols(&fixture(&format!("cold_name_{kind}_base_n.elf")))
+        };
+        let new = fixture(&format!("cold_name_{kind}_edit{stripped}.elf"));
+        for view in ["changed", "same_code", "identical"] {
+            let listed = rows(&store, &old, &new, view, &[], &names);
+            if !views.contains(&view) {
+                assert!(!listed.contains_key("cn_run"), "{old} {view}: {listed:?}");
+            }
+            if view == "changed" {
+                assert!(!listed.contains_key("cn_plain"), "{old}: {listed:?}");
+            }
+        }
+        for build in [&old, &new] {
+            let changed = rows(&store, build, build, "changed", &[], &names);
+            assert!(changed.is_empty(), "{build}: {changed:?}");
+        }
+        if stripped == "_n" {
+            for (build, function) in [(&new, "cn_plain"), (&old, "cn_run")] {
+                let identical = rows(&store, &old, build, "identical", &[], &names);
+                assert!(identical.contains_key(function), "{build}: {identical:?}");
+            }
         }
     }
 }
@@ -4675,8 +4756,9 @@ fn a_cold_block_two_functions_enter_is_listed_as_its_own_function() {
     let scratch = Scratch::new("bindiff-tail-wrap-two");
     let store = scratch.0.join("store");
     // tw_two_cold's unwind entry starts in a frame, but two functions
-    // enter it: it is neither one's part. tw_one_cold, entered by tw_one
-    // alone, is tw_one's.
+    // enter it: it is neither one's part. Both run it, so its change leaves
+    // neither identical, though their own bytes are the same. tw_one_cold,
+    // entered by tw_one alone, is tw_one's.
     let changed = stripped_rows(&store, "two_gcc", "changed");
     let kinds = changed
         .get("tw_two_cold")
@@ -4694,10 +4776,11 @@ fn a_cold_block_two_functions_enter_is_listed_as_its_own_function() {
     );
     assert!(!changed.contains_key("tw_one_cold"), "{changed:?}");
     let identical = stripped_rows(&store, "two_gcc", "identical");
+    let same_code = stripped_rows(&store, "two_gcc", "same_code");
     for function in ["tw_two_a", "tw_two_b"] {
         assert!(
-            identical.contains_key(function),
-            "{function} is not identical: {identical:?}"
+            !identical.contains_key(function) && same_code.contains_key(function),
+            "{function}: identical {identical:?}, same code {same_code:?}"
         );
     }
     let summary = zword(

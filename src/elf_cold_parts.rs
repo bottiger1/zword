@@ -72,8 +72,8 @@ pub(crate) struct Owners {
     /// absolute address in its data needs no relocation). clang does make a
     /// tail call conditional where it optimises for size, so such a row may
     /// also be a function of its own. A diff takes a change in such a row
-    /// as one the function that jumps there may run, unless a symbol names
-    /// the row as a function.
+    /// as one the function that jumps there may run; where a symbol names
+    /// the row as a function, it takes neither side.
     pub branched: BTreeSet<u64>,
 }
 

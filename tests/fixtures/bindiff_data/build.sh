@@ -743,3 +743,19 @@ for e in base edit; do
   strip --strip-all -o cond_tail_$e.elf cond_tail_${e}_n.elf
   rm -f cond_tail.o
 done
+# cold_name.c: a .cold part at the address of a function without code (with
+# all symbols, position-dependent; or with .dynsym alone, which keeps only
+# that function's name), or folded by gold into a cold function that is the
+# same code (all symbols, or none).
+N="-O2 -g0 -nostdlib -fno-stack-protector -fcf-protection=none -Wl,--build-id=none -Wl,-e,cn_run"
+F="-fno-pie -no-pie -ffunction-sections -fuse-ld=gold -Wl,--icf=all"
+for e in base edit; do
+  def=; [ $e = edit ] && def=-DEDIT
+  gcc $N -fno-pie -no-pie -DEMPTY $def -o cold_name_empty_${e}_n.elf cold_name.c
+  gcc $N -fPIE -pie -rdynamic -DEMPTY $def -o cold_name_empty_$e.elf cold_name.c
+  strip --strip-all cold_name_empty_$e.elf
+  gcc $N $F $def -o cold_name_fold_${e}_n.elf cold_name.c
+  strip --strip-all -o cold_name_fold_$e.elf cold_name_fold_${e}_n.elf
+  gcc $N $F -DCALLED $def -o cold_name_called_${e}_n.elf cold_name.c
+  strip --strip-all -o cold_name_called_$e.elf cold_name_called_${e}_n.elf
+done

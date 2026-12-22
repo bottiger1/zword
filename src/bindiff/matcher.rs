@@ -1703,9 +1703,63 @@ pub(crate) struct Tied {
     pub chained: Vec<(u32, u32)>,
     /// The functions only conditional jumps enter (an x86-64 ELF row no
     /// direct call, unconditional jump or address names): the functions
-    /// that jump there run them as their own code, unless a symbol names
-    /// them as functions (see [`Side::find_parts`]).
+    /// that jump there run them as their own code (see
+    /// [`Side::find_parts`]).
     pub branched: Vec<u32>,
+    /// (part, owner) by any symbol at their starts, whichever name each is
+    /// shown under (see [`split_names`]).
+    pub split: Vec<(u32, u32)>,
+    /// A conditional jump into a function may enter code of the function
+    /// that jumps: an x86-64 ELF image, whose conditional jumps the
+    /// features mark.
+    pub branches: bool,
+}
+
+/// Where the suffix starts that a compiler gives the name of a part it
+/// moves out of a function, if `name` has one.
+fn part_suffix(name: &str) -> Option<usize> {
+    PART_SUFFIXES
+        .iter()
+        .filter_map(|suffix| name.find(suffix))
+        .min()
+        .filter(|at| *at > 0)
+}
+
+/// The functions with a name of the form `f.cold` or `f.part.0`, each with
+/// every function that has the name `f`: by all their names, since one
+/// address may have several and a row shows one of them. A linker that folds
+/// equal code gives a part the name of another function, and a function
+/// without code has the address of what follows it.
+pub(crate) fn split_names(index: &FunctionIndex) -> Vec<(u32, u32)> {
+    let mut parts: HashMap<&str, Vec<u32>> = HashMap::new();
+    let functions = || {
+        (0..index.name_count())
+            .map(|ordinal| index.name(ordinal))
+            .filter(|name| name.kind == NameKind::Function && name.inferred_from.is_none())
+            .filter_map(|name| Some((name.name, name.function? as u32)))
+    };
+    for (name, part) in functions() {
+        // Each suffix: `f.part.0.cold` was split off `f.part.0`.
+        for suffix in PART_SUFFIXES {
+            for (at, _) in name.match_indices(suffix).filter(|(at, _)| *at > 0) {
+                parts.entry(&name[..at]).or_default().push(part);
+            }
+        }
+    }
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    if parts.is_empty() {
+        return pairs;
+    }
+    for (name, owner) in functions() {
+        for part in parts.get(name).into_iter().flatten() {
+            if *part != owner {
+                pairs.push((*part, owner));
+            }
+        }
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs
 }
 
 /// One build, prepared for matching.
@@ -1744,10 +1798,15 @@ pub(crate) struct Side<'a> {
     /// is only checked for a change there (see [`compare_parts`]).
     lands_in: Vec<Vec<u32>>,
     /// Per function: the other functions it jumps to the start of that
-    /// jump back into its middle or that only conditional jumps enter, its
-    /// parts aside: code of its own that nothing ties to it as a part (see
-    /// [`Side::find_parts`]). A change there is a change in what it runs.
+    /// jump back into its middle, that a symbol says were split off it, or
+    /// that only conditional jumps enter, its parts aside: code of its own
+    /// that nothing ties to it as a part (see [`Side::find_parts`]). A
+    /// change there is a change in what it runs.
     jumps_back: Vec<Vec<u32>>,
+    /// Per function: the other functions a conditional jump of it enters,
+    /// where nothing says whether that code is its own or a function it
+    /// ends in a tail call to. A change there leaves what it runs unproven.
+    may_run: Vec<Vec<u32>>,
     sorted_strict: Vec<Vec<u32>>,
     sorted_loose: Vec<Vec<u32>>,
     strings: Vec<Vec<u64>>,
@@ -2065,6 +2124,7 @@ impl<'a> Side<'a> {
             within: vec![Vec::new(); count],
             lands_in: vec![Vec::new(); count],
             jumps_back: vec![Vec::new(); count],
+            may_run: vec![Vec::new(); count],
             sorted_strict: Vec::with_capacity(count),
             sorted_loose: Vec::with_capacity(count),
             strings: Vec::with_capacity(count),
@@ -2166,7 +2226,10 @@ impl<'a> Side<'a> {
                 side.callers[callee].push(caller as u32);
             }
         }
-        side.find_parts(tied, &own_unwind);
+        let symbols: Vec<bool> = (0..count)
+            .map(|ordinal| index.function(ordinal).has_evidence(evidence::SYMBOL))
+            .collect();
+        side.find_parts(tied, &own_unwind, &symbols);
         side
     }
 
@@ -2181,25 +2244,28 @@ impl<'a> Side<'a> {
     ///
     /// Code a function jumps to the start of that is no part of it, but
     /// that it runs as its own, is listed apart for it (`jumps_back`): a
-    /// function whose code jumps back into the middle of it, and one in
-    /// `tied.branched`, which only conditional jumps enter (gcc's tail call
-    /// is no conditional jump). clang does make a tail call conditional
-    /// where it optimises for size, so one of these that a symbol names, and
-    /// not as a `.cold` or `.part.` of a function, is a function of its own,
-    /// whose change shows on its own row. Without such a name nothing here
-    /// tells it from a cold part, and it counts as one.
-    fn find_parts(&mut self, tied: &Tied, own_unwind: &[bool]) {
+    /// function whose code jumps back into the middle of it; one with a
+    /// symbol `f.cold` or `f.part.0` where the function has the name `f`
+    /// (`tied.split`); and one in `tied.branched`, which only conditional
+    /// jumps enter (gcc's tail call is no conditional jump), unless a symbol
+    /// gives it a name of another form.
+    ///
+    /// Such a name proves neither one nor the other. clang does make a
+    /// tail call conditional where it optimises for size, and the name is
+    /// then that of a function of its own. But the name may also be all
+    /// that is left on a cold part: of a function a linker folded the part
+    /// into (`--icf=all`), or of one without code that lies at the same
+    /// address. The same goes for a function something else enters or
+    /// names as well. So any other function a conditional jump enters is
+    /// listed as code that may be the jumping function's own (`may_run`).
+    fn find_parts(&mut self, tied: &Tied, own_unwind: &[bool], symbols: &[bool]) {
         let count = self.len();
         let mut only_branched = vec![false; count];
         for &target in &tied.branched {
-            let named_function = self
-                .observed
-                .get(target as usize)
-                .copied()
-                .flatten()
-                .is_some_and(|name| !PART_SUFFIXES.iter().any(|suffix| name.contains(suffix)));
-            if let Some(slot) = only_branched.get_mut(target as usize) {
-                *slot = !named_function;
+            let target = target as usize;
+            if let Some(slot) = only_branched.get_mut(target) {
+                *slot = !(symbols[target]
+                    && self.observed[target].is_some_and(|name| part_suffix(name).is_none()));
             }
         }
         let mut chained_owner: Vec<Option<u32>> = vec![None; count];
@@ -2223,10 +2289,7 @@ impl<'a> Side<'a> {
             }
             let parent = chained_owner[part].or_else(|| {
                 let name = self.observed[part]?;
-                let at = PART_SUFFIXES
-                    .iter()
-                    .filter_map(|suffix| name.find(suffix))
-                    .min()?;
+                let at = part_suffix(name)?;
                 by_name
                     .get(&name[..at])
                     .copied()
@@ -2273,25 +2336,39 @@ impl<'a> Side<'a> {
         }
         for ordinal in 0..count {
             let function = &self.features.functions[ordinal];
-            let mut jumps_back: Vec<u32> = self
+            let (mut jumps_back, mut may_run) = (Vec::new(), Vec::new());
+            for (reference, identity) in self
                 .features
                 .references_of(function)
                 .iter()
                 .zip(&self.identities[ordinal])
-                .filter(|(reference, _)| matches!(reference.kind, RefKind::Jump))
-                .filter_map(|(_, identity)| match identity {
-                    Identity::Function(target) => Some(*target),
-                    _ => None,
-                })
-                .filter(|target| {
-                    *target as usize != ordinal
-                        && self.part_of[*target as usize] != Some(ordinal as u32)
-                        && (self.within[*target as usize].contains(&(ordinal as u32))
-                            || only_branched[*target as usize])
-                })
-                .collect();
-            jumps_back.sort_unstable();
-            jumps_back.dedup();
+            {
+                let (RefKind::Jump, Identity::Function(target)) = (reference.kind, *identity)
+                else {
+                    continue;
+                };
+                if target as usize == ordinal
+                    || self.part_of[target as usize] == Some(ordinal as u32)
+                {
+                    continue;
+                }
+                if self.within[target as usize].contains(&(ordinal as u32))
+                    || only_branched[target as usize]
+                    || tied.split.binary_search(&(target, ordinal as u32)).is_ok()
+                {
+                    jumps_back.push(target);
+                } else if tied.branches
+                    && reference.conditional
+                    && self.part_of[ordinal] != Some(target)
+                {
+                    may_run.push(target);
+                }
+            }
+            for list in [&mut jumps_back, &mut may_run] {
+                list.sort_unstable();
+                list.dedup();
+            }
+            self.may_run[ordinal] = may_run;
             self.jumps_back[ordinal] = jumps_back;
         }
     }
@@ -2311,6 +2388,17 @@ impl<'a> Side<'a> {
             }
             _ => false,
         }
+    }
+
+    /// Whether a direct jump of `ordinal` goes to the start of `target`.
+    fn jumps_to(&self, ordinal: u32, target: u32) -> bool {
+        self.features
+            .references_of(&self.features.functions[ordinal as usize])
+            .iter()
+            .zip(self.identities(ordinal))
+            .any(|(reference, identity)| {
+                reference.kind == RefKind::Jump && *identity == Identity::Function(target)
+            })
     }
 
     pub fn len(&self) -> usize {
@@ -3824,7 +3912,12 @@ fn referring_pairs(
 /// same jump of the paired function enters: the same code leaves the pair
 /// as it is, other code is a change, and where the comparison leaves a
 /// reference unproven, or that jump enters no function to compare with,
-/// the pair is not identical.
+/// the pair is not identical. The parts of code compared so have no pair
+/// of owners that covers them, so they count the same way.
+///
+/// Code that may be the function's own or a function it tail-calls
+/// (`Side::may_run`) is judged alike, but what differs there is no change
+/// of this function: the pair is not proven to run the same code.
 fn compare_parts(
     old: &Side<'_>,
     new: &Side<'_>,
@@ -3852,13 +3945,16 @@ fn compare_parts(
                 && new.lands_in[n as usize].is_empty()
                 && old.jumps_back[o as usize].is_empty()
                 && new.jumps_back[n as usize].is_empty()
+                && old.may_run[o as usize].is_empty()
+                && new.may_run[n as usize].is_empty()
             {
                 continue;
             }
             let mut differs = false;
             let mut kinds = 0;
-            // The code the pair runs elsewhere, and the parts it matched.
-            let mut runs: Vec<(u32, u32)> = vec![(o, n)];
+            // The pair, the parts it matched, and the code with no pair it
+            // enters, compared directly.
+            let mut runs: Vec<Run> = vec![Run::own(o, n)];
             let mut unproven_bits = 0;
             // A part or code held elsewhere the same on the assumption of
             // `Pair::assumes`: so is this pair.
@@ -3967,7 +4063,7 @@ fn compare_parts(
                             differs = true;
                         }
                         assumes |= pair.assumes;
-                        runs.push((pair.old, pair.new));
+                        runs.push(Run::own(pair.old, pair.new));
                     }
                 }
             }
@@ -3976,13 +4072,15 @@ fn compare_parts(
             // that pair must not differ, or this one may run changed code.
             let mut enters_changed = false;
             let mut next = 0;
-            while let Some(&(run_old, run_new)) = runs.get(next) {
+            while let Some(&run) = runs.get(next) {
                 next += 1;
+                let (run_old, run_new) = (run.old, run.new);
+                let mut differs_here = false;
                 for holder in &old.within[run_old as usize] {
                     if let Some(index) = old_pair[*holder as usize] {
                         let holder_pair = &pairs[index as usize];
                         if !(holder_pair.identical || holder_pair.same_code) {
-                            enters_changed = true;
+                            differs_here = true;
                         } else if holder_pair.same_code {
                             unproven_bits |= holder_pair.unproven | unproven::CALLS;
                         }
@@ -4006,64 +4104,119 @@ fn compare_parts(
                         .iter()
                         .any(|holder| differs_at(new_pair[*holder as usize]))
                 {
-                    enters_changed = true;
+                    differs_here = true;
                 }
-                // Code it jumps to that jumps back into it or that only
-                // conditional jumps enter, which nothing ties to it as a
-                // part: it runs that code as its own, so a pair of it that
-                // differs is a change in what this pair runs, and one the
-                // same only on unproven references leaves this pair so too.
-                for (side, run, pair_of) in [(old, run_old, old_pair), (new, run_new, new_pair)] {
-                    for target in &side.jumps_back[run as usize] {
-                        let Some(index) = pair_of[*target as usize] else {
-                            continue;
-                        };
-                        let target_pair = &pairs[index as usize];
-                        if !same(target_pair) {
-                            enters_changed = true;
-                        } else if target_pair.same_code {
-                            unproven_bits |= target_pair.unproven | unproven::CALLS;
+                // Code it jumps to that jumps back into it, that was split
+                // off it or that only conditional jumps enter, which nothing
+                // ties to it as a part: it runs that code as its own, so a
+                // pair of it that differs is a change in what this pair
+                // runs, and one the same only on unproven references leaves
+                // this pair so too. Where the code may be a function of its
+                // own instead, a pair that differs leaves this one unproven.
+                // Such code with no pair is compared directly with what the
+                // same jump of the other function enters; so is code whose
+                // pair differs where the other function does not enter the
+                // other half of it (equal code folded into one function has
+                // several names, and the pair may go by another one).
+                for may in [false, true] {
+                    let entered = |side: &Side<'_>, ordinal: u32| -> Vec<u32> {
+                        if may {
+                            return side.may_run[ordinal as usize].clone();
                         }
-                        assumes |= target_pair.assumes;
+                        let mut entered = side.jumps_back[ordinal as usize].clone();
+                        if run.direct {
+                            entered.extend(&side.parts[ordinal as usize]);
+                        }
+                        entered
+                    };
+                    let mut unpaired = [Vec::new(), Vec::new()];
+                    for (at, (side, ordinal, pair_of)) in
+                        [(old, run_old, old_pair), (new, run_new, new_pair)]
+                            .into_iter()
+                            .enumerate()
+                    {
+                        let (other, other_ordinal) = [(new, run_new), (old, run_old)][at];
+                        for target in entered(side, ordinal) {
+                            let facing = pair_of[target as usize].filter(|index| {
+                                let pair = &pairs[*index as usize];
+                                let counterpart = [pair.new, pair.old][at];
+                                same(pair) || other.jumps_to(other_ordinal, counterpart)
+                            });
+                            let Some(index) = facing else {
+                                unpaired[at].push(target);
+                                continue;
+                            };
+                            let target_pair = &pairs[index as usize];
+                            if !same(target_pair) {
+                                if may {
+                                    unproven_bits |= unproven::CALLS;
+                                } else {
+                                    differs_here = true;
+                                }
+                            } else if target_pair.same_code {
+                                unproven_bits |= target_pair.unproven | unproven::CALLS;
+                            }
+                            assumes |= target_pair.assumes;
+                        }
                     }
-                }
-                // Such code with no pair: compared directly with what the
-                // same jump of the other function enters.
-                let Some(entered) =
-                    unpaired_entries(old, new, (run_old, run_new), (old_pair, new_pair))
-                else {
-                    // The two functions' references do not line up, so
-                    // the pair differs already; and what it enters may.
-                    enters_changed = true;
-                    continue;
-                };
-                for entry in entered {
-                    let (Some(old_target), Some(new_target)) = entry else {
-                        unproven_bits |= unproven::CALLS;
+                    let Some(entries) = unpaired_entries(old, new, (run_old, run_new), &unpaired)
+                    else {
+                        // The two functions' references do not line up, so
+                        // the pair differs already; and what it enters may.
+                        if may {
+                            unproven_bits |= unproven::CALLS;
+                        } else {
+                            differs_here = true;
+                        }
                         continue;
                     };
-                    if runs.contains(&(old_target, new_target)) {
-                        continue;
-                    }
-                    let found = compare(old_target, new_target);
-                    if !same(&found) {
-                        enters_changed = true;
-                        continue;
-                    }
-                    if found.same_code {
-                        unproven_bits |= found.unproven | unproven::CALLS;
-                    }
-                    if extent_unproven(old, old_target) || extent_unproven(new, new_target) {
-                        unproven_bits |= unproven::EXTENT;
-                    }
-                    // Parts of its own are not compared here.
-                    if !old.parts[old_target as usize].is_empty()
-                        || !new.parts[new_target as usize].is_empty()
+                    // A part no jump enters (a table or a landing pad may):
+                    // nothing here says what it corresponds to.
+                    let faced = |target: u32, of: fn(&Entry) -> Option<u32>| {
+                        entries.iter().any(|entry| of(entry) == Some(target))
+                    };
+                    if !unpaired[0].iter().all(|part| faced(*part, |entry| entry.0))
+                        || !unpaired[1].iter().all(|part| faced(*part, |entry| entry.1))
                     {
                         unproven_bits |= unproven::CALLS;
                     }
-                    assumes |= found.assumes;
-                    runs.push((old_target, new_target));
+                    for entry in entries {
+                        let (Some(old_target), Some(new_target)) = entry else {
+                            unproven_bits |= unproven::CALLS;
+                            continue;
+                        };
+                        let entered = Run {
+                            old: old_target,
+                            new: new_target,
+                            direct: true,
+                            may: run.may || may,
+                        };
+                        if runs.iter().any(|other| other.covers(&entered)) {
+                            continue;
+                        }
+                        let found = compare(old_target, new_target);
+                        if !same(&found) {
+                            if may {
+                                unproven_bits |= unproven::CALLS;
+                            } else {
+                                differs_here = true;
+                            }
+                            continue;
+                        }
+                        if found.same_code {
+                            unproven_bits |= found.unproven | unproven::CALLS;
+                        }
+                        if extent_unproven(old, old_target) || extent_unproven(new, new_target) {
+                            unproven_bits |= unproven::EXTENT;
+                        }
+                        assumes |= found.assumes;
+                        runs.push(entered);
+                    }
+                }
+                if differs_here && run.may {
+                    unproven_bits |= unproven::CALLS;
+                } else if differs_here {
+                    enters_changed = true;
                 }
             }
             let pair = &mut pairs[at];
@@ -4105,29 +4258,49 @@ fn compare_parts(
     }
 }
 
+/// Two pieces of code a pair of functions runs, compared with each other.
+#[derive(Clone, Copy)]
+struct Run {
+    old: u32,
+    new: u32,
+    /// Compared directly, having no pair.
+    direct: bool,
+    /// It may be a function of its own, or is entered from code that may be
+    /// (see [`Side::may_run`]).
+    may: bool,
+}
+
+impl Run {
+    fn own(old: u32, new: u32) -> Self {
+        Self {
+            old,
+            new,
+            direct: false,
+            may: false,
+        }
+    }
+
+    /// Whether what `self` enters answers for `other` too.
+    fn covers(&self, other: &Self) -> bool {
+        (self.old, self.new) == (other.old, other.new) && (!self.may || other.may)
+    }
+}
+
+/// The function a jump enters in the old build and in the new one.
+type Entry = (Option<u32>, Option<u32>);
+
 /// What the jumps of two functions compared with each other enter where
-/// either one enters code with no pair that it runs as its own (see
-/// [`Side::jumps_back`]): the function each side's jump goes to, none where
-/// it goes to no function's start. Jumps correspond by their place among the
-/// references, so None when the two functions' references do not line up
-/// (then their instructions differ) and there is such code.
+/// either one enters one of its `unpaired` functions (old, new), which no
+/// pair answers for: the function each side's jump goes to, none where it goes to no
+/// function's start. Jumps correspond by their place among the references,
+/// so None when the two functions' references do not line up (then their
+/// instructions differ) and there is such code.
 fn unpaired_entries(
     old: &Side<'_>,
     new: &Side<'_>,
     (old_run, new_run): (u32, u32),
-    (old_pair, new_pair): (&[Option<u32>], &[Option<u32>]),
-) -> Option<BTreeSet<(Option<u32>, Option<u32>)>> {
-    let unpaired = |side: &Side<'_>, run: u32, pair_of: &[Option<u32>]| -> Vec<u32> {
-        side.jumps_back[run as usize]
-            .iter()
-            .copied()
-            .filter(|target| pair_of[*target as usize].is_none())
-            .collect()
-    };
-    let (olds, news) = (
-        unpaired(old, old_run, old_pair),
-        unpaired(new, new_run, new_pair),
-    );
+    [olds, news]: &[Vec<u32>; 2],
+) -> Option<BTreeSet<Entry>> {
     let mut entered = BTreeSet::new();
     if olds.is_empty() && news.is_empty() {
         return Some(entered);

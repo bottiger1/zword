@@ -224,6 +224,8 @@ pub(crate) struct Reference {
     /// slot's address, writes it, or reads past it), the target is the
     /// place it names, and nothing proves the reference.
     pub through: bool,
+    /// An x86 conditional jump that leaves the function's extent.
+    pub conditional: bool,
 }
 
 /// Views of one place: the most a stored reference row holds, in the bits
@@ -232,12 +234,17 @@ const MAX_VIEW: u16 = 0x3fff;
 const VIEW_SHIFT: u32 = 17;
 /// The bit of that word that says the reference is through a slot.
 const THROUGH: u32 = 1 << 16;
+/// The bits of that word's low byte that hold the kind, and the one that
+/// says the reference is a conditional jump.
+const KIND_MASK: u32 = 0x7f;
+const CONDITIONAL: u32 = 1 << 7;
 
 impl Reference {
-    /// The kind, width, slot mark, view and indexed mark in a stored row's
+    /// The kind, conditional mark, width, slot mark, view and indexed mark in a stored row's
     /// last word.
     fn packed(&self) -> u32 {
         self.kind as u32
+            | if self.conditional { CONDITIONAL } else { 0 }
             | u32::from(self.width) << 8
             | if self.through { THROUGH } else { 0 }
             | u32::from(self.view & MAX_VIEW) << VIEW_SHIFT
@@ -250,11 +257,12 @@ impl Reference {
         Some(Self {
             target: u64_at(row, 0),
             instruction: u32_at(row, 8),
-            kind: RefKind::from_u32(packed & 0xff)?,
+            kind: RefKind::from_u32(packed & KIND_MASK)?,
             width: (packed >> 8) as u8,
             view: (packed >> VIEW_SHIFT) as u16 & MAX_VIEW,
             indexed: packed >> 31 != 0,
             through: packed & THROUGH != 0,
+            conditional: packed & CONDITIONAL != 0,
         })
     }
 
@@ -331,7 +339,16 @@ impl Decoded {
             view: 0,
             indexed: false,
             through: false,
+            conditional: false,
         });
+    }
+
+    /// A conditional jump that leaves the function's extent.
+    fn conditional_jump(&mut self, target: u64) {
+        self.reference(RefKind::Jump, target);
+        if let Some(reference) = self.references.last_mut() {
+            reference.conditional = true;
+        }
     }
 
     /// A data reference whose target a register is added to (see
@@ -345,6 +362,7 @@ impl Decoded {
             view: 0,
             indexed: true,
             through: false,
+            conditional: false,
         });
     }
 
@@ -360,6 +378,7 @@ impl Decoded {
             view: 0,
             indexed: false,
             through: true,
+            conditional: false,
         });
     }
 
@@ -373,6 +392,7 @@ impl Decoded {
             view: 0,
             indexed: false,
             through: false,
+            conditional: false,
         });
     }
 
@@ -703,7 +723,7 @@ fn short_strings(
         .iter()
         .flat_map(|rows| (0..rows.len() / REF_BYTES).map(|at| &rows[at * REF_BYTES..][..REF_BYTES]))
     {
-        if RefKind::from_u32(u32_at(row, 12) & 0xff) != Some(RefKind::Data) {
+        if RefKind::from_u32(u32_at(row, 12) & KIND_MASK) != Some(RefKind::Data) {
             continue;
         }
         let only_taken = taken.entry(u64_at(row, 0)).or_insert(true);
@@ -1553,7 +1573,7 @@ fn decode_x86(
             FlowControl::ConditionalBranch => match near {
                 Some(target) if inside(target) => Flow::Conditional(Some(target)),
                 Some(target) => {
-                    decoded.reference(RefKind::Jump, target);
+                    decoded.conditional_jump(target);
                     Flow::Conditional(None)
                 }
                 None => Flow::Conditional(None),
@@ -2836,7 +2856,7 @@ fn piece_rows(
     };
     let goes_to = |row: &[u8]| {
         matches!(
-            RefKind::from_u32(u32_at(row, 12) & 0xff),
+            RefKind::from_u32(u32_at(row, 12) & KIND_MASK),
             Some(RefKind::Call | RefKind::Jump)
         )
         .then(|| u64_at(row, 0))
@@ -4598,6 +4618,7 @@ mod tests {
                 view,
                 indexed,
                 through,
+                conditional: false,
             };
             let mut row = 0x40_2000_u64.to_le_bytes().to_vec();
             row.extend(7_u32.to_le_bytes());
@@ -4609,6 +4630,17 @@ mod tests {
                 (read.view, read.indexed, read.through),
                 (view, indexed, through)
             );
+            assert!(!read.conditional);
+        }
+        let mut decoded = Decoded::default();
+        decoded.conditional_jump(0x40_1000);
+        decoded.reference(RefKind::Jump, 0x40_1000);
+        for (reference, conditional) in decoded.references.iter().zip([true, false]) {
+            let mut row = 0x40_1000_u64.to_le_bytes().to_vec();
+            row.extend(0_u32.to_le_bytes());
+            row.extend(reference.packed().to_le_bytes());
+            let read = Reference::from_row(&row).unwrap();
+            assert_eq!((read.kind, read.conditional), (RefKind::Jump, conditional));
         }
     }
 

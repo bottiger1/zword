@@ -347,8 +347,8 @@ fn unsupported(message: String) -> Value {
 /// elsewhere, entered by one other row only, and a row entered only by one
 /// function's direct jumps: see [`crate::elf_cold_parts::Owners`]); and the
 /// x86-64 ELF functions only conditional jumps enter (see
-/// [`crate::elf_cold_parts::Owners::branched`]). None for other formats or
-/// an image that does not open.
+/// [`crate::elf_cold_parts::Owners::branched`]), with what the symbols say
+/// of them. None for other formats or an image that does not open.
 fn tied(session: &Session<'_>, index: &FunctionIndex) -> Result<matcher::Tied> {
     if index.header.format != "pe" && index.header.format != "elf" {
         return Ok(matcher::Tied::default());
@@ -356,7 +356,7 @@ fn tied(session: &Session<'_>, index: &FunctionIndex) -> Result<matcher::Tied> {
     Ok(match session.image()? {
         Ok((snapshot, image)) if index.header.format == "pe" => matcher::Tied {
             chained: crate::quick_refs::pe_chained_parents(snapshot, image, index),
-            branched: Vec::new(),
+            ..matcher::Tied::default()
         },
         Ok((_, image)) if image.info.architecture == "x86_64" => {
             let mut chained: Vec<(u32, u32)> = image
@@ -374,7 +374,12 @@ fn tied(session: &Session<'_>, index: &FunctionIndex) -> Result<matcher::Tied> {
                 .iter()
                 .filter_map(|&start| Some(index.at_entry(start)?.ordinal as u32))
                 .collect();
-            matcher::Tied { chained, branched }
+            matcher::Tied {
+                chained,
+                branched,
+                split: matcher::split_names(index),
+                branches: true,
+            }
         }
         _ => matcher::Tied::default(),
     })
