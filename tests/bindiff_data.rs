@@ -6957,3 +6957,178 @@ fn equal_is_true_only_for_what_is_proven_the_same() {
         }
     }
 }
+
+/// The builds of runtime.cc a pair of names stands for, written out of the
+/// fixtures, and their answers by the name of a function's old side: what
+/// differs, and why where that is a runtime binding.
+struct RuntimeBuilds {
+    scratch: Scratch,
+}
+
+impl RuntimeBuilds {
+    fn new(name: &str) -> Self {
+        Self {
+            scratch: Scratch::new(name),
+        }
+    }
+
+    fn image(&self, name: &str) -> String {
+        let path = self.scratch.0.join(format!("{name}.so"));
+        if !path.exists() {
+            let file = std::fs::File::open(fixture(&format!("runtime_{name}.so.gz"))).unwrap();
+            let mut bytes = flate2::read::GzDecoder::new(file);
+            std::io::copy(&mut bytes, &mut std::fs::File::create(&path).unwrap()).unwrap();
+        }
+        path.to_string_lossy().into_owned()
+    }
+
+    fn answer(&self, old: &str, new: &str, extra: &[&str]) -> Value {
+        let (old, new) = (self.image(old), self.image(new));
+        let mut args = vec!["diff", &old, &new, "--limit", "256"];
+        args.extend_from_slice(extra);
+        zword(&self.scratch.0.join("store"), &args)
+    }
+
+    /// The changed rows by old name: the kinds of change, and the reasons
+    /// of a runtime binding.
+    fn changed(&self, old: &str, new: &str, extra: &[&str]) -> HashMap<String, (String, String)> {
+        let mut args = vec!["--view", "changed"];
+        args.extend_from_slice(extra);
+        let answer = self.answer(old, new, &args);
+        assert!(answer["next_offset"].is_null(), "{answer}");
+        let list = |value: &Value| -> String {
+            let list = value.as_array().into_iter().flatten();
+            list.map(|kind| kind.as_str().unwrap())
+                .collect::<Vec<_>>()
+                .join("+")
+        };
+        answer["rows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{answer}"))
+            .iter()
+            .filter_map(|row| {
+                let name = row["old"]["name"].as_str()?.to_owned();
+                Some((name, (list(&row["changes"]), list(&row["runtime_binding"]))))
+            })
+            .collect()
+    }
+}
+
+/// The functions of runtime.cc that name nothing but the runtime's beside
+/// the program's own, which is the same in every build.
+const NAMES_THE_RUNTIME: [&str; 6] = [
+    "_Z7guardedi",
+    "_Z7droppedPi",
+    "_Z4bothiPi",
+    "_Z13type_of_shapev",
+    "_Z7the_rowv",
+    "_ZN5ShapeD0Ev",
+];
+const IMPORTED: &str = "import_against_own_definition";
+const BY_NAME: &str = "bound_by_name_against_bound_directly";
+
+#[test]
+fn a_runtime_linked_in_or_imported_is_a_change_of_its_own_kind() {
+    let builds = RuntimeBuilds::new("bindiff-data-runtime");
+    // The runtime's names are imported, bound by name to what the image
+    // has, or bound to that directly.
+    for (one, other, reason) in [
+        ("import", "own", IMPORTED),
+        ("import", "hidden", IMPORTED),
+        ("own", "hidden", BY_NAME),
+    ] {
+        for (old, new) in [(one, other), (other, one)] {
+            let changed = builds.changed(old, new, &[]);
+            for function in NAMES_THE_RUNTIME {
+                assert_eq!(
+                    changed.get(function),
+                    Some(&("runtime_binding".to_owned(), reason.to_owned())),
+                    "{old} {new} {function}: {changed:?}"
+                );
+            }
+            assert!(!changed.contains_key("_Z5plaini"), "{old} {new}");
+            // Counted apart, among the changed, and left out on request.
+            let of_kind = changed.values().filter(|row| row.0 == "runtime_binding");
+            let of_kind = of_kind.count();
+            let summary = builds.answer(old, new, &["--except-runtime-binding"]);
+            let counts = &summary["counts"];
+            assert!(counts["runtime_binding"].as_u64() >= Some(of_kind as u64));
+            assert_eq!(
+                counts["runtime_binding_by_reason"][reason], counts["runtime_binding"],
+                "{counts}"
+            );
+            assert_eq!(
+                summary["filtered_counts"]["changed"].as_u64().unwrap()
+                    + counts["runtime_binding"].as_u64().unwrap(),
+                counts["changed"].as_u64().unwrap(),
+                "{summary}"
+            );
+            assert_eq!(summary["filters"]["except_runtime_binding"], true);
+            let left = builds.changed(old, new, &["--except-runtime-binding"]);
+            assert_eq!(left.len(), changed.len() - of_kind, "{left:?}");
+            assert!(left.values().all(|row| row.0 != "runtime_binding"));
+        }
+    }
+}
+
+#[test]
+fn an_operator_delete_of_the_program_is_no_runtime_binding() {
+    let builds = RuntimeBuilds::new("bindiff-data-runtime-replaced");
+    for (old, new) in [
+        ("import", "own_replace"),
+        ("own_replace", "import"),
+        ("hidden", "own_replace"),
+        ("own_replace", "hidden"),
+    ] {
+        let changed = builds.changed(old, new, &["--except-runtime-binding"]);
+        for function in ["_Z7droppedPi", "_Z4bothiPi"] {
+            assert_eq!(
+                changed.get(function).map(|row| row.0.as_str()),
+                Some("call_targets"),
+                "{old} {new} {function}: {changed:?}"
+            );
+        }
+        // Its destructor calls it too.
+        assert!(changed.contains_key("_ZN5ShapeD0Ev"), "{old} {new}");
+        assert!(!changed.contains_key("_Z7guardedi"), "{old} {new}");
+    }
+}
+
+#[test]
+fn a_change_beside_a_runtime_binding_keeps_all_its_kinds() {
+    let builds = RuntimeBuilds::new("bindiff-data-runtime-edited");
+    for (old, new, calls) in [
+        ("import", "hidden_edit", true),
+        ("hidden_edit", "import", true),
+        ("own", "hidden_edit", true),
+        // Built the same way, for what the edit alone changes.
+        ("hidden", "hidden_edit", false),
+        ("import", "import_edit", false),
+    ] {
+        let changed = builds.changed(old, new, &["--except-runtime-binding"]);
+        let kinds = |function: &str| {
+            let row = changed.get(function);
+            row.unwrap_or_else(|| panic!("{old} {new} {function}: {changed:?}"))
+        };
+        assert_eq!(kinds("_Z14the_edited_rowv").0, "data", "{old} {new}");
+        let edited = &kinds("_Z6editedi").0;
+        assert_eq!(edited.contains("call_targets"), calls, "{edited}");
+        assert!(edited != "call_targets", "{old} {new}");
+        for function in NAMES_THE_RUNTIME {
+            assert!(!changed.contains_key(function), "{old} {new} {function}");
+        }
+    }
+}
+
+#[test]
+fn a_runtime_without_symbols_is_not_known() {
+    let builds = RuntimeBuilds::new("bindiff-data-runtime-stripped");
+    // The build that links the runtime in, hidden, has no names: nothing
+    // says that its operator delete is not the program's.
+    for (old, new) in [("import", "hidden_s"), ("hidden_s", "import")] {
+        let answer = builds.answer(old, new, &[]);
+        let counts = &answer["counts"];
+        assert!(counts["changed"].as_u64() > Some(0), "{counts}");
+        assert_eq!(counts["runtime_binding"], 0, "{counts}");
+    }
+}

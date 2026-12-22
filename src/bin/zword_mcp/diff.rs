@@ -90,6 +90,16 @@ pub(crate) struct DiffRequest {
     /// stays.
     #[serde(default)]
     pub except_same_change: bool,
+    /// Leave out changed pairs whose only kind of change is
+    /// runtime_binding: the code and data are the same but for how names of
+    /// the C++ runtime (operator delete, __cxa_guard_acquire, the classes
+    /// of type information) are bound, which one build imports and the
+    /// other links in, or which one binds by name and the other directly.
+    /// Only ELF builds with symbols have such pairs: it takes proof that
+    /// the definition is the runtime's, not one of the program's own. The
+    /// counts say how many there are.
+    #[serde(default)]
+    pub except_runtime_binding: bool,
     /// Leave out rows whose name on either side is one of these (names a
     /// reply with names true listed, recorded from an earlier diff). A name
     /// several functions of a build carry leaves none of them out; the
@@ -165,6 +175,7 @@ impl DiffRequest {
             also_changed_in: self.also_changed_in.clone(),
             except_changed_in: self.except_changed_in.clone(),
             except_same_change: self.except_same_change,
+            except_runtime_binding: self.except_runtime_binding,
             except_names: self.except_names.clone(),
             except_names_notes: 0,
             names: self.names,
@@ -191,6 +202,7 @@ impl DiffRequest {
                 "also_changed_in": self.also_changed_in,
                 "except_changed_in": self.except_changed_in,
                 "except_same_change": self.except_same_change,
+                "except_runtime_binding": self.except_runtime_binding,
                 "except_names": self.except_names,
                 "names": self.names,
                 "demangle": self.demangle,

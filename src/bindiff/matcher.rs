@@ -95,22 +95,32 @@ pub(crate) mod unproven {
 
 /// What differs in a changed pair.
 pub(crate) mod change {
-    pub const INSTRUCTIONS: u8 = 1;
-    pub const CALL_TARGETS: u8 = 2;
-    pub const STRINGS: u8 = 4;
-    pub const CONSTANTS: u8 = 8;
-    pub const SIZE: u8 = 16;
+    pub const INSTRUCTIONS: u16 = 1;
+    pub const CALL_TARGETS: u16 = 2;
+    pub const STRINGS: u16 = 4;
+    pub const CONSTANTS: u16 = 8;
+    pub const SIZE: u16 = 16;
     /// The same instructions in the same order, with other registers,
     /// immediates, displacements or branch targets.
-    pub const OPERANDS: u8 = 32;
+    pub const OPERANDS: u16 = 32;
     /// Data references other than strings: a function or import taken as
     /// data, another place, or read-only data that holds something else.
-    pub const DATA: u8 = 64;
+    pub const DATA: u16 = 64;
     /// A part of the function's own code (a cold block, a split-off
     /// part) differs.
-    pub const PART: u8 = 128;
+    pub const PART: u16 = 128;
+    /// Only how a name of the C++ runtime's is bound differs, and nothing
+    /// else in the pair: one build imports it and the other has the
+    /// runtime's own definition in the image (see [`super::Rebound`]).
+    pub const RUNTIME_IMPORT: u16 = 256;
+    /// The same where both images define it, and a slot of one is bound to
+    /// it by its name (another module may take its place) and that of the
+    /// other directly.
+    pub const RUNTIME_BY_NAME: u16 = 512;
+    /// A pair with one of these bits has no other.
+    pub const RUNTIME: u16 = RUNTIME_IMPORT | RUNTIME_BY_NAME;
 
-    pub fn names(bits: u8) -> Vec<&'static str> {
+    pub fn names(bits: u16) -> Vec<&'static str> {
         [
             (INSTRUCTIONS, "instructions"),
             (PART, "cold_part"),
@@ -120,11 +130,26 @@ pub(crate) mod change {
             (DATA, "data"),
             (CONSTANTS, "constants"),
             (SIZE, "size"),
+            (RUNTIME, "runtime_binding"),
         ]
         .iter()
         .filter(|(bit, _)| bits & bit != 0)
         .map(|(_, name)| *name)
         .collect()
+    }
+
+    /// What each bit of [`RUNTIME`] says, as the rows and counts name it.
+    pub const RUNTIME_REASONS: [(u16, &str); 2] = [
+        (RUNTIME_IMPORT, "import_against_own_definition"),
+        (RUNTIME_BY_NAME, "bound_by_name_against_bound_directly"),
+    ];
+
+    pub fn runtime_reasons(bits: u16) -> Vec<&'static str> {
+        RUNTIME_REASONS
+            .iter()
+            .filter(|(bit, _)| bits & bit != 0)
+            .map(|(_, name)| *name)
+            .collect()
     }
 }
 
@@ -140,10 +165,11 @@ pub(crate) struct Pair {
     /// The same code, but some reference names something the mapping of
     /// the builds does not place (see [`UNPROVEN`]).
     pub same_code: bool,
-    /// For a `same_code` pair: which references are unproven (see
+    /// For a `same_code` pair, and one that differs in a runtime binding
+    /// alone ([`change::RUNTIME`]): which references are unproven (see
     /// [`unproven`]).
     pub unproven: u8,
-    pub changes: u8,
+    pub changes: u16,
     /// Candidate sources of a structural match.
     pub sources: u8,
     /// A pair of parts of paired functions' code (see [`Side::part_of`]):
@@ -159,6 +185,33 @@ pub(crate) struct Pair {
     /// key qualifiers that carry them ([`ASSUMED`], [`TERMINATED`]); zero
     /// for none.
     pub assumes: u8,
+}
+
+impl Pair {
+    /// Two parts of paired owners to compare, whatever the matching made of
+    /// them.
+    fn of_parts(old: u32, new: u32) -> Self {
+        Self {
+            old,
+            new,
+            basis: basis::STRUCTURE,
+            confidence: 0,
+            similarity: 0,
+            identical: false,
+            same_code: false,
+            unproven: 0,
+            changes: 0,
+            sources: 0,
+            part: true,
+            enters_changed: false,
+            assumes: 0,
+        }
+    }
+
+    /// Whether nothing differs but how names of the C++ runtime are bound.
+    pub fn is_runtime_binding(&self) -> bool {
+        self.changes & change::RUNTIME != 0
+    }
 }
 
 #[derive(Debug, Default)]
@@ -185,6 +238,10 @@ pub(crate) enum Identity {
     Indirect(u32),
     /// An import, by the hash of its name.
     Import(u64),
+    /// A function or object of the C++ runtime's that one build imports and
+    /// the other defines, by the hash of its name, where that is no
+    /// difference (see [`Rebound`]).
+    Runtime(u64),
     /// A string, by the hash of its content.
     String(u64),
     /// A slot or data address that names nothing else.
@@ -230,7 +287,21 @@ fn defined_function_key(name: &str, version: &str) -> u64 {
     hash.finish()
 }
 
+/// Which bindings of the C++ runtime's names a comparison takes for no
+/// difference, each proven (see [`super::runtime`]): it says whether a pair
+/// differs in anything else (see [`runtime_bindings`]).
+#[derive(Debug, Clone, Default)]
+struct Rebound<'a> {
+    /// The names one build imports and the other defines.
+    imported: HashSet<&'a str>,
+    /// The names both define: bound by name in one, directly in the other.
+    defined: HashSet<&'a str>,
+    /// What this build defines of `imported`, by address.
+    own: HashMap<u64, &'a str>,
+}
+
 /// What the references of one build name.
+#[derive(Clone)]
 pub(crate) struct Resolver<'a> {
     pub features: &'a Features,
     pub index: &'a FunctionIndex,
@@ -301,6 +372,8 @@ pub(crate) struct Resolver<'a> {
     /// Where the objects data symbols size end, by address: read for the
     /// pair view alone (see [`Self::read_object_ends`]).
     object_ends: HashMap<u64, u64>,
+    /// `None` but where [`runtime_bindings`] compares.
+    rebound: Option<Rebound<'a>>,
 }
 
 /// Which run of an indirect function's resolver fills a slot.
@@ -721,6 +794,7 @@ impl<'a> Resolver<'a> {
             other_names,
             shared_data_names,
             object_ends: HashMap::new(),
+            rebound: None,
         };
         resolver.leads_to_indirect = resolver.places_that_lead_to_indirect();
         resolver
@@ -1143,12 +1217,73 @@ impl<'a> Resolver<'a> {
     }
 
     pub fn identity(&self, kind: RefKind, target: u64, width: u8) -> Identity {
-        match self.target(kind, target, width) {
+        let named = self.target(kind, target, width);
+        if let Some(rebound) = &self.rebound
+            && let Some(identity) = self.rebound_identity(rebound, kind, target, named)
+        {
+            return identity;
+        }
+        match named {
             Target::Function(ordinal) => Identity::Function(ordinal),
             Target::Indirect(_, resolver) => Identity::Indirect(resolver),
             Target::Import(name) => Identity::Import(self.import_hash(name, kind, target)),
             Target::String(hash) => Identity::String(hash),
             Target::Other => Identity::Other,
+        }
+    }
+
+    /// What a reference that is `named` so names where it does not matter
+    /// how `rebound` is bound. `None` where that says nothing of it.
+    fn rebound_identity(
+        &self,
+        rebound: &Rebound<'_>,
+        kind: RefKind,
+        target: u64,
+        named: Target<'a>,
+    ) -> Option<Identity> {
+        let runtime = |name: &str| Some(Identity::Runtime(name_hash(name)));
+        let own = |address: u64| rebound.own.get(&address).and_then(|name| runtime(name));
+        let through_slot = match named {
+            Target::Import(_) => true,
+            Target::Other => matches!(kind, RefKind::SlotCall | RefKind::SlotJump),
+            _ => false,
+        };
+        let slot = through_slot
+            .then(|| self.import_slot(kind, target))
+            .flatten();
+        if let Some((slot, defined)) =
+            slot.and_then(|slot| Some((slot, self.defined_slots.get(&slot)?)))
+        {
+            if rebound.imported.contains(defined.name) {
+                return runtime(defined.name);
+            }
+            if !rebound.defined.contains(defined.name) {
+                return None;
+            }
+            let function = self.index.at_entry(*self.slot_holds.get(&slot)?)?;
+            return Some(Identity::Function(function.ordinal as u32));
+        }
+        match named {
+            Target::Import(name) if rebound.imported.contains(name) => runtime(name),
+            Target::Function(ordinal) => {
+                own(self.features.functions.get(ordinal as usize)?.address)
+            }
+            Target::Other if kind == RefKind::Data => own(target),
+            _ => None,
+        }
+    }
+
+    /// This build with `features` in place of its own, which differ in what
+    /// their places hold alone, and `rebound`.
+    fn rebound<'b>(&self, features: &'b Features, rebound: Rebound<'b>) -> Resolver<'b>
+    where
+        'a: 'b,
+    {
+        Resolver {
+            features,
+            named: vec![Cell::new(Named::UNKNOWN); features.pointers.len()],
+            rebound: Some(rebound),
+            ..self.clone()
         }
     }
 
@@ -2025,6 +2160,9 @@ const GROUP: u8 = 13;
 /// The tag of an indirect function, keyed by its resolver.
 const INDIRECT: u8 = 14;
 
+/// The tag of [`Identity::Runtime`].
+const RUNTIME: u8 = 15;
+
 /// How one build's references are keyed for comparison with the other's.
 pub(crate) struct KeyContext<'k, 'a> {
     pub resolver: &'k Resolver<'a>,
@@ -2420,6 +2558,10 @@ impl KeyContext<'_, '_> {
                         .copied_import(reference.target, reference.width)
                 })
                 .flatten();
+                if let Identity::Runtime(name) = identity {
+                    let unproven = if reference.indexed { UNPROVEN } else { 0 };
+                    return (RUNTIME | unproven, *name);
+                }
                 let (tag, key) = Self::copied_import(copied, || {
                     self.reference_key(*identity, reference, level, &mut code)
                 });
@@ -2563,6 +2705,7 @@ impl KeyContext<'_, '_> {
                 (3 | UNPROVEN, name)
             }
             Identity::Import(name) => (3, name),
+            Identity::Runtime(name) => (RUNTIME, name),
             Identity::String(text) => (4 | TERMINATED, text),
             Identity::Other if matches!(reference.kind, RefKind::Call | RefKind::Jump) => {
                 let next = code.len() as u64;
@@ -3214,6 +3357,7 @@ pub(crate) fn split_names(index: &FunctionIndex) -> Vec<(u32, u32)> {
 }
 
 /// One build, prepared for matching.
+#[derive(Clone)]
 pub(crate) struct Side<'a> {
     pub features: &'a Features,
     pub resolver: Resolver<'a>,
@@ -3763,6 +3907,32 @@ impl<'a> Side<'a> {
             .collect();
         side.find_parts(tied, &own_unwind, &symbols);
         side
+    }
+
+    /// See [`Resolver::rebound`].
+    fn rebound<'b>(&self, features: &'b Features, rebound: Rebound<'b>) -> Side<'b>
+    where
+        'a: 'b,
+    {
+        let resolver = self.resolver.rebound(features, rebound);
+        let identities = features
+            .functions
+            .iter()
+            .map(|function| {
+                let references = features.references_of(function).iter();
+                references
+                    .map(|reference| {
+                        resolver.identity(reference.kind, reference.target, reference.width)
+                    })
+                    .collect()
+            })
+            .collect();
+        Side {
+            features,
+            resolver,
+            identities,
+            ..self.clone()
+        }
     }
 
     /// The parts of each function's own code, taken only on proof: a part
@@ -5309,21 +5479,7 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
         // Two parts of paired owners compared as classify compares a pair,
         // whatever the matching made of them (see `compare_parts`).
         let judge = |old_part: u32, new_part: u32| {
-            let mut pair = Pair {
-                old: old_part,
-                new: new_part,
-                basis: basis::STRUCTURE,
-                confidence: 0,
-                similarity: 0,
-                identical: false,
-                same_code: false,
-                unproven: 0,
-                changes: 0,
-                sources: 0,
-                part: true,
-                enters_changed: false,
-                assumes: 0,
-            };
+            let mut pair = Pair::of_parts(old_part, new_part);
             classify(
                 old,
                 new,
@@ -5383,6 +5539,18 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
         ));
         previous_groups = Some(groups);
     }
+    if use_names {
+        runtime_bindings(
+            (old, new),
+            (&matching.old_pair, &matching.new_pair),
+            &outcome.groups,
+            (&slot_pairs, &dependent_pairs),
+            &map,
+            &graphs.borrow(),
+            &unclassified,
+            &mut pairs,
+        );
+    }
     // A part pair whose owners are paired with each other is folded into
     // the owner pair, which compare_parts marked if the part differs.
     let parts: Vec<bool> = pairs
@@ -5411,6 +5579,227 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
     pairs.sort_unstable_by_key(|pair| pair.old);
     outcome.pairs = pairs;
     outcome
+}
+
+/// Mark the pairs of which nothing differs but how names of the C++ runtime
+/// are bound ([`change::RUNTIME`]).
+///
+/// The pairs whose instructions are the same and that differ are compared
+/// again as before, with one thing changed in both builds: a name that one
+/// imports and the other defines is itself, whoever defines it, and a slot
+/// bound by the name of what the image defines holds its address, as one
+/// bound directly does. Only names whose definition is proven to be the
+/// runtime's take part (see [`super::runtime`]). A pair that is then the
+/// same, or the same code with references unproven, differs in no more than
+/// that. Any other stays as it was found, with all its kinds. Each of the
+/// two alone then says which the pair needs.
+#[allow(clippy::too_many_arguments)]
+fn runtime_bindings(
+    (old, new): (&Side<'_>, &Side<'_>),
+    (old_pair, new_pair): (&[Option<u32>], &[Option<u32>]),
+    groups: &[(Vec<u32>, Vec<u32>)],
+    (slot_pairs, dependent_pairs): (&[bool], &[bool]),
+    map: &DataMap,
+    graphs: &Graphs,
+    unclassified: &[Pair],
+    pairs: &mut [Pair],
+) {
+    let definitions = [old, new].map(|side| super::runtime::definitions(side.resolver.index));
+    if definitions.iter().all(HashMap::is_empty) {
+        return;
+    }
+    let same = |pair: &Pair| pair.identical || pair.same_code;
+    let differ: Vec<usize> = (0..pairs.len())
+        .filter(|at| {
+            let pair = &pairs[*at];
+            let (of, nf) = (
+                &old.features.functions[pair.old as usize],
+                &new.features.functions[pair.new as usize],
+            );
+            !same(pair)
+                && old.features.strict_of(of) == new.features.strict_of(nf)
+                && old.features.constants_of(of) == new.features.constants_of(nf)
+        })
+        .collect();
+    if differ.is_empty() {
+        return;
+    }
+    // What a build imports: the names no symbol of its own has.
+    let imports = [old, new].map(|side| {
+        let resolver = &side.resolver;
+        let slots = resolver.imports_at.iter();
+        slots
+            .filter(|(slot, _)| !resolver.defined_slots.contains_key(slot))
+            .map(|(_, name)| *name)
+            .collect::<HashSet<&str>>()
+    });
+    let mut imported: HashSet<&str> = HashSet::new();
+    for (one, other) in [(0, 1), (1, 0)] {
+        let names = definitions[one].keys().copied();
+        imported.extend(
+            names.filter(|name| imports[other].contains(name) && !imports[one].contains(name)),
+        );
+    }
+    // How slots of code, and slots in data, are bound to what each build
+    // defines itself: where both builds bind a name so and not alike, that
+    // is another difference.
+    type Bound<'a> = HashMap<&'a str, BTreeSet<(Option<SlotLookup>, &'a str)>>;
+    let slots = [old, new].map(|side| {
+        let header = &side.features.header;
+        let mut code: Bound<'_> = HashMap::new();
+        for (_, name, version, _, lookup) in &header.defined_slots {
+            let how = (Some(*lookup), version.as_str());
+            code.entry(name).or_default().insert(how);
+        }
+        let mut data: Bound<'_> = HashMap::new();
+        for slot in header.runtime_places.iter().flat_map(|place| &place.slots) {
+            if slot.by_name
+                && let Some(name) = side.features.runtime_name(slot.name)
+            {
+                let version = slot.version.and_then(|at| side.features.runtime_name(at));
+                let how = (None, version.unwrap_or_default());
+                data.entry(name).or_default().insert(how);
+            }
+        }
+        [code, data]
+    });
+    let alike = |name: &str| {
+        slots[0]
+            .iter()
+            .zip(&slots[1])
+            .all(|(one, other)| match (one.get(name), other.get(name)) {
+                (Some(one), Some(other)) => one == other,
+                _ => true,
+            })
+    };
+    let defined: HashSet<&str> = definitions[0]
+        .keys()
+        .copied()
+        .filter(|name| definitions[1].contains_key(name) && alike(name))
+        .collect();
+    let compare = |import: bool, by_name: bool, which: &[usize], pairs: &[Pair]| -> Vec<Pair> {
+        let chosen = |names: &HashSet<&'_ str>, wanted: bool| -> HashSet<String> {
+            let names = names.iter().filter(|_| wanted);
+            names.map(|name| (*name).to_owned()).collect()
+        };
+        let (imported, defined) = (chosen(&imported, import), chosen(&defined, by_name));
+        let bound = |side: usize| {
+            let features = [old, new][side].features;
+            let (imported, defined) = (&imported, &defined);
+            let own = &definitions[side];
+            move |slot: &super::features::RuntimeSlot| {
+                let name = features.runtime_name(slot.name)?;
+                if imported.contains(name) {
+                    // Of what this build defines, not of an address that
+                    // carries the name in one place of several.
+                    (slot.pointer.is_none() || own.contains_key(name)).then_some((100, false))
+                } else if defined.contains(name) && slot.pointer.is_some() {
+                    Some((101, true))
+                } else {
+                    None
+                }
+            }
+        };
+        let features = [
+            old.features.rebound(&bound(0)),
+            new.features.rebound(&bound(1)),
+        ];
+        let rebound = |side: usize| {
+            let mut own: HashMap<u64, &str> = HashMap::new();
+            for (name, address) in &definitions[side] {
+                if let Some(name) = imported.get(*name) {
+                    own.entry(*address)
+                        .and_modify(|known| *known = (*known).min(name.as_str()))
+                        .or_insert(name.as_str());
+                }
+            }
+            Rebound {
+                imported: imported.iter().map(String::as_str).collect(),
+                defined: defined.iter().map(String::as_str).collect(),
+                own,
+            }
+        };
+        let old = &old.rebound(&features[0], rebound(0));
+        let new = &new.rebound(&features[1], rebound(1));
+        let (old_deep, new_deep) = (DeepKeys::default(), DeepKeys::default());
+        let (old_groups, new_groups) = &group_keys(
+            old,
+            new,
+            groups,
+            old_pair,
+            new_pair,
+            slot_pairs,
+            dependent_pairs,
+            true,
+            map,
+        );
+        // With what the data of the pairs before says of which object is
+        // which.
+        let graphs = RefCell::new(graphs.clone());
+        let classify = |pair: &mut Pair| {
+            classify(
+                old,
+                new,
+                old_pair,
+                new_pair,
+                slot_pairs,
+                dependent_pairs,
+                true,
+                map,
+                (&old_deep, &new_deep),
+                (old_groups, new_groups),
+                &graphs,
+                pair,
+            );
+        };
+        let mut classified = pairs.to_vec();
+        for at in which {
+            classified[*at] = unclassified[*at];
+            classify(&mut classified[*at]);
+        }
+        let judge = |old_part: u32, new_part: u32| {
+            let mut pair = Pair::of_parts(old_part, new_part);
+            classify(&mut pair);
+            unprove_pair(old, new, &graphs.borrow(), &mut pair);
+            pair
+        };
+        loop {
+            graphs.borrow_mut().settle((&old.resolver, &new.resolver));
+            let mut pairs = classified.clone();
+            for at in which {
+                unprove_pair(old, new, &graphs.borrow(), &mut pairs[*at]);
+            }
+            compare_parts(old, new, old_pair, new_pair, &judge, &mut pairs);
+            if graphs.borrow().is_settled() {
+                return pairs;
+            }
+        }
+    };
+    let both = compare(true, true, &differ, pairs);
+    let alone = |found: &[Pair]| -> Vec<usize> {
+        let differ = differ.iter().copied();
+        differ.filter(|at| same(&found[*at])).collect()
+    };
+    let only = alone(&both);
+    if only.is_empty() {
+        return;
+    }
+    let import = compare(true, false, &only, pairs);
+    let by_name = compare(false, true, &only, pairs);
+    for at in only {
+        let pair = &mut pairs[at];
+        pair.changes = if same(&import[at]) {
+            change::RUNTIME_IMPORT
+        } else if same(&by_name[at]) {
+            change::RUNTIME_BY_NAME
+        } else {
+            change::RUNTIME
+        };
+        pair.unproven = both[at].unproven;
+        pair.assumes = both[at].assumes;
+        pair.enters_changed = false;
+        pair.similarity = pair.similarity.min(999);
+    }
 }
 
 /// Whether a pair rests on its callers' evidence and is not proven by its
@@ -5489,7 +5878,7 @@ struct Same {
 /// code takes its address or data points to it. One that stands for two
 /// proves nothing for any function that reaches it, unless a name says which
 /// it is. (Writable data is keyed by where it lies, which says as much.)
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Graphs {
     /// Each old object's new one; `None` where it stands for two.
     new_of: HashMap<u64, Option<Same>>,
@@ -6403,7 +6792,7 @@ fn compare_parts(
             // `Pair::assumes`: so is this pair.
             let mut assumes = 0;
             // A part whose counterpart is a row of its own: by its pair.
-            let mut by_pair = |pair: &Pair, differs: &mut bool, kinds: &mut u8| {
+            let mut by_pair = |pair: &Pair, differs: &mut bool, kinds: &mut u16| {
                 if !(pair.identical || pair.same_code) {
                     *differs = true;
                     *kinds |= pair.changes;
@@ -6912,7 +7301,7 @@ fn classify(
     };
     // Calls and strings compare as sets; other data and parts of the
     // function's own code in reference order.
-    let select = |side: &Side<'_>, ordinal: u32, keys: &[(u8, u64)], kind: u8| {
+    let select = |side: &Side<'_>, ordinal: u32, keys: &[(u8, u64)], kind: u16| {
         let function = &side.features.functions[ordinal as usize];
         let mut selected: Vec<(u8, u64)> = side
             .features
@@ -6957,7 +7346,7 @@ fn classify(
         }
     }
     // The same calls or strings in another order.
-    let ordered = |side: &Side<'_>, ordinal: u32, keys: &[(u8, u64)], kind: u8| {
+    let ordered = |side: &Side<'_>, ordinal: u32, keys: &[(u8, u64)], kind: u16| {
         let function = &side.features.functions[ordinal as usize];
         side.features
             .references_of(function)

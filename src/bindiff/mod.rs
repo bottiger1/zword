@@ -18,6 +18,7 @@ mod features;
 mod index_bounds;
 mod matcher;
 mod result;
+mod runtime;
 mod shifts;
 
 use std::{
@@ -157,6 +158,9 @@ pub struct Request {
     /// [`matcher::CodeKeys::key`]). A change shown different, or not shown the
     /// same, stays.
     pub except_same_change: bool,
+    /// Leave out the changed pairs of which nothing differs but how names of
+    /// the C++ runtime are bound (`runtime_binding`).
+    pub except_runtime_binding: bool,
     /// Leave out rows whose name on either side is one of these, for
     /// example names recorded from an earlier diff with `names`. `None`
     /// is no name filter; a list, even an empty one, is a filter the
@@ -189,6 +193,7 @@ impl Default for Request {
             also_changed_in: None,
             except_changed_in: None,
             except_same_change: false,
+            except_runtime_binding: false,
             except_names: None,
             except_names_notes: 0,
             names: false,
@@ -311,6 +316,8 @@ struct Against {
     also: Option<Differs>,
     except: Option<Differs>,
     names: HashSet<String>,
+    /// Leave out the pairs that differ in a runtime binding alone.
+    runtime: bool,
 }
 
 const INFERRED: [&str; 4] = [
@@ -639,6 +646,7 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
         }
     };
     let mut against = Against {
+        runtime: request.except_runtime_binding,
         names: request.except_names.iter().flatten().cloned().collect(),
         ..Against::default()
     };
@@ -1312,10 +1320,14 @@ impl Context<'_> {
         if !changes.is_empty() {
             row["changes"] = json!(changes);
         }
-        if pair.same_code {
+        let binding = pair.is_runtime_binding();
+        if binding {
+            row["runtime_binding"] = json!(change::runtime_reasons(pair.changes));
+        }
+        if pair.same_code || binding && pair.unproven != 0 {
             row["unproven"] = json!(unproven::names(pair.unproven));
         }
-        if pair.assumes != 0 && (pair.identical || pair.same_code) {
+        if pair.assumes != 0 && (pair.identical || pair.same_code || binding) {
             row["assumes"] = json!(matcher::assumptions(pair.assumes));
         }
         if pair.basis == basis::STRUCTURE {
@@ -1357,6 +1369,7 @@ impl Context<'_> {
         range
             && (self.name_matches(self.old_index, pair.old)
                 || self.name_matches(self.new_index, pair.new))
+            && !(self.against.runtime && pair.is_runtime_binding())
             && self.kept_against(&[(Which::Old, pair.old), (Which::New, pair.new)])
     }
 
@@ -1482,6 +1495,7 @@ impl Context<'_> {
     fn filtered(&self) -> bool {
         self.against.also.is_some()
             || self.against.except.is_some()
+            || self.against.runtime
             || self.request.except_names.is_some()
     }
 
@@ -1504,6 +1518,9 @@ impl Context<'_> {
                     filters["assumes"] = json!(matcher::assumptions(assumes));
                 }
             }
+        }
+        if self.against.runtime {
+            filters["except_runtime_binding"] = json!(true);
         }
         if let Some(total) = total_before {
             filters["total_before_filters"] = json!(total);
@@ -1621,10 +1638,7 @@ impl Context<'_> {
                     "most_changed": top,
                     "next": "view changed pages every changed pair, least similar first; view same_code pages pairs whose code is the same but whose references (calls or data) are not proven to correspond, so each needs a look; view pair with a function gives the blocks, calls, strings, constants, data and pseudocode lines that differ",
                 });
-                if self.request.also_changed_in.is_some()
-                    || self.request.except_changed_in.is_some()
-                    || self.request.except_names.is_some()
-                {
+                if self.filtered() {
                     let pairs = |keep: &dyn Fn(&Pair) -> bool| {
                         diff.pairs
                             .iter()
