@@ -4,6 +4,8 @@ use crate::analysis::{
     PeExceptionScopeEvidence, PeExceptionScopeWitness, PeExceptionTermination, PeFh4Catch,
     PeFh4Evidence,
 };
+use crate::decompile::origin::Basis;
+use crate::decompile::tokens::Token;
 use crate::decompile::{CallSiteEvidence, SourceSpan};
 
 fn line(text: &str, calls: &[u64]) -> SourceLine {
@@ -748,6 +750,43 @@ fn a_declaration_without_a_value_moves_before_the_try() {
             "uint64_t landing_pad_900() {",
         ]
     );
+}
+
+/// An empty token of kind `Type` at the start of a statement cites an
+/// instruction and prints nothing: the statement is no declaration that
+/// would have to leave the region.
+#[test]
+fn a_statement_that_only_cites_an_instruction_stays_in_its_try() {
+    let token = |len: u16| Token {
+        start: 4,
+        len,
+        kind: TokenKind::Type,
+        origin: 0,
+        basis: Basis::Derived,
+        origin_truncated: false,
+        entity: None,
+        assumption: None,
+    };
+    let shown = |len: u16| {
+        let mut store = line("    *v1 = 2;", &[0x20]);
+        store.tokens = vec![token(len)];
+        let mut lines = with_pad(
+            &[
+                line("void f() {", &[]),
+                line("    g();", &[0x10]),
+                store,
+                line("    k();", &[0x24]),
+                line("}", &[]),
+            ],
+            &[line("    m();", &[0x40]), line("    return;", &[])],
+        );
+        let regions = [structured(1, &[span(0x10, 0x25)], &[("...", 1)], false)];
+        mark_all(&mut lines, &regions);
+        lines.iter().any(|line| line.text.contains("try {"))
+    };
+    assert!(shown(0));
+    // A type that is printed there declares something.
+    assert!(!shown(3));
 }
 
 /// A region printed in two places, one whose routine the text does not

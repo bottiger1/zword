@@ -723,7 +723,7 @@ fn declaration(line: &SourceLine) -> Option<Declaration> {
         let kind_at = |at: usize| {
             line.tokens
                 .iter()
-                .find(|token| token.start as usize == at)
+                .find(|token| token.start as usize == at && token.len > 0)
                 .map(|token| token.kind)
         };
         if kind_at(indent) != Some(TokenKind::Type) || kind_at(name_start) != Some(TokenKind::Local)
@@ -770,7 +770,9 @@ fn hoisted(lines: &[SourceLine], shape: &Shape, start: usize, end: usize) -> Opt
         let Some(declared) = declaration(statement) else {
             let typed = statement
                 .tokens
-                .first()
+                .iter()
+                // An empty token only cites an instruction.
+                .find(|token| token.len > 0)
                 .is_some_and(|token| token.kind == TokenKind::Type);
             if typed {
                 return None;
