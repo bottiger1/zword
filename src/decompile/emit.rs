@@ -609,6 +609,35 @@ pub fn terminator_operands(
     }
 }
 
+/// Every value the statement `id` reads: the operands of the operation and
+/// those the text shows for it. The two differ where the text looks through
+/// a wrapper: a call shows the scalar in an XMM argument register, while the
+/// operation reads the 128-bit register around it, which may be computed
+/// long before the call.
+fn statement_reads(function: &Function, calls: &CallTable, id: ValueId, out: &mut Vec<ValueId>) {
+    printed_operands(function, calls, id, out);
+    function
+        .value(id)
+        .op
+        .for_each_operand(|operand| out.push(operand));
+}
+
+/// Every value the end of a block reads, as [`statement_reads`]: a return
+/// shows the scalar in XMM0, a switch its selector.
+fn terminator_reads(
+    function: &Function,
+    calls: &CallTable,
+    switches: &Switches,
+    block: BlockId,
+    out: &mut Vec<ValueId>,
+) {
+    terminator_operands(function, calls, block, out);
+    out.extend(switches.get(&block).map(|switch| switch.sel));
+    function.blocks[block as usize]
+        .term
+        .for_each_operand(|operand| out.push(operand));
+}
+
 /// A PAC-LR authentication that still determines the return target after
 /// simplification. Keep its target observable in the symbolic decompilation.
 pub(super) fn pac_lr_return_target(
@@ -4367,6 +4396,8 @@ fn plan(
 
     coalesce(
         function,
+        calls,
+        switches,
         graph,
         &positions,
         &mut kind,
@@ -4536,11 +4567,15 @@ fn inline_conversions(
 /// where that is safe.
 ///
 /// Two values can share a variable when neither is still needed at the
-/// point the other is defined. Liveness is taken from every HIR use,
-/// printed or not, which can only add conflicts.
+/// point the other is defined. Liveness is taken from every read, of the
+/// operations as well as of the text (`statement_reads`,
+/// `terminator_reads`): one the text does not show can only add conflicts,
+/// one it shows elsewhere than the operation has it must count there.
 #[allow(clippy::too_many_arguments)]
 fn coalesce(
     function: &Function,
+    calls: &CallTable,
+    switches: &Switches,
     graph: &Graph,
     positions: &Positions,
     kind: &mut [Kind],
@@ -4592,6 +4627,7 @@ fn coalesce(
     let mut exit_uses = BitMatrix::new(blocks, total);
     // Last position in each block at which a candidate is read.
     let mut last_use: HashMap<(u32, u32), i64> = HashMap::new();
+    let mut reads: Vec<ValueId> = Vec::new();
     for (index, block) in function.blocks.iter().enumerate() {
         let mut touch = |operand: ValueId, at: i64, uses: &mut BitMatrix| {
             let candidate = number[operand as usize];
@@ -4612,17 +4648,18 @@ fn coalesce(
         }
         for (position, &id) in block.body.iter().enumerate() {
             budget.spend(1)?;
-            function
-                .value(id)
-                .op
-                .for_each_operand(|operand| touch(operand, position as i64, &mut uses));
+            statement_reads(function, calls, id, &mut reads);
+            for &operand in &reads {
+                touch(operand, position as i64, &mut uses);
+            }
             if number[id as usize] != NONE {
                 defs.set(index, number[id as usize] as usize);
             }
         }
-        block
-            .term
-            .for_each_operand(|operand| touch(operand, LAST, &mut uses));
+        terminator_reads(function, calls, switches, index as BlockId, &mut reads);
+        for &operand in &reads {
+            touch(operand, LAST, &mut uses);
+        }
         // A value flowing into a successor's join is read at the very end
         // of this block.
         for &successor in &block.succs {

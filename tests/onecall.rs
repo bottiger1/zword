@@ -4544,6 +4544,74 @@ fn float_idioms_print_as_the_c_they_compile_from() {
     }
 }
 
+/// `joins.c` of `tests/fixtures/float_lanes`: a value that feeds a join of
+/// lanes and is read again after it, as the argument of a call or as the
+/// result, keeps a variable of its own. The register it is read from is
+/// written long before the call or the return, so the text reads the value
+/// later than the operation that wraps it.
+#[test]
+fn a_value_read_after_a_join_as_argument_or_result_keeps_its_variable() {
+    for (file, functions) in [
+        (
+            "joins.dll",
+            &[
+                // o[3] = take(o[0] * o[1])
+                (
+                    "0x180001000",
+                    "float v1 = rdx->field_4 * rdx->field_0;",
+                    "rcx->field_28 = v2;",
+                    "(/*float*/ __float_bits(v1))",
+                ),
+                // return 2.0f
+                (
+                    "0x1800010d4",
+                    "float v1 = 2.0f",
+                    "rcx->field_28 = v2;",
+                    "return /*?*/ /*float*/ __float_bits(v1);",
+                ),
+            ][..],
+        ),
+        (
+            "joins.so",
+            &[
+                (
+                    "0x1080",
+                    "float v1 = 2.0f",
+                    "rdi->field_28 = v2;",
+                    "return /*?*/ /*float*/ __float_bits(v1);",
+                ),
+                // return s->x
+                (
+                    "0x10af",
+                    "float v1 = rdi->field_20;",
+                    "rdi->field_28 = v2;",
+                    "return /*?*/ /*float*/ __float_bits(v1);",
+                ),
+            ][..],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/float_lanes")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-float-joins-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        for (address, value, join, read) in functions {
+            let text = complete_row(&rows, file, address);
+            for line in [value, join, read] {
+                assert!(text.contains(line), "{file} {address}: {line:?} in {text}");
+            }
+            assert_eq!(
+                text.matches(" v1 = ").count(),
+                1,
+                "{file} {address}: the value is assigned once: {text}"
+            );
+        }
+    }
+}
+
 /// `tests/fixtures/float_lanes` (see its README): lanes of an XMM register
 /// that are read, written or computed alone print as scalar floats; a loop
 /// over an array of vectors, fields of integers and a register that is
