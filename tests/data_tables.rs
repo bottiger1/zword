@@ -228,13 +228,14 @@ fn a_table_a_static_initialiser_fills_has_the_values_it_stores() {
 }
 
 /// A decompilation at the address of a declared start builds no function
-/// index, so it reads no table, and says so instead of leaving the table out.
+/// index where nothing else needs one, so it reads no table, and says so
+/// instead of leaving the table out.
 #[test]
 fn a_decompilation_without_an_index_says_that_no_table_was_read() {
     let scratch = Scratch::new("data-tables-cold");
     let store = scratch.0.join("store");
-    let warm = decompiled(&store, "tables_base.so", "sum_angles");
-    assert_eq!(rows(&warm["tables"][0]).len(), 5, "{warm}");
+    let warm = decompiled(&store, "tables_base.so", "door_describe");
+    assert_eq!(warm["tables"].as_array().map(Vec::len), Some(1), "{warm}");
     let address = warm["address"].as_str().unwrap();
     let store = scratch.0.join("cold");
     let args = ["decompile", &fixture("tables_base.so"), address];
@@ -244,7 +245,7 @@ fn a_decompilation_without_an_index_says_that_no_table_was_read() {
     let text = run(&store, &[&args[..], &["--text"]].concat());
     assert!(text.contains("static tables not read"), "{text}");
     let warm = decompiled(&store, "tables_base.so", address);
-    assert_eq!(rows(&warm["tables"][0]).len(), 5, "{warm}");
+    assert_eq!(warm["tables"].as_array().map(Vec::len), Some(1), "{warm}");
 }
 
 #[test]
