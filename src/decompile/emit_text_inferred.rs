@@ -241,7 +241,7 @@ impl Printer<'_> {
             return match self.decls.var(var) {
                 Some(Decl::Uint(width)) => promoted(width),
                 Some(Decl::Bool) => CTy::S(32),
-                Some(Decl::Pointer(_) | Decl::Struct(_) | Decl::String) => CTy::Other,
+                Some(Decl::Pointer(..) | Decl::Struct(_) | Decl::String) => CTy::Other,
                 Some(Decl::Int32) => CTy::I(32),
                 Some(Decl::Int64) => CTy::I(64),
                 None => promoted(bits),
@@ -268,7 +268,7 @@ impl Printer<'_> {
                     CTy::Other
                 } else if let Some(Decl::Uint(width)) = self.decls.param(var) {
                     promoted(width)
-                } else if let Some(Decl::Pointer(_) | Decl::Struct(_)) = self.decls.param(var) {
+                } else if let Some(Decl::Pointer(..) | Decl::Struct(_)) = self.decls.param(var) {
                     CTy::Other
                 } else {
                     promoted(bits)
@@ -885,10 +885,29 @@ impl Printer<'_> {
     /// The element width of the pointer `id` prints as, when the layer types
     /// it: a variable or a parameter declared `uintN_t *`.
     pub(super) fn typed_pointer(&self, id: ValueId) -> Option<u16> {
+        self.typed_pointer_group(id).map(|(bits, _)| bits)
+    }
+
+    /// The same with its group ([`Decl::Pointer`]).
+    pub(super) fn typed_pointer_group(&self, id: ValueId) -> Option<(u16, u16)> {
         match self.pointer_decl(id) {
-            Some(Decl::Pointer(bits)) => Some(bits),
+            Some(Decl::Pointer(bits, group)) => Some((bits, group)),
             _ => None,
         }
+    }
+
+    /// The typed pointer whose element of `bits` the access at `address`
+    /// is, as [`Self::typed_dereference`] prints it.
+    pub(super) fn element_access(&self, address: ValueId, bits: u16) -> Option<(u16, u16)> {
+        let pointer = self
+            .typed_pointer_group(address)
+            .filter(|&(width, _)| width == bits);
+        if pointer.is_some() || self.tree.var(address).is_some() {
+            return pointer;
+        }
+        let (base, _) = self.step(address)?;
+        self.typed_pointer_group(base)
+            .filter(|&(width, _)| width == bits)
     }
 
     /// The width of the elements of a value of the function a landing
@@ -958,7 +977,7 @@ impl Printer<'_> {
             None => match self.function.value(id).op {
                 Op::LiveIn(register) => self
                     .entry_pointee(register)
-                    .map(Decl::Pointer)
+                    .map(|bits| Decl::Pointer(bits, super::lanes::NO_GROUP))
                     .or_else(|| self.decls.param(register)),
                 // The cast-types layer: a load of a slot declared a pointer.
                 Op::Load { .. } => self.named_slot_load(id),
@@ -1207,7 +1226,7 @@ impl Printer<'_> {
                 || self.decls.taken_slot(id).is_some()
                 || matches!(
                     self.named_slot_load(id),
-                    Some(Decl::Pointer(_) | Decl::Struct(_) | Decl::String)
+                    Some(Decl::Pointer(..) | Decl::Struct(_) | Decl::String)
                 ))
     }
 
@@ -1223,6 +1242,18 @@ impl Printer<'_> {
     ) -> bool {
         let value = self.function.value(id);
         if self.typed_pointer(address) == Some(bits) {
+            // Of several numbers, the first.
+            if let Some((_, group)) = self.typed_pointer_group(address)
+                && self.decls.several(group)
+                && self
+                    .lane_place(id, bits, address)
+                    .is_some_and(|place| self.declared_lane(place).is_some())
+            {
+                self.pointer_ok = Some(address);
+                self.operand(line, address, PRIMARY);
+                self.token(line, "[0]", TokenKind::Operator, value.origin, value.basis);
+                return true;
+            }
             self.token(line, "*", TokenKind::Operator, value.origin, value.basis);
             self.pointer_ok = Some(address);
             self.operand(line, address, UNARY);
@@ -1256,6 +1287,9 @@ impl Printer<'_> {
                 self.cite_scale(line, address, base);
                 self.operand(line, index, TOP);
             }
+            Step::Row(index, elements, plus) => {
+                self.row(line, address, index, elements, plus, TOP);
+            }
         }
         self.token(line, "]", TokenKind::Operator, value.origin, value.basis);
         true
@@ -1267,6 +1301,60 @@ impl Printer<'_> {
         if let Op::Bin(_, a, b) = self.function.value(address).op {
             self.cite(line, if a == base { b } else { a });
         }
+    }
+
+    /// The elements `index * elements + plus` the step `address` goes, whose
+    /// scaling C makes by itself.
+    fn row(
+        &mut self,
+        line: &mut Line,
+        address: ValueId,
+        index: ValueId,
+        elements: u64,
+        plus: i64,
+        min: u8,
+    ) {
+        self.cite_steps(line, address, index, 0);
+        let precedence = if plus != 0 { ADD } else { MULTIPLY };
+        let scaled = elements != 1;
+        let parens = (scaled || plus != 0) && precedence < min;
+        if parens {
+            line.text.push('(');
+        }
+        let inner = match (scaled, plus != 0) {
+            (true, _) => MULTIPLY,
+            (false, true) => ADD,
+            (false, false) => min,
+        };
+        self.operand(line, index, inner);
+        if scaled {
+            let _ = write!(line.text, " * {}", literal(u128::from(elements)));
+        }
+        if plus != 0 {
+            let sign = if plus < 0 { '-' } else { '+' };
+            let _ = write!(
+                line.text,
+                " {sign} {}",
+                literal(u128::from(plus.unsigned_abs()))
+            );
+        }
+        if parens {
+            line.text.push(')');
+        }
+    }
+
+    /// Cite the sums and the scaling between the address `id` and the
+    /// `index` it is computed from.
+    fn cite_steps(&mut self, line: &mut Line, id: ValueId, index: ValueId, depth: u8) {
+        if id == index || depth > 3 || self.tree.var(id).is_some() {
+            return;
+        }
+        let Op::Bin(_, a, b) = self.function.value(id).op else {
+            return;
+        };
+        self.cite(line, id);
+        self.cite_steps(line, a, index, depth + 1);
+        self.cite_steps(line, b, index, depth + 1);
     }
 
     /// A step of a typed pointer, in its elements: `p + k`, `p - k`, or a
@@ -1324,6 +1412,21 @@ impl Printer<'_> {
                 line.text.push(' ');
                 self.cite_scale(line, id, base);
                 self.operand(line, index, ADD + 1);
+                if parens {
+                    line.text.push(')');
+                }
+            }
+            Step::Row(index, elements, plus) => {
+                let parens = ADD < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.pointer_ok = Some(base);
+                self.operand(line, base, ADD);
+                line.text.push(' ');
+                self.token(line, "+", TokenKind::Operator, value.origin, value.basis);
+                line.text.push(' ');
+                self.row(line, id, index, elements, plus, ADD + 1);
                 if parens {
                     line.text.push(')');
                 }

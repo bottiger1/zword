@@ -32,6 +32,10 @@
 use super::*;
 use crate::decompile::hir::RetLoc;
 
+/// The group of a pointer another function's text declares: its spelling is
+/// not this printing's to choose.
+pub(super) const NO_GROUP: u16 = u16::MAX;
+
 /// How the text reads a variable about to be printed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LaneRead {
@@ -59,6 +63,49 @@ pub(super) enum LanePlace {
     Array(usize),
     /// The stack argument at this offset (`Inferred::stack_params`).
     Stack(i64),
+    /// What the typed pointers of this group point to
+    /// (`Inferred::pointer_group`), of this width.
+    Pointee(u16, u16),
+    /// Every field of a structure of this index: its pointers are declared
+    /// `float *` and its fields print as elements. Never in the log; it
+    /// follows from the fields ([`Printer::element_structures`]).
+    Elements(usize),
+}
+
+/// The bytes up to which a structure of nothing but lanes is an array of
+/// them: a vector or a matrix. A larger one keeps its offsets.
+const MAX_ELEMENTS: u64 = 64;
+
+/// Whether these bits are zero, a normal number or an infinity.
+fn plain_number(constant: u128, bits: u16) -> bool {
+    let (exponent, mantissa) = match bits {
+        32 => (constant >> 23 & 0xff, constant & 0x7f_ffff),
+        _ => (constant >> 52 & 0x7ff, constant & 0xf_ffff_ffff_ffff),
+    };
+    match exponent {
+        0 => mantissa == 0,
+        0xff if bits == 32 => mantissa == 0,
+        0x7ff => mantissa == 0,
+        _ => true,
+    }
+}
+
+/// The spelling of `decl` with the lanes a printing declares.
+pub(super) fn decl_spelling(
+    decls: &crate::decompile::inferred_types::Inferred,
+    lanes: Option<&LaneVars>,
+    decl: crate::decompile::inferred_types::Decl,
+) -> String {
+    use crate::decompile::inferred_types::Decl;
+    let place = match decl {
+        Decl::Pointer(bits, group) => LanePlace::Pointee(decls.pointer_group(group), bits),
+        Decl::Struct(index) => LanePlace::Elements(usize::from(index)),
+        _ => return decls.spelling(decl),
+    };
+    match lanes.and_then(|lanes| lanes.places.get(&place)) {
+        Some(&bits) => format!("{} *", float::float_type(bits)),
+        None => decls.spelling(decl),
+    }
 }
 
 /// The reads of one variable, or the reads and writes of one place, in one
@@ -342,7 +389,13 @@ impl Printer<'_> {
         if let Some(&(array, _)) = self.decls.array_at.get(&address) {
             return Some(LanePlace::Array(array));
         }
-        let (index, named) = self.decls.named_access(address, bits)?;
+        let Some((index, named)) = self.decls.named_access(address, bits) else {
+            // An element of a typed pointer. The groups of one address are
+            // those of one pointer.
+            let (width, group) = self.element_access(address, bits)?;
+            return (group != NO_GROUP && matches!(width, 32 | 64))
+                .then(|| LanePlace::Pointee(self.decls.pointer_group(group), width));
+        };
         (named.array == 0
             && named.structure.is_none()
             && !self.decls.named_types.contains_key(&index)
@@ -365,12 +418,66 @@ impl Printer<'_> {
             LanePlace::Named(index) => self.decls.named.get(index).map(|named| named.bits),
             LanePlace::Array(index) => self.decls.global_arrays.get(index).map(|&(_, bits)| bits),
             LanePlace::Stack(offset) => self.decls.stack_params.at(offset).map(|param| param.bits),
+            LanePlace::Pointee(_, bits) => Some(bits),
+            LanePlace::Elements(_) => None,
         }
     }
 
     /// The lane this printing declares `place` as.
     pub(super) fn declared_lane(&self, place: LanePlace) -> Option<u16> {
         self.vectors.lanes.as_ref()?.places.get(&place).copied()
+    }
+
+    /// The type of a pointer to elements of `bits` in `group`:
+    /// `uint32_t *`, or `float *` where its accesses are lanes.
+    pub(super) fn element_pointer(&self, bits: u16, group: u16) -> String {
+        self.decl_spelling(crate::decompile::inferred_types::Decl::Pointer(bits, group))
+    }
+
+    /// The spelling of `decl` in this printing.
+    pub(super) fn decl_spelling(&self, decl: crate::decompile::inferred_types::Decl) -> String {
+        decl_spelling(self.decls, self.vectors.lanes.as_ref(), decl)
+    }
+
+    /// The type of the pointer whose value `id` loads, if it is one's.
+    pub(super) fn pointer_load_type(&self, id: ValueId) -> Option<String> {
+        let &(bits, group) = self.decls.pointer_loads.get(&id)?;
+        Some(self.element_pointer(bits, group))
+    }
+
+    /// The type of a named slot or global declared an inferred pointer.
+    pub(super) fn named_type(&self, index: usize) -> Option<String> {
+        if let Some(&(bits, group)) = self.decls.named_groups.get(&index) {
+            return Some(self.element_pointer(bits, group));
+        }
+        let &decl = self.decls.named_decls.get(&index)?;
+        Some(self.decl_spelling(decl))
+    }
+
+    /// Add the structures every field of which `places` declares one lane:
+    /// pointers to them are pointers to that lane. A structure an object of
+    /// the frame has keeps its fields.
+    fn element_structures(&self, places: &mut std::collections::BTreeMap<LanePlace, u16>) {
+        for (index, structure) in self.decls.structs.iter().enumerate() {
+            let framed = self
+                .decls
+                .named
+                .iter()
+                .any(|named| named.structure.map(usize::from) == Some(index));
+            let mut lane = None;
+            let all = structure.fields.iter().all(|field| {
+                let own = places.get(&LanePlace::Field(index, field.offset)).copied();
+                own.is_some() && *lane.get_or_insert(own) == own
+            });
+            if let Some(lane) = lane.flatten().filter(|_| all && !framed)
+                && structure
+                    .fields
+                    .last()
+                    .is_some_and(|field| field.offset + u64::from(field.bits / 8) <= MAX_ELEMENTS)
+            {
+                places.insert(LanePlace::Elements(index), lane);
+            }
+        }
     }
 
     /// The entry of `place` in the log of this printing.
@@ -454,6 +561,12 @@ impl Printer<'_> {
                 Op::LiveIn(_) if source != v => {
                     self.lane_read = Some((source, bits));
                     true
+                }
+                // Bits that are no number compilers store as one: a small
+                // integer, a NaN with a payload.
+                Op::Const(constant) if !plain_number(constant.get(), bits) => {
+                    lane = None;
+                    false
                 }
                 Op::Const(_) => true,
                 Op::Load { addr, .. } if source == v => {
@@ -624,8 +737,12 @@ impl Printer<'_> {
             .map(|node| {
                 if node >= vars {
                     // Most of what the text does with it is a lane's; the
-                    // rest converts.
-                    return matches!(bits(node), 32 | 64) && uses[node].lanes >= uses[node].other;
+                    // rest converts. Pointers point to lanes only where
+                    // nothing of that width is read or written otherwise.
+                    let place = self.lanes.places[node - vars].0;
+                    return matches!(bits(node), 32 | 64)
+                        && uses[node].lanes >= uses[node].other
+                        && (uses[node].other == 0 || !matches!(place, LanePlace::Pointee(..)));
                 }
                 lane[node].is_none() && eligible[node] && !refused[node] && uses[node].other == 0
             })
@@ -717,13 +834,14 @@ impl Printer<'_> {
                 refused[var] = true;
             }
         }
-        let places = self
+        let mut places = self
             .lanes
             .places
             .iter()
             .zip(&lane[vars..])
             .filter_map(|(&(place, _), lane)| Some((place, (*lane)?)))
             .collect();
+        self.element_structures(&mut places);
         lane.truncate(vars);
         let lanes = LaneVars {
             vars: lane,

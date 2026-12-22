@@ -10,6 +10,8 @@ use super::*;
 struct SlotUse {
     /// The pointer declaration every value it holds has.
     decl: Option<Decl>,
+    /// The groups of the typed pointers it holds, declared alike if it is.
+    groups: Vec<u16>,
     /// Its loads.
     loads: Vec<ValueId>,
     /// An access the declaration could not print without a cast.
@@ -17,7 +19,10 @@ struct SlotUse {
 }
 
 impl SlotUse {
-    fn join(&mut self, decl: Decl) {
+    fn join(&mut self, mut decl: Decl) {
+        if let Decl::Pointer(_, group) = &mut decl {
+            self.groups.push(std::mem::take(group));
+        }
         match self.decl {
             None => self.decl = Some(decl),
             Some(known) if known == decl => {}
@@ -37,7 +42,7 @@ impl Pass<'_> {
     pub(super) fn pointer_slots(&self, inferred: &mut Inferred) {
         let function = self.function;
         let decl_of = |var: VarIx| match inferred.vars.get(var as usize).copied().flatten() {
-            Some(decl @ (Decl::Pointer(_) | Decl::Struct(_))) => Some(decl),
+            Some(decl @ (Decl::Pointer(..) | Decl::Struct(_))) => Some(decl),
             _ => None,
         };
         let null = |id: ValueId| self.constant(id) == Some(0);
@@ -67,7 +72,7 @@ impl Pass<'_> {
                     let decl = match (self.tree.var(v), &function.value(v).op) {
                         (Some(var), _) => decl_of(var),
                         (None, &Op::LiveIn(register)) => match inferred.params.get(&register) {
-                            Some(&decl @ (Decl::Pointer(_) | Decl::Struct(_))) => Some(decl),
+                            Some(&decl @ (Decl::Pointer(..) | Decl::Struct(_))) => Some(decl),
                             _ => None,
                         },
                         _ => None,
@@ -129,18 +134,27 @@ impl Pass<'_> {
             {
                 continue;
             }
-            if let Decl::Pointer(width) = decl
+            if let Decl::Pointer(width, _) = decl
                 && !found
                     .loads
                     .iter()
-                    .all(|load| inferred.pointer_loads.get(load) == Some(&width))
+                    .all(|load| matches!(inferred.pointer_loads.get(load), Some(&(own, _)) if own == width))
             {
                 continue;
             }
+            let decl = match decl {
+                Decl::Pointer(width, _) => {
+                    inferred.join_groups(&found.groups);
+                    let group = found.groups[0];
+                    inferred.named_groups.insert(slot, (width, group));
+                    Decl::Pointer(width, group)
+                }
+                decl => decl,
+            };
             let spelling = inferred.spelling(decl);
             inferred.named_types.insert(slot, spelling);
             inferred.named_decls.insert(slot, decl);
-            if let Decl::Pointer(_) = decl {
+            if let Decl::Pointer(..) = decl {
                 inferred.named_pointers.extend(found.loads);
             }
         }

@@ -4486,8 +4486,8 @@ fn float_idioms_print_as_the_c_they_compile_from() {
                     "0x2080",
                     "return /*float*/ __float_bits((float)(int32_t)rdi);",
                 ),
-                ("0x2090", "__double_bits((double)*(float*)rdi)"),
-                ("0x20a0", "__float_bits((float)*(double*)rdi)"),
+                ("0x2090", "__double_bits((double)*rdi)"),
+                ("0x20a0", "__float_bits((float)*rdi)"),
                 ("0x20b0", "return /*float*/ __float_bits(-xmm0);"),
                 ("0x20c0", "return /*double*/ __double_bits(fabs(xmm0));"),
                 ("0x20d0", "xmm0 * 0.1f /* 0x1020 */"),
@@ -4507,8 +4507,8 @@ fn float_idioms_print_as_the_c_they_compile_from() {
                     "0x180001000",
                     "return /*float*/ __float_bits((float)(int32_t)rcx);",
                 ),
-                ("0x180001010", "__double_bits((double)*(float*)rcx)"),
-                ("0x180001020", "__float_bits((float)*(double*)rcx)"),
+                ("0x180001010", "__double_bits((double)*rcx)"),
+                ("0x180001020", "__float_bits((float)*rcx)"),
                 ("0x180001030", "return /*float*/ __float_bits(-xmm0);"),
                 (
                     "0x180001040",
@@ -4561,14 +4561,14 @@ fn a_value_read_after_a_join_as_argument_or_result_keeps_its_variable() {
                 (
                     "0x180001000",
                     "float v1 = rdx->field_4 * rdx->field_0;",
-                    "rcx->field_28 = v2;",
+                    "rcx[0xa] = v2;",
                     "(/*float*/ __float_bits(v1))",
                 ),
                 // return 2.0f
                 (
                     "0x1800010d4",
                     "float v1 = 2.0f",
-                    "rcx->field_28 = v2;",
+                    "rcx[0xa] = v2;",
                     "return /*?*/ /*float*/ __float_bits(v1);",
                 ),
             ][..],
@@ -4579,14 +4579,14 @@ fn a_value_read_after_a_join_as_argument_or_result_keeps_its_variable() {
                 (
                     "0x1080",
                     "float v1 = 2.0f",
-                    "rdi->field_28 = v2;",
+                    "rdi[0xa] = v2;",
                     "return /*?*/ /*float*/ __float_bits(v1);",
                 ),
                 // return s->x
                 (
                     "0x10af",
-                    "float v1 = rdi->field_20;",
-                    "rdi->field_28 = v2;",
+                    "float v1 = rdi[8];",
+                    "rdi[0xa] = v2;",
                     "return /*?*/ /*float*/ __float_bits(v1);",
                 ),
             ][..],
@@ -4644,6 +4644,155 @@ fn a_protected_call_beside_values_only_its_handler_reads_is_decompiled() {
     }
 }
 
+/// A pointer every access through which moves floats is one, and its
+/// elements print by index; one integer among them keeps the structure.
+#[test]
+fn a_pointer_to_floats_is_declared_as_one() {
+    let read = |file: &str| {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/float_points")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-float-points-{file}"), &bytes);
+        sweep_export(&cold, "store", "rows.tsv", true)
+    };
+    let check = |rows: &[ExportRow], file: &str, address: &str, lines: &[&str], absent: &[&str]| {
+        let text = complete_row(rows, file, address);
+        for line in lines {
+            assert!(text.contains(line), "{file} {address}: {line:?} in {text}");
+        }
+        for line in absent {
+            assert!(
+                !text.contains(line),
+                "{file} {address}: no {line:?} in {text}"
+            );
+        }
+    };
+    const CASTS: [&str; 3] = ["*(float*)", "*(double*)", "struct"];
+    let file = "points.dll";
+    let rows = read(file);
+    let cases: [(&str, &[&str], &[&str]); 11] = [
+        // back
+        (
+            "0x180001000",
+            &["(float *rcx)", "rcx[-1] * rcx[0] + rcx[-2]"],
+            &CASTS,
+        ),
+        // bits: the integer read of an element keeps its cast.
+        (
+            "0x180001010",
+            &[
+                "(float *rcx, uint32_t *rdx)",
+                "*rdx = *(uint32_t*)&rcx[1] >> 0x17;",
+                "rcx[0] + rcx[1]",
+            ],
+            &CASTS,
+        ),
+        // cell
+        (
+            "0x180001030",
+            &["(float *rcx, ", "xmm2 * rcx[rdx * 3 + 1]"],
+            &CASTS,
+        ),
+        // clear: 8 bytes at once are no element.
+        (
+            "0x180001040",
+            &[
+                "(float *rcx, float xmm1)",
+                "*(uint64_t*)(rcx + 1 /* 4 bytes */) = 0;",
+                "*rcx = xmm1 + xmm1;",
+            ],
+            &CASTS,
+        ),
+        // dot3
+        (
+            "0x180001060",
+            &[
+                "(float *rcx, float *rdx)",
+                "rcx[2] * rdx[2]",
+                "rcx[1] * rdx[1] + rcx[0] * rdx[0]",
+            ],
+            &CASTS,
+        ),
+        // grid
+        (
+            "0x180001090",
+            &["float *v1 = rcx + rdx * 4;", "v1[3] = xmm2 + v1[0];"],
+            &CASTS,
+        ),
+        // mixed: a count and a short beside the floats.
+        (
+            "0x1800010a0",
+            &["    uint32_t field_0;\n    float field_4;", "rcx->field_8"],
+            &["float *"],
+        ),
+        // pair: the first two floats move as one integer.
+        (
+            "0x1800010c0",
+            &["    uint64_t field_0;\n    float field_8;"],
+            &["float *"],
+        ),
+        // row
+        (
+            "0x1800010e0",
+            &["float *v1 = rcx + rdx * 3;", "v1[1] - v1[2]"],
+            &CASTS,
+        ),
+        // rowd: elements of 8 bytes.
+        (
+            "0x180001100",
+            &[
+                "(double *rcx, ",
+                "double *v1 = rcx + rdx * 5;",
+                "xmm2 * v1[1] + v1[-1]",
+            ],
+            &CASTS,
+        ),
+        // tag: a kind between two floats.
+        (
+            "0x180001210",
+            &["    uint32_t field_4;\n", "rcx->field_4 = 2;"],
+            &["float *"],
+        ),
+    ];
+    for (address, lines, absent) in cases {
+        check(&rows, file, address, lines, absent);
+    }
+    // The same functions by gcc.
+    let file = "points.so";
+    let rows = read(file);
+    let cases: [(&str, &[&str], &[&str]); 6] = [
+        (
+            "0x1000",
+            &["(float *rdi, float *rsi)", "rdi[2] * rsi[2]"],
+            &CASTS,
+        ),
+        ("0x1060", &["float *v1 = rdi + rsi * 3;"], &CASTS),
+        ("0x1080", &["double *v1 = rdi + rsi * 5;"], &CASTS),
+        ("0x10a0", &["float *v1 = rdi + rsi * 4;"], &CASTS),
+        // gcc loads the word once for both uses: the variable is an integer.
+        (
+            "0x10e0",
+            &[
+                "uint32_t v1 = rdi->field_4;",
+                "__float_from_bits(v1) + rdi->field_0;",
+                "= v1 >> 0x17;",
+            ],
+            &["*(float*)"],
+        ),
+        (
+            "0x11d0",
+            &["(float *rdi, ", "xmm0 * rdi[rsi * 3 + 1]"],
+            &CASTS,
+        ),
+    ];
+    for (address, lines, absent) in cases {
+        check(&rows, file, address, lines, absent);
+    }
+}
+
 /// `tests/fixtures/float_lanes` (see its README): lanes of an XMM register
 /// that are read, written or computed alone print as scalar floats; a loop
 /// over an array of vectors, fields of integers and a register that is
@@ -4681,10 +4830,7 @@ fn packed_lanes_that_are_known_print_as_scalar_floats() {
         &rows,
         file,
         "0x180001000",
-        &[
-            "xmm3 * r8->field_0 + rdx->field_0",
-            "xmm3 * r8->field_8 + rdx->field_8",
-        ],
+        &["xmm3 * r8[0] + rdx[0]", "xmm3 * r8[2] + rdx[2]"],
         &PACKED,
     );
     // out = { -v.x, fabsf(v.y), -v.z }: the masks are read-only data.
@@ -4692,7 +4838,7 @@ fn packed_lanes_that_are_known_print_as_scalar_floats() {
         &rows,
         file,
         "0x1800011b0",
-        &["= -rdx->field_0;", "fabsf(", "-rdx->field_8", IMAGE],
+        &["= -rdx[0];", "fabsf(", "-rdx[2]", IMAGE],
         &PACKED,
     );
     // out = b < a ? a : b, by lanes: MAXPS gives its second operand for a NaN.
@@ -4700,10 +4846,7 @@ fn packed_lanes_that_are_known_print_as_scalar_floats() {
         &rows,
         file,
         "0x180001140",
-        &[
-            "float v1 = r8->field_0;",
-            "rcx->field_0 = v1 < v4 ? v4 : v1;",
-        ],
+        &["float v1 = r8[0];", "rcx[0] = v1 < v4 ? v4 : v1;"],
         &PACKED,
     );
     // The lanes of a product are read, the product stays one operation
@@ -4764,7 +4907,7 @@ fn packed_lanes_that_are_known_print_as_scalar_floats() {
         &rows,
         file,
         "0x1030",
-        &["rdi->field_4 = v2[1];", "rdi->field_8 = v2[2];"],
+        &["rdi[1] = v2[1];", "rdi[2] = v2[2];"],
         &["srli", "_from_bits"],
     );
 }
@@ -4812,8 +4955,8 @@ fn places_that_hold_a_scalar_float_are_declared_float() {
             file,
             thrust,
             &[
-                "    float field_0;\n    float field_4;\n    float field_8;\n",
-                "    rcx->field_10 = rcx->field_4 * rcx->field_0 + rcx->field_8;\n",
+                "(float *rcx) {\n",
+                "    rcx[4] = rcx[1] * rcx[0] + rcx[2];\n",
             ],
             &HELPERS,
         );
@@ -4889,7 +5032,7 @@ fn places_that_hold_a_scalar_float_are_declared_float() {
             } else {
                 "0x180001220"
             },
-            &["__float_bits(-*(float*)(rcx + 1"],
+            &["__float_bits(-rcx[1])"],
             &["uint128_t", " ^ "],
         );
         // MINSS picks the second operand where either is a NaN.
@@ -4897,11 +5040,7 @@ fn places_that_hold_a_scalar_float_are_declared_float() {
             &rows,
             file,
             "0x1800010b0",
-            &[
-                "v1 = *(float*)rcx;",
-                "v2 = *(float*)rdx;",
-                "(v1 < v2 ? v1 : v2)",
-            ],
+            &["v1 = *rcx;", "v2 = *rdx;", "(v1 < v2 ? v1 : v2)"],
             &["!("],
         );
         // The upper lanes are returned: the whole register.
@@ -4922,7 +5061,7 @@ fn places_that_hold_a_scalar_float_are_declared_float() {
             "0x180001050",
             &[
                 "    extern float g_180003000;\n",
-                "    rcx->field_10 = g_180003000 * rcx->field_4;\n",
+                "    rcx[4] = g_180003000 * rcx[1];\n",
                 "    g_180003000 = g_180003000 + 0.5f ",
             ],
             &["1.25f"],
@@ -4932,17 +5071,17 @@ fn places_that_hold_a_scalar_float_are_declared_float() {
             file,
             "0x180001000",
             &[
-                "    float v1 = xmm1 * rcx->field_0;\n",
-                "    rcx->field_10 = v1 + rcx->field_8;\n",
+                "    float v1 = xmm1 * rcx[0];\n",
+                "    rcx[4] = v1 + rcx[2];\n",
             ],
             &HELPERS,
         );
     }
     for (file, lower) in [
-        ("places.so", ["v1 = *(float*)rdi;", "v2 = *(float*)rsi;"]),
+        ("places.so", ["v1 = *rdi;", "v2 = *rsi;"]),
         // `-ffast-math` lets gcc exchange the operands: the text keeps the
         // instruction's order.
-        ("fast.so", ["v1 = *(float*)rsi;", "v2 = *(float*)rdi;"]),
+        ("fast.so", ["v1 = *rsi;", "v2 = *rdi;"]),
     ] {
         let rows = read(file);
         // Both lanes are stored at once: the register is not its low one.
@@ -4957,10 +5096,7 @@ fn places_that_hold_a_scalar_float_are_declared_float() {
             &rows,
             file,
             "0x1020",
-            &[
-                "rdi->field_0 * rdi->field_4 + rdi->field_8;\n",
-                "    rdi->field_10 = v1;\n",
-            ],
+            &["rdi[0] * rdi[1] + rdi[2];\n", "    rdi[4] = v1;\n"],
             &HELPERS,
         );
         check(
@@ -5003,8 +5139,8 @@ fn places_that_hold_a_scalar_float_are_declared_float() {
             file,
             "0x11a0",
             &[
-                "    float v1 = xmm0 * rdi->field_0;\n",
-                "    rdi->field_10 = v1 + rdi->field_8;\n",
+                "    float v1 = xmm0 * rdi[0];\n",
+                "    rdi[4] = v1 + rdi[2];\n",
             ],
             &HELPERS,
         );
@@ -6506,7 +6642,7 @@ fn sse_packed_operations_print_as_their_intrinsics() {
                 ),
                 (
                     "0x1800010a0",
-                    "return /*xmm0*/ _mm_cmpnlt_ss(v1, _mm_set_ss(*(float*)rdx));",
+                    "return /*xmm0*/ _mm_cmpnlt_ss(v1, _mm_set_ss(*rdx));",
                 ),
                 (
                     "0x1800010d0",
@@ -6751,7 +6887,7 @@ fn simd_scalars_print_as_the_c_they_compile_from() {
                 ("0x19f0", "return 0;"),
                 ("0x1a20", "return 0;"),
                 ("0x1a50", "uint8_t rem_above("),
-                ("0x1a50", "return (uint8_t)(*(float*)rdi > xmm2);"),
+                ("0x1a50", "return (uint8_t)(*rdi > xmm2);"),
             ],
         ),
         (
@@ -6882,7 +7018,7 @@ fn sse_shuffles_print_as_their_intrinsics() {
             "vectors.dll",
             vec![(
                 "0x180001170",
-                "return /*xmm0*/ __insert32_into128_at0((uint128_t)v2, __float_bits(_mm_cvtss_f32(v2) + (rcx->field_8 + rcx->field_0)));",
+                "return /*xmm0*/ __insert32_into128_at0((uint128_t)v2, __float_bits(_mm_cvtss_f32(v2) + (rcx[2] + rcx[0])));",
             )],
         ),
     ] {
@@ -7017,10 +7153,7 @@ fn avx_and_fma_forms_print_as_c() {
                     "0x180001130",
                     "_mm_fmadd_pd(*(__m128d*)rcx, *(__m128d*)rdx, *(__m128d_u*)r8)",
                 ),
-                (
-                    "0x180001190",
-                    "fma(rcx->field_0, rdx->field_0, rcx->field_8 * rdx->field_8)",
-                ),
+                ("0x180001190", "fma(rcx[0], rdx[0], rcx[1] * rdx[1])"),
             ],
         ),
     ] {
@@ -7051,26 +7184,17 @@ fn x87_code_prints_as_c() {
         (
             "x87.so",
             vec![
-                (
-                    "0x1650",
-                    "*(float*)rdx = fmodf(*(float*)rdi, *(float*)rsi);",
-                ),
-                (
-                    "0x1670",
-                    "*(double*)rdx = fmod(*(double*)rdi, *(double*)rsi);",
-                ),
+                ("0x1650", "*rdx = fmodf(*(float*)rdi, *(float*)rsi);"),
+                ("0x1670", "*rdx = fmod(*(double*)rdi, *(double*)rsi);"),
                 ("0x1690", "long double v3 = fmodl(v2, v1);"),
-                ("0x16b0", "*(float*)rdx = fmodf(*(float*)rdi, 1.0f);"),
-                (
-                    "0x16d0",
-                    "*(float*)rdx = remainderf(*(float*)rdi, *(float*)rsi);",
-                ),
+                ("0x16b0", "*rdx = fmodf(*(float*)rdi, 1.0f);"),
+                ("0x16d0", "*rdx = remainderf(*(float*)rdi, *(float*)rsi);"),
                 ("0x16f0", "*(long double*)rsi = (long double)*(float*)rdi;"),
                 (
                     "0x16f0",
                     "// assumes: NaN payloads unspecified; default x87 control word; x87 stack neither overflows nor underflows",
                 ),
-                ("0x1700", "*(double*)rsi = (double)*(long double*)rdi;"),
+                ("0x1700", "*rsi = (double)*(long double*)rdi;"),
                 ("0x1710", "*(long double*)rsi = -*(long double*)rdi;"),
                 ("0x1720", "*(long double*)rsi = fabsl(*(long double*)rdi);"),
                 (
@@ -7082,10 +7206,7 @@ fn x87_code_prints_as_c() {
         (
             "x87.dll",
             vec![
-                (
-                    "0x180001000",
-                    "*(float*)r8 = fmodf(*(float*)rcx, *(float*)rdx);",
-                ),
+                ("0x180001000", "*r8 = fmodf(*rcx, *rdx);"),
                 ("0x1800010c0", "*(long double*)rdx = -*(long double*)rcx;"),
                 (
                     "0x1800010e0",

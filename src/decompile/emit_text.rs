@@ -259,6 +259,28 @@ const MAX_CHAINED_STORES: usize = 8;
 /// place that became `float` can make a variable it feeds one as well.
 const MAX_RETYPED: usize = 4;
 
+/// The width of the number `id` is, where an SSE operation gives it: a
+/// lane or one taken out of a register.
+pub(super) fn lane_given(function: &Function, id: ValueId) -> Option<u16> {
+    float::lane_bits(function, id).or_else(|| float::taken_lane(function, id))
+}
+
+/// The width of the numbers the SSE operation `id` takes: of a scalar
+/// operation, a compare or a sign change of what is one.
+pub(super) fn lane_taken(function: &Function, id: ValueId) -> Option<u16> {
+    use crate::ir::X86FloatOp;
+    let Some((op, bits, _)) = float::x86_float_op(function, id) else {
+        return float::lane_bits(function, id);
+    };
+    match op {
+        X86FloatOp::FromSigned => None,
+        X86FloatOp::Widen => Some(32),
+        X86FloatOp::Narrow => Some(64),
+        _ if op.is_packed() || op.is_x87() => None,
+        _ => Some(bits),
+    }
+}
+
 /// The `// assumes:` clause of a function whose indexed stores from an
 /// address below the saves could reach the return address only by rising
 /// above them (`emit::Tree::bounded_stores`).
@@ -1023,8 +1045,8 @@ enum Dest {
     /// A variable the inferred-types layer declares `bool`.
     Bool,
     /// A variable the inferred-types layer declares a pointer to elements
-    /// of this width.
-    TypedPointer(u16),
+    /// of this width, in this group.
+    TypedPointer(u16, u16),
     /// A variable the struct-types layer declares a pointer to the
     /// structure of this index.
     StructPointer(u16),
@@ -1303,7 +1325,7 @@ impl Printer<'_> {
             self.declared_in[var as usize] = self.open_blocks.last().copied().unwrap_or(0);
             let float = self.float_var_type(var);
             let typed = float.or_else(|| self.types.and_then(|types| types.var_type(var)));
-            let inferred = self.decls.var(var).map(|decl| self.decls.spelling(decl));
+            let inferred = self.decls.var(var).map(|decl| self.decl_spelling(decl));
             let inferred = if float.is_some() { None } else { inferred };
             let name = if self.auto_vars.contains(&var) {
                 "auto".to_owned()
@@ -2112,7 +2134,9 @@ impl Printer<'_> {
             Some(super::inferred_types::Decl::Int32) => return Dest::Unsigned(32),
             Some(super::inferred_types::Decl::Int64) => return Dest::Unsigned(64),
             Some(super::inferred_types::Decl::Bool) => return Dest::Bool,
-            Some(super::inferred_types::Decl::Pointer(bits)) => return Dest::TypedPointer(bits),
+            Some(super::inferred_types::Decl::Pointer(bits, group)) => {
+                return Dest::TypedPointer(bits, group);
+            }
             Some(super::inferred_types::Decl::Struct(index)) => return Dest::StructPointer(index),
             // The propagated-types layer: `const char *`.
             Some(super::inferred_types::Decl::String) => return Dest::Pointer,
@@ -2256,9 +2280,7 @@ impl Printer<'_> {
                 self.operand(line, id, min);
                 self.pointer_ok = None;
             } else {
-                let spelling = self
-                    .decls
-                    .spelling(super::inferred_types::Decl::Struct(index));
+                let spelling = self.decl_spelling(super::inferred_types::Decl::Struct(index));
                 self.cast(line, id, &spelling);
                 if operation {
                     self.operation(line, id, UNARY);
@@ -2268,7 +2290,7 @@ impl Printer<'_> {
             }
             return;
         }
-        if let Dest::TypedPointer(bits) = dest {
+        if let Dest::TypedPointer(bits, group) = dest {
             // A join or step of the pointer's group, a load of it, or 0 is
             // a pointer; anything else is converted to one.
             let pointer = if operation {
@@ -2289,7 +2311,8 @@ impl Printer<'_> {
                 }
                 self.pointer_ok = None;
             } else {
-                self.cast(line, id, &format!("uint{bits}_t *"));
+                let spelling = self.element_pointer(bits, group);
+                self.cast(line, id, &spelling);
                 if operation {
                     self.operation(line, id, UNARY);
                 } else {
@@ -3529,9 +3552,9 @@ impl Printer<'_> {
             let field = format!("field_{offset:x}");
             // A load the layer types as a pointer's value is that pointer.
             if float.is_none()
-                && let Some(&width) = self.decls.pointer_loads.get(&id)
+                && let Some(spelling) = self.pointer_load_type(id)
             {
-                self.cast(line, id, &format!("uint{width}_t *"));
+                self.cast(line, id, &spelling);
             }
             float_prefix(self, line);
             self.cite(line, address);
@@ -3550,13 +3573,13 @@ impl Printer<'_> {
             // A load the layer types as a pointer's value is that pointer.
             if float.is_some() || declared.is_some() {
                 if float.is_none()
-                    && let Some(&width) = self.decls.pointer_loads.get(&id)
+                    && let Some(spelling) = self.pointer_load_type(id)
                 {
-                    self.cast(line, id, &format!("uint{width}_t *"));
+                    self.cast(line, id, &spelling);
                 }
                 float_prefix(self, line);
-            } else if let Some(&width) = self.decls.pointer_loads.get(&id) {
-                self.cast(line, id, &format!("uint{width}_t *"));
+            } else if let Some(spelling) = self.pointer_load_type(id) {
+                self.cast(line, id, &spelling);
             } else if bits < param.bits {
                 self.cast(line, id, &type_name(bits));
             }
@@ -3595,8 +3618,28 @@ impl Printer<'_> {
             && let Some((base, index, field)) = self.decls.struct_field(address, bits)
             && self.struct_pointer(base) == Some(index as u16)
         {
-            float_prefix(self, line);
             let computed = self.function.value(address);
+            // One of an array of lanes: `p[3]`; as its bits,
+            // `*(uint32_t*)&p[3]`.
+            if let Some(own) = self.declared_lane(lanes::LanePlace::Elements(index)) {
+                float_prefix(self, line);
+                self.cite(line, address);
+                self.pointer_ok = Some(base);
+                self.operand(line, base, PRIMARY);
+                self.pointer_ok = None;
+                line.text.push('[');
+                let text = literal(u128::from(field.offset / u64::from(own / 8)));
+                self.token(
+                    line,
+                    &text,
+                    TokenKind::Literal,
+                    computed.origin,
+                    computed.basis,
+                );
+                self.token(line, "]", TokenKind::Operator, value.origin, value.basis);
+                return;
+            }
+            float_prefix(self, line);
             self.pointer_ok = Some(base);
             self.operand(line, base, PRIMARY);
             self.pointer_ok = None;
@@ -3656,9 +3699,9 @@ impl Printer<'_> {
             };
             if float.is_none()
                 && !self.decls.named_pointers.contains(&id)
-                && let Some(&width) = self.decls.pointer_loads.get(&id)
+                && let Some(spelling) = self.pointer_load_type(id)
             {
-                self.cast(line, id, &format!("uint{width}_t *"));
+                self.cast(line, id, &spelling);
             }
             float_prefix(self, line);
             self.cite(line, address);
@@ -3666,8 +3709,11 @@ impl Printer<'_> {
             self.named_used[index] = true;
             return;
         }
+        // An element of lanes read or written as its bits is one through a
+        // pointer to the integer (`*(uint32_t*)(p + 3)`).
         if self.inferred()
-            && float.is_none()
+            && direct
+            && lane == declared
             && !self.decls.pointer_loads.contains_key(&id)
             && self.typed_dereference(line, id, bits, address)
         {
@@ -3680,10 +3726,10 @@ impl Printer<'_> {
         {
             return;
         }
-        let text = match self.decls.pointer_loads.get(&id) {
+        let text = match self.pointer_load_type(id) {
             _ if float.is_some() => format!("*({}*)", float.unwrap_or_default()),
             // The value of a pointer the inferred-types layer types.
-            Some(&width) if self.inferred() => format!("*(uint{width}_t **)"),
+            Some(spelling) if self.inferred() => format!("*({spelling}*)"),
             _ => format!("*({}*)", type_name(bits)),
         };
         self.token(line, &text, TokenKind::Operator, value.origin, value.basis);
@@ -5422,8 +5468,8 @@ impl Printer<'_> {
                             super::inferred_types::Decl::Struct(index) => {
                                 Dest::StructPointer(index)
                             }
-                            super::inferred_types::Decl::Pointer(width) => {
-                                Dest::TypedPointer(width)
+                            super::inferred_types::Decl::Pointer(width, group) => {
+                                Dest::TypedPointer(width, group)
                             }
                             _ => Dest::Other,
                         }
@@ -5524,11 +5570,11 @@ impl Printer<'_> {
                     // the integer the call returns.
                     if self.inferred()
                         && let Some(
-                            decl @ (super::inferred_types::Decl::Pointer(_)
+                            decl @ (super::inferred_types::Decl::Pointer(..)
                             | super::inferred_types::Decl::Struct(_)),
                         ) = self.decls.var(var)
                     {
-                        let spelling = self.decls.spelling(decl);
+                        let spelling = self.decl_spelling(decl);
                         self.cast(&mut line, result, &spelling);
                     } else if let Some(ty) = self
                         .types
@@ -8164,7 +8210,7 @@ impl Printer<'_> {
                             .and_then(|types| types.narrow_param_type(var, bits))
                             .map(str::to_owned)
                             .or(Some(super::inferred_types::Decl::Uint(bits).spelling())),
-                        decl => decl.map(|decl| self.decls.spelling(decl)),
+                        decl => decl.map(|decl| self.decl_spelling(decl)),
                     }
                 }
                 ParamPlace::Stack { offset } => self
@@ -8449,6 +8495,7 @@ impl Printer<'_> {
         let floats: Vec<Option<&'static str>> = (0..self.tree.vars.len())
             .map(|var| self.float_var_type(var as VarIx))
             .collect();
+        let lane_vars = self.vectors.lanes.clone();
         let typed = |var: usize| -> Option<String> {
             if let Some(float) = floats[var] {
                 return Some(float.to_owned());
@@ -8458,12 +8505,12 @@ impl Printer<'_> {
                 .map(str::to_owned)
                 .or_else(|| match decls.var(var as VarIx) {
                     Some(
-                        decl @ (super::inferred_types::Decl::Pointer(_)
+                        decl @ (super::inferred_types::Decl::Pointer(..)
                         | super::inferred_types::Decl::Struct(_)
                         | super::inferred_types::Decl::Int32
                         | super::inferred_types::Decl::Int64
                         | super::inferred_types::Decl::String),
-                    ) => Some(decls.spelling(decl)),
+                    ) => Some(lanes::decl_spelling(decls, lane_vars.as_ref(), decl)),
                     _ => None,
                 })
         };
@@ -8599,10 +8646,16 @@ impl Printer<'_> {
         // The propagated-types layer: the slots and globals of a library
         // type or `const char *`, by type; a pointer spelled with `*` on a
         // line of its own (`T *a, b` would not make `b` a pointer).
+        let named_types: std::collections::HashMap<usize, String> = self
+            .decls
+            .named_types
+            .iter()
+            .map(|(&index, ty)| (index, self.named_type(index).unwrap_or_else(|| ty.clone())))
+            .collect();
         for global in [false, true] {
             let mut groups: Vec<(&str, Vec<String>)> = Vec::new();
             for (index, named) in self.decls.named.iter().enumerate() {
-                let Some(ty) = self.decls.named_types.get(&index) else {
+                let Some(ty) = named_types.get(&index) else {
                     continue;
                 };
                 if !self.named_used[index]
@@ -9520,7 +9573,7 @@ fn emit_tree(
             .into_iter()
             .take(super::library_types::MAX_REPORTED)
         {
-            let ty = decls.spelling(decl);
+            let ty = lanes::decl_spelling(&decls, vectors.lanes.as_ref(), decl);
             let role = decl.evidence().to_owned();
             report.inferred.push(super::library_types::TypedName {
                 name,
@@ -9756,6 +9809,17 @@ fn emit_tree(
         .flat_map(|(index, structure)| {
             let mut definition = decls.definition(structure);
             for field in &structure.fields {
+                // A pointer to a structure that is an array of lanes.
+                if let Some(to) = field.pointee
+                    && let Some(bits) = lane_of(lanes::LanePlace::Elements(usize::from(to)))
+                    && let Some(to) = decls.structs.get(usize::from(to))
+                {
+                    let name = field.name();
+                    let pointer = format!("    struct {} *{name};", to.name);
+                    if let Some(line) = definition.iter_mut().find(|line| **line == pointer) {
+                        *line = format!("    {} *{name};", float::float_type(bits));
+                    }
+                }
                 if let Some(bits) = lane_of(lanes::LanePlace::Field(index, field.offset)) {
                     let name = field.name();
                     let integer = format!("    {} {name};", type_name(field.bits));
