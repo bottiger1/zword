@@ -1485,6 +1485,15 @@ fn check(
             let Ok(expected) = std::str::from_utf8(&reference.target) else {
                 return Check::Unknown;
             };
+            // An object file calls an import through its pointer slot, which
+            // it names `__imp_X`; the image's tables say the slot holds X.
+            if let Some(import) = expected.strip_prefix("__imp_")
+                && memory
+                    .import_slot(target)
+                    .is_some_and(|bound| bound == import)
+            {
+                return Check::Confirmed;
+            }
             match hard.get(&target) {
                 Some(actual) if !actual.is_empty() => {
                     if actual.iter().any(|name| index.same_name(name, expected)) {
@@ -1981,6 +1990,61 @@ mod tests {
         assert_eq!(rows[0].status, "rejected");
         assert!(!rows[0].shown);
         assert_eq!((counts.ambiguous, counts.rejected_by_reference), (0, 1));
+    }
+
+    /// Object files name the pointer slot of an import `__imp_X`, the
+    /// tables of an image name the import it holds X: the two agree. A slot
+    /// of another import rejects the match, and so does a function named X
+    /// where the slot should be.
+    #[test]
+    fn a_reference_to_an_import_slot_is_checked_by_the_import_it_holds() {
+        struct Imports(Bytes, u64, &'static str);
+        impl Memory for Imports {
+            fn code(&self, address: u64, len: usize) -> Option<Vec<u8>> {
+                self.0.code(address, len)
+            }
+            fn bytes(&self, address: u64, max: usize) -> Option<Vec<u8>> {
+                self.0.bytes(address, max)
+            }
+            fn import_slot(&self, address: u64) -> Option<String> {
+                (address == self.1).then(|| self.2.to_owned())
+            }
+        }
+        let a = body(3);
+        let index = Index::new(
+            vec![set(vec![signature(
+                "raise",
+                &a,
+                vec![Mask {
+                    offset: 10,
+                    bits: vec![0; 4],
+                }],
+                vec![Reference {
+                    offset: 10,
+                    kind: RefKind::Data,
+                    adjust: 4,
+                    target: b"__imp_RaiseException".to_vec(),
+                }],
+            )])],
+            Arch::X86_64,
+        );
+        for (slot, bound, status, confirmed) in [
+            (0x3000, "RaiseException", "matched", 1),
+            (0x3000, "ExitProcess", "rejected", 0),
+            // No slot is there, but a function named as the import.
+            (0x4000, "RaiseException", "rejected", 0),
+        ] {
+            let mut data = a.clone();
+            data[10..14].copy_from_slice(&(0x3000i32 - 0x1000 - 14).to_le_bytes());
+            let memory = Imports(Bytes { base: 0x1000, data }, slot, bound);
+            let names = HashMap::from([(0x3000u64, vec![bound.to_owned()])]);
+            let (rows, _, _) = run(&index, &memory, &[0x1000], &names, &names, || true);
+            assert_eq!(
+                (rows[0].status.as_str(), rows[0].references.confirmed),
+                (status, confirmed),
+                "{slot:#x} {bound}"
+            );
+        }
     }
 
     /// A function whose every field holds is exact: `inner` addresses a
