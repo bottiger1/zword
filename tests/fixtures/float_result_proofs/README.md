@@ -155,7 +155,7 @@ no XMM register:
 | `k_made` | (the return) what `made_kept` leaves: a double it made, kept across `count`: `auto` |
 | `k_i3_tail` | (the return) what `i3` leaves: EAX made within the limit, with XMM0 as the caller's: `uint64_t` |
 | `t_direct` | (the tail call to `sink`) the parameter `d` in XMM0, which `sink` reads: the tail call shows it |
-| `t_after_keeper`, `k_drap`, `k_vla` | (the tail call to `sink`, after a call that keeps XMM0) the parameter `d` in XMM0, which `sink` reads and the tail call does not show: partial |
+| `t_after_keeper`, `k_drap`, `k_vla` | (the tail call to `sink`, after a call that keeps XMM0) the parameter `d` in XMM0, which `sink` reads: the tail call shows it |
 | `t_after_keeper_nontail`, `k_vla2` | (the call to `sink`) the parameter `d`, shown |
 | `k_keep2` | (the call to `r_use`) the parameter `d`, kept across `r_count`, which returns through the return thunk (`call L; pause; lfence; jmp; L: lea rsp, [rsp + 8]; ret`); (the jump to the thunk, its return) its own double, which the thunk keeps: partial |
 | `k_skip` | (the call to `sink`) what `skip_caller` leaves: `skip` returns one frame up with nothing stored there, and no trap follows the call: unknown, partial |

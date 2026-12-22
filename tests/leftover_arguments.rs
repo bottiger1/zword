@@ -80,14 +80,12 @@ const UNREAD: &str = "listed arguments the callee does not use, in registers rea
 fn a_register_the_callee_does_not_use_is_named_and_kept() {
     let msvc = Fixture::new("leftover.dll");
     // `two` (0x180001660) stores RCX and RDX and reads nothing else;
-    // `fill` loads through R8 before its first call, which keeps R8.
+    // `fill` loads through R8 before its first call, which keeps R8: it
+    // still holds what `fill` received, and is none of the arguments.
     msvc.check(
         "fill",
-        &[
-            "sub_180001660(v3 + v2, rdx, r8)",
-            &format!("{UNREAD}sub_180001660 r8"),
-        ],
-        &["sub_180001660(v3 + v2, rdx /*~ not read by the callee: r8 r8 */)"],
+        &["sub_180001660(v3 + v2, rdx) "],
+        &["sub_180001660(v3 + v2, rdx);"],
     );
     // `ignores(a, b, 77)`: a real argument.
     msvc.check(
@@ -174,7 +172,7 @@ fn an_address_left_by_a_dispatch_is_no_argument_of_a_virtual_call_as_a_guess() {
     msvc.check(
         "switch_then_virtual",
         &[
-            "(rcx, rdx, 0x180000000)",
+            "(rcx, rdx, /*?*/ 0x180000000)",
             "listed arguments that may only be left over from reading a table by its base address: 0x180000000",
         ],
         &["(rcx, rdx /*~ left over: r8 0x180000000 */)"],
@@ -189,6 +187,9 @@ fn an_address_left_by_a_dispatch_is_no_argument_of_a_virtual_call_as_a_guess() {
         .unwrap_or_else(|| panic!("{default}"))
         .1;
     let likely = &call[..call.find(')').unwrap()];
+    let likely = likely
+        .strip_prefix("/*?*/ ")
+        .unwrap_or_else(|| panic!("{default}"));
     assert!(default.contains(&format!("v1 == {likely}")), "{default}");
     gcc.check(
         "plain_virtual",
@@ -257,8 +258,8 @@ fn a_callee_is_named_by_its_address_where_another_has_its_name() {
 fn a_register_an_earlier_call_may_have_kept_is_not_unset() {
     let msvc = Fixture::of("kept_registers", "kept.dll");
     for (function, call) in [
-        ("fourth_stays", ", 3, 4, ?)"),
-        ("five_after_five", "(1, 2, 3, ?)"),
+        ("fourth_stays", ", 3, 4, /*?*/ r9, rcx, ?)"),
+        ("five_after_five", "(1, 2, 3, /*?*/ r9, 5, ?)"),
     ] {
         msvc.check(function, &[call], &[call]);
     }

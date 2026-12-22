@@ -1,0 +1,216 @@
+//! What the text passes at a call, on `tests/fixtures/passed_arguments` and
+//! `tests/fixtures/kept_registers`: C++ built by MSVC and g++, its source
+//! beside it. The expected lists are the source's calls, and what
+//! `objdump -d` shows in the registers before each.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+struct Fixture {
+    image: PathBuf,
+    store: PathBuf,
+}
+
+impl Fixture {
+    fn of(directory: &str, file: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self {
+            image: Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(directory)
+                .join(file),
+            // The store refuses redirected roots.
+            store: std::env::temp_dir().canonicalize().unwrap().join(format!(
+                "zword-passed-arguments-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            )),
+        }
+    }
+
+    fn text(&self, function: &str, flags: &[&str]) -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+            .env("ZWORD_SYMBOL_PATH", "")
+            .arg("decompile")
+            .arg(&self.image)
+            .args([function, "--text", "--no-pdb", "--store"])
+            .arg(&self.store)
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{function}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// The default text of `function` has each of `default`, its readable
+    /// text each of `readable`.
+    fn check(&self, function: &str, default: &[&str], readable: &[&str]) {
+        for (flags, wanted) in [(&[][..], default), (&["--readable"][..], readable)] {
+            let text = self.text(function, flags);
+            for part in wanted {
+                assert!(text.contains(part), "{function} {flags:?} {part}: {text}");
+            }
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.store);
+    }
+}
+
+/// A number a function only hands on, in another register than it got it in
+/// (`hands_on(a, x)` calls `above(a + 1, 8.0, x)`), is its parameter: the
+/// call of it passes the caller's own number, and where the text cannot
+/// say what the register holds the function is not complete.
+#[test]
+fn a_number_a_callee_hands_on_is_an_argument() {
+    for (file, argument) in [
+        ("passed_gcc.so", "/*xmm0*/ xmm0)"),
+        ("passed.dll", "/*xmm1*/ xmm1, "),
+        ("passed_o1.dll", "/*xmm1*/ xmm1, "),
+    ] {
+        let fixture = Fixture::of("passed_arguments", file);
+        fixture.check("read_and_passed", &[argument], &[argument]);
+        for flags in [&[][..], &["--readable"][..]] {
+            let text = fixture.text("set_and_passed", flags);
+            assert!(
+                text.contains("// partial: ") || text.contains("/*double*/"),
+                "{file}: {text}"
+            );
+        }
+    }
+}
+
+/// `three(2.5, d, 2.5)`: MSVC sets the third register and copies it to the
+/// first. What the callee does behind a switch the analysis does not
+/// resolve, nobody knows: the copied value is shown.
+#[test]
+fn a_copied_number_is_shown_to_a_callee_not_followed() {
+    let msvc = Fixture::of("passed_arguments", "passed.dll");
+    let text = msvc.text("same_first_and_third", &[]);
+    let call = text
+        .lines()
+        .find(|line| line.contains("return sub_"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(call.matches("/*double*/ 2.5 ").count(), 2, "{text}");
+}
+
+/// A constant printed where the code has its variable is computed with at
+/// the variable's width: `280 + b` and `0xfffffff0 * 2` at 64 bits.
+#[test]
+fn a_constant_keeps_the_width_of_its_variable() {
+    for (file, sum) in [
+        ("passed_gcc.so", "return (uint64_t)rsi + 0x118;"),
+        ("passed.dll", "return (uint64_t)rdx + 0x118;"),
+        ("passed_o1.dll", "return (uint64_t)rdx + 0x118;"),
+    ] {
+        Fixture::of("passed_arguments", file).check("plus_wide", &[sum], &[sum]);
+    }
+    Fixture::of("passed_arguments", "passed_o1.dll").check(
+        "doubled",
+        &[
+            "(uint64_t)0xfffffff0 * 2 - 2;",
+            "(uint64_t)0xfffffff7 * 2 - 2;",
+        ],
+        &[
+            "(uint64_t)0xfffffff0 * 2 - 2;",
+            "(uint64_t)0xfffffff7 * 2 - 2;",
+        ],
+    );
+}
+
+/// The store of the C++ exception state (-2) at the bottom of the frame is
+/// no fifth argument. A fifth argument stays, a -2 as well where the
+/// function has no exception state.
+#[test]
+fn the_exception_state_is_no_argument() {
+    for file in ["passed.dll", "passed_o1.dll"] {
+        let fixture = Fixture::of("passed_arguments", file);
+        for flags in [&[][..], &["--readable"][..]] {
+            let text = fixture.text("four_in_a_guard", flags);
+            assert!(text.contains(", 2, 3, 4)"), "{file}: {text}");
+            let passed = "0xfffffffffffffffe)";
+            assert!(!text.contains(passed), "{file}: {text}");
+            let text = fixture.text("five_in_a_guard", flags);
+            assert!(text.contains(", 2, 3, 4, "), "{file}: {text}");
+            assert!(text.contains(" 5)"), "{file}: {text}");
+            let text = fixture.text("minus_two", flags);
+            assert!(text.contains(", 2, 3, 4, "), "{file}: {text}");
+            assert!(text.contains("0xfffffffffffffffe)"), "{file}: {text}");
+        }
+    }
+}
+
+/// `notes(a, b, 7); f(a, b)`: R8 still holds the 7 the first call was
+/// given, which `notes` leaves alone. Nothing shows `f` to take it.
+#[test]
+fn a_value_carried_over_a_call_is_a_doubtful_argument() {
+    let text = Fixture::of("passed_arguments", "passed.dll").text("carried", &[]);
+    assert!(text.contains("(rdx, r8, 7, "), "{text}");
+    assert!(text.contains(", /*?*/ 7"), "{text}");
+    // The pointer called stays in RDI over `notes`: it is not its result.
+    let gcc = Fixture::of("passed_arguments", "passed_gcc.so");
+    gcc.check("carried", &["return (*rdi)(rsi, "], &["(*rdi)(rsi, "]);
+}
+
+/// Values the compiler keeps in argument registers over a call it knows to
+/// leave them alone are the arguments of the next one:
+/// `quiet(); five(1, 2, 3, d, state[1]);` and
+/// `seven(...); quiet_too(); five(state[1], 3, 4, d, p);`.
+#[test]
+fn a_value_kept_over_a_call_is_an_argument() {
+    let msvc = Fixture::of("kept_registers", "kept.dll");
+    let gcc = Fixture::of("kept_registers", "kept_gcc.so");
+    for (fixture, plain, stays, five) in [
+        (
+            &msvc,
+            "(1, 2, 3, /*?*/ r9, g_180003018)",
+            "(g_180003018, 3, 4, /*?*/ r9, rcx",
+            "sub_1800010e0(1, 2, 3, /*?*/ r9, 5",
+        ),
+        (
+            &gcc,
+            "five(1, 2, 3, rcx, *(uint64_t*)((uint64_t)&state + 0x8)",
+            ", 3, 4, rcx, rdi)",
+            "five(1, 2, 3, rcx, 5)",
+        ),
+    ] {
+        fixture.check("fourth_stays_plainly", &[plain], &[]);
+        fixture.check("fourth_stays", &[stays], &[]);
+        fixture.check("five_after_five", &[five], &[]);
+    }
+}
+
+/// A callee that reads a stack parameter only as the memory operand of a
+/// comparison or an addition (`comisd xmm0, [rsp + 0x30]`) takes it, and
+/// under Microsoft x64 the four register positions before it. Where the
+/// text cannot show it the function is partial.
+#[test]
+fn a_number_read_in_memory_is_an_argument() {
+    let msvc = Fixture::of("passed_arguments", "stacked.dll");
+    // `sixth(a + 1, b, c, d, 2.0, e) + a`; `e` is at [rsp + 0x28] on entry.
+    let shown = "(uint32_t)(v1 + 1), rdx, /*?*/ r8, /*?*/ r9, /*?*/ g_";
+    let sixth = [shown, ", stack_28)"];
+    msvc.check("passes_sixth", &sixth, &sixth);
+    let text = msvc.text("passes_constants", &[]);
+    let list = text
+        .split_once(shown)
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .unwrap_or_else(|| panic!("{text}"))
+        .0;
+    // The 2.0 and the 31.0, by their addresses.
+    assert!(list.contains(", g_"), "{text}");
+    // System V: the ninth number, `movsd [rsp], xmm1` before the call.
+    let gcc = Fixture::of("passed_arguments", "stacked_gcc.so").text("passes_ninth", &[]);
+    assert!(
+        gcc.contains("// partial: stack argument of a call is not rendered (at 0x1095)"),
+        "{gcc}"
+    );
+}

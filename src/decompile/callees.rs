@@ -2225,6 +2225,16 @@ impl CalleeSource for CalleeNames {
     }
 
     /// As for `argument_reads`: an import's own code is not known.
+    fn left_alone(&self, address: u64, convention: crate::ir::CallConvention) -> u32 {
+        let import = |address: u64| {
+            self.import_kind(address, &super::callee_reads::is_stack_probe)
+                .is_some()
+        };
+        self.reads
+            .as_ref()
+            .map_or(0, |reads| reads.left_alone(address, convention, import))
+    }
+
     fn argument_uses(
         &self,
         address: u64,
