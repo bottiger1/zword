@@ -1409,3 +1409,176 @@ fn a_register_may_be_taken_unless_every_way_out_is_read() {
     ends.blocks[0].successors.clear();
     assert!(!taken(&ends, &[]));
 }
+
+/// A body's address, and what it uses and passes on.
+type Uses = (u64, u32, &'static [(u64, u32, u32)]);
+
+fn uses_of(bodies: &'static [Uses]) -> impl FnMut(u64) -> Option<BodyReads> {
+    move |address| {
+        let &(_, used, passed) = bodies.iter().find(|body| body.0 == address)?;
+        Some(BodyReads {
+            uses: Some(RegisterUses {
+                used,
+                passed: passed.to_vec(),
+            }),
+            ..BodyReads::default()
+        })
+    }
+}
+
+#[test]
+fn a_register_is_unread_only_where_every_function_it_reaches_leaves_it() {
+    let answer = |bodies| {
+        let uses = resolve_argument_uses(1, uses_of(bodies));
+        (uses.unread & 0xf, uses.used & 0xf)
+    };
+    // Function 1 uses its first and hands its third on as 2's second.
+    assert_eq!(
+        answer(&[(1, 0b0001, &[(2, 0b0100, 0b0010)]), (2, 0b0001, &[])]),
+        (0b1110, 0b0001)
+    );
+    assert_eq!(
+        answer(&[(1, 0b0001, &[(2, 0b0100, 0b0010)]), (2, 0b0010, &[])]),
+        (0b1010, 0b0101)
+    );
+    // Function 2 has no body: neither.
+    assert_eq!(
+        answer(&[(1, 0b0001, &[(2, 0b0100, 0b0010)])]),
+        (0b1010, 0b0001)
+    );
+    // Recursion: in its own place a register says nothing new, in another
+    // it is not followed.
+    assert_eq!(
+        answer(&[(1, 0b0001, &[(1, 0b0010, 0b0010), (1, 0b1000, 0b0100)])]),
+        (0b0110, 0b0001)
+    );
+    // Nothing known of the function itself.
+    assert_eq!(answer(&[]), (0, 0));
+}
+
+#[test]
+fn an_unmodeled_instruction_reads_the_registers_an_argument_was_copied_to() {
+    let instruction = |address: u64, bytes: &str, effects: Vec<Effect>| crate::ir::InstructionIr {
+        address,
+        size: (bytes.len() / 2) as u32,
+        bytes: bytes.into(),
+        status: if effects.is_empty() {
+            LiftStatus::Exact
+        } else {
+            LiftStatus::Opaque
+        },
+        effects,
+        pe_import: None,
+    };
+    let bounded = || {
+        vec![Effect::BoundedOpaque {
+            reason: "test".into(),
+            registers: vec!["xmm0".into()],
+            segment_bases: Vec::new(),
+            flags: false,
+            direction_flag: false,
+            memory: false,
+        }]
+    };
+    let answer = |code: &[(&str, bool)]| {
+        let mut ir = program(vec![ret()]);
+        let start = ir.blocks[0].start;
+        let mut address = start;
+        ir.blocks[0].instructions = code
+            .iter()
+            .map(|&(bytes, unmodeled)| {
+                let effects = if unmodeled { bounded() } else { Vec::new() };
+                let made = instruction(address, bytes, effects);
+                address += u64::from(made.size);
+                made
+            })
+            .collect();
+        unmodeled_reads(&ir, CallConvention::MicrosoftX64)
+    };
+    // vmovdqu ymm0, [rdx]
+    const LOAD_RDX: (&str, bool) = ("c5fe6f02", true);
+    // vmovdqu ymm0, [r10]
+    const LOAD_R10: (&str, bool) = ("c4c17e6f02", true);
+    assert_eq!(answer(&[LOAD_RDX]), Some(0b0010));
+    // mov r10, r9 before it.
+    assert_eq!(answer(&[("4d89ca", false), LOAD_R10]), Some(0b1000));
+    // xor edx, edx before it: the entry value is gone.
+    assert_eq!(answer(&[("31d2", false), LOAD_RDX]), Some(0));
+    // mov dl, 1 leaves the rest of it.
+    assert_eq!(answer(&[("b201", false), LOAD_RDX]), Some(0b0010));
+    // Every instruction has a model.
+    assert_eq!(answer(&[("4d89ca", false)]), Some(0));
+}
+
+#[test]
+fn the_registers_a_body_uses_or_passes_on_are_all_listed() {
+    let uses = |ir: &FunctionIr, convention, jumps: &[u64]| {
+        let options = BuildOptions {
+            call_results: true,
+            ..BuildOptions::default()
+        };
+        let build = ssa_build::build(ir, &options).expect("builds");
+        register_uses(&build.function, convention, jumps)
+    };
+    const X64: CallConvention = CallConvention::MicrosoftX64;
+    // RCX is read, RDX stored and never loaded: a store is a use. R8 is
+    // overwritten and R9 never named.
+    let ir = program(vec![
+        write("rax", add(read("rcx"), constant(1))),
+        store(absolute(0x4000), read("rdx")),
+        write("r8", constant(1)),
+        ret(),
+    ]);
+    let found = uses(&ir, X64, &[]).unwrap();
+    assert_eq!((found.used, found.passed), (0b0011, vec![]));
+    // RAX returned is the entry value of RCX: the caller may read it.
+    let ir = program(vec![write("rax", read("rcx")), ret()]);
+    assert_eq!(uses(&ir, X64, &[]).unwrap().used, 0b0001);
+    // A System V function returns RDX as it came: a caller may take it for
+    // the second half of a result.
+    let ir = program(vec![write("rax", constant(0)), ret()]);
+    assert_eq!(uses(&ir, X64, &[]).unwrap().used, 0);
+    assert_eq!(
+        uses(&ir, CallConvention::SysvAmd64, &[]).unwrap().used,
+        0b0100
+    );
+    // A call of 0x9000 receives every register the body leaves, named or
+    // not, and R8 in RDX's place; after it nothing of them is left.
+    let ir = program(vec![
+        write("rdx", read("r8")),
+        call(X64, None),
+        write("rax", read("r9")),
+        ret(),
+    ]);
+    let found = uses(&ir, X64, &[]).unwrap();
+    assert_eq!(found.used, 0);
+    assert_eq!(
+        found.passed,
+        vec![
+            (0x9000, 0b0001, 0b0001),
+            (0x9000, 0b0100, 0b0010),
+            (0x9000, 0b0100, 0b0100),
+            (0x9000, 0b1000, 0b1000),
+        ]
+    );
+    // A jump through a pointer hands every register to code not known, and
+    // an exit the graph does not explain gives no answer.
+    let through = |target| {
+        function(vec![block(
+            0,
+            &[],
+            vec![Effect::Branch {
+                target,
+                condition: None,
+            }],
+        )])
+    };
+    let ir = through(crate::ir::ControlTarget::Indirect {
+        value: load(absolute(0x4000)),
+    });
+    assert_eq!(uses(&ir, X64, &[]).unwrap().used, 0b1111);
+    let ir = through(crate::ir::ControlTarget::Direct { address: 0x5000 });
+    assert_eq!(uses(&ir, X64, &[]), None);
+    let found = uses(&ir, X64, &[0]).unwrap();
+    assert_eq!((found.used, found.passed.len()), (0, 4));
+}
