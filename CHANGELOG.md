@@ -22,6 +22,8 @@ The private `e2ba425` distribution candidate qualified the Linux x64 and Windows
 - `decompile` `instruction_evidence` rows that match the file carry `target`, `target_kind`, `target_name` and `target_name_source` as `instructions_at` rows do.
 
 ### Added
+- Static data tables (arrays of records) of x86-64 ELF and PE images: `decompile` lists the rows of the tables a function names under `tables`, and `read-native-bytes --rows` (MCP: `resolve_data` with `rows`) those at an address, with pointers shown as text, symbol or function. `diff --view pair` compares the tables both functions name row by row, matched by their text or symbol column. Rows are printed only where the record size is certain or likely, and the answer says which.
+- `diff`: a table whose pointers go to texts of one to three characters no longer reads as changed `data` when only the addresses moved.
 - `zword --version` and `zword-mcp --version` print the source commit and target, for example `zword 0.1.0 (commit 7c58ffa971af, x86_64-pc-windows-gnu)`.
 - A `dist` build profile (fat LTO, one codegen unit, stripped) for release archives.
 - Continuous integration checks dependency advisories, formatting, Clippy, the minimum Rust version, and tests on Linux, Windows and macOS. The release workflow stages archives for six targets with `SHA256SUMS` and verification receipts.

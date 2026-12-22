@@ -77,6 +77,7 @@ Most tools below take a file path under the import root or a `binary_id` and pre
 | Which functions use this string? | `find_string` | `zword find-string <target> <text>` |
 | Save a name or comment for later answers | `annotate` | `zword annotate <target> --kind function_name --address <0xaddress> --value <name>` |
 | What changed between two builds? | `diff_binaries` | `zword diff <old> <new> [--view changed\|added\|removed\|pair --function <name>]` |
+| What are the rows of a static table? | `resolve_data` with `rows` | `zword read-native-bytes <binary-id> 0xADDRESS --rows` |
 | Define and apply types, load DWARF or a PDB | `define_types`, `apply_type`, `load_debug_info`, `types` | `zword types-load <target> <file.pdb or file.debug>` |
 
 `<target>` is a 64-digit binary ID or a path. A path is imported on first use, and the result of a call by path carries `binary_id`. Pass that ID in later calls: it is the fastest way to name the binary. When the same unchanged path is used again, the full result's input record says `path_check: "sampled"`, which means a saved record of the path, size, modification time, file identity, and sampled content was reused instead of hashing the whole file. The file identity is the device, inode, and inode change time on Unix and the creation time on Windows. On Windows a file rewritten in place with its modification time put back is detected only when a sampled byte differs: pass the `binary_id` of a fresh `import` when you have done that.
