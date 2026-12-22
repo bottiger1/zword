@@ -295,7 +295,12 @@ fn never_read(body: &[String]) -> Vec<String> {
             .all(|line| match use_of(line, name) {
                 Use::Read => false,
                 Use::Declared | Use::Noted => true,
-                Use::Assigned { value, .. } => pure(&value) && !loads(&value),
+                // A call is made without its result; a helper's (`_mm_`,
+                // `__`) says what the register holds.
+                Use::Assigned { value, .. } => {
+                    (pure(&value) && !loads(&value))
+                        || (single_call(uncast(&value)) && !uncast(&value).starts_with('_'))
+                }
             })
     });
     unread
@@ -404,9 +409,7 @@ fn drop_unread(body: &mut Vec<String>, mut work: Vec<String>) {
                 } => {
                     let value = uncast(&value);
                     if pure(value) {
-                        if condition.is_empty() {
-                            remove_statement(body, at);
-                        } else if pure(&condition["if ".len()..]) {
+                        if condition.is_empty() || pure(&condition["if ".len()..]) {
                             remove_statement(body, at);
                         } else {
                             body[at] = format!("{indent}{condition} {{");

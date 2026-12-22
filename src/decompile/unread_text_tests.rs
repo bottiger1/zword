@@ -173,7 +173,7 @@ fn values_nothing_reads_go() {
     let kept = "    uint32_t v1 = rcx[2];
     uint32_t v2 = *(uint32_t*)rcx;
     uint32_t v3 = g_5000;
-    uint64_t v4 = sub_1000();
+    sub_1000();
     uint32_t v5 = 0;
     sub_2000(&v5);
     uint64_t v6 = rcx->field_8;
@@ -184,6 +184,11 @@ fn values_nothing_reads_go() {
     uint128_t v10 = _mm_loadu_si128(v8);
     return 0;";
     assert_eq!(left(kept), kept);
+    // A call without its result.
+    assert_eq!(
+        left("    uint64_t v1 = sub_1000(rcx);\n    return 0;"),
+        "    sub_1000(rcx);\n    return 0;"
+    );
 }
 
 #[test]

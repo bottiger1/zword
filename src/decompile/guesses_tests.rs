@@ -865,7 +865,7 @@ fn float_results_of_calls_through_pointers_join_the_call() {
         // The default text looked at this callee.
         format!("    sub_1000(rcx);\n{READ}"),
         // Two results already.
-        format!("    uint64_t v1 = (*p)(rcx);\n{READ}"),
+        format!("    uint64_t v1 = (*p)(rcx);\n{READ}\n    h(v1);"),
         format!("    v1 = v1 + 1;\n{READ}"),
         format!("    }}\n{READ}"),
         format!("    f(1); (*p)(rcx);\n{READ}"),
