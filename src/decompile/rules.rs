@@ -224,7 +224,7 @@ pub const SIGNED_REMAINDER_JOIN: RuleId = 125;
 pub const COMPARE_SIGN_BIT: RuleId = 126;
 
 /// One past the largest rule identifier.
-pub const RULE_ID_LIMIT: usize = 126;
+pub const RULE_ID_LIMIT: usize = 127;
 
 macro_rules! rule {
     ($id:ident, $kind:ident, $apply:ident) => {

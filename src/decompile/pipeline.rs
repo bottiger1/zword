@@ -4494,6 +4494,15 @@ pub(crate) fn native(
                     let records = simplify::records_of(&function);
                     super::dce::run(&mut function, &records);
                 }
+                // 32-bit counters in 64-bit registers. Before anything that
+                // keeps a table by value: removing the dead renumbers them.
+                if simplify.is_some()
+                    && profile.has_readable_declarations()
+                    && super::loop_steps::narrow_joins(&mut function)
+                {
+                    let records = simplify::records_of(&function);
+                    super::dce::run(&mut function, &records);
+                }
                 // What loads of read-only constants read (floating-point
                 // literals and sign masks).
                 super::literals::read_only_loads(&mut function, callees);

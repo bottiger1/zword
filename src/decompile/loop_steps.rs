@@ -15,6 +15,9 @@
 //! then share a variable (`emit::coalesce`, which decides that from the
 //! liveness it computes itself), printed as `p = p + c` at the latch.
 //!
+//! [`narrow_joins`] runs first: a counter of 32 bits is a 64-bit join of
+//! zero extensions, whose step adds to its low half.
+//!
 //! The move is a valid SSA reordering. The step's operands are the join,
 //! which the loop header defines and so dominates the latch, and a value
 //! that dominated the step's old position, which dominates the latch
@@ -22,9 +25,10 @@
 //! the step other than that join input is in the latch at or after the new
 //! position.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use super::hir::{Function, Op, ValueId};
+use super::hir::{Class, Const128, Function, Op, Value, ValueId};
+use super::limits::MAX_VALUES;
 use crate::ir::BinaryOp;
 
 /// Steps moved per function at most.
@@ -89,6 +93,253 @@ fn user_is_step(function: &Function, user: ValueId, phi: ValueId) -> bool {
             function.value(user).op,
             Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, _) if a == phi
         )
+}
+
+/// Whether `op` is the low 32 bits of `whole`.
+fn low_half(function: &Function, id: ValueId, whole: ValueId) -> bool {
+    let value = function.value(id);
+    value.bits == 32 && matches!(value.op, Op::Extract { lo: 0, v } if v == whole)
+}
+
+/// Give a 64-bit join a 32-bit one where every value it joins is a 32-bit
+/// value zero-extended and a reader takes the low half: `mov ebx, 0; ...;
+/// inc ebx` joins RBX, and the step it adds to is a part of it, so
+/// [`sink_steps`] and the text saw two values where the source has one
+/// counter. The old join becomes the zero extension of the new one, at the
+/// start of the block's body, and its low half the new join. Whether any
+/// changed.
+pub(crate) fn narrow_joins(function: &mut Function) -> bool {
+    let zero_extended = |id: ValueId| {
+        let value = function.value(id);
+        match value.op {
+            Op::Const(constant) => constant.get() <= u128::from(u32::MAX),
+            Op::Ext { signed: false, v } => function.value(v).bits == 32,
+            _ => false,
+        }
+    };
+    let inputs_of = |id: ValueId| match &function.value(id).op {
+        Op::Phi { inputs, .. } => inputs.iter().map(|&(_, input)| input).collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    // Joins of zero-extended values and of one another.
+    let mut joins: HashMap<ValueId, u32> = HashMap::new();
+    for (index, block) in function.blocks.iter().enumerate() {
+        for &phi in &block.phis {
+            let value = function.value(phi);
+            if value.bits == 64 && value.class == Class::Int {
+                joins.insert(phi, index as u32);
+            }
+        }
+    }
+    loop {
+        let before = joins.len();
+        let known: HashSet<ValueId> = joins.keys().copied().collect();
+        joins.retain(|&phi, _| {
+            inputs_of(phi)
+                .iter()
+                .all(|input| known.contains(input) || zero_extended(*input))
+        });
+        if joins.len() == before {
+            break;
+        }
+    }
+    if joins.is_empty() {
+        return false;
+    }
+    // Every 64-bit join each value enters.
+    let mut entered: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+    for block in &function.blocks {
+        for &phi in &block.phis {
+            for input in inputs_of(phi) {
+                entered.entry(input).or_default().push(phi);
+            }
+        }
+    }
+    // The joins whose low half is read, each with all it shares a value
+    // with: a join left 64 bits wide would keep a copy of its own. None of
+    // them where one cannot be narrow.
+    let mut seen: HashSet<ValueId> = HashSet::new();
+    let mut wanted: Vec<ValueId> = Vec::new();
+    for block in &function.blocks {
+        for &id in &block.body {
+            let Op::Extract { v, .. } = function.value(id).op else {
+                continue;
+            };
+            if !joins.contains_key(&v) || !low_half(function, id, v) || !seen.insert(v) {
+                continue;
+            }
+            let mut group = vec![v];
+            let mut narrow = true;
+            let mut at = 0;
+            while at < group.len() {
+                let phi = group[at];
+                at += 1;
+                let inputs = inputs_of(phi);
+                let shared = inputs
+                    .iter()
+                    .filter(|&&input| !matches!(function.value(input).op, Op::Const(_)));
+                let mut next: Vec<ValueId> = shared.clone().copied().collect();
+                next.retain(|input| joins.contains_key(input));
+                for value in shared.chain([&phi]) {
+                    next.extend(entered.get(value).into_iter().flatten());
+                }
+                for other in next {
+                    if !joins.contains_key(&other) {
+                        narrow = false;
+                    } else if seen.insert(other) {
+                        group.push(other);
+                    }
+                }
+            }
+            if narrow {
+                wanted.extend(group);
+            }
+        }
+    }
+    wanted.sort_unstable();
+    if wanted.is_empty() || function.values.len() + 2 * wanted.len() >= MAX_VALUES {
+        return false;
+    }
+    let extended: HashSet<ValueId> = wanted
+        .iter()
+        .flat_map(|&phi| inputs_of(phi))
+        .filter(|&input| matches!(function.value(input).op, Op::Ext { .. }))
+        .chain(wanted.iter().copied())
+        .collect();
+    let push = |function: &mut Function, op: Op, like: ValueId, bits: u16| {
+        let like = function.value(like);
+        let value = Value {
+            op,
+            bits,
+            uses: 0,
+            rule: None,
+            ..like.clone()
+        };
+        function.values.push(value);
+        (function.values.len() - 1) as ValueId
+    };
+    // The narrow joins first: they read one another.
+    let narrow: HashMap<ValueId, ValueId> = wanted
+        .iter()
+        .map(|&phi| {
+            let op = function.value(phi).op.clone();
+            (phi, push(function, op, phi, 32))
+        })
+        .collect();
+    for &phi in &wanted {
+        let new = narrow[&phi];
+        let Op::Phi { var, inputs } = function.value(phi).op.clone() else {
+            continue;
+        };
+        let inputs = inputs
+            .iter()
+            .map(|&(pred, input)| {
+                let input = match (narrow.get(&input), function.value(input).op.clone()) {
+                    (Some(&join), _) => join,
+                    (None, Op::Ext { v, .. }) => v,
+                    (None, Op::Const(constant)) => push(
+                        function,
+                        Op::Const(Const128::new(constant.get())),
+                        input,
+                        32,
+                    ),
+                    (None, _) => input,
+                };
+                (pred, input)
+            })
+            .collect();
+        function.values[new as usize].op = Op::Phi { var, inputs };
+        let old = &mut function.values[phi as usize];
+        old.op = Op::Ext {
+            signed: false,
+            v: new,
+        };
+        let block = &mut function.blocks[joins[&phi] as usize];
+        for slot in &mut block.phis {
+            if *slot == phi {
+                *slot = new;
+            }
+        }
+        block.body.insert(0, phi);
+    }
+    // Readers of the low half read the join.
+    let mut halves: HashMap<ValueId, ValueId> = HashMap::new();
+    for block in &function.blocks {
+        for &id in &block.body {
+            if let Op::Extract { v, .. } = function.value(id).op
+                && let Some(&join) = narrow.get(&v)
+                && low_half(function, id, v)
+            {
+                halves.insert(id, join);
+            }
+        }
+    }
+    for value in &mut function.values {
+        value
+            .op
+            .map_operands(|operand| halves.get(&operand).copied().unwrap_or(operand));
+    }
+    for block in &mut function.blocks {
+        block.body.retain(|id| !halves.contains_key(id));
+        block
+            .term
+            .map_operands(|operand| halves.get(&operand).copied().unwrap_or(operand));
+    }
+    // An extension of a join or of what it joins may be read elsewhere: where
+    // no reader is in its block, it is computed where it is read, or the
+    // loop would keep a copy of the counter for a reader after it.
+    let mut at_phi: HashSet<ValueId> = HashSet::new();
+    let mut home: HashMap<ValueId, usize> = HashMap::new();
+    let mut readers: HashMap<ValueId, BTreeSet<usize>> = HashMap::new();
+    for (index, block) in function.blocks.iter().enumerate() {
+        for &phi in &block.phis {
+            function.value(phi).op.for_each_operand(|operand| {
+                at_phi.insert(operand);
+            });
+        }
+        let mut read = |operand: ValueId| {
+            if extended.contains(&operand) {
+                readers.entry(operand).or_default().insert(index);
+            }
+        };
+        for &id in &block.body {
+            if extended.contains(&id) {
+                home.insert(id, index);
+            }
+            function.value(id).op.for_each_operand(&mut read);
+        }
+        block.term.for_each_operand(&mut read);
+    }
+    let mut extended: Vec<ValueId> = extended.into_iter().collect();
+    extended.sort_unstable();
+    for id in extended {
+        let (Some(from), Some(blocks)) = (home.get(&id), readers.get(&id)) else {
+            continue;
+        };
+        if at_phi.contains(&id)
+            || blocks.contains(from)
+            || function.values.len() + blocks.len() >= MAX_VALUES
+        {
+            continue;
+        }
+        function.blocks[*from].body.retain(|&other| other != id);
+        for (nth, &index) in blocks.iter().enumerate() {
+            let mut here = id;
+            if nth > 0 {
+                let op = function.value(id).op.clone();
+                here = push(function, op, id, 64);
+                let map = |operand| if operand == id { here } else { operand };
+                for at in 0..function.blocks[index].body.len() {
+                    let reader = function.blocks[index].body[at];
+                    function.values[reader as usize].op.map_operands(map);
+                }
+                function.blocks[index].term.map_operands(map);
+            }
+            function.blocks[index].body.insert(0, here);
+        }
+    }
+    function.recount();
+    true
 }
 
 /// Move each loop step whose only readers are the loop's join and values

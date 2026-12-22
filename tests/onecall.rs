@@ -1841,8 +1841,9 @@ fn microsoft_x64_returns_that_may_be_in_xmm0_leave_the_return_type_open() {
             None,
         ),
         (
+            // RAX holds the address it stored through.
             "w_same",
-            "// return type: unknown (RAX, or its first float argument unchanged)",
+            "// return type: unknown (RAX, or its first float argument unchanged; RAX looks left over from other work)",
             "/*?*/ uint64_t w_same(",
             Some("    return /*?*/ v1;\n"),
         ),
@@ -4235,13 +4236,13 @@ fn variables_read_only_as_one_vector_type_are_declared_with_it() {
     for expected in [
         "    __m128d v68",
         "    double v38",
-        "    double v77",
+        "    double v76",
         "        v38 = 0.0;",
     ] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
     assert!(!text.contains("(__m128d)0;"), "{text}");
-    assert!(!text.contains("_mm_cvtsd_f64((__m128d)v77)"), "{text}");
+    assert!(!text.contains("_mm_cvtsd_f64((__m128d)v76)"), "{text}");
 }
 
 /// Whether `text` claims no return type (`/*?*/` before its declaration)
@@ -4397,7 +4398,7 @@ fn rotated_loops_print_as_the_loops_they_compile_from() {
                 // the pointer's first value moves past the sum's.
                 (
                     "0x1480",
-                    "    uint64_t v1 = 0;\n    for (v2 = rdi; v2 != rsi; v2 = v2 + 0x10) {",
+                    "    uint32_t v1 = 0;\n    for (v2 = rdi; v2 != rsi; v2 = v2 + 0x10) {",
                 ),
                 ("0x14e0", "    for (v1 = 0; rsi != v1; v1 = v1 + 1) {"),
                 ("0x1530", "    for (v3 = 0; v3 != rsi; v3 = v3 + 1) {"),
@@ -5506,6 +5507,26 @@ fn a_return_register_left_over_from_other_work_is_guessed_void() {
     assert!(!text.contains("return /*?*/"), "{text}");
     let text = decompiled(&store, &[&cold.path, "b_check", "--readable"]);
     assert_eq!(text.matches("return 1;").count(), 2, "{text}");
+}
+
+/// `for (i = 0; i < count; i++)` over a call, with the 32-bit counter in a
+/// 64-bit register: one variable counts, with no copy of it per round.
+#[test]
+fn a_32_bit_loop_counter_is_one_variable() {
+    let bytes = include_bytes!("fixtures/leftover_results/results.dll");
+    let cold = Cold::new("onecall-loop-counter", bytes);
+    let text = decompiled(&cold.store("store"), &[&cold.path, "v_each", "--readable"]);
+    let copies = text
+        .lines()
+        .filter_map(|line| line.trim().strip_suffix(';')?.split_once(" = "))
+        .filter(|(_, value)| {
+            value.strip_prefix('v').is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        })
+        .count();
+    assert_eq!(copies, 0, "{text}");
+    assert!(text.contains(" + 1"), "{text}");
 }
 
 /// `tests/fixtures/inline_mem` (see its README): `rep stos` and `rep

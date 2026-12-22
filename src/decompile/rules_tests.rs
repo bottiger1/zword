@@ -1044,7 +1044,11 @@ fn compare_cases() -> Vec<Case> {
             },
         ));
         for part in [1, 7, 0] {
-            // The whole shift, a byte of it and one bit of it.
+            // The whole shift, some low bits of it and one bit of it. One
+            // bit that differs from zero is that bit (COMPARE_BOOL).
+            if part == 1 && pred == Pred::Ne {
+                continue;
+            }
             cases.push(case(
                 COMPARE_SIGN_BIT,
                 format!("(x >> top) {pred:?} 0, part {part}"),

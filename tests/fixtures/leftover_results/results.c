@@ -82,3 +82,10 @@ API unsigned char b_check(struct item *p, struct item *q) {
     q->limit = length(q);
     return 1;
 }
+
+/* A 32-bit counter kept in a preserved register over a call. */
+API void v_each(struct item **all, int count) {
+    int i;
+    for (i = 0; i < count; i++)
+        length(all[i]);
+}

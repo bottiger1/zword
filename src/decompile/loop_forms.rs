@@ -619,6 +619,9 @@ pub(super) fn step_var(facts: &Facts<'_>, statement: &Stmt) -> Option<u32> {
     .then_some(var)
 }
 
+/// Statements at the end of a loop's body its step may move past.
+const MAX_PASSED: usize = 8;
+
 /// Depth of the expressions [`reads_var`] follows.
 const MAX_READ_DEPTH: usize = 16;
 
@@ -692,7 +695,8 @@ fn assigns(facts: &Facts<'_>, statement: &Stmt, var: u32) -> Option<(u32, bool)>
 /// pass through the body reaches (the body has no `continue` of its own).
 /// When other assignments stand between that statement and the loop, it
 /// moves past them if none reads the variable and it reads none of theirs.
-/// The text regroups those statements; what runs is unchanged.
+/// So does the step past the assignments that end the body after it, if
+/// none reads or writes the variable. The text regroups those statements; what runs is unchanged.
 pub(super) fn counted(
     facts: &mut Facts<'_>,
     nodes: &mut Vec<Node>,
@@ -732,8 +736,7 @@ pub(super) fn counted(
             } => {
                 counted(facts, prelude, out, depth + 1);
                 counted(facts, body, out, depth + 1);
-                if let Some(Node::Stmt(step)) = body.last()
-                    && let Some(var) = step_var(facts, step)
+                if let Some((step, var)) = last_step(facts, body, cond.value)
                     && prelude.iter().all(|node| match node {
                         Node::Stmt(Stmt::MemJoin { .. }) => true,
                         Node::Label(block) => !facts.label_used[*block as usize],
@@ -742,22 +745,50 @@ pub(super) fn counted(
                     && reads_var(facts, cond.value, var, 0) == Some(true)
                     && !continues(body)
                 {
-                    candidate = Some((*header, var));
+                    candidate = Some((*header, var, step));
                 }
             }
             _ => {}
         }
-        if let Some((header, var)) = candidate
+        if let Some((header, var, step)) = candidate
             && let Some(init) = initialiser(facts, nodes, index, var)
         {
             if init + 1 < index {
                 let moved = nodes.remove(init);
                 nodes.insert(index - 1, moved);
             }
+            if let Node::While { body, .. } = &mut nodes[index]
+                && step + 1 < body.len()
+            {
+                let moved = body.remove(step);
+                body.push(moved);
+            }
             out.push(header);
         }
         index += 1;
     }
+}
+
+/// The step of a variable the condition reads that may run last in the
+/// body: the last statement, or one that only assignments neither reading
+/// nor writing the variable follow (the step reads nothing else).
+fn last_step(facts: &Facts<'_>, body: &[Node], cond: ValueId) -> Option<(usize, u32)> {
+    let mut passed: Vec<&Stmt> = Vec::new();
+    for (index, node) in body.iter().enumerate().rev().take(MAX_PASSED) {
+        let Node::Stmt(statement) = node else {
+            return None;
+        };
+        if let Some(var) = step_var(facts, statement)
+            && reads_var(facts, cond, var, 0) == Some(true)
+            && passed.iter().all(|after| {
+                assigns(facts, after, var).is_some_and(|(written, read)| written != var && !read)
+            })
+        {
+            return Some((index, var));
+        }
+        passed.push(statement);
+    }
+    None
 }
 
 /// Where the statement that gives `var` its first value before the loop
