@@ -663,6 +663,40 @@ fn called(token: &crate::decompile::tokens::Token) -> Option<u64> {
     }
 }
 
+/// The note on the register a `return` gives the value of (`/*double*/ `,
+/// `/*xmm0*/ `) at the start of `text`, and its bytes; none for RAX.
+fn returned_register(text: &str) -> (Option<&str>, usize) {
+    let mut at = 0;
+    let mut noted = None;
+    while let Some(note) = text[at..].strip_prefix("/*")
+        && let Some(close) = note.find("*/ ")
+        && (matches!(&note[..close], "float" | "double")
+            || note[..close]
+                .strip_prefix("xmm")
+                .is_some_and(|n| n.parse::<u8>().is_ok()))
+    {
+        noted = Some(&note[..close]);
+        at += close + "/**/ ".len();
+    }
+    (noted, at)
+}
+
+/// Whether the stored `line` returns something else than the `size` bytes
+/// of a float in XMM0: RAX, a float of another size or nothing.
+fn returns_no_float(line: &str, size: u64) -> bool {
+    let Some(keyword) = operand::code(line).as_deref().and_then(return_keyword) else {
+        return false;
+    };
+    let value = line[keyword + "return".len()..].trim_start();
+    let value = value.strip_prefix("/*?*/ ").unwrap_or(value);
+    match returned_register(value).0 {
+        Some("float") => size != 4,
+        Some("double") => size != 8,
+        Some(register) => register != "xmm0",
+        None => true,
+    }
+}
+
 /// Whether the header `line` declares a function that returns nothing.
 fn returns_nothing(line: &SourceLine) -> bool {
     line.tokens
@@ -1107,6 +1141,24 @@ pub(crate) fn apply(
         bools.push(context.bools.take());
     }
     context.settle_bools(lines, function, &bools, &mut edits);
+    // Under a `float` or `double` prototype that is not shown, the text
+    // still has to return XMM0.
+    if context.float_result.is_none()
+        && let Some((_, sig, _)) = &signature
+        && let Some(size) = context.float_result(sig)
+    {
+        let own = |line: &&SourceLine| {
+            !line.text.starts_with(' ')
+                && !line.text.starts_with("//")
+                && line.text.trim_end().ends_with(") {")
+        };
+        let whole = if function.is_empty() { lines } else { function };
+        if whole.iter().find(own).is_some_and(returns_nothing)
+            || whole.iter().any(|line| returns_no_float(&line.text, size))
+        {
+            context.unproven.set(Some(NO_FLOAT_SHOWN));
+        }
+    }
     // Constants compared with, switched on or returned as a value of an
     // enum the function states: the enumerator of exactly that value.
     let returned = signature
@@ -4128,19 +4180,9 @@ impl Context<'_> {
         if rest.starts_with("/*?*/ ") {
             at += "/*?*/ ".len();
         }
-        // The notes on the returned register: `/*double*/ `, `/*xmm0*/ `.
         let notes = at;
-        let mut noted = None;
-        while let Some(note) = text[at..].strip_prefix("/*")
-            && let Some(close) = note.find("*/ ")
-            && (matches!(&note[..close], "float" | "double")
-                || note[..close]
-                    .strip_prefix("xmm")
-                    .is_some_and(|n| n.parse::<u8>().is_ok()))
-        {
-            noted = Some(&note[..close]);
-            at += close + "/**/ ".len();
-        }
+        let (noted, length) = returned_register(&text[at..]);
+        at += length;
         let end = at + code[at.min(semi)..semi].trim_end().len();
         if end <= at {
             unproven(NO_FLOAT_SHOWN);
@@ -10558,6 +10600,56 @@ mod tests {
             &["    uint64_t v1;", "    return /*?*/ v1;"],
         ] {
             assert_eq!(returned_as("unsigned long", body).1, None, "{body:?}");
+        }
+    }
+
+    /// Also where the header stays as it is stored, since the prototype has
+    /// other parameters than the text: `uint64_t sub_1000(uint64_t rdi)`
+    /// returns RAX.
+    #[test]
+    fn a_text_that_returns_rax_under_a_float_prototype_is_unproven() {
+        let own = |ret: &str, header: &str, body: &[&str]| {
+            let mut texts = vec![header];
+            texts.extend(body);
+            texts.push("}");
+            let prototype = format!("{ret} own(struct rec *s, double x, double y)");
+            rec_texts(
+                &[
+                    ("0x1000", &prototype),
+                    ("0x2000", "double get(struct rec *s)"),
+                ],
+                &texts,
+            )
+            .1
+        };
+        let rax = "/*?*/ uint64_t sub_1000(uint64_t rdi) {";
+        for body in [
+            &["    uint64_t v1;", "    return /*?*/ v1;"][..],
+            &["    return sub_2000(rdi);"],
+            &[
+                "    if (rdi != 0) return /*?*/ /*double*/ 2.0;",
+                "    return /*?*/ 0;",
+            ],
+            &["    return /*float*/ *(uint32_t*)(rdi + 0x28);"],
+        ] {
+            assert_eq!(own("double", rax, body), Some(NO_FLOAT_SHOWN), "{body:?}");
+            assert_eq!(own("long", rax, body), None, "{body:?}");
+        }
+        let nothing = "/*?*/ void sub_1000(uint64_t rdi) {";
+        assert_eq!(
+            own("float", nothing, &["    sub_9000(rdi);"]),
+            Some(NO_FLOAT_SHOWN)
+        );
+        for (ret, body) in [
+            (
+                "double",
+                "    return /*?*/ /*double*/ *(uint64_t*)(rdi + 0x20);",
+            ),
+            ("float", "    return /*float*/ *(uint32_t*)(rdi + 0x28);"),
+            ("double", "    return /*xmm0*/ v1;"),
+        ] {
+            let header = "/*double*/ uint64_t sub_1000(uint64_t rdi) {";
+            assert_eq!(own(ret, header, &[body]), None, "{body}");
         }
     }
 
