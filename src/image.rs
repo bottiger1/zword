@@ -275,6 +275,11 @@ struct FunctionEvidence {
     /// remembered without it would make a function's graph depend on which
     /// other functions were analyzed first.
     proofs: Mutex<std::collections::HashMap<(u64, u32), Option<crate::analysis::NoReturnProof>>>,
+    /// See [`crate::decompile::argument_losses`], by function and whether
+    /// the convention is Microsoft x64's.
+    argument_losses: Mutex<
+        std::collections::HashMap<(u64, bool), Arc<crate::decompile::argument_losses::OwnLosses>>,
+    >,
     strict_preview_stack_failure: bool,
     macho_preview_chained_executable: OnceLock<bool>,
     macho_preview_linkage: OnceLock<Option<MachoPreviewLinkage>>,
@@ -4548,19 +4553,7 @@ impl Image {
                 (target.library.text.as_str(), "", name.text.as_str())
             }
             "elf" => {
-                let named = self
-                    .function_evidence
-                    .versioned_slots
-                    .get_or_init(|| {
-                        self.read_elf_import_versions(MAX_VERSIONED_SLOTS, |r_type, undefined| {
-                            undefined && matches!(r_type, 6 | 7)
-                        })
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|(address, _, named)| (address, named))
-                        .collect()
-                    })
-                    .get(&slot)?;
+                let named = self.undefined_slots().get(&slot)?;
                 (
                     named.library.as_str(),
                     named.version.as_str(),
@@ -4571,6 +4564,91 @@ impl Image {
         };
         crate::known_imports::system_function(&self.info.format, library, version, name)
             .then_some((library, name))
+    }
+
+    /// Whether a call of `address`, an import slot of a PE or x86-64 ELF
+    /// image or a stub that only jumps through one, goes to a function of
+    /// another module which the compiler knew by its convention alone. Not
+    /// where the slot has no name, where the image defines the symbol
+    /// itself, or for the routines a compiler calls by a contract of their
+    /// own, which keeps the argument registers: the stack probe, and the
+    /// hooks a profiler gets at a function's start and end
+    /// (`gcc -pg` and `-mfentry`, `cl /Gh` and `/GH`).
+    pub(crate) fn calls_foreign_import(&self, address: u64) -> bool {
+        let own_contract = |name: &str| {
+            crate::decompile::callee_reads::is_stack_probe(name)
+                || matches!(
+                    name,
+                    "mcount"
+                        | "_mcount"
+                        | "__mcount"
+                        | "__fentry__"
+                        | "__morestack"
+                        | "_penter"
+                        | "_pexit"
+                        | "_guard_check_icall"
+                )
+        };
+        let foreign = |slot: u64| match self.info.format.as_str() {
+            "pe" => self
+                .pe_import_index()
+                .ok()
+                .flatten()
+                .and_then(|index| index.get(&slot)?.name.as_ref())
+                .is_some_and(|name| !own_contract(&name.text)),
+            "elf" => self
+                .undefined_slots()
+                .get(&slot)
+                .is_some_and(|named| !own_contract(&named.name)),
+            _ => false,
+        };
+        self.info.architecture == "x86_64"
+            && (foreign(address)
+                || crate::analysis::x86_64_stub_slot(self, address).is_some_and(foreign))
+    }
+
+    pub(crate) fn argument_losses(
+        &self,
+        entry: u64,
+        microsoft: bool,
+    ) -> Option<Arc<crate::decompile::argument_losses::OwnLosses>> {
+        self.function_evidence
+            .argument_losses
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&(entry, microsoft))
+            .cloned()
+    }
+
+    pub(crate) fn keep_argument_losses(
+        &self,
+        entry: u64,
+        microsoft: bool,
+        losses: Arc<crate::decompile::argument_losses::OwnLosses>,
+    ) {
+        const MAX_KEPT: usize = 1 << 17;
+        let mut kept = self
+            .function_evidence
+            .argument_losses
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if kept.len() < MAX_KEPT {
+            kept.insert((entry, microsoft), losses);
+        }
+    }
+
+    /// The names the loader binds an x86-64 ELF image's `JUMP_SLOT` and
+    /// `GLOB_DAT` slots to where the image does not define the symbol.
+    fn undefined_slots(&self) -> &BTreeMap<u64, VersionedName> {
+        self.function_evidence.versioned_slots.get_or_init(|| {
+            self.read_elf_import_versions(MAX_VERSIONED_SLOTS, |r_type, undefined| {
+                undefined && matches!(r_type, 6 | 7)
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(address, _, named)| (address, named))
+            .collect()
+        })
     }
 
     /// The variables of other modules the loader copies into an x86-64 ELF
@@ -4952,6 +5030,33 @@ impl Image {
             .iter()
             .any(|(start, end)| (*start..*end).contains(&address))
             || self.import_slots().contains_key(&address)
+    }
+
+    /// Whether `slot` of a PE or x86-64 ELF image lies in data the program
+    /// itself writes, so that a call through it is one through a pointer
+    /// variable: not one of the linker's slots, nor a PE one the loader
+    /// writes once (the control-flow guard's check, in read-only data).
+    pub(crate) fn holds_own_pointer(&self, slot: u64) -> bool {
+        let written = self.info.segments.iter().any(|segment| {
+            segment.writable
+                && segment.address <= slot
+                && slot < segment.address.saturating_add(segment.memory_size)
+        });
+        written
+            && match self.info.format.as_str() {
+                "pe" => self
+                    .pe_import_index()
+                    .is_ok_and(|index| index.is_none_or(|index| index.get(&slot).is_none())),
+                "elf" => {
+                    !self.elf_x64_linkers_slot(slot)
+                        && self
+                            .function_evidence
+                            .elf_import_tables
+                            .get()
+                            .is_some_and(|tables| !tables.is_empty())
+                }
+                _ => false,
+            }
     }
 
     /// Whether the image has a section of this name; `None` when the section

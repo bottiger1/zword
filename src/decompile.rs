@@ -16,6 +16,7 @@ use crate::ssa::{
     Variable,
 };
 pub mod abi;
+pub(crate) mod argument_losses;
 #[cfg(test)]
 mod array_types_tests;
 pub mod ast;
