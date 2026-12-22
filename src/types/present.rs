@@ -715,6 +715,10 @@ const NO_FLOAT_SHOWN: &str = "the floating-point result of the prototype is not 
 const KEPT_OVER_CALL: &str = "a returned float is not the result of the call before it: the \
      callee is not shown to set XMM0, and its caller may keep a value there over the call";
 
+/// The value of a call of a function that returns `void`.
+const VOID_RESULT: &str = "a value is taken from a call of a function that returns none: its \
+     caller may keep one in RAX over the call";
+
 /// Where the frame slot the text calls `local_<hex>` or `home_<hex>` lies.
 fn slot_offset(name: &str) -> Option<i64> {
     let (hex, above) = match name.strip_prefix("home_") {
@@ -1135,6 +1139,12 @@ pub(crate) fn apply(
             }
             context.line(line, &mut line_edits);
             context.float_return(line, &mut line_edits);
+            context.void_result(
+                line,
+                signature
+                    .as_ref()
+                    .is_some_and(|(_, sig, _)| sig.ret.is_some()),
+            );
             context.bool_return(&line.text, &mut line_edits);
         }
         edits.push(line_edits);
@@ -4478,6 +4488,43 @@ impl Context<'_> {
             None => {
                 line.text.trim_end().ends_with("/* tail call */")
                     || token.kind == TokenKind::Import && !self.bound_callees.contains_key(&address)
+            }
+        }
+    }
+
+    /// Note where `line` uses what a call of a function that returns `void`
+    /// left in RAX ([`Applied::unproven`]): GCC keeps a value there over a
+    /// call it knows leaves RAX alone, as [`Self::sets_xmm0`] says of XMM0.
+    /// `returns`: the function shown returns a value.
+    fn void_result(&self, line: &SourceLine, returns: bool) {
+        for token in &line.tokens {
+            let start = token.start as usize;
+            let Some(address) = called(token) else {
+                continue;
+            };
+            let open = start + usize::from(token.len);
+            if !line.text[open..].starts_with('(')
+                || self
+                    .callee_signature(address)
+                    .is_none_or(|signature| signature.ret.is_some())
+            {
+                continue;
+            }
+            let Some(code) = operand::code(&line.text) else {
+                continue;
+            };
+            let before = code[..start].trim_end();
+            let used = if before.ends_with("return") {
+                returns
+            } else {
+                before.ends_with([
+                    '=', '+', '-', '*', '/', '%', '&', '|', '^', '<', '>', '?', ',',
+                ]) || before.ends_with('(')
+                    || before.ends_with("*)")
+                    || before.ends_with("_t)")
+            };
+            if used && self.unproven.get().is_none() {
+                self.unproven.set(Some(VOID_RESULT));
             }
         }
     }
@@ -10601,6 +10648,34 @@ mod tests {
         ] {
             assert_eq!(returned_as("unsigned long", body).1, None, "{body:?}");
         }
+    }
+
+    /// `int t = s->idx; s->k = t; note(3); return t;`: the same in RAX.
+    #[test]
+    fn a_void_call_gives_no_value() {
+        for body in [
+            "    return sub_2700(3);",
+            "    v1 = sub_2700(3);",
+            "    if ((int32_t)sub_2700(3) > 3) v1 = 2;",
+            "    if (rsi == 0) return /*?*/ sub_2700(3) /* arguments inferred */;",
+            "    sub_2800(sub_2700(3));",
+        ] {
+            let (_, unproven) = returned_as("int", &["    uint64_t v1;", body]);
+            assert_eq!(unproven, Some(VOID_RESULT), "{body}");
+        }
+        for body in [
+            "    sub_2700(3);",
+            "    if (rsi == 0) sub_2700(3);",
+            "    else sub_2700(3);",
+            "    v1 = 3; sub_2700(3);",
+            "    return sub_2800(3);",
+            "    v1 = sub_3000(3);",
+        ] {
+            let (_, unproven) = returned_as("int", &["    uint64_t v1;", body]);
+            assert_eq!(unproven, None, "{body}");
+        }
+        let (_, unproven) = returned_as("void", &["    return sub_2700(3); /* tail call */"]);
+        assert_eq!(unproven, None);
     }
 
     /// Also where the header stays as it is stored, since the prototype has
