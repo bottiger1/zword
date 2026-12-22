@@ -4217,11 +4217,18 @@ impl Context<'_> {
             return None;
         };
         let end = start + ident.len();
-        let form = pointer_use(text, start, end)?;
         let declared = self
             .decls
             .get(ident)
             .and_then(|decl| decl.declared.as_ref());
+        // Read through its star, behind a conversion too (`(uint64_t)*p`),
+        // whatever takes the value.
+        let read = matches!(declared, Some(fields::Declared::Pointer { .. }))
+            && (unary_star(&text[..start]) || text[..start].ends_with(")*"));
+        let form = match pointer_use(text, start, end) {
+            None if read => PointerUse::Value,
+            form => form?,
+        };
         // `p->f` names a field of the structure the text declares `p` to
         // point to; without that declaration there is nothing to cast to.
         if text[end..].starts_with("->") && !matches!(declared, Some(fields::Declared::Struct(_))) {
@@ -4236,9 +4243,7 @@ impl Context<'_> {
             {
                 self.element_use(text, start, end, &to, element)
             }
-            (Some(fields::Declared::Pointer { element, .. }), PointerUse::Value)
-                if unary_star(&text[..start]) || text[..start].ends_with(")*") =>
-            {
+            (Some(fields::Declared::Pointer { element, .. }), PointerUse::Value) if read => {
                 self.element_use(text, start, end, &to, element)
             }
             _ => ElementUse::Same,
@@ -11284,6 +11289,18 @@ mod tests {
         );
         assert_eq!(
             shown[1], "    return (uint32_t)*(uint16_t *)p * 0xaaab >> 0x11;",
+            "{shown:#?}"
+        );
+        let shown = run(
+            0x2a00,
+            &[
+                "uint32_t sub_2a00(uint16_t *rcx, uint64_t rdx) {",
+                "    g_180001000 = (float)(int32_t)(uint32_t)*rcx;",
+                "}",
+            ],
+        );
+        assert_eq!(
+            shown[1], "    g_180001000 = (float)(int32_t)(uint32_t)*(uint16_t *)p;",
             "{shown:#?}"
         );
     }
