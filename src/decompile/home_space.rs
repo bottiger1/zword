@@ -15,8 +15,8 @@
 //! load that touches it is a 64-bit load at the slot that a store reaches
 //! on every path, no address in the home space at or below the slot,
 //! nor the one just past it, is used as a value (a callee given one could
-//! reach the slot), no address in
-//! or above the home space is computed with an index (`[rsp + rcx*4 + 16]`
+//! reach the slot), no stack
+//! address is computed with an index (`[rsp + rcx*4 + 16]`
 //! reads an array or union kept there), and the function has no instruction
 //! whose effects are not modeled. Like a hidden save, this rests on no
 //! access through another pointer reaching the slot.
@@ -498,8 +498,10 @@ fn frame_uses(function: &Function, sp: VarId) -> (Vec<Access>, Vec<i64>) {
 }
 
 /// Whether `function` uses an address that is the entry stack pointer plus
-/// a constant that is not negative plus an index: it may be any byte of the
-/// home space and the stack arguments, since an index may be negative too.
+/// an index, with a constant or without: it may be any byte of the home
+/// space and the stack arguments. The constant says nothing about which: an
+/// index may be negative, and `((char *)&a)[a - 10]` takes 10 off the
+/// slot's offset.
 /// A sum below another sum is no use of its own.
 fn indexed_above(function: &Function, sp: VarId) -> bool {
     let sum = |op: &Op| {
@@ -511,9 +513,7 @@ fn indexed_above(function: &Function, sp: VarId) -> bool {
     let on_stack = stack_sums(function, sp);
     let mut found = false;
     let mut check = |id: ValueId| {
-        found = found
-            || (on_stack.contains(&id)
-                && indexed_offset(function, id, sp).is_some_and(|offset| offset >= 0));
+        found = found || (on_stack.contains(&id) && indexed_offset(function, id, sp).is_some());
     };
     for block in &function.blocks {
         for &id in block.phis.iter().chain(&block.body) {

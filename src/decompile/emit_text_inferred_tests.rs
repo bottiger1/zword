@@ -1303,6 +1303,21 @@ fn a_home_slot_reached_by_an_index_keeps_its_spill() {
 }
 
 #[test]
+fn a_home_slot_reached_by_a_biased_index_keeps_its_spill() {
+    // mov [rsp+8], rcx; movzx eax, byte [rsp+rcx-2]; ret: what MSVC /O2
+    // makes of `((uint8_t *)&a)[a - 10]`. The constant part is below the
+    // return address and the byte is in the slot, since `a` is 10 to 17.
+    let graph = block(&[
+        &[0x48, 0x89, 0x4c, 0x24, 0x08],
+        &[0x0f, 0xb6, 0x44, 0x0c, 0xfe],
+        RET,
+    ]);
+    let text = run_with(&graph, profile::current()).decompilation.text();
+    has(&text, "*(uint64_t*)(rsp + 8) = rcx;");
+    assert!(!text.contains("spills of"), "{text}");
+}
+
+#[test]
 fn a_slot_stored_in_halves_and_read_whole_has_no_name() {
     // mov [rsp+8], ecx; mov [rsp+0xc], edx; mov rax, [rsp+8]; ret:
     // `union { uint32_t w[2]; uint64_t u; } g; g.w[0] = a; g.w[1] = b;
