@@ -738,3 +738,69 @@ fn a_call_argument_with_only_its_low_byte_written_is_that_byte_as_a_guess() {
         ]
     );
 }
+
+#[test]
+fn named_leftover_arguments_move_into_a_comment() {
+    let (text, guesses) = readable(&format!(
+        "// assumes: microsoft_x64 at 6 calls with inferred arguments; {}: sub_10 r8 r9, sub_20 r9; {}: 0x140000000\n\
+         uint64_t f(uint64_t rcx, uint64_t rdx, uint64_t r8) {{\n\
+         \x20   sub_10(rcx, 2, v1, v2) /* arguments inferred */;\n\
+         \x20   sub_10(rcx, 2) /* arguments inferred */;\n\
+         \x20   sub_20(1, 2, 3, g(4));\n\
+         \x20   sub_20(sub_10(1, 2, v3), 2, v4, v5);\n\
+         \x20   sub_30(1, 2, v4, v5);\n\
+         \x20   (*v6)(rcx, 0x140000000, 0x140000000);\n\
+         \x20   (*v6)(rcx, 0x140000000, 5);\n\
+         \x20   return sub_10(0x140000000, \"sub_10(1, 2, 3)\");\n\
+         }}",
+        super::guesses::UNREAD,
+        super::guesses::BASES,
+    ));
+    assert_eq!(guesses.count(Candidate::LeftoverArgument), 4, "{text}");
+    assert_eq!(
+        text.lines().skip(3).collect::<Vec<_>>(),
+        [
+            "    sub_10(rcx, 2 /*~ not read by the callee: r8 v1, r9 v2 */) /* arguments inferred */;",
+            "    sub_10(rcx, 2) /* arguments inferred */;",
+            // A call has effects of its own: it stays.
+            "    sub_20(1, 2, 3, g(4));",
+            "    sub_20(sub_10(1, 2 /*~ not read by the callee: r8 v3 */), 2, v4 /*~ not read by the callee: r9 v5 */);",
+            "    sub_30(1, 2, v4, v5);",
+            "    (*v6)(rcx /*~ left over: rdx 0x140000000, r8 0x140000000 */);",
+            // An argument after it makes the base one too.
+            "    (*v6)(rcx, 0x140000000, 5);",
+            "    return sub_10(0x140000000, \"sub_10(1, 2, 3)\");",
+            "}",
+        ]
+    );
+}
+
+#[test]
+fn the_likely_target_a_call_s_pointer_was_compared_with_is_left_over() {
+    let text = |compare: &str, call: &str| {
+        readable(&format!(
+            "// assumes: sysv_amd64 at 1 call with inferred arguments\n\
+             uint64_t f(uint64_t *rdi) {{\n\
+             \x20   if ({compare}) return 1;\n\
+             \x20   return {call};\n\
+             }}"
+        ))
+        .0
+    };
+    assert!(
+        text("v1 == sub_10", "(*v1)(rdi, sub_10)")
+            .contains("(*v1)(rdi /*~ left over: rsi sub_10 */)")
+    );
+    // Another pointer, another function, a value behind the pointer, and a
+    // function that is not last.
+    for (compare, call) in [
+        ("v2 == sub_10", "(*v1)(rdi, sub_10)"),
+        ("v1 == sub_10", "(*v1)(rdi, sub_20)"),
+        ("*v1 == sub_10", "(*v1)(rdi, sub_10)"),
+        ("v1 == sub_10", "(*v1)(rdi, sub_10, 3)"),
+        ("v1 == sub_10", "(*v1)(sub_10)"),
+    ] {
+        let text = text(compare, call);
+        assert!(text.contains(&format!("return {call};")), "{text}");
+    }
+}

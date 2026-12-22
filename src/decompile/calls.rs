@@ -426,6 +426,19 @@ pub trait CalleeSource {
         0
     }
 
+    /// The integer argument registers of `convention` that no code a call
+    /// of the function of the image at `address` reaches reads as an
+    /// argument, and those that some does
+    /// (`callee_reads::resolve_argument_uses`): each bit is proven, none
+    /// where nothing is known.
+    fn argument_uses(
+        &self,
+        _address: u64,
+        _convention: CallConvention,
+    ) -> super::callee_reads::ArgumentUses {
+        super::callee_reads::ArgumentUses::default()
+    }
+
     /// The widths the function of the image at `address` loads its stack
     /// parameters of `convention` at, packed as
     /// `callee_reads::resolve_stack_widths` gives them: which slots it may
@@ -2026,6 +2039,16 @@ pub struct RecoveredCall {
     /// the text marks the call `?` after its arguments and says so.
     #[serde(skip)]
     pub(crate) stale_stack: bool,
+    /// How many of the last `args` are registers the callee is proven not
+    /// to use ([`CalleeSource::argument_uses`]) and whose value this
+    /// function read since it was written: left over from that read, or
+    /// arguments the callee ignores. The text names them.
+    #[serde(skip)]
+    pub(crate) unread: usize,
+    /// How many of the last `args` are registers holding [`base_address`],
+    /// read since it was written.
+    #[serde(skip)]
+    pub(crate) bases: usize,
     /// The positions in `args` of stack arguments the caller wrote only
     /// the low bits of (32, 16 or 8, beside each), which the callee reads
     /// no more of: the text marks them `/*low 32*/`.
@@ -4915,6 +4938,127 @@ fn first_slot_offset(
     Some(sp_at_call.wrapping_add(base))
 }
 
+/// The last arguments of a call whose registers may only be left over from
+/// a read before it: how many the callee is proven not to use
+/// (`RecoveredCall::unread`), and how many hold [`base_address`]
+/// (`RecoveredCall::bases`). One written for the call and read by nothing
+/// else is an argument, whatever the callee does with it, and so is
+/// everything before it. So are the function's own parameter handed on,
+/// and the first argument: `if (p) p->empty();` reads `p` before it passes
+/// it to a member function that ignores its object.
+fn leftovers(
+    function: &Function,
+    site: &CallSite,
+    args: &[RecoveredArg],
+    callees: &dyn CalleeSource,
+) -> (usize, usize) {
+    let Some(convention) = site.convention.filter(|convention| {
+        matches!(
+            convention,
+            CallConvention::MicrosoftX64 | CallConvention::SysvAmd64
+        )
+    }) else {
+        return (0, 0);
+    };
+    let last = |wanted: &dyn Fn(usize, &RecoveredArg) -> bool| {
+        args.iter()
+            .rev()
+            .take_while(|arg| {
+                let ArgPlace::Register(var) = arg.place else {
+                    return false;
+                };
+                let read = site
+                    .args
+                    .iter()
+                    .find(|raw| raw.loc == ArgLoc::Register(var))
+                    .is_some_and(|raw| raw.spare && held(function, raw) == Held::Set);
+                arg.float.is_none()
+                    && read
+                    && argument_registers(convention)
+                        .iter()
+                        .position(|root| register(function, root) == Some(var))
+                        .is_some_and(|index| index > 0 && wanted(index, arg))
+            })
+            .count()
+    };
+    let unread = match site.target {
+        Target::Direct { address } if !args.is_empty() => {
+            callees.argument_uses(address, convention).unread
+        }
+        _ => 0,
+    };
+    (
+        last(&|index, _| unread & (1 << index) != 0),
+        last(&|_, arg| base_address(function, arg.value).is_some()),
+    )
+}
+
+/// The constant `value` is, when it looks like the base of this image: a
+/// multiple of 64 KiB less than 2 GiB below the function. MSVC's code
+/// keeps the base in a register to read its tables of 32-bit offsets.
+pub(crate) fn base_address(function: &Function, value: ValueId) -> Option<u64> {
+    let Op::Const(constant) = function.value(value).op else {
+        return None;
+    };
+    let base = u64::try_from(constant.get()).ok()?;
+    (base != 0
+        && base & 0xffff == 0
+        && function
+            .entry
+            .checked_sub(base)
+            .is_some_and(|above| above < 1 << 31))
+    .then_some(base)
+}
+
+/// Whether a direct call under Microsoft x64 is known to pass nothing on
+/// the stack. The convention gives the first four arguments a register
+/// position each, so a call with a stack argument also has a third and a
+/// fourth one: in R8 and R9, or in XMM2 and XMM3. A position whose integer
+/// register holds what an earlier call left there, not known, and whose
+/// XMM register holds no candidate argument has none ([`held`]). A
+/// compiler that sees that the callee never uses a register may leave it
+/// as it is, so only a position whose register the callee is proven to use
+/// or to hand on to code nobody knows says so.
+/// System V assigns stack slots apart from the registers (a structure
+/// passed by value takes them with registers left over): never known.
+fn passes_no_stack_argument(
+    function: &Function,
+    site: &CallSite,
+    address: u64,
+    convention: CallConvention,
+    callees: &dyn CalleeSource,
+) -> bool {
+    if convention != CallConvention::MicrosoftX64 {
+        return false;
+    }
+    let used = callees.argument_uses(address, convention).used;
+    argument_registers(convention)
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| used & (1 << index) != 0)
+        .any(|(index, root)| {
+            // A register with an unknown nothing else needed is no
+            // candidate of the site (`ssa_build::Sink::peek`).
+            let unknown = register(function, root).is_some_and(|var| {
+                site.args
+                    .iter()
+                    .find(|arg| arg.loc == ArgLoc::Register(var))
+                    .is_none_or(|arg| held(function, arg) == Held::Unknown)
+            });
+            let float = register(function, &format!("xmm{index}"));
+            unknown
+                && !float.is_some_and(|float| {
+                    site.args
+                        .iter()
+                        .any(|arg| arg.loc == ArgLoc::Register(float))
+                        || function
+                            .values
+                            .iter()
+                            .any(|value| matches!(value.op, Op::LiveIn(var) if var == float))
+                })
+        })
+}
+
 /// The stack argument slots of a call (bit `k` for the slot `k` words
 /// above the first) that the stores for this call leave unknown and that
 /// may hold a value this function stored there for an earlier call: a
@@ -5503,7 +5647,15 @@ fn describe(
                     let read = callees
                         .stack_argument_reads(address, convention)
                         .unwrap_or(0);
-                    (stale, read)
+                    // A callee that reads such a slot itself says there is
+                    // an argument, whatever the registers say.
+                    if stale & read == 0
+                        && passes_no_stack_argument(function, site, address, convention, callees)
+                    {
+                        (0, 0)
+                    } else {
+                        (stale, read)
+                    }
                 })
                 .unwrap_or((0, 0))
         }
@@ -5553,6 +5705,28 @@ fn describe(
     if let Some(position) = narrow {
         args.truncate(position);
     }
+    // The stack probe takes its size in rax and no argument
+    // (`x86_64_frame`'s contract); its own code uses no argument register.
+    if kind != CalleeKind::Import
+        && name.as_deref() == Some("__chkstk")
+        && site.convention == Some(CallConvention::MicrosoftX64)
+        && args
+            .iter()
+            .all(|arg| matches!(arg.place, ArgPlace::Register(_)))
+        && let Target::Direct { address } = site.target
+        && callees
+            .argument_uses(address, CallConvention::MicrosoftX64)
+            .unread
+            == 0xf
+    {
+        args.clear();
+        arity = Source::Summary;
+    }
+    let (unread, bases) = if explicit_call_arguments && !hide_arguments && prototype.is_none() {
+        leftovers(function, site, &args, callees)
+    } else {
+        (0, 0)
+    };
     let (arg_strings, arg_symbols) = constant_arguments(&args, function, callees, &selector);
     let float_withheld = ambiguous_floats(
         function,
@@ -5586,6 +5760,8 @@ fn describe(
         undecided_positions: 0,
         narrow_stack,
         stale_stack,
+        unread,
+        bases,
         low_stack,
         show_objc_receiver,
         result: None,

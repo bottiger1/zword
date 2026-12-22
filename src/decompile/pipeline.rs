@@ -4189,6 +4189,7 @@ pub(crate) fn native(
         } else {
             return super::xmm_results::Sites::default();
         };
+        sites.read_integers = super::xmm_results::read_integers(ir, float_abi);
         if calls_pass {
             let mut tail_jumps =
                 side.map_or_else(BTreeMap::new, |side| tail_jump_destinations(ir, side));

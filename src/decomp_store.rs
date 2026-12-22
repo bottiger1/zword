@@ -3272,6 +3272,7 @@ mod callee_log {
 
     use anyhow::{Context, Result, bail, ensure};
 
+    use crate::decompile::callee_reads::ArgumentUses;
     use crate::decompile::callee_reads::FloatResults;
     use crate::decompile::calls::{
         Callee, CalleeSource, ObjcArcRegister, PartKind, PartOwner, Prototype, Start,
@@ -3412,8 +3413,14 @@ mod callee_log {
         /// then written even when empty.
         clears_call_used: bool,
         /// `CalleeSource::handed_unknown` answers that are not 0, by
-        /// address. Encoded last, only when not empty.
+        /// address. Encoded after the call-used byte, which is then
+        /// written also when 0.
         register_hand_ons: BTreeMap<u64, u32>,
+        /// `CalleeSource::argument_uses` answers that say anything, by
+        /// address: the unread registers, and the used ones shifted left by
+        /// 16. Encoded last, only when not empty; the register
+        /// hand-ons are then written even when empty.
+        argument_uses: BTreeMap<u64, u32>,
     }
 
     impl Extension {
@@ -3442,6 +3449,7 @@ mod callee_log {
                 && self.stack_widths.is_empty()
                 && !self.clears_call_used
                 && self.register_hand_ons.is_empty()
+                && self.argument_uses.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3464,7 +3472,8 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let call_used = self.clears_call_used || !self.register_hand_ons.is_empty();
+            let registers = !self.register_hand_ons.is_empty() || !self.argument_uses.is_empty();
+            let call_used = self.clears_call_used || registers;
             let widths = !self.stack_widths.is_empty() || call_used;
             let hand_ons = !self.stack_hand_ons.is_empty() || widths;
             let unbound = !self.unbound_imports.is_empty() || hand_ons;
@@ -3607,14 +3616,20 @@ mod callee_log {
             if call_used {
                 out.push(u8::from(self.clears_call_used));
             }
-            if !self.register_hand_ons.is_empty() {
-                push_varint(out, self.register_hand_ons.len() as u64);
+            let mut push_masks = |masks: &BTreeMap<u64, u32>| {
+                push_varint(out, masks.len() as u64);
                 let mut previous = entry;
-                for (&address, &mask) in &self.register_hand_ons {
+                for (&address, &mask) in masks {
                     push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
                     push_varint(out, u64::from(mask));
                     previous = address;
                 }
+            };
+            if registers {
+                push_masks(&self.register_hand_ons);
+            }
+            if !self.argument_uses.is_empty() {
+                push_masks(&self.argument_uses);
             }
         }
 
@@ -3966,31 +3981,26 @@ mod callee_log {
                 );
                 byte == 1
             };
+            let call_used_follows = !input.0.is_empty();
             let register_hand_ons = if input.0.is_empty() {
                 BTreeMap::new()
             } else {
-                let count = input.varint()?;
+                read_masks(input, entry, "register hand-on")?
+            };
+            let argument_uses = if input.0.is_empty() {
+                // Empty only when the argument uses follow: one encoding.
                 ensure!(
-                    count != 0 && count <= input.0.len() as u64,
-                    "callee answers have an invalid register hand-on section"
+                    !call_used_follows || !register_hand_ons.is_empty(),
+                    "callee answers have an empty register hand-on section"
                 );
-                let mut hand_ons = BTreeMap::new();
-                let mut previous = entry;
-                for _ in 0..count {
-                    let address = previous.wrapping_add(unzigzag(input.varint()?) as u64);
-                    let mask = u32::try_from(input.varint()?)
-                        .ok()
-                        .filter(|&mask| mask != 0);
-                    let Some(mask) = mask else {
-                        bail!("callee answers have an invalid register hand-on");
-                    };
-                    ensure!(
-                        hand_ons.insert(address, mask).is_none(),
-                        "callee answers repeat a register hand-on"
-                    );
-                    previous = address;
-                }
-                hand_ons
+                BTreeMap::new()
+            } else {
+                let uses = read_masks(input, entry, "argument use")?;
+                ensure!(
+                    !uses.is_empty(),
+                    "callee answers have an empty argument use section"
+                );
+                uses
             };
             let extension = Self {
                 defined_names,
@@ -4017,6 +4027,7 @@ mod callee_log {
                 stack_widths,
                 clears_call_used,
                 register_hand_ons,
+                argument_uses,
             };
             ensure!(
                 !extension.is_empty(),
@@ -4024,6 +4035,32 @@ mod callee_log {
             );
             Ok(extension)
         }
+    }
+
+    /// Register masks by address, none of them 0.
+    fn read_masks(input: &mut Reader<'_>, entry: u64, what: &str) -> Result<BTreeMap<u64, u32>> {
+        let count = input.varint()?;
+        ensure!(
+            count <= input.0.len() as u64,
+            "callee answers have an invalid {what} section"
+        );
+        let mut masks = BTreeMap::new();
+        let mut previous = entry;
+        for _ in 0..count {
+            let address = previous.wrapping_add(unzigzag(input.varint()?) as u64);
+            let mask = u32::try_from(input.varint()?)
+                .ok()
+                .filter(|&mask| mask != 0);
+            let Some(mask) = mask else {
+                bail!("callee answers have an invalid {what}");
+            };
+            ensure!(
+                masks.insert(address, mask).is_none(),
+                "callee answers repeat a {what}"
+            );
+            previous = address;
+        }
+        Ok(masks)
     }
 
     fn push_varint(out: &mut Vec<u8>, mut value: u64) {
@@ -4506,6 +4543,19 @@ mod callee_log {
                 .unwrap_or(0)
         }
 
+        fn argument_uses(&self, address: u64, _convention: CallConvention) -> ArgumentUses {
+            let masks = self
+                .extension
+                .argument_uses
+                .get(&address)
+                .copied()
+                .unwrap_or(0);
+            ArgumentUses {
+                unread: masks & 0xffff,
+                used: masks >> 16,
+            }
+        }
+
         fn stack_argument_widths(&self, address: u64, _convention: CallConvention) -> Option<u64> {
             self.extension.stack_widths.get(&address).copied()
         }
@@ -4931,6 +4981,19 @@ mod callee_log {
                     .extension
                     .register_hand_ons
                     .insert(address, answer);
+            }
+            answer
+        }
+
+        fn argument_uses(&self, address: u64, convention: CallConvention) -> ArgumentUses {
+            let answer = self.inner.argument_uses(address, convention);
+            let masks = answer.unread & 0xffff | answer.used << 16;
+            if masks != 0 {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .argument_uses
+                    .insert(address, masks);
             }
             answer
         }
@@ -5464,6 +5527,60 @@ mod callee_log_tests {
         let mut invalid = bytes;
         invalid.push(0);
         assert!(CalleeLog::decode(&invalid, 0x1000).is_err());
+        Ok(())
+    }
+
+    /// Argument uses replay from the log, after an empty register
+    /// hand-on section or a filled one; a hand-on section left empty with
+    /// nothing after it is refused.
+    #[test]
+    fn argument_use_answers_round_trip_with_and_without_hand_ons() -> Result<()> {
+        use crate::decompile::callee_reads::ArgumentUses;
+        use crate::ir::CallConvention::MicrosoftX64;
+        struct Uses {
+            hands_on: bool,
+        }
+        impl CalleeSource for Uses {
+            fn argument_uses(&self, address: u64, _: crate::ir::CallConvention) -> ArgumentUses {
+                let (unread, used) = match address {
+                    0x6000 => (0b1000, 0b0011),
+                    0x9008 => (0b1111, 0),
+                    _ => (0, 0),
+                };
+                ArgumentUses { unread, used }
+            }
+            fn handed_unknown(&self, address: u64, _: crate::ir::CallConvention) -> u32 {
+                u32::from(self.hands_on && address == 0x6000)
+            }
+        }
+        for hands_on in [false, true] {
+            let source = Uses { hands_on };
+            let recording = Recording::new(&source);
+            let addresses = [0x6000, 0x1000, 0x9008];
+            let answers = addresses.map(|address| {
+                recording.handed_unknown(address, MicrosoftX64);
+                recording.argument_uses(address, MicrosoftX64)
+            });
+            assert_eq!(
+                answers.map(|uses| (uses.unread, uses.used)),
+                [(0b1000, 0b0011), (0, 0), (0b1111, 0)]
+            );
+            let log = recording.into_log();
+            let bytes = log.encode(0x1000)?;
+            let replay = CalleeLog::decode(&bytes, 0x1000)?;
+            assert_eq!(replay, log);
+            assert_eq!(
+                addresses.map(|address| replay.argument_uses(address, MicrosoftX64)),
+                answers
+            );
+            assert_eq!(
+                replay.handed_unknown(0x6000, MicrosoftX64),
+                u32::from(hands_on)
+            );
+            let mut invalid = bytes;
+            invalid.push(0);
+            assert!(CalleeLog::decode(&invalid, 0x1000).is_err());
+        }
         Ok(())
     }
 
