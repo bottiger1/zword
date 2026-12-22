@@ -6125,6 +6125,35 @@ fn through_pointer(code: &str, open: usize) -> bool {
     }
 }
 
+/// Whether the group around `at` of `code` is what something is shifted or
+/// rotated by: `a >> (v1 & 0x1f)`, `__x86_shift_left8(a, (uint8_t)(v1 & 0x1f))`.
+fn shift_count(code: &str, at: usize) -> bool {
+    let Ok(Some((mut open, _))) = operand::enclosing(code, at, at) else {
+        return false;
+    };
+    loop {
+        if let Some((cast, _)) = operand::conversion(code, open) {
+            open = cast;
+        } else if code[..open].ends_with(" (") || code[..open].ends_with("((") {
+            open -= 1;
+        } else {
+            break;
+        }
+    }
+    let before = code[..open].trim_end();
+    if before.ends_with("<<") || before.ends_with(">>") {
+        return true;
+    }
+    let Ok(Some((call, _))) = operand::enclosing(code, open, open) else {
+        return false;
+    };
+    let head = &code[..call];
+    let name = head
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map_or(head, |at| &head[at + 1..]);
+    before.ends_with(',') && (name.starts_with("__x86_shift") || name.starts_with("__rotate_"))
+}
+
 /// Whether what `code` does with the byte at `from..to` is nothing a
 /// compiler makes of a `_Bool`, which is 0 or 1 to it: comparing it with
 /// another number, looking at its other bits, or reading it as signed.
@@ -6172,6 +6201,8 @@ fn read_as_byte(code: &str, mut from: usize, mut to: usize) -> bool {
     match operator {
         "==" | "!=" | "<" | ">=" => number > 1,
         "<=" | ">" => number > 0,
+        // The processor's own mask of a shift count is no question for bits.
+        "&" if matches!(number, 0x1f | 0x3f) && shift_count(code, from) => false,
         "&" => number & 0xff != 0xff && number & 0xfe != 0,
         ">>" => (1..8).contains(&number),
         _ => false,
@@ -12224,6 +12255,13 @@ mod tests {
             ("return @ < 1;", false),
             ("return @ & 1;", false),
             ("return @ ^ 1;", false),
+            ("return (@ & 0x1f) == 3;", true),
+            ("return (uint32_t)rsi >> ((uint32_t)@ & 0x1f);", false),
+            (
+                "return (uint32_t)rsi << ((uint32_t)(uint8_t)(@ & 0x1f) & 0x1f);",
+                false,
+            ),
+            ("return __x86_shift_left8(rsi, (uint8_t)(@ & 0x1f));", false),
             ("return (uint64_t)@ << 2;", false),
             ("return @ * 5;", false),
             ("return @ + 2;", false),
