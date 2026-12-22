@@ -5483,6 +5483,246 @@ struct BoolLine<'l> {
     accesses: &'l [BoolAccess],
 }
 
+/// Where a store goes.
+#[derive(Debug, Clone)]
+enum Object {
+    /// The object a typed pointer points to, the offset in it (`None`: a
+    /// variable one) and the bytes.
+    Typed(Ty, Option<i64>, u64),
+    /// The address of a global, and the bytes.
+    Global(u64, u64),
+}
+
+/// An assignment or update on a line ([`operand::code`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Store<'c> {
+    /// What is written.
+    place: (usize, usize),
+    /// `=`, `+=`, ..., `++` and `--`.
+    operator: &'c str,
+    /// What is assigned; empty for `++` and `--`.
+    value: (usize, usize),
+}
+
+/// The assignments and updates on the line `code`, at any depth, as the
+/// printer writes them (`p->x = v`, `*p += v`, `v1++`). Not among them: the
+/// first value of a variable where it is declared, and the names of
+/// registers before arguments (`f(rdi=v1)`).
+fn stores(code: &str) -> Vec<Store<'_>> {
+    let bytes = code.as_bytes();
+    let trimmed = |mut from: usize, to: usize| {
+        let to = from + code[from..to].trim_end().len();
+        from += code[from..to].len() - code[from..to].trim_start().len();
+        (from, to)
+    };
+    // Back from `end` to where the operand of an assignment starts.
+    let start_of = |end: usize| {
+        let mut depth = 0usize;
+        let mut from = end;
+        while from > 0 {
+            match bytes[from - 1] {
+                b')' | b']' => depth += 1,
+                b'(' | b'[' if depth == 0 => break,
+                b'(' | b'[' => depth -= 1,
+                b';' | b'{' | b'}' | b',' | b'?' if depth == 0 => break,
+                b' ' if depth == 0 && code[..from].ends_with([':', '=']) => break,
+                b' ' if depth == 0
+                    && (code[..from].ends_with(": ") || code[..from].ends_with("= ")) =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+            from -= 1;
+        }
+        // `if (c) *p = v;`, `else x = v;`
+        loop {
+            from += code[from..end].len() - code[from..end].trim_start().len();
+            let text = &code[from..end];
+            if let Some(word) = ["else ", "do "]
+                .iter()
+                .find(|word| text.starts_with(**word))
+            {
+                from += word.len();
+            } else if let Some(word) = ["if (", "while (", "for (", "switch ("]
+                .iter()
+                .find(|word| text.starts_with(**word))
+            {
+                let open = from + word.len();
+                match operand::enclosing(code, open, open) {
+                    Ok(Some((_, close))) if close + 1 < end => from = close + 1,
+                    _ => return from,
+                }
+            } else {
+                return from;
+            }
+        }
+    };
+    let mut out = Vec::new();
+    for (at, _) in code.match_indices('=') {
+        if code[at + 1..].starts_with('=') || code[..at].ends_with(['=', '!']) {
+            continue;
+        }
+        let head = code[..at].trim_end_matches(['+', '-', '*', '/', '%', '&', '|', '^', '<', '>']);
+        let operator = &code[head.len()..=at];
+        if matches!(operator, "<=" | ">=") || !head.ends_with(' ') {
+            continue;
+        }
+        let place = trimmed(start_of(head.len()), head.len());
+        let text = &code[place.0..place.1];
+        // `uint32_t v1 = 3;`, `struct s *v1 = p;`
+        if !text.contains(['(', '[', '.', '>'])
+            && text
+                .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                .contains(|c: char| c.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        let from = at + 1;
+        let mut to = code.len();
+        let mut depth = 0usize;
+        for (offset, c) in code[from..].char_indices() {
+            match c {
+                '(' | '[' => depth += 1,
+                ')' | ']' if depth == 0 => {
+                    to = from + offset;
+                    break;
+                }
+                ')' | ']' => depth -= 1,
+                ';' | ',' if depth == 0 => {
+                    to = from + offset;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        out.push(Store {
+            place,
+            operator,
+            value: trimmed(from, to),
+        });
+    }
+    for operator in ["++", "--"] {
+        for (at, _) in code.match_indices(operator) {
+            let end = at + operator.len();
+            let after = code[..at]
+                .ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | ')' | ']'));
+            let place = if after {
+                trimmed(start_of(at), at)
+            } else {
+                // Before it: all that binds as tightly.
+                let mut depth = 0usize;
+                let stop = code[end..]
+                    .find(|c: char| match c {
+                        '(' | '[' => {
+                            depth += 1;
+                            false
+                        }
+                        ')' | ']' if depth > 0 => {
+                            depth -= 1;
+                            false
+                        }
+                        ')' | ']' | ';' | ',' | ' ' => depth == 0,
+                        _ => false,
+                    })
+                    .map_or(code.len(), |length| end + length);
+                (end, stop)
+            };
+            out.push(Store {
+                place,
+                operator,
+                value: (end, end),
+            });
+        }
+    }
+    out
+}
+
+/// Whether the access `place` names one byte: `*(uint8_t*)(v1 + 3)`.
+fn one_byte(place: &str) -> bool {
+    ["*(uint8_t*)", "*(int8_t*)", "*(bool*)", "*(_Bool*)"]
+        .iter()
+        .any(|access| place.starts_with(access))
+}
+
+/// A function that writes a block of memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Block {
+    /// `memset(to, byte, length)`.
+    Set,
+    /// `memcpy(to, from, length)`.
+    Copy,
+    /// Writes zeros only.
+    Zero,
+    /// Another order of arguments, or a length in elements.
+    Other,
+}
+
+impl Block {
+    /// The function called `name`, also a checked, an internal or a jumped
+    /// to one (`__memset_chk`, `__memmove_avx_unaligned_erms`, `j_memcpy`).
+    fn named(name: &str) -> Option<Self> {
+        let name = name
+            .strip_prefix("j_")
+            .unwrap_or(name)
+            .trim_start_matches('_');
+        let name = name.strip_prefix("builtin_").unwrap_or(name);
+        let is = |function: &str| {
+            name.strip_prefix(function)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['_', '@']))
+        };
+        if [
+            "bzero",
+            "explicit_bzero",
+            "RtlZeroMemory",
+            "RtlSecureZeroMemory",
+        ]
+        .contains(&name)
+        {
+            Some(Self::Zero)
+        } else if name.ends_with("_s") && (is("memcpy") || is("memmove") || is("memset"))
+            || [
+                "wmemset", "wmemcpy", "wmemmove", "wmempcpy", "memccpy", "bcopy",
+            ]
+            .contains(&name)
+            || ["RtlFillMemory", "RtlCopyMemory", "RtlMoveMemory"].contains(&name)
+        {
+            Some(Self::Other)
+        } else if is("memset") {
+            Some(Self::Set)
+        } else if is("memcpy") || is("memmove") || is("mempcpy") {
+            Some(Self::Copy)
+        } else {
+            None
+        }
+    }
+}
+
+/// Whether the intrinsic or helper `name` of the printer writes memory.
+fn writes_memory(name: &str) -> bool {
+    name.starts_with('_')
+        && !name.ends_with("_fence")
+        && !name.contains("_load")
+        && [
+            "store",
+            "atomic",
+            "sync",
+            "stream",
+            "maskmov",
+            "stos",
+            "movs",
+            "string",
+            "exchange",
+            "xchg",
+            "Interlocked",
+        ]
+        .iter()
+        .any(|part| name.contains(part))
+        && !["_mm_movs", "_mm_cvt"]
+            .iter()
+            .any(|start| name.starts_with(start))
+}
+
 /// The values the text computes (`v1`) that are 0 or 1 in every assignment
 /// on `lines`, given that the `_Bool`s in memory `raw` does not name are.
 fn bit_values(
@@ -5653,15 +5893,6 @@ impl Context<'_> {
         if bools.iter().flatten().all(|access| !access.memory) {
             return;
         }
-        // What the function writes over them otherwise.
-        let mut covered = Vec::new();
-        for line in if function.len() > lines.len() {
-            function
-        } else {
-            lines
-        } {
-            self.covered_bools(line, &mut covered);
-        }
         // A page of the function: the rest of it writes them too.
         let rest = if function.len() > lines.len() {
             self.bools_of(function)
@@ -5673,6 +5904,20 @@ impl Context<'_> {
         } else {
             (function, rest.as_slice())
         };
+        let calls = self.bool_calls(texts);
+        // What the function writes over them otherwise; the lines not read
+        // may write any.
+        let mut covered = Vec::new();
+        if function.is_empty() {
+            covered.push(None);
+        }
+        for (line, accesses) in texts.iter().zip(accesses) {
+            for place in self.covered_bools(line, accesses, &calls) {
+                if !covered.contains(&place) {
+                    covered.push(place);
+                }
+            }
+        }
         let read = |texts: &[SourceLine]| -> Vec<Option<String>> {
             texts.iter().map(|line| operand::code(&line.text)).collect()
         };
@@ -5688,7 +5933,6 @@ impl Context<'_> {
         {
             return;
         }
-        let calls = self.bool_calls(texts);
         let mut raw: Vec<Option<String>> = covered;
         let bits = loop {
             // Without the whole function another assignment may be unseen.
@@ -5739,120 +5983,395 @@ impl Context<'_> {
         }
     }
 
-    /// The `_Bool`s of a typed object that `line` may leave another value
-    /// than 0 or 1 in without naming them, added to `out`
-    /// ([`BoolAccess::place`]; `None` for any): a store of other bytes
-    /// through a typed pointer (`*(uint64_t*)((uint64_t)s + 0x28) = v`), and
-    /// `memcpy`, `memmove` and `memset` to an address in it. Bytes known to
-    /// be 0 or 1 and the same bytes of another object of the type are none.
-    /// A store through an address no type is known of is not looked at.
-    fn covered_bools(&mut self, line: &SourceLine, out: &mut Vec<Option<String>>) {
-        let text = line.text.as_str();
-        let blocks = ["memcpy(", "memmove(", "memset("];
-        let block = blocks.iter().any(|name| text.contains(name));
-        if !block && !text.contains(" = ") {
-            return;
+    /// The `_Bool`s `line` may leave another byte than 0 or 1 in without
+    /// naming them ([`BoolAccess::place`]; `None` for any): by a store of
+    /// other bytes (`*(uint64_t*)((uint64_t)s + 0x28) = v`), by a block
+    /// function or an atomic operation, or by a callee that takes an address
+    /// in a typed object as one of something else. A store to a member of
+    /// another type is of that member alone; one whose place is not known
+    /// may be to any `_Bool`. Bytes known to be 0 or 1 and the same bytes of
+    /// another object of the type leave 0 or 1. `accesses` are the `_Bool`s
+    /// shown on the line, `calls` the functions that return one.
+    ///
+    /// Taken as given: a pointer to a structure points to such a structure,
+    /// and a callee leaves 0 or 1 in the `_Bool`s of an object it is handed
+    /// as that object.
+    fn covered_bools(
+        &mut self,
+        line: &SourceLine,
+        accesses: &[BoolAccess],
+        calls: &HashSet<String>,
+    ) -> Vec<Option<String>> {
+        if line.text.trim_end().ends_with(") {") && !line.text.starts_with(' ') {
+            return Vec::new();
         }
-        let Some(code) = operand::code(text) else {
-            return;
+        let Some(code) = operand::code(&line.text) else {
+            return vec![None];
         };
-        let mut add = |found: Vec<Option<String>>| {
-            for place in found {
-                if !out.contains(&place) {
-                    out.push(place);
-                }
-            }
-        };
-        if block {
-            for name in blocks {
-                for (at, _) in code.match_indices(name) {
-                    let after = at + name.len() - 1;
-                    let Some(arguments) = call_arguments(&code, after) else {
-                        continue;
-                    };
-                    let [to, from, length] = arguments[..] else {
-                        continue;
-                    };
-                    let argument = |(from, to): (usize, usize)| code[from..to].trim();
-                    if name == "memset(" && matches!(operand::number(argument(from)), Some(0 | 1)) {
-                        continue;
-                    }
-                    let Some((pointee, offset)) = self.address_in(&code, to) else {
-                        continue;
-                    };
-                    // One object copied to another.
-                    if name != "memset("
-                        && let Some((other, at)) = self.address_in(&code, from)
-                        && at == offset
-                        && self.canonical(&other, 0) == self.canonical(&pointee, 0)
-                    {
-                        continue;
-                    }
-                    let length = operand::number(argument(length));
-                    add(self.bools_at(&pointee, offset, length, &|_| false));
-                }
-            }
+        let mut out = Vec::new();
+        for store in stores(&code) {
+            out.extend(self.covered_by_store(line, &code, &store, accesses, calls));
         }
-        // `if (c) *(uint64_t*)(p + 0x28) = v;`
-        let all = operand::operators(&code, 0, code.len());
-        let Some(assign) = all.iter().find(|op| op.precedence() == operand::ASSIGN) else {
-            return;
-        };
-        let mut from = code.len() - code.trim_start().len();
-        if code[from..].starts_with("if (") {
-            let open = from + "if (".len();
-            if let Ok(Some((_, close))) = operand::enclosing(&code, open, open) {
-                from = close + 1;
-                from += code[from..].len() - code[from..].trim_start().len();
-            }
+        out.extend(self.covered_by_calls(line, &code));
+        out
+    }
+
+    /// What `store` of `line` covers ([`Self::covered_bools`]).
+    fn covered_by_store(
+        &mut self,
+        line: &SourceLine,
+        code: &str,
+        store: &Store,
+        accesses: &[BoolAccess],
+        calls: &HashSet<String>,
+    ) -> Vec<Option<String>> {
+        let to = store.place;
+        let place = &code[to.0..to.1];
+        let token = line
+            .tokens
+            .iter()
+            .find(|token| token.start as usize == to.0 && usize::from(token.len) == to.1 - to.0);
+        let global = token.is_some_and(|token| token.kind == TokenKind::Global);
+        // A variable of the text is no object's `_Bool`.
+        if is_identifier(place) && !global {
+            return Vec::new();
         }
-        if from >= assign.at {
-            return;
+        // Shown as the `_Bool` it is, which `settle_bools` looks at.
+        if accesses
+            .iter()
+            .any(|access| (access.start, access.end) == to)
+        {
+            return Vec::new();
         }
-        let place = |from: usize, to: usize| {
-            let end = from + code[from..to].trim_end().len();
-            (from, end)
-        };
-        let to = place(from, assign.at);
-        let Some((pointee, offset, bytes)) = self.access_in(line, to) else {
-            return;
-        };
-        let value = assign.end() + 1;
-        let semi = code[value.min(code.len())..]
-            .find(';')
-            .map_or(code.len(), |semi| value + semi);
-        if value >= semi {
-            return;
+        // `&=` leaves 0 or 1 in a byte that held it.
+        if store.operator == "&=" {
+            return Vec::new();
         }
-        let constant = operand::number(code[value..semi].trim()).filter(|_| assign.text == "=");
+        let value = store.value;
+        let written = code[value.0..value.1].trim();
+        let constant =
+            operand::number(written).filter(|_| matches!(store.operator, "=" | "|=" | "^="));
+        if store.operator == "="
+            && matches!(
+                written,
+                "_mm_setzero_si128()" | "_mm_setzero_ps()" | "_mm_setzero_pd()"
+            )
+        {
+            return Vec::new();
+        }
+        if global {
+            let address = match token.and_then(|token| token.entity) {
+                Some(EntityRef::Address { address }) => Some(address),
+                _ => place
+                    .strip_prefix("g_")
+                    .and_then(|hex| u64::from_str_radix(hex, 16).ok()),
+            };
+            let bytes = self
+                .spellings
+                .get(place)
+                .and_then(|spelling| fields::spelling_bytes(spelling));
+            let place = address
+                .zip(bytes)
+                .map(|(at, bytes)| Object::Global(at, bytes));
+            return self.covered_in(place, constant);
+        }
+        let object = match self.access_in(line, to) {
+            Some((pointee, offset, bytes)) => Some(Object::Typed(pointee, offset, bytes)),
+            None => self.object_at(&line.text, to),
+        };
+        let Some(object) = object else {
+            // One byte that is 0 or 1, or bytes that all are.
+            let bit = store.operator == "="
+                && one_byte(place)
+                && operand::zero_or_one(
+                    code,
+                    value.0,
+                    value.1,
+                    &operand::Known {
+                        place: &|_, _| false,
+                        value: &|name| calls.contains(name),
+                    },
+                    0,
+                );
+            let bits = constant
+                .is_some_and(|value| value.to_le_bytes().iter().all(|byte| matches!(byte, 0 | 1)));
+            return if bit || bits { Vec::new() } else { vec![None] };
+        };
+        // The same bytes of another object of the type.
         if constant.is_none()
-            && assign.text == "="
-            && let Some((other, at, _)) = self.access_in(line, place(value, semi))
-            && at.is_some()
-            && at == offset
-            && self.canonical(&other, 0) == self.canonical(&pointee, 0)
+            && store.operator == "="
+            && let Object::Typed(pointee, Some(offset), _) = &object
         {
-            return;
+            let from = match self.access_in(line, value) {
+                Some((pointee, offset, bytes)) => Some(Object::Typed(pointee, offset, bytes)),
+                None => self.object_at(&line.text, value),
+            };
+            if let Some(Object::Typed(other, Some(at), _)) = from
+                && at == *offset
+                && self.canonical(&other, 0) == self.canonical(pointee, 0)
+            {
+                return Vec::new();
+            }
         }
-        if code[value..semi].trim() == "_mm_setzero_si128()"
-            || code[value..semi].trim() == "_mm_setzero_ps()"
-        {
-            return;
-        }
-        let Some(offset) = offset else {
-            // An element at a variable index.
-            add(vec![None]);
-            return;
-        };
-        // One byte: the store is shown as the member's, and what it holds
-        // is known where it is not 0 or 1.
-        if bytes == 1 {
-            return;
-        }
+        self.covered_in(Some(object), constant)
+    }
+
+    /// The `_Bool`s in the bytes a store to `object` writes, which hold
+    /// `constant` where that is known.
+    fn covered_in(&mut self, object: Option<Object>, constant: Option<u64>) -> Vec<Option<String>> {
         let bit = |at: u64| {
             constant.is_some_and(|value| at >= 8 || matches!(value >> (at * 8) & 0xff, 0 | 1))
         };
-        add(self.bools_at(&pointee, offset, Some(bytes), &bit));
+        match object {
+            Some(Object::Typed(pointee, Some(offset), bytes))
+                if self.aggregate(&pointee).is_some() =>
+            {
+                self.bools_at(&pointee, offset, Some(bytes), &bit)
+            }
+            Some(Object::Global(address, bytes)) => {
+                let used_types = self.used_types.clone();
+                let cut = self.member_lookups_cut;
+                let mut found = Vec::new();
+                for at in (0..bytes).filter(|&at| !bit(at)) {
+                    let address = address.wrapping_add(at);
+                    let typed = self
+                        .globals
+                        .range(..=address)
+                        .next_back()
+                        .is_some_and(|(start, global)| address - start < global.size);
+                    if !typed {
+                        found.push(None);
+                    } else if let Some((name, ty)) = self.global(address, 1)
+                        && self.is_bool(&ty)
+                    {
+                        found.push(bool_place(&name).map(str::to_owned));
+                    }
+                }
+                self.used_types = used_types;
+                self.member_lookups_cut = cut;
+                found
+            }
+            // An element at a variable index, and an object of another type
+            // than a structure's: `*(uint32_t*)p` of a `uint32_t *p`.
+            _ if (0..8).all(bit) => Vec::new(),
+            _ => vec![None],
+        }
+    }
+
+    fn is_bool(&self, ty: &Ty) -> bool {
+        matches!(
+            self.strip(ty),
+            Ty::Base {
+                encoding: Encoding::Bool,
+                ..
+            }
+        )
+    }
+
+    /// What the calls and memory operations of `line` cover
+    /// ([`Self::covered_bools`]).
+    fn covered_by_calls(&mut self, line: &SourceLine, code: &str) -> Vec<Option<String>> {
+        let mut out = Vec::new();
+        for (open, _) in code.match_indices('(') {
+            let head = &code[..open];
+            let start = head
+                .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '~')))
+                .map_or(0, |at| at + 1);
+            let name = &head[start..];
+            if name.is_empty() {
+                continue;
+            }
+            let callee = line
+                .tokens
+                .iter()
+                .find_map(|token| match (token.kind, token.entity) {
+                    (
+                        TokenKind::Function | TokenKind::Import,
+                        Some(EntityRef::Address { address }),
+                    ) if token.start as usize + usize::from(token.len) == open => Some(address),
+                    _ => None,
+                });
+            // What the callee is called, by whatever says so: the text may
+            // show another name for `sub_140060540` later.
+            let known = callee.and_then(|address| {
+                self.set
+                    .function_name(address)
+                    .map(str::to_owned)
+                    .or_else(|| self.function_name(address))
+            });
+            let block = known
+                .as_deref()
+                .and_then(Block::named)
+                .or_else(|| Block::named(name));
+            let arguments = call_arguments(code, open);
+            if let Some(block) = block {
+                out.extend(self.covered_by_block(code, block, arguments.as_deref()));
+                continue;
+            }
+            if callee.is_none() {
+                if writes_memory(name) {
+                    let zero = arguments.as_deref().is_some_and(|arguments| {
+                        arguments.len() == 2
+                            && matches!(
+                                code[arguments[1].0..arguments[1].1].trim(),
+                                "_mm_setzero_si128()" | "_mm_setzero_ps()" | "_mm_setzero_pd()"
+                            )
+                    });
+                    if !zero {
+                        out.extend(self.covered_from(
+                            code,
+                            arguments.as_deref().unwrap_or(&[]),
+                            None,
+                        ));
+                    }
+                }
+                continue;
+            }
+            // A callee may write through what it is passed as other than
+            // the object it is.
+            let signature = callee.and_then(|address| {
+                flow::Stated::signature(self, address)
+                    .or_else(|| flow::Stated::signature(self, *self.bound_callees.get(&address)?))
+            });
+            let arguments = arguments.unwrap_or_default();
+            for (index, &argument) in arguments.iter().enumerate() {
+                let Some((pointee, offset)) = self.address_in(code, argument) else {
+                    continue;
+                };
+                let param = signature.as_ref().map(|signature| {
+                    flow::Stated::param(self, signature, index, arguments.len())
+                        .map(|param| self.strip(&param))
+                });
+                let raw = match param {
+                    // Its own type, a structure or a `_Bool`.
+                    Some(Some(Ty::Pointer { to, .. })) => {
+                        self.aggregate(&to).is_none()
+                            && !self.is_bool(&to)
+                            && !self.characters_at(&pointee, offset)
+                    }
+                    Some(Some(_)) => false,
+                    // Its type not known: an address of a `_Bool`, and what a
+                    // function without a name does that takes as many as a
+                    // block function.
+                    _ => {
+                        known.is_none() && name.starts_with("sub_") && arguments.len() == 3
+                            || !self
+                                .bools_at(&pointee, offset, Some(1), &|_| false)
+                                .is_empty()
+                    }
+                };
+                if raw {
+                    out.extend(self.bools_at(&pointee, offset, None, &|_| false));
+                }
+            }
+        }
+        out
+    }
+
+    /// What a call of `block` with `arguments` covers.
+    fn covered_by_block(
+        &mut self,
+        code: &str,
+        block: Block,
+        arguments: Option<&[(usize, usize)]>,
+    ) -> Vec<Option<String>> {
+        let Some(arguments) = arguments.filter(|arguments| arguments.len() >= 2) else {
+            return vec![None];
+        };
+        let number = |index: usize| {
+            arguments
+                .get(index)
+                .and_then(|&(from, to)| operand::number(code[from..to].trim()))
+        };
+        if block == Block::Zero || block == Block::Set && matches!(number(1), Some(0 | 1)) {
+            return Vec::new();
+        }
+        if block == Block::Other {
+            return vec![None];
+        }
+        // One object copied to another.
+        if block == Block::Copy
+            && let Some((to, at)) = self.address_in(code, arguments[0])
+            && let Some((from, other)) = self.address_in(code, arguments[1])
+            && at == other
+            && self.canonical(&from, 0) == self.canonical(&to, 0)
+        {
+            return Vec::new();
+        }
+        self.covered_from(code, arguments, number(2))
+    }
+
+    /// The `_Bool`s in the `length` bytes (`None`: any number) at the
+    /// address that is the first of `arguments`.
+    fn covered_from(
+        &mut self,
+        code: &str,
+        arguments: &[(usize, usize)],
+        length: Option<u64>,
+    ) -> Vec<Option<String>> {
+        match arguments
+            .first()
+            .and_then(|&to| self.address_in(code, to))
+            .filter(|(pointee, _)| self.aggregate(pointee).is_some())
+        {
+            Some((pointee, offset)) => self.bools_at(&pointee, offset, length, &|_| false),
+            None => vec![None],
+        }
+    }
+
+    /// The object the access that is all of `from..to` of `text` is in,
+    /// where its address is that of a typed global, a frame slot or a
+    /// member's value (`*(uint32_t*)(*(uint64_t*)(rdi + 0x10) + 8)`), as
+    /// [`Self::access_in`] gives it.
+    fn object_at(&mut self, text: &str, (from, to): (usize, usize)) -> Option<Object> {
+        let (end, node) = Parser::new(text, from).deref(0)?;
+        let Node::Deref { size, operand, .. } = node else {
+            return None;
+        };
+        // The address in a note after it: `*(uint32_t*)&g_cur /* 0xd050 */`.
+        if end < to || !without_comments(&text[to..end])?.trim().is_empty() {
+            return None;
+        }
+        let (base, offset) = match *operand {
+            Node::Offset(base, offset) => (*base, offset),
+            other => (other, 0),
+        };
+        if matches!(&base, Node::Ident(_)) {
+            return None;
+        }
+        let used_types = self.used_types.clone();
+        let cut = self.member_lookups_cut;
+        let inner = self.eval(&base, 0);
+        self.used_types = used_types;
+        self.member_lookups_cut = cut;
+        let inner = inner?;
+        if let Some(address) = inner.address {
+            return Some(Object::Global(address.checked_add_signed(offset)?, size));
+        }
+        match self.strip(inner.ty.as_ref()?) {
+            Ty::Pointer { to, .. } => Some(Object::Typed(*to, Some(offset), size)),
+            _ => None,
+        }
+    }
+
+    /// Whether an array of characters of a `pointee` starts at `offset`:
+    /// what a callee takes a pointer to one for ends with it.
+    fn characters_at(&mut self, pointee: &Ty, offset: i64) -> bool {
+        let used_types = self.used_types.clone();
+        let cut = self.member_lookups_cut;
+        let member = self.member("p", pointee, offset, 1);
+        self.used_types = used_types;
+        self.member_lookups_cut = cut;
+        member.is_some_and(|(member, ty)| {
+            member.ends_with("[0]")
+                && matches!(
+                    self.strip(&ty),
+                    Ty::Base {
+                        encoding: Encoding::SignedChar | Encoding::UnsignedChar,
+                        ..
+                    }
+                )
+        })
     }
 
     /// The `_Bool`s of a `pointee` in the `length` bytes at `offset`, but
@@ -5870,8 +6389,12 @@ impl Context<'_> {
         if self.aggregate(pointee).is_none() && size != 1 {
             return Vec::new();
         }
-        let left = size.saturating_sub(u64::try_from(offset).unwrap_or(0));
-        let length = length.unwrap_or(left);
+        // Before the object is another one's; a length not known may reach
+        // into the next of an array, up to the same place.
+        if offset < 0 {
+            return vec![None];
+        }
+        let length = length.unwrap_or(size);
         if length > LONGEST {
             return vec![None];
         }
@@ -9720,6 +10243,17 @@ mod tests {
         ] {
             set.insert_for_tests(store::VARIABLE, &format!("0x1000/{variable}"), entry(value));
         }
+        for (address, name, ty) in [
+            ("0x5000", "count", "int"),
+            ("0x5010", "kept_rec", "struct rec"),
+        ] {
+            let ty = c::parse_type(ty, &abi, &store::SetResolver::new(&set)).unwrap();
+            set.insert_for_tests(
+                store::GLOBAL,
+                address,
+                entry(json!({"source": "declared", "name": name, "type": store::ty_to_json(&ty)})),
+            );
+        }
         set.insert_for_tests(
             store::CONFIG,
             store::CONFIG_KEY,
@@ -9969,6 +10503,139 @@ mod tests {
         ] {
             let (shown, _) = returned_as("unsigned long", &["    uint64_t v1, v2;", store, read]);
             assert_eq!(shown[2], "    v1 = s->flag;", "{store}");
+        }
+    }
+
+    /// Also where the store does not say which object it is to, or what the
+    /// line calls writes it.
+    #[test]
+    fn a_bool_any_store_may_have_covered_is_read_as_the_byte() {
+        let read = "    v1 = *(uint8_t*)(rdi + 0x30);";
+        let shown = |store: &str| {
+            let (shown, unproven) = rec_texts(
+                &[
+                    ("0x1000", "unsigned long own(struct rec *s, struct rec *n)"),
+                    (
+                        "0x2200",
+                        "void *memset(void *to, int byte, unsigned long length)",
+                    ),
+                    (
+                        "0x2300",
+                        "void *memcpy(void *to, const void *from, unsigned long length)",
+                    ),
+                    ("0x2400", "void fill(unsigned char *to, int byte)"),
+                    ("0x2500", "void look(struct rec *s, int k)"),
+                ],
+                &[
+                    "uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {",
+                    "    uint64_t v1, v2;",
+                    store,
+                    read,
+                    "}",
+                ],
+            );
+            assert_eq!(unproven, None, "{store}");
+            shown[2].clone()
+        };
+        for store in [
+            // `*(uint32_t *)(a & 1 ? s : n)->on = a`
+            "    *(uint32_t*)(((v2 & 1) != 0 ? rdi : rsi) + 0x30) = v2;",
+            "    *(uint32_t*)(v2 + 8) = v1;",
+            "    *(uint32_t*)v2 += v1;",
+            "    if (v1 > 2) *(uint64_t*)(v2 + 8) = v1;",
+            "    if (v1 > 2) { v2 = 3; *(uint64_t*)(v2 + 8) = v1; }",
+            "    *(uint8_t*)(v2 + v1) = v1;",
+            "    *(uint8_t*)(v2 + 3) = 2;",
+            "    ++*(uint8_t*)(v2 + 3);",
+            "    *(uint32_t*)(*(uint64_t*)(rdi + 0x18) + 8) = v1;",
+            // `kept_rec`, which `s` may point to.
+            "    *(uint32_t*)&g_5040 /* 0x5040 */ = v1;",
+            "    *(uint32_t*)0x5040 = v1;",
+            "    *(uint32_t*)0x6040 = v1;",
+            // Block functions, whatever the stored text calls them.
+            "    sub_2200(rdi + 0x28, v2, 0x10);",
+            "    sub_2200(rdi + 0x28, 2, 0x10);",
+            "    sub_2200(v2, v1, 0x10);",
+            "    sub_2300(rdi + 0x28, v2, v1);",
+            "    sub_2300((v1 & 3) + rdi + 0x28, v2, 8);",
+            "    __memset_chk(rdi + 0x28, v2, 0x10, 0x20);",
+            "    sub_9000(rdi + 0x28, v2, 0x10);",
+            "    __atomic_fetch_add((uint32_t *)(rdi + 0x30), v2, 5);",
+            "    _mm_storeu_si128((__m128i *)(v2 + 0x20), v1);",
+            // A callee that takes bytes.
+            "    sub_2400(rdi + 0x30, v2);",
+            "    sub_9000(rdi + 0x30, v2);",
+        ] {
+            assert_eq!(shown(store), "    v1 = *(uint8_t*)&s->flag;", "{store}");
+        }
+        for store in [
+            "    v2 = v1 + 1;",
+            "    uint64_t v3 = v1;",
+            "    uint32_t *v3 = rdi;",
+            "    *(uint32_t*)(rdi + 0x2c) = v2;",
+            "    if (v1 > 2) *(uint32_t*)(rdi + 0x2c) += v2;",
+            "    *(uint32_t*)&g_5000 /* 0x5000 */ = v1;",
+            "    *(uint32_t*)&g_503c /* 0x503c */ = v1;",
+            "    *(uint8_t*)(v2 + 3) = v1 > 3;",
+            "    *(uint32_t*)(v2 + 8) = 0;",
+            "    *(uint32_t*)(((v2 & 1) != 0 ? rdi : rsi) + 0x30) = 0x10001;",
+            "    sub_2200(v2, 0, v1);",
+            "    sub_2300(rdi, rsi, 0x38);",
+            "    sub_2300(rdi + 0x18, v2, 0x10);",
+            "    _mm_storeu_si128((__m128i *)(rdi + 0x28), _mm_setzero_si128());",
+            "    sub_2500(rdi, 3);",
+            "    sub_9000(rdi);",
+            "    sub_9000(rdi=rdi, rsi=v2);",
+            "    if (v1 == 3 && v2 <= 4) sub_9000(v1 >= 2, v2 != 3);",
+        ] {
+            assert_eq!(shown(store), "    v1 = s->flag;", "{store}");
+        }
+    }
+
+    /// Every assignment and update of a line, by what it writes.
+    #[test]
+    fn the_stores_of_a_line_are_found_at_any_depth() {
+        let found = |code: &str| -> Vec<(String, String, String)> {
+            stores(code)
+                .iter()
+                .map(|store| {
+                    (
+                        code[store.place.0..store.place.1].to_owned(),
+                        store.operator.to_owned(),
+                        code[store.value.0..store.value.1].to_owned(),
+                    )
+                })
+                .collect()
+        };
+        for (code, expected) in [
+            ("    *p = v1;", &[("*p", "=", "v1")][..]),
+            ("    v1 = f(rdi=v2, 3);", &[("v1", "=", "f(rdi=v2, 3)")]),
+            ("    uint64_t v1 = v2;", &[]),
+            ("    struct s_1 *v1 = v2;", &[]),
+            (
+                "    if (a <= b && c == d) *(uint32_t*)(p + 4) <<= 3;",
+                &[("*(uint32_t*)(p + 4)", "<<=", "3")],
+            ),
+            ("    } while ((v1 = p->x) != 0);", &[("v1", "=", "p->x")]),
+            (
+                "    for (i = 0; i < 4; i++) p[i] = q[i];",
+                &[("i", "=", "0"), ("p[i]", "=", "q[i]"), ("i", "++", "")],
+            ),
+            (
+                "    x ? (*a = 1) : (*b = 2);",
+                &[("*a", "=", "1"), ("*b", "=", "2")],
+            ),
+            (
+                "    case 3: *a = *b = 1;",
+                &[("*a", "=", "*b = 1"), ("*b", "=", "1")],
+            ),
+            ("    else --*p;", &[("*p", "--", "")]),
+        ] {
+            let expected: Vec<(String, String, String)> = expected
+                .iter()
+                .map(|(a, b, c)| ((*a).to_owned(), (*b).to_owned(), (*c).to_owned()))
+                .collect();
+            assert_eq!(found(code), expected, "{code}");
         }
     }
 
