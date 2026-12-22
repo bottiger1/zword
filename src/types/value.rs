@@ -271,13 +271,14 @@ pub(super) fn reaches_arithmetic(code: &str, mut start: usize, mut end: usize) -
         if before.ends_with(['~', '*']) || before.ends_with('-') && !before.ends_with("--") {
             return true;
         }
-        // A conversion, or a call's parenthesis.
-        if before.ends_with(['&', '!']) || name_end(before) {
-            return false;
-        }
+        // A postfix operator binds tighter than what stands before.
         let after = &code[end..];
         if after.starts_with('[') || after.starts_with("->") {
             return true;
+        }
+        // A conversion, or a call's parenthesis.
+        if before.ends_with(['&', '!']) || name_end(before) {
+            return false;
         }
         if after.starts_with(['(', '.']) {
             return false;

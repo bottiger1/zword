@@ -1383,6 +1383,67 @@ fn typed_text_is_the_source_again() {
     assert!(!count.contains("__float_from_bits"), "{count}");
 }
 
+/// `typed_elements` (from `elements.cpp`), as MSVC built it with its PDB and
+/// as g++ built it with its DWARF. The code reads and writes one or two bytes
+/// through pointers to wider types, so under the prototype every such access
+/// says its element: `*p` alone would be the type's.
+#[test]
+fn an_access_through_a_prototype_s_pointer_says_its_element() {
+    let scratch = fixtures::Scratch::new("types-typed-elements");
+    let input = scratch.0.join("in");
+    let store = scratch.0.join("store");
+    let dll = fixture("../typed_elements/elements.dll", &input);
+    let pdb = fixture("../typed_elements/elements.pdb", &input);
+    let so = fixture("../typed_elements/elements.so", &input);
+    for files in [&[&dll, &pdb][..], &[&so][..]] {
+        let mut arguments = vec!["types-load"];
+        arguments.extend(files.iter().map(|path| path.to_str().unwrap()));
+        let loaded = run(&store, &arguments);
+        assert_eq!(loaded["status"], "applied", "{loaded}");
+        let id = loaded["binary_id"].as_str().unwrap();
+        for (name, declared, element, accesses) in [
+            ("tone8", "const enum Tone *p", "uint8_t", 2),
+            ("tone16", "const enum Tone *p", "uint16_t", 2),
+            ("wide8", "*p", "uint8_t", 2),
+            ("word8", "*p", "uint8_t", 2),
+            ("text8", "const char **p", "uint8_t", 2),
+            ("real16", "const double *p", "uint16_t", 2),
+            ("slot8", "const struct Slot *p", "uint8_t", 2),
+            ("rowtone8", "const enum Tone *p", "uint8_t", 2),
+            ("rowwide8", "*p", "uint8_t", 2),
+            ("rowslot16", "const struct Slot *p", "uint16_t", 2),
+            ("marktext8", "char **p", "uint8_t", 1),
+            ("markword8", "*p", "uint8_t", 1),
+            ("markslot16", "struct Slot *p", "uint16_t", 1),
+        ] {
+            let text = run(&store, &["decompile", id, name])["pseudocode"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let (header, body) = text
+                .lines()
+                .position(|line| line.contains(&format!("{name}(")) && line.ends_with(") {"))
+                .map(|at| {
+                    let lines: Vec<&str> = text.lines().collect();
+                    (lines[at].to_owned(), lines[at + 1..].join("\n"))
+                })
+                .unwrap();
+            assert!(header.contains(declared), "{text}");
+            // Each access converts the pointer to its element first.
+            let body = body.replace(&format!("({element}*)p"), &format!("({element} *)p"));
+            let cast = format!("({element} *)p");
+            assert_eq!(body.matches(&cast).count(), accesses, "{text}");
+            let rest = body.replace(&cast, "");
+            assert!(
+                !rest
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|word| word == "p"),
+                "{text}"
+            );
+        }
+    }
+}
+
 /// `typed_byref` (from `byref.cpp`), as MSVC built it with its PDB and as
 /// g++ built it with its DWARF. A structure passed by reference is read
 /// through the register that has its address, which the prototype declares

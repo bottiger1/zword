@@ -4422,15 +4422,44 @@ impl Context<'_> {
         if !self.own_declaration(ident) {
             return None;
         }
-        let Ty::Pointer { to, .. } = self.strip(&self.vars.get(ident)?.ty) else {
-            return None;
-        };
-        let end = start + ident.len();
-        let form = pointer_use(text, start, end)?;
+        // An element [`fields::Declared::parse`] does not know (`float *`).
+        let other = self.stored_params.get(ident).and_then(|spelled| {
+            let element = spelled.strip_suffix('*')?.trim_end();
+            Some(fields::Declared::Pointer {
+                element: element.to_owned(),
+                bytes: fields::spelling_bytes(element)?,
+            })
+        });
         let declared = self
             .decls
             .get(ident)
-            .and_then(|decl| decl.declared.as_ref());
+            .and_then(|decl| decl.declared.as_ref())
+            .or(other.as_ref());
+        let pointer = matches!(
+            declared,
+            Some(fields::Declared::Pointer { .. } | fields::Declared::Struct(_))
+        );
+        let ty = self.strip(&self.vars.get(ident)?.ty);
+        let to = match &ty {
+            Ty::Pointer { to, .. } => Some(to),
+            // An address the type calls a number (`uint64_t handle`).
+            _ if pointer => None,
+            _ => return None,
+        };
+        let end = start + ident.len();
+        let form = pointer_use(text, start, end)?;
+        // Anything but an integer as wide as the address holds no more than
+        // part of it: the register itself, which only the stored header
+        // declares ([`Context::declares_parameters`]).
+        let whole = matches!(
+            &ty,
+            Ty::Pointer { .. }
+                | Ty::Base {
+                    encoding: Encoding::Signed | Encoding::Unsigned,
+                    ..
+                }
+        ) && self.size_of(&ty) == Some(self.abi.pointer_size.into());
+        let shown = if whole || to.is_some() { shown } else { ident };
         // `p->f` names a field of the structure the text declares `p` to
         // point to; without that declaration there is nothing to cast to.
         if text[end..].starts_with("->") && !matches!(declared, Some(fields::Declared::Struct(_))) {
@@ -4438,20 +4467,18 @@ impl Context<'_> {
         }
         let step = declared.map_or(Some(1), |declared| declared.step());
         // The same element: the text steps as the type does.
-        if matches!(self.strip(&to), Ty::Base { .. })
+        if let Some(to) = to
+            && matches!(self.strip(to), Ty::Base { .. })
             && step.is_some()
-            && self.size_of(&to) == step
-            && (matches!(
-                declared,
-                Some(fields::Declared::Pointer { .. } | fields::Declared::Struct(_))
-            ) || self.byte_pointer_stands(text, start, end))
-            && !self.element_differs(text, start, end, &to, declared)
+            && self.size_of(to) == step
+            && (pointer || self.byte_pointer_stands(text, start, end))
+            && !self.element_differs(text, start, end, to, declared)
         {
             if step == Some(1) {
                 self.plain.borrow_mut().push(value::Pointer {
                     start,
                     end,
-                    to: self.pointee_name(&to),
+                    to: self.pointee_name(to),
                     converted: Some(format!("(uint64_t){shown}")),
                 });
             }
@@ -4465,7 +4492,7 @@ impl Context<'_> {
                     "uint64_t".to_owned()
                 }
             },
-            |declared| declared.spelled(),
+            |declared| declared.spelled().replace("* *", "**"),
         );
         let text = match form {
             PointerUse::Value => format!("({spelled}){shown}"),
@@ -4500,11 +4527,16 @@ impl Context<'_> {
         let Some(fields::Declared::Pointer { element, .. }) = declared else {
             return false;
         };
-        let Ty::Base { encoding, .. } = self.strip(to) else {
+        let Ty::Base { encoding, .. } = &self.strip(to) else {
             return false;
         };
-        let Some(Read::Integer { signed }) = self.read_of(element) else {
-            return false;
+        let signed = match self.read_of(element) {
+            Some(Read::Integer { signed }) => signed,
+            // The same size: a number the type calls an integer, or an
+            // address it calls a number, is read as another kind.
+            Some(Read::Float) => return *encoding != Encoding::Float,
+            Some(Read::Pointer { .. }) => return true,
+            None => return false,
         };
         let indexed = text[end..].starts_with('[');
         if !indexed && !text[..start].ends_with(['(', '*']) {
@@ -9016,9 +9048,11 @@ enum PointerUse {
 
 /// How the token at `start..end` of `text` is used, as the printer writes
 /// it (a binary operator has spaces on both sides; a unary one has none
-/// after it), when the text computes with it, there or further out
-/// ([`value::reaches_arithmetic`]); `None` for a copy, an argument, a
-/// comparison or a return.
+/// after it), when the text reads through it or computes with it, there or
+/// further out ([`value::reaches_arithmetic`]). `None` only where nothing
+/// but the address counts, whatever the pointer points to: a declaration, a
+/// copy, an argument, a comparison, a return, a conversion, `!p` and `&p`.
+/// What cannot be read is taken to compute.
 fn pointer_use(text: &str, start: usize, end: usize) -> Option<PointerUse> {
     const OPERATORS: [&str; 10] = ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"];
     let after = &text[end..];
@@ -9058,18 +9092,19 @@ fn pointer_use(text: &str, start: usize, end: usize) -> Option<PointerUse> {
     if after.starts_with('[') || after.starts_with("->") {
         return Some(PointerUse::Indexed);
     }
-    let read = before
-        .strip_suffix('*')
-        .is_some_and(|rest| !operand_end(rest.trim_end()) || rest.trim_end().is_empty());
-    if binary || read {
+    if binary || unary_star(before) || before.ends_with(['~', '-']) {
         return Some(PointerUse::Value);
     }
-    // Further out: `(c ? p : q) + k`, `(p = q) + k`, `~p`.
-    // A `*` that is no load is a declaration's (`uint32_t *p`).
-    if before.ends_with('*') || !before.ends_with(['~', '-']) && !before.contains(['(', '[']) {
+    // Any other `*` is a declaration's (`uint32_t *p`), and without a
+    // parenthesis every other operator beside it compares, chooses or
+    // assigns.
+    if before.ends_with('*') || !before.contains(['(', '[']) {
         return None;
     }
-    let code = operand::code(text)?;
+    // Further out: `(c ? p : q) + k`, `*(c ? p : q)`, `(p = q) + k`.
+    let Some(code) = operand::code(text) else {
+        return Some(PointerUse::Value);
+    };
     value::reaches_arithmetic(&code, start, end).then(|| {
         if code[end..].trim_start().starts_with("= ") {
             PointerUse::Updated
@@ -9137,14 +9172,19 @@ fn standing(text: &str, start: usize, end: usize) -> Standing {
 
 const INTEGER_CAST: &str = "(uint64_t)";
 
-/// Whether `text` ends with a unary `*` (one that reads through what
-/// follows), as the printer writes it.
+/// Whether `text` ends with a unary `*` (one that reads or writes through
+/// what follows). The printer writes a binary one with spaces on both
+/// sides, so any other than a declaration's, which follows the name of a
+/// type, is one: `(uint32_t)*p`, `if (c) *p = 1;`, `return *p`, `**p`.
 fn unary_star(text: &str) -> bool {
-    text.strip_suffix('*').is_some_and(|rest| {
-        let rest = rest.trim_end();
-        rest.is_empty()
-            || !rest.ends_with(|last: char| last.is_ascii_alphanumeric() || "_)]".contains(last))
-    })
+    let rest = text.trim_end_matches('*');
+    if rest.len() == text.len() {
+        return false;
+    }
+    let rest = rest.trim_end();
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let name = &rest[rest.trim_end_matches(word).len()..];
+    matches!(name, "" | "return" | "else" | "do" | "case")
 }
 
 /// Whether the token at `start..end` of `text` is a name a declaration
@@ -10682,6 +10722,126 @@ mod tests {
         );
     }
 
+    /// Every place a parameter is read through or computed with keeps the
+    /// element the stored header gives it, whatever the prototype says it
+    /// points to; a copy, an argument, a comparison or a conversion of the
+    /// address needs nothing.
+    #[test]
+    fn a_read_through_a_parameter_keeps_its_element_at_every_place() {
+        for pointee in [
+            "long long",
+            "char *",
+            "double",
+            "struct conn",
+            "float",
+            "enum state",
+        ] {
+            // The bytes of a `float *` or an enum are not a `uint8_t` either.
+            let prototype = format!("unsigned f({pointee} *p, unsigned n)");
+            typed_texts(
+                Abi::WIN64,
+                &[("0x6000", &prototype)],
+                &[(
+                    0x6000,
+                    &[
+                        "uint32_t sub_6000(uint8_t *rcx, uint32_t rdx) {",
+                        "    v1 = (uint32_t)*rcx;",
+                        "    v1 = v2 - (uint32_t)*rcx;",
+                        "    v1 = v2 * *rcx;",
+                        "    if (*rcx == 3 && (int8_t)*rcx < 0) {",
+                        "    sub_7000((uint32_t)*rcx, *rcx, rcx, (uint64_t)rcx);",
+                        "    v3 += (uint32_t)*rcx;",
+                        "    *rcx = 1;",
+                        "    if (v1 != 0) *rcx = 1;",
+                        "    } else *rcx = 2;",
+                        "    v1 = *(rdx != 0 ? rcx : v4);",
+                        "    v1 = (uint32_t)(rdx != 0 ? rcx : v4)[1];",
+                        "    v1 = v5[*rcx];",
+                        "    v4 = rcx;",
+                        "    if (rcx == v4 || !rcx) {",
+                        "    return *rcx;",
+                    ],
+                    &[
+                        "    v1 = (uint32_t)*(uint8_t *)p;",
+                        "    v1 = v2 - (uint32_t)*(uint8_t *)p;",
+                        "    v1 = v2 * *(uint8_t *)p;",
+                        "    if (*(uint8_t *)p == 3 && (int8_t)*(uint8_t *)p < 0) {",
+                        "    sub_7000((uint32_t)*(uint8_t *)p, *(uint8_t *)p, p, (uint64_t)p);",
+                        "    v3 += (uint32_t)*(uint8_t *)p;",
+                        "    *(uint8_t *)p = 1;",
+                        "    if (v1 != 0) *(uint8_t *)p = 1;",
+                        "    } else *(uint8_t *)p = 2;",
+                        "    v1 = *(n != 0 ? (uint8_t *)p : v4);",
+                        "    v1 = (uint32_t)(n != 0 ? (uint8_t *)p : v4)[1];",
+                        "    v1 = v5[*(uint8_t *)p];",
+                        "    v4 = p;",
+                        "    if (p == v4 || !p) {",
+                        "    return *(uint8_t *)p;",
+                    ],
+                )],
+            );
+        }
+        // Elements of one size: a number is no integer, an address is
+        // neither, and an address the prototype calls an integer steps and
+        // reads by nothing else than the stored element.
+        for (stored, pointee) in [
+            ("float", "unsigned"),
+            ("uint32_t", "float"),
+            ("double", "long long"),
+            ("uint8_t *", "unsigned long long"),
+            ("int32_t", "unsigned"),
+        ] {
+            let star = if stored.ends_with('*') { "*" } else { " *" };
+            let prototype = format!("unsigned f({pointee} *p)");
+            typed_texts(
+                Abi::WIN64,
+                &[("0x6100", &prototype)],
+                &[(
+                    0x6100,
+                    &[
+                        &format!("uint32_t sub_6100({stored}{star}rcx) {{"),
+                        "    v1 = (uint64_t)*rcx;",
+                        "    return (uint32_t)*(rcx + 2);",
+                    ],
+                    &[
+                        &format!("    v1 = (uint64_t)*({stored}{star})p;"),
+                        &format!("    return (uint32_t)*(({stored}{star})p + 2);"),
+                    ],
+                )],
+            );
+        }
+        typed_texts(
+            Abi::WIN64,
+            &[
+                ("0x6200", "unsigned f(unsigned long long handle)"),
+                ("0x6300", "unsigned f(int handle)"),
+            ],
+            &[
+                (
+                    0x6200,
+                    &[
+                        "uint32_t sub_6200(uint32_t *rcx) {",
+                        "    v1 = rcx[3] + *(uint16_t*)(rcx + 2);",
+                        "    return (uint32_t)*rcx;",
+                    ],
+                    &[
+                        "    v1 = ((uint32_t *)handle)[3] + *(uint16_t*)((uint32_t *)handle + 2);",
+                        "    return (uint32_t)*(uint32_t *)handle;",
+                    ],
+                ),
+                (
+                    0x6300,
+                    &[
+                        "uint32_t sub_6300(uint32_t *rcx) {",
+                        "    return (uint32_t)*rcx;",
+                    ],
+                    // Under the stored header, which declares the pointer.
+                    &["    return (uint32_t)*handle;"],
+                ),
+            ],
+        );
+    }
+
     /// An integer parameter the prototype declares with another
     /// signedness or width than the stored header is converted where the
     /// text computes with it, and left alone where only its low bits reach
@@ -11447,6 +11607,23 @@ mod tests {
                     .collect()
             };
             let declared = words(&header);
+            // Nothing the shown header calls a number is read through.
+            for parameter in header.split_once('(').unwrap().1.split([',', ')']) {
+                let Some(name) = parameter.rsplit(' ').next().filter(|name| {
+                    !parameter.contains('*') && parameter.contains(' ') && is_identifier(name)
+                }) else {
+                    continue;
+                };
+                for line in &shown {
+                    assert!(
+                        ![" *", "(*", ")*"]
+                            .iter()
+                            .any(|star| line.contains(&format!("{star}{name}")))
+                            && !line.contains(&format!(" {name}[")),
+                        "{line} under {header}"
+                    );
+                }
+            }
             let parameters = texts[0].split_once('(').unwrap().1;
             for register in parameters
                 .split([',', ')'])
