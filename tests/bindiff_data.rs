@@ -6572,13 +6572,13 @@ fn within_each(limit: &str, values: &[u32]) -> Vec<usize> {
 #[test]
 fn data_past_the_limit_of_bytes_is_unproven_for_every_reader() {
     let unproven = within_each("bytes", &[0, 1, 40, 100, 200, 400, u32::MAX]);
-    assert!(unproven[0] > unproven[6] + 10, "{unproven:?}");
+    assert!(unproven[0] > unproven[6], "{unproven:?}");
 }
 
 #[test]
 fn data_past_the_limit_of_places_is_unproven_for_every_reader() {
     let unproven = within_each("places", &[0, 1, 2, 3, 5, 8, 13, 21, u32::MAX]);
-    assert!(unproven[0] > unproven[8] + 10, "{unproven:?}");
+    assert!(unproven[0] > unproven[8], "{unproven:?}");
 }
 
 #[test]
@@ -6586,6 +6586,112 @@ fn a_ring_past_the_limit_of_a_group_is_unproven_for_every_reader() {
     // The rings have three objects, or four with the copy.
     let unproven = within_each("group", &[1, 2, 3, u32::MAX]);
     assert!(unproven[0] > unproven[3], "{unproven:?}");
+}
+
+/// Two builds, and the functions whose code names, or whose data one pointer
+/// further on is, data that the source of the second changes.
+type FloorCase = (&'static str, u32, &'static [&'static str]);
+
+const FLOOR_CASES: [FloorCase; 12] = [
+    ("data_floor_%.elf", 1, &[]),
+    ("data_floor_%.elf", 2, &["w_ring", "w_hold", "w_first"]),
+    ("data_floor_%.elf", 3, &["w_chain_3"]),
+    ("data_floor_%.elf", 4, &["w_mask", "w_to_mask"]),
+    ("data_floor_%.elf", 5, &["w_kept", "w_hold_kept"]),
+    // MSVC's image gives no object a size: a pointer into the middle of one
+    // names what lies there and no more.
+    ("data_floor_%.dll", 2, &["w_ring", "w_first"]),
+    ("data_floor_%.dll", 3, &["w_chain_3"]),
+    ("data_floor_%.dll", 4, &["w_mask", "w_to_mask"]),
+    ("data_floor_%.dll", 5, &["w_kept"]),
+    (
+        "data_cut_%.elf",
+        2,
+        &["u_own", "u_index", "u_behind", "u_ring"],
+    ),
+    (
+        "data_cut_%.elf",
+        3,
+        &["u_own", "u_index", "u_same", "u_ring"],
+    ),
+    ("data_graph_so_%.elf", 2, &[]),
+];
+
+#[test]
+fn a_change_in_a_ring_past_the_limit_of_a_group_is_found() {
+    // The ring has more entries than a group compares, so what leads to it is
+    // not proven the same; but both builds read all of it. w_deep returns a
+    // pointer to a pointer to the object that points to the changed entry.
+    let class = |limits: &str, edit: u32, name: &str| {
+        let new = format!("data_floor_{edit}.elf");
+        classes_within(limits, "data_floor_1.elf", &new, &[])[name]
+    };
+    assert_eq!(class("", 2, "w_deep"), "changed");
+    assert_eq!(class("", 1, "w_deep"), "same_code");
+    // Not where the comparison ends before it.
+    assert_eq!(class("graphs=1", 2, "w_deep"), "same_code");
+    // A ring within the limit is proven.
+    assert_eq!(class("", 2, "w_hold_kept"), "identical");
+    assert_eq!(class("group=17", 2, "w_hold_kept"), "same_code");
+}
+
+#[test]
+fn a_limit_only_ever_turns_the_same_into_unproven() {
+    // Each limit from its default down to nothing, by itself and all at once.
+    const VALUES: [u32; 6] = [64, 17, 5, 2, 1, 0];
+    let one = |limit: &str| VALUES.map(|value| format!("{limit}={value}"));
+    let mut shrinking: Vec<Vec<String>> = ["places", "group", "graph", "graphs"]
+        .iter()
+        .map(|limit| one(limit).to_vec())
+        .collect();
+    shrinking.push(
+        [4096, 640, 200, 64, 8, 0]
+            .map(|value| format!("bytes={value}"))
+            .to_vec(),
+    );
+    shrinking.push(
+        VALUES
+            .map(|value| format!("places={value},group={value},graph={value},graphs={value}"))
+            .to_vec(),
+    );
+    let check = |(path, edit, changed): FloorCase| {
+        let (old, new) = (path.replace('%', "1"), path.replace('%', &edit.to_string()));
+        for extra in [&[] as &[&str], &["--no-names"]] {
+            let whole = classes_within("", &old, &new, extra);
+            for limits in &shrinking {
+                let mut before = whole.clone();
+                for limit in limits {
+                    let within = classes_within(limit, &old, &new, extra);
+                    for name in changed {
+                        let class = within.get(*name).copied();
+                        assert!(
+                            class == Some("changed") || class.is_none() && !extra.is_empty(),
+                            "{limit} {new} {extra:?} {name}: {class:?}"
+                        );
+                    }
+                    for (name, class) in &within {
+                        // Without names a limit may leave a function without
+                        // its pair, or give it one; its row then says more.
+                        let Some(was) = before.get(name) else {
+                            assert!(!extra.is_empty(), "{limit} {new} {name}");
+                            continue;
+                        };
+                        assert!(
+                            class == was || *class == "same_code",
+                            "{limit} {new} {extra:?} {name}: {was} -> {class}"
+                        );
+                    }
+                    before = within;
+                }
+            }
+        }
+    };
+    let check = &check;
+    std::thread::scope(|scope| {
+        for case in FLOOR_CASES {
+            scope.spawn(move || check(case));
+        }
+    });
 }
 
 #[test]
@@ -6601,7 +6707,6 @@ fn a_change_read_in_data_a_limit_cuts_stays_a_change() {
     // object count as its own, and few rows are proven at all.
     for (path, sized) in [("data_cut_%.elf", true), ("data_cut_%.dll", false)] {
         let path = |edit: u32| path.replace('%', &edit.to_string());
-        let mut beside = 0;
         for places in 0..8 {
             let limits = format!("places={places}");
             let classes = |new: u32| classes_within(&limits, &path(1), &path(new), &[]);
@@ -6612,28 +6717,25 @@ fn a_change_read_in_data_a_limit_cuts_stays_a_change() {
                 assert_ne!(fourth[name], "changed", "{} {name}", said(4));
                 assert_ne!(third[name], "identical", "{} {name}", said(3));
             }
-            // The objects code names are read whatever the limit.
+            // The objects code names, and those their pointers lead to, are
+            // read whatever the limit.
             for name in &numbers[..2] {
                 assert_eq!(second[*name], "changed", "{} {name}", said(2));
             }
             for name in &numbers[2..] {
-                assert_ne!(second[*name], "identical", "{} {name}", said(2));
+                let class = second[*name];
+                assert!(
+                    class == "changed" || !sized && class == "same_code",
+                    "{} {name}: {class}",
+                    said(2)
+                );
             }
-            if !sized {
-                continue;
-            }
-            assert_ne!(second["u_same"], "changed", "{}", said(2));
-            let read = numbers.iter().all(|name| second[*name] == "changed");
-            beside += usize::from(read && own["u_same"] == "same_code");
-            if places == 7 {
-                assert!(read, "{} {second:?}", said(2));
-                for name in functions {
-                    assert_eq!(third[name], "changed", "{} {name}", said(3));
+            if sized {
+                assert_ne!(second["u_same"], "changed", "{}", said(2));
+                for name in functions.iter().filter(|name| **name != "u_behind") {
+                    assert_eq!(third[*name], "changed", "{} {name}", said(3));
                 }
             }
         }
-        // At some limit the objects before the far one were read, and it was
-        // not.
-        assert!(beside != 0 || !sized);
     }
 }

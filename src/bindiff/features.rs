@@ -91,7 +91,8 @@ pub(crate) struct Limits {
     pub pointed_bytes: u64,
     pub pointed_places: usize,
     /// Places that lead back to each other keyed as one graph: the pointers
-    /// between those of a larger group are unproven.
+    /// between those of a larger group are not in their keys, which say so
+    /// (`matcher::CUT`).
     pub group: usize,
     /// Places followed to compare the data of two rivals for one pair (see
     /// `matcher::same_graph`): a call to rivals that read more is unproven.
@@ -5116,6 +5117,8 @@ fn place_rows(
     let limits = Limits::get();
     let mut pointed = std::collections::HashSet::new();
     let mut cut = false;
+    // The objects the pointers of the objects code names lead into.
+    let mut near_objects = std::collections::HashSet::new();
     while !pointees.is_empty() && !cut {
         pointees.sort_unstable();
         pointees.dedup();
@@ -5136,9 +5139,18 @@ fn place_rows(
             if targets.binary_search(&key).is_ok() || pointed.contains(&key) {
                 continue;
             }
-            if pointed.len() >= limits.pointed_places || bytes_read.get() >= limits.pointed_bytes {
+            // What the pointers of the objects code names lead to, and the
+            // whole of the object where one points into it, is read whatever
+            // the limits: no difference in it may go unsaid.
+            if !far.get() && key.2 == INSIDE {
+                near_objects.extend(object_around(pointee).map(|object| object.0));
+            }
+            let near = !far.get() || near_objects.contains(&key.0);
+            let limit =
+                pointed.len() >= limits.pointed_places || bytes_read.get() >= limits.pointed_bytes;
+            if limit && !near {
                 cut = true;
-                break;
+                continue;
             }
             pointed.insert(key);
             rows.push((key, place(key, true, &mut pointees)));

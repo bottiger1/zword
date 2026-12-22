@@ -893,6 +893,10 @@ done
 for e in 1 2 3 4; do
   gcc $FN -DEDIT=$e -fno-toplevel-reorder -fPIC -shared -Wl,-Bsymbolic -o data_cut_$e.elf data_cut.c
 done
+for e in 1 2 3 4 5; do
+  gcc $FN -DEDIT=$e -fno-toplevel-reorder -fPIC -shared -Wl,-Bsymbolic -o data_floor_$e.elf data_floor.c
+done
 # By MSVC (cl 19.50), where cl is:
 #   cl /nologo /O2 /GS- /LD /TC /DEDIT=$e data_graph.c /Fe:data_graph_$e.dll /link /NOENTRY /NODEFAULTLIB
 #   cl /nologo /O2 /GS- /LD /TC /DEDIT=$e data_cut.c /Fe:data_cut_$e.dll /link /NOENTRY /NODEFAULTLIB
+#   cl /nologo /O2 /GS- /LD /TC /DEDIT=$e data_floor.c /Fe:data_floor_$e.dll /link /NOENTRY /NODEFAULTLIB
