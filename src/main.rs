@@ -4928,6 +4928,16 @@ struct DiffArgs {
     /// stays.
     #[arg(long, requires = "except_changed_in")]
     except_same_change: bool,
+    /// Leave out changed pairs whose only kind of change is runtime_binding:
+    /// the code and data are the same but for how names of the C++ runtime
+    /// (operator delete, __cxa_guard_acquire, the classes of type
+    /// information) are bound, which one build imports and the other links
+    /// in, or which one binds by name and the other directly. Only ELF
+    /// builds with symbols have such pairs: it takes proof that the
+    /// definition is the runtime's, not one of the program's own. The
+    /// counts say how many there are.
+    #[arg(long)]
+    except_runtime_binding: bool,
     /// Leave out rows whose name on either side is a line of this file
     /// (as --names-out writes; lines starting with # are notes). A name
     /// several functions of a build carry leaves none of them out; the
@@ -5004,6 +5014,7 @@ impl DiffArgs {
             also_changed_in: self.also_changed_in.clone(),
             except_changed_in: self.except_changed_in.clone(),
             except_same_change: self.except_same_change,
+            except_runtime_binding: self.except_runtime_binding,
             except_names,
             except_names_notes,
             names: self.names_out.is_some(),

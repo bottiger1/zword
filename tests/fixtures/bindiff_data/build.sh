@@ -900,3 +900,18 @@ done
 #   cl /nologo /O2 /GS- /LD /TC /DEDIT=$e data_graph.c /Fe:data_graph_$e.dll /link /NOENTRY /NODEFAULTLIB
 #   cl /nologo /O2 /GS- /LD /TC /DEDIT=$e data_cut.c /Fe:data_cut_$e.dll /link /NOENTRY /NODEFAULTLIB
 #   cl /nologo /O2 /GS- /LD /TC /DEDIT=$e data_floor.c /Fe:data_floor_$e.dll /link /NOENTRY /NODEFAULTLIB
+# runtime.cc, by g++ 13: with the C++ runtime imported (import), linked in
+# and exported, so that its names are bound by name (own), and linked in and
+# hidden, bound directly (hidden). _edit: with other constants; _replace: the
+# program has its own operator delete. _s: stripped. The program's own names
+# are hidden in all of them.
+S='-O2 -fPIC -shared -fvisibility=hidden'
+X='-nodefaultlibs -Wl,--start-group -l:libsupc++.a -l:libgcc_eh.a -l:libgcc.a -Wl,--end-group -lc'
+g++ $S -o runtime_import.so runtime.cc
+g++ $S -o runtime_import_edit.so -DEDIT runtime.cc
+g++ $S -o runtime_own.so runtime.cc $X
+g++ $S -o runtime_own_replace.so -DREPLACE runtime.cc $X
+g++ $S -Wl,--exclude-libs,ALL -o runtime_hidden.so runtime.cc $X
+g++ $S -Wl,--exclude-libs,ALL -o runtime_hidden_edit.so -DEDIT runtime.cc $X
+strip -o runtime_hidden_s.so runtime_hidden.so
+gzip -9nf runtime_*.so
