@@ -896,6 +896,72 @@ fn a_typed_call_shows_the_same_arguments_whatever_was_decompiled_before() {
     assert_eq!(shown[0], shown[1]);
 }
 
+/// `tests/fixtures/callee_exits` (see its README): functions with two
+/// parameters, declared with the first only. The second argument of a call
+/// goes only where the source of the callee shows that nothing takes it: not
+/// where it reaches code that is not in the image, by a jump or by a call,
+/// from the function itself or from one it jumps to.
+#[test]
+fn an_extra_argument_goes_only_where_no_unread_code_can_take_it() {
+    // Address of the function and its caller in the ELF and the PE, and
+    // whether something may take `b * 3`. What follows a trap is not read,
+    // so it stays there too.
+    let rows: [(&str, [(u64, u64); 2], bool); 15] = [
+        ("returns", [(0x1050, 0x1230), (0x1110, 0x1360)], false),
+        ("switches", [(0x1060, 0x1250), (0x1140, 0x13a0)], false),
+        ("traps", [(0x1100, 0x1270), (0x11d0, 0x13c0)], true),
+        ("jumps_read", [(0x1120, 0x1290), (0x10c0, 0x12e0)], false),
+        ("sets_other", [(0x1130, 0x12b0), (0x1120, 0x1380)], false),
+        ("jumps_import", [(0x1150, 0x12d0), (0x1090, 0x1280)], true),
+        ("jumps_pointer", [(0x1160, 0x12f0), (0x10b0, 0x12c0)], true),
+        ("jumps_slot", [(0x1170, 0x1310), (0x10e0, 0x1320)], true),
+        ("jumps_read_on", [(0x1180, 0x1330), (0x10d0, 0x1300)], true),
+        ("calls_import", [(0x1190, 0x1350), (0x1010, 0x1200)], true),
+        ("calls_pointer", [(0x11b0, 0x1370), (0x1050, 0x1240)], true),
+        ("calls_twice", [(0x11d0, 0x1390), (0x1070, 0x1260)], true),
+        ("reads_after", [(0x11f0, 0x13b0), (0x10f0, 0x1340)], true),
+        ("jumps_known", [(0x1200, 0x13d0), (0x10a0, 0x12a0)], false),
+        ("calls_known", [(0x1210, 0x13f0), (0x1030, 0x1220)], false),
+    ];
+    let mut wrong = Vec::new();
+    for (image, (file, base)) in [("exits.so", 0), ("exits.dll", 0x1_8000_0000u64)]
+        .into_iter()
+        .enumerate()
+    {
+        let scratch = fixtures::Scratch::new(&format!("types-callee-exits-{image}"));
+        let path = fixture(&format!("../callee_exits/{file}"), &scratch.0.join("in"));
+        let path = path.to_str().unwrap();
+        let store = scratch.0.join("store");
+        for (name, addresses, _) in &rows {
+            let applied = run(
+                &store,
+                &[
+                    "types-apply",
+                    path,
+                    "--address",
+                    &format!("{:#x}", base + addresses[image].0),
+                    "--signature",
+                    &format!("long long {name}(long long a)"),
+                ],
+            );
+            assert_eq!(applied["status"], "applied", "{applied}");
+        }
+        for (name, addresses, taken) in &rows {
+            let caller = format!("{:#x}", base + addresses[image].1);
+            let shown = text(&store, path, &caller, &[]);
+            let call = shown
+                .lines()
+                .find(|line| line.contains(&format!("{name}(")) && !line.contains("to_"))
+                .unwrap_or_else(|| panic!("no call of {name}: {shown}"));
+            assert!(call.contains(" + 1"), "{shown}");
+            if call.contains(" * 3") != *taken {
+                wrong.push(format!("{file} {call}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// The types a signature gives other functions travel through a finished
 /// sweep only: without one, each function's text is the same in whatever
 /// order the functions are decompiled, and the answer says that no other

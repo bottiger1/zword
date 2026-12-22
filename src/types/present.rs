@@ -283,6 +283,10 @@ pub struct Applied {
     prototype: (bool, bool),
 }
 
+/// A callee, the positions of the extra arguments, and whether all of its
+/// code is read.
+type ReadKey = (u64, std::ops::Range<usize>, bool);
+
 struct Context<'a> {
     set: &'a AnnotationSet,
     abi: Abi,
@@ -306,8 +310,9 @@ struct Context<'a> {
     clones: HashSet<u64>,
     /// What says how many parameters a callee takes in its own code.
     neighbours: Option<&'a dyn flow::World>,
-    /// The parameters each callee's code reads, as asked.
-    callee_reads: std::cell::RefCell<HashMap<(u64, bool), Option<flow::ParametersRead>>>,
+    /// The parameters each callee's code reads, as asked
+    /// ([`Context::callee_reads`]).
+    callee_reads: std::cell::RefCell<HashMap<ReadKey, Option<flow::ParametersRead>>>,
     /// The callees an argument or result enumerator was named from whose
     /// prototype a PDB gives (one name per address, folds not seen).
     unseen_folds: std::cell::RefCell<BTreeSet<u64>>,
@@ -4214,16 +4219,25 @@ impl Context<'_> {
         }
     }
 
-    /// The parameters the code of `callee` reads, all of it with `all`.
-    fn callee_reads(&self, callee: u64, all: bool) -> Option<flow::ParametersRead> {
+    /// The parameters the code of `callee` reads, all of it with `all`, and
+    /// whether it takes none of the arguments at positions `extra`.
+    fn callee_reads(
+        &self,
+        callee: u64,
+        extra: std::ops::Range<usize>,
+        all: bool,
+    ) -> Option<flow::ParametersRead> {
         if callee == self.entry {
             return None;
         }
         *self
             .callee_reads
             .borrow_mut()
-            .entry((callee, all))
-            .or_insert_with(|| self.neighbours?.parameters_read(callee, self.abi.name, all))
+            .entry((callee, extra.clone(), all))
+            .or_insert_with(|| {
+                self.neighbours?
+                    .parameters_read(callee, self.abi.name, extra, all)
+            })
     }
 
     /// What the prototype of `callee` (the definition a direct call or a
@@ -4272,7 +4286,13 @@ impl Context<'_> {
             return;
         }
         let parameters = signature.params.len();
-        let mut reads = self.callee_reads(callee, false);
+        let passed = if removed.len() == kept_removed {
+            parameters
+        } else {
+            call_arguments(text, after).map_or(usize::MAX, |spans| spans.len())
+        };
+        let extra = parameters..passed;
+        let mut reads = self.callee_reads(callee, extra.clone(), false);
         let fits = |reads: &flow::ParametersRead| reads.count <= parameters;
         let applies = if removed.len() == kept_removed {
             reads.is_none_or(|reads| fits(&reads))
@@ -4280,7 +4300,7 @@ impl Context<'_> {
             // An argument goes only where the callee's own code, all of it,
             // shows that it does not read it.
             if reads.is_none_or(|reads| fits(&reads) && !reads.whole) {
-                reads = self.callee_reads(callee, true);
+                reads = self.callee_reads(callee, extra, true);
             }
             reads.is_some_and(|reads| fits(&reads) && reads.whole)
         };
@@ -4371,9 +4391,12 @@ impl Context<'_> {
         let close = spans.last().map_or(after + 1, |&(_, to)| to);
         if spans.len() > params.len() && !signature.variadic {
             let extra = &spans[params.len()..];
-            if !extra
-                .iter()
-                .all(|&(from, to)| pure_argument(&text[from..to]))
+            // Unread code is not asked about an XMM register
+            // (`flow::World::parameters_read`).
+            if extra.iter().any(floats)
+                || !extra
+                    .iter()
+                    .all(|&(from, to)| pure_argument(&text[from..to]))
             {
                 return;
             }
@@ -11933,6 +11956,7 @@ mod tests {
             &self,
             entry: u64,
             _abi: &str,
+            _extra: std::ops::Range<usize>,
             _all: bool,
         ) -> Option<flow::ParametersRead> {
             self.0.get(&entry).copied()
@@ -13029,6 +13053,7 @@ mod tests {
             &self,
             entry: u64,
             _abi: &str,
+            _extra: std::ops::Range<usize>,
             _all: bool,
         ) -> Option<flow::ParametersRead> {
             let text = self.text(entry)?;
