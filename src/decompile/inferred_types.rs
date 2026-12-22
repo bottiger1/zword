@@ -59,8 +59,10 @@ pub enum Decl {
     /// `bool`, for a value that is only ever 0 or 1.
     Bool,
     /// `uintN_t *`: a pointer every access through which reads or writes N
-    /// bits.
-    Pointer(u16),
+    /// bits. The second number is its group: the variables, parameters and
+    /// slots of one group point to elements of one type
+    /// ([`Inferred::pointer_group`]).
+    Pointer(u16, u16),
     /// `int32_t`: a 32-bit value read as a signed number.
     Int32,
     /// `int64_t`: a 64-bit value read as a signed number (the cast-types
@@ -79,7 +81,7 @@ impl Decl {
         match self {
             Decl::Uint(bits) => format!("uint{bits}_t"),
             Decl::Bool => "bool".to_owned(),
-            Decl::Pointer(bits) => format!("uint{bits}_t *"),
+            Decl::Pointer(bits, _) => format!("uint{bits}_t *"),
             Decl::Int32 => "int32_t".to_owned(),
             Decl::Int64 => "int64_t".to_owned(),
             // Spelled by `Inferred::spelling`, which knows the name.
@@ -93,7 +95,7 @@ impl Decl {
         match self {
             Decl::Uint(_) => "every read takes only these low bits",
             Decl::Bool => "every value given is 0 or 1",
-            Decl::Pointer(_) => "every access through it is of this width",
+            Decl::Pointer(..) => "every access through it is of this width",
             Decl::Int32 | Decl::Int64 => "its reads are signed comparisons and sign extensions",
             Decl::Struct(_) => "every access is a field at a constant offset",
             Decl::String => "every value given is a string and every read a pointer",
@@ -111,6 +113,9 @@ pub enum Step {
     /// A pointer plus an index scaled by exactly the size of its elements
     /// (the array-types layer): the value is the index, `p[i]`, `p + i`.
     Index(ValueId),
+    /// The same scaled by this many elements, and as many more: a component
+    /// of a row of floats, `p[i * 3 + 1]`.
+    Row(ValueId, u64, i64),
 }
 
 /// What the layer infers for one function's tree.
@@ -124,8 +129,14 @@ pub struct Inferred {
     /// the pointer it steps from, and the step.
     pub steps: HashMap<ValueId, (ValueId, Step)>,
     /// Loads of the value of a typed pointer variable, with the width of
-    /// the pointer's elements (`*(uintN_t **)address`).
-    pub pointer_loads: HashMap<ValueId, u16>,
+    /// the pointer's elements and its group (`*(uintN_t **)address`).
+    pub pointer_loads: HashMap<ValueId, (u16, u16)>,
+    /// The groups of typed pointers a slot or global joins: each group's
+    /// parent in a forest ([`Self::pointer_group`]).
+    group_parent: Vec<u16>,
+    /// The groups with an access past the pointer itself: the first element
+    /// is one of several (`p[0]`).
+    stepped: std::collections::HashSet<u16>,
     /// The frame slots and globals the text names (`local_28`, `g_6b094`).
     pub named: Vec<Named>,
     /// The address values of their accesses, with the slot.
@@ -159,6 +170,9 @@ pub struct Inferred {
     /// named global only ever so loaded, which is declared that pointer
     /// (`extern uint16_t *g_6b094;`) and printed by its name.
     pub named_pointers: std::collections::HashSet<ValueId>,
+    /// The width and group of the typed pointers those globals and the slots
+    /// of `named_decls` hold, by slot.
+    pub named_groups: HashMap<usize, (u16, u16)>,
     /// The array-types layer: arrays at fixed addresses no symbol names,
     /// each with the width of its elements (`extern uint64_t g_78bda0[];`).
     pub global_arrays: Vec<(u64, u16)>,
@@ -200,6 +214,37 @@ impl Inferred {
         }
         let &index = self.named_at.get(&address)?;
         Some((index, self.named.get(index)?))
+    }
+
+    /// The group that stands for `group` and every group a slot or global
+    /// joins it with. Its pointers are declared alike.
+    pub fn pointer_group(&self, mut group: u16) -> u16 {
+        while let Some(&parent) = self.group_parent.get(usize::from(group))
+            && parent != group
+        {
+            group = parent;
+        }
+        group
+    }
+
+    /// Whether the text reads or writes several elements of `group`.
+    pub fn several(&self, group: u16) -> bool {
+        self.stepped.contains(&group)
+    }
+
+    /// Declare the pointers of these groups alike.
+    fn join_groups(&mut self, groups: &[u16]) {
+        let Some((&first, rest)) = groups.split_first() else {
+            return;
+        };
+        for &group in rest {
+            let (a, b) = (self.pointer_group(first), self.pointer_group(group));
+            if a != b
+                && let Some(parent) = self.group_parent.get_mut(usize::from(a.max(b)))
+            {
+                *parent = a.min(b);
+            }
+        }
     }
 
     /// The pointer step `id` is, if any.
@@ -267,6 +312,11 @@ struct Evidence {
     casts: usize,
     /// A use or assignment the text could not print typed.
     refused: bool,
+    /// An access moves a number an SSE operation takes or gives.
+    lane: bool,
+    /// Casts that count only where the group is no array of lanes: steps by
+    /// rows, integer arithmetic then, and reads the text does not print.
+    lane_free: usize,
 }
 
 /// Infer the declarations of `tree`. `typed(var)` says whether a library
@@ -413,11 +463,11 @@ pub fn infer(
         }
         nodes.retain(|(owner, _)| !typed.iter().any(|(typed, _)| typed == owner));
     }
-    for (owner, bits) in pass.pointers(calls, &nodes, &mut inferred) {
+    for (owner, bits, group) in pass.pointers(calls, &nodes, &mut inferred) {
         match owner {
-            Owner::Var(var) => vars[var as usize] = Some(Decl::Pointer(bits)),
+            Owner::Var(var) => vars[var as usize] = Some(Decl::Pointer(bits, group)),
             Owner::Param(register) => {
-                inferred.params.insert(register, Decl::Pointer(bits));
+                inferred.params.insert(register, Decl::Pointer(bits, group));
             }
         }
     }
@@ -459,6 +509,10 @@ fn find(parent: &mut [usize], mut x: usize) -> usize {
     }
     x
 }
+
+/// What reads a global as a pointer: the element width (0 once a store or a
+/// second width rules it out), the loads of its value and the group of each.
+type GlobalLoads = (Option<u16>, Vec<ValueId>, Vec<u16>);
 
 impl Pass<'_> {
     fn index(&mut self, calls: &CallTable) {
@@ -552,6 +606,13 @@ impl Pass<'_> {
             push(&mut self.users, sel, User::Whole(u32::MAX));
             push(&mut self.printed, sel, User::Whole(u32::MAX));
         }
+    }
+
+    /// Whether the text shows this read of `id`.
+    fn prints(&self, id: ValueId, user: User) -> bool {
+        self.printed
+            .get(&id)
+            .is_some_and(|users| users.contains(&user))
     }
 
     fn users(&self, id: ValueId) -> &[User] {
@@ -828,7 +889,7 @@ impl Pass<'_> {
     /// `*(uintN_t **)` they would need otherwise. A global any store
     /// writes, or loaded as pointers of two widths, is left as it is.
     fn pointer_globals(&self, inferred: &mut Inferred) {
-        let mut loads: HashMap<usize, (Option<u16>, Vec<ValueId>)> = HashMap::new();
+        let mut loads: HashMap<usize, GlobalLoads> = HashMap::new();
         for (index, value) in self.function.values.iter().enumerate() {
             let id = index as ValueId;
             let (address, load) = match value.op {
@@ -839,11 +900,12 @@ impl Pass<'_> {
             let Some(&slot) = inferred.named_at.get(&address) else {
                 continue;
             };
-            let entry = loads.entry(slot).or_insert((None, Vec::new()));
+            let entry = loads.entry(slot).or_insert((None, Vec::new(), Vec::new()));
             match inferred.pointer_loads.get(&id) {
-                Some(&width) if load && entry.0.is_none_or(|known| known == width) => {
+                Some(&(width, group)) if load && entry.0.is_none_or(|known| known == width) => {
                     entry.0 = Some(width);
                     entry.1.push(id);
+                    entry.2.push(group);
                 }
                 // A store, a plain load or another width: refused.
                 _ => entry.0 = Some(0),
@@ -851,7 +913,7 @@ impl Pass<'_> {
         }
         let mut slots: Vec<_> = loads.into_iter().collect();
         slots.sort_unstable_by_key(|(slot, _)| *slot);
-        for (slot, (width, ids)) in slots {
+        for (slot, (width, ids, groups)) in slots {
             let Some(width @ (8 | 16 | 32 | 64)) = width else {
                 continue;
             };
@@ -870,6 +932,8 @@ impl Pass<'_> {
                 .named_types
                 .insert(slot, format!("uint{width}_t *"));
             inferred.named_pointers.extend(ids);
+            inferred.join_groups(&groups);
+            inferred.named_groups.insert(slot, (width, groups[0]));
         }
     }
 
@@ -1005,6 +1069,13 @@ impl Pass<'_> {
     /// the index and the scale. The scaled value has no variable and one
     /// printed reader, so printing `p[i]` leaves nothing of it out.
     fn scaled_index(&self, value: ValueId) -> Option<(ValueId, u64)> {
+        self.scaled_row(value)
+            .filter(|(_, bytes)| matches!(bytes, 2 | 4 | 8))
+    }
+
+    /// The same for an index scaled by any number of bytes: the rows of a
+    /// matrix.
+    fn scaled_row(&self, value: ValueId) -> Option<(ValueId, u64)> {
         if !self.arrays || self.tree.var(value).is_some() {
             return None;
         }
@@ -1020,13 +1091,13 @@ impl Pass<'_> {
             },
             Op::Bin(BinaryOp::ShiftLeft | BinaryOp::X86ShiftLeft, a, b) => {
                 match (self.constant(a), self.constant(b)) {
-                    (None, Some(k @ 1..=3)) => (a, 1i64 << k),
+                    (None, Some(k @ 1..=12)) => (a, 1i64 << k),
                     _ => return None,
                 }
             }
             _ => return None,
         };
-        if !matches!(bytes, 2 | 4 | 8) || self.function.value(index).bits != 64 {
+        if !(2..=0x10000).contains(&bytes) || self.function.value(index).bits != 64 {
             return None;
         }
         match self.printed.get(&value).map(Vec::as_slice) {
@@ -1586,10 +1657,67 @@ impl Pass<'_> {
         bottom
     }
 
+    /// The widths of the accesses at the step `address`, every reader of
+    /// which is one.
+    fn accesses_at(&self, address: ValueId) -> Option<Vec<u16>> {
+        let users = self.users(address);
+        let widths: Option<Vec<u16>> = users
+            .iter()
+            .map(|user| match user {
+                User::Value(access) => self.access_width(*access, address),
+                _ => None,
+            })
+            .collect();
+        widths.filter(|widths| !widths.is_empty())
+    }
+
     /// Whether `reader` passes `value` to a call, other than as the target.
     fn passes(&self, reader: ValueId, value: ValueId) -> bool {
         matches!(&self.function.value(reader).op, Op::Call(site)
             if !matches!(site.target, Target::Indirect { value: target } if target == value))
+    }
+
+    /// Whether the load or store `access` moves a number of its width that
+    /// an SSE operation takes or gives.
+    fn moves_lane(&self, access: ValueId) -> bool {
+        let function = self.function;
+        match function.value(access).op {
+            Op::Store { v, .. } => {
+                super::emit_text::lane_given(function, v) == Some(function.value(v).bits)
+            }
+            Op::Load { .. } => {
+                let bits = function.value(access).bits;
+                self.users(access).iter().any(|user| match user {
+                    User::Value(reader) => {
+                        super::emit_text::lane_taken(function, *reader) == Some(bits)
+                    }
+                    _ => false,
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// The step `pointer + index * k + c` that `reader` adds in place to
+    /// the step `first` of `pointer`, itself in place.
+    fn row_step(
+        &self,
+        first: Stepped,
+        reader: ValueId,
+        step: ValueId,
+        node_of: &HashMap<ValueId, usize>,
+    ) -> Option<Stepped> {
+        if self.tree.var(reader).is_some() || node_of.contains_key(&reader) {
+            return None;
+        }
+        match (first, self.step_of(reader, step, node_of)?) {
+            (Stepped::Integer(index), Stepped::Bytes(bytes))
+            | (Stepped::Bytes(bytes), Stepped::Integer(index)) => {
+                self.scaled_row(index)?;
+                Some(Stepped::Row(index, bytes))
+            }
+            _ => None,
+        }
     }
 
     /// The variables and parameters printed as typed pointers, with the
@@ -1613,7 +1741,7 @@ impl Pass<'_> {
         calls: &CallTable,
         nodes: &[(Owner, Vec<ValueId>)],
         inferred: &mut Inferred,
-    ) -> Vec<(Owner, u16)> {
+    ) -> Vec<(Owner, u16, u16)> {
         let _ = calls;
         let function = self.function;
         let mut node_of: HashMap<ValueId, usize> = HashMap::new();
@@ -1627,6 +1755,8 @@ impl Pass<'_> {
         let mut links: Vec<(usize, usize, Stepped)> = Vec::new();
         // Steps printed in place: the step, its pointer, the node, how far.
         let mut inline: Vec<(ValueId, ValueId, usize, Stepped, Vec<u16>)> = Vec::new();
+        // The same past a step by rows, `p + i * 12 + 4`.
+        let mut rows: Vec<(ValueId, ValueId, usize, Stepped, Vec<u16>)> = Vec::new();
         let mut loads: Vec<(ValueId, usize)> = Vec::new();
         for (index, (owner, values)) in nodes.iter().enumerate() {
             let mut ev = Evidence::default();
@@ -1671,6 +1801,12 @@ impl Pass<'_> {
                 for &user in self.users(member) {
                     let reader = match user {
                         User::Argument => continue,
+                        // State a caller could observe, which the text
+                        // does not print: free for a pointer to lanes.
+                        User::Whole(_) if !self.prints(member, user) => {
+                            ev.lane_free += 1;
+                            continue;
+                        }
                         User::Whole(_) => {
                             ev.casts += 1;
                             continue;
@@ -1679,6 +1815,7 @@ impl Pass<'_> {
                     };
                     if let Some(width) = self.access_width(reader, member) {
                         ev.accesses.push((width, Stepped::Bytes(0)));
+                        ev.lane |= self.moves_lane(reader);
                         continue;
                     }
                     match &function.value(reader).op {
@@ -1724,6 +1861,19 @@ impl Pass<'_> {
                                     User::Value(access) => {
                                         if let Some(width) = self.access_width(access, reader) {
                                             widths.push(width);
+                                            ev.lane |= self.moves_lane(access);
+                                        } else if let Some((stepped, widths)) = self
+                                            .row_step(stepped, access, reader, &node_of)
+                                            .and_then(|stepped| {
+                                                Some((stepped, self.accesses_at(access)?))
+                                            })
+                                        {
+                                            ev.lane_free += 1;
+                                            ev.lane |= self
+                                                .users(access)
+                                                .iter()
+                                                .any(|user| matches!(user, User::Value(user) if self.moves_lane(*user)));
+                                            rows.push((access, member, index, stepped, widths));
                                         } else if !self.passes(access, reader) {
                                             ev.casts += 1;
                                         }
@@ -1754,6 +1904,44 @@ impl Pass<'_> {
             group.steps.extend(ev.steps.iter().cloned());
             group.casts += ev.casts;
             group.refused |= ev.refused;
+            group.lane |= ev.lane;
+            group.lane_free += ev.lane_free;
+        }
+        // Arrays of lanes: every access of a group moves one width, and some
+        // of them a number.
+        let mut lanes: HashMap<usize, u16> = HashMap::new();
+        {
+            let mut widths: HashMap<usize, Vec<u16>> = HashMap::new();
+            for (index, ev) in evidence.iter().enumerate() {
+                let all = widths.entry(find(&mut parent, index)).or_default();
+                all.extend(ev.accesses.iter().map(|&(width, _)| width));
+                all.extend(ev.steps.iter().flat_map(|(_, widths)| widths));
+            }
+            for (_, _, node, _, own) in &rows {
+                let all = widths.entry(find(&mut parent, *node)).or_default();
+                all.extend(own);
+            }
+            for (root, widths) in widths {
+                if let Some(&width @ (32 | 64)) = widths.first()
+                    && widths.iter().all(|&other| other == width)
+                    && groups.get(&root).is_some_and(|group| group.lane)
+                {
+                    lanes.insert(root, width);
+                }
+            }
+        }
+        for (_, _, node, stepped, widths) in &rows {
+            let root = find(&mut parent, *node);
+            if lanes.contains_key(&root)
+                && let Some(group) = groups.get_mut(&root)
+            {
+                group.steps.push((*stepped, widths.clone()));
+            }
+        }
+        for (root, group) in &mut groups {
+            if !lanes.contains_key(root) {
+                group.casts += group.lane_free;
+            }
         }
         let mut group_links: HashMap<usize, Vec<Stepped>> = HashMap::new();
         for &(a, _, stepped) in &links {
@@ -1761,13 +1949,25 @@ impl Pass<'_> {
             group_links.entry(root).or_default().push(stepped);
         }
         // Whether a step is a whole number of elements of `width` bits.
-        let whole = |stepped: Stepped, width: u16| match stepped {
+        // of an array of lanes also a step by rows.
+        let whole = |stepped: Stepped, width: u16, lanes: Option<u16>| match stepped {
             Stepped::Bytes(bytes) => bytes % i64::from(width / 8) == 0,
             Stepped::Integer(value) => {
                 width == 8
                     || self
                         .scaled_index(value)
                         .is_some_and(|(_, bytes)| bytes == u64::from(width / 8))
+                    || lanes == Some(width)
+                        && self
+                            .scaled_row(value)
+                            .is_some_and(|(_, bytes)| bytes % u64::from(width / 8) == 0)
+            }
+            Stepped::Row(value, plus) => {
+                lanes == Some(width)
+                    && plus % i64::from(width / 8) == 0
+                    && self
+                        .scaled_row(value)
+                        .is_some_and(|(_, bytes)| bytes % u64::from(width / 8) == 0)
             }
         };
         let mut width_of: HashMap<usize, u16> = HashMap::new();
@@ -1775,11 +1975,12 @@ impl Pass<'_> {
             if group.refused {
                 continue;
             }
+            let lane = lanes.get(&root).copied();
             let mut best: Option<(i64, u16)> = None;
             for width in [8u16, 16, 32, 64] {
                 if group_links
                     .get(&root)
-                    .is_some_and(|steps| steps.iter().any(|&step| !whole(step, width)))
+                    .is_some_and(|steps| steps.iter().any(|&step| !whole(step, width, lane)))
                 {
                     continue;
                 }
@@ -1799,7 +2000,7 @@ impl Pass<'_> {
                 // which costs a cast at each access
                 // (`*(uint64_t*)((uint64_t)p + 3)`).
                 for (stepped, widths) in &group.steps {
-                    if whole(*stepped, width) {
+                    if whole(*stepped, width, lane) {
                         saved += widths.iter().filter(|&&access| access == width).count() as i64;
                     } else {
                         saved -= (widths.len() as i64).max(1);
@@ -1823,12 +2024,25 @@ impl Pass<'_> {
                 Some((index, bytes)) if width > 8 && bytes == u64::from(width / 8) => {
                     Step::Index(index)
                 }
-                _ => Step::Bytes(value),
+                _ => match self.scaled_row(value).filter(|_| width > 8) {
+                    Some((index, bytes)) => Step::Row(index, bytes / u64::from(width / 8), 0),
+                    None => Step::Bytes(value),
+                },
+            },
+            Stepped::Row(value, plus) => match self.scaled_row(value) {
+                Some((index, bytes)) => {
+                    let size = i64::from(width / 8);
+                    Step::Row(index, bytes / size as u64, plus / size)
+                }
+                None => Step::Bytes(value),
             },
         };
-        for (value, pointer, node, stepped, _) in &inline {
+        let lane_by_node: Vec<Option<u16>> = (0..nodes.len())
+            .map(|index| lanes.get(&find(&mut parent, index)).copied())
+            .collect();
+        for (value, pointer, node, stepped, _) in inline.iter().chain(&rows) {
             if let Some(width) = width_by_node[*node]
-                && whole(*stepped, width)
+                && whole(*stepped, width, lane_by_node[*node])
             {
                 inferred
                     .steps
@@ -1848,7 +2062,7 @@ impl Pass<'_> {
                             .is_some_and(|&from| width_by_node[from] == Some(width))
                     })
                     && let Some(stepped) = self.step_of(member, pointer, &node_of)
-                    && whole(stepped, width)
+                    && whole(stepped, width, lane_by_node[index])
                 {
                     inferred
                         .steps
@@ -1856,15 +2070,48 @@ impl Pass<'_> {
                 }
             }
         }
+        // Number the typed groups in the order of their first node.
+        let mut roots: Vec<usize> = Vec::new();
+        let mut group_by_node: Vec<Option<u16>> = vec![None; nodes.len()];
+        for (index, group) in group_by_node.iter_mut().enumerate() {
+            if width_by_node[index].is_none() {
+                continue;
+            }
+            let root = find(&mut parent, index);
+            let position = roots.iter().position(|&known| known == root);
+            let position = position.unwrap_or_else(|| {
+                roots.push(root);
+                roots.len() - 1
+            });
+            // Past the last number the groups share one, and are declared
+            // alike.
+            *group = Some(
+                u16::try_from(position)
+                    .unwrap_or(u16::MAX - 1)
+                    .min(u16::MAX - 1),
+            );
+        }
+        inferred.group_parent = (0..roots.len().min(usize::from(u16::MAX)))
+            .map(|group| group as u16)
+            .collect();
+        for (_, _, node, _, widths) in inline.iter().chain(&rows) {
+            if let (Some(width), Some(group)) = (width_by_node[*node], group_by_node[*node])
+                && widths.contains(&width)
+            {
+                inferred.stepped.insert(group);
+            }
+        }
         for &(load, node) in &loads {
-            if let Some(width) = width_by_node[node] {
-                inferred.pointer_loads.insert(load, width);
+            if let (Some(width), Some(group)) = (width_by_node[node], group_by_node[node]) {
+                inferred.pointer_loads.insert(load, (width, group));
             }
         }
         nodes
             .iter()
             .enumerate()
-            .filter_map(|(index, (owner, _))| width_by_node[index].map(|width| (*owner, width)))
+            .filter_map(|(index, (owner, _))| {
+                Some((*owner, width_by_node[index]?, group_by_node[index]?))
+            })
             .collect()
     }
 }
@@ -1876,6 +2123,8 @@ enum Stepped {
     Bytes(i64),
     /// An integer value added.
     Integer(ValueId),
+    /// A scaled index added ([`Pass::scaled_row`]), and these bytes.
+    Row(ValueId, i64),
 }
 
 /// The selectors of every switch of the tree.

@@ -309,7 +309,7 @@ fn local_struct_pointer(spelling: &str) -> bool {
 pub(crate) enum Declared {
     /// `uint64_t p`: `p + N` is byte arithmetic.
     Integer(String),
-    /// `uintN_t *p`: `p + k` and `p[k]` step by the element.
+    /// `uintN_t *p`, `float *p`: `p + k` and `p[k]` step by the element.
     Pointer { element: String, bytes: u64 },
     /// `struct s_<entry>_<n> *p`.
     Struct(String),
@@ -329,8 +329,8 @@ impl Declared {
         let bytes = match element {
             "uint8_t" | "int8_t" => 1,
             "uint16_t" | "int16_t" => 2,
-            "uint32_t" | "int32_t" => 4,
-            "uint64_t" | "int64_t" => 8,
+            "uint32_t" | "int32_t" | "float" => 4,
+            "uint64_t" | "int64_t" | "double" => 8,
             _ => return None,
         };
         Some(Declared::Pointer {

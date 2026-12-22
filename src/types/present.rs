@@ -10200,6 +10200,23 @@ mod tests {
             ]),
             ["    v1 = (uint16_t)c->in.b[1] + ((uint16_t *)c)[-1];", "}"]
         );
+        // `float *`: an integer member there is read as the float the
+        // instruction reads, never converted.
+        assert_eq!(
+            shown(&[
+                "uint64_t sub_1000(float *rdi, uint64_t rsi) {",
+                "    v1 = rdi[1] * rdi[-3];",
+                "    rdi[1] = 2.0f;",
+                "    float *v2 = rdi + rsi;",
+                "}",
+            ]),
+            [
+                "    v1 = ((float *)c)[1] * ((float *)c)[-3];",
+                "    ((float *)c)[1] = 2.0f;",
+                "    float *v2 = (float *)c + rsi;",
+                "}",
+            ]
+        );
     }
 
     /// An integer parameter the prototype declares with another
