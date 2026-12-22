@@ -966,3 +966,61 @@ fn the_return_types_layer_is_bit_36_over_array_types() {
         crate::decompile::callees::source_digest_for_profile(before.id)
     );
 }
+
+/// The upper lanes of the vector in XMM0 are read where a lane that came
+/// from one of them reaches a store, a scalar operation or an instruction
+/// whose lanes are not followed; not where a scalar is masked, spread or
+/// widened with an instruction that works on the whole register.
+#[test]
+fn a_vector_is_read_where_one_of_its_upper_lanes_arrives() {
+    let read = |after: &[&[u8]], lane_bits: u16| {
+        let mut bytes = after.concat();
+        bytes.push(0xc3);
+        CallerIndex::scan(code(0x1000, &bytes, &[]), &[], None, 0)
+            .xmm0_vector_read(0x1000 + CALLEE, lane_bits)
+    };
+    // xorps xmm0, [rip]; andps xmm0, [rip]
+    let negate: &[u8] = &[0x0f, 0x57, 0x05, 0, 0, 0, 0];
+    let magnitude: &[u8] = &[0x0f, 0x54, 0x05, 0, 0, 0, 0];
+    // movss, movsd, movq, movups [rcx], xmm0
+    let store_float: &[u8] = &[0xf3, 0x0f, 0x11, 0x01];
+    let store_double: &[u8] = &[0xf2, 0x0f, 0x11, 0x01];
+    let store_eight: &[u8] = &[0x66, 0x0f, 0xd6, 0x01];
+    let store_vector: &[u8] = &[0x0f, 0x11, 0x01];
+    assert!(!read(&[negate, store_float], 32));
+    assert!(!read(&[magnitude, store_double], 64));
+    assert!(read(&[negate, store_vector], 32));
+    assert!(read(&[negate, store_vector], 64));
+    // The second lane is part of a double.
+    assert!(read(&[store_double], 32));
+    assert!(read(&[store_eight], 32));
+    assert!(!read(&[store_eight], 64));
+    // movaps xmm1, xmm0; shufps xmm1, xmm1, imm; movups or movss [rcx], xmm1
+    let copy: &[u8] = &[0x0f, 0x28, 0xc8];
+    let spread: &[u8] = &[0x0f, 0xc6, 0xc9, 0x00];
+    let second: &[u8] = &[0x0f, 0xc6, 0xc9, 0x55];
+    assert!(!read(&[copy, spread, &[0x0f, 0x11, 0x09]], 32));
+    assert!(read(&[copy, second, &[0xf3, 0x0f, 0x11, 0x09]], 32));
+    // The second lane that is not read again says nothing.
+    assert!(!read(&[copy, second], 32));
+    // [unpcklps xmm0, xmm0;] cvtps2pd xmm0, xmm0; movsd: a float widened.
+    let widen: &[u8] = &[0x0f, 0x5a, 0xc0];
+    assert!(!read(&[widen, store_double], 32));
+    assert!(!read(&[&[0x0f, 0x14, 0xc0], widen, store_vector], 32));
+    assert!(read(&[widen, store_vector], 32));
+    // movhlps xmm1, xmm0; movshdup xmm1, xmm0: upper lanes moved down by
+    // instructions that are not followed.
+    assert!(read(&[&[0x0f, 0x12, 0xc8]], 32));
+    assert!(read(&[&[0xf3, 0x0f, 0x16, 0xc8]], 32));
+    // mulss xmm0, xmm0; cvtsi2ss xmm1, eax; mulss xmm1, xmm0
+    assert!(!read(
+        &[
+            &[0xf3, 0x0f, 0x59, 0xc0],
+            &[0xf3, 0x0f, 0x2a, 0xc8],
+            &[0xf3, 0x0f, 0x59, 0xc8]
+        ],
+        32
+    ));
+    // haddps xmm0, xmm0: the sum of two lanes.
+    assert!(read(&[&[0xf2, 0x0f, 0x7c, 0xc0], store_float], 32));
+}

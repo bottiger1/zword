@@ -4642,6 +4642,46 @@ fn a_protected_call_beside_values_only_its_handler_reads_is_decompiled() {
     }
 }
 
+/// A call whose callers read the scalar it leaves in XMM0, with
+/// instructions that work on the whole register too, is assigned to it. One
+/// caller that stores the upper lanes keeps every caller's register read.
+#[test]
+fn a_scalar_a_function_returns_is_the_value_of_its_calls() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/float_points/results.dll"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-float-results", &bytes);
+    let rows = sweep_export(&cold, "store", "rows.tsv", true);
+    let cases: [(&str, &[&str]); 5] = [
+        // negated
+        ("0x180001020", &["float v1 = half(rdx)", "rcx[1] = -v1;"]),
+        // negatedd
+        ("0x180001050", &["double v1 = third(rdx)", "rcx[1] = -v1;"]),
+        // widened
+        (
+            "0x180001130",
+            &["float v1 = half(rdx)", "rcx[1] = (double)v1 * rcx[2];"],
+        ),
+        // whole
+        ("0x180001110", &["v2 = __result_xmm0();"]),
+        // other
+        (
+            "0x180001080",
+            &["_mm_cvtss_f32((__m128)__result_xmm0());", "rcx[1] = -v2;"],
+        ),
+    ];
+    for (address, lines) in cases {
+        let row = rows
+            .iter()
+            .find(|row| row.0 == address)
+            .unwrap_or_else(|| panic!("no row {address}"));
+        for line in lines {
+            assert!(row.2.contains(line), "{address}: {line:?} in {}", row.2);
+        }
+    }
+}
+
 /// A pointer every access through which moves floats is one, and its
 /// elements print by index; one integer among them keeps the structure.
 #[test]

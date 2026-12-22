@@ -1761,8 +1761,8 @@ impl CallerIndex {
 
     /// Whether some direct caller of `entry` reads more of the vector the
     /// function leaves in XMM0 than its low lane of `lane_bits`: an
-    /// instruction after the call reads XMM0 (or a whole copy of it) other
-    /// than as a scalar of that width. Paths are followed until the
+    /// instruction after the call reads a lane that came from one of them
+    /// ([`vector_step`]). Paths are followed until the
     /// register is overwritten, a call clobbers it, or the path leaves; a
     /// return hands the value on and says nothing; an instruction the walk
     /// cannot decode, or more than [`MAX_STEPS`] instructions, counts as a
@@ -1781,8 +1781,9 @@ impl CallerIndex {
         lane_bits: u16,
         factory: &mut InstructionInfoFactory,
     ) -> bool {
-        let mut seen: HashSet<(u64, u16)> = HashSet::new();
-        let mut work: Vec<(u64, u16)> = vec![(next, 1)];
+        let mut seen: HashSet<(u64, UpperLanes)> = HashSet::new();
+        let upper = if lane_bits == 32 { 0b1110 } else { 0b1100 };
+        let mut work: Vec<(u64, UpperLanes)> = vec![(next, upper)];
         let mut steps = 0usize;
         while let Some((mut address, mut tracked)) = work.pop() {
             while tracked != 0 && seen.insert((address, tracked)) {
@@ -1799,7 +1800,7 @@ impl CallerIndex {
                 if instruction.code() == Code::INVALID {
                     return true;
                 }
-                match vector_step(factory, &instruction, tracked, lane_bits) {
+                match vector_step(factory, &instruction, tracked) {
                     Some(after) => tracked = after,
                     None => return true,
                 }
@@ -1819,7 +1820,7 @@ impl CallerIndex {
                     // Microsoft x64 and System V let a callee overwrite
                     // XMM0 to XMM5.
                     FlowControl::Call | FlowControl::IndirectCall => {
-                        tracked &= !0x3f;
+                        tracked &= !0xff_ffff;
                         address = instruction.next_ip();
                     }
                     // A return hands the value on; a trap ends the path.
@@ -2139,91 +2140,159 @@ fn xmm_number(register: Register) -> Option<u32> {
     (full >= Register::ZMM0 && full <= Register::ZMM15).then(|| full as u32 - Register::ZMM0 as u32)
 }
 
-/// The XMM registers that still hold the tracked vector after one legacy
-/// SSE instruction; `None` when it reads more of a tracked register than
-/// the low lane of `lane_bits`. A scalar instruction of that width reads
-/// the low lane alone; a whole-register move to another register copies
-/// the vector; a write of the whole register ends it.
+/// Which 32-bit lanes of XMM0 to XMM15 come from the upper lanes of a
+/// tracked vector: four bits a register, the low lane first.
+type UpperLanes = u64;
+
+fn lanes_of(state: UpperLanes, register: u32) -> u8 {
+    (state >> (4 * register) & 0xf) as u8
+}
+
+fn with_lanes(state: UpperLanes, register: u32, lanes: u8) -> UpperLanes {
+    state & !(0xf << (4 * register)) | UpperLanes::from(lanes & 0xf) << (4 * register)
+}
+
+/// The lanes `picks` selects, one of the four of `from` for each lane.
+fn picked(from: u8, picks: [u8; 4]) -> u8 {
+    (0..4).fold(0, |out, lane| out | (from >> picks[lane] & 1) << lane)
+}
+
+/// Where the upper lanes of a tracked vector are after one legacy SSE
+/// instruction; `None` when it reads one other than to move it or compute
+/// a lane of a register from it. An instruction that computes lane by lane
+/// (a sign mask is applied with XORPS to a scalar too), or that spreads the
+/// low lane, leaves the vector's upper lanes where a later instruction must
+/// still read them to say anything. A store of such a lane, a scalar
+/// operation on one, and any instruction not listed reads it.
 fn vector_step(
     factory: &mut InstructionInfoFactory,
     instruction: &Instruction,
-    tracked: u16,
-    lane_bits: u16,
-) -> Option<u16> {
+    state: UpperLanes,
+) -> Option<UpperLanes> {
     use Mnemonic as M;
     let mnemonic = instruction.mnemonic();
     if matches!(mnemonic, M::Nop) {
-        return Some(tracked);
+        return Some(state);
     }
-    let low32 = matches!(
-        mnemonic,
-        M::Movss
-            | M::Addss
-            | M::Subss
-            | M::Mulss
-            | M::Divss
-            | M::Minss
-            | M::Maxss
-            | M::Sqrtss
-            | M::Comiss
-            | M::Ucomiss
-            | M::Cvtss2sd
-            | M::Cvtss2si
-            | M::Cvttss2si
-            | M::Rcpss
-            | M::Rsqrtss
-            | M::Cmpss
-    ) || (mnemonic == M::Movd && !instruction.op0_register().is_xmm());
-    let low64 = matches!(
-        mnemonic,
-        M::Movsd
-            | M::Addsd
-            | M::Subsd
-            | M::Mulsd
-            | M::Divsd
-            | M::Minsd
-            | M::Maxsd
-            | M::Sqrtsd
-            | M::Comisd
-            | M::Ucomisd
-            | M::Cvtsd2ss
-            | M::Cvtsd2si
-            | M::Cvttsd2si
-            | M::Cmpsd
-    ) || (mnemonic == M::Movq && !instruction.op0_register().is_xmm());
-    let scalar = (low32 && lane_bits == 32) || (low64 && lane_bits == 64);
-    let copy = matches!(
-        mnemonic,
-        M::Movaps | M::Movups | M::Movapd | M::Movupd | M::Movdqa | M::Movdqu
-    ) && instruction.op0_kind() == OpKind::Register
-        && instruction.op1_kind() == OpKind::Register;
-    let info = factory.info(instruction);
-    let mut after = tracked;
-    let mut copied = false;
-    for used in info.used_registers() {
+    let register = |operand: u32| {
+        (instruction.op_count() > operand && instruction.op_kind(operand) == OpKind::Register)
+            .then(|| xmm_number(instruction.op_register(operand)))
+            .flatten()
+    };
+    let lanes = |operand: u32| register(operand).map_or(0, |number| lanes_of(state, number));
+    // The low lanes a scalar operation reads of its source and of its
+    // destination, and those it writes; the rest of the destination stays.
+    let scalar: Option<(u8, u8, u8)> = match mnemonic {
+        M::Addss | M::Subss | M::Mulss | M::Divss | M::Minss | M::Maxss | M::Cmpss => {
+            Some((1, 1, 1))
+        }
+        M::Comiss | M::Ucomiss => Some((1, 1, 0)),
+        M::Sqrtss | M::Rcpss | M::Rsqrtss => Some((1, 0, 1)),
+        M::Cvtss2sd => Some((1, 0, 3)),
+        M::Cvtss2si | M::Cvttss2si => Some((1, 0, 0)),
+        M::Addsd | M::Subsd | M::Mulsd | M::Divsd | M::Minsd | M::Maxsd | M::Cmpsd => {
+            Some((3, 3, 3))
+        }
+        M::Comisd | M::Ucomisd => Some((3, 3, 0)),
+        M::Sqrtsd => Some((3, 0, 3)),
+        M::Cvtsd2ss => Some((3, 0, 1)),
+        M::Cvtsd2si | M::Cvttsd2si => Some((3, 0, 0)),
+        M::Cvtsi2ss => Some((0, 0, 1)),
+        M::Cvtsi2sd => Some((0, 0, 3)),
+        _ => None,
+    };
+    if let Some((source, destination, written)) = scalar {
+        if lanes(1) & source != 0 || lanes(0) & destination != 0 {
+            return None;
+        }
+        return Some(match register(0) {
+            Some(number) => with_lanes(state, number, lanes(0) & !written),
+            None => state,
+        });
+    }
+    if let Some(target) = register(0) {
+        let (old, new) = (lanes(0), lanes(1));
+        let same = register(1) == Some(target);
+        let imm = || instruction.immediate8();
+        let pick = |from: u8, lane: u8| from >> lane & 1;
+        let pairs = |lanes: u8| (u8::from(lanes & 3 != 0) * 3) | (u8::from(lanes & 0xc != 0) * 0xc);
+        let after = match mnemonic {
+            M::Movaps | M::Movups | M::Movapd | M::Movupd | M::Movdqa | M::Movdqu => Some(new),
+            // From memory the rest of the register is cleared.
+            M::Movss if register(1).is_some() => Some(old & !1 | new & 1),
+            M::Movsd if register(1).is_some() => Some(old & !3 | new & 3),
+            M::Movss | M::Movsd | M::Movd => Some(0),
+            M::Movq => Some(new & 3),
+            // A register combined with itself this way is zero.
+            M::Xorps | M::Xorpd | M::Pxor if same => Some(0),
+            M::Addps
+            | M::Subps
+            | M::Mulps
+            | M::Divps
+            | M::Minps
+            | M::Maxps
+            | M::Andps
+            | M::Andnps
+            | M::Orps
+            | M::Xorps
+            | M::Andpd
+            | M::Andnpd
+            | M::Orpd
+            | M::Xorpd
+            | M::Pand
+            | M::Pandn
+            | M::Por
+            | M::Pxor => Some(old | new),
+            M::Sqrtps => Some(new),
+            M::Addpd | M::Subpd | M::Mulpd | M::Divpd | M::Minpd | M::Maxpd => {
+                Some(pairs(old | new))
+            }
+            M::Shufps => {
+                let imm = imm();
+                Some(
+                    pick(old, imm & 3)
+                        | pick(old, imm >> 2 & 3) << 1
+                        | pick(new, imm >> 4 & 3) << 2
+                        | pick(new, imm >> 6) << 3,
+                )
+            }
+            M::Pshufd => {
+                let imm = imm();
+                Some(picked(new, [imm & 3, imm >> 2 & 3, imm >> 4 & 3, imm >> 6]))
+            }
+            M::Unpcklps => {
+                Some(pick(old, 0) | pick(new, 0) << 1 | pick(old, 1) << 2 | pick(new, 1) << 3)
+            }
+            M::Unpcklpd => Some(old & 3 | (new & 3) << 2),
+            M::Movlhps => Some(old & 3 | (new & 3) << 2),
+            M::Cvtps2pd => Some((pick(new, 0) * 3) | (pick(new, 1) * 0xc)),
+            M::Cvtpd2ps => {
+                let new = pairs(new);
+                Some(pick(new, 0) | pick(new, 2) << 1)
+            }
+            _ => None,
+        };
+        if let Some(after) = after {
+            return Some(with_lanes(state, target, after));
+        }
+    }
+    // A scalar moved out reads its own lanes.
+    let stored = match mnemonic {
+        M::Movss | M::Movd => 1,
+        M::Movsd | M::Movq | M::Movlps | M::Movlpd => 3,
+        _ => 0xf,
+    };
+    let mut after = state;
+    for used in factory.info(instruction).used_registers() {
         let Some(number) = xmm_number(used.register()) else {
             continue;
         };
-        let bit = 1u16 << number;
         match used.access() {
-            OpAccess::Read | OpAccess::CondRead if tracked & bit != 0 => {
-                if copy {
-                    copied = true;
-                } else if !scalar {
-                    return None;
-                }
-            }
-            OpAccess::ReadWrite | OpAccess::ReadCondWrite if tracked & bit != 0 => {
-                if !scalar {
-                    return None;
-                }
-            }
-            OpAccess::Write => after &= !bit,
+            OpAccess::Write => after = with_lanes(after, number, 0),
+            OpAccess::None | OpAccess::NoMemAccess => {}
+            _ if lanes_of(state, number) & stored != 0 => return None,
             _ => {}
         }
-    }
-    if copied && let Some(number) = xmm_number(instruction.op0_register()) {
-        after |= 1 << number;
     }
     Some(after)
 }
