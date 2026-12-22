@@ -299,3 +299,27 @@ fn a_number_does_not_vouch_for_the_integers_before_it() {
     let settled = "(/*xmm0*/ v1, home_10)";
     Fixture::of("passed_arguments", "numbers_od.dll").check("doubled_size", &[settled], &[settled]);
 }
+
+/// `unknown(sum)` after `s->scale = sum * 2`: GCC keeps `sum` in XMM0, where
+/// the addition read it. Nothing is known of the callee, so what the
+/// function wrote into the XMM registers may be its arguments; none of them
+/// is known to be one. At -O0 the call goes through RDX, which holds the
+/// function's address.
+#[test]
+fn a_number_read_before_a_call_through_a_pointer_may_be_its_argument() {
+    let list = "/*?*/ /*float*/ __float_bits(v1), ";
+    Fixture::of("passed_arguments", "numbers_gcc.so").check("asked", &[list], &[list]);
+    let list = "(*v1)(rdi, rsi, /*?*/ v1, /*float*/ local_c, ";
+    Fixture::of("passed_arguments", "numbers_o0.so").check("asked", &[list], &[list]);
+}
+
+/// `halved(root + 2.0f)`: the pointers GCC reloaded for the stores before it
+/// are still in RDI and RSI, and the callee's code uses neither.
+#[test]
+fn pointers_beside_a_number_are_marked_where_the_callee_ignores_them() {
+    let list = "halved(/*?*/ v4, /*?*/ v3, /*float*/ __float_bits(v5))";
+    Fixture::of("passed_arguments", "numbers_gcc.so").check("kept_beside", &[list], &[]);
+    let readable =
+        Fixture::of("passed_arguments", "numbers_gcc.so").text("kept_beside", &["--readable"]);
+    assert!(!readable.contains("halved(v4"), "{readable}");
+}
