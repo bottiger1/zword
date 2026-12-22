@@ -1916,3 +1916,40 @@ fn a_float_lane_is_the_parameter() {
     assert!(msvc("same_f").contains("return value;"));
     assert!(msvc("same_d").contains("return value;"));
 }
+
+/// `typed_refs`: under `T &r` the name is the object, so the address the
+/// code computes with is `&r`.
+#[test]
+fn a_reference_is_the_object() {
+    let scratch = fixtures::Scratch::new("types-refs");
+    let [msvc, gcc] = both_images(&scratch.0, "refs");
+    for text in [&msvc, &gcc] {
+        for (name, holds) in [
+            ("low", ")&r + n;"),
+            ("get", "return n + r;"),
+            ("address", "return (uint64_t)&r;"),
+            ("pointer", "return &r;"),
+            ("itself", "return r;"),
+            ("larger", "(int64_t)a < (int64_t)b ? &b : &a;"),
+            ("larger_ref", "(int64_t)a < (int64_t)b ? b : a;"),
+            ("part", "((uint64_t)&item + 0x20);"),
+            ("put", "    r = "),
+            ("put_moved", "    r = "),
+            ("link", "*place = &item;"),
+            ("member", "    item.kind = from.kind;"),
+            ("after", ")&r"),
+            // Given on to a reference.
+            ("both", "    put(r, "),
+            ("given", "= pointer(r);"),
+            ("walk", "struct Item *v2 = &first;"),
+        ] {
+            let text = text(name);
+            assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
+            let header = text.lines().find(|line| line.ends_with(") {")).unwrap();
+            assert!(header.contains(" &"), "{name}:\n{text}");
+            assert!(!text.contains("->") || name == "walk", "{name}:\n{text}");
+        }
+    }
+    assert!(msvc("same").contains("return &a == &b;"));
+    assert!(gcc("same").contains("return &b == &a;"));
+}

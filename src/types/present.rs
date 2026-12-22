@@ -93,6 +93,7 @@ use crate::{
 };
 
 mod own;
+mod references;
 
 /// One replacement of a byte range of a stored line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,6 +279,8 @@ pub struct Applied {
     /// The header shown declares every parameter the text names, or the
     /// stored header would not either.
     declares: bool,
+    /// The header shows the prototype; the return type of it.
+    prototype: (bool, bool),
 }
 
 struct Context<'a> {
@@ -908,7 +911,7 @@ pub(crate) fn apply(
     neighbours: Option<&dyn flow::World>,
     held: Option<&str>,
 ) -> Option<Applied> {
-    let shown = |lines: &[SourceLine], header: Header| {
+    let shown = |lines: &[SourceLine], header: Header, prototype: Option<(bool, bool)>| {
         apply_under(
             set,
             binary_id,
@@ -920,15 +923,24 @@ pub(crate) fn apply(
             neighbours,
             held,
             header,
+            prototype,
         )
     };
     // Every page shows the header, or none does.
     let paged = !function.is_empty() && function.len() != lines.len();
-    let whole = shown(if paged { function } else { lines }, Header::Prototype)?;
+    let whole = shown(
+        if paged { function } else { lines },
+        Header::Prototype,
+        None,
+    )?;
     match (whole.declares, paged) {
         (true, false) => Some(whole),
-        (true, true) => shown(lines, Header::Prototype),
-        (false, _) => shown(lines, Header::Stored),
+        (true, true) => shown(lines, Header::Prototype, Some(whole.prototype)),
+        (false, false) => shown(lines, Header::Stored, None),
+        (false, true) => {
+            let whole = shown(function, Header::Stored, None)?;
+            shown(lines, Header::Stored, Some(whole.prototype))
+        }
     }
 }
 
@@ -955,6 +967,7 @@ fn apply_under(
     neighbours: Option<&dyn flow::World>,
     held: Option<&str>,
     kept: Header,
+    prototype: Option<(bool, bool)>,
 ) -> Option<Applied> {
     if !has_types(set) {
         return None;
@@ -1479,6 +1492,23 @@ fn apply_under(
             });
         }
     }
+    // What the header shown declares as references, by the whole function
+    // where the lines are a page of it.
+    let prototype = prototype.unwrap_or((header_done, header_done || return_shown));
+    let mut referred = true;
+    if let Some((_, sig, _)) = &signature {
+        let names = if prototype.0 {
+            context.reference_names(sig)
+        } else {
+            Vec::new()
+        };
+        let result = sig.ret.as_ref().filter(|_| prototype.1);
+        for (index, line) in lines.iter().enumerate() {
+            if Some(index) != header_line {
+                referred &= context.references(line, &mut edits[index], &names, result);
+            }
+        }
+    }
     let mut substitutions = Vec::new();
     let mut count = 0;
     let mut seen = std::collections::BTreeSet::new();
@@ -1571,12 +1601,13 @@ fn apply_under(
         || match prototype_line {
             Some(index) => context.declares_parameters(lines, &edits, index),
             None => !lines.iter().any(|line| own_header(line, entry)),
-        };
+        } && referred;
     Some(Applied {
         edits,
         summary,
         unproven,
         declares,
+        prototype,
     })
 }
 
