@@ -251,7 +251,6 @@ fn decode(side: &PairSide<'_>, isa: Isa) -> Decoded {
 #[allow(clippy::too_many_arguments)]
 fn body_keys(
     decoded: &Decoded,
-    side: &PairSide<'_>,
     resolver: &Resolver<'_>,
     pairs: &PairMap,
     is_new: bool,
@@ -267,8 +266,9 @@ fn body_keys(
         .collect();
     let name_of = |ordinal: u32| {
         use_names
-            .then(|| observed_name(side.index, ordinal as usize).map(name_hash))
+            .then(|| resolver.function_name(ordinal as usize).map(name_hash))
             .flatten()
+            .filter(|_| resolver.ifunc_slot(ordinal as usize).is_none())
     };
     let pair_of = |ordinal| pairs.of(is_new, ordinal);
     let deep = DeepKeys::default();
@@ -374,8 +374,18 @@ fn unproven_references(
         .iter()
         .zip(keys)
         .filter(|(_, key)| key.0 & UNPROVEN != 0)
-        .map(
-            |(reference, _)| match side.index.at_entry(reference.target) {
+        .map(|(reference, _)| {
+            let target = resolver.target(reference.kind, reference.target, reference.width);
+            if let Target::Indirect(slot, _) = target {
+                return resolver.indirect_label(slot);
+            }
+            let function = side.index.at_entry(reference.target);
+            if let Some(label) =
+                function.and_then(|function| resolver.resolver_label(function.ordinal))
+            {
+                return format!("function {label}");
+            }
+            match function {
                 Some(function) => match side.index.function_name(&function) {
                     Some(name) if !name.name.is_empty() => {
                         format!("function {} ({})", name.name, hex(reference.target))
@@ -386,8 +396,8 @@ fn unproven_references(
                     format!("code at {}", hex(reference.target))
                 }
                 None => resolver.data_label(reference.target),
-            },
-        )
+            }
+        })
         .collect();
     out.sort();
     out.dedup();
@@ -531,7 +541,10 @@ fn references(
                 },
             };
             let label = match target {
-                Target::Function(ordinal) => labeller.function(is_new, ordinal, side.index),
+                Target::Function(ordinal) => resolver
+                    .resolver_label(ordinal as usize)
+                    .unwrap_or_else(|| labeller.function(is_new, ordinal, side.index)),
+                Target::Indirect(slot, _) => resolver.indirect_label(slot),
                 Target::Import(name) => import(name),
                 _ => format!("{} (no function or import)", hex(reference.target)),
             };
@@ -539,6 +552,11 @@ fn references(
                 Target::Function(ordinal) => match labeller.pairs.of(is_new, ordinal) {
                     Some(pair) => format!("pair {pair}"),
                     None => format!("unmatched {is_new} {ordinal}"),
+                },
+                // By the resolver's pair: the function it returns.
+                Target::Indirect(_, resolver) => match labeller.pairs.of(is_new, resolver) {
+                    Some(pair) => format!("indirect {pair}"),
+                    None => format!("indirect unmatched {is_new} {resolver}"),
                 },
                 Target::Import(name) => format!("import {}", import(name)),
                 _ => format!("address {is_new} {}", reference.target),
@@ -636,7 +654,6 @@ pub(crate) fn code(
     };
     let mut old_keys = body_keys(
         &old_decoded,
-        old,
         &old_resolver,
         pairs,
         false,
@@ -647,7 +664,6 @@ pub(crate) fn code(
     );
     let mut new_keys = body_keys(
         &new_decoded,
-        new,
         &new_resolver,
         pairs,
         true,
@@ -655,6 +671,10 @@ pub(crate) fn code(
         &map,
         &slot_only,
         &dependent,
+    );
+    super::matcher::unprove_other_runs(
+        (&old_resolver, &old_decoded.references, &mut old_keys),
+        (&new_resolver, &new_decoded.references, &mut new_keys),
     );
     align_copies(
         (&old_resolver, &old_decoded.references, &mut old_keys),

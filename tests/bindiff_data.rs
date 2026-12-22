@@ -6011,3 +6011,250 @@ fn a_change_in_the_cold_part_of_a_leaf_is_a_change_of_the_leaf() {
     assert_only_change(&store, "cold_0.exe", "cold_1.exe", "?walk@@");
     assert_only_change(&store, "cold_0.exe", "cold_2.exe", "?flag@@");
 }
+
+/// The class of each function of two builds of `indirect.c`, by its name in
+/// the build with symbols.
+fn indirect_classes(
+    mode: &str,
+    pair: (u32, u32),
+    stripped: bool,
+    extra: &[&str],
+) -> HashMap<String, &'static str> {
+    let extension = if mode.starts_with("static") {
+        "elf"
+    } else {
+        "so"
+    };
+    let scratch = Scratch::new(&format!(
+        "bindiff-data-indirect-{mode}-{}-{}-{stripped}-{}",
+        pair.0,
+        pair.1,
+        extra.len()
+    ));
+    let store = scratch.0.join("store");
+    let path =
+        |edit: u32, suffix: &str| fixture(&format!("indirect_{mode}_{edit}{suffix}.{extension}"));
+    let names = symbols(&path(pair.0, ""));
+    let suffix = if stripped { "_s" } else { "" };
+    let (old, new) = (path(pair.0, suffix), path(pair.1, suffix));
+    let mut classes = HashMap::new();
+    for view in ["identical", "same_code", "changed"] {
+        for (name, _) in rows(&store, &old, &new, view, extra, &names) {
+            classes.insert(name, view);
+        }
+    }
+    classes
+}
+
+const INDIRECT_MODES: [&str; 8] = [
+    "bsym",
+    "local",
+    "now",
+    "noplt",
+    "gold",
+    "lld",
+    "static",
+    "static_pie",
+];
+
+/// The functions of `indirect.c` that refer to `G`.
+const INDIRECT_USERS: [&str; 6] = ["n_call", "n_tail", "n_cond", "n_cmp", "n_store", "n_table"];
+
+#[test]
+fn an_indirect_function_is_not_its_resolver() {
+    // Build 2 refers to the resolver where build 1 refers to the indirect
+    // function: by a call, a tail call, a jump under a condition, its
+    // address in the code and its address in data. One runs the
+    // implementation, the other gives its address, in every kind of image.
+    for mode in INDIRECT_MODES {
+        for pair in [(1, 2), (2, 1)] {
+            let classes = indirect_classes(mode, pair, false, &[]);
+            for name in INDIRECT_USERS {
+                assert_eq!(
+                    classes.get(name),
+                    Some(&"changed"),
+                    "{mode} {pair:?} {name}: {classes:?}"
+                );
+            }
+            for name in ["k_call", "k_pick"] {
+                assert_ne!(
+                    classes.get(name),
+                    Some(&"changed"),
+                    "{mode} {pair:?} {name}: {classes:?}"
+                );
+            }
+        }
+    }
+    // Without names no function need pair, but none is the same.
+    for (mode, stripped, extra) in [
+        ("local", true, &[][..]),
+        ("static", true, &[]),
+        ("local", false, &["--no-names"]),
+        ("noplt", false, &["--no-names"]),
+        ("lld", false, &["--no-names"]),
+    ] {
+        let classes = indirect_classes(mode, (1, 2), stripped, extra);
+        for name in INDIRECT_USERS {
+            assert!(
+                !matches!(classes.get(name), Some(&"identical" | &"same_code")),
+                "{mode} {stripped} {extra:?} {name}: {classes:?}"
+            );
+        }
+        assert_eq!(classes.get("k_pick"), Some(&"identical"), "{classes:?}");
+    }
+}
+
+#[test]
+fn a_function_that_becomes_indirect_changes_its_callers() {
+    // n_get is an ordinary function in build 4. Nobody edited its users,
+    // but they reach another function, and what n_get's symbol names in
+    // the other builds is the resolver.
+    for mode in INDIRECT_MODES {
+        for pair in [(1, 4), (4, 1)] {
+            let classes = indirect_classes(mode, pair, false, &[]);
+            for name in INDIRECT_USERS.iter().chain(&["k_call"]) {
+                assert_eq!(
+                    classes.get(*name),
+                    Some(&"changed"),
+                    "{mode} {pair:?} {name}: {classes:?}"
+                );
+            }
+        }
+        // A direct call of the resolver, and one of the ordinary function.
+        let classes = indirect_classes(mode, (2, 4), false, &[]);
+        for name in INDIRECT_USERS {
+            assert_eq!(
+                classes.get(name),
+                Some(&"changed"),
+                "{mode} {name}: {classes:?}"
+            );
+        }
+        assert_eq!(
+            classes.get("k_pick"),
+            Some(&"identical"),
+            "{mode}: {classes:?}"
+        );
+    }
+}
+
+#[test]
+fn users_of_an_unchanged_indirect_function_stay_identical() {
+    // Build 6 changes another function. Build 5 changes the resolver, which
+    // is its own row's change, as that of any function another calls.
+    for (mode, stripped) in INDIRECT_MODES
+        .iter()
+        .map(|mode| (*mode, false))
+        .chain([("local", true), ("static", true)])
+    {
+        for edit in [1, 5, 6] {
+            let classes = indirect_classes(mode, (1, edit), stripped, &[]);
+            for name in [
+                "n_call", "n_tail", "n_cond", "n_cmp", "n_store", "k_call", "k_two", "n_shared",
+            ] {
+                assert_eq!(
+                    classes.get(name),
+                    Some(&"identical"),
+                    "{mode} {stripped} {edit} {name}: {classes:?}"
+                );
+            }
+            if edit != 1 {
+                let edited = if edit == 5 { "n_pick" } else { "n_other" };
+                let names = symbols(&fixture(&match mode {
+                    "static" | "static_pie" => format!("indirect_{mode}_1.elf"),
+                    _ => format!("indirect_{mode}_1.so"),
+                }));
+                // The symbols of the resolver's address: its own and those
+                // of the indirect functions.
+                let address = names
+                    .iter()
+                    .find(|(_, name)| *name == edited)
+                    .map(|(address, _)| *address);
+                let shown = address.and_then(|address| names.get(&address));
+                if let Some(shown) = shown {
+                    assert_eq!(classes.get(shown), Some(&"changed"), "{mode}: {classes:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_call_between_indirect_functions_of_one_resolver_is_not_proven() {
+    // n_shared calls n_two in place of n_get in build 3. n_pick resolves
+    // both, and a slot of the image's own says no more than that: another
+    // run of the resolver fills it.
+    for mode in ["bsym", "local", "now", "gold", "lld", "static"] {
+        let classes = indirect_classes(mode, (1, 3), false, &[]);
+        assert_eq!(
+            classes.get("n_shared"),
+            Some(&"same_code"),
+            "{mode}: {classes:?}"
+        );
+        assert_eq!(
+            classes.get("n_call"),
+            Some(&"identical"),
+            "{mode}: {classes:?}"
+        );
+    }
+}
+
+#[test]
+fn a_function_that_jumps_through_an_indirect_functions_slot_is_no_stub() {
+    // w_one and w_two set the argument of n_get and, built without a PLT,
+    // jump through its slot. A call moved from one to the other passes
+    // another argument.
+    for mode in INDIRECT_MODES {
+        let classes = indirect_classes(mode, (1, 3), false, &[]);
+        assert_eq!(
+            classes.get("n_wrapped"),
+            Some(&"changed"),
+            "{mode}: {classes:?}"
+        );
+    }
+}
+
+#[test]
+fn a_pointer_that_starts_as_an_indirect_function_is_a_place_of_its_own() {
+    // n_pointer calls through n_first, and through n_second in build 3. The
+    // loader sets both to what n_pick returns, and n_set sets each to
+    // another function afterwards.
+    for mode in INDIRECT_MODES {
+        for (edit, expected) in [(3, "changed"), (6, "identical")] {
+            let classes = indirect_classes(mode, (1, edit), false, &[]);
+            assert_eq!(
+                classes.get("n_pointer"),
+                Some(&expected),
+                "{mode} {edit}: {classes:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_call_of_an_indirect_function_is_not_shown_as_a_call_of_its_resolver() {
+    let scratch = Scratch::new("bindiff-data-indirect-label");
+    let store = scratch.0.join("store");
+    let (one, two) = (
+        fixture("indirect_local_1.so"),
+        fixture("indirect_local_2.so"),
+    );
+    let answer = zword(
+        &store,
+        &["diff", &one, &two, "--view", "pair", "--function", "n_call"],
+    );
+    let calls = |side: &str| {
+        answer["code"]["calls"][side]["items"][0]
+            .as_str()
+            .unwrap_or_default()
+    };
+    assert!(
+        calls("removed").starts_with("indirect function of resolver 0x"),
+        "{answer}"
+    );
+    // The direct call, where the first symbol of the resolver's address is
+    // the indirect function's.
+    assert!(
+        calls("added").starts_with("resolver of n_get (0x"),
+        "{answer}"
+    );
+}

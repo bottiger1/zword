@@ -976,6 +976,31 @@ pub(crate) fn is_thread_local(target: u64) -> bool {
     (TLS_UNKNOWN..TLS_SPACE + (1 << 48)).contains(&target)
 }
 
+/// Where the functions that indirect functions' slots hold are named: at
+/// this address plus the slot's, a range no image maps. The loader puts
+/// there what the function's resolver returns, which no address of the
+/// image says.
+const INDIRECT_SPACE: u64 = 0xffe0_0000_0000_0000;
+
+/// The target that names the function the loader puts in the `slot` of an
+/// indirect function (see [`INDIRECT_SPACE`]).
+pub(crate) fn indirect_target(slot: u64) -> u64 {
+    INDIRECT_SPACE | slot
+}
+
+/// The slot whose function `target` names (see [`indirect_target`]).
+pub(crate) fn indirect_slot(target: u64) -> Option<u64> {
+    (target >> 48 == INDIRECT_SPACE >> 48).then_some(target & !INDIRECT_SPACE)
+}
+
+/// The slots of indirect functions (see `Image::elf_irelative_slots`), at
+/// addresses [`indirect_target`] can name: every user address.
+fn indirect_slots(image: &Image) -> Vec<(u64, u64)> {
+    let mut slots = image.elf_irelative_slots(MAX_RELATIVE_RELOCATIONS);
+    slots.retain(|(slot, _)| slot >> 48 == 0);
+    slots
+}
+
 /// The slots the loader fills that the decoder resolves.
 #[derive(Default)]
 pub(crate) struct Slots {
@@ -1037,14 +1062,24 @@ impl Slots {
                 block: tls.memory_size.next_multiple_of(tls.align),
             }
         });
-        let named = image
+        let mut named: BTreeMap<u64, u64> = image
             .elf_defined_slots(MAX_RELATIVE_RELOCATIONS)
             .into_iter()
             .map(|(slot, _, _, address, _)| (slot, address))
             .collect();
+        let mut got = image.elf_got_slots(MAX_RELATIVE_RELOCATIONS);
+        // An indirect function's slot holds what its resolver returns, not
+        // the address its symbol gives, which is the resolver's.
+        for (slot, _) in indirect_slots(image) {
+            bound.remove(&slot);
+            got.remove(&slot);
+            if let Some(address) = named.get_mut(&slot) {
+                *address = indirect_target(slot);
+            }
+        }
         Self {
             bound,
-            got: image.elf_got_slots(MAX_RELATIVE_RELOCATIONS),
+            got,
             named,
             tls,
         }
@@ -2277,9 +2312,18 @@ pub(crate) struct FeaturesHeader {
     pub called_slots: Vec<(u64, u64)>,
     /// The slots of an x86-64 ELF image an indirect function's resolver
     /// fills, with the resolver's address (see
-    /// `Image::elf_irelative_slots`).
+    /// `Image::elf_irelative_slots`), in the order the loader fills them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub irelative: Vec<(u64, u64)>,
+    /// The indirect functions an x86-64 ELF image's symbols name, by their
+    /// resolver's address, and whether they are all it has (see
+    /// `Image::elf_indirect_functions`).
+    #[serde(default, skip_serializing_if = "no_indirect_functions")]
+    pub indirect_functions: (Vec<(u64, String)>, bool),
+    /// The sections of an x86-64 ELF image that hold its PLT stubs (see
+    /// `Image::elf_stub_ranges`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stub_ranges: Vec<(u64, u64)>,
     /// The libraries an ELF image names as needed (`DT_NEEDED`), in order:
     /// which modules supply its imports.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2293,6 +2337,11 @@ pub(crate) struct FeaturesHeader {
     /// account for (see `Image::elf_loader_executable_bytes`).
     #[serde(default)]
     pub loader_executable_bytes: u64,
+}
+
+/// Whether [`FeaturesHeader::indirect_functions`] says nothing.
+fn no_indirect_functions(functions: &(Vec<(u64, String)>, bool)) -> bool {
+    functions.0.is_empty() && !functions.1
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -3112,7 +3161,9 @@ fn build_within(
         lazy_plt: image.elf_lazy_plt_entries(),
         defined_slots: image.elf_defined_slots(MAX_RELATIVE_RELOCATIONS),
         called_slots: called_slots(&decoder.slots, &tables, &piece_references),
-        irelative: image.elf_irelative_slots(MAX_RELATIVE_RELOCATIONS),
+        irelative: indirect_slots(image),
+        indirect_functions: image.elf_indirect_functions(MAX_RELATIVE_RELOCATIONS),
+        stub_ranges: image.elf_stub_ranges(),
         needed: image.elf_needed_libraries().unwrap_or_default(),
         headerless_code: headerless_code(image),
         loader_executable_bytes: image.elf_loader_executable_bytes(),
@@ -4538,7 +4589,13 @@ fn place_rows(
         }
         Some((material, functions))
     };
+    // A pointer the loader sets to an indirect function names that function,
+    // not its resolver.
+    let indirect: HashMap<u64, u64> = indirect_slots(image).into_iter().collect();
     let pointer_at = |slot: u64, word: &[u8]| -> Option<u64> {
+        if indirect.contains_key(&slot) {
+            return Some(indirect_target(slot));
+        }
         if let Some(target) = bound.get(&slot) {
             return Some(*target);
         }
@@ -5357,6 +5414,8 @@ mod tests {
             defined_slots: Vec::new(),
             called_slots: Vec::new(),
             irelative: Vec::new(),
+            indirect_functions: (Vec::new(), false),
+            stub_ranges: Vec::new(),
             needed: Vec::new(),
             headerless_code: Vec::new(),
             loader_executable_bytes: 0,
@@ -5597,6 +5656,8 @@ mod tests {
             defined_slots: Vec::new(),
             called_slots: Vec::new(),
             irelative: Vec::new(),
+            indirect_functions: (Vec::new(), false),
+            stub_ranges: Vec::new(),
             needed: Vec::new(),
             headerless_code: Vec::new(),
             loader_executable_bytes: 0,

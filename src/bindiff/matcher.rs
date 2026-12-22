@@ -12,8 +12,8 @@ use crate::function_index::{FunctionIndex, NameKind, evidence};
 use crate::image::SlotLookup;
 
 use super::features::{
-    Features, Hash, Place, RefKind, Reference, TLS_UNKNOWN, flag, is_thread_local, near_object,
-    sequence_hash,
+    Features, Hash, Place, RefKind, Reference, TLS_UNKNOWN, flag, indirect_slot, indirect_target,
+    is_thread_local, near_object, sequence_hash,
 };
 
 /// Lowest structural score a match needs.
@@ -180,6 +180,9 @@ pub(crate) struct Outcome {
 pub(crate) enum Identity {
     /// A function of the same build, by ordinal.
     Function(u32),
+    /// What the function of this ordinal, the resolver of an indirect
+    /// function, returns.
+    Indirect(u32),
     /// An import, by the hash of its name.
     Import(u64),
     /// A string, by the hash of its content.
@@ -267,10 +270,70 @@ pub(crate) struct Resolver<'a> {
     /// slot (an `IRELATIVE` relocation, or a slot bound to an indirect
     /// function the image defines).
     irelative: HashMap<u64, u64>,
+    /// Per slot of `irelative` that no relocation binds by a symbol's name:
+    /// which run of its resolver fills it (see [`Self::same_run`]).
+    runs: HashMap<u64, ResolverRun>,
+    /// The names symbols give indirect functions of this build, at their
+    /// resolvers' addresses, that the other build gives none (see
+    /// [`Self::function_name`]).
+    indirect_names: HashSet<(u64, &'a str)>,
+    /// The first other name the tables give a function `indirect_names` has
+    /// a name of, by its address.
+    other_names: HashMap<u64, &'a str>,
     /// The hashes of data names the tables of either build give to more
     /// than one place (static data of one name in two units): such a name
     /// tells none of its places from another, so it keys none of them.
     shared_data_names: HashSet<u64>,
+}
+
+/// Which run of an indirect function's resolver fills a slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolverRun {
+    /// How many runs of the resolver come before it, and how many there
+    /// are, for the slots no relocation binds by name.
+    before: u32,
+    runs: u32,
+    /// The image's symbols are all there, and say that this resolver is
+    /// one indirect function's: each of its slots holds that function.
+    one_function: bool,
+}
+
+/// See [`Resolver::runs`].
+fn resolver_runs(features: &Features) -> HashMap<u64, ResolverRun> {
+    let header = &features.header;
+    let named: HashSet<u64> = header.defined_slots.iter().map(|slot| slot.0).collect();
+    let rows = || {
+        header
+            .irelative
+            .iter()
+            .filter(|(slot, _)| !named.contains(slot))
+    };
+    let mut counts: HashMap<u64, u32> = HashMap::new();
+    let before: Vec<u32> = rows()
+        .map(|(_, resolver)| {
+            let count = counts.entry(*resolver).or_default();
+            *count += 1;
+            *count - 1
+        })
+        .collect();
+    let (functions, every) = &header.indirect_functions;
+    let names = |resolver: u64| functions.iter().filter(|row| row.0 == resolver).count();
+    let one: HashSet<u64> = counts
+        .keys()
+        .copied()
+        .filter(|resolver| *every && names(*resolver) == 1)
+        .collect();
+    rows()
+        .zip(before)
+        .map(|((slot, resolver), before)| {
+            let run = ResolverRun {
+                before,
+                runs: counts[resolver],
+                one_function: one.contains(resolver),
+            };
+            (*slot, run)
+        })
+        .collect()
 }
 
 /// The data names the tables of one build give, as (address, name hash,
@@ -523,6 +586,7 @@ impl<'a> Resolver<'a> {
         }
         let mut slot_holds: HashMap<u64, u64> =
             features.header.called_slots.iter().copied().collect();
+        let irelative: HashMap<u64, u64> = features.header.irelative.iter().copied().collect();
         let mut defined_slots = HashMap::new();
         let mut defined_reads: HashMap<u64, Option<Defined>> = HashMap::new();
         for (slot, name, version, address, _) in &features.header.defined_slots {
@@ -539,8 +603,13 @@ impl<'a> Resolver<'a> {
                 proven,
             };
             defined_slots.entry(*slot).or_insert(defined);
+            let read = if irelative.contains_key(slot) {
+                indirect_target(*slot)
+            } else {
+                *address
+            };
             defined_reads
-                .entry(*address)
+                .entry(read)
                 .and_modify(|known| {
                     if *known != Some(defined) {
                         *known = None;
@@ -560,6 +629,39 @@ impl<'a> Resolver<'a> {
                 slot.insert(name.name);
                 if let Some(library) = name.detail {
                     import_libraries.insert(name.address, library);
+                }
+            }
+        }
+        let other_indirect: HashSet<&str> = other
+            .header
+            .indirect_functions
+            .0
+            .iter()
+            .map(|(_, name)| name.as_str())
+            .collect();
+        let indirect_names: HashSet<(u64, &str)> = features
+            .header
+            .indirect_functions
+            .0
+            .iter()
+            .map(|(address, name)| (*address, name.as_str()))
+            .filter(|(_, name)| !other_indirect.contains(name))
+            .collect();
+        let resolvers: HashSet<u64> = indirect_names.iter().map(|row| row.0).collect();
+        let mut other_names: HashMap<u64, &str> = HashMap::new();
+        if !resolvers.is_empty() {
+            for ordinal in 0..index.name_count() {
+                let name = index.name(ordinal);
+                if name.kind == NameKind::Function
+                    && name.inferred_from.is_none()
+                    && !name.name.is_empty()
+                    && resolvers.contains(&name.address)
+                    && !indirect_names.contains(&(name.address, name.name))
+                {
+                    other_names
+                        .entry(name.address)
+                        .and_modify(|known| *known = name.name.min(*known))
+                        .or_insert(name.name);
                 }
             }
         }
@@ -588,7 +690,10 @@ impl<'a> Resolver<'a> {
             defined_reads,
             slot_holds,
             data_names,
-            irelative: features.header.irelative.iter().copied().collect(),
+            irelative,
+            runs: resolver_runs(features),
+            indirect_names,
+            other_names,
             shared_data_names,
         }
     }
@@ -602,17 +707,169 @@ impl<'a> Resolver<'a> {
         Some(self.index.at_entry(*resolver)?.ordinal as u32)
     }
 
-    /// The indirect function's slot a function's first jump goes
-    /// through, at its first instruction or after an `endbr64`: the
-    /// function is that indirect function's stub, whatever name a table
-    /// gives it.
+    /// The indirect function's slot the linker's stub of it jumps through,
+    /// at its first instruction or after an `endbr64`, whatever name a
+    /// table gives the stub. A compiled function that starts with such a
+    /// jump is no stub: it is the image's own, and may set an argument
+    /// first.
     pub fn ifunc_slot(&self, ordinal: usize) -> Option<u64> {
         let function = self.features.functions.get(ordinal)?;
+        self.features
+            .header
+            .stub_ranges
+            .iter()
+            .any(|range| (range.0..range.1).contains(&function.address))
+            .then_some(())?;
         let first = self.features.references_of(function).first()?;
         (first.kind == RefKind::SlotJump
             && first.instruction <= 1
             && self.irelative.contains_key(&first.target))
         .then_some(first.target)
+    }
+
+    /// The slot of the indirect function a reference names, where it names
+    /// one (see [`Target::Indirect`]): of a call or a jump, the slot itself,
+    /// the slot of the stub it goes to, or a slot of the GOT that holds a
+    /// stub's address; of a read, the slot in the GOT, which the loader fills
+    /// once. A pointer elsewhere may be written, and compares as the place
+    /// it is.
+    fn indirect(&self, kind: RefKind, target: u64, width: u8) -> Option<u64> {
+        if self.irelative.is_empty() {
+            return None;
+        }
+        let slot = match kind {
+            RefKind::Call | RefKind::Jump => self.stub_slot(target)?,
+            RefKind::Data => match indirect_slot(target) {
+                Some(slot) => slot,
+                None if width == 8 && self.in_import_table(target) => target,
+                None => return None,
+            },
+            RefKind::SlotCall | RefKind::SlotJump if self.irelative.contains_key(&target) => {
+                self.in_import_table(target).then_some(target)?
+            }
+            RefKind::SlotCall | RefKind::SlotJump if self.defined_slots.contains_key(&target) => {
+                return None;
+            }
+            RefKind::SlotCall | RefKind::SlotJump => {
+                self.stub_slot(*self.slot_holds.get(&target)?)?
+            }
+        };
+        self.irelative.contains_key(&slot).then_some(slot)
+    }
+
+    /// The slot of the indirect function whose stub starts at `address`.
+    fn stub_slot(&self, address: u64) -> Option<u64> {
+        self.ifunc_slot(self.index.at_entry(address)?.ordinal)
+    }
+
+    /// The slots of indirect functions a reference reaches, in order: the
+    /// one it names, the one of the stub whose address it takes, or those of
+    /// the pointers the place it reads holds.
+    fn indirect_slots(&self, reference: &Reference) -> Vec<u64> {
+        if self.irelative.is_empty() {
+            return Vec::new();
+        }
+        if let Some(slot) = self.indirect(reference.kind, reference.target, reference.width) {
+            return vec![slot];
+        }
+        if matches!(reference.kind, RefKind::Call | RefKind::Jump) {
+            return Vec::new();
+        }
+        if let Some(slot) = self.stub_slot(reference.target) {
+            return vec![slot];
+        }
+        self.features
+            .place_at(reference.target, reference.access())
+            .map(|place| self.features.pointers_of(place))
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|pointer| indirect_slot(*pointer).or_else(|| self.stub_slot(*pointer)))
+            .collect()
+    }
+
+    /// Whether two references keyed alike reach the same indirect
+    /// functions, as far as the builds say. A slot is known by its resolver
+    /// alone, and several indirect functions may share one: nothing in a
+    /// slot says which of them it is. Two slots correspond where the same
+    /// run of the resolver, of as many, fills them, or where each build's
+    /// symbols give the resolver one function. (A slot bound by a symbol's
+    /// name is keyed by the name.)
+    fn same_run(&self, own: &Reference, other: &Resolver<'_>, theirs: &Reference) -> bool {
+        let (left, right) = (self.indirect_slots(own), other.indirect_slots(theirs));
+        left.len() == right.len()
+            && left.iter().zip(&right).all(|(left, right)| {
+                match (self.runs.get(left), other.runs.get(right)) {
+                    (Some(left), Some(right)) => {
+                        left.one_function && right.one_function
+                            || (left.before, left.runs) == (right.before, right.runs)
+                    }
+                    (left, right) => left.is_none() && right.is_none(),
+                }
+            })
+    }
+
+    /// What tells the slots a reference reaches from others of the same
+    /// resolvers in one build and between builds (see [`Self::same_run`]):
+    /// nothing where each resolver fills one slot.
+    fn run_key(&self, reference: &Reference) -> u64 {
+        let mut hash = Hash::new(b'U');
+        for slot in self.indirect_slots(reference) {
+            if let Some(run) = self.runs.get(&slot).filter(|run| run.runs > 1) {
+                hash.u32(run.before);
+                hash.u32(run.runs);
+            }
+        }
+        hash.finish()
+    }
+
+    /// The name that says which function of the other build a function is:
+    /// one its tables give it (see [`observed_name`]), but not the name of
+    /// an indirect function whose resolver it is where the other build has
+    /// no indirect function of that name. There the name, if it has it, is
+    /// that of the function itself, not of what returns its address.
+    pub fn function_name(&self, ordinal: usize) -> Option<&'a str> {
+        let name = observed_name(self.index, ordinal)?;
+        if self.indirect_names.is_empty() {
+            return Some(name);
+        }
+        let address = self.index.function(ordinal).address;
+        if !self.indirect_names.contains(&(address, name)) {
+            return Some(name);
+        }
+        self.other_names.get(&address).copied()
+    }
+
+    /// The display label of a function whose shown name is an indirect
+    /// function's: code that goes to it goes to the resolver. `None` for any
+    /// other function.
+    pub fn resolver_label(&self, ordinal: usize) -> Option<String> {
+        let functions = &self.features.header.indirect_functions.0;
+        if functions.is_empty() {
+            return None;
+        }
+        let name = observed_name(self.index, ordinal)?;
+        let address = self.index.function(ordinal).address;
+        functions
+            .iter()
+            .any(|(resolver, function)| *resolver == address && function == name)
+            .then(|| format!("resolver of {name} (0x{address:x})"))
+    }
+
+    /// An indirect function as a display label: its name where the symbols
+    /// give the slot's resolver one, and the resolver's address.
+    pub fn indirect_label(&self, slot: u64) -> String {
+        let resolver = self.irelative.get(&slot).copied().unwrap_or_default();
+        let bound = self.defined_slots.get(&slot).map(|defined| defined.name);
+        let functions = &self.features.header.indirect_functions.0;
+        let mut names = functions.iter().filter(|row| row.0 == resolver);
+        let only = match (names.next(), names.next()) {
+            (Some((_, name)), None) => Some(name.as_str()),
+            _ => None,
+        };
+        match bound.or(only) {
+            Some(name) => format!("indirect function {name} (resolver 0x{resolver:x})"),
+            None => format!("indirect function of resolver 0x{resolver:x}"),
+        }
     }
 
     /// A data reference as the name the tables give the place at or
@@ -689,36 +946,32 @@ impl<'a> Resolver<'a> {
     /// the loader fills is a record of its own (a C++ type's information,
     /// whose first word another module's table fills).
     pub fn target(&self, kind: RefKind, target: u64, width: u8) -> Target<'a> {
+        // An indirect function: what its resolver returns, never the
+        // resolver, which a direct reference to it names.
+        if let Some(slot) = self.indirect(kind, target, width) {
+            return match self.ifunc_resolver(slot) {
+                Some(resolver) => Target::Indirect(slot, resolver),
+                None => Target::Other,
+            };
+        }
         match kind {
-            RefKind::SlotCall | RefKind::SlotJump => {
-                if let Some(resolver) = self.ifunc_resolver(target) {
-                    Target::Function(resolver)
-                } else {
-                    // A slot bound to a function of the image's own is
-                    // keyed by that function (see `Self::import_hash`).
-                    self.imports_at
+            // A slot bound to a function of the image's own is keyed by
+            // that function (see `Self::import_hash`).
+            RefKind::SlotCall | RefKind::SlotJump => self
+                .imports_at
+                .get(&target)
+                .copied()
+                .or_else(|| {
+                    self.defined_slots
                         .get(&target)
-                        .copied()
-                        .or_else(|| {
-                            self.defined_slots
-                                .get(&target)
-                                .filter(|defined| defined.proven)
-                                .map(|defined| defined.name)
-                        })
-                        .map_or(Target::Other, Target::Import)
-                }
-            }
-            // A call or jump to an indirect function's stub goes where
-            // the stub's resolver says, as a jump through its slot does.
+                        .filter(|defined| defined.proven)
+                        .map(|defined| defined.name)
+                })
+                .map_or(Target::Other, Target::Import),
             RefKind::Call | RefKind::Jump => match self.index.at_entry(target) {
-                Some(function) => match self.ifunc_slot(function.ordinal) {
-                    Some(slot) => self
-                        .ifunc_resolver(slot)
-                        .map_or(Target::Function(function.ordinal as u32), Target::Function),
-                    None => match self.thunk(function.ordinal) {
-                        Some(name) => Target::Import(name),
-                        None => Target::Function(function.ordinal as u32),
-                    },
+                Some(function) => match self.thunk(function.ordinal) {
+                    Some(name) => Target::Import(name),
+                    None => Target::Function(function.ordinal as u32),
                 },
                 None => Target::Other,
             },
@@ -732,8 +985,6 @@ impl<'a> Resolver<'a> {
                         .is_some_and(|place| place.writable)
                 {
                     Target::String(hash)
-                } else if let Some(resolver) = self.ifunc_resolver(target).filter(|_| width == 8) {
-                    Target::Function(resolver)
                 } else if let Some(name) = self.imports_at.get(&target)
                     && (width != 0 || self.in_import_table(target))
                 {
@@ -750,6 +1001,7 @@ impl<'a> Resolver<'a> {
     pub fn identity(&self, kind: RefKind, target: u64, width: u8) -> Identity {
         match self.target(kind, target, width) {
             Target::Function(ordinal) => Identity::Function(ordinal),
+            Target::Indirect(_, resolver) => Identity::Indirect(resolver),
             Target::Import(name) => Identity::Import(self.import_hash(name, kind, target)),
             Target::String(hash) => Identity::String(hash),
             Target::Other => Identity::Other,
@@ -1135,6 +1387,9 @@ fn function_names<'a>(
     for ordinal in 0..index.name_count().min(MAX_ALIAS_NAMES) {
         let name = index.name(ordinal);
         if name.kind != NameKind::Function || name.inferred_from.is_some() || name.name.is_empty() {
+            continue;
+        }
+        if resolver.indirect_names.contains(&(name.address, name.name)) {
             continue;
         }
         let Some(function) = index.at_entry(name.address) else {
@@ -1523,6 +1778,9 @@ const LOCAL_NAME: u8 = 7;
 /// same, keyed by what they do.
 const GROUP: u8 = 13;
 
+/// The tag of an indirect function, keyed by its resolver.
+const INDIRECT: u8 = 14;
+
 /// How one build's references are keyed for comparison with the other's.
 pub(crate) struct KeyContext<'k, 'a> {
     pub resolver: &'k Resolver<'a>,
@@ -1603,7 +1861,7 @@ fn member_key(
         hash.u64(*constant);
     }
     let mut proven = !side.resolver.holds_far_address(function);
-    for key in side.keys(
+    let keys = side.keys(
         ordinal,
         pair_of,
         slot_only,
@@ -1613,10 +1871,12 @@ fn member_key(
         map,
         is_old,
         deep,
-    ) {
+    );
+    for (key, reference) in keys.iter().zip(features.references_of(function)) {
         proven &= key.0 & UNPROVEN == 0;
         hash.byte(key.0);
         hash.u64(key.1);
+        hash.u64(side.resolver.run_key(reference));
     }
     Some((hash.finish(), proven))
 }
@@ -1712,6 +1972,15 @@ impl KeyContext<'_, '_> {
                 |name| (LOCAL_NAME, name),
             ),
         }
+    }
+
+    /// What a resolver returns, by the resolver's own `key`: a function
+    /// apart from the resolver.
+    fn indirect(&self, key: (u8, u64)) -> (u8, u64) {
+        let mut hash = Hash::new(b'I');
+        hash.byte(key.0 & !QUALIFIERS);
+        hash.u64(key.1);
+        (INDIRECT | key.0 & QUALIFIERS, hash.finish())
     }
 
     /// Code keyed by `seed` (its instructions) and the keys of its
@@ -1847,6 +2116,7 @@ impl KeyContext<'_, '_> {
     ) -> (u8, u64) {
         match identity {
             Identity::Function(ordinal) => self.function(ordinal, level),
+            Identity::Indirect(resolver) => self.indirect(self.function(resolver, level)),
             Identity::Import(name)
                 if self
                     .resolver
@@ -2008,11 +2278,19 @@ impl KeyContext<'_, '_> {
     }
 
     fn pointee(&self, target: u64, level: u32) -> (u8, u64) {
+        let function = |ordinal| match self.function(ordinal, level + 1) {
+            (1, pair) if (self.slot_only)(pair as u32) => (1 | UNPROVEN, pair),
+            key => key,
+        };
+        // An indirect function whose resolver starts no function.
+        if indirect_slot(target).is_some()
+            && self.resolver.identity(RefKind::Data, target, 0) == Identity::Other
+        {
+            return (INDIRECT | UNPROVEN, 0);
+        }
         match self.resolver.target(RefKind::Data, target, 0) {
-            Target::Function(ordinal) => match self.function(ordinal, level + 1) {
-                (1, pair) if (self.slot_only)(pair as u32) => (1 | UNPROVEN, pair),
-                key => key,
-            },
+            Target::Function(ordinal) => function(ordinal),
+            Target::Indirect(_, resolver) => self.indirect(function(resolver)),
             Target::Import(name) => (
                 if self.resolver.slot_unproven(RefKind::Data, target) {
                     3 | UNPROVEN
@@ -2034,6 +2312,9 @@ impl KeyContext<'_, '_> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Target<'a> {
     Function(u32),
+    /// The indirect function the slot holds: what the function of the
+    /// ordinal, its resolver, returns.
+    Indirect(u64, u32),
     Import(&'a str),
     String(u64),
     Other,
@@ -2228,7 +2509,7 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
         if let Some((import, unproven)) = resolver.stub_import(ordinal) {
             return (!unproven).then_some(import);
         }
-        let name = observed_name(resolver.index, ordinal as usize)?;
+        let name = resolver.function_name(ordinal as usize)?;
         if self.functions_by_name.get(name) != Some(&Some(ordinal)) {
             return None;
         }
@@ -2244,6 +2525,13 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
         for constant in features.constants_of(function) {
             hash.u64(*constant);
         }
+        Some(hash.finish())
+    }
+
+    /// An indirect function, by its resolver as a callee.
+    fn indirect(&self, resolver: u32) -> Option<u64> {
+        let mut hash = Hash::new(b'I');
+        hash.u64(self.callee(resolver)?);
         Some(hash.finish())
     }
 
@@ -2306,6 +2594,7 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
             }
             key.u64(match named {
                 Target::Function(callee) => self.callee(callee)?,
+                Target::Indirect(_, resolver) => self.indirect(resolver)?,
                 Target::Import(_) if resolver.slot_unproven(RefKind::Data, *pointee) => {
                     return None;
                 }
@@ -2386,6 +2675,7 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
             }
             let key = match named {
                 Target::Function(callee) => self.callee(callee)?,
+                Target::Indirect(_, resolver) => self.indirect(resolver)?,
                 Target::Import(_) if resolver.slot_unproven(reference.kind, reference.target) => {
                     return None;
                 }
@@ -2412,6 +2702,7 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
                 }
             };
             hash.u64(key);
+            hash.u64(resolver.run_key(reference));
             // A reference through a slot of the image's own symbol, by the
             // symbol (see `KeyContext::through_slot`).
             if let Some(symbol) = resolver.slot_symbol(reference) {
@@ -2471,7 +2762,7 @@ impl<'a> Side<'a> {
             })
             .collect();
         let observed = (0..count)
-            .map(|ordinal| observed_name(index, ordinal))
+            .map(|ordinal| resolver.function_name(ordinal))
             .collect();
         let mut shared_names = HashSet::new();
         for (index, count) in [(index, count), (other_index, other.functions.len())] {
@@ -2523,7 +2814,11 @@ impl<'a> Side<'a> {
                     side.resolver
                         .identity(reference.kind, reference.target, reference.width);
                 match identity {
-                    Identity::Function(callee) if reference.kind.is_transfer() => {
+                    // A call of an indirect function is evidence for the
+                    // pair of its resolver, which nothing else calls.
+                    Identity::Function(callee) | Identity::Indirect(callee)
+                        if reference.kind.is_transfer() =>
+                    {
                         side.callees[ordinal].push(callee);
                     }
                     Identity::Import(hash) => imports.push(hash),
@@ -2858,7 +3153,7 @@ impl<'a> Side<'a> {
             .resolver
             .target(reference.kind, reference.target, reference.width)
         {
-            Target::Function(callee) => targets.push(callee),
+            Target::Function(callee) | Target::Indirect(_, callee) => targets.push(callee),
             Target::Other if reference.kind.is_transfer() => {
                 if let Some(holder) = features.function_holding(reference.target) {
                     targets.push(holder);
@@ -2876,7 +3171,7 @@ impl<'a> Side<'a> {
                     .or_else(|| features.place_any(reference.target))
                 {
                     for pointee in features.pointers_of(place) {
-                        if let Target::Function(callee) =
+                        if let Target::Function(callee) | Target::Indirect(_, callee) =
                             self.resolver.target(RefKind::Data, *pointee, 0)
                         {
                             targets.push(callee);
@@ -2895,6 +3190,9 @@ impl<'a> Side<'a> {
         use_names
             .then(|| self.observed[ordinal as usize].map(name_hash))
             .flatten()
+            // The stub of an indirect function is not the function its name
+            // is in the other build.
+            .filter(|_| self.ifunc[ordinal as usize].is_none())
             .filter(|name| !self.shared_names.contains(name))
     }
 
@@ -4236,6 +4534,26 @@ pub(crate) fn rests_on_callers(pair: &Pair) -> bool {
         )
 }
 
+/// Marks unproven the references of two bodies that are keyed alike and may
+/// reach indirect functions that share a resolver but are not the same (see
+/// [`Resolver::same_run`]).
+pub(crate) fn unprove_other_runs(
+    old: (&Resolver<'_>, &[Reference], &mut [(u8, u64)]),
+    new: (&Resolver<'_>, &[Reference], &mut [(u8, u64)]),
+) {
+    let ((old, old_references, old_keys), (new, new_references, new_keys)) = (old, new);
+    if old_keys.len() != new_keys.len() || old.runs.is_empty() && new.runs.is_empty() {
+        return;
+    }
+    let keys = old_keys.iter_mut().zip(new_keys);
+    for ((left, right), (own, theirs)) in keys.zip(old_references.iter().zip(new_references)) {
+        if left == right && left.0 & UNPROVEN == 0 && !old.same_run(own, new, theirs) {
+            left.0 |= UNPROVEN;
+            right.0 |= UNPROVEN;
+        }
+    }
+}
+
 /// The tokens of one function combined with the keys of each
 /// instruction's references (see [`reference_keys`]).
 pub(crate) fn combined_tokens(
@@ -4836,6 +5154,10 @@ fn classify(
             }
         }
     }
+    unprove_other_runs(
+        (&old.resolver, old.features.references_of(of), &mut old_keys),
+        (&new.resolver, new.features.references_of(nf), &mut new_keys),
+    );
     let left = combined_tokens(
         old.features.strict_of(of),
         old.features.references_of(of),

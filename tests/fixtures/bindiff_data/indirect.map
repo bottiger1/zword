@@ -1,0 +1,1 @@
+{ global: n_call; n_tail; n_cond; n_cmp; n_store; n_table; n_shared; n_wrapped; n_pointer; n_set; n_other; k_*; local: *; };

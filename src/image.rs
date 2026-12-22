@@ -4690,6 +4690,11 @@ impl Image {
             if symbol.is_undefined() {
                 continue;
             }
+            // gold binds a slot by a local symbol where a version script
+            // hides an indirect function: no other module interposes it.
+            if symbol.elf_symbol().st_bind() == elf::STB_LOCAL {
+                continue;
+            }
             let unique = symbol.elf_symbol().st_bind().0 == STB_GNU_UNIQUE;
             let lookup = match (unique, own_first) {
                 (false, false) => SlotLookup::Scope,
@@ -6338,8 +6343,9 @@ impl Image {
     /// The slots of an x86-64 ELF image that an indirect function's
     /// resolver fills, each with the resolver's address: an `IRELATIVE`
     /// relocation's (its addend), or a slot bound to an `STT_GNU_IFUNC`
-    /// symbol the image defines (its value). At most `limit`; empty when
-    /// the tables do not read.
+    /// symbol the image defines (its value). In the order of the
+    /// relocations, which is the order the loader runs the resolvers in. At
+    /// most `limit`; empty when the tables do not read.
     pub(crate) fn elf_irelative_slots(&self, limit: usize) -> Vec<(u64, u64)> {
         self.read_elf_irelative_slots(limit).unwrap_or_default()
     }
@@ -6401,9 +6407,110 @@ impl Image {
                 slots.push((address, symbol.address()));
             }
         }
-        slots.sort_unstable();
-        slots.dedup();
+        // A slot two relocations fill holds what the last one gives it.
+        let last: std::collections::HashMap<u64, usize> = slots
+            .iter()
+            .enumerate()
+            .map(|(at, (slot, _))| (*slot, at))
+            .collect();
+        let mut at = 0;
+        slots.retain(|(slot, _)| {
+            at += 1;
+            last[slot] == at - 1
+        });
         Ok(slots)
+    }
+
+    /// The indirect functions an x86-64 ELF image defines, by the
+    /// `STT_GNU_IFUNC` symbols of its symbol tables: each symbol's value,
+    /// which is its resolver, and its name, by address; and whether they are
+    /// every one of the image's: it has a full symbol table (`.symtab`), and
+    /// the linker made none of them an ordinary function at its stub (as it
+    /// does in an executable that takes the function's address without the
+    /// GOT). At most `limit`.
+    pub(crate) fn elf_indirect_functions(&self, limit: usize) -> (Vec<(u64, String)>, bool) {
+        self.read_elf_indirect_functions(limit)
+            .unwrap_or((Vec::new(), false))
+    }
+
+    fn read_elf_indirect_functions(&self, limit: usize) -> Result<(Vec<(u64, String)>, bool)> {
+        use object::{Object, ObjectSymbol, ObjectSymbolTable};
+        let mut found = Vec::new();
+        if self.info.format != "elf" || self.info.architecture != "x86_64" {
+            return Ok((found, false));
+        }
+        let stubs = self.elf_stub_ranges();
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("image file lock poisoned"))?;
+        let cache = object::read::ReadCache::new(file.try_clone()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object::File::Elf64(image) = object::File::parse(&bounded)? else {
+            return Ok((found, false));
+        };
+        let mut every = image.symbol_table().is_some();
+        for table in [image.symbol_table(), image.dynamic_symbol_table()] {
+            for symbol in table.iter().flat_map(|table| table.symbols()) {
+                if symbol.is_undefined() || symbol.address() == 0 {
+                    continue;
+                }
+                let kind = symbol.elf_symbol().st_type();
+                if kind.0 != STT_GNU_IFUNC {
+                    every &= kind != elf::STT_FUNC
+                        || !stubs
+                            .iter()
+                            .any(|(start, end)| (*start..*end).contains(&symbol.address()));
+                    continue;
+                }
+                if found.len() >= limit {
+                    return Ok((found, false));
+                }
+                if let Ok(name) = symbol.name()
+                    && !name.is_empty()
+                {
+                    found.push((symbol.address(), name.to_owned()));
+                } else {
+                    every = false;
+                }
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        Ok((found, every))
+    }
+
+    /// The address ranges of the sections that hold an x86-64 ELF image's
+    /// PLT stubs: `.plt`, `.plt.sec`, `.plt.got`, and `.iplt`, where lld puts
+    /// those of indirect functions.
+    pub(crate) fn elf_stub_ranges(&self) -> Vec<(u64, u64)> {
+        use object::{Object, ObjectSection};
+        if self.info.format != "elf" || self.info.architecture != "x86_64" {
+            return Vec::new();
+        }
+        let Some(clone) = self.file.lock().ok().and_then(|file| file.try_clone().ok()) else {
+            return Vec::new();
+        };
+        let cache = object::read::ReadCache::new(clone);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let Ok(parsed) = object::File::parse(&bounded) else {
+            return Vec::new();
+        };
+        parsed
+            .sections()
+            .filter(|section| {
+                matches!(
+                    section.name(),
+                    Ok(".plt" | ".plt.sec" | ".plt.got" | ".iplt")
+                )
+            })
+            .map(|section| {
+                (
+                    section.address(),
+                    section.address().saturating_add(section.size()),
+                )
+            })
+            .collect()
     }
 
     /// The lazy-binding entries of an x86-64 ELF image's PLT sections that

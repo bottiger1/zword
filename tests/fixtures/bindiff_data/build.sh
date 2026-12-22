@@ -845,35 +845,24 @@ for e in base edit; do
   gcc $B -Wl,-e,cx_main -o cold_mixed_$e.elf cold_mixed_a.o cold_mixed_b.o
   rm cold_mixed_a.o cold_mixed_b.o
 done
-# cold_order.c: tail calls the order of the unwind table proves, linked by GNU
-# ld, and by gold with folding, where it proves none. Position-independent,
-# for the dynamic section, which tells the linkers apart.
-P="$B -fPIE -pie"
-for e in base edit; do
-  def=; [ $e = edit ] && def=-DEDIT
-  gcc $P -Wl,-e,ct_main -fno-toplevel-reorder $def -o cold_order_ld_${e}_n.elf cold_order.c
-  gcc $P -Wl,-e,ct_main -fno-toplevel-reorder -ffunction-sections -fuse-ld=gold \
-    -Wl,--icf=all $def -o cold_order_fold_${e}_n.elf cold_order.c
-  for k in ld fold; do
-    strip --strip-all -o cold_order_${k}_$e.elf cold_order_${k}_${e}_n.elf
-  done
+# indirect.c: users of an indirect function and of its resolver, where the
+# image binds both itself: -Bsymbolic (bsym), names a version script keeps
+# local with a lazy PLT (local), with an IBT PLT bound at start-up (now),
+# without a PLT (noplt) and by gold (gold), ld.lld (lld), static and
+# static-pie programs; _s without symbols.
+FN="-O2 -g0 -fno-stack-protector -fno-asynchronous-unwind-tables -nostdlib -Wl,--build-id=none -Wl,-z,noseparate-code"
+FS="-fPIC -shared -Wl,--version-script=indirect.map"
+for e in 1 2 3 4 5 6; do
+  gcc $FN -DEDIT=$e -fPIC -shared -fcf-protection=none -Wl,-Bsymbolic -o indirect_bsym_$e.so indirect.c
+  gcc $FN -DEDIT=$e $FS -fcf-protection=none -Wl,-z,lazy -o indirect_local_$e.so indirect.c
+  gcc $FN -DEDIT=$e $FS -fcf-protection=full -Wl,-z,now -o indirect_now_$e.so indirect.c
+  gcc $FN -DEDIT=$e $FS -fno-plt -fcf-protection=none -o indirect_noplt_$e.so indirect.c
+  gcc ${FN% -Wl,-z,*} -DEDIT=$e $FS -fuse-ld=gold -o indirect_gold_$e.so indirect.c
+  gcc ${FN%% -nostdlib*} -DEDIT=$e -fPIC -c -o /tmp/indirect.o indirect.c
+  zig ld.lld -shared -Bsymbolic --build-id=none -o indirect_lld_$e.so /tmp/indirect.o
+  gcc $FN -DEDIT=$e -DEXE -fno-pie -static -o indirect_static_$e.elf indirect.c
+  gcc $FN -DEDIT=$e -DEXE -fPIE -static-pie -o indirect_static_pie_$e.elf indirect.c
+  strip -o indirect_local_${e}_s.so indirect_local_$e.so
+  strip -o indirect_static_${e}_s.elf indirect_static_$e.elf
 done
-# cold_slot.c: a computed goto through a static variable (GNU ld).
-# cold_text.c: lld 22 (the one in zig) folds, with the layout of GNU ld that
-# -Ttext gives it, and without its mark in .comment.
-for e in base edit; do
-  def=; [ $e = edit ] && def=-DEDIT
-  gcc $P -Wl,-e,cs_main -fno-toplevel-reorder $def -o cold_slot_${e}_n.elf cold_slot.c
-  gcc $P -Wl,-e,ct_main -fno-toplevel-reorder -ffunction-sections -fuse-ld=lld \
-    -Wl,--icf=all -Wl,-Ttext=0x100000 $def -o cold_text_${e}_n.elf cold_text.c
-  for k in slot text; do
-    objcopy -R .comment cold_${k}_${e}_n.elf
-    strip --strip-all -o cold_${k}_$e.elf cold_${k}_${e}_n.elf
-  done
-done
-# hook_table.c: a tail call through a static pointer beside a constant table.
-for e in base edit; do
-  def=; [ $e = edit ] && def=-DEDIT
-  gcc $P -Wl,-e,ht_main $def -o hook_table_${e}_n.elf hook_table.c
-  strip --strip-all -o hook_table_$e.elf hook_table_${e}_n.elf
-done
+rm /tmp/indirect.o
