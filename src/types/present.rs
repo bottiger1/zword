@@ -5342,6 +5342,32 @@ impl Context<'_> {
         }
         match self.read_of(spelled)? {
             Read::Integer { .. } => {
+                // Returned as an integer no wider than it.
+                if self.integer_result.is_some_and(|bytes| bytes <= size)
+                    && text[..start].ends_with("return ")
+                    && text[end..].starts_with(';')
+                {
+                    return Some(LineEdit {
+                        start,
+                        end,
+                        text: format!("{bits}({shown})"),
+                        kind: "parameter",
+                        was: text[start..end].to_owned(),
+                    });
+                }
+                // The low lane cut off: `(uint32_t)xmm1` is the bits.
+                if let Some((from, whole)) = self.low_bits(text, start, size)
+                    && !text[end..].starts_with(['[', '.'])
+                {
+                    let cast = if whole { "" } else { &text[from..start] };
+                    return Some(LineEdit {
+                        start: from,
+                        end,
+                        text: format!("{cast}{bits}({shown})"),
+                        kind: "parameter",
+                        was: text[from..end].to_owned(),
+                    });
+                }
                 // The bits within the scalar's width: the register spelled
                 // no wider, converted to an integer no wider first
                 // (`(uint32_t)xmm0`), or an operand of a statement whose
@@ -5362,6 +5388,15 @@ impl Context<'_> {
             }
             _ => None,
         }
+    }
+
+    /// Where the conversion before `start` that takes no more than the low
+    /// `size` bytes of a register starts, and whether it takes them as they
+    /// are (`(uint32_t)xmm1` of a `float`).
+    fn low_bits(&self, text: &str, start: usize, size: u64) -> Option<(usize, bool)> {
+        let (from, spelling) = operand::conversion(text, start)?;
+        let bytes = operand::integer(spelling).filter(|bytes| *bytes <= size)?;
+        Some((from, bytes == size && spelling.starts_with("uint")))
     }
 
     /// The clause that says which `float` or `double` parameter each XMM
@@ -11006,10 +11041,7 @@ mod tests {
                     "    return (uint32_t)xmm0 >> 0x17;",
                     "}",
                 ][..],
-                &[
-                    "    return (uint32_t)((uint128_t)__float_bits(f)) >> 0x17;",
-                    "}",
-                ][..],
+                &["    return __float_bits(f) >> 0x17;", "}"][..],
             ),
             (
                 0x3000,
@@ -12597,7 +12629,7 @@ mod tests {
                         "    return (uint32_t)xmm0;",
                         "}",
                     ],
-                    &["    return (uint32_t)((uint128_t)__float_bits(f));", "}"],
+                    &["    return __float_bits(f);", "}"],
                 ),
                 (
                     0x7000,

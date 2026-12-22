@@ -1364,11 +1364,11 @@ fn typed_text_is_the_source_again() {
         let plain = plain["pseudocode"].as_str().unwrap();
         assert!(!plain.contains("item"), "{plain}");
     }
-    let moved = text(&msvc, "move_to");
-    assert!(moved.contains("item->at.y = from->weight;"), "{moved}");
-    let moved = text(&gcc, "move_to");
-    assert!(moved.contains("float v1 = from->weight;"), "{moved}");
-    assert!(moved.contains("item->at.y = v1;"), "{moved}");
+    for id in [&msvc, &gcc] {
+        let moved = text(id, "move_to");
+        assert!(moved.contains("float v1 = from->weight;"), "{moved}");
+        assert!(moved.contains("item->at.y = v1;"), "{moved}");
+    }
     // A pointer that is a global, held in a local.
     let select = text(&msvc, "select_caps");
     assert!(select.contains("struct Item *v1 = current;"), "{select}");
@@ -1566,7 +1566,10 @@ fn a_prototype_declares_what_the_text_names() {
     );
     // Bits are not converted to a number.
     let fill = text(&ids[0], "fill");
-    assert!(fill.contains("p[(uint64_t)i] = v->y;"), "{fill}");
+    assert!(
+        fill.contains("float v1 = v->y;") && fill.contains("    p[(uint64_t)i] = v1;"),
+        "{fill}"
+    );
     let turn = text(&ids[0], "turn");
     assert!(
         turn.contains("uint32_t v1 = ((uint32_t *)p)[(uint64_t)j];")
@@ -1847,4 +1850,69 @@ fn a_pdb_prototype_names_an_enumerator_only_with_its_assumption() {
         ),
         "{shade}"
     );
+}
+
+/// The typed text of a named function.
+type TextOf = Box<dyn Fn(&str) -> String>;
+
+/// The typed text of each named function of `NAME.dll` (with its PDB) and
+/// `NAME.so` of a fixture directory.
+fn both_images(scratch: &Path, name: &str) -> [TextOf; 2] {
+    let input = scratch.join("in");
+    let store = scratch.join("store");
+    let file = |ending: &str| fixture(&format!("../typed_{name}/{name}.{ending}"), &input);
+    let (dll, pdb, so) = (file("dll"), file("pdb"), file("so"));
+    [vec![dll, pdb], vec![so]].map(|files| {
+        let mut arguments = vec!["types-load"];
+        arguments.extend(files.iter().map(|file| file.to_str().unwrap()));
+        let loaded = run(&store, &arguments);
+        assert_eq!(loaded["status"], "applied", "{loaded}");
+        let id = loaded["binary_id"].as_str().unwrap().to_owned();
+        let store = store.clone();
+        Box::new(move |name: &str| {
+            run(&store, &["decompile", &id, name])["pseudocode"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        }) as TextOf
+    })
+}
+
+/// `typed_lanes`: the low lane of the register a `float` or `double`
+/// parameter arrives in is the parameter, moved as a number into a place
+/// the source declares a number and as its bits into an integer.
+#[test]
+fn a_float_lane_is_the_parameter() {
+    let scratch = fixtures::Scratch::new("types-lanes");
+    let [msvc, gcc] = both_images(&scratch.0, "lanes");
+    for text in [&msvc, &gcc] {
+        for (name, holds) in [
+            ("put_f", "    m->f = value;"),
+            ("put_d", "    m->d = value;"),
+            ("put_union", "    m->u.f = value;"),
+            (
+                "put_at",
+                "    *(float*)((uint64_t)m + i * 4 + 0x20) = value;",
+            ),
+            ("put_second", "    m->f = b;"),
+            ("put_second", " = a;"),
+            ("bits_f", "__float_bits(value)"),
+            ("bits_d", "__double_bits(value)"),
+            ("put_bits_f", "    m->bits = __float_bits(value);"),
+            ("put_bits_d", "    m->wide = __double_bits(value);"),
+            ("pass_f", " value)"),
+            ("pass_d", " value)"),
+            ("both", "    m->f = value;"),
+        ] {
+            let text = text(name);
+            assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
+            assert!(
+                !text.contains("uint128_t") && !text.contains("(uint32_t)xmm"),
+                "{name}:\n{text}"
+            );
+        }
+    }
+    // In the other register than the result. g++ leaves it where it is.
+    assert!(msvc("same_f").contains("return value;"));
+    assert!(msvc("same_d").contains("return value;"));
 }

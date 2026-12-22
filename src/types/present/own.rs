@@ -350,6 +350,20 @@ fn uses(function: &[SourceLine]) -> Option<(Vec<String>, BTreeMap<String, Uses>)
     Some((codes, uses))
 }
 
+/// The register `value` takes the low lane of (`(uint32_t)xmm1`), with the
+/// integer it is taken as and its bytes.
+fn low_lane_of(value: &str) -> Option<(&str, &'static str, u64)> {
+    [("uint32_t", 4), ("uint64_t", 8)]
+        .into_iter()
+        .find_map(|(spelled, size)| {
+            let register = value
+                .strip_prefix('(')?
+                .strip_prefix(spelled)?
+                .strip_prefix(')')?;
+            Some((register, spelled, size))
+        })
+}
+
 impl Context<'_> {
     /// Whether the text declares `ident` with its own type now: a parameter
     /// of the prototype, or a variable declared anew.
@@ -531,7 +545,10 @@ impl Context<'_> {
                         let (places, _) = self.places_of(&function[line]);
                         numbers += usize::from(
                             self.number_place(&places, code, step.place)
-                                .is_some_and(|(_, bytes)| bytes == size),
+                                .is_some_and(|(_, bytes)| bytes == size)
+                                || self
+                                    .float_element(code, step.place)
+                                    .is_some_and(|(_, bytes)| bytes == size),
                         );
                     }
                 }
@@ -777,10 +794,36 @@ impl Context<'_> {
         for step in moves(code) {
             let (from, to) = step.value;
             let value = code[from..to].trim();
+            let place = &code[step.place.0..step.place.1];
+            // The low lane cut off, moved as it is.
+            if let Some((register, spelled, size)) = low_lane_of(value)
+                && self.float_register(register) == Some(size)
+                && let Some(rest) = place
+                    .strip_prefix("*(")
+                    .and_then(|rest| rest.strip_prefix(spelled))
+                && rest.starts_with("*)")
+            {
+                let at = step.place.0 + "*(".len();
+                let float = if size == 4 { "float" } else { "double" };
+                // Both or neither: bits kept as a number are another number.
+                let mut both = edits.clone();
+                let shown = self.display(register);
+                if replace(
+                    &mut both,
+                    text,
+                    at,
+                    at + spelled.len(),
+                    float.to_owned(),
+                    "type",
+                ) && replace(&mut both, text, from, to, shown, "parameter")
+                {
+                    *edits = both;
+                }
+                continue;
+            }
             let Some(size) = self.float_register(value) else {
                 continue;
             };
-            let place = &code[step.place.0..step.place.1];
             let (spelled, bits) = if size == 4 {
                 ("uint32_t", "__float_bits")
             } else {
@@ -839,8 +882,11 @@ impl Context<'_> {
         {
             return (*bytes == size).then(|| value.to_owned());
         }
-        if self.float_register(value) == Some(size) {
-            return Some(self.display(value));
+        let register = low_lane_of(value)
+            .filter(|(_, _, bytes)| *bytes == size)
+            .map_or(value, |(register, _, _)| register);
+        if self.float_register(register) == Some(size) {
+            return Some(self.display(register));
         }
         if let Some((end, bytes)) = self.float_element(code, (from, to)) {
             let close = from + code[from..to].trim_end().len();
