@@ -4234,15 +4234,15 @@ fn variables_read_only_as_one_vector_type_are_declared_with_it() {
         .expect("row 0x180002730");
     let text = &row.2;
     for expected in [
-        "    __m128d v68",
-        "    double v38",
-        "    double v76",
-        "        v38 = 0.0;",
+        "    __m128d v67",
+        "    double v37",
+        "    double v75",
+        "        v37 = 0.0;",
     ] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
     assert!(!text.contains("(__m128d)0;"), "{text}");
-    assert!(!text.contains("_mm_cvtsd_f64((__m128d)v76)"), "{text}");
+    assert!(!text.contains("_mm_cvtsd_f64((__m128d)v75)"), "{text}");
 }
 
 /// Whether `text` claims no return type (`/*?*/` before its declaration)
@@ -4409,7 +4409,7 @@ fn rotated_loops_print_as_the_loops_they_compile_from() {
             ],
             vec![
                 // find: two exits.
-                ("0x14b0", "    while (v2 != rsi) {"),
+                ("0x14b0", "    while (v1 != rsi) {"),
                 // list_sum: the step is a load.
                 ("0x1510", "    while (v1 != 0) {"),
                 // nested: the inner loop has two exits.
@@ -5507,6 +5507,23 @@ fn a_return_register_left_over_from_other_work_is_guessed_void() {
     assert!(!text.contains("return /*?*/"), "{text}");
     let text = decompiled(&store, &[&cold.path, "b_check", "--readable"]);
     assert_eq!(text.matches("return 1;").count(), 2, "{text}");
+}
+
+/// `n = p->limit; if (p->limit == 77) n = p->next;` with one load: the
+/// test and the join read one variable, and the load is made once.
+#[test]
+fn a_load_a_test_and_a_join_read_is_one_variable() {
+    let bytes = include_bytes!("fixtures/leftover_results/results.dll");
+    let cold = Cold::new("onecall-joined-load", bytes);
+    let text = decompiled(&cold.store("store"), &[&cold.path, "r_limit_or_next"]);
+    assert!(
+        text.contains(
+            "    uint64_t v1 = rcx->field_4;\n    if ((uint32_t)v1 == 0x4d) v1 = rcx->field_8;\n"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("rcx->field_8 = v1 * 3;"), "{text}");
+    assert_eq!(text.matches("rcx->field_4").count(), 1, "{text}");
 }
 
 /// `for (i = 0; i < count; i++)` over a call, with the 32-bit counter in a

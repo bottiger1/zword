@@ -342,6 +342,103 @@ pub(crate) fn narrow_joins(function: &mut Function) -> bool {
     true
 }
 
+/// Readers of a load's own width that may read the join's value instead:
+/// each is a cast in the text, where a variable of its own is one copy.
+const MAX_NARROW_READERS: usize = 3;
+
+/// Give a load that a 64-bit join takes zero-extended and that a few other
+/// values read as it is one variable. `mov eax, [p]; test eax, eax; jz` to
+/// a return joins RAX, so the text had `v1 = *p; v2 = v1; if (v1 == 0)`:
+/// the load's other readers now read the low part of the extension, which
+/// is the same bits, and the load has the one reader and is still made
+/// once, where it was. Whether any changed.
+pub(crate) fn join_loads(function: &mut Function) -> bool {
+    // Values a join reads, and every other reader: its block and itself, or
+    // `None` for the terminator.
+    let mut joined: HashSet<ValueId> = HashSet::new();
+    let mut readers: HashMap<ValueId, Vec<Option<ValueId>>> = HashMap::new();
+    for block in &function.blocks {
+        for &phi in &block.phis {
+            function.value(phi).op.for_each_operand(|operand| {
+                joined.insert(operand);
+            });
+        }
+        for &id in &block.body {
+            function.value(id).op.for_each_operand(|operand| {
+                readers.entry(operand).or_default().push(Some(id));
+            });
+        }
+        block
+            .term
+            .for_each_operand(|operand| readers.entry(operand).or_default().push(None));
+    }
+    let mut parts: HashMap<ValueId, (ValueId, ValueId)> = HashMap::new();
+    for index in 0..function.blocks.len() {
+        let mut at = 0;
+        while at < function.blocks[index].body.len() {
+            let wide = function.blocks[index].body[at];
+            at += 1;
+            let value = function.value(wide);
+            let Op::Ext {
+                signed: false,
+                v: load,
+            } = value.op
+            else {
+                continue;
+            };
+            let narrow = function.value(load);
+            if value.bits != 64
+                || !joined.contains(&wide)
+                || joined.contains(&load)
+                || !matches!(narrow.op, Op::Load { .. })
+                || narrow.class != Class::Int
+                || function.split_reads.contains(&load)
+                || parts.contains_key(&load)
+                || function.values.len() >= MAX_VALUES
+            {
+                continue;
+            }
+            let others = readers[&load].iter().filter(|&&by| by != Some(wide));
+            if !(1..=MAX_NARROW_READERS).contains(&others.count()) {
+                continue;
+            }
+            let body = &function.blocks[index].body;
+            let Some(from) = body[..at - 1].iter().position(|&id| id == load) else {
+                continue;
+            };
+            let part = Value {
+                op: Op::Extract { lo: 0, v: wide },
+                uses: 0,
+                rule: None,
+                ..narrow.clone()
+            };
+            let id = function.values.len() as ValueId;
+            function.values.push(part);
+            let body = &mut function.blocks[index].body;
+            body.remove(at - 1);
+            body.splice(from + 1..from + 1, [wide, id]);
+            at += 1;
+            parts.insert(load, (wide, id));
+        }
+    }
+    if parts.is_empty() {
+        return false;
+    }
+    for (at, value) in function.values.iter_mut().enumerate() {
+        value.op.map_operands(|operand| match parts.get(&operand) {
+            Some(&(wide, part)) if wide != at as ValueId => part,
+            _ => operand,
+        });
+    }
+    for block in &mut function.blocks {
+        block
+            .term
+            .map_operands(|operand| parts.get(&operand).map_or(operand, |&(_, part)| part));
+    }
+    function.recount();
+    true
+}
+
 /// Move each loop step whose only readers are the loop's join and values
 /// of its latch to the latch, just before its first reader there.
 pub(crate) fn sink_steps(function: &mut Function) {

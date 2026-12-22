@@ -89,3 +89,15 @@ API void v_each(struct item **all, int count) {
     for (i = 0; i < count; i++)
         length(all[i]);
 }
+
+/* A load that a test reads as it is and a wider value takes. */
+API unsigned long long r_limit_or_next(struct item *p) {
+    unsigned int limit = p->limit;
+    unsigned long long n = limit;
+    if (limit == 77)
+        n = (unsigned long long)p->next;
+    p->next = (struct item *)(n * 3);
+    p->on = 1;
+    seen = 5;
+    return n;
+}
