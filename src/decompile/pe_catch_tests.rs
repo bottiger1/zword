@@ -244,7 +244,7 @@ fn a_register_the_continuation_reads_first_is_named() {
     // A register the convention preserves is named, not listed.
     assert!(
         text.ends_with(
-            "void exception_continuation_140001011() {\n    __continue_in_body(0x14000100c); // rax = rbx + rbx + 1\n}"
+            "void exception_continuation_140001011() {\n    __continue_in_body(0x14000100c); // rax = rbx * 2 + 1\n}"
         ),
         "{text}"
     );
@@ -281,7 +281,7 @@ fn the_exception_code_a_c_scope_continuation_reads_is_declared_by_its_note_alone
     let text = run(&graph).text();
     assert!(text.contains("rax then holds the exception code"), "{text}");
     let routine = &text[text.find("exception_continuation_140001011(").expect(&text)..];
-    assert!(routine.contains("rax = rax + rax + 1"), "{text}");
+    assert!(routine.contains("rax = rax * 2 + 1"), "{text}");
     assert!(!text.contains("read as the caller left"), "{text}");
 }
 

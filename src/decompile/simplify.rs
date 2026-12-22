@@ -1051,6 +1051,39 @@ impl<'a> Cx<'a> {
         self.requeue_users(v);
     }
 
+    /// Record as read (`Function::split_reads`) what the operation of `v`
+    /// is computed from, down to the operands of `new`, which replaces it.
+    /// An intermediate product or a masked count is also what a register
+    /// holds; were its reader forgotten, it would look like a value made
+    /// for the call or the return the register reaches.
+    fn keep_reads(&mut self, v: ValueId, new: &Op) {
+        const MAX_KEPT: usize = 16;
+        let mut kept = Vec::new();
+        let mut at = v;
+        for next in 0.. {
+            let start = kept.len();
+            let op = &self.function.values[at as usize].op;
+            if matches!(op, Op::Bin(..) | Op::Ext { .. } | Op::Extract { .. }) {
+                op.for_each_operand(|operand| kept.push(operand));
+            }
+            for index in (start..kept.len()).rev() {
+                let id = self.find(kept[index]);
+                let mut stays = self.function.values[id as usize].op.is_leaf();
+                new.for_each_operand(|operand| stays |= operand == id);
+                if stays || kept[..start].contains(&id) {
+                    kept.swap_remove(index);
+                } else {
+                    kept[index] = id;
+                }
+            }
+            if next >= kept.len() || kept.len() >= MAX_KEPT {
+                break;
+            }
+            at = kept[next];
+        }
+        self.function.split_reads.extend(kept);
+    }
+
     /// Values a rule made before it gave up, or before it forwarded, stay
     /// where they were placed and cite the value they were made for.
     fn adopt_created(&mut self, v: ValueId, rule: RuleId) {
@@ -1107,6 +1140,9 @@ impl<'a> Cx<'a> {
                         }
                     }
                     Some(Action::Rewrite(op)) => {
+                        if rules::reads_through(rule.id) {
+                            self.keep_reads(v, &op);
+                        }
                         self.rewrite(v, op, rule.id);
                         fired = true;
                         break;
@@ -1285,6 +1321,15 @@ impl<'a> Cx<'a> {
             }
             self.function.blocks[block].phis = phis;
             self.function.blocks[block].body = body;
+        }
+        if !self.function.split_reads.is_empty() {
+            let mut read = std::mem::take(&mut self.function.split_reads);
+            for id in &mut read {
+                *id = self.find(*id);
+            }
+            read.sort_unstable();
+            read.dedup();
+            self.function.split_reads = read;
         }
         (self.budget, self.limit)
     }

@@ -1116,10 +1116,7 @@ fn a_value_widened_on_both_sides_keeps_one_extension() {
     // add rcx, rax: the 64-bit sum, which carries into bit 32.
     let text = both_sides(&[0x89, 0xc8], &[0x48, 0x01, 0xc1]);
     assert!(!text.contains("rcx + rcx"), "{text}");
-    assert!(
-        text.contains("rcx + (uint64_t)rcx") || text.contains("(uint64_t)rcx + rcx"),
-        "{text}"
-    );
+    assert!(text.contains("(uint64_t)rcx * 2"), "{text}");
     // Counter-case: a 64-bit other operand lets the extension go.
     // mov eax, ecx; imul rax, rdx; ret
     let text = current_text(&[&[0x89, 0xc8], &[0x48, 0x0f, 0xaf, 0xc2], RET]);

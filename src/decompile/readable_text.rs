@@ -133,8 +133,8 @@ pub struct Readable {
     pub buffers: Vec<StackBuffer>,
 }
 
-/// The value whose low `from` bits an exact sign-extension idiom of `id`
-/// extends, and `from`: `(zext(x) ^ 2^(from-1)) - 2^(from-1)` (or `+` the
+/// The value whose low `from` bits a sign extension `id` or an exact idiom
+/// of one extends, and `from`: `(zext(x) ^ 2^(from-1)) - 2^(from-1)` (or `+` the
 /// negated constant) with `zext` an unsigned extension of an M-bit `x`, and
 /// `asr(x << k, k)` with `from = N - k`. Only 8, 16 and 32 bits are taken,
 /// at a result width of 32 or 64 bits. The value returned is the one to
@@ -160,6 +160,10 @@ pub fn sign_extension(
         _ => None,
     };
     match value.op {
+        Op::Ext { signed: true, v } => {
+            let from = function.value(v).bits;
+            (matches!(from, 8 | 16 | 32) && from < bits).then_some((v, from))
+        }
         Op::Bin(op @ (BinaryOp::Subtract | BinaryOp::Add), left, right) => {
             let subtracted = constant(right)?;
             let Op::Bin(BinaryOp::Xor, a, b) = function.value(left).op else {

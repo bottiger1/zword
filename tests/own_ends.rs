@@ -60,7 +60,7 @@ fn a_versioned_name_a_program_may_define_does_not_end_a_path() {
         assert!(
             !text.contains("__no_fallthrough()")
                 && text.contains(" + 0xb;")
-                && text.contains(" * 2;"),
+                && text.contains(" * 3;"),
             "{callee}:\n{text}"
         );
     }

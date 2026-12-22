@@ -1030,7 +1030,10 @@ fn a_table_indexed_by_an_extension_of_the_compared_value_is_a_switch() {
     assert!(printed.contains("switch ("), "{printed}");
     assert!(!printed.contains("__jump_indirect"), "{printed}");
     traces(&ir, &output);
-    // Without the reloaded-selector rule it stays an indirect jump.
-    let printed = text(&run(&ir, Some(table_side())));
-    assert!(printed.contains("__jump_indirect"), "{printed}");
+    // The extension is one operation, so the table is found without the
+    // reloaded-selector rule too.
+    let output = run(&ir, Some(table_side()));
+    let printed = text(&output);
+    assert!(printed.contains("switch ("), "{printed}");
+    traces(&ir, &output);
 }

@@ -1100,10 +1100,7 @@ fn readable_text_prints_sign_extension_idioms_as_casts() {
     let (after, before) = readable("sign extension", &ir, &source);
     let old = before.decompilation.text();
     let text = after.decompilation.text();
-    assert!(
-        old.contains("((uint64_t)(uint32_t)rdi ^ 0x80000000) - 0x80000000"),
-        "{old}"
-    );
+    assert!(old.contains("= (uint64_t)(int32_t)(uint32_t)rdi;"), "{old}");
     assert!(text.contains("= (uint64_t)(int32_t)rdi;"), "{text}");
     assert!(text.contains("= (uint64_t)(int32_t)rsi;"), "{text}");
     assert!(text.contains("0x40000000) - 0x40000000"), "{text}");

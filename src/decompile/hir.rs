@@ -1219,7 +1219,10 @@ pub struct Function {
     pub pair_declined: Option<super::return_uses::ResultPair>,
     /// The 128-bit values `wide_stores::split` stored as two halves: the
     /// store read each whole, though the two stores that replace it read
-    /// only the halves (`calls::read_by_an_instruction` counts it).
+    /// only the halves (`calls::read_by_an_instruction` counts it). Also
+    /// the values a rule read through (`rules::reads_through`): the inner
+    /// product of `(x * 2) * 8`, which an instruction read and `x * 16`
+    /// does not.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub split_reads: Vec<ValueId>,
     /// What loads of 4, 8 or 16 bytes at a constant address in a section

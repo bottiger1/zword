@@ -836,8 +836,8 @@ fn widths_are_explicit_and_inexact_operators_are_named_intrinsics() {
         "*(uint8_t*)0x2000 = (uint8_t)((uint8_t)rcx + (uint8_t)rdx);",
         "*(uint64_t*)0x2008 = (uint64_t)((uint32_t)rcx + (uint32_t)rdx);",
         "*(uint64_t*)0x2010 = rcx << 3;",
-        // The count is the low byte of R8, zero-extended by the lifter.
-        "*(uint64_t*)0x2018 = __x86_shift_left64(rcx, (uint64_t)(uint8_t)r8);",
+        // The count is the low byte of R8, of which the shift reads 6 bits.
+        "*(uint64_t*)0x2018 = __x86_shift_left64(rcx, r8);",
         "*(uint64_t*)0x2020 = __rotate_left64(rcx, 5);",
         "*(uint64_t*)0x2028 = rcx - 5;",
         // `jl` skips the store, so the store runs when rcx >= -5, signed.

@@ -1146,7 +1146,7 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         &pe,
         "0x140001200",
         "complete",
-        &["    sub_1400011e0(rcx, /*xmm1*/ xmm1, v1 + v1 * 2, "],
+        &["    sub_1400011e0(rcx, /*xmm1*/ xmm1, (uint64_t)(int32_t)rcx * 3, "],
         &["(rcx, rdx"],
     );
     // A value made in EAX and one in XMM0, both for the return.
@@ -1631,7 +1631,7 @@ fn calls_hand_on_results_through_chains_tail_calls_and_return_thunks() {
     expect(
         "t_direct",
         "complete",
-        &["    return sub_1d40(rdi + rdi, /*xmm0*/ xmm0); /* tail call */\n"],
+        &["    return sub_1d40(rdi * 2, /*xmm0*/ xmm0); /* tail call */\n"],
         &[],
     );
     for (function, at) in [
@@ -1725,7 +1725,7 @@ fn a_return_whose_rax_and_xmm0_may_each_be_the_result_is_unclaimed() {
         "complete",
         &[
             "uint64_t k_int_arr(uint32_t rdi) {\n",
-            "    return (uint32_t)(v2 + v2 * 2);\n",
+            "    return (uint32_t)(sub_16a0((uint32_t)(int8_t)*(uint8_t*)(rsp - 0x28 + v1), v1) * 3);\n",
         ],
     );
     expect(
@@ -1733,7 +1733,7 @@ fn a_return_whose_rax_and_xmm0_may_each_be_the_result_is_unclaimed() {
         "complete",
         &[
             "uint64_t k_int_arr_ext(uint32_t rdi) {\n",
-            "    return (uint32_t)(v1 + v1 * 2);\n",
+            "    return (uint32_t)(ext_i((uint32_t)(int8_t)*(uint8_t*)(rsp - 0x28 + (rdi & 0xf))) * 3);\n",
         ],
     );
 }
@@ -4230,10 +4230,10 @@ fn variables_read_only_as_one_vector_type_are_declared_with_it() {
         .expect("row 0x180002730");
     let text = &row.2;
     for expected in [
-        "    __m128d v74;",
-        "    double v44;",
-        "    double v84;",
-        "        v44 = 0.0;",
+        "    __m128d v69;",
+        "    double v39;",
+        "    double v79;",
+        "        v39 = 0.0;",
     ] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
@@ -4397,7 +4397,7 @@ fn rotated_loops_print_as_the_loops_they_compile_from() {
                     "    uint64_t v1 = 0;\n    for (v2 = rdi; v2 != rsi; v2 = v2 + 0x10) {",
                 ),
                 ("0x14e0", "    for (v1 = 0; rsi != v1; v1 = v1 + 1) {"),
-                ("0x1530", "    for (v4 = 0; v4 != rsi; v4 = v4 + 1) {"),
+                ("0x1530", "    for (v3 = 0; v3 != rsi; v3 = v3 + 1) {"),
                 (
                     "0x1600",
                     "    for (v2 = 0; (int64_t)v2 < (int64_t)rsi; v2 = v2 + 2) {",
@@ -4423,7 +4423,7 @@ fn rotated_loops_print_as_the_loops_they_compile_from() {
                     "    for (v2 = rcx; v2 != rdx; v2 = v2 + 0x10) {",
                 ),
                 ("0x180001090", "    for (v1 = 0; rdx != v1; v1 = v1 + 1) {"),
-                ("0x1800010e0", "    for (v4 = 0; v4 != rdx; v4 = v4 + 1) {"),
+                ("0x1800010e0", "    for (v3 = 0; v3 != rdx; v3 = v3 + 1) {"),
                 // `n > 0` signed proves `0 < n` unsigned.
                 ("0x1800011b0", "    for (v2 = 0; v2 < rdx; v2 = v2 + 2) {"),
             ],
@@ -5508,7 +5508,7 @@ fn a_conditional_jump_to_another_function_is_a_tail_call() {
         // this function's, as before.
         let text = complete_row(&rows, file, pick_hidden);
         assert!(!text.contains("tail call"), "{file} {pick_hidden}: {text}");
-        assert!(text.contains("* 2"), "{file} {pick_hidden}: {text}");
+        assert!(text.contains("* 3"), "{file} {pick_hidden}: {text}");
     }
 }
 
@@ -11781,7 +11781,7 @@ fn a_call_float_result_handed_on_is_returned_where_the_code_shows_a_float() {
     let (status, left) = text("fr_left");
     assert_eq!(status, "complete", "{left}");
     assert!(!left.contains("/*float*/"), "{left}");
-    assert!(left.contains("return rdi + rdi * 2 + 5;"), "{left}");
+    assert!(left.contains("return rdi * 3 + 5;"), "{left}");
 }
 
 /// `tests/fixtures/byte_merge` (see its README): a byte written over what
@@ -12388,11 +12388,14 @@ fn the_readable_view_names_the_saves_and_the_exception_state_it_leaves_out() {
         expected("twice", &["r14", "rbx"], true, &["= rdi;", "= rsi;"]),
         expected("dumped", &["r12", "rbp", "rbx"], true, &["= r15;"]),
         expected("handed", &["rbx"], false, &[]),
+        // The array and the room below it start at the lowest address the
+        // frame has before the `alloca`, which the function hands to `fill`.
+        // RBP comes back through `leave`, no restore the exits show.
         expected(
             "stack_room",
-            &["rbp", "r15", "r14", "r13", "r12", "rbx"],
-            false,
-            &[],
+            &["r15", "r14", "r13", "r12", "rbx"],
+            true,
+            &["= rbp;"],
         ),
     ];
     let msvc = [
@@ -12413,7 +12416,7 @@ fn the_readable_view_names_the_saves_and_the_exception_state_it_leaves_out() {
         expected(
             "stack_room",
             &["rbp", "rbx", "rsi", "rdi", "r14", "r15"],
-            false,
+            true,
             &[],
         ),
     ];

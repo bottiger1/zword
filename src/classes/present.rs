@@ -1019,6 +1019,36 @@ mod signature {
         word.starts_with("(uint32_t)") || word.starts_with("*(uint32_t*)")
     }
 
+    /// An operand narrower than `int`, which arithmetic converts to it.
+    fn is_narrow_operand(word: &str) -> bool {
+        ["(int8_t)", "(int16_t)", "(uint8_t)", "(uint16_t)"]
+            .iter()
+            .any(|cast| word.starts_with(cast))
+    }
+
+    /// Arithmetic whose first operand is narrower than `int`: `uint32_t`
+    /// where another operand is one and the rest are no wider, since C
+    /// converts every operand to the widest. A shift has the type of its
+    /// left operand alone and is not read here.
+    fn converted_arithmetic(words: &[&str], narrow: &[&str]) -> Returned {
+        let unsigned = |word: &str| narrow.contains(&word) || is_32_bit_operand(word);
+        let operators = words.len() % 2 == 1
+            && words
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .all(|operator| matches!(*operator, "+" | "-" | "*" | "&" | "|" | "^"));
+        let mut operands = words.iter().step_by(2);
+        let fits = operands
+            .clone()
+            .all(|word| unsigned(word) || is_narrow_operand(word));
+        if operators && fits && operands.any(|word| unsigned(word)) {
+            Returned::ZeroExtended32
+        } else {
+            Returned::Unknown
+        }
+    }
+
     /// Read the expression of one `return`. The decompiler prints a zero
     /// extension as a `(uint64_t)` cast of one operand, and the operands of
     /// an arithmetic or bitwise operator have the operator's width.
@@ -1040,6 +1070,12 @@ mod signature {
             && words.first().is_some_and(|first| narrow.contains(first))
         {
             return narrow_arithmetic(&words, narrow);
+        }
+        if let Some(words) = top_level_words(expression)
+            && words.len() > 1
+            && words.first().is_some_and(|first| is_narrow_operand(first))
+        {
+            return converted_arithmetic(&words, narrow);
         }
         // A byte or a word written over what the register held (`sete al`):
         // the result is that narrow part, and the rest is not a value.
@@ -3227,6 +3263,25 @@ mod tests {
             "(uint32_t)rsi << 1",
         ] {
             assert_eq!(returned(proven), Returned::ZeroExtended32, "{proven}");
+        }
+        let narrow = ["v1"];
+        for (proven, words) in [
+            (
+                "(int8_t)*(uint8_t*)f(rdi) /* arguments inferred */ + v1",
+                true,
+            ),
+            ("(int8_t)v2 + (uint32_t)v3", true),
+            // `int`, a wider name, and a shift of an `int`.
+            ("(int8_t)v2 + (int16_t)v3", false),
+            ("(int8_t)v2 + v1 + v4", false),
+            ("(int8_t)v2 << v1", false),
+        ] {
+            let expected = if words {
+                Returned::ZeroExtended32
+            } else {
+                Returned::Unknown
+            };
+            assert_eq!(returned_with(proven, &narrow), expected, "{proven}");
         }
         for unknown in [
             "(uint32_t)",

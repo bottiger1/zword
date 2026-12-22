@@ -356,7 +356,22 @@ pub static RULES: &[Rule] = &[
     ),
 ];
 
-/// The name of a rule, including the three the driver applies itself.
+/// Whether a rule replaces a chain of instructions by one operation on what
+/// the chain started from, so that values between them, which registers
+/// may hold on, lose their readers (`Function::split_reads` keeps them).
+pub(super) const fn reads_through(id: RuleId) -> bool {
+    matches!(
+        id,
+        CONSTANT_REMAINDER
+            | SIGNED_POWER_REMAINDER
+            | CONSTANT_MULTIPLE
+            | EXTRACT_CONSTANT_MULTIPLE
+            | X86_SHIFT_COUNT
+    )
+}
+
+/// The name of a rule, including those the driver and passes apply
+/// themselves.
 pub fn rule_name(id: RuleId) -> &'static str {
     match id {
         SCCP_CONSTANT => "sccp_constant",
