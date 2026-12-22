@@ -339,6 +339,24 @@ fn a_home_slot_holding_another_value_is_a_local() {
 }
 
 #[test]
+fn a_slot_written_in_two_halves_and_read_whole_stays_memory() {
+    // mov [rsp-0x10], ecx; mov [rsp-0xc], edx; mov rax, [rsp-0x10]; ret
+    // (`union { uint32_t w[2]; uint64_t q; }`): a variable for the first
+    // half would leave the load of the whole reading memory never written.
+    let graph = block(&[
+        &[0x89, 0x4c, 0x24, 0xf0],
+        &[0x89, 0x54, 0x24, 0xf4],
+        &[0x48, 0x8b, 0x44, 0x24, 0xf0],
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    assert!(!after.contains("local_"), "{after}");
+    has(&after, "*(uint32_t*)(rsp - 0x10) = rcx;");
+    has(&after, "*(uint32_t*)(rsp - 0xc) = rdx;");
+    has(&after, "return *(uint64_t*)(rsp - 0x10);");
+}
+
+#[test]
 fn a_home_slot_whose_address_is_passed_stays_memory() {
     // mov [rsp+0x10], rcx; lea rcx, [rsp+0x10]; lea rdx, [rsp+0x18]; call;
     // mov rax, [rsp+0x10]; ret: the callee may read and change any byte of

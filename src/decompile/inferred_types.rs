@@ -2710,7 +2710,15 @@ impl Pass<'_> {
         let all = named.clone();
         let home = i128::from(frame.map_or(0, |frame| frame.home));
         named.retain(|candidate| {
-            let bytes = candidate.bytes();
+            // A place reused at several widths is named at all of them or
+            // at none: a load of the wide one that stays memory does not
+            // read what a narrow store left in a variable.
+            let bytes = all
+                .iter()
+                .filter(|other| other.place == candidate.place)
+                .map(Named::bytes)
+                .max_by_key(|bytes| bytes.1)
+                .unwrap_or_else(|| candidate.bytes());
             let below = match candidate.place {
                 Place::Frame(_) => {
                     bytes.1 <= 0 || (home > 0 && bytes.0 >= 8 && bytes.1 <= 8 + home)
