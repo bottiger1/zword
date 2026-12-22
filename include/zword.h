@@ -37,9 +37,10 @@ typedef signed char int8_t;
 typedef short int16_t;
 typedef int int32_t;
 typedef long long int64_t;
-typedef unsigned __int128 uint128_t;
-typedef __int128 int128_t;
 typedef unsigned __int128 zw_u128;
+/* The text reads 16 bytes at an address of any alignment through these: a compiler that takes *(uint128_t*)p as aligned uses MOVAPS, which faults. */
+typedef zw_u128 uint128_t __attribute__((aligned(1)));
+typedef __int128 int128_t __attribute__((aligned(1)));
 typedef unsigned long long uintptr_t;
 typedef _Bool bool;
 typedef unsigned long long flags_t;
@@ -56,8 +57,8 @@ typedef unsigned long long flags_t;
 /* A System V result in two registers (a structure of two eightbytes, or a
    128-bit integer), one member per register, each holding its bits. */
 typedef struct { uint64_t rax, rdx; } zw_rax_rdx;
-typedef struct { uint128_t xmm0, xmm1; } zw_xmm0_xmm1;
-typedef struct { uint64_t rax; uint128_t xmm0; } zw_rax_xmm0;
+typedef struct { zw_u128 xmm0, xmm1; } zw_xmm0_xmm1;
+typedef struct { uint64_t rax; zw_u128 xmm0; } zw_rax_xmm0;
 
 /* ------------------------------------------------------- entry registers */
 static uint64_t rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15;

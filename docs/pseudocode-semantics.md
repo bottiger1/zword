@@ -61,7 +61,7 @@ The text is printed from the statement tree the emitter builds (`src/decompile/e
 
 ## Values and types
 
-- Every value has a width of N bits and the type `uintN_t` (`bool` for one bit, `uint128_t` for 128). Signedness is never part of a variable's type.
+- Every value has a width of N bits and the type `uintN_t` (`bool` for one bit, `uint128_t` for 128; `include/zword.h` declares `uint128_t` with an alignment of 1, since the text accesses 16 bytes at any address through it). Signedness is never part of a variable's type.
 - An infix operator is printed only where C's own rules give the exact N-bit result: at 32 and 64 bits directly, at 8 and 16 bits under a cast of the result (C computes them as `int`), and for shifts only by a constant smaller than the width.
 - Signed comparison and sign extension go through explicit casts: `(int32_t)v9 < 0`, `(uint64_t)(int32_t)v9`. A negative constant of a signed comparison is spelled so that C gives it a signed type that holds it (`INT32_MIN`, `-(int64_t)0x80000000`).
 - Constants below 10 are decimal, others hexadecimal; constants above 64 bits are `__u128(high, low)`.
