@@ -25,13 +25,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     analysis::InstructionSet,
-    function_index::FunctionIndex,
+    function_index::{FunctionIndex, NameKind},
     image::Image,
     nav_file::{self, ReadOutcome, u32_at, u64_at},
     store::object_directory,
 };
 
-pub(crate) const FEATURES_PROFILE: &str = crate::with_fork_revision!("diff-features-v9");
+pub(crate) const FEATURES_PROFILE: &str = crate::with_fork_revision!("diff-features-v10");
 const MAGIC: &[u8; 8] = b"ZWDFEA01";
 const PARTIAL_MAGIC: &[u8; 8] = b"ZWDFPT01";
 const FILE_NAME: &str = "diff-features-v1.zwi";
@@ -86,6 +86,7 @@ const ENTIRE: u16 = u16::MAX - 1;
 
 /// How far the data that only data points to is read and compared. What lies
 /// past a limit is unproven for every reader.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Limits {
     /// Bytes and places read (see [`FeaturesHeader::places_cut`]).
     pub pointed_bytes: u64,
@@ -2418,6 +2419,41 @@ pub(crate) struct FeaturesHeader {
     /// account for (see `Image::elf_loader_executable_bytes`).
     #[serde(default)]
     pub loader_executable_bytes: u64,
+    /// The places with a slot that holds one of the C++ runtime's functions
+    /// or objects, by address, access width and view (see [`RuntimePlace`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_places: Vec<RuntimePlace>,
+    /// The names and versions of what those slots hold.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_names: Vec<String>,
+}
+
+/// A place with slots that hold what may be the C++ runtime's (see
+/// `runtime::is_name`): what it holds but for how each of these slots is
+/// bound, and that apart. A type's information names the runtime's class of
+/// it by a symbol or by its address, as the runtime is linked.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct RuntimePlace {
+    /// Its address, access width and view.
+    pub at: (u64, u8, u16),
+    /// As `Place::content`, with the name and the addend alone of what each
+    /// of these slots holds.
+    pub content: u64,
+    pub slots: Vec<RuntimeSlot>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct RuntimeSlot {
+    /// Its pointer, by its place in the list of the place's pointers; none
+    /// where it holds what another module defines.
+    pub pointer: Option<u32>,
+    /// By its place in [`FeaturesHeader::runtime_names`].
+    pub name: u32,
+    /// The version the slot's entry asks for, in the same list, where it is
+    /// bound by a symbol that has one.
+    pub version: Option<u32>,
+    /// Bound by a symbol's name, not directly to the image's own address.
+    pub by_name: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2569,6 +2605,81 @@ pub(crate) struct Place {
 }
 
 impl Features {
+    /// These features with the places of [`FeaturesHeader::runtime_places`]
+    /// read as `bound` says of each slot: its number in what the place
+    /// holds, and whether the slot keeps its pointer. A place of which
+    /// `bound` says nothing for any slot stays as it is.
+    pub fn rebound(&self, bound: &dyn Fn(&RuntimeSlot) -> Option<(u8, bool)>) -> Self {
+        let mut places = self.places.clone();
+        let mut pointers = self.pointers.clone();
+        for row in &self.header.runtime_places {
+            let says: Vec<_> = row.slots.iter().map(bound).collect();
+            if says.iter().all(Option::is_none) {
+                continue;
+            }
+            let Ok(at) = places
+                .binary_search_by_key(&row.at, |place| (place.address, place.width, place.view))
+            else {
+                continue;
+            };
+            let place = &mut places[at];
+            let mut hash = Hash::new(b'~');
+            hash.u64(row.content);
+            let mut left_out = Vec::new();
+            for (slot, says) in row.slots.iter().zip(&says) {
+                match says {
+                    Some((number, keeps)) => {
+                        hash.byte(*number);
+                        if !keeps {
+                            left_out.extend(slot.pointer);
+                        }
+                    }
+                    // As it is bound.
+                    None => {
+                        hash.byte(u8::from(slot.by_name) | u8::from(slot.pointer.is_some()) << 1);
+                        let version = slot.version.and_then(|version| self.runtime_name(version));
+                        hash.bytes(version.unwrap_or_default().as_bytes());
+                        hash.byte(0);
+                    }
+                }
+            }
+            place.content = hash.finish();
+            if !left_out.is_empty() {
+                let start = pointers.len();
+                let kept = self.pointers_of(&self.places[at]).iter().enumerate();
+                pointers.extend(
+                    kept.filter(|(at, _)| !left_out.contains(&(*at as u32)))
+                        .map(|(_, pointer)| *pointer),
+                );
+                place.pointer_start = start as u32;
+                place.pointer_count = (pointers.len() - start) as u32;
+            }
+        }
+        Self {
+            places,
+            pointers,
+            id: self.id.clone(),
+            header: self.header.clone(),
+            functions: self.functions.clone(),
+            strict: self.strict.clone(),
+            loose: self.loose.clone(),
+            references: self.references.clone(),
+            constants: self.constants.clone(),
+            strings: self.strings.clone(),
+            pieces: self.pieces.clone(),
+            piece_references: self.piece_references.clone(),
+            vtables: self.vtables.clone(),
+            vtable_slots: self.vtable_slots.clone(),
+            table_landings: self.table_landings.clone(),
+        }
+    }
+
+    /// The name or version of a slot of [`FeaturesHeader::runtime_places`].
+    pub fn runtime_name(&self, number: u32) -> Option<&str> {
+        let names = &self.header.runtime_names;
+        names.get(number as usize).map(String::as_str)
+    }
+
     pub fn strict_of(&self, function: &Function) -> &[u32] {
         &self.strict[function.token_start as usize..][..function.token_count as usize]
     }
@@ -3238,7 +3349,7 @@ fn build_within(
     let unproven_texts = whole_texts(image, &decoder.layout, index, &mut targets);
     let strings = string_rows(&targets, false);
     coverage.strings = strings.len() / STRING_BYTES;
-    let (places, pointers, vtables, vtable_slots, table_landings, places_cut) = place_rows(
+    let (places, pointers, vtables, vtable_slots, table_landings, places_cut, runtime) = place_rows(
         image,
         index,
         &mut decoder,
@@ -3281,6 +3392,8 @@ fn build_within(
         needed: image.elf_needed_libraries().unwrap_or_default(),
         headerless_code: headerless_code(image),
         loader_executable_bytes: image.elf_loader_executable_bytes(),
+        runtime_places: runtime.places,
+        runtime_names: runtime.names,
     };
     nav_file::write(
         &directory.join(FILE_NAME),
@@ -3994,9 +4107,116 @@ fn locator_end(image: &Image, base: u64, target: u64) -> Option<u64> {
 }
 
 /// The sections [`place_rows`] gives: places, their pointers, virtual
-/// tables, their slots and table landings; and whether data that only data
-/// points to was left out.
-type PlaceSections = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, bool);
+/// tables, their slots and table landings; whether data that only data
+/// points to was left out; and the slots that hold the C++ runtime's.
+type PlaceSections = (
+    Vec<u8>,
+    Vec<u8>,
+    Vec<u8>,
+    Vec<u8>,
+    Vec<u8>,
+    bool,
+    RuntimeRows,
+);
+
+/// The slots of places that hold what may be the C++ runtime's (see
+/// [`RuntimePlace`]).
+struct RuntimeRows {
+    /// What the image's tables name so, by address, one name for each.
+    at: BTreeMap<u64, String>,
+    places: Vec<RuntimePlace>,
+    names: Vec<String>,
+    numbers: HashMap<String, u32>,
+}
+
+impl RuntimeRows {
+    fn new(image: &Image, index: &FunctionIndex) -> Self {
+        let mut at: BTreeMap<u64, String> = BTreeMap::new();
+        if image.info.format == "elf" {
+            for ordinal in 0..index.name_count() {
+                let name = index.name(ordinal);
+                if matches!(name.kind, NameKind::Function | NameKind::Data)
+                    && name.inferred_from.is_none()
+                    && super::runtime::is_name(name.name)
+                    && at
+                        .get(&name.address)
+                        .is_none_or(|known| name.name < known.as_str())
+                {
+                    at.insert(name.address, name.name.to_owned());
+                }
+            }
+        }
+        Self {
+            at,
+            places: Vec::new(),
+            names: Vec::new(),
+            numbers: HashMap::new(),
+        }
+    }
+
+    fn number(&mut self, name: &str) -> u32 {
+        if let Some(number) = self.numbers.get(name) {
+            return *number;
+        }
+        let number = self.names.len() as u32;
+        self.names.push(name.to_owned());
+        self.numbers.insert(name.to_owned(), number);
+        number
+    }
+
+    /// A slot a relocation binds to `symbol`, where that may be the
+    /// runtime's.
+    fn by_symbol(
+        &mut self,
+        symbol: &crate::image::NamedSlot,
+        pointer: Option<u32>,
+    ) -> Option<RuntimeSlot> {
+        super::runtime::is_name(&symbol.name).then(|| RuntimeSlot {
+            pointer,
+            name: self.number(&symbol.name),
+            version: symbol.version.as_deref().map(|name| self.number(name)),
+            by_name: true,
+        })
+    }
+
+    /// A slot that holds an address of the image's own, where that is one
+    /// of what may be the runtime's or lies in it, the object that starts
+    /// at `around`: the slot, the name, and how far into it.
+    fn by_address(
+        &mut self,
+        address: u64,
+        around: Option<u64>,
+        pointer: u32,
+    ) -> Option<(RuntimeSlot, String, u64)> {
+        let start = if self.at.contains_key(&address) {
+            address
+        } else {
+            around?
+        };
+        let name = self.at.get(&start)?.clone();
+        let slot = RuntimeSlot {
+            pointer: Some(pointer),
+            name: self.number(&name),
+            version: None,
+            by_name: false,
+        };
+        Some((slot, name, address - start))
+    }
+}
+
+/// A slot at `at` in a place that a relocation binds to a symbol by name.
+fn symbol_in(hash: &mut Hash, at: usize, symbol: &crate::image::NamedSlot) {
+    hash.byte(b'$');
+    hash.u32(at as u32);
+    hash.bytes(symbol.name.as_bytes());
+    hash.byte(0);
+    if let Some(version) = &symbol.version {
+        hash.bytes(version.as_bytes());
+    }
+    hash.byte(0);
+    hash.u64(symbol.addend as u64);
+    hash.byte(u8::from(symbol.defined));
+}
 
 /// The place table and its pointers: every data target of a function
 /// that is not a string, with what it holds.
@@ -4800,6 +5020,8 @@ fn place_rows(
     let mut stored: HashMap<u64, Range<usize>> = HashMap::new();
     // What the pointers stored in places point to.
     let mut pointees: Vec<u64> = Vec::new();
+    // What of the C++ runtime's the image names, by address.
+    let mut runtime = RuntimeRows::new(image, index);
     // The bytes read of places only data points to.
     let bytes_read = std::cell::Cell::new(0u64);
     // One place: its bytes up to the next place, or the access width,
@@ -4817,9 +5039,15 @@ fn place_rows(
             let writable = thread_local.is_some()
                 || (read_only.end_of(target).is_none() && code_table_end.is_none());
             let list_start = pointers.len();
+            // Where in the list of its pointers the next one goes.
+            let listed = |pointers: &[u8]| ((pointers.len() - list_start) / 8) as u32;
             // Where the bytes read as plain data end.
             let mut run_end = None;
             let mut hash = Hash::new(b'P');
+            // The same but for how the runtime's names are bound, once a slot
+            // holds one.
+            let mut unbound: Option<Hash> = None;
+            let mut runtime_slots = Vec::new();
             // What a switch says of the table bounds one a running program may
             // write no more than the image does.
             let table = view
@@ -5047,16 +5275,19 @@ fn place_rows(
                             .then(|| pointer_at(slot, &bytes[at..at + 8]))
                             .flatten();
                         if !symbol.defined || pointee.is_some() {
-                            hash.byte(b'$');
-                            hash.u32(at as u32);
-                            hash.bytes(symbol.name.as_bytes());
-                            hash.byte(0);
-                            if let Some(version) = &symbol.version {
-                                hash.bytes(version.as_bytes());
+                            let pointer = pointee.map(|_| listed(&pointers));
+                            if let Some(row) = runtime.by_symbol(symbol, pointer) {
+                                let unbound = unbound.get_or_insert(hash);
+                                unbound.byte(b'r');
+                                unbound.u32(at as u32);
+                                unbound.bytes(symbol.name.as_bytes());
+                                unbound.byte(0);
+                                unbound.u64(symbol.addend as u64);
+                                runtime_slots.push(row);
+                            } else if let Some(unbound) = &mut unbound {
+                                symbol_in(unbound, at, symbol);
                             }
-                            hash.byte(0);
-                            hash.u64(symbol.addend as u64);
-                            hash.byte(u8::from(symbol.defined));
+                            symbol_in(&mut hash, at, symbol);
                             if let Some(pointee) = pointee {
                                 pointers.extend_from_slice(&pointee.to_le_bytes());
                                 pointees.push(pointee);
@@ -5069,6 +5300,20 @@ fn place_rows(
                         && at + 8 <= bytes.len()
                         && let Some(pointee) = pointer_at(slot, &bytes[at..at + 8])
                     {
+                        let around = object_around(pointee).map(|object| object.0);
+                        let held = runtime.by_address(pointee, around, listed(&pointers));
+                        if let Some((row, name, addend)) = held {
+                            let unbound = unbound.get_or_insert(hash);
+                            unbound.byte(b'r');
+                            unbound.u32(at as u32);
+                            unbound.bytes(name.as_bytes());
+                            unbound.byte(0);
+                            unbound.u64(addend);
+                            runtime_slots.push(row);
+                        } else if let Some(unbound) = &mut unbound {
+                            unbound.byte(b'*');
+                            unbound.u32(at as u32);
+                        }
                         hash.byte(b'*');
                         hash.u32(at as u32);
                         pointers.extend_from_slice(&pointee.to_le_bytes());
@@ -5077,8 +5322,18 @@ fn place_rows(
                         continue;
                     }
                     hash.byte(bytes[at]);
+                    if let Some(unbound) = &mut unbound {
+                        unbound.byte(bytes[at]);
+                    }
                     at += 1;
                 }
+            }
+            if let Some(unbound) = unbound {
+                runtime.places.push(RuntimePlace {
+                    at: (target, width, view),
+                    content: unbound.finish(),
+                    slots: runtime_slots,
+                });
             }
             let mut row = Vec::with_capacity(PLACE_BYTES);
             row.extend_from_slice(&target.to_le_bytes());
@@ -5199,7 +5454,8 @@ fn place_rows(
         .flat_map(|(function, target)| [function.to_le_bytes(), target.to_le_bytes()])
         .flatten()
         .collect();
-    (places, pointers, vtables, slots, landings, cut)
+    runtime.places.sort_unstable_by_key(|place| place.at);
+    (places, pointers, vtables, slots, landings, cut, runtime)
 }
 
 /// Itanium virtual tables among the data the functions refer to: the word
@@ -5618,6 +5874,8 @@ mod tests {
             needed: Vec::new(),
             headerless_code: Vec::new(),
             loader_executable_bytes: 0,
+            runtime_places: Vec::new(),
+            runtime_names: Vec::new(),
         };
         let mut row = vec![0_u8; FUNC_BYTES];
         row[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -5861,6 +6119,8 @@ mod tests {
             needed: Vec::new(),
             headerless_code: Vec::new(),
             loader_executable_bytes: 0,
+            runtime_places: Vec::new(),
+            runtime_names: Vec::new(),
         };
         let file = directory.join(FILE_NAME);
         nav_file::write(

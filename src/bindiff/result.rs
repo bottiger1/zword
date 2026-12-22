@@ -15,10 +15,10 @@ use crate::{
 
 use super::matcher::{self, MAX_GROUP_MEMBERS, Outcome, Pair};
 
-pub(crate) const DIFF_PROFILE: &str = crate::with_fork_revision!("diff-v6");
+pub(crate) const DIFF_PROFILE: &str = crate::with_fork_revision!("diff-v7");
 const MAGIC: &[u8; 8] = b"ZWDIFF01";
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
-const PAIR_BYTES: usize = 16;
+const PAIR_BYTES: usize = 20;
 
 fn u16_at(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([bytes[at], bytes[at + 1]])
@@ -55,6 +55,16 @@ pub(crate) struct Counts {
     /// correspond.
     pub same_code: usize,
     pub changed: usize,
+    /// Of those, the pairs of which nothing differs but how names of the
+    /// C++ runtime are bound, by the reason (a pair can have both).
+    #[serde(default)]
+    pub runtime_binding: usize,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub runtime_binding_by_reason: std::collections::BTreeMap<String, usize>,
+    /// Of `runtime_binding`, the pairs that have references not proven to
+    /// correspond, as those of `same_code` have.
+    #[serde(default)]
+    pub runtime_binding_unproven: usize,
     /// Pairs of parts of paired functions' code, shown in their owners'
     /// rows (`cold_part`) and not counted as changed, same code or
     /// identical.
@@ -156,6 +166,15 @@ pub(crate) fn counts(outcome: &Outcome) -> Counts {
         ..Counts::default()
     };
     counts.changed = counts.matched - counts.parts - counts.identical - counts.same_code;
+    for pair in outcome.pairs.iter().filter(|pair| !pair.part) {
+        counts.runtime_binding += usize::from(pair.is_runtime_binding());
+        counts.runtime_binding_unproven +=
+            usize::from(pair.is_runtime_binding() && pair.unproven != 0);
+        for reason in matcher::change::runtime_reasons(pair.changes) {
+            let of_reason = &mut counts.runtime_binding_by_reason;
+            *of_reason.entry(reason.to_owned()).or_default() += 1;
+        }
+    }
     for pair in &outcome.pairs {
         *counts
             .by_basis
@@ -183,7 +202,7 @@ pub(crate) fn write(root: &Path, id: &str, header: Header, outcome: Outcome) -> 
                 u8::from(pair.identical)
             }) | u8::from(pair.enters_changed) << 6
                 | u8::from(pair.part) << 7,
-            pair.changes,
+            pair.changes as u8,
             // Sources, and bits 7 and 6 for a pair that rests on the
             // symbol size and the text terminator assumptions.
             pair.sources
@@ -192,6 +211,10 @@ pub(crate) fn write(root: &Path, id: &str, header: Header, outcome: Outcome) -> 
         ]);
         rows.extend_from_slice(&pair.confidence.to_le_bytes());
         rows.extend_from_slice(&pair.similarity.to_le_bytes());
+        // The other kinds of change, and what is unproven of a changed pair.
+        let changed = !pair.same_code && !pair.identical;
+        let unproven = if changed { pair.unproven } else { 0 };
+        rows.extend_from_slice(&[(pair.changes >> 8) as u8, unproven, 0, 0]);
     }
     let ordinals =
         |list: &[u32]| -> Vec<u8> { list.iter().flat_map(|v| v.to_le_bytes()).collect() };
@@ -284,10 +307,10 @@ fn open(loaded: &nav_file::Loaded, id: &str) -> Result<Opened> {
             basis: row[8],
             identical: row[9] & 3 == 1,
             same_code: row[9] & 3 == 2,
-            unproven: (row[9] >> 2) & 0xf,
+            unproven: (row[9] >> 2) & 0xf | row[17],
             part: row[9] & 0x80 != 0,
             enters_changed: row[9] & 0x40 != 0,
-            changes: row[10],
+            changes: u16_at(&[row[10], row[16]], 0),
             sources: row[11] & 0x3f,
             assumes: if row[11] & 0x80 != 0 {
                 matcher::ASSUMED
