@@ -4497,6 +4497,12 @@ pub(crate) fn native(
                 // What loads of read-only constants read (floating-point
                 // literals and sign masks).
                 super::literals::read_only_loads(&mut function, callees);
+                // Packed values that hold separate numbers, as those.
+                if simplify.is_some() && super::vector_lanes::run(&mut function) {
+                    let records = simplify::records_of(&function);
+                    super::dce::run(&mut function, &records);
+                    super::literals::read_only_loads(&mut function, callees);
+                }
                 // Loop steps where the loop tests them, so that a join and
                 // its step can share a variable.
                 if profile.has_readable_declarations() {

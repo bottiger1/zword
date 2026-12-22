@@ -128,6 +128,7 @@ mod tail_inversion;
 pub mod tailcall;
 pub mod tokens;
 pub(crate) mod try_regions;
+mod vector_lanes;
 mod wide_stores;
 pub mod x86_atomic;
 mod x87_remainder;
@@ -3592,7 +3593,8 @@ mod tests {
             let mut resolved = built.clone();
             crate::decompile::string_results::resolve(&mut resolved);
             assert_eq!(simplify.values_before, resolved.values.len());
-            assert_eq!(simplify.values_after, function.values.len());
+            // Packed values printed as separate numbers add values after it.
+            assert!(simplify.values_after <= function.values.len());
             values_built += built.values.len();
             values_stored += function.values.len();
             assert_eq!(output.ssa.schema_version(), 9);

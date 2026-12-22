@@ -80,6 +80,74 @@ impl Domain {
     }
 }
 
+/// Whether a floating-point operation on lanes of `bits` takes the low
+/// lane of the register `id`, itself or through moves and joins.
+fn computed_with(function: &Function, id: ValueId, bits: u16) -> bool {
+    use super::float::{lane_form, x86_float_op};
+    let mut carries = vec![false; function.values.len()];
+    carries[id as usize] = true;
+    loop {
+        let mut changed = false;
+        for (at, value) in function.values.iter().enumerate() {
+            if carries[at] || value.uses == 0 {
+                continue;
+            }
+            let held = |v: ValueId| carries[v as usize];
+            let at_id = at as ValueId;
+            if let Some((op, width, _)) = x86_float_op(function, at_id)
+                && let Op::Intrinsic { args, .. } = &value.op
+            {
+                // A widening or a narrowing reads the other width.
+                let width = match op {
+                    X86FloatOp::Widen => 32,
+                    X86FloatOp::Narrow => 64,
+                    _ => width,
+                };
+                if width == bits && !op.gives_mask() && args.iter().any(|&arg| held(arg)) {
+                    return true;
+                }
+                continue;
+            }
+            // A conversion, a sign change and an absolute value are
+            // operations on the number too.
+            if let Some((_, source, _)) =
+                crate::decompile::calls::packed_conversion(function, at_id)
+                && held(source)
+            {
+                return true;
+            }
+            if let Some((_, operand, lane)) = crate::decompile::calls::sign_idiom(function, at_id)
+                && lane.bits() == bits
+                && held(operand)
+            {
+                return true;
+            }
+            if value.bits == bits
+                && let Some(super::float::LaneForm::Sign(_, operand)) = lane_form(function, at_id)
+                && held(operand)
+            {
+                return true;
+            }
+            let moved = match &value.op {
+                Op::Extract { lo: 0, v } if value.bits >= bits => held(*v),
+                Op::Ext { v, .. } => held(*v),
+                Op::Insert { lo: 0, v, .. } => held(*v),
+                Op::Insert { lo, into, .. } if u16::from(*lo) >= bits => held(*into),
+                Op::Phi { inputs, .. } => inputs.iter().any(|&(_, input)| held(input)),
+                Op::Select { t, f, .. } => held(*t) || held(*f),
+                _ => false,
+            };
+            if moved {
+                carries[at] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return false;
+        }
+    }
+}
+
 /// The type the text gives a 128-bit value where it is printed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Shown {
@@ -786,6 +854,23 @@ impl Printer<'_> {
         }
     }
 
+    /// Whether the low lane of the register parameter `id` is stored in a
+    /// slot or a global that the text declares as a number of `bits` for
+    /// what else reads and writes it, as unoptimized code keeps it.
+    fn kept_in_lane(&self, id: ValueId, bits: u16) -> bool {
+        let function = self.function;
+        function.values.iter().enumerate().any(|(at, value)| {
+            let Op::Store { addr, v, .. } = value.op else {
+                return false;
+            };
+            matches!(function.value(v).op, Op::Extract { lo: 0, v } if v == id)
+                && self.bits(v) == bits
+                && self
+                    .lane_place(at as ValueId, bits, addr)
+                    .is_some_and(|place| self.declared_lane(place) == Some(bits))
+        })
+    }
+
     /// The register parameter `var` declared `float` or `double`, of these
     /// bits.
     pub(super) fn scalar_param(&self, var: VarId) -> Option<u16> {
@@ -878,8 +963,10 @@ impl Printer<'_> {
                 changed = true;
             }
         }
-        // A register parameter read only for its low lane is the `float`
-        // or `double` the convention passes there, as compilers declare it.
+        // A register parameter read only for its low lane, by an operation
+        // on numbers of that width, is the `float` or `double` the
+        // convention passes there, as compilers declare it. One that is only
+        // copied may be anything of an SSE class (a struct of two floats).
         for (&var, reads) in &self.reads.params {
             let Reads::Lane(bits) = *reads else {
                 continue;
@@ -892,6 +979,7 @@ impl Printer<'_> {
                         && self
                             .param_domain(id)
                             .is_none_or(|domain| Domain::of_float(bits) == Some(domain))
+                        && (computed_with(self.function, id, bits) || self.kept_in_lane(id, bits))
                 })
             {
                 vectors.params.remove(&var);
@@ -961,9 +1049,8 @@ impl Printer<'_> {
     }
 
     /// A constant read as a vector of type `want`: zero as
-    /// `_mm_setzero_ps()`, any other through its 128-bit integer,
-    /// `((__m128)(uint128_t)1)`, since C converts only an integer of the
-    /// vector's size. `false` for a value that is no constant or has a
+    /// `_mm_setzero_ps()`, any other by its lanes ([`vector_constant`]).
+    /// `false` for a value that is no constant or has a
     /// variable.
     pub(super) fn vector_literal(&mut self, line: &mut Line, id: ValueId, want: Domain) -> bool {
         let value = self.function.value(id);
@@ -978,11 +1065,8 @@ impl Printer<'_> {
             self.token(line, &name, TokenKind::Intrinsic, value.origin, value.basis);
             line.text.push_str("()");
         } else {
-            line.text.push('(');
-            self.cast(line, id, want.type_name());
-            self.cast(line, id, "uint128_t");
-            self.leaf(line, id);
-            line.text.push(')');
+            let text = vector_constant(constant.get(), want);
+            self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
         }
         true
     }
@@ -1403,6 +1487,70 @@ impl Printer<'_> {
             line.text.push_str(" 1");
         }
         true
+    }
+}
+
+/// The vector of type `want` with the bits `constant`, by its lanes:
+/// `_mm_set1_ps(0.5f)` where all are equal, `_mm_setr_pd(1.0, 2.0)` in
+/// memory order otherwise. A lane that is a NaN, an infinity or a subnormal
+/// number is a mask or an integer far more often than a number, and its
+/// bits must survive: then the lanes are integers,
+/// `_mm_castsi128_ps(_mm_set1_epi32(0x7fffffff))`.
+pub(super) fn vector_constant(constant: u128, want: Domain) -> String {
+    let lanes = |bits: u16| {
+        (0..128 / bits)
+            .map(|lane| (constant >> (lane * bits)) & ((1u128 << bits) - 1))
+            .collect::<Vec<_>>()
+    };
+    let call = |set1: &str, setr: &str, texts: &[String]| {
+        if texts.iter().all(|text| *text == texts[0]) {
+            format!("{set1}({})", texts[0])
+        } else {
+            format!("{setr}({})", texts.join(", "))
+        }
+    };
+    let float = match want {
+        Domain::Ps => Some(32),
+        Domain::Pd => Some(64),
+        Domain::Si => None,
+    };
+    if let Some(bits) = float {
+        let texts: Option<Vec<String>> = lanes(bits)
+            .into_iter()
+            .map(|lane| super::float::float_literal(lane, bits))
+            .collect();
+        if let Some(texts) = texts {
+            let suffix = want.suffix();
+            return call(
+                &format!("_mm_set1_{suffix}"),
+                &format!("_mm_setr_{suffix}"),
+                &texts,
+            );
+        }
+    }
+    let hex = |lanes: Vec<u128>| -> Vec<String> {
+        lanes
+            .into_iter()
+            .map(|lane| {
+                if lane < 10 {
+                    lane.to_string()
+                } else {
+                    format!("{lane:#x}")
+                }
+            })
+            .collect()
+    };
+    let (words, halves) = (lanes(32), lanes(64));
+    // `<immintrin.h>` has no `_mm_setr_epi64x`.
+    let integers = if halves[0] == halves[1] && words[0] != words[1] {
+        format!("_mm_set1_epi64x({})", hex(halves)[0])
+    } else {
+        call("_mm_set1_epi32", "_mm_setr_epi32", &hex(words))
+    };
+    if want == Domain::Si {
+        integers
+    } else {
+        format!("_mm_castsi128_{}({integers})", want.suffix())
     }
 }
 

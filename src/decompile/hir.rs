@@ -1231,6 +1231,17 @@ pub struct Function {
     /// before the text is made; not stored.
     #[serde(skip)]
     pub read_only: std::collections::BTreeMap<ValueId, u128>,
+    /// A mask read from such a section was applied to the lanes it covers
+    /// and is not shown (`vector_lanes::run`). Not stored.
+    #[serde(skip)]
+    pub image_masks: bool,
+    /// The functions of the image whose result a call takes from XMM0 as one
+    /// scalar, with its width: the callee's own code leaves its value there
+    /// (`CalleeSource::float_results`) and no direct caller reads more of
+    /// the register (`CalleeSource::xmm0_vector_read`). A call of one
+    /// prints as `float v = f(..)`.
+    #[serde(skip)]
+    pub scalar_results: Vec<(u64, u16)>,
     /// The stores of x86 atomic read-modify-writes the text prints as
     /// atomic operations (`x86_atomic::mark`). Filled before the text is
     /// made; not stored.

@@ -31,7 +31,7 @@
 //! them after a call to it is the callee's output and is named the same
 //! way. Any other register the call leaves unknown stays unknown.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::calls::{CalleeSource, ObjcArcRegister};
 use super::hir::{Function, Op, RetLoc, Target, Terminator, ValueId, VarId};
@@ -178,13 +178,103 @@ pub(super) fn name_extra_results_with_objc_arc(
         }
     }
     let mut count = 0;
+    // The callees that leave a scalar in XMM0, asked once each.
+    let mut scalars: BTreeSet<u64> = BTreeSet::new();
+    for &(_, call, _, var) in &named {
+        if let Op::Call(site) = &function.value(call).op
+            && let Target::Direct { address } = site.target
+            && function.var_name(var) == "xmm0"
+            && let Some(callees) = callees
+            && asked.get(&address).is_some_and(|written| written & 1 != 0)
+            && scalars.insert(address)
+        {
+            for bits in [32, 64] {
+                if !callees.xmm0_vector_read(address, bits) {
+                    function.scalar_results.push((address, bits));
+                }
+            }
+        }
+    }
+    // Microsoft x64 returns one value: what a function that returns a scalar
+    // in XMM0 leaves in RAX is none.
+    let scalar_calls: BTreeSet<ValueId> = named
+        .iter()
+        .filter(|&&(_, call, _, var)| {
+            matches!(&function.value(call).op, Op::Call(site)
+                if site.convention == Some(CallConvention::MicrosoftX64)
+                    && matches!(site.target, Target::Direct { address }
+                        if function.scalar_results.iter().any(|&(of, _)| of == address)))
+                && function.var_name(var) == "xmm0"
+        })
+        .map(|&(_, call, _, _)| call)
+        .collect();
     for (id, call, block, var) in named {
         count += u32::from(make_result(function, block, call, id, var));
     }
+    forget_integer_results(function, &scalar_calls);
     if count > 0 {
         function.recount();
     }
     count
+}
+
+/// Make the integer result of each of `calls` that nothing but the
+/// function's returns reads what it is, a register the call clobbered. One
+/// that something else reads is kept: the code says it is a result.
+fn forget_integer_results(function: &mut Function, calls: &BTreeSet<ValueId>) {
+    for id in 0..function.values.len() as ValueId {
+        let Op::CallResult {
+            call,
+            loc: RetLoc::Integer(var),
+        } = function.value(id).op
+        else {
+            continue;
+        };
+        if !calls.contains(&call) || !only_returned(function, id) {
+            continue;
+        }
+        let Some(&cause) = function
+            .origins
+            .members(function.value(call).origin)
+            .first()
+        else {
+            continue;
+        };
+        let value = &mut function.values[id as usize];
+        value.op = Op::Unknown { var, cause };
+        value.basis = Basis::Unknown;
+    }
+}
+
+/// Whether only returns read `id`, itself or through joins.
+fn only_returned(function: &Function, id: ValueId) -> bool {
+    let mut joined = vec![id];
+    let mut at = 0;
+    while let Some(&read) = joined.get(at) {
+        at += 1;
+        for (reader, value) in function.values.iter().enumerate() {
+            let mut reads = false;
+            value
+                .op
+                .for_each_operand(|operand| reads |= operand == read);
+            if !reads {
+                continue;
+            }
+            if !matches!(value.op, Op::Phi { .. }) {
+                return false;
+            }
+            if !joined.contains(&(reader as ValueId)) {
+                joined.push(reader as ValueId);
+            }
+        }
+    }
+    function.blocks.iter().all(|block| {
+        let mut reads = false;
+        block
+            .term
+            .for_each_operand(|operand| reads |= joined.contains(&operand));
+        !reads || matches!(block.term, Terminator::Return { .. })
+    })
 }
 
 /// Whether the callee of `call` leaves its own value in `root` after it

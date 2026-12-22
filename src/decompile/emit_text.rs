@@ -65,6 +65,12 @@ use super::{
     SourceLine, SourceSpan,
 };
 
+/// The lane width of a scalar floating-point operation, its sign changes
+/// and choices included (`float::lane_bits`).
+pub(super) fn lane_operation(function: &Function, id: ValueId) -> Option<u16> {
+    float::lane_bits(function, id)
+}
+
 /// How the `// assumes:` line's clause about a low lane shown alone
 /// begins.
 const LOW_LANE_CLAUSE: &str = "XMM0's result read as its low ";
@@ -2914,6 +2920,13 @@ impl Printer<'_> {
             self.named_used[index] = true;
             return;
         }
+        if self.floats
+            && matches!(value.op, Op::Bin(..) | Op::Select { .. })
+            && float::lane_bits(function, id).is_some()
+            && self.lane_form_text(line, id, min)
+        {
+            return;
+        }
         if self.readable_text && self.readable_operation(line, id, min) {
             return;
         }
@@ -3455,6 +3468,23 @@ impl Printer<'_> {
         // the unaligned form of its type otherwise (MOVUPS, MOVDQU:
         // `*(__m128_u*)rcx`).
         let lane = self.deref_float.take();
+        // A vector of read-only data: its value, with its address.
+        if lane.is_none()
+            && bits == 128
+            && let Some(domain) = self.deref_vector
+            && matches!(value.op, Op::Load { .. })
+            && let Some(constant) = self.function.read_only.get(&id).copied()
+        {
+            self.deref_vector = None;
+            self.read_only_literal = true;
+            self.cite(line, address);
+            let text = vector::vector_constant(constant, domain);
+            self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
+            if let Some(address) = self.constant(address) {
+                let _ = write!(line.text, " /* {address:#x} */");
+            }
+            return;
+        }
         let place = self.lane_place(id, bits, address);
         let declared = place.and_then(|place| self.declared_lane(place));
         if let Some(place) = place {
@@ -3826,6 +3856,38 @@ impl Printer<'_> {
     }
 
     /// `name(args)` of a recovered call, or `(*target)(args)`.
+    /// Whether the result `bind` of the call `id`, which the `float` or
+    /// `double` variable `var` takes, is the callee's value of that type:
+    /// a direct callee whose own code leaves its value in XMM0 and of which
+    /// no caller reads more than that lane (`Function::scalar_results`).
+    fn scalar_result(
+        &self,
+        site: &super::hir::CallSite,
+        id: ValueId,
+        bind: ValueId,
+        var: VarIx,
+    ) -> bool {
+        let Op::CallResult {
+            loc: RetLoc::Live(register),
+            ..
+        } = self.function.value(bind).op
+        else {
+            return false;
+        };
+        let Target::Direct { address } = site.target else {
+            return false;
+        };
+        self.floats
+            && self.function.var_name(register) == "xmm0"
+            && self.calls.of_value(id).is_some()
+            && self
+                .float_vars
+                .get(var as usize)
+                .copied()
+                .flatten()
+                .is_some_and(|bits| self.function.scalar_results.contains(&(address, bits)))
+    }
+
     fn call(
         &mut self,
         line: &mut Line,
@@ -5269,6 +5331,14 @@ impl Printer<'_> {
         line.text.push(')');
     }
 
+    /// Whether `v` is the low part of a vector register as the caller left
+    /// it: a store of it says how much it takes, `(uint32_t)xmm2`, since
+    /// the parameter may be a `float` of that width.
+    fn low_of_entry(&self, v: ValueId) -> bool {
+        matches!(self.function.value(v).op, Op::Extract { lo: 0, v }
+            if self.bits(v) == 128 && matches!(self.function.value(v).op, Op::LiveIn(_)))
+    }
+
     fn effect(&mut self, indent: usize, id: ValueId, binds: &[ValueId]) {
         let function = self.function;
         let value = function.value(id);
@@ -5366,7 +5436,7 @@ impl Printer<'_> {
                     } else if let Some(pointee) = self.pointer_field(*addr, bits) {
                         // A field that points to a recovered structure.
                         Dest::StructPointer(pointee)
-                    } else if self.readable_text && !field && width {
+                    } else if self.readable_text && !field && width && !self.low_of_entry(*v) {
                         Dest::Unsigned(bits)
                     } else {
                         Dest::Other
@@ -5434,6 +5504,17 @@ impl Printer<'_> {
                         declaration.text.push(';');
                         self.push(declaration);
                     }
+                }
+                // The scalar the callee leaves in XMM0, its one result.
+                if let &[(bind, var)] = after.as_slice()
+                    && results.len() == 1
+                    && self.scalar_result(site, id, bind, var)
+                {
+                    after.clear();
+                    let source = function.value(bind);
+                    self.var_write(&mut line, var, source.origin, source.basis);
+                    self.note_typed_write(var);
+                    line.text.push_str(" = ");
                 }
                 if let Some(&(result, var)) = results.iter().find(|&&(bind, _)| !further(bind)) {
                     let source = function.value(result);
@@ -8196,7 +8277,10 @@ impl Printer<'_> {
                 "{name} is the stack pointer this code is entered with"
             ));
         }
-        if self.read_only_literal || !self.tree.constant_loads.is_empty() {
+        if self.read_only_literal
+            || self.function.image_masks
+            || !self.tree.constant_loads.is_empty()
+        {
             clauses.push(READ_ONLY_DATA.to_owned());
         }
         let read = (!clauses.is_empty()).then(|| clauses.join("; "));

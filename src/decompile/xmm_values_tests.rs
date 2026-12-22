@@ -753,8 +753,7 @@ fn a_value_that_is_an_argument_on_one_path_and_returned_on_the_other() {
         [
             "float v1 = *(float*)rcx;",
             "if ((uint32_t)rdx == 0) return /*float*/ __float_bits(v1);",
-            "sub_14000200d(/*float*/ *(uint32_t*)rcx) /* arguments inferred */;",
-            "v1 = _mm_cvtss_f32((__m128)__result_xmm0());",
+            "v1 = sub_14000200d(/*float*/ *(uint32_t*)rcx) /* arguments inferred */;",
             "return /*float*/ __float_bits(v1);",
         ]
     );
@@ -990,13 +989,57 @@ fn scalar_float_operations_and_compares_keep_the_ir_values() {
 #[test]
 fn packed_float_operations_keep_the_ir_values() {
     use super::eval;
+    // A store of 64 bits as those of its halves.
+    let halves = |event: &eval::Event| match *event {
+        eval::Event::Store {
+            address,
+            bits: 64,
+            value,
+        } => [0, 32].map(|at| eval::Event::Store {
+            address: address + at / 8,
+            bits: 32,
+            value: value.map(|value| (value >> at) & 0xffff_ffff),
+        }),
+        ref event => panic!("{event:?}"),
+    };
     let cases: Vec<(&str, FunctionGraph, &[&str])> = vec![
+        // movups xmm0, [rcx]; movups xmm1, [rdx]; addps xmm0, xmm1;
+        // mulps xmm0, [r8]; subps xmm0, xmm1; divps xmm0, xmm1;
+        // minps xmm0, xmm1; maxps xmm0, [r8]; sqrtps xmm2, xmm0;
+        // movups [rcx], xmm2; ret
+        (
+            "single",
+            block(&[
+                &[0x0f, 0x10, 0x01],
+                &[0x0f, 0x10, 0x0a],
+                &[0x0f, 0x58, 0xc1],
+                &[0x41, 0x0f, 0x59, 0x00],
+                &[0x0f, 0x5c, 0xc1],
+                &[0x0f, 0x5e, 0xc1],
+                &[0x0f, 0x5d, 0xc1],
+                &[0x41, 0x0f, 0x5f, 0x00],
+                &[0x0f, 0x51, 0xd0],
+                &[0x0f, 0x11, 0x11],
+                RET,
+            ]),
+            &[
+                "_mm_add_ps",
+                "_mm_mul_ps",
+                "_mm_sub_ps",
+                "_mm_div_ps",
+                "_mm_min_ps",
+                "_mm_max_ps",
+                "_mm_sqrt_ps",
+            ],
+        ),
+        // The same, its lanes put together at the end (haddps xmm2, xmm1;
+        // addsubps xmm2, xmm0): every lane is a number of its own.
         // movups xmm0, [rcx]; movups xmm1, [rdx]; addps xmm0, xmm1;
         // mulps xmm0, [r8]; subps xmm0, xmm1; divps xmm0, xmm1;
         // minps xmm0, xmm1; maxps xmm0, [r8]; sqrtps xmm2, xmm0;
         // haddps xmm2, xmm1; addsubps xmm2, xmm0; movups [rcx], xmm2; ret
         (
-            "single",
+            "lanes",
             block(&[
                 &[0x0f, 0x10, 0x01],
                 &[0x0f, 0x10, 0x0a],
@@ -1013,15 +1056,10 @@ fn packed_float_operations_keep_the_ir_values() {
                 RET,
             ]),
             &[
-                "_mm_add_ps",
-                "_mm_mul_ps",
-                "_mm_sub_ps",
-                "_mm_div_ps",
-                "_mm_min_ps",
-                "_mm_max_ps",
-                "_mm_sqrt_ps",
-                "_mm_hadd_ps",
-                "_mm_addsub_ps",
+                "*(float*)rcx = sqrtf(v13) + sqrtf(v14) - v13;",
+                "*(float*)(rcx + 4) = sqrtf(v15) + sqrtf(v16) + v14;",
+                "*(float*)(rcx + 8) = v1 + v2 - v15;",
+                "*(float*)(rcx + 0xc) = v3 + v4 + v16;",
             ],
         ),
         // movupd xmm0, [rcx]; movupd xmm1, [rdx]; addpd xmm0, xmm1;
@@ -1083,7 +1121,11 @@ fn packed_float_operations_keep_the_ir_values() {
         let function = run.function();
         let emitted = run.output.emitted.as_ref().unwrap();
         for seed in 1..400 {
-            let expected = eval::run_ir(&run.output.ir, seed, 64).unwrap();
+            let mut expected = eval::run_ir(&run.output.ir, seed, 64).unwrap();
+            if *name == "lanes" {
+                // One store of each lane.
+                expected.events = expected.events.iter().flat_map(halves).collect();
+            }
             let actual = eval::run_tree(function, &emitted.tree, &emitted.calls, seed, 10_000)
                 .unwrap_or_else(|error| panic!("{name} {seed}: {error:?}\n{text}"));
             eval::check_refines_tree(&expected, &actual)

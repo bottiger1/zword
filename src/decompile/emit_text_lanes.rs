@@ -192,6 +192,17 @@ impl Printer<'_> {
     /// moves into the variable where the value is that operand's low bits.
     pub(super) fn lane_assignment(&mut self, var: VarIx, id: ValueId) -> usize {
         self.lanes.assigning = Some((var, id));
+        // What a sign change or a choice moves is what it is given.
+        if float::lane_form(self.function, id).is_some() {
+            let mark = self.lanes.pending.len();
+            self.lane_moves(id, LaneRead::Into(var), 0);
+            return mark;
+        }
+        if let Some(changed) = self.sign_changed(id) {
+            let mark = self.lanes.pending.len();
+            self.lane_moves(changed, LaneRead::Into(var), 1);
+            return mark;
+        }
         let source = match self.function.value(id).op {
             Op::Extract { lo: 0, v } | Op::Ext { signed: false, v } => v,
             Op::Load { .. } => id,
@@ -209,6 +220,60 @@ impl Printer<'_> {
             return self.lanes.pending.len();
         }
         self.lane_read_as(source, LaneRead::Into(var))
+    }
+
+    /// The lane whose sign `id` is the change or the absolute value of, in a
+    /// register that holds that lane alone.
+    fn sign_changed(&self, id: ValueId) -> Option<ValueId> {
+        float::taken_lane(self.function, id)?;
+        let Op::Extract { v, .. } = self.function.value(id).op else {
+            return None;
+        };
+        let (_, operand, _) = crate::decompile::calls::sign_idiom(self.function, v)?;
+        match self.function.value(operand).op {
+            Op::Ext { signed: false, v }
+                if self.tree.var(operand).is_none()
+                    && self.tree.var(v).is_some()
+                    && self.bits(v) == self.bits(id) =>
+            {
+                Some(v)
+            }
+            _ => None,
+        }
+    }
+
+    /// The values the sign changes and choices of `id` move are about to be
+    /// printed, each read as `read`. Whether they are all known, and the
+    /// lane one of them is.
+    fn lane_moves(&mut self, id: ValueId, read: LaneRead, depth: u8) -> (bool, Option<u16>) {
+        let bits = self.bits(id);
+        if self.tree.var(id).is_some() && depth > 0 {
+            self.lane_read_as(id, read);
+            return (true, self.float_bits(id));
+        }
+        if let Some(form) = float::lane_form(self.function, id).filter(|_| depth < 8) {
+            let mut each = |id: ValueId| self.lane_moves(id, read, depth + 1);
+            return match form {
+                float::LaneForm::Sign(_, operand) => each(operand),
+                float::LaneForm::Choice(_, t, f) => {
+                    let (t, f) = (each(t), each(f));
+                    (t.0 && f.0, t.1.or(f.1))
+                }
+            };
+        }
+        match self.function.value(id).op {
+            Op::Const(_) => (true, None),
+            Op::Load { addr, .. } => {
+                self.lanes.moves.push((id, read));
+                let place = self.lane_place(id, bits, addr);
+                (true, place.and_then(|place| self.declared_lane(place)))
+            }
+            Op::Extract { lo: 0, v } if self.bits(v) == 128 && self.tree.var(v).is_some() => {
+                self.lane_read_as(v, read);
+                (true, self.float_bits(v))
+            }
+            _ => (false, self.float_bits(id)),
+        }
     }
 
     pub(super) fn lane_assignment_done(&mut self, mark: usize) {
@@ -358,6 +423,10 @@ impl Printer<'_> {
         if !self.floats || !matches!(bits, 32 | 64) {
             return (mark, None);
         }
+        // One lane of what a packed operation gives.
+        if self.tree.var(v).is_none() && float::packed_lane(self.function, v) {
+            return (mark, Some(bits));
+        }
         let to = self.lane_place(id, bits, address);
         let node = to.and_then(|place| self.lane_place_node(place));
         let read = node.map_or(LaneRead::Moved(bits), LaneRead::Into);
@@ -371,7 +440,12 @@ impl Printer<'_> {
             }
             _ => v,
         };
-        let moved = if self.tree.var(source).is_some() {
+        let form = self.tree.var(v).is_none() && float::lane_form(self.function, v).is_some();
+        let moved = if form {
+            let (known, own) = self.lane_moves(v, read, 0);
+            lane = lane.or(own);
+            known
+        } else if self.tree.var(source).is_some() {
             self.lane_read_as(source, read);
             true
         } else {
@@ -499,7 +573,9 @@ impl Printer<'_> {
     /// declared `float` or `double`.
     fn given_lane(&self, id: ValueId) -> Option<u16> {
         let function = self.function;
-        if let Some(bits) = float::lane_bits(function, id) {
+        if let Some(bits) =
+            float::lane_bits(function, id).or_else(|| float::taken_lane(function, id))
+        {
             return Some(bits);
         }
         if self.bits(id) != 128 {

@@ -970,6 +970,30 @@ def ms_float_icalls(body):
     return "".join(out)
 
 
+def float_results(body):
+    """`float v = f(...)` and `v = f(...)` for a `v` declared `float` or
+    `double`, where the value is one call: C reads such a callee's result as
+    the low lane of XMM0, which the shims record (`t1_last_xmm0`), not as
+    the integer they return."""
+    kinds = {}
+    for m in re.finditer(r"^[ \t]*(float|double)\s+([^;=()]+?)\s*(?:=[^=][^;]*)?;", body, re.M):
+        for name in m.group(2).split(","):
+            kinds[name.strip()] = m.group(1)
+
+    def one(m):
+        kind = kinds.get(m.group(2))
+        value = m.group(3).strip()
+        call = value
+        while call.startswith("(") and zt.matching(call, 0) == len(call) - 1:
+            call = call[1:-1].strip()
+        if (kind is None or not re.match(r"(t1c_\w+|zr_icall|t1_sysv_ficall)\(", call)
+                or zt.matching(call, call.index("(")) != len(call) - 1):
+            return m.group(0)
+        return f"{m.group(1)}{m.group(2)} = ({value}, t1_as_{kind}(t1_last_xmm0));"
+
+    return re.sub(r"^([ \t]*(?:(?:float|double)[ \t]+)?)(\w+)[ \t]*=(?!=)([^;]*);", one, body, flags=re.M)
+
+
 def translate(text, proto, target, index, protos, syms, renames=None, types=None):
     """zword's text of one function as a C unit defining t1w_<index>; also
     the notes on harness rules it needed. `types` are the declarations of a
@@ -1112,7 +1136,7 @@ def translate(text, proto, target, index, protos, syms, renames=None, types=None
     else:
         body = ms_float_icalls(zt.rewrite_indirect(body))
     body = re.sub(r"\bT1FM_\w+\s+", "", body)
-    body = zt.rewrite_indirect(body)
+    body = float_results(zt.rewrite_indirect(body))
     # Image names used as values: functions and data are their addresses.
     defined = set(re.findall(r"#define (\w+)", "\n".join(prelude)))
     for ident in sorted(zt.identifiers(body)):

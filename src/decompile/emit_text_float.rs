@@ -85,17 +85,114 @@ pub(super) fn x86_float_op(
     }
 }
 
+/// An operation on the bits of a lane that C has a floating-point form
+/// for, on a value as wide as the lane.
+pub(super) enum LaneForm {
+    /// `-x` or `fabsf(x)`: XOR with the sign bit alone, AND with every
+    /// other bit. Both keep a NaN's payload, as C's do.
+    Sign(crate::decompile::calls::SignOp, ValueId),
+    /// `c ? t : f`.
+    Choice(ValueId, ValueId, ValueId),
+}
+
+pub(super) fn lane_form(function: &Function, id: ValueId) -> Option<LaneForm> {
+    use crate::decompile::calls::SignOp;
+    let value = function.value(id);
+    if value.class != Class::Int || !matches!(value.bits, 32 | 64) {
+        return None;
+    }
+    let sign = 1u128 << (value.bits - 1);
+    match value.op {
+        Op::Select { c, t, f } => Some(LaneForm::Choice(c, t, f)),
+        Op::Bin(op @ (BinaryOp::Xor | BinaryOp::And), a, b) => {
+            let known = |id: ValueId| match function.value(id).op {
+                Op::Const(constant) => Some(constant.get()),
+                _ => None,
+            };
+            let (operand, mask) = match known(b) {
+                Some(mask) => (a, mask),
+                None => (b, known(a)?),
+            };
+            match op {
+                BinaryOp::Xor if mask == sign => Some(LaneForm::Sign(SignOp::Negate, operand)),
+                BinaryOp::And if mask == sign - 1 => {
+                    Some(LaneForm::Sign(SignOp::Absolute, operand))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The lane width of a value an x86 SSE scalar or x87 operation gives as
-/// a lane (not a comparison's flags or a conversion's integer).
+/// a lane (not a comparison's flags or a conversion's integer), its sign
+/// changes and choices included.
 pub(super) fn lane_bits(function: &Function, id: ValueId) -> Option<u16> {
+    lane_bits_in(function, id, 0)
+}
+
+fn lane_bits_in(function: &Function, id: ValueId, depth: u8) -> Option<u16> {
     // An x87 register's value, whatever gives it: the IR has no other
     // 80-bit values.
     let value = function.value(id);
     if value.bits == 80 && value.class == Class::Int {
         return Some(80);
     }
+    if depth < 8
+        && let Some(form) = lane_form(function, id)
+    {
+        let lane = |id: ValueId| lane_bits_in(function, id, depth + 1);
+        return match form {
+            LaneForm::Sign(_, operand) => lane(operand),
+            LaneForm::Choice(c, t, f) => lane(t).or_else(|| lane(f)).or_else(|| {
+                // One of the two numbers just compared.
+                let Op::FloatCmp { compare, .. } = function.value(c).op else {
+                    return None;
+                };
+                let Op::Intrinsic { args, .. } = &function.value(compare).op else {
+                    return None;
+                };
+                let (_, bits, _) = x86_float_op(function, compare)?;
+                (args.contains(&t) || args.contains(&f)).then_some(bits)
+            }),
+        }
+        .filter(|&bits| bits == value.bits);
+    }
     let (op, bits, _) = x86_float_op(function, id)?;
     (!op.is_comparison() && !op.to_integer() && !op.gives_mask() && !op.is_packed()).then_some(bits)
+}
+
+/// The lane width of a value taken out of a register that holds a number
+/// there: a lane of what packed arithmetic gives, or a sign change or an
+/// absolute value of the register's low lane.
+pub(super) fn taken_lane(function: &Function, id: ValueId) -> Option<u16> {
+    let bits = function.value(id).bits;
+    if packed_lane(function, id) {
+        return Some(bits);
+    }
+    let Op::Extract { lo: 0, v } = function.value(id).op else {
+        return None;
+    };
+    crate::decompile::calls::sign_idiom(function, v)
+        .is_some_and(|(_, _, lane)| lane.bits() == bits)
+        .then_some(bits)
+}
+
+/// Whether `id` is one lane of what packed arithmetic on lanes of its width
+/// gives: a number, taken out of the register.
+pub(super) fn packed_lane(function: &Function, id: ValueId) -> bool {
+    let value = function.value(id);
+    let Op::Extract { lo, v } = value.op else {
+        return false;
+    };
+    u16::from(lo) % value.bits == 0
+        && x86_float_op(function, v).is_some_and(|(op, bits, _)| {
+            op.is_packed()
+                && !op.gives_mask()
+                && bits == value.bits
+                && op.lane_operation().is_some()
+        })
 }
 
 /// The `<immintrin.h>` intrinsic of an SSE packed operation of IR schema
@@ -144,7 +241,7 @@ pub(super) fn float_vars(function: &Function, tree: &Tree) -> Vec<Option<u16>> {
     let count = function.values.len();
     // Phis whose every input is a lane of one width, to a fixed point.
     let mut lane: Vec<Option<u16>> = (0..count as ValueId)
-        .map(|id| lane_bits(function, id))
+        .map(|id| lane_bits(function, id).or_else(|| taken_lane(function, id)))
         .collect();
     let phis: Vec<ValueId> = function
         .blocks
@@ -231,7 +328,7 @@ pub(super) fn prints_x87_operations(function: &Function, tree: &Tree) -> bool {
 /// `0.5f`, `-2.0`, `1.0L`, `(long double)0.1`; `None` for a NaN, an
 /// infinity or a subnormal number, and for a double extended value no
 /// double holds.
-fn float_literal(value: u128, bits: u16) -> Option<String> {
+pub(super) fn float_literal(value: u128, bits: u16) -> Option<String> {
     if bits == 80 {
         let (double, inexact, _) =
             crate::x87_float::round(value, 64, crate::x87_float::Rounding::Nearest)?;
@@ -540,6 +637,23 @@ impl Printer<'_> {
                 _ => {}
             }
         }
+        if inline && value.bits == bits && self.lane_form_text(line, id, min) {
+            return;
+        }
+        // An upper lane of an XMM register: the element of the vector.
+        if inline
+            && value.bits == bits
+            && let Op::Extract { lo, v } = value.op
+            && lo > 0
+            && u16::from(lo) % bits == 0
+            && self.bits(v) == 128
+            && let Some(domain) = super::vector::Domain::of_float(bits)
+        {
+            self.cite(line, id);
+            self.vector_operand(line, v, domain, PRIMARY);
+            let _ = write!(line.text, "[{}]", u16::from(lo) / bits);
+            return;
+        }
         // A double extended value that is no operation's prints as it is.
         if bits == 80 {
             self.float_ok = true;
@@ -555,6 +669,53 @@ impl Printer<'_> {
             self.operand(line, id, TOP);
         }
         line.text.push(')');
+    }
+
+    /// A sign change or a choice of the lane `id`, as C's: `-x`,
+    /// `fabsf(x)`, `c ? t : f`. `false` for another value.
+    pub(super) fn lane_form_text(&mut self, line: &mut Line, id: ValueId, min: u8) -> bool {
+        use crate::decompile::calls::SignOp;
+        let value = self.function.value(id);
+        let bits = value.bits;
+        let Some(form) = lane_form(self.function, id).filter(|_| self.floats) else {
+            return false;
+        };
+        let parens = match form {
+            LaneForm::Sign(SignOp::Negate, _) => UNARY < min,
+            LaneForm::Sign(SignOp::Absolute, _) => false,
+            LaneForm::Choice(..) => TERNARY < min,
+        };
+        if parens {
+            line.text.push('(');
+        }
+        match form {
+            LaneForm::Sign(SignOp::Negate, operand) => {
+                self.token(line, "-", TokenKind::Operator, value.origin, value.basis);
+                self.negated_operand(line, |printer, line| {
+                    printer.lane_operand(line, operand, bits, UNARY)
+                });
+            }
+            LaneForm::Sign(SignOp::Absolute, operand) => {
+                let name = math_name("fabs", bits);
+                self.token(line, &name, TokenKind::Intrinsic, value.origin, value.basis);
+                line.text.push('(');
+                self.lane_operand(line, operand, bits, TOP);
+                line.text.push(')');
+            }
+            LaneForm::Choice(c, t, f) => {
+                self.operand(line, c, TERNARY + 1);
+                line.text.push(' ');
+                self.token(line, "?", TokenKind::Operator, value.origin, value.basis);
+                line.text.push(' ');
+                self.lane_operand(line, t, bits, TERNARY + 1);
+                line.text.push_str(" : ");
+                self.lane_operand(line, f, bits, TERNARY + 1);
+            }
+        }
+        if parens {
+            line.text.push(')');
+        }
+        true
     }
 
     /// The low lane of `bits` of the XMM register value `id`: `-x` and
@@ -594,7 +755,14 @@ impl Printer<'_> {
                 && lane.bits() == bits
             {
                 if let Op::Bin(_, a, b) = value.op {
-                    self.cite(line, if a == operand { b } else { a });
+                    let mask = if a == operand { b } else { a };
+                    self.cite(line, mask);
+                    // The sign mask of read-only data, not a constant.
+                    let mask = match function.value(mask).op {
+                        Op::Ext { v, .. } => v,
+                        _ => mask,
+                    };
+                    self.read_only_literal |= matches!(function.value(mask).op, Op::Load { .. });
                 }
                 match sign {
                     crate::decompile::calls::SignOp::Negate => {

@@ -4928,7 +4928,7 @@ impl Context<'_> {
             end,
             text: if spelled == "uint128_t" || ident.starts_with("stack_") {
                 ident.to_owned()
-            } else if text[..start].ends_with(['&', '.']) {
+            } else if text[..start].ends_with(['&', '.']) || text[end..].starts_with(['[', '.']) {
                 format!("(({spelled}){ident})")
             } else {
                 format!("({spelled}){ident}")

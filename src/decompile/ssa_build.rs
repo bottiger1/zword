@@ -4063,6 +4063,8 @@ impl<'a> Builder<'a> {
                 entry_merges: Vec::new(),
                 split_reads: Vec::new(),
                 read_only: Default::default(),
+                image_masks: false,
+                scalar_results: Vec::new(),
                 atomics: Vec::new(),
                 vector_result_read: false,
                 integer_result_bits: None,

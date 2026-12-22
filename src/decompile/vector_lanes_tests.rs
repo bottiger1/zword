@@ -1,0 +1,441 @@
+//! The pass against the evaluator: what a rewritten function returns and
+//! stores is what the packed one did, bit for bit, on random register
+//! graphs over numbers, NaNs with payloads, signed zeros, infinities and
+//! integers. Then what must be split and what must stay whole.
+
+use super::*;
+use crate::decompile::dom::tests::Rng;
+use crate::decompile::eval::{Event, V, run_hir_from};
+use crate::decompile::hir::Terminator;
+use crate::decompile::rules::tests::Sketch;
+
+const ONES: u128 = 0x3f800000_3f800000_3f800000_3f800000;
+const SIGNS: u128 = 0x80000000_80000000_80000000_80000000;
+
+fn packed(s: &mut Sketch, op: X86FloatOp, bits: u16, args: &[ValueId]) -> ValueId {
+    float(s, op, bits, args, 128)
+}
+
+fn float(s: &mut Sketch, op: X86FloatOp, bits: u16, args: &[ValueId], to: u16) -> ValueId {
+    let name = s.function.intrinsics.len() as u32;
+    s.function.intrinsics.push(IntrinsicDef::Value {
+        op: ValueOp::X86Float {
+            op,
+            bits,
+            integer_bits: None,
+        },
+    });
+    s.op(
+        Op::Intrinsic {
+            name,
+            args: args.into(),
+        },
+        to,
+    )
+}
+
+fn extract(s: &mut Sketch, v: ValueId, lo: u8, bits: u16) -> ValueId {
+    s.op(Op::Extract { lo, v }, bits)
+}
+
+/// `_mm_shuffle_ps(v, v, _MM_SHUFFLE(n, n, n, n))` as the lifter gives it.
+fn splat(s: &mut Sketch, v: ValueId, lane: u8) -> ValueId {
+    let part = extract(s, v, lane * 32, 32);
+    let mut all = s.op(
+        Op::Ext {
+            signed: false,
+            v: part,
+        },
+        128,
+    );
+    for lo in [32, 64, 96] {
+        all = s.op(
+            Op::Insert {
+                lo,
+                into: all,
+                v: part,
+            },
+            128,
+        );
+    }
+    all
+}
+
+/// The packed operations that a return or a store still rests on.
+fn packed_left(function: &Function) -> usize {
+    let mut read = vec![false; function.values.len()];
+    let mut pending = Vec::new();
+    for block in &function.blocks {
+        block.term.for_each_operand(|operand| pending.push(operand));
+        pending.extend(
+            block
+                .body
+                .iter()
+                .filter(|&&id| matches!(function.value(id).op, Op::Store { .. })),
+        );
+    }
+    while let Some(id) = pending.pop() {
+        if !std::mem::replace(&mut read[id as usize], true) {
+            let op = &function.value(id).op;
+            op.for_each_operand(|operand| pending.push(operand));
+        }
+    }
+    (0..function.values.len())
+        .filter(|&id| read[id])
+        .filter(|&id| {
+            matches!(&function.values[id].op, Op::Intrinsic { name, .. }
+                if matches!(function.intrinsics.get(*name as usize),
+                    Some(IntrinsicDef::Value { op: ValueOp::X86Float { op, .. } }) if op.is_packed()))
+        })
+        .count()
+}
+
+/// Lanes worth a look: numbers, signed zeros, infinities, quiet and
+/// signaling NaNs with payloads, a subnormal, small integers.
+fn lane(rng: &mut Rng) -> u32 {
+    match rng.below(14) {
+        0 => 0,
+        1 => 0x8000_0000,
+        2 => 0x7f80_0000,
+        3 => 0xff80_0000,
+        4 => 0x7fc0_1234,
+        5 => 0xffc0_0777,
+        6 => 0x7f80_0055,
+        7 => 3,
+        8 => 0xffff_fffe,
+        9 => 0x0040_0000,
+        _ => ((rng.below(4001) as f32 - 2000.0) / 16.0).to_bits(),
+    }
+}
+
+fn register(rng: &mut Rng) -> u128 {
+    (0..4).fold(0, |all, _| all << 32 | u128::from(lane(rng)))
+}
+
+/// What a run returns, and the bytes its stores leave.
+type Seen = (Vec<V>, std::collections::BTreeMap<u64, u8>);
+
+fn seen(function: &Function, live: &[V]) -> Seen {
+    let trace = run_hir_from(function, 7, 100, Some(live)).unwrap();
+    let mut bytes = std::collections::BTreeMap::new();
+    for event in &trace.events {
+        let Event::Store {
+            address,
+            bits,
+            value,
+        } = event
+        else {
+            panic!("{event:?}");
+        };
+        let value = value.expect("a stored value is known");
+        for at in 0..u64::from(bits / 8) {
+            bytes.insert(address + at, (value >> (8 * at)) as u8);
+        }
+    }
+    (
+        trace.observed.into_iter().map(|(_, value)| value).collect(),
+        bytes,
+    )
+}
+
+fn random_step(s: &mut Sketch, rng: &mut Rng, pool: &[ValueId]) -> ValueId {
+    use X86FloatOp::*;
+    let mut any = || pool[rng.below(pool.len() as u64) as usize];
+    let (a, b) = (any(), any());
+    let bits = if rng.below(4) == 0 { 64 } else { 32 };
+    match rng.below(16) {
+        n @ 0..=6 => {
+            let op = [
+                PackedAdd,
+                PackedSubtract,
+                PackedMultiply,
+                PackedMinimum,
+                PackedMaximum,
+                PackedHorizontalAdd,
+                PackedAddSubtract,
+            ][n as usize];
+            packed(s, op, bits, &[a, b])
+        }
+        7 => packed(s, PackedSquareRoot, bits, &[a]),
+        8 | 9 => splat(s, a, rng.below(4) as u8),
+        10 => {
+            let count = s.k(32 * u128::from(rng.below(5)), 8);
+            let op = [BinaryOp::ShiftLeft, BinaryOp::ShiftRight][rng.below(2) as usize];
+            s.bin(op, a, count, 128)
+        }
+        11 => {
+            // movhlps, unpckhpd: the upper half of one, or a half of each.
+            let high = extract(s, a, 64, 64);
+            let lo = [0, 64][rng.below(2) as usize];
+            s.op(
+                Op::Insert {
+                    lo,
+                    into: b,
+                    v: high,
+                },
+                128,
+            )
+        }
+        12 => {
+            let mask = [
+                SIGNS,
+                !SIGNS,
+                u128::from(u64::MAX),
+                0x80000000_00000000_80000000_00000000,
+                0x7fffffff_ffffffff_00000000_ffffffff,
+                0x00ff00ff_7f800000_80000000_ffffffff,
+            ][rng.below(6) as usize];
+            let mask = s.k(mask, 128);
+            let op = [BinaryOp::Xor, BinaryOp::And, BinaryOp::Or][rng.below(3) as usize];
+            s.bin(op, a, mask, 128)
+        }
+        13 | 14 => {
+            // `x < y ? t : f` as gcc spells it.
+            let predicate = [
+                X86ComparePredicate::Equal,
+                X86ComparePredicate::Less,
+                X86ComparePredicate::LessEqual,
+                X86ComparePredicate::Unordered,
+                X86ComparePredicate::NotEqual,
+                X86ComparePredicate::NotLess,
+                X86ComparePredicate::NotLessEqual,
+                X86ComparePredicate::Ordered,
+            ][rng.below(8) as usize];
+            let mask = packed(s, PackedCompareMask { predicate }, bits, &[a, b]);
+            let (t, f) = (
+                pool[rng.below(pool.len() as u64) as usize],
+                pool[rng.below(pool.len() as u64) as usize],
+            );
+            let taken = s.bin(BinaryOp::And, mask, t, 128);
+            if rng.below(4) == 0 {
+                return taken;
+            }
+            let not = s.op(Op::Not(mask), 128);
+            let other = s.bin(BinaryOp::And, not, f, 128);
+            s.bin(BinaryOp::Or, taken, other, 128)
+        }
+        _ => {
+            let op = [BinaryOp::Xor, BinaryOp::And, BinaryOp::Or][rng.below(3) as usize];
+            s.bin(op, a, b, 128)
+        }
+    }
+}
+
+#[test]
+fn lanes_compute_what_the_registers_did() {
+    let mut rng = Rng(0x666c_3200);
+    let (mut split, mut changed) = (0, 0);
+    for case in 0..6000 {
+        let mut s = Sketch::new();
+        let mem = s.memory();
+        let (p, q) = (s.int(64), s.int(64));
+        let mut pool = vec![s.int(128), s.int(128), s.k(ONES, 128)];
+        let flag = s.int(1);
+        for address in [p, q] {
+            pool.push(s.op(Op::Load { mem, addr: address }, 128));
+        }
+        for _ in 0..1 + rng.below(6) {
+            let step = random_step(&mut s, &mut rng, &pool);
+            pool.push(step);
+        }
+        let mut end = 0;
+        if rng.below(3) == 0 {
+            // Two paths that join.
+            let left = s.block();
+            let a = random_step(&mut s, &mut rng, &pool);
+            let right = s.block();
+            let b = random_step(&mut s, &mut rng, &pool);
+            end = s.block();
+            let var = s.var(
+                crate::ssa::Variable::Register { root: "j".into() },
+                128,
+                Class::Int,
+            );
+            let joined = s.op(
+                Op::Phi {
+                    var,
+                    inputs: vec![(left, a), (right, b)].into(),
+                },
+                128,
+            );
+            s.terminate(
+                0,
+                Terminator::Branch {
+                    cond: flag,
+                    then_: left,
+                    else_: right,
+                },
+            );
+            s.terminate(left, Terminator::Jump(end));
+            s.terminate(right, Terminator::Jump(end));
+            pool.push(joined);
+            let last = random_step(&mut s, &mut rng, &pool);
+            pool.push(last);
+        }
+        // Mostly what was computed last is what is read.
+        let mut results = Vec::new();
+        let recent = pool.len().min(4) as u64;
+        let mut state = mem;
+        for _ in 0..1 + rng.below(4) {
+            let v = pool[pool.len() - 1 - rng.below(recent) as usize];
+            match rng.below(8) {
+                0 => results.push(v),
+                1 | 2 => {
+                    let address = if rng.below(2) == 0 { p } else { q };
+                    state = s.place(
+                        Op::Store {
+                            mem_in: state,
+                            addr: address,
+                            v,
+                        },
+                        0,
+                        Class::Mem,
+                    );
+                }
+                3 => {
+                    let lo = 64 * rng.below(2) as u8;
+                    results.push(extract(&mut s, v, lo, 64));
+                }
+                n => {
+                    let mut value = extract(&mut s, v, 32 * rng.below(4) as u8, 32);
+                    if n > 5 {
+                        value = float(&mut s, X86FloatOp::Add, 32, &[value, value], 32);
+                    }
+                    results.push(value);
+                }
+            }
+        }
+        s.returns(end, &results);
+        let before = s.finish();
+        let mut after = before.clone();
+        if !run(&mut after) {
+            continue;
+        }
+        changed += 1;
+        after.recount();
+        after
+            .validate()
+            .unwrap_or_else(|error| panic!("case {case}: {error}"));
+        split += usize::from(packed_left(&after) < packed_left(&before));
+        for _ in 0..12 {
+            let live: Vec<V> = before
+                .vars
+                .iter()
+                .map(|var| match (var.class, var.bits) {
+                    (Class::Mem, _) => V::Mem(0),
+                    (_, 128) => V::Int(Some(register(&mut rng))),
+                    (_, 1) => V::Int(Some(u128::from(rng.below(2)))),
+                    // Often the same or overlapping places.
+                    (_, bits) => V::Int(Some((0x5000 + 4 * u128::from(rng.below(6))) & mask(bits))),
+                })
+                .collect();
+            assert_eq!(seen(&before, &live), seen(&after, &live), "case {case}");
+        }
+    }
+    // The comparison has something to compare.
+    assert!(changed > 2500 && split > 1000, "{changed} {split}");
+}
+
+/// `mulps; movhlps; addps; shufps; addss`: the lanes of the product, added.
+#[test]
+fn a_dot_product_is_scalar_products() {
+    let mut s = Sketch::new();
+    let mem = s.memory();
+    let (p, q) = (s.int(64), s.int(64));
+    let a = s.op(Op::Load { mem, addr: p }, 128);
+    let b = s.op(Op::Load { mem, addr: q }, 128);
+    let product = packed(&mut s, X86FloatOp::PackedMultiply, 32, &[a, b]);
+    let high = extract(&mut s, product, 64, 64);
+    let halves = s.op(
+        Op::Insert {
+            lo: 0,
+            into: product,
+            v: high,
+        },
+        128,
+    );
+    let sums = packed(&mut s, X86FloatOp::PackedAdd, 32, &[product, halves]);
+    let second = splat(&mut s, sums, 1);
+    let (x, y) = (extract(&mut s, sums, 0, 32), extract(&mut s, second, 0, 32));
+    let dot = float(&mut s, X86FloatOp::Add, 32, &[x, y], 32);
+    let mut function = s.returning(dot);
+    assert_eq!(packed_left(&function), 2);
+    assert!(run(&mut function));
+    assert_eq!(packed_left(&function), 0);
+}
+
+/// Every lane goes from one array to another: vector code, as is.
+#[test]
+fn packed_code_no_lane_is_read_of_stays() {
+    let mut s = Sketch::new();
+    let mem = s.memory();
+    let (p, q) = (s.int(64), s.int(64));
+    let a = s.op(Op::Load { mem, addr: p }, 128);
+    let two = s.k(ONES, 128);
+    let product = packed(&mut s, X86FloatOp::PackedMultiply, 32, &[a, two]);
+    s.place(
+        Op::Store {
+            mem_in: mem,
+            addr: q,
+            v: product,
+        },
+        0,
+        Class::Mem,
+    );
+    s.returns(0, &[]);
+    let mut function = s.finish();
+    assert!(!run(&mut function));
+}
+
+/// A register a return hands on whole is not computed again by lanes.
+#[test]
+fn a_register_that_is_returned_keeps_its_operation() {
+    let mut s = Sketch::new();
+    let (a, b) = (s.int(128), s.int(128));
+    let sum = packed(&mut s, X86FloatOp::PackedAdd, 32, &[a, b]);
+    let y = extract(&mut s, sum, 32, 32);
+    s.returns(0, &[sum, y]);
+    let mut function = s.finish();
+    run(&mut function);
+    assert_eq!(packed_left(&function), 1);
+    assert!(matches!(function.value(sum).op, Op::Intrinsic { .. }));
+}
+
+/// `movsd; andps; movsd` with a double's mask changes one double in memory,
+/// not two floats.
+#[test]
+fn the_absolute_value_of_a_double_stays_one_lane() {
+    let mut s = Sketch::new();
+    let mem = s.memory();
+    let p = s.int(64);
+    let low = s.op(Op::Load { mem, addr: p }, 64);
+    let wide = s.op(
+        Op::Ext {
+            signed: false,
+            v: low,
+        },
+        128,
+    );
+    let mask = s.k(u128::from(u64::MAX >> 1), 128);
+    let absolute = s.bin(BinaryOp::And, wide, mask, 128);
+    let stored = extract(&mut s, absolute, 0, 64);
+    s.place(
+        Op::Store {
+            mem_in: mem,
+            addr: p,
+            v: stored,
+        },
+        0,
+        Class::Mem,
+    );
+    s.returns(0, &[]);
+    let mut function = s.finish();
+    run(&mut function);
+    for block in &function.blocks {
+        for &id in &block.body {
+            if let Op::Store { v, .. } = function.value(id).op {
+                assert_eq!(function.value(v).bits, 64);
+            }
+        }
+    }
+}
