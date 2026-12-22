@@ -92,6 +92,8 @@ use crate::{
     },
 };
 
+mod own;
+
 /// One replacement of a byte range of a stored line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineEdit {
@@ -273,6 +275,9 @@ pub struct Applied {
     /// Why the text under the types is not proven to compute what the code
     /// does, where the stored text is.
     pub unproven: Option<&'static str>,
+    /// The header shown declares every parameter the text names, or the
+    /// stored header would not either.
+    declares: bool,
 }
 
 struct Context<'a> {
@@ -318,6 +323,8 @@ struct Context<'a> {
     /// The parameter registers the function's signature types: the
     /// rewritten header declares them with those types.
     typed_params: Vec<&'static str>,
+    /// The header shown.
+    header: Header,
     /// The bytes of the integer the stored header returns.
     return_bytes: Option<u64>,
     /// The types the stored header declares the parameters with, by
@@ -374,6 +381,14 @@ struct Context<'a> {
     plain: std::cell::RefCell<Vec<value::Pointer>>,
     /// The floats and doubles whose bits the line at hand loads.
     float_reads: std::cell::RefCell<Vec<FloatRead>>,
+    /// The places the types name on the line at hand.
+    places: std::cell::RefCell<Vec<own::Place>>,
+    /// The arguments on the line at hand a callee's prototype gives an enum,
+    /// and the callee.
+    enum_arguments: std::cell::RefCell<Vec<own::EnumArgument>>,
+    /// The function's own variables declared with the type of what they
+    /// hold ([`Context::plan_locals`]).
+    retyped: HashMap<String, own::Retyped>,
     /// The callees whose prototype's enum result named a constant.
     result_enums: std::cell::RefCell<BTreeSet<u64>>,
     /// The type the text declares each name with ([`spellings`]).
@@ -893,6 +908,54 @@ pub(crate) fn apply(
     neighbours: Option<&dyn flow::World>,
     held: Option<&str>,
 ) -> Option<Applied> {
+    let shown = |lines: &[SourceLine], header: Header| {
+        apply_under(
+            set,
+            binary_id,
+            entry,
+            artifact,
+            lines,
+            definitions,
+            function,
+            neighbours,
+            held,
+            header,
+        )
+    };
+    // Every page shows the header, or none does.
+    let paged = !function.is_empty() && function.len() != lines.len();
+    let whole = shown(if paged { function } else { lines }, Header::Prototype)?;
+    match (whole.declares, paged) {
+        (true, false) => Some(whole),
+        (true, true) => shown(lines, Header::Prototype),
+        (false, _) => shown(lines, Header::Stored),
+    }
+}
+
+/// The header the text is shown under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Header {
+    /// The function's prototype, where it fits the stored one.
+    Prototype,
+    /// The stored one: the prototype does not declare every parameter the
+    /// body reads. A parameter keeps the type the stored header gives it.
+    Stored,
+}
+
+/// [`apply`] under `kept`.
+#[allow(clippy::too_many_arguments)]
+fn apply_under(
+    set: &AnnotationSet,
+    binary_id: &str,
+    entry: u64,
+    artifact: &str,
+    lines: &[SourceLine],
+    definitions: &[SourceLine],
+    function: &[SourceLine],
+    neighbours: Option<&dyn flow::World>,
+    held: Option<&str>,
+    kept: Header,
+) -> Option<Applied> {
     if !has_types(set) {
         return None;
     }
@@ -952,12 +1015,16 @@ pub(crate) fn apply(
         structs: fields::LocalStructs::new(),
         stated: HashMap::new(),
         typed_params: Vec::new(),
+        header: kept,
         stored_params: HashMap::new(),
         extra_arguments_dropped: false,
         result_vars: HashMap::new(),
         bools: std::cell::RefCell::new(Vec::new()),
         plain: std::cell::RefCell::new(Vec::new()),
         float_reads: std::cell::RefCell::new(Vec::new()),
+        places: std::cell::RefCell::new(Vec::new()),
+        enum_arguments: std::cell::RefCell::new(Vec::new()),
+        retyped: HashMap::new(),
         result_enums: std::cell::RefCell::new(BTreeSet::new()),
         spellings: spellings(
             if function.is_empty() { lines } else { function }
@@ -1167,6 +1234,9 @@ pub(crate) fn apply(
             }
         }
     }
+    context.plan_locals(function, &body, held);
+    let mut places = Vec::with_capacity(lines.len());
+    let mut arguments = Vec::with_capacity(lines.len());
     let mut edits = Vec::with_capacity(lines.len());
     let mut bools = Vec::with_capacity(lines.len());
     let mut header_done = false;
@@ -1177,6 +1247,7 @@ pub(crate) fn apply(
         let mut line_edits = Vec::new();
         if !header_done
             && !return_shown
+            && kept == Header::Prototype
             && let Some((name, sig, _)) = &signature
             && let Some(edit) = context.header(line, name.as_deref(), sig)
         {
@@ -1216,7 +1287,20 @@ pub(crate) fn apply(
                     .is_some_and(|(_, sig, _)| sig.ret.is_some()),
             );
             context.bool_return(&line.text, &mut line_edits);
+            context.own_types(line, &mut line_edits);
+            if header_done && let Some((_, sig, _)) = &signature {
+                context.returned_pointer(line, sig, &mut line_edits);
+            }
+            if header_done
+                && signature
+                    .as_ref()
+                    .is_some_and(|(_, sig, _)| matches!(sig.ret, None | Some(Ty::Void)))
+            {
+                context.no_result(line, &mut line_edits);
+            }
         }
+        places.push(context.places.take());
+        arguments.push(context.enum_arguments.take());
         edits.push(line_edits);
         bools.push(context.bools.take());
     }
@@ -1262,7 +1346,8 @@ pub(crate) fn apply(
         .filter(|_| header_done || return_shown)
         .and_then(|(_, sig, _)| sig.ret.as_ref())
         .and_then(|ret| context.enum_of_type(ret));
-    context.enumerators(lines, &mut edits, returned.as_ref());
+    context.enumerators(lines, &places, &mut edits, returned.as_ref());
+    context.enum_variables(lines, function, &arguments, &mut edits, returned.as_ref());
     // A `float` or `double` parameter every read of which shows it is no
     // register the caller left: the `// assumes:` line no longer says so.
     let bound: Vec<&str> = context
@@ -1364,16 +1449,8 @@ pub(crate) fn apply(
              (identical-code folding may merge others)"
         ));
     }
-    let header_line = header_line.or_else(|| {
-        lines.iter().position(|line| {
-            !line.text.starts_with([' ', '/', '}'])
-                && line.text.trim_end().ends_with(") {")
-                && line.tokens.iter().any(|token| {
-                    token.kind == TokenKind::Function
-                        && token.entity == Some(EntityRef::Address { address: entry })
-                })
-        })
-    });
+    let prototype_line = header_line;
+    let header_line = header_line.or_else(|| lines.iter().position(|line| own_header(line, entry)));
     for clause in clauses {
         let assumes = lines
             .iter()
@@ -1423,6 +1500,9 @@ pub(crate) fn apply(
     });
     let mut imported = false;
     if let Some((name, sig, source)) = &signature {
+        // As it is stated, not as the convention lowers it.
+        let stated = flow::Stated::signature(&context, entry);
+        let sig = stated.as_ref().unwrap_or(sig);
         summary["signature"] = json!({
             "decl": c::render_signature(name.as_deref().unwrap_or("f"), sig),
             "source": source,
@@ -1486,11 +1566,62 @@ pub(crate) fn apply(
     if let Some(reason) = unproven {
         summary["partial"] = json!(reason);
     }
+    let declares = kept == Header::Stored
+        || signature.is_none()
+        || match prototype_line {
+            Some(index) => context.declares_parameters(lines, &edits, index),
+            None => !lines.iter().any(|line| own_header(line, entry)),
+        };
     Some(Applied {
         edits,
         summary,
         unproven,
+        declares,
     })
+}
+
+/// Whether `line` is the header of the function at `entry`.
+fn own_header(line: &SourceLine, entry: u64) -> bool {
+    // `/*?*/ auto f(` is one, a comment line is not.
+    !line.text.starts_with([' ', '}'])
+        && !line.text.starts_with("//")
+        && line.text.trim_end().ends_with(") {")
+        && line.tokens.iter().any(|token| {
+            token.kind == TokenKind::Function
+                && token.entity == Some(EntityRef::Address { address: entry })
+        })
+}
+
+/// `line` with `edits` made.
+fn edited_line(line: &SourceLine, edits: &[LineEdit]) -> String {
+    let mut sorted: Vec<&LineEdit> = edits.iter().collect();
+    sorted.sort_by_key(|edit| (edit.start, edit.end));
+    let mut out = String::new();
+    let mut last = 0;
+    for edit in sorted {
+        out.push_str(line.text.get(last..edit.start).unwrap_or_default());
+        out.push_str(&edit.text);
+        last = edit.end.max(last);
+    }
+    out.push_str(line.text.get(last..).unwrap_or_default());
+    out
+}
+
+/// The names `code` has, but for members.
+fn names_of(code: &str) -> HashSet<&str> {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut names = HashSet::new();
+    let mut at = 0;
+    while let Some(start) = code[at..].find(word).map(|found| at + found) {
+        let end = code[start..]
+            .find(|c| !word(c))
+            .map_or(code.len(), |length| start + length);
+        if !code[..start].ends_with("->") && !code[..start].ends_with('.') {
+            names.insert(&code[start..end]);
+        }
+        at = end;
+    }
+    names
 }
 
 /// Puts what opens and closes a value among the other edits of its line:
@@ -2032,6 +2163,12 @@ impl Context<'_> {
         }
         let source = store::provenance(self.set, &entry.value).to_owned();
         let name = entry.value["name"].as_str().map(str::to_owned);
+        let folded =
+            value["folded_return_differs"] == true || value["folded_passing_differs"] == true;
+        let signature = match self.lowered(&signature) {
+            Some(lowered) if !folded => lowered,
+            _ => signature,
+        };
         for (register, index) in self.parameter_registers(&signature) {
             let (param, ty) = &signature.params[index];
             self.vars.insert(
@@ -2502,8 +2639,12 @@ impl Context<'_> {
     /// value the text declares otherwise (`uint64_t local_10;`, where
     /// unoptimized code keeps a pointer argument; `uint64_t v1;` holding a
     /// copy of one; `struct s_1000_1 *v1;`) is converted to it, `((struct holder *)local_10)`,
-    /// `((struct holder *)v1)->flags`.
+    /// `((struct holder *)v1)->flags`. So is a parameter where the stored
+    /// header stays.
     fn typed_base(&self, ident: &str, ty: Option<&Ty>) -> String {
+        if self.retyped.contains_key(ident) {
+            return self.display(ident);
+        }
         let named = self.slot_name(ident);
         let shown = named.clone().unwrap_or_else(|| self.display(ident));
         let value = ident
@@ -2519,7 +2660,10 @@ impl Context<'_> {
             .get(ident)
             .is_some_and(|decl| decl.declared.is_some());
         match ty.map(|ty| self.strip(ty)) {
-            Some(Ty::Pointer { to, size, .. }) if slot && (declared || !value) => {
+            Some(Ty::Pointer { to, size, .. })
+                if slot && (declared || !value)
+                    || self.header == Header::Stored && self.typed_params.contains(&ident) =>
+            {
                 let pointer = Ty::Pointer {
                     to,
                     size,
@@ -2643,6 +2787,54 @@ impl Context<'_> {
         }
     }
 
+    /// Whether the prototype shown on `lines[header]` declares every
+    /// parameter the text under it names: a register the stored header
+    /// declared and the prototype has no parameter for (an argument passed
+    /// by reference, a wider read of one than its type) would be declared
+    /// nowhere, its element size or structure with it.
+    fn declares_parameters(
+        &self,
+        lines: &[SourceLine],
+        edits: &[Vec<LineEdit>],
+        header: usize,
+    ) -> bool {
+        let code = |index: usize| {
+            let text = edited_line(&lines[index], &edits[index]);
+            operand::code(&text).unwrap_or(text)
+        };
+        let prototype = code(header);
+        let declared = names_of(&prototype);
+        let stored: Vec<&str> = lines[header]
+            .tokens
+            .iter()
+            .filter(|token| token.kind == TokenKind::Param)
+            .filter_map(|token| {
+                let at = token.start as usize;
+                lines[header].text.get(at..at + usize::from(token.len))
+            })
+            .collect();
+        (header + 1..lines.len())
+            .filter(|&index| !lines[index].text.starts_with("//"))
+            .all(|index| {
+                let body = code(index);
+                let used = names_of(&body);
+                stored
+                    .iter()
+                    .chain(&self.typed_params)
+                    .copied()
+                    .all(|name| {
+                        let shown = self.display(name);
+                        let was = stored.contains(&name);
+                        // A register the stored header does not declare
+                        // either is one the caller left.
+                        !(was && shown != name && used.contains(name))
+                            && (!used.contains(shown.as_str())
+                                || declared.contains(shown.as_str())
+                                || !was && shown == name)
+                    })
+            })
+    }
+
     /// The prototype in place of the header line, when its parameter count
     /// agrees with the signature's.
     fn header(
@@ -2714,6 +2906,16 @@ impl Context<'_> {
         for (_, ty) in &sig.params {
             self.note_type(ty);
         }
+        // Text that returns nothing is not said to return the address of
+        // the result.
+        if shown_sig
+            .params
+            .iter()
+            .any(|(param, _)| param == "__return_storage_ptr")
+            && returns_nothing(line)
+        {
+            shown_sig.ret = Some(Ty::Void);
+        }
         // Every name in the prototype is printed as code.
         let shown_sig = safe_signature(&shown_sig);
         let start = line.text.len() - line.text.trim_start().len();
@@ -2775,6 +2977,8 @@ impl Context<'_> {
     fn line(&mut self, line: &SourceLine, edits: &mut Vec<LineEdit>) {
         let text = line.text.as_str();
         self.float_reads.borrow_mut().clear();
+        self.places.borrow_mut().clear();
+        self.enum_arguments.borrow_mut().clear();
         let mut tokens: Vec<_> = line.tokens.iter().collect();
         tokens.sort_by_key(|token| token.start);
         let mut covered = 0usize;
@@ -2821,12 +3025,21 @@ impl Context<'_> {
                 edits.push(edit);
                 continue;
             }
+            if matches!(token.kind, TokenKind::Param | TokenKind::Local)
+                && self.vars.contains_key(original)
+                && let Some(edit) = self.member_address(text, start, original)
+                && edits.last().is_none_or(|last| last.end <= edit.start)
+            {
+                covered = edit.end;
+                edits.push(edit);
+                continue;
+            }
             if token.kind == TokenKind::Operator && original.starts_with("*(") {
                 // Nothing typed: no access can be rewritten.
                 if self.vars.is_empty() && self.slots.is_empty() && self.globals.is_empty() {
                     continue;
                 }
-                if let Some((end, node)) = Parser::new(text, start).deref(0)
+                if let Some((end, node)) = Parser::new(text, start, self.abi.pointer_size).deref(0)
                     && let Some(value) = self.eval(&node, 0).or_else(|| {
                         self.float_read(start, end, node);
                         None
@@ -3001,6 +3214,20 @@ impl Context<'_> {
                 .iter()
                 .any(|edit| edit.start < insertion.start && insertion.start < edit.end)
         });
+        // The byte a parameter of a byte holds, passed as that byte
+        // (`f((uint8_t)rcx)`): nothing of the register above it is read.
+        for insertion in arguments.iter().filter(|edit| edit.text == "(uint8_t)") {
+            if let Some(edit) = edits
+                .iter_mut()
+                .find(|edit| edit.start == insertion.start && edit.kind == "register")
+                && edit.text == edit.was
+                && let Some(var) = self.vars.get(&edit.was)
+                && self.size_of(&var.ty) == Some(1)
+            {
+                edit.text = self.display(&edit.was);
+                edit.kind = "parameter";
+            }
+        }
         if !arguments.is_empty() {
             edits.extend(arguments);
             edits.sort_by_key(|edit| (edit.start, edit.end));
@@ -3161,6 +3388,7 @@ impl Context<'_> {
 
 /// An enum a value of the text has: what its constants print as.
 struct EnumValues {
+    ty: Ty,
     /// The type as C spells it (`enum mode`).
     spelled: String,
     size: u64,
@@ -3200,6 +3428,9 @@ impl EnumValues {
             .find(|(_, enumerator)| matches(*enumerator))
         {
             return Some(crate::ident::display(name).into_owned());
+        }
+        if let Some(names) = self.flags(value) {
+            return Some(format!("({names})"));
         }
         let fits = self.size.clamp(1, 8) * 8 - 1;
         (value < 1u64 << fits.min(31)).then(|| format!("({}){value}", self.spelled))
@@ -3418,6 +3649,7 @@ impl Context<'_> {
         }
         Some(EnumValues {
             spelled: c::render(&stripped, ""),
+            ty: stripped.clone(),
             size: self.size_of(&stripped)?,
             enumerators: def.enumerators,
             from: None,
@@ -3436,6 +3668,13 @@ impl Context<'_> {
                 .get(ident)
                 .and_then(|spelled| cast_size(spelled));
             return Some((values, width));
+        }
+        if let Some(own::Retyped {
+            ty,
+            own: own::Own::Enum(spelled),
+        }) = self.retyped.get(ident)
+        {
+            return Some((self.enum_of_type(ty)?, cast_size(spelled)));
         }
         // The one value of a variable is a call's result: the enum the
         // callee's prototype returns, where the text declares the
@@ -3474,8 +3713,23 @@ impl Context<'_> {
     fn enum_operand(
         &self,
         line: &SourceLine,
+        places: &[own::Place],
         end: usize,
     ) -> Option<(EnumValues, Option<u64>, usize)> {
+        // A place of the enum: `p->mode`, `(uint32_t)p->mode`.
+        if let Some(place) = places.iter().find(|place| {
+            place.end == end
+                && matches!(place.read, Read::Integer { .. })
+                && !is_identifier(line.text.get(place.start..place.end).unwrap_or(""))
+        }) {
+            let values = self
+                .enum_of_type(&place.ty)
+                .filter(|values| values.size == place.bytes)?;
+            return Some(match cast_before(&line.text, place.start) {
+                Some((size, open)) => (values, Some(size), open),
+                None => (values, Some(place.bytes), place.start),
+            });
+        }
         let token = line.tokens.iter().find(|token| {
             matches!(token.kind, TokenKind::Param | TokenKind::Local)
                 && token.start as usize + usize::from(token.len) == end
@@ -3496,6 +3750,7 @@ impl Context<'_> {
     fn enumerators(
         &self,
         lines: &[SourceLine],
+        places: &[Vec<own::Place>],
         edits: &mut [Vec<LineEdit>],
         returned: Option<&EnumValues>,
     ) {
@@ -3503,19 +3758,7 @@ impl Context<'_> {
         // their case labels.
         let mut switches: Vec<(Option<Selector>, usize)> = Vec::new();
         let mut depth = 0usize;
-        // A name the text gives something else would read as that.
-        let taken: HashSet<String> = lines
-            .iter()
-            .flat_map(|line| {
-                line.tokens.iter().filter_map(|token| {
-                    let start = token.start as usize;
-                    line.text
-                        .get(start..start + usize::from(token.len))
-                        .map(str::to_owned)
-                })
-            })
-            .chain(self.vars.values().filter_map(|var| var.name.clone()))
-            .collect();
+        let taken = self.taken_names(lines);
         for (index, line) in lines.iter().enumerate() {
             let text = line.text.as_str();
             let code = text.find("//").map_or(text, |at| &text[..at]);
@@ -3537,6 +3780,7 @@ impl Context<'_> {
             } else {
                 Vec::new()
             };
+            let stored = self.enum_stores(code, &places[index]);
             let bytes = code.as_bytes();
             let mut literals = Vec::new();
             let mut at = 0;
@@ -3583,7 +3827,7 @@ impl Context<'_> {
                     let closes = [")", ";", ",", "&&", "||", "?"]
                         .iter()
                         .any(|next| after.starts_with(next));
-                    self.enum_operand(line, operand_end)
+                    self.enum_operand(line, &places[index], operand_end)
                         .filter(|(_, _, operand_start)| {
                             let left = text[..*operand_start].trim_end();
                             closes
@@ -3608,8 +3852,14 @@ impl Context<'_> {
                     values
                         .name(value, Some(width))
                         .map(|name| (name, values.from))
+                } else if let Some((_, _, width, values)) = stored
+                    .iter()
+                    .find(|(from, to, _, _)| *from == start && *to == end)
+                {
+                    values.name(value, Some(*width)).map(|name| (name, None))
                 } else {
-                    None
+                    self.flag_operand(line, &places[index], (start, end), value)
+                        .map(|name| (name, None))
                 };
                 if let Some((name, from)) = name.filter(|(name, _)| !taken.contains(name)) {
                     if let Some(callee) = from {
@@ -3646,7 +3896,7 @@ impl Context<'_> {
                 let start = code.len() - code.trim_start().len() + "switch (".len();
                 let end = start + selector.len();
                 let operand = self
-                    .enum_operand(line, end)
+                    .enum_operand(line, &places[index], end)
                     .filter(|(_, _, operand_start)| *operand_start == start)
                     .map(|(values, width, _)| (values, width));
                 switches.push((operand, depth + 1));
@@ -3785,16 +4035,21 @@ impl Context<'_> {
         if placed.len() != sig.params.len() {
             return None;
         }
-        let folded = self
+        let entry = self
             .set
-            .get(store::SIGNATURE, &annotations::address_key(self.entry))
+            .get(store::SIGNATURE, &annotations::address_key(self.entry));
+        let folded = entry
             .is_some_and(|entry| store::unpack(&entry.value)["folded_passing_differs"] == true);
+        // The number of parameters another tool's export gives may be its
+        // guess: one the code does not read is not taken from it.
+        let imported =
+            entry.is_some_and(|entry| store::provenance(self.set, &entry.value) == store::IMPORTED);
         let dropped: Vec<String> = stored
             .iter()
             .filter(|name| !placed.iter().any(|(register, _)| register == *name))
             .map(|name| (*name).to_owned())
             .collect();
-        if folded && !dropped.is_empty() {
+        if folded || imported && dropped.is_empty() {
             return None;
         }
         let forwarded = dropped
@@ -3813,7 +4068,7 @@ impl Context<'_> {
                         }
                     ))
         });
-        (forwarded && undeclared && !dropped.is_empty()).then_some(dropped)
+        (forwarded && undeclared).then_some(dropped)
     }
 
     /// The places in `text` of the `float` or `double` parameters a call
@@ -3987,6 +4242,22 @@ impl Context<'_> {
             // An argument goes only where the callee's own text shows it
             // does not read it.
             if reads.is_none() {
+                // Microsoft x64 numbers an argument by its position: those
+                // the prototype has are where it says.
+                if self.abi.name == "win64" {
+                    for (&(from, to), (_, float, _, ty)) in spans.iter().zip(&params) {
+                        let argument = &text[from..to];
+                        if !*float && !argument.contains("/*") && self.enum_of_type(ty).is_some() {
+                            let lead = argument.len() - argument.trim_start().len();
+                            self.enum_arguments.borrow_mut().push(own::EnumArgument {
+                                start: from + lead,
+                                end: from + argument.trim_end().len(),
+                                ty: ty.clone(),
+                                callee,
+                            });
+                        }
+                    }
+                }
                 return;
             }
             let extra = &spans[params.len()..];
@@ -4048,8 +4319,17 @@ impl Context<'_> {
                 continue;
             }
             let argument = &text[at..end];
+            let values = self.enum_of_type(ty);
+            if values.is_some() {
+                self.enum_arguments.borrow_mut().push(own::EnumArgument {
+                    start: at,
+                    end,
+                    ty: ty.clone(),
+                    callee,
+                });
+            }
             if let Some(value) = literal_value(argument) {
-                if let Some(values) = self.enum_of_type(ty) {
+                if let Some(values) = values {
                     let width = written.map_or(values.size, |bytes| bytes.min(values.size));
                     if let Some(name) = values.name(value, Some(width)).filter(|name| {
                         // A name the text gives something else would read
@@ -4139,7 +4419,7 @@ impl Context<'_> {
     /// the target of an update.
     fn pointer_use(&self, text: &str, start: usize, ident: &str, shown: &str) -> Option<LineEdit> {
         // Other variables keep the declarations the text gives them.
-        if !self.typed_params.contains(&ident) {
+        if !self.own_declaration(ident) {
             return None;
         }
         let Ty::Pointer { to, .. } = self.strip(&self.vars.get(ident)?.ty) else {
@@ -4165,6 +4445,7 @@ impl Context<'_> {
                 declared,
                 Some(fields::Declared::Pointer { .. } | fields::Declared::Struct(_))
             ) || self.byte_pointer_stands(text, start, end))
+            && !self.element_differs(text, start, end, &to, declared)
         {
             if step == Some(1) {
                 self.plain.borrow_mut().push(value::Pointer {
@@ -4201,6 +4482,58 @@ impl Context<'_> {
             kind: "parameter",
             was: ident.to_owned(),
         })
+    }
+
+    /// Whether the element the text reads or writes through the pointer
+    /// `start..end` (`p[k]`, `*(p + k)`) has another value or store as the
+    /// `to` its type points to than as the integer the text declares it: a
+    /// `float`, whose bits C would convert, a `_Bool`, or an integer of the
+    /// other signedness where that matters.
+    fn element_differs(
+        &self,
+        text: &str,
+        start: usize,
+        end: usize,
+        to: &Ty,
+        declared: Option<&fields::Declared>,
+    ) -> bool {
+        let Some(fields::Declared::Pointer { element, .. }) = declared else {
+            return false;
+        };
+        let Ty::Base { encoding, .. } = self.strip(to) else {
+            return false;
+        };
+        let Some(Read::Integer { signed }) = self.read_of(element) else {
+            return false;
+        };
+        let indexed = text[end..].starts_with('[');
+        if !indexed && !text[..start].ends_with(['(', '*']) {
+            return false;
+        }
+        match encoding {
+            Encoding::Float | Encoding::Bool => true,
+            Encoding::Signed | Encoding::SignedChar if signed => false,
+            Encoding::Unsigned | Encoding::UnsignedChar if !signed => false,
+            _ if !indexed => true,
+            _ => {
+                let Ok(Some((_, close))) = operand::enclosing(text, end + 1, end + 1) else {
+                    return true;
+                };
+                let member = text[start..=close].to_owned();
+                let noted = self.places.borrow().len();
+                let shown = self.exact(
+                    text,
+                    start,
+                    close + 1,
+                    member.clone(),
+                    to,
+                    Read::Integer { signed },
+                    element,
+                );
+                self.places.borrow_mut().truncate(noted);
+                shown != Some(member)
+            }
+        }
     }
 
     /// The bytes of the `float` or `double` `sig` returns in XMM0 under
@@ -4309,8 +4642,11 @@ impl Context<'_> {
     /// - a load is one of that type: the member's name (`s->d`), or
     ///   `*(double*)p` for `*(uint64_t*)p`;
     /// - the register of a parameter is the parameter;
-    /// - any other integer is the bits (`__double_from_bits(local_28)`), a
+    /// - any other integer XMM0 is noted to hold is the bits
+    ///   (`/*double*/ local_28` is `__double_from_bits(local_28)`), a
     ///   vector its low lane (`_mm_cvtsd_f64((__m128d)v1)`);
+    /// - a value without that note (RAX) is not the result: `return /*?*/;`,
+    ///   not proven;
     /// - a call whose own result is another type that XMM0 holds (a
     ///   structure of floats), and one that nothing in the image says more
     ///   of ([`Self::sets_xmm0`]), leaves the value in XMM0:
@@ -4456,19 +4792,37 @@ impl Context<'_> {
         } else if kind == Kind::Float(size) {
             return;
         } else if noted.is_none() {
-            // Not from XMM0.
+            // Not from XMM0: the result is not known, and what else the
+            // text returns is not it.
             unproven(NO_FLOAT_SHOWN);
-            if kind == Kind::Integer
-                && (bare && is_identifier(expression)
-                    || expression
-                        .strip_prefix("(uint")
-                        .and_then(|rest| rest.split_once("_t)"))
-                        .is_some_and(|(_, value)| is_identifier(value)))
-            {
-                wrap(from_bits, ")")
-            } else {
+            let value = &code[at..end];
+            let acts = value.contains(")(")
+                || ["++", "--", " = "]
+                    .iter()
+                    .any(|update| value.contains(update))
+                || line.tokens.iter().any(|token| {
+                    called(token).is_some() && (at..end).contains(&(token.start as usize))
+                });
+            if !acts {
+                own::replace(
+                    edits,
+                    text,
+                    keyword + "return".len(),
+                    semi,
+                    " /*?*/".to_owned(),
+                    "return",
+                );
                 return;
             }
+            let braces = !code[..keyword].trim().is_empty();
+            vec![
+                edit(keyword, notes, if braces { "{ " } else { "" }.to_owned()),
+                edit(
+                    semi + 1,
+                    semi + 1,
+                    format!(" return /*?*/;{}", if braces { " }" } else { "" }),
+                ),
+            ]
         } else if operand::number(expression) == Some(0) {
             // 0 is 0.0.
             return;
@@ -5039,7 +5393,14 @@ impl Context<'_> {
     /// an `int64_t` the code compares unsigned, `return (uint32_t)x;` for
     /// an `int32_t` it zero-extends.
     fn integer_use(&self, text: &str, start: usize, ident: &str, shown: &str) -> Option<LineEdit> {
-        if !self.typed_params.contains(&ident) {
+        let loaded = match self.retyped.get(ident) {
+            Some(own::Retyped {
+                own: own::Own::Enum(spelled),
+                ..
+            }) => Some(spelled),
+            _ => None,
+        };
+        if loaded.is_none() && !self.typed_params.contains(&ident) {
             return None;
         }
         let ty = self.strip(&self.vars.get(ident)?.ty);
@@ -5053,18 +5414,41 @@ impl Context<'_> {
         ) {
             return None;
         }
-        let spelled = self.stored_params.get(ident)?;
+        let end = start + ident.len();
+        let before = text[..start].trim_end();
+        let argument = (before.ends_with(',')
+            || before.strip_suffix('(').is_some_and(|call| {
+                call.ends_with(|last: char| last.is_ascii_alphanumeric() || last == '_')
+            }))
+            && text[end..].trim_start().starts_with([')', ',']);
+        // Under the stored header too: `q(h)` for a `uint64_t h` hands on
+        // what the caller made of a `short`.
+        if self.header == Header::Stored
+            && loaded.is_none()
+            && argument
+            && self.abi.name == "sysv-x86_64"
+            && let Some(size) = self.size_of(&ty)
+            && size < 4
+            && self
+                .spellings
+                .get(ident)
+                .and_then(|spelled| cast_size(spelled))
+                .is_none_or(|read| read > size)
+        {
+            self.extension_assumed.set(true);
+        }
+        let spelled = loaded.or_else(|| self.stored_params.get(ident))?;
         let read = self.read_of(spelled)?;
         if !matches!(read, Read::Integer { .. }) {
             return None;
         }
-        let end = start + ident.len();
         // A register or stack slot the code reads beyond the bytes the
         // convention defines stays as it is: the bytes above are the
         // caller's. System V callers extend an argument narrower than 32
         // bits to 32 (what the compilers rely on), Microsoft x64 callers
         // nothing.
-        if matches!(self.abi.name, "sysv-x86_64" | "win64")
+        if loaded.is_none()
+            && matches!(self.abi.name, "sysv-x86_64" | "win64")
             && let Some(size) = self.size_of(&ty)
         {
             let defined = if self.abi.name == "sysv-x86_64" {
@@ -5075,6 +5459,10 @@ impl Context<'_> {
             let beyond = |bytes: u64| {
                 cast_size(spelled).is_some_and(|read| read > bytes)
                     && !self.within(text, start, end, bytes)
+                    && !self.narrowed(text, start, end, bytes)
+                    && !own::shifted_out(text, start, end, 8 * bytes)
+                    && !(matches!(spelled.as_str(), "uint64_t" | "int64_t")
+                        && own::shifted_up(text, start, end, 8 * bytes))
             };
             // Bytes above the parameter's that the line cuts off again
             // before they reach anything (`(uint8_t)(c ^ 1)`, `c & 0x3f`, a
@@ -5089,12 +5477,6 @@ impl Context<'_> {
             }
             // The register handed on whole to a call: the callee (of a
             // narrow parameter) reads what the caller extended.
-            let before = text[..start].trim_end();
-            let argument = (before.ends_with(',')
-                || before.strip_suffix('(').is_some_and(|call| {
-                    call.ends_with(|last: char| last.is_ascii_alphanumeric() || last == '_')
-                }))
-                && text[end..].trim_start().starts_with([')', ',']);
             if defined > size && argument && cast_size(spelled).is_some_and(|read| read > size) {
                 self.extension_assumed.set(true);
             }
@@ -5173,7 +5555,7 @@ impl Context<'_> {
         // The variables the text itself declares as pointers to bytes.
         for (name, decl) in &self.decls {
             if let Some(fields::Declared::Pointer { element, bytes: 1 }) = &decl.declared
-                && !self.typed_params.contains(&name.as_str())
+                && !self.own_declaration(name)
             {
                 for (start, _) in code.match_indices(name.as_str()) {
                     let end = start + name.len();
@@ -5391,6 +5773,17 @@ impl Context<'_> {
                 member: member.clone(),
             });
         }
+        self.places.borrow_mut().push(own::Place {
+            start,
+            end,
+            member: member.clone(),
+            ty: ty.clone(),
+            read,
+            bytes: match read {
+                Read::Pointer { .. } => u64::from(self.abi.pointer_size),
+                _ => fields::spelling_bytes(spelled).unwrap_or(0),
+            },
+        });
         let through = || format!("*({spelled}*)&{member}");
         let converted = |indexed: bool| {
             if indexed {
@@ -5441,7 +5834,12 @@ impl Context<'_> {
         // Stored into a place of the read's width through operators whose
         // low bits do not depend on signedness: the same bits either way.
         if matches!(fit, Fit::Convert)
-            && cast_size(spelled).is_some_and(|read| self.truncated(text, start, end, read))
+            && cast_size(spelled).is_some_and(|read| {
+                // C computes with a narrower type in fewer bits
+                // (`c << 32`, `c * d`): only those of the type are right.
+                let bytes = self.size_of(ty).map_or(read, |size| size.min(read));
+                self.truncated(text, start, end, bytes)
+            })
         {
             return Some(member);
         }
@@ -5563,6 +5961,14 @@ impl Context<'_> {
             operand::integer(spelling)
         } else if place == text[start..end].trim() {
             Some(bytes)
+        } else if let Some((base, field)) = place
+            .rsplit_once("->")
+            .filter(|(base, _)| is_identifier(base))
+        {
+            // A field of an inferred structure.
+            self.inferred(base, field)
+                .filter(|(_, read)| matches!(read, Read::Integer { .. }))
+                .map(|(size, _)| size)
         } else {
             self.named_widths
                 .get(place)
@@ -5833,19 +6239,7 @@ impl Context<'_> {
             shown
         };
         let (member, member_ty) = self.member(&base_text, &pointee, access.offset, bytes)?;
-        let float = matches!(spelling, "float" | "double");
-        let pointer = spelling.ends_with('*');
-        if !float && !pointer && self.floating(&member_ty) {
-            self.float_reads.borrow_mut().push(FloatRead {
-                start: found.start,
-                end: found.end,
-                size: bytes,
-                member: member.clone(),
-            });
-        }
-        if self.floating(&member_ty) != float
-            || pointer && !matches!(self.strip(&member_ty), Ty::Pointer { .. })
-        {
+        if spelling.ends_with('*') && !matches!(self.strip(&member_ty), Ty::Pointer { .. }) {
             return None;
         }
         let read = self.read_of(spelling)?;
@@ -5865,6 +6259,13 @@ impl Context<'_> {
             kind: "field",
             was: text.get(found.start..found.end)?.to_owned(),
         })
+    }
+
+    /// The bytes of the field `name` of the inferred structure `base` is
+    /// declared to point to, and what its declared type reads them as.
+    fn inferred(&self, base: &str, name: &str) -> Option<(u64, Read)> {
+        let declared = self.spellings.get(base).map(String::as_str);
+        self.struct_fields.get(declared, name)
     }
 
     /// `p->field_N` from `tokens[index]` on, where `p` has a known pointer
@@ -5896,8 +6297,7 @@ impl Context<'_> {
         let end = field_at + usize::from(field.len);
         let name = text.get(field_at..end)?;
         let offset = i64::from_str_radix(name.strip_prefix("field_")?, 16).ok()?;
-        let declared = self.spellings.get(ident).map(String::as_str);
-        let (size, read) = self.struct_fields.get(declared, name)?;
+        let (size, read) = self.inferred(ident, name)?;
         let ty = self.vars.get(ident)?.ty.clone();
         let pointee = match self.strip(&ty) {
             Ty::Pointer { to, .. } => *to,
@@ -8033,7 +8433,7 @@ impl Context<'_> {
         } else {
             let used_types = self.used_types.clone();
             let cut = self.member_lookups_cut;
-            let ty = Parser::new(&line.text, from)
+            let ty = Parser::new(&line.text, from, self.abi.pointer_size)
                 .deref(0)
                 .filter(|(end, _)| *end >= to)
                 .and_then(|(_, node)| self.eval(&node, 0))
@@ -8167,7 +8567,7 @@ impl Context<'_> {
     /// member's value (`*(uint32_t*)(*(uint64_t*)(rdi + 0x10) + 8)`), as
     /// [`Self::access_in`] gives it.
     fn object_at(&mut self, text: &str, (from, to): (usize, usize)) -> Option<Object> {
-        let (end, node) = Parser::new(text, from).deref(0)?;
+        let (end, node) = Parser::new(text, from, self.abi.pointer_size).deref(0)?;
         let Node::Deref { size, operand, .. } = node else {
             return None;
         };
@@ -8378,28 +8778,15 @@ impl Context<'_> {
     /// The `_Bool`s on each line of `function`, leaving what the page says
     /// of itself as it was.
     fn bools_of(&mut self, function: &[SourceLine]) -> Vec<Vec<BoolAccess>> {
-        let used_types = self.used_types.clone();
-        let member_lookups_cut = self.member_lookups_cut;
-        let caller_left_floats = self.caller_left_floats.clone();
-        let extension_assumed = self.extension_assumed.get();
-        let extra_arguments_dropped = self.extra_arguments_dropped;
-        let unseen_folds = self.unseen_folds.borrow().clone();
-        let result_enums = self.result_enums.borrow().clone();
-        let found = function
-            .iter()
-            .map(|line| {
-                self.line(line, &mut Vec::new());
-                self.bools.take()
-            })
-            .collect();
-        self.used_types = used_types;
-        self.member_lookups_cut = member_lookups_cut;
-        self.caller_left_floats = caller_left_floats;
-        self.extension_assumed.set(extension_assumed);
-        self.extra_arguments_dropped = extra_arguments_dropped;
-        self.unseen_folds.replace(unseen_folds);
-        self.result_enums.replace(result_enums);
-        found
+        self.quietly(|this| {
+            function
+                .iter()
+                .map(|line| {
+                    this.line(line, &mut Vec::new());
+                    this.bools.take()
+                })
+                .collect()
+        })
     }
 
     /// The names `lines` call functions by whose prototype returns a
@@ -8596,6 +8983,8 @@ impl flow::Stated for Context<'_> {
 #[derive(Debug)]
 enum Node {
     Ident(String),
+    /// `p->field_18` of an inferred structure.
+    Field(String, String),
     Number(u64),
     Offset(Box<Node>, i64),
     /// `float`: the cast reads a floating-point value.
@@ -8609,6 +8998,7 @@ enum Node {
 struct Parser<'a> {
     text: &'a [u8],
     at: usize,
+    pointer_size: u64,
 }
 
 /// How a variable the text computes with is used.
@@ -8777,7 +9167,8 @@ fn declarator(text: &str, start: usize, end: usize) -> bool {
 fn access_spelling(text: &str, start: usize) -> Option<&str> {
     let rest = text.get(start..)?.strip_prefix("*(")?;
     let name = &rest[..rest.find("*)")?];
-    cast_size(name).map(|_| name)
+    (cast_size(name).is_some() || name.ends_with('*') && fields::spelling_bytes(name).is_some())
+        .then_some(name)
 }
 
 /// `part` without the printer's notes (`/* 0x4010 */`); `None` for a note
@@ -8895,10 +9286,11 @@ pub(super) fn cast_size(name: &str) -> Option<u64> {
 }
 
 impl<'a> Parser<'a> {
-    fn new(text: &'a str, at: usize) -> Self {
+    fn new(text: &'a str, at: usize, pointer_size: u32) -> Self {
         Self {
             text: text.as_bytes(),
             at,
+            pointer_size: pointer_size.into(),
         }
     }
 
@@ -8937,16 +9329,26 @@ impl<'a> Parser<'a> {
             return None;
         }
         let name = self.word()?;
-        let size = cast_size(name)?;
-        if !self.eat("*)") {
+        // `*(uint32_t **)(p + 8)`: a pointer is read.
+        let mut stars = 0;
+        self.eat(" ");
+        while self.eat("*") {
+            stars += 1;
+        }
+        if stars == 0 || !self.eat(")") {
             return None;
         }
+        let size = if stars > 1 {
+            self.pointer_size
+        } else {
+            cast_size(name)?
+        };
         let operand = self.operand(depth + 1)?;
         Some((
             self.at,
             Node::Deref {
                 size,
-                float: matches!(name, "float" | "double"),
+                float: stars == 1 && matches!(name, "float" | "double"),
                 operand: Box::new(operand),
             },
         ))
@@ -8980,6 +9382,15 @@ impl<'a> Parser<'a> {
                 // A call or an index is not a plain operand.
                 if matches!(self.text.get(self.at), Some(b'(' | b'[')) {
                     return None;
+                }
+                if self.eat("->") {
+                    let field = self.word()?;
+                    if matches!(self.text.get(self.at), Some(b'(' | b'[' | b'.'))
+                        || self.text[self.at.min(self.text.len())..].starts_with(b"->")
+                    {
+                        return None;
+                    }
+                    return Some(Node::Field(word.to_owned(), field.to_owned()));
                 }
                 Some(Node::Ident(word.to_owned()))
             }
@@ -9256,12 +9667,50 @@ impl Context<'_> {
         }
     }
 
+    /// The global `ident` (`g_140065390`) the text declares as an integer
+    /// and the set as a pointer to a structure, converted to that pointer.
+    fn pointer_global(&self, ident: &str) -> Option<(String, Ty)> {
+        if self.spellings.get(ident).map(String::as_str) != Some("uint64_t") {
+            return None;
+        }
+        let address = u64::from_str_radix(ident.strip_prefix("g_")?, 16).ok()?;
+        let global = self.globals.get(&address)?;
+        let Ty::Pointer { to, size, .. } = self.strip(&global.ty) else {
+            return None;
+        };
+        self.aggregate(&to)?;
+        let pointer = Ty::Pointer {
+            to,
+            size,
+            reference: false,
+        };
+        let name = self
+            .set
+            .global_name(address)
+            .map(str::to_owned)
+            .or_else(|| global.name.clone())?;
+        let shown = format!("(({}){name})", c::render(&pointer, ""));
+        Some((shown, pointer))
+    }
+
     fn eval(&mut self, node: &Node, depth: usize) -> Option<Shown> {
         if depth > MAX_EXPR_DEPTH {
             return None;
         }
         match node {
             Node::Ident(ident) => {
+                if !self.vars.contains_key(ident)
+                    && let Some((text, ty)) = self.pointer_global(ident)
+                {
+                    self.note_type(&ty);
+                    return Some(Shown {
+                        text,
+                        ty: Some(ty),
+                        rewritten: false,
+                        kind: "global",
+                        address: None,
+                    });
+                }
                 let ty = self.vars.get(ident).map(|var| var.ty.clone());
                 Some(Shown {
                     text: self.typed_base(ident, ty.as_ref()),
@@ -9279,6 +9728,23 @@ impl Context<'_> {
                 address: Some(*number),
             }),
             Node::Offset(..) => None,
+            Node::Field(ident, name) => {
+                let offset = i64::from_str_radix(name.strip_prefix("field_")?, 16).ok()?;
+                let (size, _) = self.inferred(ident, name)?;
+                let ty = self.vars.get(ident)?.ty.clone();
+                let Ty::Pointer { to, .. } = self.strip(&ty) else {
+                    return None;
+                };
+                let base = self.typed_base(ident, Some(&ty));
+                let (text, ty) = self.member(&base, &to, offset, size)?;
+                Some(Shown {
+                    text,
+                    ty: Some(ty),
+                    rewritten: true,
+                    kind: "field",
+                    address: None,
+                })
+            }
             Node::Deref {
                 size,
                 float,
@@ -9329,7 +9795,25 @@ impl Context<'_> {
                 // anything else is left as printed, without building its
                 // text.
                 match base {
-                    Node::Ident(ident) if !self.vars.contains_key(ident) => return None,
+                    Node::Ident(ident)
+                        if !self.vars.contains_key(ident)
+                            && self.pointer_global(ident).is_none() =>
+                    {
+                        return None;
+                    }
+                    Node::Field(ident, _) if !self.vars.contains_key(ident) => {
+                        return None;
+                    }
+                    // Added to as a pointer: the step is its element's.
+                    Node::Field(ident, name)
+                        if offset != 0
+                            && !matches!(
+                                self.inferred(ident, name),
+                                Some((_, Read::Integer { .. }))
+                            ) =>
+                    {
+                        return None;
+                    }
                     Node::Number(_) if self.globals.is_empty() => return None,
                     _ => {}
                 }
@@ -9337,9 +9821,6 @@ impl Context<'_> {
                 if let Some(address) = inner.address {
                     let address = address.checked_add_signed(offset)?;
                     let (text, ty) = self.global(address, *size)?;
-                    if self.floating(&ty) != *float {
-                        return None;
-                    }
                     return Some(Shown {
                         text,
                         ty: Some(ty),
@@ -9353,15 +9834,14 @@ impl Context<'_> {
                     Ty::Array { of, .. } => *of,
                     _ => return None,
                 };
-                let base_text = if inner.text.contains(' ') && !inner.text.starts_with("((") {
+                let base_text = if inner.text.starts_with('*')
+                    || inner.text.contains(' ') && !inner.text.starts_with("((")
+                {
                     format!("({})", inner.text)
                 } else {
                     inner.text
                 };
                 let (text, ty) = self.member(&base_text, &pointee, offset, *size)?;
-                if self.floating(&ty) != *float {
-                    return None;
-                }
                 Some(Shown {
                     text,
                     ty: Some(ty),
@@ -10171,12 +10651,12 @@ mod tests {
         };
         assert_eq!(
             shown(&[
-                "uint64_t sub_1000(uint32_t *rdi, uint64_t rsi) {",
+                "uint64_t sub_1000(uint32_t *rdi) {",
                 "    return rdi[-8] + rdi[-3];",
                 "    v1 = rdi[3] + rdi[1];",
                 "    v2 = *rdi + *(rdi + 2);",
                 "    rdi++;",
-                "    rdi += rsi;",
+                "    rdi += v4;",
                 "    v3 = rdi;",
                 "}",
             ]),
@@ -10185,7 +10665,7 @@ mod tests {
                 "    v1 = ((uint32_t *)c)[3] + (uint32_t)c->state;",
                 "    v2 = (uint32_t)c->fd + *((uint32_t *)c + 2);",
                 "    (*(uint32_t **)&c)++;",
-                "    (*(uint32_t **)&c) += rsi;",
+                "    (*(uint32_t **)&c) += v4;",
                 "    v3 = c;",
                 "}",
             ]
@@ -10294,10 +10774,9 @@ mod tests {
     }
 
     /// A value the text declares as an integer that holds a typed pointer
-    /// is read through as that pointer, as a frame slot is: the member
-    /// does not contradict the declaration.
+    /// wherever it is read is declared as that pointer.
     #[test]
-    fn an_integer_value_holding_a_typed_pointer_is_converted() {
+    fn a_value_holding_a_typed_pointer_is_declared_as_one() {
         let set = set();
         let texts = [
             "uint64_t sub_1000(uint64_t rdi, uint32_t rsi) {",
@@ -10326,9 +10805,9 @@ mod tests {
         assert_eq!(
             edited(&texts, &applied),
             [
-                "    uint64_t v1;",
+                "    struct conn *v1;",
                 "    v1 = c;",
-                "    ((struct conn *)v1)->state = n;",
+                "    v1->state = n;",
                 "    return 0;",
                 "}",
             ]
@@ -10580,23 +11059,22 @@ mod tests {
                 "// assumes: rbx, xmm2 read as the caller left them; no parameter carries them",
                 "uint64_t sub_2800(uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {",
                 "    v1 = v3 * _mm_cvtss_f32((__m128)xmm2);",
-                "    v2 = sub_2900(rcx, rdx, r8, /*xmm3*/ xmm2);",
+                "    v2 = sub_2900(rcx, rdx, rdx, /*xmm3*/ xmm2);",
                 "    return v1 + v2;",
                 "}",
             ],
         );
-        // R8 is no parameter: the third is a `float`. The body passes it
-        // on whole, as the caller left it.
+        // R8 is no parameter: the third is a `float`. The body does not
+        // read it.
         assert_eq!(
             named[0],
-            "// assumes: rbx, r8 read as the caller left them; no parameter carries them; \
-             the prototype the declaration gives lists every parameter"
+            "// assumes: rbx read as the caller left it; no parameter carries it"
         );
         assert_eq!(
             named[2..],
             [
                 "    v1 = v3 * s;",
-                "    v2 = take(a, b, r8, /*xmm3*/ s);",
+                "    v2 = take(a, b, b, /*xmm3*/ s);",
                 "    return v1 + v2;",
                 "}",
             ]
@@ -10621,14 +11099,18 @@ mod tests {
         );
         assert_eq!(
             kept[0],
-            "// assumes: xmm2, r8 read as the caller left them; no parameter carries them; \
-             the prototype the declaration gives lists every parameter"
+            "// assumes: xmm2 read as the caller left it; no parameter carries it"
+        );
+        // The prototype would declare neither R8 nor XMM2.
+        assert!(
+            kept[1].contains("(uint64_t a, uint64_t b, uint64_t r8, uint64_t q)"),
+            "{kept:?}"
         );
         assert_eq!(
             kept[2..],
             [
                 "    v4 = xmm2;",
-                "    v1 = v3 * s;",
+                "    v1 = v3 * _mm_cvtss_f32((__m128)xmm2);",
                 "    v2 = taked(a, b, r8, /*xmm3*/ xmm2);",
                 "    return v1 + v2 + sub_2c00(/*xmm0*/ xmm2);",
                 "}",
@@ -10799,20 +11281,12 @@ mod tests {
             let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
             folded_texts(Abi::WIN64, prototypes, folded, entry, &[], &texts)
         };
-        let shown = run(0x3000, "r8", &[]);
-        assert!(
-            shown[0].starts_with("unsigned long long only(unsigned long long a) {")
-                && shown[0].ends_with(
-                    " // assumes: rdx, r8, r9 read as the caller left them; no parameter \
-                     carries them; the prototype the declaration gives lists every parameter"
-                ),
-            "{shown:?}"
-        );
-        assert_eq!(shown[1], "    v1 = sub_3900(a, rdx, /*r8*/ r9, r8);");
-        // Otherwise the header keeps its count and is renamed by
+        // The text names every one of them, and the prototype would declare
+        // none: the header keeps its count and is renamed by
         // register; the return type is the prototype's unless a function
         // folded with this one returns another.
         for (entry, name, read, folded) in [
+            (0x3000, "only", "r8", &[][..]),
             (0x3100, "one", "r8 + 1", &[][..]),
             (0x3200, "uno", "*(uint64_t*)r8", &[][..]),
             (0x3300, "ein", "r8", &["0x3300"][..]),
@@ -10843,10 +11317,15 @@ mod tests {
         let shown = folded_texts(Abi::WIN64, prototypes, &[], 0x3000, &["rbx"], &texts);
         assert_eq!(
             shown[0],
-            "// assumes: rbx, rdx read as the caller left them; no parameter carries them; \
-             the prototype the declaration gives lists every parameter"
+            "// assumes: rbx read as the caller left it; no parameter carries it"
         );
-        assert_eq!(shown[2], "    return sub_3900(a, rdx);");
+        assert_eq!(
+            shown[1..3],
+            [
+                "unsigned long long only(uint64_t a, uint64_t rdx) {",
+                "    return sub_3900(a, rdx);"
+            ]
+        );
     }
 
     /// A `float` parameter the stored header declares as its whole
@@ -10866,12 +11345,28 @@ mod tests {
                     "    return v1;",
                     "}",
                 ],
+                // The eight bytes read are no `float`: `f` is what the
+                // stored header declares, the register.
                 &[
-                    "    v1 = v3 * f;",
-                    "    v2 = _mm_cvtsd_f64((__m128d)xmm2);",
+                    "    v1 = v3 * _mm_cvtss_f32((__m128)f);",
+                    "    v2 = _mm_cvtsd_f64((__m128d)f);",
                     "    return v1;",
                     "}",
                 ],
+            )],
+        );
+        typed_texts(
+            Abi::WIN64,
+            &[("0x2d00", "long push(long a, long b, float f)")],
+            &[(
+                0x2d00,
+                &[
+                    "uint64_t sub_2d00(uint64_t rcx, uint64_t rdx, uint128_t xmm2) {",
+                    "    v1 = v3 * _mm_cvtss_f32((__m128)xmm2);",
+                    "    return v1;",
+                    "}",
+                ],
+                &["    v1 = v3 * f;", "    return v1;", "}"],
             )],
         );
     }
@@ -10942,7 +11437,32 @@ mod tests {
                 None,
             )
             .unwrap();
-            assert_eq!(edited(texts, &applied), *expected, "{texts:?}");
+            let shown = edited(texts, &applied);
+            assert_eq!(shown, *expected, "{texts:?}");
+            // No register the stored header declares is left undeclared.
+            let header = edited_line(&lines[0], &applied.edits[0]);
+            let words = |text: &str| -> Vec<String> {
+                text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .map(str::to_owned)
+                    .collect()
+            };
+            let declared = words(&header);
+            let parameters = texts[0].split_once('(').unwrap().1;
+            for register in parameters
+                .split([',', ')'])
+                .filter_map(|p| p.rsplit([' ', '*']).next())
+            {
+                for line in &shown {
+                    let code = operand::code(line).unwrap_or_default();
+                    assert!(
+                        register.is_empty()
+                            || register == "{"
+                            || declared.contains(&register.to_owned())
+                            || !words(&code).contains(&register.to_owned()),
+                        "{register} in {line} under {header}"
+                    );
+                }
+            }
         }
     }
 
@@ -11307,7 +11827,7 @@ mod tests {
             ("0x2100", "enum mode next(long k)"),
         ];
         let texts = [
-            "uint64_t sub_2000(uint32_t rcx, uint64_t rdx) {",
+            "uint64_t sub_2000(uint32_t rcx, uint32_t rdx) {",
             "    switch (rcx) {",
             "    case 0:",
             "        return 7;",
@@ -11339,8 +11859,7 @@ mod tests {
             "== M_WAIT || ",
             "!= (enum mode)16) return 1;",
             "+ 1 == 2 || ",
-            // `long` is four bytes here: the whole register stays.
-            "rdx == 1 || ",
+            "k == 1 || ",
             // Not M_NEG: C compares the byte as an int.
             "== (enum mode)255) return 5;",
             // Numbers that are no value of the enum.
@@ -11360,8 +11879,8 @@ mod tests {
         assert_eq!(
             shown[1..],
             [
-                "    if (rcx == 0) return M_ON;",
-                "    if (rcx == 1) return (enum mode)6;",
+                "    if (k == 0) return M_ON;",
+                "    if (k == 1) return (enum mode)6;",
                 "    return M_NEG;",
                 "}",
             ],
@@ -11382,6 +11901,8 @@ mod tests {
                 ("0x3000", "long low(signed char c, long k)"),
                 ("0x3100", "long low2(signed char c)"),
                 ("0x3200", "long pass(signed char c)"),
+                ("0x3300", "long mix(unsigned char a, short b)"),
+                ("0x3400", "int lea(int a, unsigned b)"),
                 ("0x4000", "_Bool flag(int v, long k)"),
             ],
             &[
@@ -11392,7 +11913,31 @@ mod tests {
                         "    return rdi + (uint64_t)(int8_t)rdi;",
                         "}",
                     ],
-                    &["    return rdi + (uint64_t)(int8_t)c;", "}"],
+                    &["    return c + (uint64_t)(int8_t)c;", "}"],
+                ),
+                // The byte moves out of an `int`: C needs the 64 bits.
+                (
+                    0x3300,
+                    &[
+                        "uint64_t sub_3300(uint64_t rdi, uint64_t rsi) {",
+                        "    return (rdi << 0x20) ^ (rsi << 0x30);",
+                        "}",
+                    ],
+                    &[
+                        "    return ((uint64_t)a << 0x20) ^ ((uint64_t)b << 0x30);",
+                        "}",
+                    ],
+                ),
+                // Four bytes of a sum of whole registers are the sum's.
+                (
+                    0x3400,
+                    &[
+                        "uint64_t sub_3400(uint64_t rdi, uint64_t rsi) {",
+                        "    uint32_t v1 = rdi + rsi * 2;",
+                        "    return v1;",
+                        "}",
+                    ],
+                    &["    uint32_t v1 = a + b * 2;", "    return v1;", "}"],
                 ),
                 (
                     0x3000,
@@ -11429,7 +11974,7 @@ mod tests {
                     &[
                         "// assumes: saves of rbx not shown; callers extend integer arguments \
                          narrower than 32 bits to 32 bits",
-                        "    return sub_5000(rdi) + 1;",
+                        "    return sub_5000(c) + 1;",
                         "}",
                     ],
                 ),
@@ -11465,7 +12010,7 @@ mod tests {
                         "    return (uint64_t)rcx + 1;",
                         "}",
                     ],
-                    &["    return (uint64_t)(uint32_t)rcx + 1;", "}"],
+                    &["    return (uint64_t)b + 1;", "}"],
                 ),
                 (
                     0x2200,
@@ -11475,7 +12020,7 @@ mod tests {
                         "}",
                     ],
                     &[
-                        "    return callee((uint8_t)rcx, 2) + callee((uint8_t)(rcx ^ 1), 3);",
+                        "    return callee((uint8_t)b, 2) + callee((uint8_t)(b ^ 1), 3);",
                         "}",
                     ],
                 ),
@@ -11702,13 +12247,13 @@ mod tests {
         typed_texts_in(
             Abi::WIN64,
             prototypes,
-            &[(0x2400, via, &["    return q_b((uint8_t)rcx) + 7;", "}"])],
+            &[(0x2400, via, &["    return q_b((uint8_t)b) + 7;", "}"])],
             Some(&bound),
         );
         typed_texts_in(
             Abi::WIN64,
             prototypes,
-            &[(0x2400, via, &["    return q_b(rcx) + 7;", "}"])],
+            &[(0x2400, via, &["    return q_b(b) + 7;", "}"])],
             Some(&Bound(HashMap::new())),
         );
         typed_texts(
@@ -11769,13 +12314,13 @@ mod tests {
                     &[
                         "uint64_t sub_3000(uint8_t rdi, uint128_t xmm0, uint128_t xmm1) {",
                         "    uint128_t v1;",
-                        "    v1 = xmm1;",
+                        "    v1 = *(uint128_t*)0x5000;",
                         "    return /*?*/ /*xmm0*/ v1;",
                         "}",
                     ],
                     &[
                         "    uint128_t v1;",
-                        "    v1 = xmm1;",
+                        "    v1 = *(uint128_t*)0x5000;",
                         "    return /*?*/ __double_from_bits(v1);",
                         "}",
                     ],
@@ -11803,13 +12348,13 @@ mod tests {
                     &[
                         "uint64_t sub_5100(uint128_t xmm0, uint128_t xmm1) {",
                         "    uint128_t v1;",
-                        "    v1 = xmm1;",
+                        "    v1 = *(uint128_t*)0x5000;",
                         "    return /*?*/ /*double*/ (uint64_t)v1;",
                         "}",
                     ],
                     &[
                         "    uint128_t v1;",
-                        "    v1 = xmm1;",
+                        "    v1 = *(uint128_t*)0x5000;",
                         "    return /*?*/ __double_from_bits((uint64_t)v1);",
                         "}",
                     ],
@@ -11832,6 +12377,7 @@ mod tests {
             &[
                 ("0x6000", "long both(float f)"),
                 ("0x6100", "long upper(double d, float f)"),
+                ("0x6200", "long lane(float f)"),
                 (
                     "0x7000",
                     "long mix7(long a, long b, long c, long d, long e, long f, double x, long g, \
@@ -11848,8 +12394,8 @@ mod tests {
                         "}",
                     ],
                     &[
-                        "    return (uint64_t)((uint32_t)_mm_movemask_ps((__m128)xmm0) & 1) + \
-                         (uint64_t)(int64_t)f;",
+                        "    return (uint64_t)((uint32_t)_mm_movemask_ps(f) & 1) + \
+                         (uint64_t)(int64_t)_mm_cvtss_f32(f);",
                         "}",
                     ],
                 ),
@@ -11862,10 +12408,19 @@ mod tests {
                         "}",
                     ],
                     &[
-                        "    uint64_t v1 = xmm0 >> 0x40;",
-                        "    return v1 + (uint32_t)((uint128_t)__float_bits(f)) + xmm1;",
+                        "    uint64_t v1 = d >> 0x40;",
+                        "    return v1 + (uint32_t)f + f;",
                         "}",
                     ],
+                ),
+                (
+                    0x6200,
+                    &[
+                        "uint64_t sub_6200(uint128_t xmm0) {",
+                        "    return (uint32_t)xmm0;",
+                        "}",
+                    ],
+                    &["    return (uint32_t)((uint128_t)__float_bits(f));", "}"],
                 ),
                 (
                     0x7000,
@@ -11960,7 +12515,7 @@ mod tests {
                 "    c->state = 2;",
                 "    c->fd = 3;",
                 "    v1 = c->next;",
-                "    v2 = *(float*)((uint32_t *)c + 1);",
+                "    v2 = *(float*)&c->state;",
                 "    uint32_t *v3 = c;",
                 "    ((struct conn *)v3)->fd = 5;",
                 "    v3[2] = 6;",
@@ -12064,10 +12619,9 @@ mod tests {
         let set = set();
         let header = "uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {";
         assert_eq!(shown(&set, header), "long handle(struct conn *c, int n) {");
-        // A count that differs keeps the parameters and renames them by
-        // register; the return type is the prototype's.
+        // A parameter the code never reads is declared all the same.
         let other = "uint64_t sub_1000(uint64_t rdi) {";
-        assert_eq!(shown(&set, other), "long handle(uint64_t c) {");
+        assert_eq!(shown(&set, other), "long handle(struct conn *c, int n) {");
     }
 
     #[test]
@@ -12154,6 +12708,7 @@ mod tests {
         for (address, name, ty) in [
             ("0x5000", "count", "int"),
             ("0x5010", "kept_rec", "struct rec"),
+            ("0x5200", "gain", "float"),
         ] {
             let ty = c::parse_type(ty, &abi, &store::SetResolver::new(&set)).unwrap();
             set.insert_for_tests(
@@ -12202,6 +12757,34 @@ mod tests {
         );
         shown.pop();
         (shown, unproven)
+    }
+
+    /// A local declared `float` starts as the number, never as the integer
+    /// of its bits converted: a member is read as one, and what the text
+    /// reads as an integer (a global) leaves the local an integer.
+    #[test]
+    fn a_float_local_is_never_given_the_number_of_its_bits() {
+        let (shown, _) = returned_as(
+            "float",
+            &[
+                "    uint32_t v1 = *(uint32_t*)(rdi + 0x28);",
+                "    *(uint32_t*)(rdi + 0x2c) = 0;",
+                "    return /*float*/ __float_bits(__float_from_bits(v1) / 2.0f);",
+            ],
+        );
+        assert_eq!(shown[0], "    float v1 = s->f;");
+        assert_eq!(shown[2], "    return v1 / 2.0f;");
+        let (shown, _) = returned_as(
+            "float",
+            &[
+                "    uint32_t v1 = *(uint32_t*)&g_5200 /* 0x5200 */;",
+                "    *(uint32_t*)(rdi + 0x28) = v1;",
+                "    return /*float*/ __float_bits(__float_from_bits(v1) / 2.0f);",
+            ],
+        );
+        assert!(shown[0].starts_with("    uint32_t v1 = "), "{shown:?}");
+        assert_eq!(shown[1], "    *(uint32_t*)&s->f = v1;");
+        assert_eq!(shown[2], "    return __float_from_bits(v1) / 2.0f;");
     }
 
     /// A C `return` converts an integer to the number: the 8 bytes loaded
@@ -12254,7 +12837,7 @@ mod tests {
             (
                 "double",
                 "return /*double*/ (uint64_t)((uint128_t)*(uint64_t*)(rdi + 0x20) ^ (uint128_t)g_2030);",
-                "return __double_from_bits((uint64_t)((uint128_t)*(uint64_t*)((uint64_t)s + 0x20) ^ (uint128_t)g_2030));",
+                "return __double_from_bits((uint64_t)((uint128_t)*(uint64_t*)&s->d ^ (uint128_t)g_2030));",
             ),
             (
                 "double",
@@ -12384,7 +12967,7 @@ mod tests {
     /// C converts an integer argument to the `double` parameter: the bits
     /// an XMM register passes are to be read as the number they are.
     #[test]
-    fn a_register_shown_beside_its_parameter_is_said_to_hold_it() {
+    fn a_register_read_whole_keeps_the_header_that_declares_it() {
         // `double f(int a, int b, double x) { return k() > 3 ? x : -x; }`:
         // MSVC keeps x in a register over the call, all 128 bits of it.
         let windows = Abi::WIN64;
@@ -12403,14 +12986,12 @@ mod tests {
             let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
             caller_left_texts(windows, &prototypes, 0x2000, &[], &texts)
         };
+        // The prototype would declare `xmm2` nowhere: the stored header,
+        // which declares the whole register, stays under the name.
         let whole = shown("xmm2");
-        assert_eq!(
-            whole[0],
-            "double f(int a, int b, double x) { // assumes: xmm2 holds x in its low \
-             64 bits, the bits above as the caller left them",
-            "{whole:#?}"
-        );
-        assert_eq!(whole[2], "    v2 = xmm2;", "{whole:#?}");
+        assert!(whole[0].contains("uint128_t x) {"), "{whole:#?}");
+        assert!(!whole.join("\n").contains("xmm2"), "{whole:#?}");
+        assert_eq!(whole[2], "    v2 = x;", "{whole:#?}");
         // Read for the number alone, the register does not show.
         let low = shown("(uint64_t)xmm2");
         assert!(!low.join("\n").contains("xmm2"), "{low:#?}");
@@ -12441,7 +13022,7 @@ mod tests {
             ),
             (
                 "if (rsi == 0) return sub_2800(/*float*/ *(uint32_t*)(rdi + 0x28));",
-                "if (n == 0) return cnt(/*float*/ s->f);",
+                "if (n == 0) { cnt(/*float*/ s->f); return; }",
             ),
             (
                 "sub_3000(/*double*/ 2.0 /* 0x2040 */, /*double*/ 0, /*float*/ 1.0f);",
@@ -12520,7 +13101,7 @@ mod tests {
             let mut texts = vec![header];
             texts.extend(body);
             texts.push("}");
-            let prototype = format!("{ret} own(struct rec *s, double x, double y)");
+            let prototype = format!("{ret} own(struct rec *s, struct both b)");
             rec_texts(
                 &[
                     ("0x1000", &prototype),

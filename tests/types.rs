@@ -690,14 +690,8 @@ fn applied_types_travel_to_other_functions() {
                 ("0x1610", "        ((struct Dog *)v1)->age = rdi;"),
                 ("0x15e0", "    if (v1 != 0) ((struct Dog *)v1)->legs = 3;"),
                 ("0x1600", "    rdi->age = rdi->age + rsi;"),
-                (
-                    "0x14d0",
-                    "        ((struct Dog *)v2)->age = ((struct Dog *)v2)->age + 1;",
-                ),
-                (
-                    "0x1570",
-                    "    return /*?*/ (uint32_t)((struct Dog *)v1)->legs;",
-                ),
+                ("0x14d0", "        v2->age = v2->age + 1;"),
+                ("0x1570", "    return /*?*/ (uint32_t)v1->legs;"),
             ],
             "rdi",
         ),
@@ -720,14 +714,8 @@ fn applied_types_travel_to_other_functions() {
                     "    if (v1 != 0) ((struct Dog *)v1)->legs = 3;",
                 ),
                 ("0x180001170", "    rcx->age = rcx->age + rdx;"),
-                (
-                    "0x180001050",
-                    "        ((struct Dog *)v2)->age = ((struct Dog *)v2)->age + 1;",
-                ),
-                (
-                    "0x1800010e0",
-                    "    return /*?*/ (uint32_t)((struct Dog *)v1)->legs;",
-                ),
+                ("0x180001050", "        v2->age = v2->age + 1;"),
+                ("0x1800010e0", "    return /*?*/ (uint32_t)v1->legs;"),
             ],
             "rcx",
         ),
@@ -916,7 +904,9 @@ fn floats_after_a_half_or_complex_parameter_name_their_own_registers() {
         };
         let pair = text("h16_pair");
         assert!(
-            pair.contains("(a - b)") || pair.contains("= a - b;"),
+            pair.contains("(a - b)")
+                || pair.contains("= a - b;")
+                || pair.contains("_mm_cvtss_f32((__m128)a) - _mm_cvtss_f32((__m128)b)"),
             "{pair}"
         );
         assert!(
@@ -1147,17 +1137,23 @@ fn a_pdb_member_signature_names_this_and_then_the_declared_parameters() {
             "Grid::clamp_count",
             "int __cdecl Grid::clamp_count(int n, int top) {",
         ),
-        // The result's buffer in RDX after `this`: `k` is R8, and the
-        // stored header stays.
-        ("Grid::corner", "uint32_t k) {"),
-        ("Grid::corner", "rdx->field_0 = v1 * this->scale;"),
+        // The result's buffer in RDX after `this`: `k` is R8.
+        (
+            "Grid::corner",
+            "struct Point *__cdecl Grid::corner(const struct Grid *this, \
+             struct Point *__return_storage_ptr, int k) {",
+        ),
+        (
+            "Grid::corner",
+            "__return_storage_ptr->x = v1 * this->scale;",
+        ),
         // A variadic member: `this` in RCX, `n` in RDX.
         (
             "Grid::sum",
             "int __cdecl Grid::sum(struct Grid *this, int n, ...) {",
         ),
         // A free function's buffer in RCX: `seed` is RDX.
-        ("make_wide", "rcx->field_0 = seed;"),
+        ("make_wide", "__return_storage_ptr->a = seed;"),
         // Returned in RAX or in memory by rules the PDB does not state:
         // the registers keep their names.
         ("make_pair", "make_pair(uint32_t rcx, uint32_t rdx) {"),
@@ -1231,6 +1227,293 @@ fn an_enum_longer_than_one_entry_is_stored_whole() {
     assert_eq!(parts["rows"].as_array().map(Vec::len), Some(0), "{parts}");
 }
 
+/// `typed_text` (from `typed.cpp` and `typed.h`; see its README), as MSVC
+/// built it with its PDB and as g++ built it with the header: enum
+/// constants, float and pointer members, prototypes and pointer locals are
+/// the source's, and where the source reads or writes a member at another
+/// type or width, the text does too.
+#[test]
+fn typed_text_is_the_source_again() {
+    let scratch = fixtures::Scratch::new("types-typed-text");
+    let input = scratch.0.join("in");
+    let store = scratch.0.join("store");
+    let dll = fixture("../typed_text/typed.dll", &input);
+    let pdb = fixture("../typed_text/typed.pdb", &input);
+    let loaded = run(
+        &store,
+        &["types-load", dll.to_str().unwrap(), pdb.to_str().unwrap()],
+    );
+    assert_eq!(loaded["status"], "applied", "{loaded}");
+    let msvc = loaded["binary_id"].as_str().unwrap().to_owned();
+
+    let so = fixture("../typed_text/typed.so", &input);
+    let first = run(&store, &["decompile", so.to_str().unwrap(), "set_mode"]);
+    let gcc = first["binary_id"].as_str().unwrap().to_owned();
+    let header = include_str!("fixtures/typed_text/typed.h");
+    let defined = run(&store, &["types-define", &gcc, "--c", header]);
+    assert_eq!(defined["status"], "applied", "{defined}");
+    for (address, prototype) in [
+        ("0x1050", "void set_mode(struct Item *item)"),
+        ("0x1060", "int is_end(struct Item *item)"),
+        ("0x1070", "void set_caps(struct Item *item)"),
+        ("0x1080", "void set_odd_caps(struct Item *item)"),
+        ("0x1090", "void set_wide(struct Item *item)"),
+        ("0x10a0", "void slot_float(struct Item *item, float value)"),
+        ("0x10b0", "int slot_byte(struct Item *item)"),
+        ("0x10c0", "int kind_of(struct Item *item)"),
+        ("0x10d0", "unsigned weight_bits(struct Item *item)"),
+        ("0x10e0", "void mode_byte(struct Item *item)"),
+        ("0x10f0", "void clear_pair(struct Item *item)"),
+        (
+            "0x1100",
+            "void move_to(struct Item *item, const struct Item *from)",
+        ),
+        (
+            "0x1130",
+            "void link(struct Item **place, struct Item *item)",
+        ),
+        (
+            "0x1140",
+            "void place(struct Item *item, enum Mode mode, float weight)",
+        ),
+        ("0x1160", "void place_end(struct Item *item)"),
+        ("0x1190", "void reset(struct Point *point)"),
+        ("0x11b0", "void reset_at(struct Item *item)"),
+        ("0x1210", "struct Item copy_of(const struct Item *from)"),
+        // Not what the code does: it returns the sum in EAX.
+        ("0x1240", "float count_up(int *count)"),
+    ] {
+        let applied = run(
+            &store,
+            &[
+                "types-apply",
+                &gcc,
+                "--address",
+                address,
+                "--signature",
+                prototype,
+            ],
+        );
+        assert_eq!(applied["status"], "applied", "{prototype}: {applied}");
+    }
+
+    let shown = |id: &str, name: &str| run(&store, &["decompile", id, name]);
+    let text = |id: &str, name: &str| {
+        shown(id, name)["pseudocode"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    // In both: what a line of the text holds, and what none may.
+    for (name, holds, never) in [
+        ("is_end", "item->mode == MODE_END;", "== 7"),
+        ("set_caps", "item->caps = (CAP_SWIM | CAP_DIG);", "= 9"),
+        // No names add up to 5, and it is not said to be CAP_SWIM alone.
+        ("set_odd_caps", "5;", "CAP_"),
+        // The field is a `long long`: no constant of an enum.
+        ("set_wide", "item->wide_mode = 7;", "MODE_"),
+        ("slot_float", "item->slot.f = value;", "xmm"),
+        ("slot_byte", "item->slot.b[1];", "slot.i"),
+        ("weight_bits", "*(uint32_t*)&item->weight;", " item->weight"),
+        // One byte of the enum, and two fields at once, are not `mode`.
+        ("mode_byte", " = 3;", "item->mode"),
+        ("clear_pair", "*(uint64_t*)", "item->mode"),
+        ("kind_of", " >> 3)", "item->rest"),
+        ("place", "item->weight = weight;", "xmm"),
+        ("place", "item->mode = mode;", "xmm"),
+        ("place_end", "place(item->next, ", "xmm"),
+        ("place_end", "/*float*/ item->weight)", "__float_from_bits"),
+        ("reset_at", "reset(&item->at)", "(uint64_t)item"),
+        ("copy_of", "return __return_storage_ptr;", "rdi"),
+        (
+            "copy_of",
+            "copy_of(struct Item *__return_storage_ptr, const struct Item *from) {",
+            "rcx",
+        ),
+    ] {
+        for id in [&msvc, &gcc] {
+            let text = text(id, name);
+            assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
+            assert!(!text.contains(never), "{name}: `{never}` in\n{text}");
+        }
+    }
+    for id in [&msvc, &gcc] {
+        // Both names are 3.
+        let set_mode = text(id, "set_mode");
+        assert!(
+            ["RUN", "GO"]
+                .iter()
+                .any(|name| set_mode.contains(&format!("item->mode = MODE_{name};"))),
+            "{set_mode}"
+        );
+        // The source returns nothing from these.
+        for name in ["slot_float", "move_to", "link", "place"] {
+            let text = text(id, name);
+            assert!(text.contains(&format!(
+                "void {}",
+                if id == &msvc { "__cdecl " } else { "" }
+            )));
+            assert!(
+                text.lines()
+                    .all(|line| !line.trim_start().starts_with("return ")),
+                "{name}:\n{text}"
+            );
+        }
+        // Without types the text is what it is without any.
+        let plain = run(&store, &["decompile", id, "place", "--no-types"]);
+        let plain = plain["pseudocode"].as_str().unwrap();
+        assert!(!plain.contains("item"), "{plain}");
+    }
+    let moved = text(&msvc, "move_to");
+    assert!(moved.contains("item->at.y = from->weight;"), "{moved}");
+    let moved = text(&gcc, "move_to");
+    assert!(moved.contains("float v1 = from->weight;"), "{moved}");
+    assert!(moved.contains("item->at.y = v1;"), "{moved}");
+    // A pointer that is a global, held in a local.
+    let select = text(&msvc, "select_caps");
+    assert!(select.contains("struct Item *v1 = current;"), "{select}");
+    assert!(select.contains("v1->caps = CAP_FLY;"), "{select}");
+    // What the prototype returns is not in the code: not proven.
+    let count = shown(&gcc, "count_up");
+    assert_eq!(count["status"], "partial", "{count}");
+    assert!(count["types"]["partial"].as_str().is_some(), "{count}");
+    // Nor is what EAX holds the result: it is not shown as one.
+    let count = text(&gcc, "count_up");
+    assert!(count.contains("return /*?*/;"), "{count}");
+    assert!(!count.contains("__float_from_bits"), "{count}");
+}
+
+/// `typed_byref` (from `byref.cpp`), as MSVC built it with its PDB and as
+/// g++ built it with its DWARF. A structure passed by reference is read
+/// through the register that has its address, which the prototype declares
+/// as the structure: the stored header, which declares that register,
+/// stays. An element of a `float *` the code moves as four bytes is moved
+/// as a `float` or through an integer pointer, not converted.
+#[test]
+fn a_prototype_declares_what_the_text_names() {
+    let scratch = fixtures::Scratch::new("types-typed-byref");
+    let input = scratch.0.join("in");
+    let store = scratch.0.join("store");
+    let dll = fixture("../typed_byref/byref.dll", &input);
+    let pdb = fixture("../typed_byref/byref.pdb", &input);
+    let so = fixture("../typed_byref/byref.so", &input);
+    let mut ids = Vec::new();
+    for files in [&[&dll, &pdb][..], &[&so][..]] {
+        let mut arguments = vec!["types-load"];
+        arguments.extend(files.iter().map(|path| path.to_str().unwrap()));
+        let loaded = run(&store, &arguments);
+        // `kept` and `plain` keep their parameters at places the PDB's
+        // records do not pair, which the answer says.
+        assert!(
+            matches!(loaded["status"].as_str(), Some("applied" | "partial")),
+            "{loaded}"
+        );
+        ids.push(loaded["binary_id"].as_str().unwrap().to_owned());
+    }
+    let words = |text: &str| -> Vec<String> {
+        text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .map(str::to_owned)
+            .collect()
+    };
+    let registers = |x64: &[&str]| -> Vec<String> {
+        x64.iter()
+            .map(|name| (*name).to_owned())
+            .chain((0..8).map(|n| format!("xmm{n}")))
+            .collect()
+    };
+    for (id, registers) in [
+        (&ids[0], registers(&["rcx", "rdx", "r8", "r9"])),
+        (
+            &ids[1],
+            registers(&["rdi", "rsi", "rdx", "rcx", "r8", "r9"]),
+        ),
+    ] {
+        for name in [
+            "Vec::add",
+            "Vec::scaled",
+            "wordat",
+            "halfat",
+            "byteat",
+            "kept",
+            "plain",
+            "made",
+            "fill",
+            "turn",
+        ] {
+            let text = run(&store, &["decompile", id, name])["pseudocode"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let code: Vec<&str> = text
+                .lines()
+                .filter(|line| !line.starts_with("//"))
+                .collect();
+            let header = code
+                .iter()
+                .position(|line| !line.starts_with([' ', '}']) && line.ends_with(") {"))
+                .unwrap();
+            let declared = words(code[header]);
+            let body: Vec<String> = code[header + 1..]
+                .iter()
+                .flat_map(|line| {
+                    // `/*xmm0*/` names what a value stands for.
+                    let mut line = (*line).to_owned();
+                    while let Some(from) = line.find("/*") {
+                        let to = line[from..]
+                            .find("*/")
+                            .map_or(line.len(), |at| from + at + 2);
+                        line.replace_range(from..to, " ");
+                    }
+                    words(&line)
+                })
+                .collect();
+            for register in &registers {
+                assert!(
+                    !body.contains(register) || declared.contains(register),
+                    "{register} is not declared: {text}"
+                );
+            }
+        }
+    }
+    let text = |id: &str, name: &str| {
+        run(&store, &["decompile", id, name])["pseudocode"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    // The element read is the one the code reads.
+    for (name, element) in [
+        ("wordat", "uint32_t *rdx"),
+        ("halfat", "uint16_t *rdx"),
+        ("byteat", "uint8_t *rdx"),
+    ] {
+        let shown = text(&ids[0], name);
+        assert!(shown.contains(element), "{shown}");
+        assert!(shown.contains("->y = rdx["), "{shown}");
+    }
+    // A pointer the stored header declares otherwise is converted.
+    let kept = text(&ids[1], "kept");
+    assert!(
+        kept.contains("((struct Big *)__return_storage_ptr)->x[1] ="),
+        "{kept}"
+    );
+    // The prototype stays where it declares everything.
+    let made = text(&ids[0], "made");
+    assert!(
+        made.contains("const struct Arg *a, unsigned int k) {"),
+        "{made}"
+    );
+    // Bits are not converted to a number.
+    let fill = text(&ids[0], "fill");
+    assert!(fill.contains("p[(uint64_t)i] = v->y;"), "{fill}");
+    let turn = text(&ids[0], "turn");
+    assert!(
+        turn.contains("uint32_t v1 = ((uint32_t *)p)[(uint64_t)j];")
+            && turn.contains("((uint32_t *)p)[(uint64_t)i] = v1;"),
+        "{turn}"
+    );
+}
+
 /// `copies_gcc_O2.so` and `copies_gcc_O2_icf.so` (`tests/fixtures/types/dwarf`,
 /// from `copies.c`): a prototype is not applied to calls of a compiler's
 /// copy of the function that takes its values otherwise, nor to calls of
@@ -1255,8 +1538,12 @@ fn copies_and_folded_callees_keep_their_arguments() {
     let plain = text_of("copies_gcc_O2.so");
     // The copy reads ESI too: no argument goes.
     let split = plain("use_split");
-    assert!(split.contains("rsi"), "{split}");
-    assert!(!split.contains("split(rdi)"), "{split}");
+    assert!(split.contains("split(x, y)"), "{split}");
+    // Whole registers go on, which `int x, int y` would not declare.
+    assert!(
+        split.contains("use_split(uint64_t x, uint64_t y) {"),
+        "{split}"
+    );
     assert!(!split.contains("lists every parameter"), "{split}");
     // Counter-case: unfolded, each call names its own enum.
     let both = plain("use_both");
@@ -1385,10 +1672,24 @@ fn parameter_records_out_of_order_name_the_positions_they_are_proven_for() {
             .to_owned();
         (header, text)
     };
-    for (name, params) in [
-        ("dead_first", "(int unused, enum tier t, enum gait g)"),
-        ("dead_middle", "(enum tier t, int unused, enum gait g)"),
-        ("dead_last", "(enum tier t, enum gait g, int unused)"),
+    // `kept`: where a call's inferred arguments read whole registers, the
+    // stored header declares them, with the names at the same positions.
+    for (name, params, kept) in [
+        (
+            "dead_first",
+            "(int unused, enum tier t, enum gait g)",
+            "(uint64_t unused, uint64_t t, uint64_t g)",
+        ),
+        (
+            "dead_middle",
+            "(enum tier t, int unused, enum gait g)",
+            "(uint32_t t, uint64_t unused, uint64_t g)",
+        ),
+        (
+            "dead_last",
+            "(enum tier t, enum gait g, int unused)",
+            "(uint32_t t, uint64_t g)",
+        ),
     ] {
         let (header, shown) = text(name);
         let stored = run(
@@ -1409,14 +1710,7 @@ fn parameter_records_out_of_order_name_the_positions_they_are_proven_for() {
                 .is_some_and(|decl| decl.contains(&format!("{name}{params}"))),
             "{stored}"
         );
-        // The code of `dead_last` reads two registers: the header lists
-        // two, named by the records proven for them.
-        let params = if name == "dead_last" {
-            "(uint32_t t, uint64_t g)"
-        } else {
-            params
-        };
-        assert!(header.contains(&format!("{name}{params}")), "{header}");
+        assert!(header.contains(&format!("{name}{kept}")), "{header}");
         // The dead parameter is compared with nothing.
         assert!(
             !shown.lines().any(|line| line.contains("unused")
