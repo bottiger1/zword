@@ -36,6 +36,7 @@
 
 use super::*;
 use crate::decompile::inferred_types::{Decl, Step};
+use crate::decompile::library_types::CallResult;
 
 /// The C type of a printed expression, as far as the layer needs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,13 +217,26 @@ impl Printer<'_> {
                 return CTy::Other;
             }
             // A call folded into its reader, or a value printed in place of
-            // the variable, is printed as its own expression.
-            let substituted = self.folded.iter().any(|&(folded, ..)| folded == var)
-                || self
-                    .substitute
-                    .is_some_and(|returned| returned.var() == var);
-            if substituted {
-                return promoted(bits);
+            // the variable, is printed as its own expression and has that
+            // expression's type: a constant is an `int`, whatever the
+            // variable's width.
+            if let Some(result) = self.folded_result(var) {
+                return match result {
+                    None => promoted(bits),
+                    Some(CallResult::Signed) => CTy::I(64),
+                    Some(CallResult::BytePointer | CallResult::Pointer) => CTy::Other,
+                };
+            }
+            if let Some(returned) = self.substitute.filter(|returned| returned.var() == var) {
+                let (Returned::Operand(_, source) | Returned::Operation(_, source)) = returned;
+                if self.tree.var(source) == Some(var) {
+                    return promoted(bits);
+                }
+                // A pointer is converted where it is printed (`var_read`).
+                if self.pointer_expression(source) || self.prints_pointer(source) {
+                    return promoted(bits);
+                }
+                return self.printed_type(source, matches!(returned, Returned::Operation(..)));
             }
             return match self.decls.var(var) {
                 Some(Decl::Uint(width)) => promoted(width),
@@ -268,7 +282,13 @@ impl Printer<'_> {
                     promoted(bits)
                 }
             }
-            Op::Bin(..) if self.infix_binary(id) => promoted(bits),
+            Op::Bin(..) if self.infix_binary(id) => {
+                if self.int_result(id) {
+                    CTy::S(32)
+                } else {
+                    promoted(bits)
+                }
+            }
             Op::Cmp { pred, a, .. } => {
                 let width = self.bits(a);
                 let signed = matches!(pred, Pred::Slt | Pred::Sle | Pred::Sgt | Pred::Sge);
@@ -299,6 +319,13 @@ impl Printer<'_> {
                     CTy::Other
                 }
             }
+            // A home slot's load prints as the parameter.
+            Op::Load { .. }
+                if let Some(&entry) = self.tree.homes.loads.get(&id)
+                    && let ty @ CTy::I(_) = self.printed_type(entry, false) =>
+            {
+                ty
+            }
             Op::Load { addr, .. } => {
                 let field = self
                     .types
@@ -315,6 +342,181 @@ impl Printer<'_> {
             }
             _ => CTy::Other,
         }
+    }
+
+    /// The call printed in place of the variable `var` (`folded`), as how C
+    /// reads its result where a prototype says other than as an unsigned
+    /// number. None when no call is folded there.
+    #[allow(clippy::option_option)]
+    fn folded_result(&self, var: VarIx) -> Option<Option<CallResult>> {
+        let &(_, effect, _) = self.folded.iter().find(|&&(folded, ..)| folded == var)?;
+        Some(
+            self.calls
+                .of_value(effect)
+                .and_then(|call| self.types?.call_result(call.instruction)),
+        )
+    }
+
+    /// [`Printer::folded_result`] of the operand `id`.
+    fn operand_result(&self, id: ValueId) -> Option<CallResult> {
+        self.folded_result(self.tree.var(id)?).flatten()
+    }
+
+    /// Which operands of a 32- or 64-bit operator need a cast to
+    /// `uintN_t` of its width for C to compute it at that width, unsigned:
+    /// C computes in the wider of the types its operands *print* with, and
+    /// a value printed in place of a variable may print in a narrower one
+    /// (`1` is an `int`), or as a pointer or a signed number. `b` is the
+    /// type of the right operand when it is no value's own (a negated
+    /// constant), and None for an operator that computes in the left
+    /// operand's type.
+    fn width_casts(
+        &self,
+        op: BinaryOp,
+        bits: u16,
+        a: ValueId,
+        b: Option<(Option<ValueId>, CTy)>,
+    ) -> (bool, bool) {
+        if !self.inferred() || !matches!(bits, 32 | 64) {
+            return (false, false);
+        }
+        let other = b.and_then(|(id, _)| id);
+        // A pointer steps in its elements; bytes only when it points at
+        // bytes, and only on the left of a subtraction.
+        let steps = matches!(op, BinaryOp::Add | BinaryOp::Subtract);
+        let pointer = |side: Option<ValueId>, step: bool| {
+            side.and_then(|id| self.operand_result(id))
+                .is_some_and(|result| match result {
+                    CallResult::Signed => false,
+                    CallResult::BytePointer => !step,
+                    CallResult::Pointer => true,
+                })
+        };
+        let mut left = pointer(Some(a), steps);
+        let mut right = pointer(other, op == BinaryOp::Add);
+        let whole = CTy::U(bits);
+        let ta = if left {
+            whole
+        } else {
+            self.printed_type(a, false)
+        };
+        let tb = match b {
+            Some(_) if right => whole,
+            Some((_, ty)) => ty,
+            None => ta,
+        };
+        if ta == CTy::Other || tb == CTy::Other {
+            return (left, right);
+        }
+        // A signed operand converts to the other's unsigned type by the
+        // same bits; `usual` knows no signed type.
+        let converts = |signed: CTy, other: CTy| {
+            matches!(signed, CTy::I(width) if width == bits) && other == whole
+        };
+        if (b.is_some() && (converts(ta, tb) || converts(tb, ta))) || usual(ta, tb) == whole {
+            return (left, right);
+        }
+        let literal = |id: ValueId| self.literal_operand(id);
+        if literal(a) && other.is_some_and(|other| !literal(other)) {
+            right = true;
+        } else {
+            left = true;
+        }
+        (left, right)
+    }
+
+    /// The constant `id` prints as a plain literal, itself or in place of
+    /// the variable it is given to.
+    fn printed_literal(&self, id: ValueId) -> Option<u128> {
+        let source = match (self.tree.var(id), self.substitute) {
+            (Some(var), Some(Returned::Operand(own, source))) if own == var => source,
+            _ => id,
+        };
+        self.literal_operand(source)
+            .then(|| self.constant(source))
+            .flatten()
+    }
+
+    /// Whether `id` is a sum, difference, product or left shift of
+    /// literals that C computes as an `int`, with the same result: `2 * 4`
+    /// needs no cast.
+    pub(super) fn int_result(&self, id: ValueId) -> bool {
+        const INT_MAX: u128 = 0x7fff_ffff;
+        let value = self.function.value(id);
+        let Op::Bin(op, a, b) = value.op else {
+            return false;
+        };
+        let (Some(a), Some(b)) = (self.printed_literal(a), self.printed_literal(b)) else {
+            return false;
+        };
+        if !matches!(value.bits, 32 | 64) || a > INT_MAX {
+            return false;
+        }
+        let modulus = 1u128 << value.bits;
+        let result = match op {
+            // `a + -b` prints as `a - b`.
+            BinaryOp::Add if b > INT_MAX => a.checked_sub(modulus.wrapping_sub(b)),
+            BinaryOp::Add => a.checked_add(b),
+            BinaryOp::Subtract => a.checked_sub(b),
+            BinaryOp::Multiply if b <= INT_MAX => a.checked_mul(b),
+            BinaryOp::ShiftLeft if b < 32 => Some(a << b),
+            _ => None,
+        };
+        result.is_some_and(|result| result <= INT_MAX)
+    }
+
+    /// [`Printer::width_casts`] of `a op b`.
+    pub(super) fn infix_casts(&self, id: ValueId, a: ValueId, b: ValueId) -> (bool, bool) {
+        let Op::Bin(op, ..) = self.function.value(id).op else {
+            return (false, false);
+        };
+        if self.int_result(id) {
+            return (false, false);
+        }
+        if matches!(
+            op,
+            BinaryOp::ShiftLeft
+                | BinaryOp::ShiftRight
+                | BinaryOp::X86ShiftLeft
+                | BinaryOp::X86ShiftRight
+        ) {
+            return (self.single_cast(self.bits(id), a), false);
+        }
+        self.width_casts(
+            op,
+            self.bits(id),
+            a,
+            Some((Some(b), self.printed_type(b, false))),
+        )
+    }
+
+    /// [`Printer::width_casts`] of `a - magnitude`.
+    pub(super) fn negated_cast(&self, bits: u16, a: ValueId, magnitude: u128) -> bool {
+        let right = Some((None, literal_type(magnitude)));
+        self.width_casts(BinaryOp::Subtract, bits, a, right).0
+    }
+
+    /// Whether the operand of `>>`, `<<`, `~` or `-` needs a cast to its
+    /// own width ([`Printer::width_casts`]).
+    pub(super) fn single_cast(&self, bits: u16, a: ValueId) -> bool {
+        self.width_casts(BinaryOp::ShiftLeft, bits, a, None).0
+    }
+
+    /// Whether `id` prints as a number of a signed type that may be
+    /// negative.
+    pub(super) fn prints_signed(&self, id: ValueId) -> bool {
+        matches!(self.printed_type(id, false), CTy::I(_))
+    }
+
+    /// Whether the arms of a choice of `bits` both print in types narrower
+    /// than it.
+    pub(super) fn narrow_arms(&self, bits: u16, t: ValueId, f: ValueId) -> bool {
+        let (t, f) = (self.printed_type(t, false), self.printed_type(f, false));
+        self.inferred()
+            && matches!(bits, 32 | 64)
+            && t.exact()
+            && f.exact()
+            && usual(t, f) != CTy::U(bits)
     }
 
     /// Whether `id` is printed in place (no variable, not a leaf) or is

@@ -648,6 +648,22 @@ pub struct Typing {
     integer_args: HashSet<(super::origin::InsnIx, ValueId)>,
     /// The arguments that pass a `bool` parameter of a prototype.
     bool_args: HashSet<(super::origin::InsnIx, ValueId)>,
+    /// The results C does not read as the unsigned number of their
+    /// register, by call instruction.
+    results: HashMap<super::origin::InsnIx, CallResult>,
+}
+
+/// The type of a prototyped call's result, where C computes with it
+/// otherwise than with the 64-bit register that holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallResult {
+    /// A signed integer of 64 bits: comparisons and right shifts read its
+    /// sign.
+    Signed,
+    /// A pointer to characters or to `void`, whose steps are bytes.
+    BytePointer,
+    /// Any other pointer: C scales what is added to it.
+    Pointer,
 }
 
 /// A callee whose prototype declares no result.
@@ -792,6 +808,33 @@ fn pointee_bits(ty: &LibType) -> Option<u16> {
     }
 }
 
+/// How C reads a call's result of type `ty`, where that is not as the
+/// unsigned number in its 64-bit register. A result narrower than the
+/// register is read by a cut to its width, which converts it.
+fn call_result(ty: &LibType) -> Option<CallResult> {
+    if ty.bytes != 8 {
+        return None;
+    }
+    match &ty.class {
+        TyClass::Signed => Some(CallResult::Signed),
+        TyClass::Pointer(Pointee::Type(inner))
+            if inner.bytes == 1 && !matches!(inner.class, TyClass::Pointer(_)) =>
+        {
+            Some(CallResult::BytePointer)
+        }
+        TyClass::Pointer(_)
+            if matches!(
+                ty.c_type.replace("const", "").replace(' ', "").as_str(),
+                "void*"
+            ) =>
+        {
+            Some(CallResult::BytePointer)
+        }
+        TyClass::Pointer(_) => Some(CallResult::Pointer),
+        TyClass::Unsigned | TyClass::Other => None,
+    }
+}
+
 /// Run the pass. `format` and `architecture` are the image's (as in the
 /// graph's side information).
 pub fn infer(
@@ -910,11 +953,12 @@ pub fn infer_all(
         pass.bodies = pass.collect_bodies(callee_types);
     }
     pass.index(table);
-    let (prototyped, integer_args, bool_args) = pass.prototype_arguments(table);
+    let (prototyped, integer_args, bool_args, results) = pass.prototype_arguments(table);
     let mut typing = pass.run();
     typing.prototyped = prototyped;
     typing.integer_args = integer_args;
     typing.bool_args = bool_args;
+    typing.results = results;
     typing
 }
 
@@ -1105,7 +1149,9 @@ impl<'a> Pass<'a> {
         HashSet<super::origin::InsnIx>,
         HashSet<(super::origin::InsnIx, ValueId)>,
         HashSet<(super::origin::InsnIx, ValueId)>,
+        HashMap<super::origin::InsnIx, CallResult>,
     ) {
+        let mut results = HashMap::new();
         let mut prototyped = HashSet::new();
         let mut integer = HashSet::new();
         let mut boolean = HashSet::new();
@@ -1114,7 +1160,10 @@ impl<'a> Pass<'a> {
                 continue;
             };
             prototyped.insert(call.instruction);
-            let (params, _, _) = self.types(signature);
+            let (params, ret, _) = self.types(signature);
+            if let Some(result) = ret.as_ref().and_then(call_result) {
+                results.insert(call.instruction, result);
+            }
             for (index, (_, ty)) in params.into_iter().enumerate() {
                 if mapping == Mapping::ByPlace && matches!(ty.class, TyClass::Other) {
                     break;
@@ -1132,7 +1181,7 @@ impl<'a> Pass<'a> {
                 }
             }
         }
-        (prototyped, integer, boolean)
+        (prototyped, integer, boolean, results)
     }
 
     /// The callee when its prototype declares no result (`void`), or, with
@@ -1960,6 +2009,7 @@ impl<'a> Pass<'a> {
             prototyped: HashSet::new(),
             integer_args: HashSet::new(),
             bool_args: HashSet::new(),
+            results: HashMap::new(),
         };
         self.check(&mut typing);
         if self.readable {
@@ -3140,6 +3190,12 @@ impl Rendered<'_> {
     pub fn prototyped_call(&self, instruction: super::origin::InsnIx) -> bool {
         self.typing()
             .is_some_and(|typing| typing.prototyped.contains(&instruction))
+    }
+
+    /// How C reads the result of the call at `instruction`, printed in
+    /// place, where that is not as the number in its register.
+    pub fn call_result(&self, instruction: super::origin::InsnIx) -> Option<CallResult> {
+        self.typing()?.results.get(&instruction).copied()
     }
 
     /// The stack buffers the text declares: their offset from the entry

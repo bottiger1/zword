@@ -1142,6 +1142,118 @@ fn a_square_of_a_16_bit_value_is_not_an_int_product() {
     );
 }
 
+/// `r = c & 1 ? *x : constant; return r op x[1];` as compilers lay it out:
+/// test r8b, 1; `set`: mov eax, constant (or edx, ...); je +2;
+/// mov eax, [rcx]; mov edx, [rcx + 4]; `operation`; ret. The constant is
+/// printed in place on its own path.
+fn chosen(set: &[u8], operation: &[&[u8]]) -> String {
+    let mut instructions: Vec<&[u8]> = vec![
+        &[0x41, 0xf6, 0xc0, 0x01],
+        set,
+        &[0x74, 0x02],
+        &[0x8b, 0x01],
+        &[0x8b, 0x51, 0x04],
+    ];
+    instructions.extend(operation);
+    instructions.push(RET);
+    let mut graph = block(&instructions);
+    let mut code = std::mem::take(&mut graph.blocks[0].instructions);
+    let after = code[4].address;
+    let taken = code[3].address;
+    code[2].flow = "conditional_branch".to_owned();
+    code[2].successors = vec![after, taken];
+    let last = code.split_off(4);
+    let load = code.split_off(3);
+    graph.blocks = [
+        (code, vec![after, taken]),
+        (load, vec![after]),
+        (last, Vec::new()),
+    ]
+    .into_iter()
+    .map(|(instructions, successors)| Block {
+        start: instructions[0].address,
+        instructions,
+        successors,
+    })
+    .collect();
+    let output = run_with(&graph, profile::current());
+    crate::decompile::emit::tests::unclaimed(&output.decompilation.text())
+}
+
+#[test]
+fn a_constant_printed_for_a_variable_leaves_the_operation_its_width() {
+    // Each operation is on 64-bit registers. `field_4` is a
+    // `uint32_t` and the constant an `int` or `unsigned`, so without a
+    // cast C computes in 32 bits: the sum loses its carry, the difference
+    // its borrow.
+    let ones: &[u8] = &[0xb8, 0xff, 0xff, 0xff, 0xff];
+    let two: &[u8] = &[0xb8, 0x02, 0x00, 0x00, 0x00];
+    let load = "(uint64_t)rcx->field_4";
+    for (set, operation, expected) in [
+        // add rax, rdx
+        (
+            ones,
+            &[0x48u8, 0x01, 0xd0][..],
+            [
+                format!("{load} + 0xffffffff"),
+                format!("0xffffffff + {load}"),
+            ],
+        ),
+        // sub rax, rdx
+        (
+            two,
+            &[0x48, 0x29, 0xd0],
+            [format!("2 - {load}"), String::new()],
+        ),
+        // imul rax, rdx
+        (
+            ones,
+            &[0x48, 0x0f, 0xaf, 0xc2],
+            [
+                format!("{load} * 0xffffffff"),
+                format!("0xffffffff * {load}"),
+            ],
+        ),
+    ] {
+        let text = chosen(set, &[operation]);
+        assert!(
+            expected
+                .iter()
+                .any(|line| !line.is_empty() && text.contains(line)),
+            "missing {expected:?} in:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn a_constant_printed_for_a_variable_costs_no_cast_where_c_is_wide_enough() {
+    // xor eax, edx: 32 bits, as C computes it.
+    let text = chosen(&[0xb8, 0xff, 0xff, 0xff, 0xff], &[&[0x31, 0xd0]]);
+    assert!(text.contains("(0xffffffff ^ rcx->field_4)"), "{text}");
+    // mov rdx, [rcx + 4]; add rax, rdx: a 64-bit operand makes the sum one
+    // of 64 bits.
+    let text = chosen(
+        &[0xb8, 0xff, 0xff, 0xff, 0xff],
+        &[&[0x48, 0x8b, 0x51, 0x04], &[0x48, 0x01, 0xd0]],
+    );
+    assert!(
+        text.contains("return 0xffffffff + *(uint64_t*)(rcx + 1 /* 4 bytes */);"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_product_of_literals_that_fits_an_int_needs_no_cast() {
+    // lea rax, [rdx+rax*4] with 3 in rax: C's `3 * 4` is the
+    // `int` 12, but the sum with a `uint32_t` is still one of 64 bits.
+    let text = chosen(
+        &[0xb8, 0x03, 0x00, 0x00, 0x00],
+        &[&[0x48, 0x8d, 0x04, 0x82]],
+    );
+    assert!(!text.contains("(uint64_t)3"), "{text}");
+    assert!(text.contains("(uint64_t)rcx->field_4 + 3 * 4"), "{text}");
+}
+
 #[test]
 fn a_home_slot_read_as_a_double_is_the_parameter_whose_spill_is_hidden() {
     // mov [rsp+0x10], rdx; movsd xmm0, [rsp+0x10]; addsd xmm0, xmm0; ret:

@@ -12546,3 +12546,33 @@ fn the_readable_view_keeps_stores_the_unwind_data_does_not_name() {
         "{readable}"
     );
 }
+
+/// `tests/fixtures/widths` (see its README): an operation of 64 bits whose
+/// operands print in a narrower type, as a signed number or as a pointer
+/// to elements gets the cast that makes C compute it as the code does.
+#[test]
+fn a_value_printed_in_place_of_a_variable_keeps_the_operation_of_64_bits() {
+    let fixture = |name: &str| {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/widths");
+        fs::read(directory.join(name)).unwrap()
+    };
+    for (file, function, expected) in [
+        // `uint32_t + unsigned` is a sum of 32 bits.
+        ("widths.so", "carry", "(uint64_t)rsi->field_4 + 0xffffffff;"),
+        // `long <= int` compares signed numbers.
+        (
+            "widths.so",
+            "below",
+            "((uint64_t)strtol(rdi, 0, 0xa) <= 4) + rsi;",
+        ),
+        // `wchar_t * + 8` steps eight elements, not two of four bytes.
+        ("widths.so", "bytes", "(uint64_t)wcschr(rdi, rsi) + 8;"),
+        ("widths.dll", "bytes", "(uint64_t)wcschr(Str, rdx) + 4;"),
+    ] {
+        let cold = Cold::new(&format!("onecall-widths-{file}-{function}"), &fixture(file));
+        let store = cold.store("store");
+        let output = ok(&store, &["decompile", cold.path.as_str(), function]);
+        let text = output["pseudocode"].as_str().unwrap();
+        assert!(text.contains(expected), "{file} {function}: {text}");
+    }
+}

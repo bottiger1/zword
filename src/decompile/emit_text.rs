@@ -1778,11 +1778,24 @@ impl Printer<'_> {
         right: (ValueId, u8),
     ) {
         let value = self.function.value(id);
-        self.operand(line, left.0, left.1);
+        let casts = self.infix_casts(id, left.0, right.0);
+        self.operand_as(line, left.0, value.bits, casts.0, left.1);
         line.text.push(' ');
         self.token(line, symbol, TokenKind::Operator, value.origin, value.basis);
         line.text.push(' ');
-        self.operand(line, right.0, right.1);
+        self.operand_as(line, right.0, value.bits, casts.1, right.1);
+    }
+
+    /// [`Printer::operand`], under a cast to `uintN_t` of `bits` where
+    /// `cast` says that C would otherwise read it in another type.
+    fn operand_as(&mut self, line: &mut Line, id: ValueId, bits: u16, cast: bool, min: u8) {
+        if cast {
+            self.cast(line, id, &type_name(bits));
+            self.pointer_ok = None;
+            self.operand(line, id, UNARY);
+        } else {
+            self.operand(line, id, min);
+        }
     }
 
     /// `(type)` as a token of the value that needs the conversion.
@@ -2579,7 +2592,8 @@ impl Printer<'_> {
                 if low {
                     self.print_low(line, a, bits, left, false);
                 } else {
-                    self.operand(line, a, left);
+                    let cast = !self.int_result(id) && self.negated_cast(bits, a, negated);
+                    self.operand_as(line, a, bits, cast, left);
                 }
                 line.text.push(' ');
                 self.token(line, "-", TokenKind::Operator, value.origin, value.basis);
@@ -2598,7 +2612,8 @@ impl Printer<'_> {
                 if low {
                     self.print_low(line, a, bits, left, false);
                 } else {
-                    self.operand(line, a, left);
+                    let cast = self.single_cast(bits, a);
+                    self.operand_as(line, a, bits, cast, left);
                 }
                 line.text.push(' ');
                 self.token(line, symbol, TokenKind::Operator, value.origin, value.basis);
@@ -2727,7 +2742,12 @@ impl Printer<'_> {
             if equality && null(b) {
                 self.pointer_ok = Some(a);
             }
-            self.compared(line, a, ADD);
+            // `<` of a signed number compares it as one.
+            if !equality && self.prints_signed(a) {
+                self.operand_as(line, a, bits, true, ADD);
+            } else {
+                self.compared(line, a, ADD);
+            }
             self.pointer_ok = None;
             line.text.push(' ');
             self.token(line, symbol, TokenKind::Operator, value.origin, value.basis);
@@ -2735,7 +2755,12 @@ impl Printer<'_> {
             if equality && null(a) {
                 self.pointer_ok = Some(b);
             }
-            self.compared(line, b, ADD);
+            // `<` of a signed number compares it as one.
+            if !equality && self.prints_signed(b) {
+                self.operand_as(line, b, bits, true, ADD);
+            } else {
+                self.compared(line, b, ADD);
+            }
             self.pointer_ok = None;
         } else {
             self.infix(line, id, symbol, (a, ADD), (b, ADD));
@@ -2896,6 +2921,9 @@ impl Printer<'_> {
                     }
                     let symbol = if not { "~" } else { "-" };
                     self.token(line, symbol, TokenKind::Operator, value.origin, value.basis);
+                    if self.single_cast(bits, *v) {
+                        self.cast(line, id, &type_name(bits));
+                    }
                     self.integer_operand(line, *v, UNARY);
                 } else {
                     let name = format!("__{}{bits}", if not { "not" } else { "neg" });
@@ -2927,6 +2955,10 @@ impl Printer<'_> {
                     self.operand(line, inner, UNARY);
                 } else if !*signed && wide && (is_standard(from) || from == 1) {
                     self.cast(line, id, &type_name(bits));
+                    // `(uint64_t)` of a signed number extends its sign.
+                    if from >= 32 && self.inferred() && self.prints_signed(*v) {
+                        self.cast(line, id, &type_name(from));
+                    }
                     self.operand(line, *v, UNARY);
                 } else if *signed && wide && is_standard(from) {
                     self.cast(line, id, &type_name(bits));
@@ -2953,6 +2985,9 @@ impl Printer<'_> {
                 } else if is_standard(bits) && source && from >= 32 {
                     self.cast(line, id, &type_name(bits));
                     line.text.push('(');
+                    if self.single_cast(from, *v) {
+                        self.cast(line, id, &type_name(from));
+                    }
                     self.integer_operand(line, *v, UNARY);
                     line.text.push(' ');
                     self.token(line, ">>", TokenKind::Operator, value.origin, value.basis);
@@ -2966,6 +3001,9 @@ impl Printer<'_> {
                         self.integer_operand(line, *v, UNARY);
                     } else {
                         line.text.push('(');
+                        if self.single_cast(from, *v) {
+                            self.cast(line, id, &type_name(from));
+                        }
                         self.integer_operand(line, *v, UNARY);
                         line.text.push(' ');
                         self.token(line, ">>", TokenKind::Operator, value.origin, value.basis);
@@ -3112,7 +3150,9 @@ impl Printer<'_> {
                 let literal_arm = |id: ValueId| {
                     self.tree.var(id).is_none() && matches!(function.value(id).op, Op::Const(_))
                 };
-                let untyped = bits >= 32 && is_standard(bits) && literal_arm(*t) && literal_arm(*f);
+                let untyped =
+                    (bits >= 32 && is_standard(bits) && literal_arm(*t) && literal_arm(*f))
+                        || self.narrow_arms(bits, *t, *f);
                 if untyped {
                     self.cast(line, id, &type_name(bits));
                 }
