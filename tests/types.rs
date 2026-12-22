@@ -1954,6 +1954,54 @@ fn a_reference_is_the_object() {
     assert!(gcc("same").contains("return &b == &a;"));
 }
 
+/// `typed_given`: what is given to a callee's reference parameter is the
+/// object, not its address, and `&f(x)` is the address of what a callee
+/// returns by reference.
+#[test]
+fn a_pointer_given_to_a_reference_is_its_object() {
+    let scratch = fixtures::Scratch::new("types-given");
+    let [msvc, gcc] = both_images(&scratch.0, "given");
+    for text in [&msvc, &gcc] {
+        for (name, holds) in [
+            ("of_pointer", "total(*p, 3)"),
+            ("of_member", "total(p->second, 1)"),
+            ("of_next", "total(*p->next, 2)"),
+            ("of_part", "bump(p->parts[1], "),
+            ("of_number", "total(*(const struct Item *)(n + 8), 1)"),
+            // A pointer parameter takes the pointer.
+            ("still", "settle(p)"),
+            ("kind_of", "&chosen("),
+            ("address_of", "return &chosen("),
+        ] {
+            let text = text(name);
+            assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
+        }
+        let local = text("of_local");
+        assert!(local.contains("bump(*("), "{local}");
+    }
+    let again = gcc("again");
+    assert!(again.contains("return chosen(a, *a.next, "), "{again}");
+}
+
+/// `typed_given`: `bare` and `bare_step` have no prototype of their own, but
+/// a call types their parameter: the header declares what the body reads.
+#[test]
+fn a_parameter_a_call_types_is_declared_so() {
+    let scratch = fixtures::Scratch::new("types-bare");
+    let [msvc, gcc] = both_images(&scratch.0, "given");
+    for (text, names) in [
+        (&msvc, ["0x180001170", "0x1800011a0"]),
+        (&gcc, ["bare", "bare_step"]),
+    ] {
+        for name in names {
+            let text = text(name);
+            let header = text.lines().find(|line| line.ends_with(") {")).unwrap();
+            let reads = text.contains("->kind") || text.contains("->parts");
+            assert_eq!(header.contains("struct Item *r"), reads, "{name}:\n{text}");
+        }
+    }
+}
+
 /// `typed_refs`: C takes a sum that starts at a pointer as one that stays in
 /// its object, which is never null; one the code tests or compares as a
 /// number is computed as one.
