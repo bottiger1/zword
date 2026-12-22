@@ -1110,6 +1110,8 @@ fn prepare_sweep_plan<'a, T>(
                         == Some(STUB_PADDING_DISCOVERY),
                     objc_tail_stubs: profile.name == MACHO_AARCH64_SWEEP_PROFILE,
                     r5900_frames: profile.name == R5900_SWEEP_PROFILE,
+                    // Saved sweep plans keep the seeds their profile had.
+                    pe_exception_handlers: false,
                 },
             ),
             Err(error) => {

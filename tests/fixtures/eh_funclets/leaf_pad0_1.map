@@ -1,0 +1,312 @@
+ leaf_pad0_1
+
+ Timestamp is 6ae9250f (reproducible build file hash)
+
+ Preferred load address is 0000000180000000
+
+ Start         Length     Name                   Class
+ 0001:00000000 00000ca0H .text$mn                CODE
+ 0001:00000ca0 00000040H .text$mn$00             CODE
+ 0001:00000ce0 000000aeH .text$x                 CODE
+ 0002:00000000 000000c8H .idata$5                DATA
+ 0002:000000c8 00000038H .00cfg                  DATA
+ 0002:00000100 00000008H .CRT$XCA                DATA
+ 0002:00000108 00000008H .CRT$XCZ                DATA
+ 0002:00000110 00000008H .CRT$XIA                DATA
+ 0002:00000118 00000008H .CRT$XIZ                DATA
+ 0002:00000120 00000008H .CRT$XPA                DATA
+ 0002:00000128 00000008H .CRT$XPZ                DATA
+ 0002:00000130 00000008H .CRT$XTA                DATA
+ 0002:00000138 00000008H .CRT$XTZ                DATA
+ 0002:00000140 00000000H .gehcont$y              DATA
+ 0002:00000140 00000000H .gfids$y                DATA
+ 0002:00000140 00000240H .rdata                  DATA
+ 0002:00000380 00000000H .rdata$CastGuardVftablesA DATA
+ 0002:00000380 00000000H .rdata$CastGuardVftablesC DATA
+ 0002:00000380 00000074H .rdata$r                DATA
+ 0002:000003f4 00000068H .rdata$voltmd           DATA
+ 0002:0000045c 000002a4H .rdata$zzzdbg           DATA
+ 0002:00000700 00000008H .rtc$IAA                DATA
+ 0002:00000708 00000008H .rtc$IZZ                DATA
+ 0002:00000710 00000008H .rtc$TAA                DATA
+ 0002:00000718 00000008H .rtc$TZZ                DATA
+ 0002:00000720 00000258H .xdata                  DATA
+ 0002:00000978 00000058H .xdata$x                DATA
+ 0002:000009d0 0000005cH .edata                  DATA
+ 0002:00000a2c 00000050H .idata$2                DATA
+ 0002:00000a7c 00000014H .idata$3                DATA
+ 0002:00000a90 000000c8H .idata$4                DATA
+ 0002:00000b58 00000218H .idata$6                DATA
+ 0003:00000000 000000b8H .data                   DATA
+ 0003:000000b8 00000018H .data$r                 DATA
+ 0003:000000d0 00000020H .data$rs                DATA
+ 0003:000000f0 00000090H .bss                    DATA
+ 0004:00000000 000001c8H .pdata                  DATA
+
+  Address         Publics by Value              Rva+Base               Lib:Object
+
+ 0000:00000000       __AbsoluteZero             0000000000000000     <absolute>
+ 0000:00000000       ___safe_se_handler_count   0000000000000000     <absolute>
+ 0000:00000000       ___safe_se_handler_table   0000000000000000     <absolute>
+ 0000:00000000       __arm64x_extra_rfe_table   0000000000000000     <absolute>
+ 0000:00000000       __arm64x_extra_rfe_table_size 0000000000000000     <absolute>
+ 0000:00000000       __arm64x_native_entrypoint 0000000000000000     <absolute>
+ 0000:00000000       __arm64x_redirection_metadata 0000000000000000     <absolute>
+ 0000:00000000       __arm64x_redirection_metadata_count 0000000000000000     <absolute>
+ 0000:00000000       __dynamic_value_reloc_table 0000000000000000     <absolute>
+ 0000:00000000       __enclave_config           0000000000000000     <absolute>
+ 0000:00000000       __guard_check_icall_a64n_fptr 0000000000000000     <absolute>
+ 0000:00000000       __guard_eh_cont_count      0000000000000000     <absolute>
+ 0000:00000000       __guard_eh_cont_table      0000000000000000     <absolute>
+ 0000:00000000       __guard_fids_count         0000000000000000     <absolute>
+ 0000:00000000       __guard_fids_table         0000000000000000     <absolute>
+ 0000:00000000       __guard_iat_count          0000000000000000     <absolute>
+ 0000:00000000       __guard_iat_table          0000000000000000     <absolute>
+ 0000:00000000       __guard_longjmp_count      0000000000000000     <absolute>
+ 0000:00000000       __guard_longjmp_table      0000000000000000     <absolute>
+ 0000:00000000       __hybrid_auxiliary_delayload_iat 0000000000000000     <absolute>
+ 0000:00000000       __hybrid_auxiliary_delayload_iat_copy 0000000000000000     <absolute>
+ 0000:00000000       __hybrid_auxiliary_iat     0000000000000000     <absolute>
+ 0000:00000000       __hybrid_auxiliary_iat_copy 0000000000000000     <absolute>
+ 0000:00000000       __hybrid_code_map          0000000000000000     <absolute>
+ 0000:00000000       __hybrid_code_map_count    0000000000000000     <absolute>
+ 0000:00000000       __hybrid_image_info_bitfield 0000000000000000     <absolute>
+ 0000:00000000       __x64_code_ranges_to_entry_points 0000000000000000     <absolute>
+ 0000:00000000       __x64_code_ranges_to_entry_points_count 0000000000000000     <absolute>
+ 0000:00000100       __guard_flags              0000000000000100     <absolute>
+ 0000:00000000       __ImageBase                0000000180000000     <linker-defined>
+ 0001:00000000       ??0Leaf@@QEAA@H@Z          0000000180001000 f i leaf.obj
+ 0001:00000020       ??1Leaf@@QEAA@XZ           0000000180001020 f   leaf.obj
+ 0001:00000040       ?leave@@YAXH@Z             0000000180001040 f   leaf.obj
+ 0001:00000060       ?may_throw@@YAXH@Z         0000000180001060 f   leaf.obj
+ 0001:00000090       ?record@@YAXH@Z            0000000180001090 f   leaf.obj
+ 0001:000000c0       first                      00000001800010c0 f   leaf.obj
+ 0001:000000f0       second                     00000001800010f0 f   leaf.obj
+ 0001:00000120       ??_Etype_info@@UEAAPEAXI@Z 0000000180001120 f i MSVCRT:std_type_info_static.obj
+ 0001:00000120       ??_Gtype_info@@UEAAPEAXI@Z 0000000180001120 f i MSVCRT:std_type_info_static.obj
+ 0001:00000460       _DllMainCRTStartup         0000000180001460 f   MSVCRT:dll_dllmain.obj
+ 0001:000004a0       ??3@YAXPEAX_K@Z            00000001800014a0 f   MSVCRT:delete_scalar_size.obj
+ 0001:000004a8       __security_init_cookie     00000001800014a8 f   MSVCRT:gs_support.obj
+ 0001:00000558       DllMain                    0000000180001558 f   MSVCRT:dll_dllmain_stub.obj
+ 0001:0000057c       ?__scrt_initialize_type_info@@YAXXZ 000000018000157c f   MSVCRT:tncleanup.obj
+ 0001:0000058c       ?__scrt_uninitialize_type_info@@YAXXZ 000000018000158c f   MSVCRT:tncleanup.obj
+ 0001:00000598       __local_stdio_printf_options 0000000180001598 f i MSVCRT:default_local_stdio_options.obj
+ 0001:000005a0       __local_stdio_scanf_options 00000001800015a0 f i MSVCRT:default_local_stdio_options.obj
+ 0001:000005a8       __scrt_initialize_default_local_stdio_options 00000001800015a8 f   MSVCRT:default_local_stdio_options.obj
+ 0001:000005c4       __scrt_acquire_startup_lock 00000001800015c4 f   MSVCRT:utility.obj
+ 0001:00000600       __scrt_dllmain_after_initialize_c 0000000180001600 f   MSVCRT:utility.obj
+ 0001:00000634       __scrt_dllmain_before_initialize_c 0000000180001634 f   MSVCRT:utility.obj
+ 0001:0000064c       __scrt_dllmain_crt_thread_attach 000000018000164c f   MSVCRT:utility.obj
+ 0001:00000674       __scrt_dllmain_crt_thread_detach 0000000180001674 f   MSVCRT:utility.obj
+ 0001:0000068c       __scrt_dllmain_exception_filter 000000018000168c f   MSVCRT:utility.obj
+ 0001:000006ec       __scrt_dllmain_uninitialize_c 00000001800016ec f   MSVCRT:utility.obj
+ 0001:0000071c       __scrt_dllmain_uninitialize_critical 000000018000171c f   MSVCRT:utility.obj
+ 0001:00000730       __scrt_initialize_crt      0000000180001730 f   MSVCRT:utility.obj
+ 0001:0000076c       __scrt_initialize_onexit_tables 000000018000176c f   MSVCRT:utility.obj
+ 0001:000007f8       __scrt_is_nonwritable_in_current_image 00000001800017f8 f   MSVCRT:utility.obj
+ 0001:00000890       __scrt_release_startup_lock 0000000180001890 f   MSVCRT:utility.obj
+ 0001:000008b4       __scrt_uninitialize_crt    00000001800018b4 f   MSVCRT:utility.obj
+ 0001:000008e0       __scrt_get_dyn_tls_init_callback 00000001800018e0 f   MSVCRT:dyn_tls_init.obj
+ 0001:000008e8       __scrt_fastfail            00000001800018e8 f   MSVCRT:utility_desktop.obj
+ 0001:000008f0       _RTC_Initialize            00000001800018f0 f   MSVCRT:initsect.obj
+ 0001:0000092c       _RTC_Terminate             000000018000192c f   MSVCRT:initsect.obj
+ 0001:00000968       _guard_check_icall_nop     0000000180001968 f i MSVCRT:guard_support.obj
+ 0001:0000096c       ??3@YAXPEAX@Z              000000018000196c f   MSVCRT:delete_scalar.obj
+ 0001:00000974       __isa_available_init       0000000180001974 f   MSVCRT:cpu_disp.obj
+ 0001:00000c10       _get_startup_argv_mode     0000000180001c10 f   MSVCRT:argv_mode.obj
+ 0001:00000c18       __scrt_is_ucrt_dll_in_use  0000000180001c18 f   MSVCRT:ucrt_detection.obj
+ 0001:00000c30       _CxxThrowException         0000000180001c30 f   vcruntime:VCRUNTIME140.dll
+ 0001:00000c36       __CxxFrameHandler3         0000000180001c36 f   vcruntime:VCRUNTIME140.dll
+ 0001:00000c3c       __C_specific_handler       0000000180001c3c f   vcruntime:VCRUNTIME140.dll
+ 0001:00000c42       __std_type_info_destroy_list 0000000180001c42 f   vcruntime:VCRUNTIME140.dll
+ 0001:00000c48       _initterm                  0000000180001c48 f   ucrt:api-ms-win-crt-runtime-l1-1-0.dll
+ 0001:00000c4e       _initterm_e                0000000180001c4e f   ucrt:api-ms-win-crt-runtime-l1-1-0.dll
+ 0001:00000c54       _seh_filter_dll            0000000180001c54 f   ucrt:api-ms-win-crt-runtime-l1-1-0.dll
+ 0001:00000c5a       _configure_narrow_argv     0000000180001c5a f   ucrt:api-ms-win-crt-runtime-l1-1-0.dll
+ 0001:00000c60       _initialize_narrow_environment 0000000180001c60 f   ucrt:api-ms-win-crt-runtime-l1-1-0.dll
+ 0001:00000c66       _initialize_onexit_table   0000000180001c66 f   ucrt:api-ms-win-crt-runtime-l1-1-0.dll
+ 0001:00000c6c       _execute_onexit_table      0000000180001c6c f   ucrt:api-ms-win-crt-runtime-l1-1-0.dll
+ 0001:00000c72       _cexit                     0000000180001c72 f   ucrt:api-ms-win-crt-runtime-l1-1-0.dll
+ 0001:00000c78       free                       0000000180001c78 f   ucrt:api-ms-win-crt-heap-l1-1-0.dll
+ 0001:00000c80       __acrt_initialize          0000000180001c80 f   MSVCRT:ucrt_stubs.obj
+ 0001:00000c80       __scrt_stub_for_acrt_initialize 0000000180001c80 f   MSVCRT:ucrt_stubs.obj
+ 0001:00000c80       __vcrt_initialize          0000000180001c80 f   MSVCRT:ucrt_stubs.obj
+ 0001:00000c84       __acrt_thread_attach       0000000180001c84 f   MSVCRT:ucrt_stubs.obj
+ 0001:00000c84       __scrt_stub_for_acrt_thread_attach 0000000180001c84 f   MSVCRT:ucrt_stubs.obj
+ 0001:00000c84       __vcrt_thread_attach       0000000180001c84 f   MSVCRT:ucrt_stubs.obj
+ 0001:00000c88       __acrt_thread_detach       0000000180001c88 f   MSVCRT:ucrt_stubs.obj
+ 0001:00000c88       __scrt_stub_for_acrt_thread_detach 0000000180001c88 f   MSVCRT:ucrt_stubs.obj
+ 0001:00000c88       __vcrt_thread_detach       0000000180001c88 f   MSVCRT:ucrt_stubs.obj
+ 0001:00000c8c       __acrt_uninitialize        0000000180001c8c f   MSVCRT:ucrt_stubs.obj
+ 0001:00000c8c       __scrt_stub_for_acrt_uninitialize 0000000180001c8c f   MSVCRT:ucrt_stubs.obj
+ 0001:00000c8c       __vcrt_uninitialize        0000000180001c8c f   MSVCRT:ucrt_stubs.obj
+ 0001:00000c90       __acrt_uninitialize_critical 0000000180001c90 f   MSVCRT:ucrt_stubs.obj
+ 0001:00000c90       __scrt_stub_for_acrt_uninitialize_critical 0000000180001c90 f   MSVCRT:ucrt_stubs.obj
+ 0001:00000c90       __vcrt_uninitialize_critical 0000000180001c90 f   MSVCRT:ucrt_stubs.obj
+ 0001:00000c94       __scrt_stub_for_is_c_termination_complete 0000000180001c94 f   MSVCRT:ucrt_stubs.obj
+ 0001:00000c94       _is_c_termination_complete 0000000180001c94 f   MSVCRT:ucrt_stubs.obj
+ 0001:00000c97       memcpy                     0000000180001c97 f   vcruntime:VCRUNTIME140.dll
+ 0001:00000cb0       _guard_dispatch_icall_nop  0000000180001cb0 f   MSVCRT:guard_dispatch.obj
+ 0001:00000cd0       _guard_xfg_dispatch_icall_nop 0000000180001cd0 f   MSVCRT:guard_xfg_dispatch.obj
+ 0002:00000000       __imp_QueryPerformanceCounter 0000000180002000     kernel32:KERNEL32.dll
+ 0002:00000008       __imp_GetCurrentProcessId  0000000180002008     kernel32:KERNEL32.dll
+ 0002:00000010       __imp_GetCurrentThreadId   0000000180002010     kernel32:KERNEL32.dll
+ 0002:00000018       __imp_GetSystemTimeAsFileTime 0000000180002018     kernel32:KERNEL32.dll
+ 0002:00000020       __imp_DisableThreadLibraryCalls 0000000180002020     kernel32:KERNEL32.dll
+ 0002:00000028       __imp_InitializeSListHead  0000000180002028     kernel32:KERNEL32.dll
+ 0002:00000030       \177KERNEL32_NULL_THUNK_DATA 0000000180002030     kernel32:KERNEL32.dll
+ 0002:00000038       __imp__CxxThrowException   0000000180002038     vcruntime:VCRUNTIME140.dll
+ 0002:00000040       __imp___CxxFrameHandler3   0000000180002040     vcruntime:VCRUNTIME140.dll
+ 0002:00000048       __imp___C_specific_handler 0000000180002048     vcruntime:VCRUNTIME140.dll
+ 0002:00000050       __imp___std_type_info_destroy_list 0000000180002050     vcruntime:VCRUNTIME140.dll
+ 0002:00000058       __imp_memcpy               0000000180002058     vcruntime:VCRUNTIME140.dll
+ 0002:00000060       \177VCRUNTIME140_NULL_THUNK_DATA 0000000180002060     vcruntime:VCRUNTIME140.dll
+ 0002:00000068       __imp_free                 0000000180002068     ucrt:api-ms-win-crt-heap-l1-1-0.dll
+ 0002:00000070       \177api-ms-win-crt-heap-l1-1-0_NULL_THUNK_DATA 0000000180002070     ucrt:api-ms-win-crt-heap-l1-1-0.dll
+ 0002:00000078       __imp__seh_filter_dll      0000000180002078     ucrt:api-ms-win-crt-runtime-l1-1-0.dll
+ 0002:00000080       __imp__configure_narrow_argv 0000000180002080     ucrt:api-ms-win-crt-runtime-l1-1-0.dll
+ 0002:00000088       __imp__initialize_narrow_environment 0000000180002088     ucrt:api-ms-win-crt-runtime-l1-1-0.dll
+ 0002:00000090       __imp__initialize_onexit_table 0000000180002090     ucrt:api-ms-win-crt-runtime-l1-1-0.dll
+ 0002:00000098       __imp__initterm_e          0000000180002098     ucrt:api-ms-win-crt-runtime-l1-1-0.dll
+ 0002:000000a0       __imp__execute_onexit_table 00000001800020a0     ucrt:api-ms-win-crt-runtime-l1-1-0.dll
+ 0002:000000a8       __imp__cexit               00000001800020a8     ucrt:api-ms-win-crt-runtime-l1-1-0.dll
+ 0002:000000b0       __imp__initterm            00000001800020b0     ucrt:api-ms-win-crt-runtime-l1-1-0.dll
+ 0002:000000b8       __imp_abort                00000001800020b8     ucrt:api-ms-win-crt-runtime-l1-1-0.dll
+ 0002:000000c0       \177api-ms-win-crt-runtime-l1-1-0_NULL_THUNK_DATA 00000001800020c0     ucrt:api-ms-win-crt-runtime-l1-1-0.dll
+ 0002:000000c8       __guard_check_icall_fptr   00000001800020c8     MSVCRT:guard_support.obj
+ 0002:000000d0       __guard_xfg_check_icall_fptr 00000001800020d0     MSVCRT:guard_support.obj
+ 0002:000000d8       __guard_dispatch_icall_fptr 00000001800020d8     MSVCRT:guard_support.obj
+ 0002:000000e0       __guard_xfg_dispatch_icall_fptr 00000001800020e0     MSVCRT:guard_support.obj
+ 0002:000000e8       __guard_xfg_table_dispatch_icall_fptr 00000001800020e8     MSVCRT:guard_support.obj
+ 0002:000000f0       __castguard_check_failure_os_handled_fptr 00000001800020f0     MSVCRT:guard_support.obj
+ 0002:000000f8       __guard_memcpy_fptr        00000001800020f8     vcruntime:softmemtag.obj
+ 0002:00000100       __xc_a                     0000000180002100     MSVCRT:initializers.obj
+ 0002:00000108       __xc_z                     0000000180002108     MSVCRT:initializers.obj
+ 0002:00000110       __xi_a                     0000000180002110     MSVCRT:initializers.obj
+ 0002:00000118       __xi_z                     0000000180002118     MSVCRT:initializers.obj
+ 0002:00000120       __xp_a                     0000000180002120     MSVCRT:initializers.obj
+ 0002:00000128       __xp_z                     0000000180002128     MSVCRT:initializers.obj
+ 0002:00000130       __xt_a                     0000000180002130     MSVCRT:initializers.obj
+ 0002:00000138       __xt_z                     0000000180002138     MSVCRT:initializers.obj
+ 0002:00000198       ??_7type_info@@6B@         0000000180002198     MSVCRT:std_type_info_static.obj
+ 0002:000001a0       _pDefaultRawDllMain        00000001800021a0     MSVCRT:dll_dllmain.obj
+ 0002:000001a0       _pRawDllMain               00000001800021a0     MSVCRT:dll_dllmain.obj
+ 0002:000001b0       __xmm@ffffffffffffffffffffffffffffffff 00000001800021b0     MSVCRT:utility.obj
+ 0002:000001c0       _load_config_used          00000001800021c0     MSVCRT:loadcfg.obj
+ 0002:00000380       ??_R4type_info@@6B@        0000000180002380     MSVCRT:std_type_info_static.obj
+ 0002:000003a8       ??_R3type_info@@8          00000001800023a8     MSVCRT:std_type_info_static.obj
+ 0002:000003c0       ??_R2type_info@@8          00000001800023c0     MSVCRT:std_type_info_static.obj
+ 0002:000003d0       ??_R1A@?0A@EA@type_info@@8 00000001800023d0     MSVCRT:std_type_info_static.obj
+ 0002:000003f4       __volatile_metadata        00000001800023f4     <linker-defined>
+ 0002:00000700       __rtc_iaa                  0000000180002700     MSVCRT:initsect.obj
+ 0002:00000708       __rtc_izz                  0000000180002708     MSVCRT:initsect.obj
+ 0002:00000710       __rtc_taa                  0000000180002710     MSVCRT:initsect.obj
+ 0002:00000718       __rtc_tzz                  0000000180002718     MSVCRT:initsect.obj
+ 0002:00000978       _TI1H                      0000000180002978     leaf.obj
+ 0002:00000998       _CTA1H                     0000000180002998     leaf.obj
+ 0002:000009a8       _CT??_R0H@84               00000001800029a8     leaf.obj
+ 0002:00000a2c       __IMPORT_DESCRIPTOR_KERNEL32 0000000180002a2c     kernel32:KERNEL32.dll
+ 0002:00000a40       __IMPORT_DESCRIPTOR_VCRUNTIME140 0000000180002a40     vcruntime:VCRUNTIME140.dll
+ 0002:00000a54       __IMPORT_DESCRIPTOR_api-ms-win-crt-runtime-l1-1-0 0000000180002a54     ucrt:api-ms-win-crt-runtime-l1-1-0.dll
+ 0002:00000a68       __IMPORT_DESCRIPTOR_api-ms-win-crt-heap-l1-1-0 0000000180002a68     ucrt:api-ms-win-crt-heap-l1-1-0.dll
+ 0002:00000a7c       __NULL_IMPORT_DESCRIPTOR   0000000180002a7c     kernel32:KERNEL32.dll
+ 0003:00000000       __scrt_native_dllmain_reason 0000000180003000     MSVCRT:utility.obj
+ 0003:00000040       __security_cookie          0000000180003040     MSVCRT:gs_cookie.obj
+ 0003:00000080       __security_cookie_complement 0000000180003080     MSVCRT:gs_cookie.obj
+ 0003:00000088       __isa_available            0000000180003088     MSVCRT:cpu_disp.obj
+ 0003:0000008c       __isa_enabled              000000018000308c     MSVCRT:cpu_disp.obj
+ 0003:00000090       __memset_fast_string_threshold 0000000180003090     MSVCRT:cpu_disp.obj
+ 0003:00000098       __memset_nt_threshold      0000000180003098     MSVCRT:cpu_disp.obj
+ 0003:000000a0       __isa_inverted             00000001800030a0     MSVCRT:cpu_disp.obj
+ 0003:000000b0       __scrt_ucrt_dll_is_in_use  00000001800030b0     MSVCRT:ucrt_stubs.obj
+ 0003:000000b8       ??_R0H@8                   00000001800030b8     leaf.obj
+ 0003:000000d0       ??_R0?AVtype_info@@@8      00000001800030d0     MSVCRT:std_type_info_static.obj
+ 0003:000000f0       ?sink@@3HC                 00000001800030f0     leaf.obj
+ 0003:000000f4       ?total@@3HC                00000001800030f4     leaf.obj
+ 0003:00000100       ?__type_info_root_node@@3U__type_info_node@@A 0000000180003100     MSVCRT:tncleanup.obj
+ 0003:00000110       ?_OptionsStorage@?1??__local_stdio_printf_options@@9@4_KA 0000000180003110     MSVCRT:default_local_stdio_options.obj
+ 0003:00000118       ?_OptionsStorage@?1??__local_stdio_scanf_options@@9@4_KA 0000000180003118     MSVCRT:default_local_stdio_options.obj
+ 0003:00000120       __scrt_current_native_startup_state 0000000180003120     MSVCRT:utility.obj
+ 0003:00000128       __scrt_native_startup_lock 0000000180003128     MSVCRT:utility.obj
+ 0003:00000168       __scrt_debugger_hook_flag  0000000180003168     MSVCRT:utility_desktop.obj
+ 0003:0000016c       __favor                    000000018000316c     MSVCRT:cpu_disp.obj
+ 0003:00000170       __avx10_version            0000000180003170     MSVCRT:cpu_disp.obj
+ 0003:00000178       __dyn_tls_init_callback    0000000180003178     <common>
+
+ entry point at        0001:00000460
+
+ Static symbols
+
+ 0001:0000014c       ?dllmain_crt_dispatch@@YAHQEAUHINSTANCE__@@KQEAX@Z 000000018000114c f   MSVCRT:dll_dllmain.obj
+ 0001:0000019c       ?dllmain_crt_process_attach@@YAHQEAUHINSTANCE__@@QEAX@Z 000000018000119c f   MSVCRT:dll_dllmain.obj
+ 0001:000002b4       ?dllmain_crt_process_detach@@YAH_N@Z 00000001800012b4 f   MSVCRT:dll_dllmain.obj
+ 0001:00000338       ?dllmain_dispatch@@YAHQEAUHINSTANCE__@@KQEAX@Z 0000000180001338 f   MSVCRT:dll_dllmain.obj
+ 0001:00000ca0       $$000000                   0000000180001ca0     MSVCRT:guard_dispatch.obj
+ 0001:00000cc0       $$000000                   0000000180001cc0     MSVCRT:guard_xfg_dispatch.obj
+ 0001:00000ce0       first$dtor$0               0000000180001ce0 f   leaf.obj
+ 0001:00000cf0       second$dtor$0              0000000180001cf0 f   leaf.obj
+ 0001:00000cfc       ?fin$0@?0??dllmain_crt_process_attach@@YAHQEAUHINSTANCE__@@QEAX@Z@4HA 0000000180001cfc f   MSVCRT:dll_dllmain.obj
+ 0001:00000d13       ?fin$0@?0??dllmain_crt_process_detach@@YAH_N@Z@4HA 0000000180001d13 f   MSVCRT:dll_dllmain.obj
+ 0001:00000d2c       ?fin$1@?0??dllmain_crt_process_detach@@YAH_N@Z@4HA 0000000180001d2c f   MSVCRT:dll_dllmain.obj
+ 0001:00000d40       ?filt$0@?0??dllmain_dispatch@@YAHQEAUHINSTANCE__@@KQEAX@Z@4HA 0000000180001d40 f   MSVCRT:dll_dllmain.obj
+ 0001:00000d76       __scrt_is_nonwritable_in_current_image$filt$0 0000000180001d76 f   MSVCRT:utility.obj
+ 0002:00000140       $cppxdata$first            0000000180002140     leaf.obj
+ 0002:00000168       $cppxdata$second           0000000180002168     leaf.obj
+ 0002:00000720       $unwind$?record@@YAXH@Z    0000000180002720     leaf.obj
+ 0002:00000728       $unwind$??0Leaf@@QEAA@H@Z  0000000180002728     leaf.obj
+ 0002:00000730       $unwind$?may_throw@@YAXH@Z 0000000180002730     leaf.obj
+ 0002:00000738       $unwind$?leave@@YAXH@Z     0000000180002738     leaf.obj
+ 0002:00000740       $unwind$first              0000000180002740     leaf.obj
+ 0002:00000750       $stateUnwindMap$first      0000000180002750     leaf.obj
+ 0002:00000758       $ip2state$first            0000000180002758     leaf.obj
+ 0002:00000768       $unwind$second             0000000180002768     leaf.obj
+ 0002:00000778       $stateUnwindMap$second     0000000180002778     leaf.obj
+ 0002:00000780       $ip2state$second           0000000180002780     leaf.obj
+ 0002:00000790       $unwind$??_Gtype_info@@UEAAPEAXI@Z 0000000180002790     MSVCRT:std_type_info_static.obj
+ 0002:00000798       $unwind$?dllmain_crt_process_attach@@YAHQEAUHINSTANCE__@@QEAX@Z 0000000180002798     MSVCRT:dll_dllmain.obj
+ 0002:000007d4       $unwind$?fin$0@?0??dllmain_crt_process_attach@@YAHQEAUHINSTANCE__@@QEAX@Z@4HA 00000001800027d4     MSVCRT:dll_dllmain.obj
+ 0002:000007dc       $unwind$?dllmain_crt_process_detach@@YAH_N@Z 00000001800027dc     MSVCRT:dll_dllmain.obj
+ 0002:00000830       $unwind$?fin$0@?0??dllmain_crt_process_detach@@YAH_N@Z@4HA 0000000180002830     MSVCRT:dll_dllmain.obj
+ 0002:00000838       $unwind$?fin$1@?0??dllmain_crt_process_detach@@YAH_N@Z@4HA 0000000180002838     MSVCRT:dll_dllmain.obj
+ 0002:00000840       $unwind$?dllmain_crt_dispatch@@YAHQEAUHINSTANCE__@@KQEAX@Z 0000000180002840     MSVCRT:dll_dllmain.obj
+ 0002:00000848       $unwind$?dllmain_dispatch@@YAHQEAUHINSTANCE__@@KQEAX@Z 0000000180002848     MSVCRT:dll_dllmain.obj
+ 0002:00000870       $unwind$?filt$0@?0??dllmain_dispatch@@YAHQEAUHINSTANCE__@@KQEAX@Z@4HA 0000000180002870     MSVCRT:dll_dllmain.obj
+ 0002:00000878       $unwind$_DllMainCRTStartup 0000000180002878     MSVCRT:dll_dllmain.obj
+ 0002:00000888       $unwind$__security_init_cookie 0000000180002888     MSVCRT:gs_support.obj
+ 0002:00000894       $unwind$DllMain            0000000180002894     MSVCRT:dll_dllmain_stub.obj
+ 0002:0000089c       $unwind$__scrt_initialize_default_local_stdio_options 000000018000289c     MSVCRT:default_local_stdio_options.obj
+ 0002:000008a4       $unwind$__scrt_is_nonwritable_in_current_image 00000001800028a4     MSVCRT:utility.obj
+ 0002:000008c4       $unwind$__scrt_is_nonwritable_in_current_image$filt$0 00000001800028c4     MSVCRT:utility.obj
+ 0002:000008cc       $unwind$__scrt_acquire_startup_lock 00000001800028cc     MSVCRT:utility.obj
+ 0002:000008d4       $unwind$__scrt_release_startup_lock 00000001800028d4     MSVCRT:utility.obj
+ 0002:000008dc       $unwind$__scrt_initialize_crt 00000001800028dc     MSVCRT:utility.obj
+ 0002:000008e4       $unwind$__scrt_uninitialize_crt 00000001800028e4     MSVCRT:utility.obj
+ 0002:000008ec       $unwind$__scrt_initialize_onexit_tables 00000001800028ec     MSVCRT:utility.obj
+ 0002:000008f4       $unwind$__scrt_dllmain_exception_filter 00000001800028f4     MSVCRT:utility.obj
+ 0002:00000908       $unwind$__scrt_dllmain_before_initialize_c 0000000180002908     MSVCRT:utility.obj
+ 0002:00000910       $unwind$__scrt_dllmain_after_initialize_c 0000000180002910     MSVCRT:utility.obj
+ 0002:00000918       $unwind$__scrt_dllmain_uninitialize_c 0000000180002918     MSVCRT:utility.obj
+ 0002:00000920       $unwind$__scrt_dllmain_uninitialize_critical 0000000180002920     MSVCRT:utility.obj
+ 0002:00000928       $unwind$__scrt_dllmain_crt_thread_attach 0000000180002928     MSVCRT:utility.obj
+ 0002:00000930       $unwind$__scrt_dllmain_crt_thread_detach 0000000180002930     MSVCRT:utility.obj
+ 0002:00000938       $unwind$_RTC_Initialize    0000000180002938     MSVCRT:initsect.obj
+ 0002:00000944       $unwind$_RTC_Terminate     0000000180002944     MSVCRT:initsect.obj
+ 0002:00000950       $unwind$__isa_available_init 0000000180002950     MSVCRT:cpu_disp.obj
+ 0002:00000968       $xdatasym                  0000000180002968     MSVCRT:guard_dispatch.obj
+ 0002:00000970       $xdatasym                  0000000180002970     MSVCRT:guard_xfg_dispatch.obj
+ 0002:000009d0       .edata                     00000001800029d0     leaf_pad0_1.exp
+ 0002:000009f8       rgpv                       00000001800029f8     leaf_pad0_1.exp
+ 0002:00000a00       rgszName                   0000000180002a00     leaf_pad0_1.exp
+ 0002:00000a08       rgwOrd                     0000000180002a08     leaf_pad0_1.exp
+ 0002:00000a0c       szName                     0000000180002a0c     leaf_pad0_1.exp
+ 0002:00000a1c       $N00001                    0000000180002a1c     leaf_pad0_1.exp
+ 0002:00000a22       $N00002                    0000000180002a22     leaf_pad0_1.exp
+ 0002:00000bea       .idata$6                   0000000180002bea     kernel32:KERNEL32.dll
+ 0002:00000c5c       .idata$6                   0000000180002c5c     vcruntime:VCRUNTIME140.dll
+ 0002:00000d24       .idata$6                   0000000180002d24     ucrt:api-ms-win-crt-runtime-l1-1-0.dll
+ 0002:00000d46       .idata$6                   0000000180002d46     ucrt:api-ms-win-crt-heap-l1-1-0.dll
+ 0003:000000f8       ?__proc_attached@@3HA      00000001800030f8     MSVCRT:dll_dllmain.obj
+ 0003:00000130       ?is_initialized_as_dll@@3_NA 0000000180003130     MSVCRT:utility.obj
+ 0003:00000131       ?module_local_atexit_table_initialized@@3_NA 0000000180003131     MSVCRT:utility.obj
+ 0003:00000138       ?module_local_atexit_table@@3U_onexit_table_t@@A 0000000180003138     MSVCRT:utility.obj
+ 0003:00000150       ?module_local_at_quick_exit_table@@3U_onexit_table_t@@A 0000000180003150     MSVCRT:utility.obj

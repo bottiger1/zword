@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::ops::Range;
+use std::ops::{Bound, Range};
 
 use anyhow::Result;
 use iced_x86::{FlowControl, Mnemonic};
@@ -183,6 +183,13 @@ pub enum CandidateEvidence {
     PeControlFlowGuard {
         table_entry_file_offset: u64,
     },
+    /// The language handler data of the exception-directory row that
+    /// starts at `owner` names this address as a callback the runtime
+    /// calls: a cleanup action of a C++ unwind map, a catch funclet of its
+    /// try map, or a termination handler of a C scope table.
+    PeExceptionHandler {
+        owner: u64,
+    },
     DirectCall {
         source: u64,
     },
@@ -218,11 +225,12 @@ pub enum CandidateEvidence {
     CodeReference {
         source: u64,
     },
-    /// A direct jump at `source`, inside the range an exception-directory
-    /// row declares for its function, reaches this address of a PE x86-64
-    /// image outside that range and outside every other declared range: a
-    /// tail call to a function without unwind data (a leaf or a thunk).
-    /// Inferred.
+    /// A direct jump at `source` leaves the function it is in and reaches
+    /// this address of a PE x86-64 image, outside every range the exception
+    /// directory declares: a tail call to a function without unwind data (a
+    /// leaf or a thunk). Inferred when the jump leaves its own declared
+    /// range or the address follows aligned padding; speculative when only
+    /// one padding byte or the functions between the two show it.
     TailJump {
         source: u64,
     },
@@ -535,6 +543,9 @@ pub(crate) struct DiscoveryPolicy {
     /// jumps through a relocated GOT slot as a named import stub, and keep
     /// alignment padding from starting a PE x86-64 function (sweep v125 on).
     pub stub_sections_and_padding: bool,
+    /// Seed the callbacks the language handler data of an AMD64 PE image
+    /// names (cleanup actions, catch funclets, termination handlers).
+    pub pe_exception_handlers: bool,
 }
 
 impl DiscoveryPolicy {
@@ -545,6 +556,7 @@ impl DiscoveryPolicy {
         objc_tail_stubs: true,
         pe_hybrid_code_map: true,
         stub_sections_and_padding: true,
+        pe_exception_handlers: true,
     };
 }
 
@@ -1229,6 +1241,19 @@ fn discover_core(
         }
     }
     state.traverse();
+    // After the gap scan, which reads padding against what was decoded
+    // before it: code decoded from a callback first would hide the start of
+    // a function only the callback jumps to, or the end of padding behind
+    // it. Seeded here, the callbacks only add functions.
+    if policy.pe_exception_handlers {
+        match image.pe_x64_handler_callbacks() {
+            Ok(callbacks) => state.add_exception_handlers(&callbacks),
+            Err(error) => discovery.warnings.push(format!(
+                "PE exception handler callback discovery skipped: {error}"
+            )),
+        }
+        state.traverse();
+    }
     if limits.max_scan_bytes > 0
         && image.info.format == "pe"
         && isa == InstructionSet::X86
@@ -1427,6 +1452,7 @@ fn attribute_extents(
                     | CandidateEvidence::PeExport { .. }
                     | CandidateEvidence::XbeExport { .. }
                     | CandidateEvidence::PeControlFlowGuard { .. }
+                    | CandidateEvidence::PeExceptionHandler { .. }
             )
         })
     };
@@ -2542,61 +2568,254 @@ impl Traversal<'_> {
     }
 
     /// Seed functions from direct jumps that leave the function they are in
-    /// (see [`CandidateEvidence::TailJump`]). A target is rejected when it
-    /// is inside a decoded instruction or strictly inside any declared
-    /// range, or when no jump to it either lies in a declared range that
-    /// ends before it or starts after it, or lies outside every declared
-    /// range with the target after at least two INT3 padding bytes at a
-    /// 4-byte boundary (code without unwind data calls nothing, so it has
-    /// no padding after a call that does not return).
+    /// (see [`CandidateEvidence::TailJump`]). A target inside a decoded
+    /// instruction or a declared range is never one. The others are seeded
+    /// when a jump to them shows that they start a function
+    /// ([`Self::tail_jump_confidence`]). Each new function can own a jump
+    /// to the next one, so the rest are asked again until none is added.
     fn seed_tail_jumps(&mut self) {
+        /// Functions reached one after the other only by tail jumps.
+        const MAX_PASSES: usize = 64;
         let declared = self.declared_ranges();
-        let containing = |address: u64| {
-            declared
-                .get(
-                    declared
-                        .partition_point(|range| range.0 <= address)
-                        .wrapping_sub(1),
-                )
-                .copied()
-                .filter(|range| range.0 <= address && address < range.1)
-        };
+        let declared_ends: BTreeSet<u64> = declared.iter().map(|range| range.1).collect();
         let references = std::mem::take(&mut self.jump_references);
-        for (target, sources) in references {
-            if self.candidates.contains_key(&target)
-                || self.decoded.is_interior(target)
-                || !self.is_code_address(target)
-                || inside_declared(&declared, target)
-                || containing(target).is_some()
+        // The same jumps by source.
+        let mut jumps: Vec<(u64, u64)> = references
+            .iter()
+            .flat_map(|(&target, sources)| sources.iter().map(move |&source| (source, target)))
+            .collect();
+        jumps.sort_unstable();
+        let outside: Vec<(u64, &[u64])> = references
+            .iter()
+            .filter(|&(&target, _)| {
+                declared_range(&declared, target).is_none()
+                    && !self.decoded.is_interior(target)
+                    && self.is_code_address(target)
+            })
+            .map(|(&target, sources)| (target, &sources[..]))
+            .collect();
+        for _ in 0..MAX_PASSES {
+            let mut added = false;
+            for &(target, sources) in &outside {
+                if self.candidates.contains_key(&target) {
+                    continue;
+                }
+                let best = sources
+                    .iter()
+                    .filter_map(|&source| {
+                        let confidence = self.tail_jump_confidence(
+                            source,
+                            target,
+                            &jumps,
+                            &declared,
+                            &declared_ends,
+                        )?;
+                        Some((confidence, source))
+                    })
+                    // The first of the strongest.
+                    .reduce(|best, next| if next.0 > best.0 { next } else { best });
+                let Some((confidence, source)) = best else {
+                    continue;
+                };
+                if self.candidates.len() == self.limits.max_candidates {
+                    self.warnings.insert("candidate limit reached");
+                    return;
+                }
+                self.candidate(target, confidence, CandidateEvidence::TailJump { source });
+                added = true;
+            }
+            if !added {
+                return;
+            }
+        }
+        self.warnings.insert("tail jump chain limit reached");
+    }
+
+    /// How surely the direct jump at `source` shows that `target`, outside
+    /// every declared range, starts a function; `None` when it does not.
+    ///
+    /// Inferred: the jump leaves the declared range it is in, or the target
+    /// is at a 4-byte boundary after at least two INT3 bytes. Code without
+    /// unwind data calls nothing, so it has no padding of its own after a
+    /// call that does not return. One INT3 can be the last byte of an
+    /// instruction.
+    ///
+    /// Speculative, so that the code is not left out of every function: an
+    /// unconditional jump goes to the first byte after a function's end and
+    /// its INT3 padding, or crosses the start of another function on its
+    /// way to a target that no decoded instruction runs into. MSVC splits
+    /// the cold part off a function without unwind data as well: neither a
+    /// conditional jump nor a jump between two such parts
+    /// ([`Self::split_part`]) shows a start.
+    fn tail_jump_confidence(
+        &self,
+        source: u64,
+        target: u64,
+        jumps: &[(u64, u64)],
+        declared: &[(u64, u64)],
+        declared_ends: &BTreeSet<u64>,
+    ) -> Option<CandidateConfidence> {
+        let speculative = |shown: bool| shown.then_some(CandidateConfidence::Speculative);
+        if let Some((start, end)) = declared_range(declared, source) {
+            if target < start || target > end {
+                return Some(CandidateConfidence::Inferred);
+            }
+            // A range's own end can continue it: MSVC's delay-load tail
+            // merge ends in a jump to a register jump after its declared
+            // range. A tail call through a register has a REX.W prefix.
+            let register_jump = self
+                .image
+                .read_code(target, 2)
+                .is_ok_and(|bytes| matches!(bytes[..], [0xff, 0xe0..=0xe7]));
+            return speculative(
+                target == end
+                    && !register_jump
+                    && self.ends_with_exit(end)
+                    && self.is_direct_jump(source),
+            );
+        }
+        let two_int3 = target.is_multiple_of(4)
+            && target
+                .checked_sub(2)
+                .and_then(|before| self.image.read_code(before, 2).ok())
+                .is_some_and(|bytes| bytes == [0xcc, 0xcc]);
+        if two_int3 {
+            return Some(CandidateConfidence::Inferred);
+        }
+        if !self.is_direct_jump(source) {
+            return None;
+        }
+        // The function the jump is in: the entry its bytes are decoded from
+        // without a break. A declared range that ends before the jump is
+        // not it.
+        let owner = self
+            .candidates
+            .range(..=source)
+            .next_back()
+            .map(|(&entry, _)| entry)
+            .filter(|&entry| {
+                declared_ends
+                    .range((Bound::Excluded(entry), Bound::Included(source)))
+                    .next()
+                    .is_none()
+                    && self.decoded.covered.next_absent(entry..source + 1) > source
+            });
+        if owner.is_some_and(|entry| self.split_part(entry, target, jumps)) {
+            return None;
+        }
+        let crosses = owner.is_some_and(|entry| {
+            target < entry
+                || (source < target && self.candidates.range(source + 1..target).next().is_some())
+        });
+        speculative(
+            self.padding_after_function(target, declared_ends)
+                || (crosses && (!self.falls_into(target) || declared_ends.contains(&target))),
+        )
+    }
+
+    /// Whether the code at `target`, which the function at `entry` jumps to,
+    /// and that function are two parts of one: the code jumps back behind
+    /// the start of `entry`, or the function `target` lies in jumps to
+    /// `entry`. `jumps` are sorted by source.
+    fn split_part(&self, entry: u64, target: u64, jumps: &[(u64, u64)]) -> bool {
+        // Where the next function starts, or the first undecoded byte.
+        let end = |start: u64| {
+            let next = self
+                .candidates
+                .range((Bound::Excluded(start), Bound::Unbounded))
+                .next()
+                .map_or(u64::MAX, |(&next, _)| next);
+            self.decoded.covered.next_absent(start..next)
+        };
+        let jumps_into = |from: Range<u64>, to: Range<u64>| {
+            jumps[jumps.partition_point(|jump| jump.0 < from.start)..]
+                .iter()
+                .take_while(|jump| jump.0 < from.end)
+                .any(|jump| to.contains(&jump.1))
+        };
+        if jumps_into(target..end(target), entry + 1..end(entry)) {
+            return true;
+        }
+        self.candidates
+            .range(..target)
+            .next_back()
+            .is_some_and(|(&before, _)| {
+                let around = before..end(before);
+                around.contains(&target) && jumps_into(around, entry..entry + 1)
+            })
+    }
+
+    /// Whether INT3 padding, at least one byte, lies between the end of a
+    /// function and `target`: a declared range ends, or a decoded exit
+    /// does, where the padding begins.
+    fn padding_after_function(&self, target: u64, declared_ends: &BTreeSet<u64>) -> bool {
+        const MAX_PADDING_BYTES: u64 = 64;
+        let mut padding = 0;
+        let mut start = target;
+        loop {
+            if declared_ends.contains(&start) || self.ends_with_exit(start) {
+                return padding >= 1;
+            }
+            let Some(before) = start.checked_sub(1) else {
+                return false;
+            };
+            if padding == MAX_PADDING_BYTES
+                || !self
+                    .image
+                    .read_code(before, 1)
+                    .is_ok_and(|bytes| bytes == [0xcc])
             {
+                return false;
+            }
+            start = before;
+            padding += 1;
+        }
+    }
+
+    /// Whether the decoded x86-64 instruction at `address` is an
+    /// unconditional direct jump.
+    fn is_direct_jump(&self, address: u64) -> bool {
+        self.image
+            .read_code(address, 1)
+            .is_ok_and(|bytes| matches!(bytes[..], [0xe9 | 0xeb]))
+    }
+
+    /// Whether a decoded instruction ends at `address` and may continue
+    /// there: neither an exit nor an INT3.
+    fn falls_into(&self, address: u64) -> bool {
+        (1..=15_u64)
+            .filter_map(|length| address.checked_sub(length))
+            .any(|start| {
+                self.decoded.is_start(start)
+                    && self.decoded.instruction_end(start) == address
+                    && !self
+                        .image
+                        .read_code(start, 1)
+                        .is_ok_and(|bytes| bytes == [0xcc])
+            })
+            && !self.ends_with_exit(address)
+    }
+
+    /// Seed the callbacks of exception handler data, (callback, owner
+    /// entry) sorted by callback (see [`Image::pe_x64_handler_callbacks`]).
+    /// A callback in the interior of an exception-directory row's range is
+    /// left out: the row says the code there is part of another function.
+    fn add_exception_handlers(&mut self, callbacks: &[(u64, u64)]) {
+        let declared = self.declared_ranges();
+        for &(target, owner) in callbacks {
+            if !self.is_code_address(target) || inside_declared(&declared, target) {
                 continue;
             }
-            let padded = || {
-                target.is_multiple_of(4)
-                    && target
-                        .checked_sub(2)
-                        .and_then(|before| self.image.read_code(before, 2).ok())
-                        .is_some_and(|bytes| bytes == [0xcc, 0xcc])
-            };
-            let Some(source) = sources
-                .into_iter()
-                .find(|&source| match containing(source) {
-                    // A range's own end can continue it (MSVC's delay-load tail
-                    // merge ends in a register jump after its declared range).
-                    Some(range) => target < range.0 || target > range.1,
-                    None => padded(),
-                })
-            else {
-                continue;
-            };
-            if self.candidates.len() == self.limits.max_candidates {
+            if self.candidates.len() == self.limits.max_candidates
+                && !self.candidates.contains_key(&target)
+            {
                 self.warnings.insert("candidate limit reached");
                 return;
             }
             self.candidate(
                 target,
-                CandidateConfidence::Inferred,
-                CandidateEvidence::TailJump { source },
+                CandidateConfidence::RuntimeTable,
+                CandidateEvidence::PeExceptionHandler { owner },
             );
         }
     }
@@ -2982,6 +3201,18 @@ impl Traversal<'_> {
 thread_local! {
     /// Image reads the unreached-code scan made on this thread.
     static GAP_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The sorted `[start, end)` range that contains `address`.
+fn declared_range(declared: &[(u64, u64)], address: u64) -> Option<(u64, u64)> {
+    declared
+        .get(
+            declared
+                .partition_point(|range| range.0 <= address)
+                .wrapping_sub(1),
+        )
+        .copied()
+        .filter(|range| address < range.1)
 }
 
 /// Whether `address` is strictly inside one of the sorted `[start, end)`

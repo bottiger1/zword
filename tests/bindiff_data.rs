@@ -5095,3 +5095,49 @@ fn a_checked_goto_bounds_no_other_reader_of_the_sources_offsets() {
         assert!(identical.contains_key("lo_switch"), "{old}: {identical:?}");
     }
 }
+
+#[test]
+fn a_changed_leaf_only_cleanup_funclets_jump_to_is_reported() {
+    // `tests/fixtures/eh_funclets/leaf.cpp`: only `~Leaf` differs, and only
+    // the jumps of two cleanup funclets reach it. One INT3 separates it
+    // from the function before it, or nothing does.
+    let scratch = Scratch::new("bindiff-funclet-leaf");
+    let store = scratch.0.join("store");
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/eh_funclets");
+    for name in ["leaf_pad1", "leaf_pad0"] {
+        let leaf = |build: u32| {
+            let map = std::fs::read_to_string(format!("{dir}/{name}_{build}.map")).unwrap();
+            let line = map
+                .lines()
+                .find(|line| line.contains(" ??1Leaf@@"))
+                .unwrap();
+            u64::from_str_radix(line.split_whitespace().nth(2).unwrap(), 16).unwrap()
+        };
+        let path = |build: u32| format!("{dir}/{name}_{build}.dll");
+        let answer = zword(
+            &store,
+            &[
+                "diff",
+                &path(0),
+                &path(1),
+                "--view",
+                "changed",
+                "--limit",
+                "256",
+            ],
+        );
+        let changed: Vec<(&str, &str)> = answer["rows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{answer}"))
+            .iter()
+            .map(|row| {
+                (
+                    row["old"]["address"].as_str().unwrap(),
+                    row["new"]["address"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        let (old, new) = (format!("{:#x}", leaf(0)), format!("{:#x}", leaf(1)));
+        assert_eq!(changed, [(&old[..], &new[..])], "{name}: {answer}");
+    }
+}

@@ -1093,6 +1093,49 @@ pub(super) fn owner_table(
     }
 }
 
+/// The callbacks the language handler data of every owner names, as
+/// (callback, owner entry), sorted and without repeats: the cleanup
+/// actions of a C++ unwind map, the catch funclets of its try map, and the
+/// termination handlers of a C scope table. The runtime calls each, so each
+/// is the entry of a function, whether or not a row of the exception
+/// directory declares it: a funclet that allocates no stack has none. An
+/// owner whose handler data does not decode names none.
+pub(super) fn handler_callbacks(
+    image: &Image,
+    index: &KindIndex,
+) -> Result<Vec<(u64, u64)>, &'static str> {
+    let mut callbacks = Vec::new();
+    // One file handle and its cached blocks for every owner.
+    let file = open_cached(image)?;
+    for owner in &index.owners {
+        if !matches!(owner.state, OwnerState::Handler(_)) {
+            continue;
+        }
+        let Ok(OwnerEvidence::Table { table, .. }) =
+            decode_owner_from(&file, image, index, owner, false)
+        else {
+            continue;
+        };
+        let entry = index.base + u64::from(owner.start);
+        if let Some(fh3) = &table.fh3 {
+            callbacks.extend(fh3.unwind_actions.iter().map(|&target| (target, entry)));
+            callbacks.extend(fh3.catch_functions.iter().map(|&target| (target, entry)));
+        }
+        if let Some(fh4) = &table.fh4 {
+            callbacks.extend(
+                fh4.unwind_actions
+                    .iter()
+                    .map(|action| (action.target, entry)),
+            );
+            callbacks.extend(fh4.catch_functions.iter().map(|&target| (target, entry)));
+        }
+        callbacks.extend(table.terminations.iter().map(|row| (row.target, entry)));
+    }
+    callbacks.sort_unstable();
+    callbacks.dedup_by_key(|(target, _)| *target);
+    Ok(callbacks)
+}
+
 /// The entry of the owner whose language handler covers `address`: the
 /// owner the address lies in, or the one its chained fragment belongs to.
 pub(super) fn covering_owner(index: &KindIndex, address: u64) -> Option<u64> {
@@ -1368,6 +1411,28 @@ fn decode_owner(
     owner: &Owner,
     prove_rethrows: bool,
 ) -> Result<OwnerEvidence, String> {
+    decode_owner_from(&open_cached(image)?, image, index, owner, prove_rethrows)
+}
+
+fn open_cached(image: &Image) -> Result<ReadCache<ImageInput>, &'static str> {
+    let guard = image
+        .file
+        .lock()
+        .map_err(|_| "PE exception metadata file lock failed")?;
+    let file = guard
+        .try_clone()
+        .map_err(|_| "PE exception metadata file failed to open")?;
+    Ok(ReadCache::new(file))
+}
+
+/// [`decode_owner`] through an open file.
+fn decode_owner_from(
+    file: &ReadCache<ImageInput>,
+    image: &Image,
+    index: &KindIndex,
+    owner: &Owner,
+    prove_rethrows: bool,
+) -> Result<OwnerEvidence, String> {
     let (language_rva, proof) = match owner.state {
         OwnerState::Error(error) => return Err(error.to_owned()),
         OwnerState::Fragment => return Ok(OwnerEvidence::Absent),
@@ -1384,16 +1449,8 @@ fn decode_owner(
         .then(|| image.pe_import_index().ok().flatten())
         .flatten();
 
-    let guard = image
-        .file
-        .lock()
-        .map_err(|_| "PE exception metadata file lock failed")?;
-    let file = guard
-        .try_clone()
-        .map_err(|_| "PE exception metadata file failed to open")?;
-    let file = ReadCache::new(file);
     let reader = Reader {
-        file: &file,
+        file,
         segments: &image.info.segments,
         base: index.base,
         directory: index.directory.clone(),

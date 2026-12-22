@@ -1,9 +1,10 @@
 //! Function sources and transfer attributions of PE x86-64 code, against a
-//! hand-assembled image.
+//! hand-assembled image and MSVC builds.
 //!
 //! Every expected address below is computed from the instruction encodings
 //! written in this file (Intel SDM) and the table layout of
-//! `common::corpus::pe`, never from discovery's own output.
+//! `common::corpus::pe`, or read from the linker map of an MSVC build
+//! (`tests/fixtures/eh_funclets`), never from discovery's own output.
 
 mod common;
 
@@ -326,5 +327,178 @@ fn one_call_delay_load_marks_the_observed_slot_even_with_duplicate_import_names(
         incomplete["matches"][0]["delay_load_status"], "unverified",
         "{incomplete}"
     );
+    Ok(())
+}
+
+/// The funclets the linker map of an MSVC build lists as functions
+/// (`fn$dtor$N`, `fn$catch$N`), by address. Labels inside a funclet
+/// (`__catch$fn$N`) and the funclets' unwind data (`$unwind$fn$catch$N`)
+/// are not entries.
+fn map_funclets(map: &str) -> Vec<(String, u64)> {
+    let mut funclets: Vec<(String, u64)> = map
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let [_, name, address, "f", ..] = fields[..] else {
+                return None;
+            };
+            (!name.starts_with(['_', '$']) && (name.contains("$dtor$") || name.contains("$catch$")))
+                .then(|| Some((name.to_owned(), u64::from_str_radix(address, 16).ok()?)))
+                .flatten()
+        })
+        .collect();
+    funclets.sort_by_key(|(_, address)| *address);
+    funclets
+}
+
+#[test]
+fn msvc_cleanup_and_catch_funclets_the_exception_tables_name_are_function_sources() -> Result<()> {
+    // `tests/fixtures/eh_funclets`: cleanup funclets that allocate no stack
+    // have no exception-directory row, so only the FH3 unwind map of the
+    // functions they clean up for names them (the padding before these
+    // also shows that something starts there). FH4 names the destructor
+    // itself instead, and only the catch funclets.
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/eh_funclets");
+    for tables in ["fh3", "fh4"] {
+        let map = std::fs::read_to_string(format!("{dir}/funclets_{tables}.map"))?;
+        let mut funclets = map_funclets(&map);
+        assert!(
+            funclets.iter().any(|(name, _)| name.contains("$dtor$"))
+                && funclets.iter().any(|(name, _)| name.contains("$catch$")),
+            "{tables}: {funclets:?}"
+        );
+        if tables == "fh4" {
+            funclets.retain(|(name, _)| name.contains("$catch$"));
+        }
+        let image = Image::open(std::path::Path::new(&format!(
+            "{dir}/funclets_{tables}.dll"
+        )))?;
+        let found = discovery::discover(&image, DiscoveryLimits::default());
+        for (name, address) in &funclets {
+            let candidate = found
+                .candidates
+                .iter()
+                .find(|candidate| candidate.address == *address);
+            assert!(
+                candidate.is_some_and(|candidate| candidate.evidence.iter().any(
+                    |evidence| matches!(evidence, CandidateEvidence::PeExceptionHandler { .. })
+                )),
+                "{tables}: {name} at {address:#x}: {candidate:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The address of the symbol whose decorated name starts with `prefix` in
+/// the linker map.
+fn map_function(map: &str, prefix: &str) -> u64 {
+    map.lines()
+        .find_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let [_, name, address, ..] = fields[..] else {
+                return None;
+            };
+            name.starts_with(prefix)
+                .then(|| u64::from_str_radix(address, 16).ok())?
+        })
+        .unwrap_or_else(|| panic!("no {prefix} in the map"))
+}
+
+fn eh_fixture(name: &str) -> Result<(String, Vec<u64>, Image)> {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/eh_funclets");
+    let map = std::fs::read_to_string(format!("{dir}/{name}.map"))?;
+    let image = Image::open(std::path::Path::new(&format!("{dir}/{name}.dll")))?;
+    let starts = discovery::discover(&image, DiscoveryLimits::default())
+        .candidates
+        .iter()
+        .map(|candidate| candidate.address)
+        .collect();
+    Ok((map, starts, image))
+}
+
+#[test]
+fn msvc_cleanup_funclets_without_padding_are_functions() -> Result<()> {
+    // At /O1 nothing separates the funclets, so no padding shows a start.
+    let (map, starts, image) = eh_fixture("funclets_o1")?;
+    let funclets = map_funclets(&map);
+    assert!(
+        funclets.iter().any(|(name, address)| {
+            name.contains("$dtor$")
+                && image
+                    .read_code(address - 1, 1)
+                    .is_ok_and(|byte| byte != [0xcc])
+        }),
+        "{funclets:x?}"
+    );
+    for (name, address) in funclets {
+        assert!(starts.contains(&address), "{name} at {address:#x}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_leaf_only_a_cleanup_funclet_jumps_to_is_a_function() -> Result<()> {
+    for (name, before) in [("leaf_pad1_0", [0xc3, 0xcc]), ("leaf_pad0_0", [0x5b, 0xc3])] {
+        let (map, starts, image) = eh_fixture(name)?;
+        let leaf = map_function(&map, "??1Leaf@@");
+        assert_eq!(image.read_code(leaf - 2, 2)?, before, "{name}");
+        assert!(starts.contains(&leaf), "{name}: {leaf:#x} in {starts:x?}");
+        for (funclet, address) in map_funclets(&map) {
+            assert!(starts.contains(&address), "{name}: {funclet}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_register_jump_that_ends_a_delay_load_tail_merge_starts_no_function() -> Result<()> {
+    let (map, starts, image) = eh_fixture("delay")?;
+    let merge = map_function(&map, "__tailMerge_");
+    // `jmp +0` ends the declared range; `jmp rax` follows it.
+    let code = image.read_code(merge, 0x100)?;
+    let jump = code
+        .windows(4)
+        .position(|bytes| bytes == [0xeb, 0x00, 0xff, 0xe0])
+        .expect("the tail merge ends in jmp +0; jmp rax");
+    assert!(starts.contains(&merge), "{starts:x?}");
+    let register_jump = merge + jump as u64 + 2;
+    assert!(!starts.contains(&register_jump), "{register_jump:#x}");
+    Ok(())
+}
+
+#[test]
+fn jumps_between_the_parts_of_a_split_leaf_start_no_function() -> Result<()> {
+    // MSVC's profile-guided builds split leaves without unwind data too.
+    let mut code = vec![0xcc_u8; 0x200];
+    let at = |offset: u64| BASE + 0x1000 + offset;
+    // 0x1000: xor eax,eax; jmp 0x1040, a tail call out of the row's range.
+    put(&mut code, 0x00, &[0x31, 0xc0, 0xe9]);
+    put(&mut code, 0x03, &rel32(at(0x07), at(0x40)));
+    code[0x0c] = 0xc3;
+    // 0x1040: cmp ecx,5; jne 0x1080; jp 0x1057; 0x104b: mov eax,1; ret.
+    put(&mut code, 0x40, &[0x83, 0xf9, 0x05, 0x0f, 0x85]);
+    put(&mut code, 0x45, &rel32(at(0x49), at(0x80)));
+    put(&mut code, 0x49, &[0x7a, 0x0c, 0xb8, 1, 0, 0, 0, 0xc3]);
+    // 0x1051, still in that function: mov eax,2; ret.
+    put(&mut code, 0x51, &[0xb8, 2, 0, 0, 0, 0xc3]);
+    // 0x1057, still in it: dec ecx; jmp 0x1087.
+    put(&mut code, 0x57, &[0xff, 0xc9, 0xe9]);
+    put(&mut code, 0x5a, &rel32(at(0x5e), at(0x87)));
+    // 0x1080, a cold part: inc ecx; jmp 0x1051.
+    put(&mut code, 0x80, &[0xff, 0xc1, 0xe9]);
+    put(&mut code, 0x83, &rel32(at(0x87), at(0x51)));
+    // 0x1087, another right behind it: mov edx,3; jmp 0x104b.
+    put(&mut code, 0x87, &[0xba, 3, 0, 0, 0, 0xe9]);
+    put(&mut code, 0x8d, &rel32(at(0x91), at(0x4b)));
+    let scratch = Scratch::new("discovery-cold-leaf");
+    let layout = corpus::pe(true, 0x8664, &code);
+    let image = Image::open(&scratch.file("cold.dll", &layout.bytes))?;
+    let found = discovery::discover(&image, DiscoveryLimits::default());
+    let starts: Vec<u64> = found.candidates.iter().map(|c| c.address).collect();
+    assert!(starts.contains(&at(0x40)), "{starts:x?}");
+    for inside in [0x4b, 0x51, 0x57, 0x87] {
+        assert!(!starts.contains(&at(inside)), "{inside:#x}: {starts:x?}");
+    }
     Ok(())
 }
