@@ -32,16 +32,20 @@ pub enum QuietLine {
 
 /// The quiet view of one stored line.
 pub fn line(line: &SourceLine) -> QuietLine {
-    if let Some(clauses) = line.text.strip_prefix(ASSUMES) {
-        let kept: Vec<&str> = clauses
-            .split("; ")
-            .filter(|clause| !standard_clause(clause))
-            .collect();
-        return QuietLine::Header(
-            (!kept.is_empty()).then(|| format!("{ASSUMES}{}", kept.join("; "))),
-        );
+    match line.text.strip_prefix(ASSUMES) {
+        Some(clauses) => QuietLine::Header(unusual(clauses)),
+        None => QuietLine::Cut(cuts(line)),
     }
-    QuietLine::Cut(cuts(line))
+}
+
+/// The `// assumes:` header with the clauses of `clauses` that are not
+/// standard ones; `None` when none is left.
+fn unusual(clauses: &str) -> Option<String> {
+    let kept: Vec<&str> = clauses
+        .split("; ")
+        .filter(|clause| !clause.trim().is_empty() && !standard_clause(clause))
+        .collect();
+    (!kept.is_empty()).then(|| format!("{ASSUMES}{}", kept.join("; ")))
 }
 
 /// The quiet view of a stored line printed as stored (a sweep export):
@@ -66,10 +70,17 @@ pub fn stored(line: &SourceLine) -> Option<Cow<'_, str>> {
 /// classes) made of the stored line `stored`; `None` when the line is left
 /// out. Those layers replace names and types but never a comment, so each
 /// comment left out is found in `shown` as the same occurrence of the same
-/// text as in the stored line. A header is printed from the stored line.
+/// text as in the stored line. A header is made of the clauses `shown` has:
+/// a layer adds what its own text rests on, and drops what it no longer
+/// does.
 pub fn project(stored: &SourceLine, shown: &str) -> Option<String> {
     let cuts = match line(stored) {
-        QuietLine::Header(header) => return header,
+        QuietLine::Header(_) => {
+            return match shown.strip_prefix(ASSUMES.trim_end()) {
+                Some(clauses) => unusual(clauses.trim_start()),
+                None => Some(shown.to_owned()),
+            };
+        }
         QuietLine::Cut(cuts) => cuts,
     };
     let mut out = shown.to_owned();

@@ -215,3 +215,30 @@ fn a_rewritten_line_loses_the_same_occurrence_of_each_comment() {
         None
     );
 }
+
+/// What a layer writes on the `// assumes:` line is what its text rests on:
+/// it stays, and a clause it took out does not come back.
+#[test]
+fn a_clause_another_layer_adds_to_the_header_is_kept() {
+    let header = stored(
+        "// assumes: sysv_amd64 at 1 call with inferred arguments; rbx read as the caller left it",
+        &[],
+    );
+    let quiet = |shown: &str| project(&header, shown);
+    assert_eq!(
+        quiet(
+            "// assumes: sysv_amd64 at 1 call with inferred arguments; a `bool` read after a call \
+             still holds 0 or 1; f returns the enum its prototype gives"
+        )
+        .as_deref(),
+        Some(
+            "// assumes: a `bool` read after a call still holds 0 or 1; f returns the enum its \
+             prototype gives"
+        )
+    );
+    assert_eq!(
+        quiet("// assumes: sysv_amd64 at 1 call with inferred arguments"),
+        None
+    );
+    assert_eq!(quiet("// assumes:"), None);
+}
