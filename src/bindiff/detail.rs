@@ -259,6 +259,7 @@ fn keys(
     map: &DataMap,
     slot_only: &dyn Fn(u32) -> bool,
     dependent: &dyn Fn(u32) -> bool,
+    by_bare: &dyn Fn(u32) -> bool,
     bare: bool,
 ) -> Vec<(u8, u64)> {
     let references = &decoded.references;
@@ -271,7 +272,13 @@ fn keys(
             .then(|| observed_name(side.index, ordinal as usize).map(name_hash))
             .flatten()
     };
-    let pair_of = |ordinal| pairs.of(is_new, ordinal);
+    // As in the matcher: a pair that rests on bare data only where the
+    // references compare by it.
+    let pair_of = |ordinal| {
+        pairs
+            .of(is_new, ordinal)
+            .filter(|pair| bare || !by_bare(*pair))
+    };
     let deep = DeepKeys::default();
     let context = KeyContext {
         resolver,
@@ -636,6 +643,11 @@ pub(crate) fn code(
             .get(pair as usize)
             .is_some_and(super::matcher::rests_on_callers)
     };
+    let by_bare = |pair: u32| {
+        diff.pairs
+            .get(pair as usize)
+            .is_some_and(|pair| pair.sources & super::matcher::source::BARE != 0)
+    };
     let both = |bare: bool| {
         [
             (&old_decoded, old, &old_resolver, false),
@@ -644,7 +656,7 @@ pub(crate) fn code(
         .map(|(decoded, side, resolver, is_new)| {
             keys(
                 decoded, side, resolver, pairs, is_new, use_names, &map, &slot_only, &dependent,
-                bare,
+                &by_bare, bare,
             )
         })
     };

@@ -1926,8 +1926,10 @@ fn what_rests_on_tables_read_without_one_symbol_table_proves_nothing_on() {
     // in bare_banks bb_bump counts in another variable, between tables that
     // differ past what a stripped build shows of them; in bare_slots each
     // caller calls the other of two virtual functions that also changed
-    // places in their table. None of these is the same, and the functions
-    // that refer to nothing that changed are.
+    // places in their table; in bare_doubt bd_bump counts in the variable
+    // beside one that twins of unproven pairing go on reading, and that
+    // counter's own function moved with it. None of these is the same, and
+    // the functions that refer to nothing that changed are.
     for (stem, moved, same) in [
         (
             "bare_left",
@@ -1949,6 +1951,11 @@ fn what_rests_on_tables_read_without_one_symbol_table_proves_nothing_on() {
             &["bb_same"],
         ),
         ("bare_slots", &["bs_c0", "bs_c1", "bs_make"], &["bs_c2"]),
+        (
+            "bare_doubt",
+            &["bd_bump", "bd_inc", "bd_tail", "bd_k1", "bd_k2", "bd_j1"],
+            &["bd_same", "bd_q3", "bd_sum"],
+        ),
     ] {
         let scratch = Scratch::new(&format!("bindiff-data-{stem}"));
         let store = scratch.0.join("store");

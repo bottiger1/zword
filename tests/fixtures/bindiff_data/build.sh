@@ -716,11 +716,12 @@ for e in base edit; do
   def=; [ $e = edit ] && def=-DEDIT
   gcc -O2 -fPIC -shared -nostdlib -g0 -fvisibility=hidden -Wl,--build-id=none $def -o bare_twins_$e.so bare_twins.c
 done
-# bare_left.c, bare_banks.c, bare_slots.cc: what a pairing of twins, or a
+# bare_left.c, bare_banks.c, bare_slots.cc, bare_doubt.c: what a pairing of twins, or a
 # place, that rests on tables read without a symbol table passes on.
 for e in base edit; do
   def=; [ $e = edit ] && def=-DEDIT
   gcc -O2 -fPIC -shared -nostdlib -g0 -fvisibility=hidden -Wl,--build-id=none $def -o bare_left_$e.so bare_left.c
   gcc -O2 -fPIC -shared -nostdlib -g0 -fno-toplevel-reorder -Wl,--build-id=none $def -o bare_banks_$e.so bare_banks.c
   g++ -O2 -fPIC -shared -nostdlib -g0 -fvisibility=hidden -Wl,--build-id=none,-z,undefs $def -o bare_slots_$e.so bare_slots.cc
+  gcc -O2 -fPIC -shared -nostdlib -g0 -fvisibility=hidden -fno-toplevel-reorder -Wl,--build-id=none $def -o bare_doubt_$e.so bare_doubt.c
 done
