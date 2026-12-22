@@ -106,7 +106,8 @@ enum Step {
         shown: bool,
     },
     /// A call, with the XMM registers the text shows as its arguments.
-    Call { shown: u16 },
+    /// `kept`: those its callee is known to leave as they were.
+    Call { shown: u16, kept: u16 },
     /// An instruction whose effect is unknown: nothing is said about it.
     Unknown,
 }
@@ -123,6 +124,10 @@ fn xmm(variable: &Variable) -> Option<u16> {
     let Variable::Register { root } = variable else {
         return None;
     };
+    xmm_number(root)
+}
+
+fn xmm_number(root: &str) -> Option<u16> {
     let index: u16 = root.strip_prefix("xmm")?.parse().ok()?;
     (index < 16).then_some(1 << index)
 }
@@ -138,8 +143,15 @@ fn step(instruction: &InstructionIr, schema_version: u32, rendered: &Sites) -> S
     for effect in &instruction.effects {
         match effect {
             Effect::Call { .. } | Effect::AbiCall { .. } => {
+                // What the callee leaves alone the caller still has.
+                let kept = crate::callee_effects::kept_call(&instruction.effects).map_or(0, |_| {
+                    crate::callee_effects::handed_back(&instruction.effects)
+                        .filter_map(xmm_number)
+                        .fold(0, |all, bit| all | bit)
+                });
                 return Step::Call {
                     shown: u16::from(rendered.shown(instruction.address)),
+                    kept,
                 };
             }
             Effect::Opaque { .. } => return Step::Unknown,
@@ -182,7 +194,7 @@ fn live_before(step: Step, after: u16, abi: Abi) -> u16 {
             let result_shown = shown || writes & after != 0;
             (after & !writes) | if result_shown { reads } else { 0 }
         }
-        Step::Call { shown } => (after & !abi.volatile()) | shown,
+        Step::Call { shown, kept } => (after & (!abi.volatile() | kept)) | shown,
         Step::Unknown => after,
     }
 }
@@ -567,28 +579,54 @@ fn handed_results(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, u8> {
     results
 }
 
-/// At each direct call of `ir`, and at each jump of `tail_jumps` (by jump
-/// address, the start of the function it enters), by the instruction's
-/// address: the callee and the XMM argument registers of `abi` that hold
-/// the function's entry value on every path to it, nothing having written
-/// them since the entry and no call having come between.
-pub(crate) fn entry_held_at_calls(
+/// The XMM argument registers of `abi` that a direct call of `ir`, or a
+/// jump of `tail_jumps` (by address, to another function), finds with an
+/// entry value of one of them moved there on every path (`movapd xmm1,
+/// xmm0`) or still in its own register: the callee, the register that held
+/// the value at entry and the one it is handed in.
+pub(crate) fn entries_handed_on(
     ir: &FunctionIr,
     abi: Abi,
-    tail_jumps: &BTreeMap<u64, u64>,
-) -> BTreeMap<u64, (u64, u8)> {
-    let all: u8 = ((1u16 << abi.arguments()) - 1) as u8;
+    tail_jumps: &[u64],
+) -> BTreeSet<(u64, u8, u8)> {
+    use crate::ir::{Location, Value};
+    /// Per XMM register: the argument register whose entry value it holds.
+    type Held = [Option<u8>; 16];
+    let whole = |slice: &crate::ir::RegisterSlice| {
+        (slice.low_bit == 0 && slice.bits == 128)
+            .then(|| slice.root.strip_prefix("xmm")?.parse::<usize>().ok())
+            .flatten()
+            .filter(|&index| index < 16)
+    };
+    // A move of a whole register: from, to.
+    let copy = |instruction: &InstructionIr| {
+        instruction.effects.iter().find_map(|effect| match effect {
+            Effect::Write {
+                destination: Location::Register { slice: to },
+                value: Value::Read { location },
+                ..
+            } => match location.as_ref() {
+                Location::Register { slice: from } => Some((whole(from)?, whole(to)?)),
+                _ => None,
+            },
+            _ => None,
+        })
+    };
     let index: BTreeMap<u64, usize> = ir
         .blocks
         .iter()
         .enumerate()
         .map(|(position, block)| (block.start, position))
         .collect();
-    let mut held_in: Vec<Option<u8>> = vec![None; ir.blocks.len()];
-    if let Some(first) = held_in.first_mut() {
-        *first = Some(all);
+    let mut entry: Held = [None; 16];
+    for (register, held) in entry.iter_mut().enumerate().take(abi.arguments()) {
+        *held = Some(register as u8);
     }
-    let mut found = BTreeMap::new();
+    let mut held_in: Vec<Option<Held>> = vec![None; ir.blocks.len()];
+    if let Some(first) = held_in.first_mut() {
+        *first = Some(entry);
+    }
+    let mut found = BTreeSet::new();
     let mut settled = false;
     for _ in 0..=MAX_PASSES {
         let report = settled;
@@ -598,15 +636,125 @@ pub(crate) fn entry_held_at_calls(
                 continue;
             };
             for instruction in &block.instructions {
+                let step = step(instruction, ir.schema_version, &Sites::NONE);
+                let tail = tail_jumps.contains(&instruction.address);
+                let target = instruction.effects.iter().find_map(|effect| match effect {
+                    Effect::Call {
+                        target: ControlTarget::Direct { address },
+                    }
+                    | Effect::AbiCall {
+                        target: ControlTarget::Direct { address },
+                        ..
+                    } => Some(*address),
+                    Effect::Branch {
+                        target: ControlTarget::Direct { address },
+                        ..
+                    } if tail => Some(*address),
+                    _ => None,
+                });
+                if report && let Some(target) = target {
+                    found.extend(
+                        (0..abi.arguments()).filter_map(|to| Some((target, held[to]?, to as u8))),
+                    );
+                }
+                match step {
+                    Step::Plain { writes, .. } => {
+                        let moved = copy(instruction).map(|(from, to)| (to, held[from]));
+                        for (register, value) in held.iter_mut().enumerate() {
+                            if writes & (1 << register) != 0 {
+                                *value = None;
+                            }
+                        }
+                        if let Some((to, value)) = moved
+                            && writes == 1 << to
+                        {
+                            held[to] = value;
+                        }
+                    }
+                    Step::Call { kept, .. } => {
+                        for (register, value) in held.iter_mut().enumerate() {
+                            if abi.volatile() & !kept & (1 << register) != 0 {
+                                *value = None;
+                            }
+                        }
+                    }
+                    Step::Unknown => held = [None; 16],
+                }
+            }
+            for next in block
+                .successors
+                .iter()
+                .filter_map(|start| index.get(start).copied())
+            {
+                let merged = match held_in[next] {
+                    None => held,
+                    Some(mut known) => {
+                        for (known, here) in known.iter_mut().zip(&held) {
+                            if known != here {
+                                *known = None;
+                            }
+                        }
+                        known
+                    }
+                };
+                if held_in[next] != Some(merged) {
+                    held_in[next] = Some(merged);
+                    changed = true;
+                }
+            }
+        }
+        if report {
+            break;
+        }
+        settled = !changed;
+    }
+    found
+}
+
+/// At each direct call of `ir`, and at each jump of `tail_jumps` (by jump
+/// address, the start of the function it enters), by the instruction's
+/// address: the callee and the XMM argument registers of `abi` that hold
+/// the function's entry value on every path to it, nothing having written
+/// them since the entry and no call that may having come between; and those
+/// that hold that or a value the function wrote, on every path.
+pub(crate) fn entry_held_at_calls(
+    ir: &FunctionIr,
+    abi: Abi,
+    tail_jumps: &BTreeMap<u64, u64>,
+) -> BTreeMap<u64, (u64, u8, u8)> {
+    let all: u8 = ((1u16 << abi.arguments()) - 1) as u8;
+    let index: BTreeMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    let mut held_in: Vec<Option<(u8, u8)>> = vec![None; ir.blocks.len()];
+    if let Some(first) = held_in.first_mut() {
+        *first = Some((all, all));
+    }
+    let mut found = BTreeMap::new();
+    let mut settled = false;
+    for _ in 0..=MAX_PASSES {
+        let report = settled;
+        let mut changed = false;
+        for (position, block) in ir.blocks.iter().enumerate() {
+            let Some((mut held, mut known)) = held_in[position] else {
+                continue;
+            };
+            for instruction in &block.instructions {
                 if report
-                    && held != 0
+                    && known != 0
                     && let Some(&target) = tail_jumps.get(&instruction.address)
                 {
-                    found.insert(instruction.address, (target, held));
+                    found.insert(instruction.address, (target, held, known));
                 }
                 match step(instruction, ir.schema_version, &Sites::NONE) {
-                    Step::Plain { writes, .. } => held &= !(writes as u8),
-                    Step::Call { .. } => {
+                    Step::Plain { writes, .. } => {
+                        held &= !(writes as u8);
+                        known |= writes as u8 & all;
+                    }
+                    Step::Call { kept, .. } => {
                         let target = instruction.effects.iter().find_map(|effect| match effect {
                             Effect::Call {
                                 target: ControlTarget::Direct { address },
@@ -618,14 +766,15 @@ pub(crate) fn entry_held_at_calls(
                             _ => None,
                         });
                         if report
-                            && held != 0
+                            && known != 0
                             && let Some(target) = target
                         {
-                            found.insert(instruction.address, (target, held));
+                            found.insert(instruction.address, (target, held, known));
                         }
-                        held = 0;
+                        held &= kept as u8;
+                        known &= kept as u8;
                     }
-                    Step::Unknown => held = 0,
+                    Step::Unknown => (held, known) = (0, 0),
                 }
             }
             for next in block
@@ -633,7 +782,8 @@ pub(crate) fn entry_held_at_calls(
                 .iter()
                 .filter_map(|start| index.get(start).copied())
             {
-                let merged = Some(held_in[next].map_or(held, |known| known & held));
+                let merged =
+                    Some(held_in[next].map_or((held, known), |(a, b)| (a & held, b & known)));
                 if merged != held_in[next] {
                     held_in[next] = merged;
                     changed = true;
@@ -2195,12 +2345,13 @@ pub(crate) fn hidden(ir: &FunctionIr, rendered: &Sites, abi: Abi) -> Vec<Hidden>
 
     // Forward: for XMM0 to XMM3, the instruction that left a value the
     // text does not show, at the start of each block.
-    // With the instruction: whether another has read the register since.
-    type Held = [Option<(u64, bool)>; MAX_ARGUMENTS];
+    // With the instruction: whether another has read the register since,
+    // and whether a call that leaves the register alone lies between.
+    type Held = [Option<(u64, bool, bool)>; MAX_ARGUMENTS];
     let arguments = |held: &Held, site: u64| {
         let held = *held;
         (0..arguments_of).filter_map(move |register| {
-            held[register].map(|(definition, read)| Hidden {
+            held[register].map(|(definition, read, _)| Hidden {
                 kind: IssueKind::FloatCallArgumentNotRendered,
                 definition,
                 site,
@@ -2213,7 +2364,9 @@ pub(crate) fn hidden(ir: &FunctionIr, rendered: &Sites, abi: Abi) -> Vec<Hidden>
         let mut changed = false;
         for (slot, value) in into.iter_mut().zip(from) {
             let merged = match (*slot, *value) {
-                (Some((a, read_a)), Some((b, read_b))) => Some((a.min(b), read_a || read_b)),
+                (Some((a, read_a, past_a)), Some((b, read_b, past_b))) => {
+                    Some((a.min(b), read_a || read_b, past_a && past_b))
+                }
                 (a, b) => a.or(b),
             };
             changed |= merged != *slot;
@@ -2243,34 +2396,48 @@ pub(crate) fn hidden(ir: &FunctionIr, rendered: &Sites, abi: Abi) -> Vec<Hidden>
                     Step::Plain { reads, writes, .. } => {
                         for (register, slot) in hidden.iter_mut().enumerate().take(arguments_of) {
                             if reads & (1 << register) != 0
-                                && let Some((_, read)) = slot
+                                && let Some((_, read, _)) = slot
                             {
                                 *read = true;
                             }
                             if writes & (1 << register) != 0 {
-                                *slot = (after[position] & (1 << register) == 0)
-                                    .then_some((instruction.address, false));
+                                *slot = (after[position] & (1 << register) == 0).then_some((
+                                    instruction.address,
+                                    false,
+                                    false,
+                                ));
                             }
                         }
                     }
-                    Step::Call { .. } => {
+                    Step::Call { kept, .. } => {
                         if report {
                             issues.extend(arguments(&hidden, instruction.address));
                         }
-                        hidden = [None; MAX_ARGUMENTS];
+                        // A value the callee leaves in place was there for
+                        // it: at a later call it is an argument again or a
+                        // leftover, as one an instruction read.
+                        for (register, slot) in hidden.iter_mut().enumerate() {
+                            *slot = slot
+                                .filter(|_| kept & (1 << register) != 0)
+                                .map(|(definition, ..)| (definition, true, true));
+                        }
                     }
                     Step::Unknown => hidden = [None; MAX_ARGUMENTS],
                 }
             }
             if report && let Some(last) = ir.blocks[block].instructions.last() {
                 match exits[block] {
-                    Exit::Return => issues.extend(hidden[0].map(|(definition, read)| Hidden {
-                        kind: IssueKind::FloatReturnNotRendered,
-                        definition,
-                        site: last.address,
-                        register: 0,
-                        read,
-                    })),
+                    // What a call was given is no result for lying in XMM0
+                    // still: `returns_across_kept_calls` says where it is.
+                    Exit::Return => issues.extend(hidden[0].filter(|&(.., past)| !past).map(
+                        |(definition, read, _)| Hidden {
+                            kind: IssueKind::FloatReturnNotRendered,
+                            definition,
+                            site: last.address,
+                            register: 0,
+                            read,
+                        },
+                    )),
                     Exit::Leave => issues.extend(arguments(&hidden, last.address)),
                     Exit::Other => {}
                 }

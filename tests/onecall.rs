@@ -924,12 +924,11 @@ fn a_direct_callee_decides_a_position_both_its_registers_claim() {
         // `return` alike.
         assert!(text.contains(call.trim_start()), "{caller}: {text}");
     }
+    // Through a pointer: RDX is also what R8 is made from, XMM1 is loaded
+    // for the call alone. What the third position holds stays open.
     let (status, text) = answer("0x140001110");
     assert_eq!(status, "partial", "{text}");
-    assert!(
-        text.contains("floating-point call argument is not rendered"),
-        "{text}"
-    );
+    assert!(text.contains("(2, /*float*/ rcx->field_20, v1)"), "{text}");
 }
 
 /// `tests/fixtures/float_call_results` (see its README): a floating-point
@@ -1019,13 +1018,12 @@ fn a_call_s_floating_point_result_is_handed_to_a_callee_that_reads_it() {
     );
     assert!(!text.contains("xmm1"), "{text}");
     // chain_join: get_one's result on one path, a load on the other.
-    // sum_pair also reads XMM1 (the entry value on both paths, get_one
-    // keeps it), which the call does not show: partial.
+    // sum_pair also reads XMM1: the entry value on both paths, get_one
+    // leaves it alone.
     let (status, text) = answer(&elf, "0x13a0");
-    assert_eq!(status, "partial", "{text}");
-    assert!(text.contains("(?, /*float*/ v1);\n"), "{text}");
+    assert_eq!(status, "complete", "{text}");
     assert!(
-        text.contains("floating-point call argument is not rendered (at 0x13b4)"),
+        text.contains("(?, /*float*/ v1, /*xmm1*/ xmm1);\n"),
         "{text}"
     );
 }
@@ -1093,7 +1091,7 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         "0x140001130",
         "complete",
         &[
-            "    double v1 = sub_1400010c0(/*xmm0*/ xmm0, rdx, r8);\n",
+            "    double v1 = sub_1400010c0(/*xmm0*/ xmm0);\n",
             "    return v1 + 1.0 /* 0x140002000 */;\n",
         ],
         &["__result_xmm0()"],
@@ -1316,13 +1314,13 @@ fn a_callee_s_whole_code_decides_what_its_result_registers_hold() {
         &["    sub_16d0(rdi);\n    double v1 = sub_1600(?, /*xmm0*/ xmm0);\n"],
         &[],
     );
-    // XMM2 kept across get and read by comb3: partial; comb2 reads only
-    // XMM0 and XMM1.
+    // XMM2 kept across get, which leaves it alone, and read by comb3;
+    // comb2 reads only XMM0 and XMM1.
     expect(
         &more,
         "k_three",
-        "partial",
-        &["// partial: floating-point call argument is not rendered (at 0x1739)\n"],
+        "complete",
+        &["    double v2 = sub_1710(?, /*xmm0*/ v1, /*xmm1*/ xmm1, /*xmm2*/ xmm2);\n"],
         &[],
     );
     expect(
@@ -1611,7 +1609,8 @@ fn calls_hand_on_results_through_chains_tail_calls_and_return_thunks() {
         "complete",
         &[
             "// return type: unknown (RAX from sub_1b90(), or XMM0 from sub_1c10())\n/*?*/ uint64_t sub_1c20(",
-            "    return /*?*/ sub_1b90(v1);\n",
+            // The value `edi` had, kept in R8 over w1, which writes RDI only.
+            "    return /*?*/ sub_1b90(v1, ",
         ],
         &["// partial"],
     );
@@ -1632,16 +1631,18 @@ fn calls_hand_on_results_through_chains_tail_calls_and_return_thunks() {
         &["    return sub_1d40(rdi * 2, /*xmm0*/ xmm0); /* tail call */\n"],
         &[],
     );
-    for (function, at) in [
-        ("t_after_keeper", "0x2037"),
-        ("k_drap", "0x206f"),
-        ("k_vla", "0x208f"),
+    // Neither `plain` nor `drap` nor `vla` has an instruction on an XMM
+    // register, nor a call.
+    for (function, callee) in [
+        ("t_after_keeper", "sub_1d60"),
+        ("k_drap", "sub_1da0"),
+        ("k_vla", "sub_1e70"),
     ] {
         expect(
             function,
-            "partial",
+            "complete",
             &[&format!(
-                "// partial: floating-point call argument is not rendered (at {at})\n"
+                "    return sub_1d40((uint32_t){callee}(rdi), /*xmm0*/ xmm0); /* tail call */\n"
             )],
             &[],
         );
@@ -3028,14 +3029,7 @@ fn return_types_the_code_leaves_open_are_not_proven() {
                 ("r_zero", "proven", ""),
             ],
         ),
-        (
-            "hidden_elf.so",
-            &[(
-                "make",
-                "unknown",
-                "RAX holds a value the text does not show",
-            )],
-        ),
+        ("hidden_elf.so", &[("make", "proven", "")]),
         // A path that runs on with RDX as a call left it shows no value,
         // but RAX is written for the return and both callers read it.
         (
