@@ -6119,7 +6119,8 @@ struct Order {
     /// The last statement of the block returns, and nothing in it goes on
     /// after it or after a loop around it.
     leaves: Vec<bool>,
-    /// A jump may go anywhere.
+    /// A jump may go anywhere, also an exception and what goes on after it
+    /// is caught.
     jumps: bool,
 }
 
@@ -6129,9 +6130,13 @@ impl Order {
             blocks: Vec::new(),
             loops: Vec::new(),
             leaves: Vec::new(),
-            jumps: codes
-                .iter()
-                .any(|code| code.as_deref().is_none_or(|code| code.contains("goto "))),
+            jumps: codes.iter().any(|code| {
+                code.as_deref().is_none_or(|code| {
+                    ["goto ", "catch (", "__except", "__continue_in"]
+                        .iter()
+                        .any(|jump| code.contains(jump))
+                })
+            }),
         };
         let mut open = Vec::new();
         for (index, code) in codes.iter().enumerate() {
@@ -6845,7 +6850,12 @@ impl Context<'_> {
                 covered.push(access.place().map(str::to_owned));
             }
         }
-        for (line, accesses) in texts.iter().zip(accesses) {
+        // What another write leaves in one matters to a read alone.
+        let read = accesses
+            .iter()
+            .flatten()
+            .any(|access| access.standing != Standing::Stored);
+        for (line, accesses) in texts.iter().zip(accesses).filter(|_| read) {
             for place in self.covered_bools(line, accesses, &calls, &origins) {
                 if !covered.contains(&place) {
                     covered.push(place);
@@ -6921,6 +6931,34 @@ impl Context<'_> {
         raw: &[Option<String>],
     ) -> bool {
         let codes = &origins.codes;
+        // An address in the frame that names no variable (`f(rsp + 8)`).
+        let frame = codes.iter().flatten().any(|code| {
+            code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|word| word == self.stack_pointer)
+        });
+        let reads = |index: usize, access: &BoolAccess| {
+            access.memory
+                && !access.written()
+                && !access.may_be(raw)
+                // One of the frame whose address nothing is given.
+                && (frame
+                    || !is_identifier(&access.member)
+                    || self.is_global_name(lines, index, access)
+                    || origins.address_taken(
+                        &codes[index].as_deref().unwrap_or("")[access.start..access.end],
+                    ))
+        };
+        // The routines after the function's own body (a landing pad, what
+        // goes on after an exception) are only entered from a call.
+        let body = lines
+            .iter()
+            .position(|line| line.text.trim_end() == "}")
+            .unwrap_or(lines.len());
+        if (accesses.iter().enumerate().skip(body))
+            .any(|(index, accesses)| accesses.iter().any(|access| reads(index, access)))
+        {
+            return true;
+        }
         // Where the calls of each line end.
         let calls: Vec<(usize, usize)> = lines
             .iter()
@@ -6947,24 +6985,13 @@ impl Context<'_> {
             return false;
         }
         let order = Order::new(codes);
-        // An address in the frame that names no variable (`f(rsp + 8)`).
-        let frame = codes.iter().flatten().any(|code| {
-            code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .any(|word| word == self.stack_pointer)
-        });
         accesses.iter().enumerate().any(|(index, accesses)| {
             accesses.iter().any(|access| {
-                access.memory
-                    && !access.written()
-                    && !access.may_be(raw)
-                    // One of the frame whose address nothing is given.
-                    && !(!frame
-                        && is_identifier(&access.member)
-                        && !self.is_global_name(lines, index, access)
-                        && !origins.address_taken(&codes[index].as_deref().unwrap_or("")[access.start..access.end]))
+                reads(index, access)
                     && calls.iter().any(|&(line, close)| {
                         line == index && close < access.start
-                            || (line != index || order.in_loop(index, index)
+                            || (line != index
+                                || order.in_loop(index, index)
                                 || looped(codes[index].as_deref().unwrap_or("").trim()))
                                 && order.reaches(codes, line, index)
                     })
@@ -7267,6 +7294,19 @@ impl Context<'_> {
                             None,
                         ));
                     }
+                    continue;
+                }
+                // The calls of a landing pad's routine carry no token; what
+                // the processor does begins with `_`.
+                if !name.starts_with('_') {
+                    out.extend(self.covered_by_callee(
+                        line,
+                        code,
+                        &arguments.unwrap_or_default(),
+                        None,
+                        false,
+                        origins,
+                    ));
                 }
                 continue;
             }
@@ -12062,6 +12102,15 @@ mod tests {
 
     /// [`rec_texts`], with the edits of the header.
     fn rec_applied(prototypes: &[(&str, &str)], texts: &[&str]) -> Applied {
+        let lines: Vec<SourceLine> = texts
+            .iter()
+            .map(|text| crate::types::flow::tests::stored(text, None))
+            .collect();
+        rec_applied_to(prototypes, &lines)
+    }
+
+    /// [`rec_applied`] of stored lines.
+    fn rec_applied_to(prototypes: &[(&str, &str)], lines: &[SourceLine]) -> Applied {
         let abi = Abi::SYSV_X86_64;
         let parsed = c::parse(
             "struct rec { char *cur; char *end; unsigned char *up; unsigned long ul; double d; \
@@ -12118,18 +12167,14 @@ mod tests {
             store::CONFIG_KEY,
             entry(store::config_value(&abi, Platform::Posix, "elf", "x86_64")),
         );
-        let lines: Vec<SourceLine> = texts
-            .iter()
-            .map(|text| crate::types::flow::tests::stored(text, None))
-            .collect();
         apply(
             &set,
             &"a".repeat(64),
             0x1000,
             &"b".repeat(64),
-            &lines,
+            lines,
             &[],
-            &lines,
+            lines,
             None,
             None,
         )
@@ -12973,6 +13018,77 @@ mod tests {
             assert!(!shown.join("\n").contains("&s->flag"), "{shown:?}");
             assert_eq!(says, expected, "{lines:?}");
         }
+    }
+
+    /// g++: `try { return f(s); } catch (...) { put(&s->flag); return
+    /// *(uint8_t *)&s->flag == 1; }`. The routine of a landing pad is
+    /// entered from the call that threw, also where the text returns what
+    /// that call gives, and no token names what the routine calls.
+    #[test]
+    fn a_landing_pad_reads_a_bool_after_the_call_that_threw() {
+        const READ: &str = "    v1 = *(uint8_t*)(rdi + 0x30);";
+        let shown = |pad: &[&str]| {
+            let mut texts = vec!["uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {"];
+            texts.push("    uint64_t v1;");
+            texts.push("    try { // catch-all region 1");
+            texts.push("        return sub_2600(2);");
+            texts.push("    } catch (...) {");
+            texts.push("        __continue_in(landing_pad_1040); // rdx = 1");
+            texts.push("    }");
+            texts.push("}");
+            texts.push("// landing pad 0x1040 (catch or filter, catch-all region 1): a routine");
+            texts.push("void landing_pad_1040() {");
+            texts.extend(pad);
+            texts.push("    __continue_in_body(0x1020); // rax = v1");
+            texts.push("}");
+            let lines: Vec<SourceLine> = texts
+                .iter()
+                .enumerate()
+                .map(|(index, text)| {
+                    let mut line = crate::types::flow::tests::stored(text, None);
+                    if index > 7 {
+                        line.tokens.retain(|token| {
+                            !matches!(token.kind, TokenKind::Function | TokenKind::Import)
+                        });
+                    }
+                    line
+                })
+                .collect();
+            let applied = rec_applied_to(
+                &[
+                    ("0x1000", "int own(struct rec *s, struct rec *n)"),
+                    ("0x2600", "int note(int k)"),
+                ],
+                &lines,
+            );
+            let says = applied
+                .edits
+                .iter()
+                .flatten()
+                .any(|edit| edit.text.contains(BOOL_KEPT));
+            (edited(&texts, &applied).join("\n"), says)
+        };
+        let (text, says) = shown(&[READ]);
+        assert!(text.contains("v1 = s->flag;"), "{text}");
+        assert!(says, "{text}");
+        let (text, says) = shown(&["    set(rdi, 2);", READ]);
+        assert!(text.contains("v1 = s->flag;"), "{text}");
+        assert!(says, "{text}");
+        // The address of the byte, handed over as something not known.
+        let (text, _) = shown(&["    put(rdi + 0x30, 2);", READ]);
+        assert!(text.contains("v1 = *(uint8_t*)&s->flag;"), "{text}");
+        let (_, says) = shown(&["    v1 = 3;"]);
+        assert!(!says);
+        // Back in the body, after what the text says returns.
+        let (_, says) = bool_after(&[
+            "    try { // catch-all region 1",
+            "        return sub_2600(2);",
+            "    } catch (...) {",
+            "        __continue_in(landing_pad_1040); // rdx = 1",
+            "    }",
+            READ,
+        ]);
+        assert!(says);
     }
 
     /// To a compiler a `_Bool` it loads is 0 or 1: code that asks whether it
