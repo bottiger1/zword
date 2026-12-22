@@ -866,3 +866,16 @@ for e in 1 2 3 4 5 6; do
   strip -o indirect_static_${e}_s.elf indirect_static_$e.elf
 done
 rm /tmp/indirect.o
+# indirect_deep.c: the same through data several pointers away: a shared
+# object, a static PIE and a static program. _x: without the symbols of
+# local functions.
+for e in 1 2 3 4 5 6; do
+  gcc $FN -DEDIT=$e -fPIC -shared -Wl,-Bsymbolic -o indirect_deep_so_$e.elf indirect_deep.c
+  gcc $FN -DEDIT=$e -DEXE -fPIE -static-pie -o indirect_deep_static_pie_$e.elf indirect_deep.c
+  gcc $FN -DEDIT=$e -DEXE -fno-pie -static -o indirect_deep_static_$e.elf indirect_deep.c
+done
+for m in so static_pie static; do
+  for e in 1 3; do
+    strip -x -o indirect_deep_${m}_${e}_x.elf indirect_deep_${m}_$e.elf
+  done
+done

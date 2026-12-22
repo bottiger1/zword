@@ -74,6 +74,16 @@ const MAX_VTABLE_SLOTS: usize = 4096;
 const MAX_BASE_CLASSES: u32 = 4096;
 /// Pieces of code outside every function decoded (see [`Piece`]).
 const MAX_PIECES: usize = 1_000_000;
+/// The view of an address inside an object of known extent that a pointer in
+/// data names (a virtual table's functions, the middle of a table read by
+/// signed index): the whole object and the offset into it, as code may read
+/// either side of the address. A reference in code has no such place.
+const INSIDE: u16 = u16::MAX;
+/// The most bytes and the most places read of the data that only data
+/// points to (see [`FeaturesHeader::places_cut`]).
+const MAX_POINTED_BYTES: u64 = 256 << 20;
+const MAX_POINTED_PLACES: usize = 2_000_000;
+
 /// Entries of a jump table read (eight bytes each fit one mapped read).
 const MAX_TABLE_ENTRIES: usize = 512;
 /// A jump table entry that lands at the start of another function (see
@@ -2316,10 +2326,13 @@ pub(crate) struct FeaturesHeader {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub irelative: Vec<(u64, u64)>,
     /// The indirect functions an x86-64 ELF image's symbols name, by their
-    /// resolver's address, and whether they are all it has (see
-    /// `Image::elf_indirect_functions`).
-    #[serde(default, skip_serializing_if = "no_indirect_functions")]
-    pub indirect_functions: (Vec<(u64, String)>, bool),
+    /// resolver's address (see `Image::elf_indirect_functions`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub indirect_functions: Vec<(u64, String)>,
+    /// Not all the data that only data points to was read: an address data
+    /// holds may have no place here though it has one in the image.
+    #[serde(default)]
+    pub places_cut: bool,
     /// The sections of an x86-64 ELF image that hold its PLT stubs (see
     /// `Image::elf_stub_ranges`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2337,11 +2350,6 @@ pub(crate) struct FeaturesHeader {
     /// account for (see `Image::elf_loader_executable_bytes`).
     #[serde(default)]
     pub loader_executable_bytes: u64,
-}
-
-/// Whether [`FeaturesHeader::indirect_functions`] says nothing.
-fn no_indirect_functions(functions: &(Vec<(u64, String)>, bool)) -> bool {
-    functions.0.is_empty() && !functions.1
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2515,6 +2523,13 @@ impl Features {
             })
             .ok()
             .map(|at| &self.places[at])
+    }
+
+    /// The place a pointer in data to `address` names: the object it points
+    /// into, where there is one (see [`INSIDE`]), or any place there.
+    pub fn place_pointed(&self, address: u64) -> Option<&Place> {
+        self.place_at(address, (0, INSIDE))
+            .or_else(|| self.place_any(address))
     }
 
     /// Any place at `address`: the one every reference that takes the
@@ -3125,7 +3140,7 @@ fn build_within(
     let unproven_texts = whole_texts(image, &decoder.layout, index, &mut targets);
     let strings = string_rows(&targets, false);
     coverage.strings = strings.len() / STRING_BYTES;
-    let (places, pointers, vtables, vtable_slots, table_landings) = place_rows(
+    let (places, pointers, vtables, vtable_slots, table_landings, places_cut) = place_rows(
         image,
         index,
         &mut decoder,
@@ -3164,6 +3179,7 @@ fn build_within(
         irelative: indirect_slots(image),
         indirect_functions: image.elf_indirect_functions(MAX_RELATIVE_RELOCATIONS),
         stub_ranges: image.elf_stub_ranges(),
+        places_cut,
         needed: image.elf_needed_libraries().unwrap_or_default(),
         headerless_code: headerless_code(image),
         loader_executable_bytes: image.elf_loader_executable_bytes(),
@@ -3880,8 +3896,9 @@ fn locator_end(image: &Image, base: u64, target: u64) -> Option<u64> {
 }
 
 /// The sections [`place_rows`] gives: places, their pointers, virtual
-/// tables, their slots and table landings.
-type PlaceSections = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+/// tables, their slots and table landings; and whether data that only data
+/// points to was left out.
+type PlaceSections = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, bool);
 
 /// The place table and its pointers: every data target of a function
 /// that is not a string, with what it holds.
@@ -3992,6 +4009,16 @@ fn place_rows(
             .take_while(|object| object.0 == address)
             .map(|object| object.1)
             .max()
+    };
+    // The object of known extent `address` lies inside, past its start.
+    let object_around = |address: u64| {
+        let at = objects.partition_point(|object| object.0 < address);
+        objects[..at]
+            .iter()
+            .rev()
+            .take(8)
+            .find(|object| address < object.1)
+            .map(|object| (object.0, object.1))
     };
     // The end of the section holding `address`; with no section headers,
     // the end of the read-only range. An address outside every section
@@ -4671,6 +4698,8 @@ fn place_rows(
     let mut stored: HashMap<u64, Range<usize>> = HashMap::new();
     // What the pointers stored in places point to.
     let mut pointees: Vec<u64> = Vec::new();
+    // The bytes read of places only data points to.
+    let bytes_read = std::cell::Cell::new(0u64);
     // One place: its bytes up to the next place, or the access width,
     // with each pointer left out and recorded. An address taken or indexed
     // at the start of an object of known extent: that whole object, past
@@ -4814,9 +4843,16 @@ fn place_rows(
                 // A table a proven switch reads ends where its range check
                 // says; otherwise a data symbol's size, taken as the object's
                 // extent on the stated assumption (see `Place::sized`).
+                let around = (view == INSIDE).then(|| object_around(target)).flatten();
+                let origin = around.map_or(target, |object| object.0);
                 let object = (width == 0)
-                    .then(|| proven.or_else(|| object_end(target)))
-                    .flatten();
+                    .then(|| around.map(|object| object.1))
+                    .flatten()
+                    .or_else(|| {
+                        (width == 0)
+                            .then(|| proven.or_else(|| object_end(target)))
+                            .flatten()
+                    });
                 let next = object.unwrap_or_else(|| {
                     starts
                         .get(starts.partition_point(|start| *start <= target))
@@ -4844,7 +4880,10 @@ fn place_rows(
                 };
                 whole = whole_end == Some(end);
                 sized = whole && by_symbol;
-                let mut bytes = mapped_bytes(image, target, end);
+                let mut bytes = mapped_bytes(image, origin, end);
+                if pointed {
+                    bytes_read.set(bytes_read.get() + bytes.len() as u64);
+                }
                 // A writable place holds what the loader puts there: the
                 // file's bytes, then zeros up to its extent. The zeros that end
                 // it are left out, so zeros the file holds and zeros the loader
@@ -4855,8 +4894,8 @@ fn place_rows(
                 // `open`, which the two builds' keys check apart.
                 let mut length = bytes.len() as u64;
                 if writable {
-                    let extent = end.saturating_sub(target);
-                    let held = initial_bytes_end(target, &bytes, |slot, word| {
+                    let extent = end.saturating_sub(origin);
+                    let held = initial_bytes_end(origin, &bytes, |slot, word| {
                         named.contains_key(&slot) || pointer_at(slot, word).is_some()
                     });
                     bytes.truncate(held);
@@ -4869,9 +4908,13 @@ fn place_rows(
                 }
                 hash.u64(length);
                 run_end = Some(end);
+                if origin != target {
+                    hash.byte(b'+');
+                    hash.u64(target - origin);
+                }
                 let mut at = 0;
                 while at < bytes.len() {
-                    let slot = target + at as u64;
+                    let slot = origin + at as u64;
                     if slot.is_multiple_of(8)
                         && at + 8 <= bytes.len()
                         && let Some(symbol) = named.get(&slot)
@@ -4948,15 +4991,27 @@ fn place_rows(
         rows.push((*key, place(*key, false, &mut pointees)));
     }
     // The data those places point to, so a pointer compares by what it
-    // points to: one level deep, as the keys read them.
-    pointees.sort_unstable();
-    pointees.dedup();
-    for pointee in std::mem::take(&mut pointees) {
-        // As every reader shares it: no function's switch bounds what is
-        // read through a pointer.
-        let key = (pointee, 0, 0);
-        if is_place(pointee) && targets.binary_search(&key).is_err() {
-            rows.push((key, place(key, true, &mut Vec::new())));
+    // points to, and that by what it points to, to the end.
+    let mut pointed = std::collections::HashSet::new();
+    let mut cut = false;
+    while !pointees.is_empty() && !cut {
+        pointees.sort_unstable();
+        pointees.dedup();
+        for pointee in std::mem::take(&mut pointees) {
+            // As every reader shares it: no function's switch bounds what is
+            // read through a pointer.
+            let inside = is_place(pointee)
+                && object_end(pointee).is_none()
+                && object_around(pointee).is_some();
+            let key = (pointee, 0, if inside { INSIDE } else { 0 });
+            if pointed.len() >= MAX_POINTED_PLACES || bytes_read.get() > MAX_POINTED_BYTES {
+                cut = true;
+                break;
+            }
+            if is_place(pointee) && targets.binary_search(&key).is_err() && pointed.insert(pointee)
+            {
+                rows.push((key, place(key, true, &mut pointees)));
+            }
         }
     }
     rows.sort_unstable_by_key(|row| row.0);
@@ -5001,7 +5056,7 @@ fn place_rows(
         .flat_map(|(function, target)| [function.to_le_bytes(), target.to_le_bytes()])
         .flatten()
         .collect();
-    (places, pointers, vtables, slots, landings)
+    (places, pointers, vtables, slots, landings, cut)
 }
 
 /// Itanium virtual tables among the data the functions refer to: the word
@@ -5414,8 +5469,9 @@ mod tests {
             defined_slots: Vec::new(),
             called_slots: Vec::new(),
             irelative: Vec::new(),
-            indirect_functions: (Vec::new(), false),
+            indirect_functions: Vec::new(),
             stub_ranges: Vec::new(),
+            places_cut: false,
             needed: Vec::new(),
             headerless_code: Vec::new(),
             loader_executable_bytes: 0,
@@ -5656,8 +5712,9 @@ mod tests {
             defined_slots: Vec::new(),
             called_slots: Vec::new(),
             irelative: Vec::new(),
-            indirect_functions: (Vec::new(), false),
+            indirect_functions: Vec::new(),
             stub_ranges: Vec::new(),
+            places_cut: false,
             needed: Vec::new(),
             headerless_code: Vec::new(),
             loader_executable_bytes: 0,

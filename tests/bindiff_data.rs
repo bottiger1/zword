@@ -6258,3 +6258,116 @@ fn a_call_of_an_indirect_function_is_not_shown_as_a_call_of_its_resolver() {
         "{answer}"
     );
 }
+
+/// The class of each function of two builds of `indirect_deep.c`, by its
+/// name in the build with all symbols.
+fn deep_classes(mode: &str, pair: (u32, u32), suffix: &str) -> HashMap<String, &'static str> {
+    let scratch = Scratch::new(&format!(
+        "bindiff-data-indirect-deep-{mode}{suffix}-{}-{}",
+        pair.0, pair.1
+    ));
+    let store = scratch.0.join("store");
+    let path =
+        |edit: u32, suffix: &str| fixture(&format!("indirect_deep_{mode}_{edit}{suffix}.elf"));
+    let names = symbols(&path(pair.0, ""));
+    let (old, new) = (path(pair.0, suffix), path(pair.1, suffix));
+    let mut classes = HashMap::new();
+    for view in ["identical", "same_code", "changed"] {
+        for (name, _) in rows(&store, &old, &new, view, &[], &names) {
+            classes.insert(name, view);
+        }
+    }
+    classes
+}
+
+const DEEP_MODES: [&str; 3] = ["so", "static_pie", "static"];
+
+#[test]
+fn a_function_changed_several_pointers_away_changes_its_readers() {
+    // The readers reach G through two or three objects, or through two that
+    // lead back to each other. Every edit gives them another function: the
+    // resolver, an ordinary function, and one ordinary function in place of
+    // another.
+    for mode in DEEP_MODES {
+        for pair in [(1, 2), (2, 1), (1, 4), (4, 1), (2, 4), (4, 5), (5, 4)] {
+            let classes = deep_classes(mode, pair, "");
+            for name in ["d_dev", "d_bus", "d_held", "d_ring"] {
+                assert_eq!(
+                    classes.get(name),
+                    Some(&"changed"),
+                    "{mode} {pair:?} {name}: {classes:?}"
+                );
+            }
+            // Its argument leads there, not its own code.
+            assert_eq!(classes.get("use_dev"), Some(&"identical"), "{classes:?}");
+            // The number before the one my_mid points to, which d_mid(-2)
+            // reads, is another in build 5.
+            let expected = if pair.0 == 5 || pair.1 == 5 {
+                "changed"
+            } else {
+                "identical"
+            };
+            assert_eq!(
+                classes.get("d_mid"),
+                Some(&expected),
+                "{mode} {pair:?}: {classes:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn readers_of_unchanged_data_several_pointers_away_stay_identical() {
+    // Build 6 changes d_other alone.
+    for mode in DEEP_MODES {
+        for edit in [1, 6] {
+            let classes = deep_classes(mode, (1, edit), "");
+            for name in [
+                "k_call", "k_two", "d_call", "d_dev", "d_bus", "d_held", "d_ring", "d_mid",
+            ] {
+                assert_eq!(
+                    classes.get(name),
+                    Some(&"identical"),
+                    "{mode} {edit} {name}: {classes:?}"
+                );
+            }
+        }
+        let classes = deep_classes(mode, (1, 6), "");
+        assert_eq!(classes.get("d_other"), Some(&"changed"), "{classes:?}");
+    }
+}
+
+#[test]
+fn another_run_of_one_resolver_may_return_another_function() {
+    // Build 3 uses n_two in place of n_get. n_pick resolves both and
+    // returns its two implementations in turn, so the slots two calls go
+    // through hold different functions. n_two is a local symbol: without
+    // those (_x) the table names n_get alone, and does not say it is the
+    // only one.
+    for mode in DEEP_MODES {
+        for suffix in ["", "_x"] {
+            let classes = deep_classes(mode, (1, 3), suffix);
+            assert_eq!(
+                classes.get("d_call"),
+                Some(&"same_code"),
+                "{mode}{suffix}: {classes:?}"
+            );
+            for name in ["d_dev", "d_bus", "d_held", "d_ring"] {
+                let class = classes.get(name).copied();
+                // In a static PIE a pointer is a slot of its own. The edit
+                // moves none, and the same run of n_pick fills it: it holds
+                // the same implementation, which the symbols of the objects
+                // on the way to it prove. Elsewhere it names n_get, or the
+                // stub of one of the two.
+                let expected: &[Option<&str>] = match (mode, suffix) {
+                    ("static_pie", "") => &[Some("identical")],
+                    _ => &[Some("same_code"), Some("changed")],
+                };
+                assert!(
+                    expected.contains(&class),
+                    "{mode}{suffix} {name}: {classes:?}"
+                );
+            }
+        }
+    }
+}

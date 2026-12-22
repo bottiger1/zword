@@ -273,6 +273,9 @@ pub(crate) struct Resolver<'a> {
     /// Per slot of `irelative` that no relocation binds by a symbol's name:
     /// which run of its resolver fills it (see [`Self::same_run`]).
     runs: HashMap<u64, ResolverRun>,
+    /// The addresses of the places whose pointers lead to indirect
+    /// functions, through data to the end.
+    leads_to_indirect: HashSet<u64>,
     /// The names symbols give indirect functions of this build, at their
     /// resolvers' addresses, that the other build gives none (see
     /// [`Self::function_name`]).
@@ -290,48 +293,33 @@ pub(crate) struct Resolver<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ResolverRun {
     /// How many runs of the resolver come before it, and how many there
-    /// are, for the slots no relocation binds by name.
+    /// are.
     before: u32,
     runs: u32,
-    /// The image's symbols are all there, and say that this resolver is
-    /// one indirect function's: each of its slots holds that function.
-    one_function: bool,
 }
 
 /// See [`Resolver::runs`].
 fn resolver_runs(features: &Features) -> HashMap<u64, ResolverRun> {
     let header = &features.header;
     let named: HashSet<u64> = header.defined_slots.iter().map(|slot| slot.0).collect();
-    let rows = || {
-        header
-            .irelative
-            .iter()
-            .filter(|(slot, _)| !named.contains(slot))
-    };
     let mut counts: HashMap<u64, u32> = HashMap::new();
-    let before: Vec<u32> = rows()
+    let before: Vec<u32> = header
+        .irelative
+        .iter()
         .map(|(_, resolver)| {
             let count = counts.entry(*resolver).or_default();
             *count += 1;
             *count - 1
         })
         .collect();
-    let (functions, every) = &header.indirect_functions;
-    let names = |resolver: u64| functions.iter().filter(|row| row.0 == resolver).count();
-    let one: HashSet<u64> = counts
-        .keys()
-        .copied()
-        .filter(|resolver| *every && names(*resolver) == 1)
-        .collect();
-    rows()
+    header
+        .irelative
+        .iter()
         .zip(before)
+        .filter(|((slot, _), _)| !named.contains(slot))
         .map(|((slot, resolver), before)| {
-            let run = ResolverRun {
-                before,
-                runs: counts[resolver],
-                one_function: one.contains(resolver),
-            };
-            (*slot, run)
+            let runs = counts[resolver];
+            (*slot, ResolverRun { before, runs })
         })
         .collect()
 }
@@ -635,14 +623,12 @@ impl<'a> Resolver<'a> {
         let other_indirect: HashSet<&str> = other
             .header
             .indirect_functions
-            .0
             .iter()
             .map(|(_, name)| name.as_str())
             .collect();
         let indirect_names: HashSet<(u64, &str)> = features
             .header
             .indirect_functions
-            .0
             .iter()
             .map(|(address, name)| (*address, name.as_str()))
             .filter(|(_, name)| !other_indirect.contains(name))
@@ -677,7 +663,7 @@ impl<'a> Resolver<'a> {
         let mut shared_data_names = HashSet::new();
         shared_names(&data_names, &mut shared_data_names);
         shared_names(&data_name_rows(other, other_index), &mut shared_data_names);
-        Self {
+        let mut resolver = Self {
             features,
             index,
             imports_at,
@@ -692,10 +678,38 @@ impl<'a> Resolver<'a> {
             data_names,
             irelative,
             runs: resolver_runs(features),
+            leads_to_indirect: HashSet::new(),
             indirect_names,
             other_names,
             shared_data_names,
+        };
+        resolver.leads_to_indirect = resolver.places_that_lead_to_indirect();
+        resolver
+    }
+
+    /// See [`Self::leads_to_indirect`].
+    fn places_that_lead_to_indirect(&self) -> HashSet<u64> {
+        let mut found = HashSet::new();
+        if self.irelative.is_empty() {
+            return found;
         }
+        let mut holders: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut open = Vec::new();
+        for place in &self.features.places {
+            for pointer in self.features.pointers_of(place) {
+                if indirect_slot(*pointer).is_some() || self.stub_slot(*pointer).is_some() {
+                    open.push(place.address);
+                } else {
+                    holders.entry(*pointer).or_default().push(place.address);
+                }
+            }
+        }
+        while let Some(address) = open.pop() {
+            if found.insert(address) {
+                open.extend(holders.get(&address).into_iter().flatten());
+            }
+        }
+        found
     }
 
     /// The resolver function whose result fills an indirect function's
@@ -764,7 +778,8 @@ impl<'a> Resolver<'a> {
 
     /// The slots of indirect functions a reference reaches, in order: the
     /// one it names, the one of the stub whose address it takes, or those of
-    /// the pointers the place it reads holds.
+    /// the pointers the place it reads holds, and those that data they lead
+    /// to holds.
     fn indirect_slots(&self, reference: &Reference) -> Vec<u64> {
         if self.irelative.is_empty() {
             return Vec::new();
@@ -778,31 +793,49 @@ impl<'a> Resolver<'a> {
         if let Some(slot) = self.stub_slot(reference.target) {
             return vec![slot];
         }
-        self.features
+        let place = self
+            .features
             .place_at(reference.target, reference.access())
-            .map(|place| self.features.pointers_of(place))
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|pointer| indirect_slot(*pointer).or_else(|| self.stub_slot(*pointer)))
-            .collect()
+            .filter(|place| self.leads_to_indirect.contains(&place.address));
+        let mut slots = Vec::new();
+        self.each_pointee(place, |pointer| {
+            let slot = indirect_slot(pointer).or_else(|| self.stub_slot(pointer));
+            slots.extend(slot);
+        });
+        slots
+    }
+
+    /// Every address the pointers `place` holds name, then those the data
+    /// they name holds, level by level to the end, each once.
+    fn each_pointee(&self, place: Option<&Place>, mut visit: impl FnMut(u64)) {
+        let mut places: Vec<&Place> = place.into_iter().collect();
+        let mut seen = HashSet::new();
+        let mut at = 0;
+        while let Some(place) = places.get(at).copied() {
+            at += 1;
+            for pointer in self.features.pointers_of(place) {
+                if seen.insert(*pointer) {
+                    visit(*pointer);
+                    places.extend(self.features.place_pointed(*pointer));
+                }
+            }
+        }
     }
 
     /// Whether two references keyed alike reach the same indirect
     /// functions, as far as the builds say. A slot is known by its resolver
     /// alone, and several indirect functions may share one: nothing in a
-    /// slot says which of them it is. Two slots correspond where the same
-    /// run of the resolver, of as many, fills them, or where each build's
-    /// symbols give the resolver one function. (A slot bound by a symbol's
-    /// name is keyed by the name.)
+    /// slot says which of them it is, and a resolver may return another
+    /// function each time it runs. Two slots correspond only where the same
+    /// run of the resolver, of as many, fills them. Symbols prove no more:
+    /// a table may lack those of local functions. (A slot bound by a
+    /// symbol's name is keyed by the name.)
     fn same_run(&self, own: &Reference, other: &Resolver<'_>, theirs: &Reference) -> bool {
         let (left, right) = (self.indirect_slots(own), other.indirect_slots(theirs));
         left.len() == right.len()
             && left.iter().zip(&right).all(|(left, right)| {
                 match (self.runs.get(left), other.runs.get(right)) {
-                    (Some(left), Some(right)) => {
-                        left.one_function && right.one_function
-                            || (left.before, left.runs) == (right.before, right.runs)
-                    }
+                    (Some(left), Some(right)) => left == right,
                     (left, right) => left.is_none() && right.is_none(),
                 }
             })
@@ -843,7 +876,7 @@ impl<'a> Resolver<'a> {
     /// function's: code that goes to it goes to the resolver. `None` for any
     /// other function.
     pub fn resolver_label(&self, ordinal: usize) -> Option<String> {
-        let functions = &self.features.header.indirect_functions.0;
+        let functions = &self.features.header.indirect_functions;
         if functions.is_empty() {
             return None;
         }
@@ -860,7 +893,7 @@ impl<'a> Resolver<'a> {
     pub fn indirect_label(&self, slot: u64) -> String {
         let resolver = self.irelative.get(&slot).copied().unwrap_or_default();
         let bound = self.defined_slots.get(&slot).map(|defined| defined.name);
-        let functions = &self.features.header.indirect_functions.0;
+        let functions = &self.features.header.indirect_functions;
         let mut names = functions.iter().filter(|row| row.0 == resolver);
         let only = match (names.next(), names.next()) {
             (Some((_, name)), None) => Some(name.as_str()),
@@ -904,7 +937,7 @@ impl<'a> Resolver<'a> {
     pub fn place(&self, target: u64, access: Option<(u8, u16)>, use_names: bool) -> PlaceKind<'a> {
         let place = match access {
             Some(access) => self.features.place_at(target, access),
-            None => self.features.place_any(target),
+            None => self.features.place_pointed(target),
         };
         let initial = match place {
             Some(place) if !place.writable => return PlaceKind::ReadOnly(place),
@@ -1811,6 +1844,9 @@ pub(crate) struct KeyContext<'k, 'a> {
 #[derive(Default)]
 pub(crate) struct DeepKeys {
     keys: RefCell<HashMap<(bool, u64, u32), u64>>,
+    /// The key of each place a pointer in data names, by its address and
+    /// the depth of the code that leads to it.
+    places: RefCell<HashMap<(u64, u32), (u8, u64)>>,
     /// Whether code with no pair is keyed with where the data mapping
     /// puts the places it reads. Only to choose among rivals for a pair:
     /// the layout tells apart the copies of one function that each unit
@@ -2135,7 +2171,7 @@ impl KeyContext<'_, '_> {
                 Self::number(reference.target)
             }
             Identity::Other => {
-                let place = self.place(reference.target, Some(reference.access()), 0, level);
+                let place = self.place(reference.target, Some(reference.access()), level);
                 // A call or jump through a slot of the image's own function
                 // the reference does not prove, or that no name binds: by
                 // that function, wherever each linker put the slot, and no
@@ -2162,9 +2198,10 @@ impl KeyContext<'_, '_> {
     /// A place that is no function, import or string. A plain place the
     /// mapping does not place is keyed by what it holds alone, and
     /// unproven.
-    fn place(&self, target: u64, access: Option<(u8, u16)>, depth: u32, level: u32) -> (u8, u64) {
+    /// What the pointers in it name is left to [`Self::place`].
+    fn place_head(&self, target: u64, access: Option<(u8, u16)>, level: u32) -> PlaceHead<'_> {
         if target == TLS_UNKNOWN {
-            return (9 | UNPROVEN, 0);
+            return PlaceHead::Key(9 | UNPROVEN, 0);
         }
         let (tag, key, initial) = match self.resolver.place(target, access, self.use_names) {
             // Read-only bytes that may not be all the code reads (see
@@ -2172,7 +2209,7 @@ impl KeyContext<'_, '_> {
             // Text, keyed as a string is (see `Place::text`).
             PlaceKind::ReadOnly(place) if place.text => {
                 let unproven = if place.whole { 0 } else { UNPROVEN };
-                return (4 | TERMINATED | unproven, place.content);
+                return PlaceHead::Key(4 | TERMINATED | unproven, place.content);
             }
             PlaceKind::ReadOnly(place) => {
                 let tag = if self.resolver.features.pointers_of(place).is_empty() {
@@ -2190,7 +2227,7 @@ impl KeyContext<'_, '_> {
                     (6 | UNPROVEN, key, initial)
                 }
                 Some(initial) => (6, key, initial),
-                None => return (6, key),
+                None => return PlaceHead::Key(6 | self.unread(target), key),
             },
             PlaceKind::Plain(initial) => {
                 // Within the key of code no pair names (`level` above 0),
@@ -2232,22 +2269,56 @@ impl KeyContext<'_, '_> {
                     // headers, where nothing says where it ends. Where it
                     // lies says nothing of what it holds, so the reference
                     // is not proven to correspond.
-                    None if self.in_headerless_code(target) => return (tag | UNPROVEN, at),
-                    None => return (tag, at),
+                    None if self.in_headerless_code(target) => {
+                        return PlaceHead::Key(tag | UNPROVEN, at);
+                    }
+                    None => return PlaceHead::Key(tag | self.unread(target), at),
                 }
             }
         };
-        let mut tag = tag
-            | if initial.sized { ASSUMED } else { 0 }
-            | if initial.text { TERMINATED } else { 0 };
+        let assumed =
+            if initial.sized { ASSUMED } else { 0 } | if initial.text { TERMINATED } else { 0 };
+        PlaceHead::Holds(tag | assumed, key, initial)
+    }
+
+    /// A place the code refers to, by what it is and holds and by what each
+    /// pointer in it names, through data to the end (see [`Self::pointed`]).
+    fn place(&self, target: u64, access: Option<(u8, u16)>, level: u32) -> (u8, u64) {
+        self.place_with(target, access, level, &|pointee| {
+            // Of data right behind the place, bytes that may run into its
+            // neighbour's still count: more likely than not they are its
+            // own, and where they differ the row says so.
+            match self.place_head(pointee, None, level) {
+                PlaceHead::Holds(tag, _, place) if tag & UNPROVEN != 0 && !place.whole => {
+                    self.place_with(pointee, None, level, &|deeper| self.pointed(deeper, level))
+                }
+                _ => self.pointed(pointee, level),
+            }
+        })
+    }
+
+    /// See [`Self::place`]: `data` keys the data its pointers name.
+    fn place_with(
+        &self,
+        target: u64,
+        access: Option<(u8, u16)>,
+        level: u32,
+        data: &dyn Fn(u64) -> (u8, u64),
+    ) -> (u8, u64) {
+        let (mut tag, key, initial) = match self.place_head(target, access, level) {
+            PlaceHead::Key(tag, key) => return (tag, key),
+            PlaceHead::Holds(tag, key, initial) => (tag, key, initial),
+        };
         let mut hash = Hash::new(b'R');
         hash.u64(key);
         hash.u64(initial.content);
         for pointee in self.resolver.features.pointers_of(initial) {
-            let (pointee_tag, value) = if depth == 0 {
-                self.pointee(*pointee, level)
-            } else {
-                (0, 0)
+            let (pointee_tag, value) = match self.pointee(*pointee, level) {
+                Pointee::Key(tag, value) => (tag, value),
+                Pointee::Data(qualifiers) => {
+                    let (tag, value) = data(*pointee);
+                    (tag | qualifiers, value)
+                }
             };
             // Whether a pointee is proven is the place's qualifier, not
             // what it holds: the same pointee proven in one build only
@@ -2257,6 +2328,117 @@ impl KeyContext<'_, '_> {
             hash.u64(value);
         }
         (tag, hash.finish())
+    }
+
+    /// The key of the data a pointer in data names, by what it holds and
+    /// what each pointer in it names in turn. Places whose pointers lead
+    /// back to them (a list, a type's information and its virtual table)
+    /// are keyed together, each by the graph of them seen from itself:
+    /// equal keys mean graphs of one shape that hold the same. A place of no
+    /// proven extent, whose bytes may be its neighbour's, is unproven and
+    /// keyed by where it lies alone.
+    fn pointed(&self, root: u64, level: u32) -> (u8, u64) {
+        let known = |target: u64| self.deep.places.borrow().get(&(target, level)).copied();
+        if let Some(key) = known(root) {
+            return key;
+        }
+        // Tarjan's algorithm, without recursion: a group of places that
+        // reach each other is complete after every place it leads to.
+        struct Node<'n> {
+            target: u64,
+            head: PlaceHead<'n>,
+            pointees: Vec<(u64, Pointee)>,
+            next: usize,
+            low: usize,
+            open: bool,
+        }
+        let node = |target: u64, at: usize| {
+            let head = match self.place_head(target, None, level) {
+                PlaceHead::Holds(tag, key, place) if tag & UNPROVEN != 0 && !place.whole => {
+                    PlaceHead::Key(tag, key)
+                }
+                head => head,
+            };
+            let pointees = match &head {
+                PlaceHead::Key(..) => Vec::new(),
+                PlaceHead::Holds(_, _, place) => self
+                    .resolver
+                    .features
+                    .pointers_of(place)
+                    .iter()
+                    .map(|pointee| (*pointee, self.pointee(*pointee, level)))
+                    .collect(),
+            };
+            Node {
+                target,
+                head,
+                pointees,
+                next: 0,
+                low: at,
+                open: true,
+            }
+        };
+        let mut nodes = vec![node(root, 0)];
+        let mut index = HashMap::from([(root, 0)]);
+        let (mut path, mut group) = (vec![0], vec![0]);
+        while let Some(at) = path.last().copied() {
+            let Some((target, pointee)) = nodes[at].pointees.get(nodes[at].next).copied() else {
+                path.pop();
+                let low = nodes[at].low;
+                if let Some(parent) = path.last() {
+                    nodes[*parent].low = nodes[*parent].low.min(low);
+                }
+                if low == at {
+                    let start = group.iter().rposition(|member| *member == at).unwrap_or(0);
+                    let members = group.split_off(start);
+                    let places: HashMap<u64, usize> = members
+                        .iter()
+                        .enumerate()
+                        .map(|(order, member)| (nodes[*member].target, order))
+                        .collect();
+                    let graph: Vec<_> = members
+                        .iter()
+                        .map(|member| (&nodes[*member].head, nodes[*member].pointees.as_slice()))
+                        .collect();
+                    let keys: Vec<(u8, u64)> = (0..members.len())
+                        .map(|from| group_key_from(from, &graph, &places, &known))
+                        .collect();
+                    for (member, key) in members.iter().zip(keys) {
+                        nodes[*member].open = false;
+                        let at = (nodes[*member].target, level);
+                        self.deep.places.borrow_mut().insert(at, key);
+                    }
+                }
+                continue;
+            };
+            nodes[at].next += 1;
+            if !matches!(pointee, Pointee::Data(_)) || known(target).is_some() {
+                continue;
+            }
+            if let Some(seen) = index.get(&target).copied() {
+                if nodes[seen].open {
+                    nodes[at].low = nodes[at].low.min(seen);
+                }
+                continue;
+            }
+            let new = nodes.len();
+            nodes.push(node(target, new));
+            index.insert(target, new);
+            path.push(new);
+            group.push(new);
+        }
+        known(root).unwrap_or((UNPROVEN, 0))
+    }
+
+    /// The qualifier of an address with no place: unproven where not all
+    /// the data the image's pointers lead to was read.
+    fn unread(&self, target: u64) -> u8 {
+        let features = self.resolver.features;
+        if features.header.places_cut && features.place_pointed(target).is_none() {
+            UNPROVEN
+        } else {
+            0
+        }
     }
 
     /// Whether `target` lies in an executable segment of an image without
@@ -2277,7 +2459,8 @@ impl KeyContext<'_, '_> {
         (6, hash.finish())
     }
 
-    fn pointee(&self, target: u64, level: u32) -> (u8, u64) {
+    /// What a pointer in data names, unless it is data.
+    fn pointee(&self, target: u64, level: u32) -> Pointee {
         let function = |ordinal| match self.function(ordinal, level + 1) {
             (1, pair) if (self.slot_only)(pair as u32) => (1 | UNPROVEN, pair),
             key => key,
@@ -2286,9 +2469,9 @@ impl KeyContext<'_, '_> {
         if indirect_slot(target).is_some()
             && self.resolver.identity(RefKind::Data, target, 0) == Identity::Other
         {
-            return (INDIRECT | UNPROVEN, 0);
+            return Pointee::Key(INDIRECT | UNPROVEN, 0);
         }
-        match self.resolver.target(RefKind::Data, target, 0) {
+        let (tag, key) = match self.resolver.target(RefKind::Data, target, 0) {
             Target::Function(ordinal) => function(ordinal),
             Target::Indirect(_, resolver) => self.indirect(function(resolver)),
             Target::Import(name) => (
@@ -2299,13 +2482,120 @@ impl KeyContext<'_, '_> {
                 },
                 self.resolver.import_hash(name, RefKind::Data, target),
             ),
-            named => Self::copied_import(self.resolver.copied_import(target, 0), || match named {
-                Target::String(hash) => (4 | TERMINATED, hash),
-                _ if self.resolver.is_number(target) => Self::number(target),
-                _ => self.place(target, None, 1, level),
-            }),
+            named => {
+                // The address past a variable the loader copies is what
+                // lies there, and may be unproven.
+                let (copied, qualifiers) = match self.resolver.copied_import(target, 0) {
+                    Some((key, proven)) => (key, if proven { 0 } else { UNPROVEN }),
+                    None => (None, 0),
+                };
+                let (tag, key) = match (copied, named) {
+                    (Some(copied), _) => (6, copied),
+                    (None, Target::String(hash)) => (4 | TERMINATED, hash),
+                    (None, _) if self.resolver.is_number(target) => Self::number(target),
+                    (None, _) => return Pointee::Data(qualifiers),
+                };
+                (tag | qualifiers, key)
+            }
+        };
+        Pointee::Key(tag, key)
+    }
+}
+
+/// What a place is and holds, before what its pointers name (see
+/// [`KeyContext::place_head`]).
+enum PlaceHead<'a> {
+    /// All of its key.
+    Key(u8, u64),
+    /// Its tag, the key of where it lies, and what it holds.
+    Holds(u8, u64, &'a Place),
+}
+
+/// What a pointer in data names (see [`KeyContext::pointee`]).
+#[derive(Clone, Copy)]
+enum Pointee {
+    Key(u8, u64),
+    /// Data, keyed by [`KeyContext::pointed`], with the qualifiers its key
+    /// takes from the pointer.
+    Data(u8),
+}
+
+impl Pointee {
+    fn qualifiers(self) -> u8 {
+        match self {
+            Self::Key(tag, _) => tag & QUALIFIERS,
+            Self::Data(qualifiers) => qualifiers,
         }
     }
+}
+
+/// The most places that lead back to each other compared as one graph: the
+/// pointers between those of a larger group are left unproven.
+const MAX_PLACE_GROUP: usize = 256;
+
+/// The key of place `from` of a group whose places all lead to each other,
+/// given what each is and what its pointers name: the places in the order
+/// the pointers reach them from it, each with what it holds, its pointers
+/// inside the group by that order and those that leave it by their keys
+/// (`known`). `places` gives the place of the group at an address.
+fn group_key_from(
+    from: usize,
+    group: &[(&PlaceHead<'_>, &[(u64, Pointee)])],
+    places: &HashMap<u64, usize>,
+    known: &dyn Fn(u64) -> Option<(u8, u64)>,
+) -> (u8, u64) {
+    let inside = |target: &u64, pointee: &Pointee| match pointee {
+        Pointee::Data(_) => places.get(target).copied(),
+        Pointee::Key(..) => None,
+    };
+    if let PlaceHead::Key(tag, key) = group[from].0 {
+        return (*tag, *key);
+    }
+    let alone = !group[from]
+        .1
+        .iter()
+        .any(|(target, pointee)| inside(target, pointee).is_some());
+    let mut hash = Hash::new(if alone { b'R' } else { b'Y' });
+    let mut order = vec![from];
+    let mut reached: HashMap<usize, u64> = HashMap::from([(from, 0)]);
+    let (mut first, mut qualifiers) = (None, 0);
+    let mut at = 0;
+    while let Some(member) = order.get(at).copied() {
+        at += 1;
+        let (PlaceHead::Holds(tag, key, place), pointees) = group[member] else {
+            continue;
+        };
+        first.get_or_insert(tag & !QUALIFIERS);
+        qualifiers |= tag & QUALIFIERS;
+        if !alone {
+            hash.byte(tag & !QUALIFIERS);
+            hash.u32(pointees.len() as u32);
+        }
+        hash.u64(*key);
+        hash.u64(place.content);
+        for (target, pointee) in pointees {
+            let (tag, value) = match (inside(target, pointee), pointee) {
+                (Some(_), _) if group.len() > MAX_PLACE_GROUP => (UNPROVEN, 0),
+                (Some(inner), pointee) => {
+                    let next = order.len() as u64;
+                    let number = *reached.entry(inner).or_insert_with(|| {
+                        order.push(inner);
+                        next
+                    });
+                    (pointee.qualifiers(), number)
+                }
+                (None, Pointee::Key(tag, value)) => (*tag, *value),
+                (None, Pointee::Data(qualifiers)) => {
+                    let (tag, value) = known(*target).unwrap_or((UNPROVEN, 0));
+                    (tag | qualifiers, value)
+                }
+            };
+            qualifiers |= tag & QUALIFIERS;
+            hash.byte(tag & !UNPROVEN);
+            hash.u64(value);
+        }
+    }
+    (first.unwrap_or(0) | qualifiers, hash.finish())
 }
 
 /// A reference target with the import's name.
@@ -3131,10 +3421,11 @@ impl<'a> Side<'a> {
         let features = self.features;
         let mut referrers: Vec<Vec<u32>> = vec![Vec::new(); self.len()];
         let mut targets = Vec::new();
+        let mut data = HashMap::new();
         for (ordinal, function) in features.functions.iter().enumerate() {
             targets.clear();
             for reference in features.references_of(function) {
-                self.reached(reference, &mut targets, 0);
+                self.reached(reference, &mut targets, &mut data, 0);
             }
             targets.sort_unstable();
             targets.dedup();
@@ -3146,8 +3437,15 @@ impl<'a> Side<'a> {
     }
 
     /// The functions a reference's key can name (see [`Side::referrers`]),
-    /// through pieces of code as deep as their keys go.
-    fn reached(&self, reference: &Reference, targets: &mut Vec<u32>, depth: u32) {
+    /// through pieces of code as deep as their keys go. `data` keeps those
+    /// each place leads to.
+    fn reached(
+        &self,
+        reference: &Reference,
+        targets: &mut Vec<u32>,
+        data: &mut HashMap<(u64, u8, u16), Vec<u32>>,
+        depth: u32,
+    ) {
         let features = self.features;
         match self
             .resolver
@@ -3161,7 +3459,7 @@ impl<'a> Side<'a> {
                     && let Some(piece) = features.piece_at(reference.target)
                 {
                     for inner in features.references_of_piece(piece) {
-                        self.reached(inner, targets, depth + 1);
+                        self.reached(inner, targets, data, depth + 1);
                     }
                 }
             }
@@ -3170,13 +3468,23 @@ impl<'a> Side<'a> {
                     .place_at(reference.target, reference.access())
                     .or_else(|| features.place_any(reference.target))
                 {
-                    for pointee in features.pointers_of(place) {
-                        if let Target::Function(callee) | Target::Indirect(_, callee) =
-                            self.resolver.target(RefKind::Data, *pointee, 0)
-                        {
-                            targets.push(callee);
-                        }
+                    let at = (place.address, place.width, place.view);
+                    if let Some(known) = data.get(&at) {
+                        targets.extend(known);
+                        return;
                     }
+                    let mut found = Vec::new();
+                    self.resolver.each_pointee(Some(place), |pointee| {
+                        if let Target::Function(callee) | Target::Indirect(_, callee) =
+                            self.resolver.target(RefKind::Data, pointee, 0)
+                        {
+                            found.push(callee);
+                        }
+                    });
+                    found.sort_unstable();
+                    found.dedup();
+                    targets.extend(&found);
+                    data.insert(at, found);
                 }
             }
             Target::Import(_) | Target::String(_) => {}
