@@ -42,3 +42,31 @@ fn a_switch_tests_the_value_its_range_check_bounds() {
         assert!(text[start..].contains(case), "{image} {function}:\n{text}");
     }
 }
+
+/// The code loads the object once for all uses of the value, and so does the
+/// text: the object may be volatile, or written by another thread.
+#[test]
+fn a_value_loaded_once_is_read_once() {
+    let store = fixtures::Scratch::new("shown_reads");
+    for (image, function, read, count) in [
+        ("sel.dll", "field", "rcx[2]", 1),
+        ("sel.so", "field", "*(uint32_t*)(rdi + 8)", 1),
+        ("sel.dll", "uses", "rcx[2]", 1),
+        ("sel.so", "uses", "*(uint32_t*)(rdi + 8)", 1),
+        // Before the loop and at its end.
+        ("sel.dll", "polls", "= g_180003000;", 2),
+        ("sel.so", "polls", "= *v1;", 2),
+    ] {
+        let text = text(&store.0, image, function);
+        assert_eq!(
+            text.matches(read).count(),
+            count,
+            "{image} {function}:\n{text}"
+        );
+        if function == "polls" {
+            assert!(!text.contains("(g_180003000") && !text.contains("(*v1"));
+            // Declared once, read twice.
+            assert!(text.matches("g_180003000").count() <= 3, "{image}:\n{text}");
+        }
+    }
+}

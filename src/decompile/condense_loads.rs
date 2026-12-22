@@ -1,15 +1,16 @@
-//! Loads printed at each reader instead of through a variable.
+//! Loads printed at their reader instead of through a variable.
 //!
-//! `uint32_t v1 = *(uint32_t*)(rcx + 8); if (v1 == 0x5c || v1 == 0x2f)`
-//! prints as `if (*(uint32_t*)(rcx + 8) == 0x5c || *(uint32_t*)(rcx + 8) ==
-//! 0x2f)` when reading the memory again at each reader gives the value the
-//! load gave: on every path from the load to each reader nothing writes
-//! memory, and the address is computed from values that cannot change in
-//! between. The text then evaluates the load more than once; a load has no
-//! effect but its value (the IR models no faulting or device memory), so
-//! the result is the same. A load with a single reader in another block is
-//! printed at that reader under the same conditions: it is then read once,
-//! later than the variable would have been assigned.
+//! `uint32_t v1 = *(uint32_t*)(rcx + 8); if (c) return v1;` prints as `if
+//! (c) return *(uint32_t*)(rcx + 8);` when reading the memory at the reader
+//! gives the value the load gave: on every path from the load to the reader
+//! nothing writes memory, and the address is computed from values that
+//! cannot change in between.
+//!
+//! A load has one reader, or it keeps its variable: the code reads the
+//! memory once, and the memory may be a `volatile` object or one another
+//! thread writes, where two reads can give two values (C11 5.1.2.3p6).
+//! Nothing in the code tells such an object from another. Read-only image
+//! data is neither, and may be read at several readers.
 //!
 //! What may stand between is decided on the HIR, where every store, call
 //! and effect that may write memory is a value of its block. The memory
@@ -51,14 +52,14 @@
 
 use super::calls::CallTable;
 use super::condense_alias::Aliasing;
-use super::emit::{Kind, VarInfo, printed_operands, terminator_operands, writes_memory};
+use super::emit::{Kind, VarInfo, printed_operands, shown_at_end, writes_memory};
 use super::hir::{Class, Function, IntrinsicDef, Op, Target, Terminator, ValueId, ValueOp};
 use super::limits::{Budget, LimitHit};
 use super::switch::Switches;
 use crate::ir::{BinaryOp, X86FloatOp};
 
-/// Readers a reread load may have.
-const MAX_READERS: usize = 3;
+/// Readers a load of read-only image data may have.
+const MAX_CONSTANT_READERS: usize = 3;
 /// Nodes of the address expression printed at each reader.
 const MAX_ADDRESS_NODES: u32 = 4;
 /// Candidate loads considered in one function.
@@ -66,7 +67,7 @@ const MAX_CANDIDATES: usize = 4_096;
 
 const NONE: u32 = u32::MAX;
 
-/// Mark loads to be printed at each reader. A load becomes `Kind::Trivial`
+/// Mark loads to be printed at their reader. A load becomes `Kind::Trivial`
 /// with no variable; parts of its address that were folded become
 /// `Kind::Trivial` too.
 #[allow(clippy::too_many_arguments)]
@@ -203,7 +204,12 @@ pub(crate) fn rematerialize(
         }
         if let Some(list) = entry {
             list.push(state);
-            if list.len() > MAX_READERS {
+            let most = if function.read_only.contains_key(&operand) {
+                MAX_CONSTANT_READERS
+            } else {
+                1
+            };
+            if list.len() > most {
                 *entry = None;
             }
         }
@@ -269,13 +275,7 @@ pub(crate) fn rematerialize(
                 note(operand, state, access, &mut readers, &mut flat_only);
             }
         }
-        match switches.get(&(index as u32)) {
-            Some(switch) => {
-                operands.clear();
-                operands.push(switch.sel);
-            }
-            None => terminator_operands(function, calls, index as u32, &mut operands),
-        }
+        shown_at_end(function, calls, switches, index as u32, &mut operands);
         let (pointer, hides_arguments) = match &block.term {
             Terminator::TailCall { site, .. } => (
                 match site.target {
@@ -456,13 +456,7 @@ pub(crate) fn read_only_floats(
                 }
             }
         }
-        match switches.get(&(index as u32)) {
-            Some(switch) => {
-                operands.clear();
-                operands.push(switch.sel);
-            }
-            None => terminator_operands(function, calls, index as u32, &mut operands),
-        }
+        shown_at_end(function, calls, switches, index as u32, &mut operands);
         for &operand in &operands {
             qualifies[operand as usize] = false;
         }

@@ -681,13 +681,31 @@ fn loaded_tables(lines: &[String]) -> Vec<(String, String)> {
             .filter(|line| line.contains(&format!("*{table} = ")))
             .count();
         let stored = format!("{object} = ");
+        // `uint64_t *v1 = g;`, the one definition of a pointer variable, is
+        // no second assignment; `*v1 = x;` is a store through it.
+        let defines = |before: &str| {
+            before
+                .trim_start()
+                .strip_suffix(" *")
+                .is_some_and(|name| !name.is_empty() && name.bytes().all(ident_byte))
+        };
+        let defined = lines
+            .iter()
+            .filter(|line| {
+                line.split_once(&stored)
+                    .is_some_and(|(before, _)| defines(before))
+            })
+            .count();
         declared == 1
+            && defined <= 1
             && !assigned(table)
             && identifiers(object).iter().all(|name| !assigned(name))
             && !lines.iter().any(|line| {
                 let ranges = code_ranges(line);
                 line.match_indices(&stored).any(|(at, _)| {
-                    in_code(&ranges, at) && !line[..at].bytes().next_back().is_some_and(ident_byte)
+                    in_code(&ranges, at)
+                        && !line[..at].bytes().next_back().is_some_and(ident_byte)
+                        && !defines(&line[..at])
                 })
             })
     });

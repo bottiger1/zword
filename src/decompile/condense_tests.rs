@@ -137,9 +137,9 @@ fn a_call_whose_result_is_returned_is_printed_in_the_return() {
 }
 
 #[test]
-fn a_load_read_twice_with_no_write_between_is_read_again_in_place() {
-    // `x = *(rcx + 8); if (x == 5) return 1; return x;`: nothing writes
-    // memory between the load and either read.
+fn a_load_read_twice_keeps_its_variable_and_one_read_later_is_read_in_place() {
+    // `x = *(rcx + 8); if (x == 5) return 1; return x;`: the code reads the
+    // memory once, which matters when the object is volatile.
     let ir = function(vec![
         block(
             0,
@@ -153,14 +153,35 @@ fn a_load_read_twice_with_no_write_between_is_read_again_in_place() {
         block(3, &[], vec![ret()]),
         block(0x10, &[], vec![write("rax", constant(1)), ret()]),
     ]);
-    let (_, printed) = checked("reread load", &ir, "pe");
+    let (_, printed) = checked("load read twice", &ir, "pe");
     assert!(
-        !printed.contains("v1"),
-        "the load has no variable:\n{printed}"
+        printed.contains("uint64_t v1 = *(uint64_t*)(rcx + 8);"),
+        "{printed}"
     );
     assert_eq!(
         printed.matches("*(uint64_t*)(rcx + 8)").count(),
-        2,
+        1,
+        "{printed}"
+    );
+
+    // `x = *(rcx + 8); if (rdx == 5) return 1; return x;`: one read, at the
+    // return.
+    let ir = function(vec![
+        block(
+            0,
+            &[0x10, 3],
+            vec![
+                write("rax", load(based("rcx", 8))),
+                compare(read("rdx"), constant(5)),
+                branch(0x10, Some("e")),
+            ],
+        ),
+        block(3, &[], vec![ret()]),
+        block(0x10, &[], vec![write("rax", constant(1)), ret()]),
+    ]);
+    let (_, printed) = checked("load read later", &ir, "pe");
+    assert!(
+        !printed.contains("v1") && printed.contains("return *(uint64_t*)(rcx + 8);"),
         "{printed}"
     );
 

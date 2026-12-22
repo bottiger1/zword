@@ -214,10 +214,9 @@ fn calls_fold_into_call_arguments_one_level_deep() {
 }
 
 #[test]
-fn a_load_of_a_constant_address_is_read_again_inside_another_address() {
-    // `rax = *0x2000; rcx = *(rax + 8); return rax + rcx;`: nothing writes
-    // memory, so `*(uint64_t*)0x2000` reads the same at both readers, one
-    // of which is the address of the second load.
+fn a_load_of_a_constant_address_read_inside_another_address_is_read_once() {
+    // `rax = *0x2000; rcx = *(rax + 8); return rax + rcx;`: the code reads
+    // the global once for both uses, which matters when it is volatile.
     let ir = function(vec![block(
         0,
         &[],
@@ -243,7 +242,8 @@ fn a_load_of_a_constant_address_is_read_again_inside_another_address() {
     assert_eq!(
         body(&printed),
         [
-            "return *(uint64_t*)0x2000 + *(uint64_t*)(*(uint64_t*)0x2000 + 8);",
+            "uint64_t v1 = *(uint64_t*)0x2000;",
+            "return v1 + *(uint64_t*)(v1 + 8);",
             "}"
         ],
         "{printed}"

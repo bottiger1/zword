@@ -3751,7 +3751,7 @@ fn the_readable_view_takes_a_virtual_call_s_table_pointer_as_no_argument() {
     assert!(guessed.contains("(table pointer 1)"), "{guessed}");
     let tail = text("0x180001000", true);
     assert!(
-        tail.contains("(g_180004000, 3, 7 /*~ not passed: table pointer v1"),
+        tail.contains("(v1, 3, 7 /*~ not passed: table pointer v2"),
         "{tail}"
     );
     // Loaded from a field, and a value set past the table: no guess.
@@ -4407,7 +4407,7 @@ fn rotated_loops_print_as_the_loops_they_compile_from() {
             ],
             vec![
                 // find: two exits.
-                ("0x14b0", "    while (v1 != rsi) {"),
+                ("0x14b0", "    while (v2 != rsi) {"),
                 // list_sum: the step is a load.
                 ("0x1510", "    while (v1 != 0) {"),
                 // nested: the inner loop has two exits.
@@ -4668,7 +4668,10 @@ fn packed_lanes_that_are_known_print_as_scalar_floats() {
         &rows,
         file,
         "0x180001140",
-        &["r8->field_0 < rdx->field_0 ? rdx->field_0 : r8->field_0"],
+        &[
+            "float v1 = r8->field_0;",
+            "rcx->field_0 = v1 < v4 ? v4 : v1;",
+        ],
         &PACKED,
     );
     // The lanes of a product are read, the product stays one operation
@@ -4841,7 +4844,7 @@ fn places_that_hold_a_scalar_float_are_declared_float() {
                 "0x1800011a0"
             },
             &[
-                "        float v7 = v2;\n        float v8 = v1;\n        v1 = v7;\n        v2 = v8;\n",
+                "        float v9 = v4;\n        float v10 = v3;\n        v3 = v9;\n        v4 = v10;\n",
             ],
             &["_from_bits", "__insert", "uint128_t"],
         );
@@ -4862,7 +4865,11 @@ fn places_that_hold_a_scalar_float_are_declared_float() {
             &rows,
             file,
             "0x1800010b0",
-            &["*(float*)rcx < *(float*)rdx ? *(float*)rcx : *(float*)rdx"],
+            &[
+                "v1 = *(float*)rcx;",
+                "v2 = *(float*)rdx;",
+                "(v1 < v2 ? v1 : v2)",
+            ],
             &["!("],
         );
         // The upper lanes are returned: the whole register.
@@ -4900,16 +4907,10 @@ fn places_that_hold_a_scalar_float_are_declared_float() {
         );
     }
     for (file, lower) in [
-        (
-            "places.so",
-            "*(float*)rdi < *(float*)rsi ? *(float*)rdi : *(float*)rsi",
-        ),
+        ("places.so", ["v1 = *(float*)rdi;", "v2 = *(float*)rsi;"]),
         // `-ffast-math` lets gcc exchange the operands: the text keeps the
         // instruction's order.
-        (
-            "fast.so",
-            "*(float*)rsi < *(float*)rdi ? *(float*)rsi : *(float*)rdi",
-        ),
+        ("fast.so", ["v1 = *(float*)rsi;", "v2 = *(float*)rdi;"]),
     ] {
         let rows = read(file);
         // Both lanes are stored at once: the register is not its low one.
@@ -4951,12 +4952,18 @@ fn places_that_hold_a_scalar_float_are_declared_float() {
             &["return __float_bits(v1) * 0x9e3779b1;\n"],
             &["(uint32_t)v1"],
         );
-        check(&rows, file, "0x1150", &[lower], &["!("]);
+        check(
+            &rows,
+            file,
+            "0x1150",
+            &[lower[0], lower[1], "(v1 < v2 ? v1 : v2)"],
+            &["!("],
+        );
         check(
             &rows,
             file,
             "0x1170",
-            &["gain /* 0x4000 */ + 0.5f "],
+            &["    float v1 = ", "gain /* 0x4000 */;\n", " = v1 + 0.5f "],
             &["1.25f"],
         );
         check(
@@ -9676,7 +9683,7 @@ fn fields_through_this_share_one_structure_per_class() {
         assert!(shown.contains("struct Class_Circle {\n    uint8_t pad_0[8];\n    uint32_t field_8;\n    uint8_t pad_c[4];\n    float field_10;\n};"), "{file}: {shown}");
         assert!(shown.contains("(struct Class_Circle *this /* this: Circle (proven: only vtables of Circle and of classes derived from it hold the function, and no other code, data or symbol refers to it) */)"), "{file}: {shown}");
         assert!(
-            shown.contains("this->field_10 * this->field_10"),
+            shown.contains("float v1 = this->field_10;\n") && shown.contains("v1 * v1"),
             "{file}: {shown}"
         );
         assert!(shown.contains("+ this->field_8;"), "{file}: {shown}");

@@ -633,7 +633,8 @@ fn a_register_an_instruction_read_is_an_argument_or_a_temporary() {
     );
     // call; movss xmm0, [rbx]; movaps xmm1, xmm0; mulss xmm1, [rdi]; call;
     // ret: the same after a call, which leaves RCX unknown. XMM0 is shown
-    // as an argument the callee may not take.
+    // as an argument the callee may not take. The code loads [rbx] once for
+    // both arguments.
     let after = run(&block(&[
         CALL,
         &[0xf3, 0x0f, 0x10, 0x03],
@@ -653,7 +654,8 @@ fn a_register_an_instruction_read_is_an_argument_or_a_temporary() {
         after.body(),
         [
             "sub_140002005(?);",
-            "return /*?*/ sub_140002015(/*?*/ /*float*/ *(uint32_t*)rbx, /*float*/ __float_bits(*(float*)rbx * *(float*)rdi)) /* arguments inferred */;",
+            "float v1 = *(float*)rbx;",
+            "return /*?*/ sub_140002015(/*?*/ /*float*/ __float_bits(v1), /*float*/ __float_bits(v1 * *(float*)rdi)) /* arguments inferred */;",
         ]
     );
 }
@@ -752,9 +754,10 @@ fn a_value_that_is_an_argument_on_one_path_and_returned_on_the_other() {
         after.body(),
         [
             "float v1 = *(float*)rcx;",
-            "if ((uint32_t)rdx == 0) return /*float*/ __float_bits(v1);",
-            "v1 = sub_14000200d(/*float*/ *(uint32_t*)rcx) /* arguments inferred */;",
-            "return /*float*/ __float_bits(v1);",
+            "float v2 = v1;",
+            "if ((uint32_t)rdx == 0) return /*float*/ __float_bits(v2);",
+            "v2 = sub_14000200d(/*float*/ __float_bits(v1)) /* arguments inferred */;",
+            "return /*float*/ __float_bits(v2);",
         ]
     );
 }
@@ -1056,10 +1059,10 @@ fn packed_float_operations_keep_the_ir_values() {
                 RET,
             ]),
             &[
-                "*(float*)rcx = sqrtf(v13) + sqrtf(v14) - v13;",
-                "*(float*)(rcx + 4) = sqrtf(v15) + sqrtf(v16) + v14;",
-                "*(float*)(rcx + 8) = v1 + v2 - v15;",
-                "*(float*)(rcx + 0xc) = v3 + v4 + v16;",
+                "*(float*)rcx = sqrtf(v17) + sqrtf(v18) - v17;",
+                "*(float*)(rcx + 4) = sqrtf(v19) + sqrtf(v20) + v18;",
+                "*(float*)(rcx + 8) = v1 + v2 - v19;",
+                "*(float*)(rcx + 0xc) = v3 + v4 + v20;",
             ],
         ),
         // movupd xmm0, [rcx]; movupd xmm1, [rdx]; addpd xmm0, xmm1;
