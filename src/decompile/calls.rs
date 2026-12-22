@@ -1737,7 +1737,7 @@ pub(super) fn ambiguous_floats(
     mask
 }
 
-/// Whether the callee of `site` is not known (an import, a call through a
+/// Whether the callee of `site` is not known (System V: a call through a
 /// pointer), or a direct one has code its analysis did not follow
 /// ([`ArgumentUses::unfollowed`](super::callee_reads::ArgumentUses)), a
 /// switch it could not resolve, say. What it was found to read is then less
@@ -1756,7 +1756,9 @@ fn unfollowed_callee(site: &CallSite, callees: &dyn CalleeSource) -> bool {
     };
     match site.target {
         Target::Direct { address } => callees.argument_uses(address, convention).unfollowed,
-        Target::Indirect { .. } => true,
+        // Under Microsoft x64 the integer register of the position may be the
+        // argument instead (`this`), and neither is taken for it.
+        Target::Indirect { .. } => convention == CallConvention::SysvAmd64,
     }
 }
 

@@ -239,7 +239,7 @@ fn aarch64_plt_entries_resolve_their_slot() {
 }
 
 #[test]
-fn prototypes_give_counts_only_for_integer_register_parameters() {
+fn prototypes_give_integer_counts_only_for_integer_register_parameters() {
     let find = |family, name| protos::lookup_exact(family, name).expect(name);
     // CreateFileW takes seven parameters (fileapi.h): four in registers and
     // three on the stack under the Microsoft x64 convention.
@@ -252,8 +252,42 @@ fn prototypes_give_counts_only_for_integer_register_parameters() {
     // printf has one fixed parameter and is variadic.
     let print = convert(find(Family::Posix, "printf"), "elf", "x86_64").unwrap();
     assert_eq!((print.parameters, print.variadic), (1, true));
-    // sqrt passes a double in a vector register: no integer count.
-    assert_eq!(convert(find(Family::Posix, "sqrt"), "elf", "x86_64"), None);
+    // sqrt passes a double in a vector register: it has one parameter, and
+    // no count of integers.
+    let root = convert(find(Family::Posix, "sqrt"), "elf", "x86_64").unwrap();
+    assert_eq!((root.parameters, root.variadic), (1, false));
+    assert_eq!(root.of_integers(), None);
+    assert_eq!(copy.of_integers(), Some(copy));
+    // ldexp(double, int): the integer is in RDI under System V, in RDX under
+    // Microsoft x64.
+    let places = |family, name, convention| {
+        calls::declared_numbers(convention, find(family, name)).map(|places| {
+            places
+                .into_iter()
+                .map(|(root, lane)| (root, lane.is_some()))
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(
+        places(Family::Posix, "ldexp", crate::ir::CallConvention::SysvAmd64),
+        Some(vec![("xmm0", true), ("rdi", false)])
+    );
+    assert_eq!(
+        places(
+            Family::Windows,
+            "ldexp",
+            crate::ir::CallConvention::MicrosoftX64
+        ),
+        Some(vec![("xmm0", true), ("rdx", false)])
+    );
+    assert_eq!(
+        places(
+            Family::Posix,
+            "memcpy",
+            crate::ir::CallConvention::SysvAmd64
+        ),
+        None
+    );
 }
 
 #[test]
