@@ -692,7 +692,7 @@ fn applied_types_travel_to_other_functions() {
                 ("0x1600", "    rdi->age = rdi->age + rsi;"),
                 (
                     "0x14d0",
-                    "            ((struct Dog *)v2)->age = ((struct Dog *)v2)->age + 1;",
+                    "        ((struct Dog *)v2)->age = ((struct Dog *)v2)->age + 1;",
                 ),
                 (
                     "0x1570",

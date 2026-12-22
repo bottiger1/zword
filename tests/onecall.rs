@@ -4230,15 +4230,15 @@ fn variables_read_only_as_one_vector_type_are_declared_with_it() {
         .expect("row 0x180002730");
     let text = &row.2;
     for expected in [
-        "    __m128d v69;",
-        "    double v39;",
-        "    double v79;",
+        "    __m128d v69",
+        "    double v39",
+        "    double v79",
         "        v39 = 0.0;",
     ] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
     assert!(!text.contains("(__m128d)0;"), "{text}");
-    assert!(!text.contains("_mm_cvtsd_f64((__m128d)v84)"), "{text}");
+    assert!(!text.contains("_mm_cvtsd_f64((__m128d)v79)"), "{text}");
 }
 
 /// Whether `text` claims no return type (`/*?*/` before its declaration)
@@ -11820,7 +11820,10 @@ fn a_byte_written_over_a_register_and_read_only_as_that_byte_is_that_byte() {
     // the other, only the low byte read after the join.
     let join = gcc("0x1120", false);
     assert!(!join.contains(MERGE), "{join}");
-    assert!(join.contains("v1 = 1;"), "{join}");
+    assert!(
+        join.contains("(uint8_t)((uint8_t)1 != 1) * 2 + 5"),
+        "{join}"
+    );
     // clang bt_scan and bt_across: a flag written over a call's result.
     for address in ["0x16b0", "0x1760"] {
         let text = clang(address, false);

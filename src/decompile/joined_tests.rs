@@ -199,6 +199,35 @@ pub(crate) trait Arms {
         None
     }
 
+    /// `if (c) X; Y` where X never falls through and prints, as `if (c) X
+    /// else Y`: `lone_test` for a list that ends in Y.
+    fn guard<'n>(&self, nodes: &'n [Node]) -> Option<(Vec<Stmt>, Joined<'n>, &'n [Node])> {
+        let mut before = Vec::new();
+        for (index, node) in nodes.iter().enumerate() {
+            match node {
+                Node::Label(label) if !self.named(*label) => {}
+                Node::Stmt(statement) if self.silent(statement) || self.folds(statement) => {
+                    before.push(statement.clone())
+                }
+                Node::If {
+                    block,
+                    cond,
+                    then_,
+                    else_,
+                } => {
+                    let rest = &nodes[index + 1..];
+                    let guards = !else_.iter().any(|node| self.shows(node))
+                        && rest.iter().any(|node| self.shows(node))
+                        && self.leaves(then_);
+                    return guards
+                        .then(|| (before, Joined::one(*block, *cond, then_, rest), &else_[..]));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// Whether `copy` runs what `printed` runs: the same statements of the
     /// same blocks, with edge copies of the same values. `printed` may hold
     /// labels that jumps from elsewhere name; `copy`, which is left out of
@@ -274,20 +303,29 @@ pub(crate) trait Arms {
                 if depth >= MAX_JOINED_DEPTH || *steps == 0 {
                     break;
                 }
-                let Some((before, node, after)) = self.lone_test(arm) else {
-                    continue;
-                };
-                *steps -= 1;
-                let inner = self.absorb(node, depth + 1, steps);
-                let Some((inner, same_as_then)) = inner.into_iter().rev().find_map(|inner| {
-                    if self.copy_of(inner.else_, other) {
-                        Some((inner, false))
-                    } else if self.copy_of(inner.then_, other) {
-                        Some((inner, true))
-                    } else {
-                        None
-                    }
-                }) else {
+                // `if (b) X; Y` where X never falls through is `if (b) X
+                // else Y`.
+                let forms = [self.lone_test(arm), self.guard(arm)];
+                let taken = forms
+                    .into_iter()
+                    .flatten()
+                    .find_map(|(before, node, after)| {
+                        if *steps == 0 {
+                            return None;
+                        }
+                        *steps -= 1;
+                        let stages = self.absorb(node, depth + 1, steps);
+                        stages.into_iter().rev().find_map(|inner| {
+                            if self.copy_of(inner.else_, other) {
+                                Some((before.clone(), inner, false, after))
+                            } else if self.copy_of(inner.then_, other) {
+                                Some((before.clone(), inner, true, after))
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                let Some((before, inner, same_as_then, after)) = taken else {
                     continue;
                 };
                 // `||`: the shared arm is the outer `then`; `&&`: the
@@ -365,17 +403,29 @@ pub(crate) trait Arms {
                     then_,
                     else_,
                 }) if first.test.len() < MAX_JOINED_TESTS => {
-                    let stages =
-                        self.absorb(Joined::one(*block, *cond, then_, else_), 0, &mut steps);
-                    let Some((other, same_as_then)) = stages.into_iter().rev().find_map(|other| {
-                        if self.copy_of(other.then_, first.then_) {
-                            Some((other, true))
-                        } else if self.copy_of(other.else_, first.then_) {
-                            Some((other, false))
-                        } else {
-                            None
-                        }
-                    }) else {
+                    let mut match_of = |node: Joined<'n>| {
+                        let stages = self.absorb(node, 0, &mut steps);
+                        stages.into_iter().rev().find_map(|other| {
+                            if self.copy_of(other.then_, first.then_) {
+                                Some((other, true))
+                            } else if self.copy_of(other.else_, first.then_) {
+                                Some((other, false))
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    let mut end = next + 1;
+                    let mut found = match_of(Joined::one(*block, *cond, then_, else_));
+                    // `if (b) Y; X` where Y never falls through.
+                    if found.is_none()
+                        && let Some((_, node, empty)) = self.guard(&nodes[next..])
+                    {
+                        end = nodes.len();
+                        found = match_of(node);
+                        first.dropped.extend(found.is_some().then_some(empty));
+                    }
+                    let Some((other, same_as_then)) = found else {
                         break;
                     };
                     let (test, copy, rest) = if same_as_then {
@@ -391,7 +441,7 @@ pub(crate) trait Arms {
                     // The empty `else` this one takes the place of.
                     first.dropped.push(first.else_);
                     first.else_ = rest;
-                    next += 1;
+                    next = end;
                     index = next;
                     if !self.shown(rest).is_empty() {
                         break;

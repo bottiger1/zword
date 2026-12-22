@@ -50,7 +50,7 @@ use super::hir::{
     BlockId, BlockKind, Class, CondCode, Elimination, Fate, Function, IntrinsicDef, IssueKind, Op,
     Pred, RetLoc, Target, Terminator, ValueId, VarId, X86Cc,
 };
-use super::joined_tests::{Arms, Joined, Test, contains_break};
+use super::joined_tests::{Arms, Joined, Test};
 use super::limits::Budget;
 use super::listing::issue_reason;
 use super::origin::{AssumptionId, Basis, EMPTY_ORIGIN, InsnIx, OriginId};
@@ -5676,9 +5676,9 @@ impl Printer<'_> {
     }
 
     /// The function's last top-level node and its block, when it is a
-    /// `return;` of a `void` function that nothing jumps to: the position
-    /// of that exit. A label before it would be left before the brace.
-    fn trailing_return(&self, nodes: &[Node]) -> Option<(usize, BlockId)> {
+    /// `return;` of a `void` function that nothing jumps to. A label before
+    /// it would be left before the brace.
+    fn trailing_return(&self, nodes: &[Node]) -> Option<BlockId> {
         if !matches!(self.summary.returns, Returns::Nothing) && self.void_return.is_none() {
             return None;
         }
@@ -5704,17 +5704,27 @@ impl Printer<'_> {
         });
         match before {
             Some(Node::Label(_)) => None,
-            _ => Some((at, block)),
+            _ => Some(block),
         }
     }
 
     /// The closing brace of a function whose last statement is `return;`:
-    /// it runs what waits for it and then returns, citing the return.
+    /// it stands for that line, runs what it runs and cites the return. The
+    /// text may end otherwise, where the statement printed in an arm that
+    /// several tests lead to.
     fn closing_return(&mut self, block: BlockId) {
-        let mut line = Line::new(0);
-        if self.record {
-            line.pieces.push(Piece::Exit { block });
+        let returns = |line: &mut SourceLine| line.text == "    return;";
+        let Some(last) = self.lines.pop_if(returns) else {
+            self.plain(0, "}");
+            return;
+        };
+        self.stats.tokens -= last.tokens.len() as u32;
+        if self.record
+            && let Some(pieces) = self.runs.pop()
+        {
+            self.hidden = pieces;
         }
+        let mut line = Line::new(0);
         let origin = self.end_origin(block);
         self.token(&mut line, "}", TokenKind::Keyword, origin, Basis::Assumed);
         self.push(line);
@@ -8897,8 +8907,8 @@ fn emit_with(
         return Ok(shortened);
     };
     // A tail printed once, or a cleanup chain behind one label, stays only
-    // where the finished text is shorter by at least a line for each
-    // `goto` it adds, or has fewer `goto`s and no more lines
+    // where the finished text is shorter by more lines than it adds
+    // `goto`s, or has fewer `goto`s and no more lines
     // (`emit::shortening_pays`): tests the printer joins (`a || b`, `a && b`) can
     // make the copies print shorter than the tree suggests.
     let Ok(plain) = render(*plain) else {
@@ -9237,8 +9247,8 @@ fn emit_tree(
         match printer.trailing_return(nodes) {
             // A `void` function's last statement `return;` is its closing
             // brace: the brace cites the return and stands for it.
-            Some((at, block)) => {
-                printer.nodes(&nodes[..at], 1);
+            Some(block) => {
+                printer.nodes(nodes, 1);
                 printer.closing_return(block);
             }
             None => {
@@ -9767,7 +9777,8 @@ mod tests {
         use crate::decompile::emit::shortening_pays;
         // (lines saved, gotos added)
         assert!(shortening_pays(1, 0));
-        assert!(shortening_pays(2, 2));
+        assert!(shortening_pays(3, 2));
+        assert!(!shortening_pays(2, 2));
         assert!(!shortening_pays(1, 2));
         assert!(!shortening_pays(0, 0));
         // Fewer gotos and no more lines: kept.

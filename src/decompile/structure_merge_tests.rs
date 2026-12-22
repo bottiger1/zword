@@ -44,10 +44,9 @@ fn repeated_tail_copies_become_jumps_to_the_least_nested_one() {
     let merged = merge_tails(
         &mut nodes,
         &mut used,
-        &[false; 8],
         &copied,
         &mut Vec::new(),
-        &mut Chains::new(&|_| false),
+        &mut Chains::new(&|_| false, &|_| false),
     );
     assert_eq!(merged, 2);
     assert!(used[5]);
@@ -89,9 +88,8 @@ fn short_tails_and_copies_that_fall_through_stay() {
             &mut nodes,
             &mut used,
             &[false; 8],
-            &[false; 8],
             &mut Vec::new(),
-            &mut Chains::new(&|_| false),
+            &mut Chains::new(&|_| false, &|_| false),
         ),
         0
     );
@@ -104,9 +102,8 @@ fn short_tails_and_copies_that_fall_through_stay() {
             &mut nodes,
             &mut used,
             &[false; 8],
-            &[false; 8],
             &mut Vec::new(),
-            &mut Chains::new(&|_| false),
+            &mut Chains::new(&|_| false, &|_| false),
         ),
         0
     );
@@ -129,9 +126,8 @@ fn a_short_tail_printed_three_times_is_a_cleanup_chain() {
         &mut nodes,
         &mut used,
         &[false; 8],
-        &[false; 8],
         &mut Vec::new(),
-        &mut Chains::new(&|_| false),
+        &mut Chains::new(&|_| false, &|_| false),
     );
     assert_eq!(merged, 2);
     assert!(used[5]);
@@ -159,9 +155,8 @@ fn a_short_tail_printed_three_times_is_a_cleanup_chain() {
                 &mut nodes,
                 &mut used,
                 &[false; 8],
-                &[false; 8],
                 &mut Vec::new(),
-                &mut Chains::new(&|value| value == 30),
+                &mut Chains::new(&|value| value == 30, &|_| false),
             ),
             0
         );
@@ -175,9 +170,8 @@ fn a_short_tail_printed_three_times_is_a_cleanup_chain() {
             &mut nodes,
             &mut used,
             &[false; 8],
-            &[false; 8],
             &mut Vec::new(),
-            &mut Chains::new(&|_| false),
+            &mut Chains::new(&|_| false, &|_| false),
         ),
         0
     );
@@ -193,9 +187,8 @@ fn arms_printed_as_one_condition_are_not_replaced() {
             &mut nodes,
             &mut used,
             &[false; 8],
-            &[false; 8],
             &mut Vec::new(),
-            &mut Chains::new(&|_| false),
+            &mut Chains::new(&|_| false, &|_| false),
         ),
         0
     );

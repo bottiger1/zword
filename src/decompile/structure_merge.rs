@@ -2,30 +2,37 @@
 //! `PassSet::READABLE_STRUCTURE`, docs/pseudocode-semantics.md "Shared
 //! tails").
 //!
-//! The layout copies a short tail that ends the function wherever it is
-//! reached (`emit::Builder::duplicate`). Under the readable-structure layer
-//! every copied block starts with its label, which no jump names yet. When
-//! two or more places of the tree hold the same node list from a block's
-//! label to the end of their sequence, and that list never falls through,
-//! the copies run the same statements from the same state: every copy is
-//! the same blocks with the same values and variables. One copy is kept
-//! (the least nested, then the first) and its label is named; every other
-//! copy is replaced by `goto` to it. The text then holds the tail once, as
-//! Ghidra prints a shared exit, and the jump runs exactly what the copy did.
+//! The layout copies a short tail or region wherever it is reached
+//! (`emit::Builder::duplicate`). Under the readable-structure layer every
+//! copied block starts with its label, which no jump names yet. When two or
+//! more places of the tree hold the same node list from a block's label to
+//! the end of their sequence, the copies run the same statements from the
+//! same state: every copy is the same blocks with the same values and
+//! variables. One copy is kept (the least nested, then the last, so that
+//! jumps go forward) and its label is named; every other copy is replaced by
+//! `goto` to it. The jump runs exactly what the copy did.
 //!
-//! A tail of at least `MIN_MERGED_COST` lines is shared where each jump
-//! saves `MIN_SAVING_PER_GOTO` lines; one printed three times or more (a
-//! cleanup chain) where it prints at least `MIN_CHAIN_COST` lines (no
-//! check the text leaves out, no value its exit returns) and sharing
-//! it saves any.
+//! A tail that falls through is shared only with copies whose end leads to
+//! the same place; one with a `break` or `continue` that leaves it only with
+//! copies in the same loop or `switch`. No jump goes into a loop.
 //!
-//! A copy is not replaced when it holds a label some jump names, the
-//! landing of an indirect jump, or a `break` or `continue` that leaves it
-//! (whose meaning depends on where it stands), or when it is the arm of one
-//! of two consecutive `if`s the text prints as one `if (a || b)`.
+//! A copy stays when it prints no more than the jump and the label would: a
+//! return, one short statement. In the layout that is made first, before
+//! `emit::build_inner` compares the finished texts, a tail is shared only
+//! where each jump saves `MIN_SAVING_PER_GOTO` lines.
+//!
+//! Arms the text prints once for several tests (`joined_tests`) count as
+//! one copy, and are replaced together or not at all. A copy is not replaced
+//! when it holds a label some jump names or the landing of an indirect jump.
+//!
+//! Where both arms of an `if` end in the same code, it goes behind the `if`
+//! (`share_arm_ends`), with no jump.
+
+use std::collections::HashMap;
 
 use super::emit::{Node, Stmt};
 use super::hir::{BlockId, ValueId};
+use super::joined_tests::{Arms, Joined};
 
 /// Set on the block of the label the layout puts at the start of each
 /// copied block (`emit::Builder::duplicate_to`, `copy_region`), so that it
@@ -33,29 +40,45 @@ use super::hir::{BlockId, ValueId};
 /// (or the label dropped) before anything else reads the tree.
 pub(crate) const COPY_MARK: BlockId = 1 << 31;
 
-/// Printed lines a shared tail must hold for its copies to be replaced by
-/// jumps: a shorter one costs about as many lines as the `goto` and the
-/// label do.
+/// Printed lines a tail must hold to be shared in the layout made first,
+/// where each jump must also save `MIN_SAVING_PER_GOTO` lines.
 const MIN_MERGED_COST: u32 = 4;
+/// Printed lines a tail must hold for its copies to be replaced by jumps
+/// where that makes the text shorter: a copy of two lines is as short as
+/// the jump and the label.
+const MIN_SHARED_COST: u32 = 3;
 /// The same for a tail printed three times or more: a cleanup chain, which
 /// C code writes once behind a label (`goto fail;`) as often as it repeats
 /// it.
 const MIN_CHAIN_COST: u32 = 2;
 /// Copies of a tail, the kept one included, that make a cleanup chain.
 const MIN_CHAIN_COPIES: usize = 3;
-/// Jumps of the layout above which a function's tails are not merged.
+/// Jumps of the layout above which the layout made first shares no tails.
 const MAX_LAYOUT_GOTOS: u32 = 16;
 /// Lines each `goto` of a merge must save: a jump the reader follows is
 /// worth several lines read twice.
 const MIN_SAVING_PER_GOTO: i64 = 6;
-/// Merges made per function.
+/// Jumps made per function, and rounds of looking for copies.
 const MAX_MERGES: u32 = 256;
+const MAX_ROUNDS: usize = 16;
 /// Sites compared per function and round.
 const MAX_SITES: usize = 4_096;
 
 /// Where a node list stands in the tree: the index of each enclosing node
 /// and which of its lists holds the next step.
 type Path = Vec<(usize, usize)>;
+
+/// The innermost construct a jump word belongs to: how much of a path leads
+/// into it (0 for the function) and its number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Scope {
+    steps: usize,
+    number: usize,
+}
+
+/// Where control goes when it runs off the end of a list: before a node of
+/// a list (both numbered as they are met).
+type After = (usize, usize);
 
 struct Site {
     path: Path,
@@ -69,11 +92,20 @@ struct Site {
     /// The label is named already: this copy is the one kept.
     named: bool,
     /// The copy may be the one kept: not a copy of a block whose label a
-    /// jump of the layout names elsewhere, nor an arm printed once for two
-    /// tests (which must stay equal to the other).
+    /// jump of the layout names elsewhere.
     keepable: bool,
     /// Position in the order the text prints the tree.
     order: usize,
+    /// Where the copy leads when it falls through.
+    after: Option<After>,
+    /// The loop, and the loop or `switch`, that hold it.
+    in_loop: Scope,
+    in_break: Scope,
+    /// Whether a `break` or `continue` of the copy leaves it.
+    jumps_out: bool,
+    /// The text leaves this copy out: it is in an arm printed once for
+    /// several tests, where that site stands.
+    printed_at: Option<usize>,
 }
 
 /// Replace repeated copies of tails by jumps to one of them; returns the
@@ -83,7 +115,6 @@ struct Site {
 pub(crate) fn merge_tails(
     nodes: &mut Vec<Node>,
     label_used: &mut [bool],
-    tail: &[bool],
     copied: &[bool],
     causes: &mut Vec<(BlockId, BlockId, super::emit::GotoCause)>,
     chains: &mut Chains,
@@ -93,42 +124,73 @@ pub(crate) fn merge_tails(
     // otherwise.
     unmark_copies(nodes, label_used);
     let mut merged = 0;
-    // A function whose layout needs many jumps already reads as a graph of
-    // labels; more of them would not make it shorter to read.
+    // The layout made first stays as it is where it needs many jumps
+    // already; sharing more must then prove itself on the finished text.
     let mut layout_jumps = vec![0u32; label_used.len()];
     count_gotos(nodes, &mut layout_jumps);
-    if layout_jumps.iter().sum::<u32>() > MAX_LAYOUT_GOTOS {
-        drop_marks(nodes);
-        strip_unused_labels(nodes, label_used, copied);
-        return 0;
+    let crowded = layout_jumps.iter().sum::<u32>() > MAX_LAYOUT_GOTOS;
+    if chains.enabled {
+        chains.changed |= share_arm_ends(nodes, label_used, 0);
     }
-    while merged < MAX_MERGES {
-        let mut sites = Vec::new();
-        let mut order = 0;
-        collect(
-            nodes,
-            &mut Vec::new(),
-            0,
-            NO_BLOCK,
-            false,
-            label_used,
-            &mut sites,
-            &mut order,
-        );
-        let Some((keep, replaced, chain)) =
-            best_group(nodes, &sites, chains.enabled.then_some(chains.silent))
-        else {
-            break;
-        };
-        if chain {
-            chains.gotos += replaced.len() as u32;
+    if chains.enabled || !crowded {
+        for _ in 0..MAX_ROUNDS {
+            let made = merge_round(nodes, label_used, causes, chains, crowded);
+            merged += made;
+            if made == 0 || merged >= MAX_MERGES {
+                break;
+            }
         }
-        let block = sites[keep].block;
-        // Every other replaced copy becomes a jump to the kept one; later
-        // positions in a list first, so earlier indexes stay valid.
-        let mut targets: Vec<&Site> = replaced.iter().map(|&at| &sites[at]).collect();
-        targets.sort_by(|a, b| b.order.cmp(&a.order));
-        for site in targets {
+    }
+    drop_marks(nodes);
+    strip_unused_labels(nodes, label_used, copied);
+    merged
+}
+
+/// One round: the groups of equal copies the tree holds, those that save
+/// most first, leaving a group that touches one changed before it to the
+/// next round.
+fn merge_round(
+    nodes: &mut Vec<Node>,
+    label_used: &mut [bool],
+    causes: &mut Vec<(BlockId, BlockId, super::emit::GotoCause)>,
+    chains: &mut Chains,
+    crowded: bool,
+) -> u32 {
+    let sites = sites(nodes, label_used, chains);
+    let mut groups = groups(nodes, &sites, chains, crowded);
+    // Code that structure alone shares comes first: a larger group could
+    // take a jump to say the same.
+    groups.sort_by_key(|group| {
+        let keep = &sites[group.keep];
+        let behind = group
+            .replaced
+            .iter()
+            .all(|&at| stands_behind(keep, &sites[at]));
+        (!behind, std::cmp::Reverse(group.saving), keep.order)
+    });
+    let mut touched: Vec<usize> = Vec::new();
+    let mut merged = 0;
+    for group in groups {
+        let own = || {
+            group
+                .replaced
+                .iter()
+                .chain(&group.left)
+                .chain([&group.keep])
+        };
+        if merged + group.replaced.len() as u32 > MAX_MERGES
+            || own().any(|&at| {
+                touched.iter().any(|&other| {
+                    inside(&sites[at], &sites[other]) || inside(&sites[other], &sites[at])
+                })
+            })
+        {
+            continue;
+        }
+        touched.extend(own());
+        let block = sites[group.keep].block;
+        for &at in &group.replaced {
+            let site = &sites[at];
             let list = list_at_mut(nodes, &site.path);
             list.truncate(site.index);
             list.push(Node::Goto {
@@ -138,21 +200,118 @@ pub(crate) fn merge_tails(
             causes.push((site.from, block, super::emit::GotoCause::SharedTail));
             merged += 1;
         }
+        if !group.long {
+            chains.changed = true;
+        }
         label_used[block as usize] = true;
-        // The kept label is the only one of its block that stays.
-        let keep_path = sites[keep].path.clone();
-        let keep_index = sites[keep].index;
-        remove_labels(
-            nodes,
-            &mut Vec::new(),
-            block,
-            Some((&keep_path, keep_index)),
-        );
+        // The kept label is the only one of its block that stays: the
+        // others are marked as copies, which are dropped at the end.
+        mark_labels(nodes, block);
+        let keep = &sites[group.keep];
+        list_at_mut(nodes, &keep.path)[keep.index] = Node::Label(block);
     }
-    let _ = tail;
-    drop_marks(nodes);
-    strip_unused_labels(nodes, label_used, copied);
     merged
+}
+
+/// Whether `keep` ends a list that holds `copy` in an arm further up, so
+/// that a jump from the copy to it can become an `else`
+/// ([`fold_forward_jumps`]).
+fn stands_behind(keep: &Site, copy: &Site) -> bool {
+    let steps = keep.path.len();
+    keep.in_loop == copy.in_loop
+        && keep.in_break == copy.in_break
+        && copy.path.len() > steps
+        && copy.path[..steps] == keep.path[..]
+        && copy.path[steps].0 < keep.index
+}
+
+/// Copies to merge: the one kept, those replaced, and those the text
+/// prints as the kept one.
+struct Group {
+    keep: usize,
+    replaced: Vec<usize>,
+    left: Vec<usize>,
+    /// Lines saved.
+    saving: i64,
+    /// Whether each jump saves `MIN_SAVING_PER_GOTO` lines.
+    long: bool,
+}
+
+/// Where both arms of an `if` end in the same code, that code goes behind
+/// the `if`: `if (c) { P; T } else { Q; T }` is `if (c) { P; } else { Q; }
+/// T`. Arms that would both be left empty stay, and so does a jump or
+/// return alone, which costs no more in both.
+fn share_arm_ends(list: &mut Vec<Node>, label_used: &[bool], depth: usize) -> bool {
+    if depth > MAX_FOLD_DEPTH {
+        return false;
+    }
+    let mut changed = false;
+    for node in list.iter_mut() {
+        for_each_list(node, |_, inner| {
+            changed |= share_arm_ends(inner, label_used, depth + 1)
+        });
+    }
+    let mut index = 0;
+    while index < list.len() {
+        if let Node::If { then_, else_, .. } = &mut list[index]
+            && let Some((in_then, in_else)) = shared_end(then_, else_)
+            && (shown(&then_[..in_then]) || shown(&else_[..in_else]))
+            && !(cost(&then_[in_then..]) == 1 && leaves(&then_[in_then..]))
+        {
+            let named = names_labels(&else_[in_else..], label_used);
+            if !named || !names_labels(&then_[in_then..], label_used) {
+                let from_then = then_.split_off(in_then);
+                let from_else = else_.split_off(in_else);
+                let moved = if named { from_else } else { from_then };
+                let count = moved.len();
+                list.splice(index + 1..index + 1, moved);
+                index += count;
+                changed = true;
+            }
+        }
+        index += 1;
+    }
+    changed
+}
+
+/// Where the longest common end of two lists starts in each, with the
+/// labels before its first statement.
+fn shared_end(a: &[Node], b: &[Node]) -> Option<(usize, usize)> {
+    let runs = |node: &Node| !matches!(node, Node::Label(_) | Node::Stmt(Stmt::MemJoin { .. }));
+    let (mut at, mut bt) = (a.len(), b.len());
+    let mut shared = None;
+    while let (Some(x), Some(y)) = (
+        a[..at].iter().rposition(runs),
+        b[..bt].iter().rposition(runs),
+    ) {
+        if lands(&a[x..=x]) || !same_code(&a[x..=x], &b[y..=y]) {
+            break;
+        }
+        (at, bt) = (x, y);
+        shared = Some((x, y));
+    }
+    let labels = |list: &[Node], mut from: usize| {
+        while from > 0 && matches!(list[from - 1], Node::Label(_)) {
+            from -= 1;
+        }
+        from
+    };
+    shared.map(|(x, y)| (labels(a, x), labels(b, y)))
+}
+
+/// Whether a list holds the landing of an indirect jump.
+fn lands(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| match node {
+        Node::Landing { .. } => true,
+        Node::If { then_, else_, .. } => lands(then_) || lands(else_),
+        Node::While { prelude, body, .. } => lands(prelude) || lands(body),
+        Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => lands(body),
+        Node::Switch { cases, default, .. } => {
+            cases.iter().any(|case| lands(&case.body))
+                || default.as_ref().is_some_and(|body| lands(body))
+        }
+        _ => false,
+    })
 }
 
 /// Jumps to the label that follows: `if (c) { X; goto L; } R; L:` runs
@@ -900,7 +1059,8 @@ fn find_inlinable(
             && count.get(*label as usize) == Some(&1)
             && never_falls_through(&list[..index])
             && never_falls_through(&list[index..])
-            && !escapes(&list[index..], 0)
+            && !escapes(&list[index..], true, true)
+            && !lands(&list[index..])
             && !jumps_to(&list[index..], *label)
         {
             *found = Some((path.clone(), index, *label));
@@ -1004,321 +1164,541 @@ fn goto_targets(nodes: &mut [Node], named: &mut [bool]) {
 
 const NO_BLOCK: BlockId = BlockId::MAX;
 
-#[allow(clippy::too_many_arguments)]
-fn collect(
-    list: &[Node],
-    path: &mut Path,
-    depth: usize,
-    from: BlockId,
-    shared_arm: bool,
-    label_used: &[bool],
-    sites: &mut Vec<Site>,
-    order: &mut usize,
-) {
-    if sites.len() >= MAX_SITES {
+/// What the arms of the tree print as, for `joined_tests`.
+struct Printed<'a> {
+    label_used: &'a [bool],
+    silent: &'a Silent<'a>,
+    folds: &'a Folds<'a>,
+}
+
+impl Arms for Printed<'_> {
+    fn named(&self, label: BlockId) -> bool {
+        label & COPY_MARK == 0 && self.label_used.get(label as usize).copied().unwrap_or(true)
+    }
+
+    fn silent(&self, statement: &Stmt) -> bool {
+        match statement {
+            Stmt::MemJoin { .. } | Stmt::HiddenSave { .. } => true,
+            Stmt::Effect { value, .. } => (self.silent)(*value),
+            _ => false,
+        }
+    }
+
+    fn folds(&self, statement: &Stmt) -> bool {
+        (self.folds)(statement)
+    }
+
+    fn same_operand(&self, a: ValueId, b: ValueId) -> bool {
+        a == b
+    }
+}
+
+/// An arm: where its list ends, which no other list shares, and how many
+/// nodes it holds (it may be the rest of a list).
+type Arm = (*const Node, usize);
+
+fn arm(list: &[Node]) -> Arm {
+    (list.as_ptr_range().end, list.len())
+}
+
+/// The arms the text leaves out, each with the one printed in its place
+/// and about the lines it would print.
+fn left_out(arms: &Printed, list: &[Node], depth: usize, found: &mut Vec<(Arm, Arm, u32)>) {
+    if depth > MAX_FOLD_DEPTH {
         return;
     }
-    let chained = chained_ifs(list);
-    let mut from = from;
-    for (index, node) in list.iter().enumerate() {
-        *order += 1;
+    let mut index = 0;
+    while index < list.len() {
+        let node = &list[index];
+        index += 1;
         match node {
-            Node::Label(label) => {
-                let marked = *label & COPY_MARK != 0;
-                let block = *label & !COPY_MARK;
-                let named = !marked && label_used.get(block as usize).copied().unwrap_or(true);
-                let rest = &list[index..];
-                // A named label is where jumps already go: copies of what
-                // follows it may jump there too, and it stays.
-                if never_falls_through(rest)
-                    && !escapes(rest, 0)
-                    && (named || !names_labels(rest, label_used))
-                {
-                    let cost = cost(rest);
-                    if cost >= MIN_CHAIN_COST {
-                        sites.push(Site {
-                            path: path.clone(),
-                            index,
-                            block,
-                            depth,
-                            from: if from == NO_BLOCK { block } else { from },
-                            cost,
-                            replaceable: !shared_arm && !named,
-                            keepable: !marked && !shared_arm,
-                            named,
-                            order: *order,
-                        });
-                    }
-                }
-                from = block;
-            }
             Node::If {
                 block,
+                cond,
                 then_,
                 else_,
-                ..
             } => {
-                let shared = shared_arm || chained[index];
-                for (slot, arm) in [then_, else_].into_iter().enumerate() {
-                    path.push((index, slot));
-                    collect(
-                        arm,
-                        path,
-                        depth + 1,
-                        *block,
-                        shared,
-                        label_used,
-                        sites,
-                        order,
-                    );
-                    path.pop();
+                let mut joined = Joined::one(*block, *cond, then_, else_);
+                index = arms.absorb_following(&mut joined, list, index);
+                for copy in joined.dropped {
+                    if copy.is_empty() {
+                        continue;
+                    }
+                    if arms.copy_of(copy, joined.then_) {
+                        found.push((arm(copy), arm(joined.then_), cost(copy)));
+                    } else if arms.copy_of(copy, joined.else_) {
+                        found.push((arm(copy), arm(joined.else_), cost(copy)));
+                    }
                 }
-                from = *block;
+                left_out(arms, joined.then_, depth + 1, found);
+                left_out(arms, joined.else_, depth + 1, found);
             }
-            Node::While {
-                header,
-                prelude,
-                body,
-                ..
-            } => {
-                for (slot, arm) in [prelude, body].into_iter().enumerate() {
-                    path.push((index, slot));
-                    collect(
-                        arm,
-                        path,
-                        depth + 1,
-                        *header,
-                        shared_arm,
-                        label_used,
-                        sites,
-                        order,
-                    );
-                    path.pop();
-                }
-                from = *header;
+            Node::While { prelude, body, .. } => {
+                left_out(arms, prelude, depth + 1, found);
+                left_out(arms, body, depth + 1, found);
             }
-            Node::DoWhile { latch, body, .. } => {
-                path.push((index, 0));
-                collect(
-                    body,
-                    path,
-                    depth + 1,
-                    *latch,
-                    shared_arm,
-                    label_used,
-                    sites,
-                    order,
-                );
-                path.pop();
-                from = *latch;
+            Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
+                left_out(arms, body, depth + 1, found)
             }
-            Node::Loop { header, body } => {
-                path.push((index, 0));
-                collect(
-                    body,
-                    path,
-                    depth + 1,
-                    *header,
-                    shared_arm,
-                    label_used,
-                    sites,
-                    order,
-                );
-                path.pop();
-                from = *header;
-            }
-            Node::Switch {
-                block,
-                cases,
-                default,
-                ..
-            } => {
-                for (slot, case) in cases.iter().enumerate() {
-                    path.push((index, slot));
-                    collect(
-                        &case.body,
-                        path,
-                        depth + 1,
-                        *block,
-                        shared_arm,
-                        label_used,
-                        sites,
-                        order,
-                    );
-                    path.pop();
+            Node::Switch { cases, default, .. } => {
+                for case in cases {
+                    left_out(arms, &case.body, depth + 1, found);
                 }
                 if let Some(body) = default {
-                    path.push((index, cases.len()));
-                    collect(
-                        body,
-                        path,
-                        depth + 1,
-                        *block,
-                        shared_arm,
-                        label_used,
-                        sites,
-                        order,
-                    );
-                    path.pop();
+                    left_out(arms, body, depth + 1, found);
                 }
-                from = *block;
             }
             _ => {}
         }
     }
 }
 
-/// The `if`s of a list whose `then` arm equals that of the next `if`
-/// (with nothing printed between and no `else`): the text prints the two
-/// as one `if (a || b)`, so their arms are printed once already.
-fn chained_ifs(list: &[Node]) -> Vec<bool> {
-    let mut chained = vec![false; list.len()];
-    let quiet = |node: &Node| {
-        matches!(
-            node,
-            Node::Label(_) | Node::Stmt(Stmt::MemJoin { .. } | Stmt::HiddenSave { .. })
-        )
+/// The lines the text prints for a tree, as far as the tree tells: the arms
+/// printed once for several tests count once, a statement alone in an `if`
+/// stands on its line, and what the text leaves out counts none. A label
+/// counts none either: it comes with the `goto`s to it, which the caller
+/// counts.
+pub(crate) fn text_cost(nodes: &[Node], label_used: &[bool], silent: &Silent) -> u32 {
+    let arms = Printed {
+        label_used,
+        silent,
+        // Whether a call prints in a test is not settled yet.
+        folds: &|_| false,
     };
-    for index in 0..list.len() {
-        let Node::If { then_, else_, .. } = &list[index] else {
+    list_cost(&arms, nodes, 0)
+}
+
+fn list_cost(arms: &Printed, list: &[Node], depth: usize) -> u32 {
+    if depth > MAX_FOLD_DEPTH {
+        return cost(list);
+    }
+    let of = |inner: &[Node]| list_cost(arms, inner, depth + 1);
+    let mut lines = 0;
+    let mut index = 0;
+    while index < list.len() {
+        let node = &list[index];
+        index += 1;
+        lines += match node {
+            Node::If {
+                block,
+                cond,
+                then_,
+                else_,
+            } => {
+                let mut joined = Joined::one(*block, *cond, then_, else_);
+                index = arms.absorb_following(&mut joined, list, index);
+                let (then_, else_) = if joined.then_.iter().any(|node| cost_of(node) > 0) {
+                    (joined.then_, joined.else_)
+                } else {
+                    (joined.else_, joined.then_)
+                };
+                let first = of(then_);
+                match of(else_) {
+                    0 if first <= 1 => 1,
+                    0 => 2 + first,
+                    // `} else if (c) {`.
+                    second if lone_if(else_) => 1 + first + second.max(3),
+                    second => 3 + first + second,
+                }
+            }
+            Node::Stmt(Stmt::Effect { value, .. }) => u32::from(!(arms.silent)(*value)),
+            Node::While { prelude, body, .. } => 2 + of(prelude) + of(body),
+            Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
+                2 + of(body)
+            }
+            Node::Switch { cases, default, .. } => {
+                let bodies = cases.iter().map(|case| 1 + of(&case.body)).sum::<u32>();
+                2 + bodies + default.as_ref().map_or(0, |body| 1 + of(body))
+            }
+            other => cost_of(other),
+        };
+    }
+    lines
+}
+
+/// How deep the constructs of a tree nest.
+pub(crate) fn nesting(nodes: &[Node]) -> usize {
+    let of = |lists: &[&[Node]]| lists.iter().map(|list| nesting(list)).max();
+    let inner = nodes.iter().filter_map(|node| match node {
+        Node::If { then_, else_, .. } => of(&[then_, else_]),
+        Node::While { prelude, body, .. } => of(&[prelude, body]),
+        Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => of(&[body]),
+        Node::Switch { cases, default, .. } => cases
+            .iter()
+            .map(|case| nesting(&case.body))
+            .chain(default.as_deref().map(nesting))
+            .max(),
+        _ => None,
+    });
+    inner.max().map_or(0, |depth| depth + 1)
+}
+
+/// Whether an `if` is all a list prints.
+fn lone_if(list: &[Node]) -> bool {
+    let mut shown = list.iter().filter(|node| cost_of(node) > 0);
+    matches!((shown.next(), shown.next()), (Some(Node::If { .. }), None))
+}
+
+/// The copies of the tree, with those the text leaves out led to the ones
+/// it prints.
+fn sites(nodes: &[Node], label_used: &[bool], chains: &Chains) -> Vec<Site> {
+    let arms = Printed {
+        label_used,
+        silent: chains.silent,
+        folds: chains.folds,
+    };
+    let mut left = Vec::new();
+    left_out(&arms, nodes, 0, &mut left);
+    let mut walk = Walk {
+        label_used,
+        sites: Vec::new(),
+        path: Vec::new(),
+        lists: 0,
+        order: 0,
+        ranges: HashMap::new(),
+    };
+    let function = Scope {
+        steps: 0,
+        number: 0,
+    };
+    walk.list(nodes, NO_BLOCK, None, function, function);
+    let Walk {
+        mut sites, ranges, ..
+    } = walk;
+    // The sites of an arm: those of its list from the arm's first node on.
+    let of_arm = |(end, count): Arm, sites: &[Site]| -> Option<Vec<usize>> {
+        let list = ranges.get(&end)?;
+        let first = list.nodes.checked_sub(count)?;
+        let holds = |at: &usize| {
+            let site = &sites[*at];
+            site.path
+                .get(list.steps)
+                .map_or(site.index, |&(index, _)| index)
+                >= first
+        };
+        Some(list.sites.clone().filter(holds).collect())
+    };
+    // The copies of one block in both arms, in order.
+    for (copy, printed, _) in left {
+        let (Some(copy), Some(printed)) = (of_arm(copy, &sites), of_arm(printed, &sites)) else {
             continue;
         };
-        if !else_.iter().all(quiet) {
-            continue;
+        let mut places: HashMap<BlockId, Vec<usize>> = HashMap::new();
+        for at in printed.into_iter().rev() {
+            places.entry(sites[at].block).or_default().push(at);
         }
-        let mut next = index + 1;
-        while next < list.len() && quiet(&list[next]) {
-            next += 1;
-        }
-        if let Some(Node::If {
-            then_: other,
-            else_: other_else,
-            ..
-        }) = list.get(next)
-            && other_else.iter().all(quiet)
-            && flat(then_)
-            && same_arm(then_, other)
-        {
-            chained[index] = true;
-            chained[next] = true;
+        for at in copy {
+            match places.get_mut(&sites[at].block).and_then(Vec::pop) {
+                Some(place) => sites[at].printed_at = Some(place),
+                None => sites[at].replaceable = false,
+            }
         }
     }
-    chained
+    sites
 }
 
-/// Whether an arm holds only statements and jumps, the arms the text can
-/// print once for two tests (`emit_text`'s `same_arm`).
-fn flat(arm: &[Node]) -> bool {
-    arm.iter().all(|node| {
-        matches!(
-            node,
-            Node::Label(_)
-                | Node::Stmt(_)
-                | Node::Exit { .. }
-                | Node::Break { .. }
-                | Node::Continue { .. }
-                | Node::Goto { .. }
-        )
-    })
+/// The walk that finds the copies.
+struct Walk<'a> {
+    label_used: &'a [bool],
+    sites: Vec<Site>,
+    path: Path,
+    /// Lists met.
+    lists: usize,
+    order: usize,
+    /// Each list, by where it ends.
+    ranges: HashMap<*const Node, Listed>,
 }
 
-/// Two arms equal once the labels no jump names are left out.
-fn same_arm(a: &[Node], b: &[Node]) -> bool {
-    let shown = |nodes: &[Node]| -> Vec<Node> {
-        nodes
-            .iter()
-            .filter(|node| !matches!(node, Node::Label(_)))
-            .cloned()
-            .collect()
-    };
-    shown(a) == shown(b)
+/// A list walked: its sites, how many nodes it holds, and how much of a
+/// path leads to it.
+struct Listed {
+    sites: std::ops::Range<usize>,
+    nodes: usize,
+    steps: usize,
 }
 
-/// The site whose copies save the most lines, and the copies to replace.
-/// The group of copies whose merge saves the most lines: the copy kept,
-/// those replaced, and whether only the cleanup-chain rule allows it.
-fn best_group(
-    nodes: &[Node],
-    sites: &[Site],
-    silent: Option<&Silent>,
-) -> Option<(usize, Vec<usize>, bool)> {
-    let mut best: Option<(i64, usize, Vec<usize>, bool)> = None;
-    let mut grouped = vec![false; sites.len()];
-    for first in 0..sites.len() {
-        if grouped[first] {
-            continue;
+impl Walk<'_> {
+    fn list(
+        &mut self,
+        list: &[Node],
+        from: BlockId,
+        after: Option<After>,
+        in_loop: Scope,
+        in_break: Scope,
+    ) {
+        if self.sites.len() >= MAX_SITES || list.is_empty() {
+            return;
         }
-        let rest = &list_at(nodes, &sites[first].path)[sites[first].index..];
-        let mut group = vec![first];
-        for other in first + 1..sites.len() {
-            if grouped[other] || sites[other].block != sites[first].block {
+        self.lists += 1;
+        let number = self.lists;
+        let first = self.sites.len();
+        // Where falling out of each node leads: the next node that runs
+        // something, else where the list leads.
+        let mut next = after;
+        let mut leads = vec![None; list.len()];
+        for (index, node) in list.iter().enumerate().rev() {
+            leads[index] = next;
+            if !matches!(node, Node::Label(_) | Node::Stmt(Stmt::MemJoin { .. })) {
+                next = Some((number, index));
+            }
+        }
+        // From the end: what a list costs, whether it lands or jumps out.
+        let mut costs = vec![0; list.len()];
+        let (mut total, mut out, mut landing, mut names) = (0, list.len(), list.len(), 0);
+        for (index, node) in list.iter().enumerate().rev() {
+            let one = std::slice::from_ref(node);
+            total += cost(one);
+            costs[index] = total;
+            if out == list.len() && escapes(one, true, true) {
+                out = index;
+            }
+            if landing == list.len() && lands(one) {
+                landing = index;
+            }
+            if names == 0 && names_labels(one, self.label_used) {
+                names = index + 1;
+            }
+        }
+        // (A list with none of them has the index past its end.)
+        let last = |at: usize, index: usize| at < list.len() && at >= index;
+        let leaves = leaves(list);
+        let mut from = from;
+        for (index, node) in list.iter().enumerate() {
+            self.order += 1;
+            if let Node::Label(label) = node {
+                let marked = *label & COPY_MARK != 0;
+                let block = *label & !COPY_MARK;
+                let named = !marked && self.label_used.get(block as usize).copied().unwrap_or(true);
+                // A named label is where jumps already go: copies of what
+                // follows it may jump there too, and it stays.
+                if !last(landing, index)
+                    && (leaves || after.is_some())
+                    && (named || names <= index)
+                    && costs[index] >= MIN_CHAIN_COST
+                    && self.sites.len() < MAX_SITES
+                {
+                    self.sites.push(Site {
+                        path: self.path.clone(),
+                        index,
+                        block,
+                        depth: self.path.len(),
+                        from: if from == NO_BLOCK { block } else { from },
+                        cost: costs[index],
+                        replaceable: !named,
+                        keepable: !marked,
+                        named,
+                        order: self.order,
+                        after: if leaves { None } else { after },
+                        in_loop,
+                        in_break,
+                        jumps_out: last(out, index),
+                        printed_at: None,
+                    });
+                }
+                from = block;
                 continue;
             }
-            let other_rest = &list_at(nodes, &sites[other].path)[sites[other].index..];
-            if same_code(&other_rest[1..], &rest[1..]) {
-                group.push(other);
+            let steps = self.path.len() + 1;
+            let number = self.order;
+            let own = Scope { steps, number };
+            match node {
+                Node::If {
+                    block,
+                    then_,
+                    else_,
+                    ..
+                } => {
+                    for (slot, arm) in [then_, else_].into_iter().enumerate() {
+                        self.path.push((index, slot));
+                        self.list(arm, *block, leads[index], in_loop, in_break);
+                        self.path.pop();
+                    }
+                    from = *block;
+                }
+                Node::While {
+                    header,
+                    prelude,
+                    body,
+                    ..
+                } => {
+                    for (slot, arm) in [prelude, body].into_iter().enumerate() {
+                        self.path.push((index, slot));
+                        self.list(arm, *header, None, own, own);
+                        self.path.pop();
+                    }
+                    from = *header;
+                }
+                Node::DoWhile {
+                    latch: block, body, ..
+                }
+                | Node::Loop {
+                    header: block,
+                    body,
+                } => {
+                    // Off the end of the body: the test, or the start.
+                    self.path.push((index, 0));
+                    self.list(body, *block, Some((number, usize::MAX)), own, own);
+                    self.path.pop();
+                    from = *block;
+                }
+                Node::Switch {
+                    block,
+                    cases,
+                    default,
+                    ..
+                } => {
+                    let bodies = cases
+                        .iter()
+                        .map(|case| case.body.as_slice())
+                        .chain(default.as_deref());
+                    for (slot, body) in bodies.enumerate() {
+                        self.path.push((index, slot));
+                        self.list(body, *block, None, in_loop, own);
+                        self.path.pop();
+                    }
+                    from = *block;
+                }
+                _ => {}
             }
         }
-        for &member in &group {
-            grouped[member] = true;
-        }
-        if group.len() < 2 {
-            continue;
-        }
-        // Keep the copy jumps already name, else the least nested copy,
-        // then the first printed.
-        let Some(&keep) = group
-            .iter()
-            .filter(|&&at| sites[at].keepable)
-            .min_by_key(|&&at| (!sites[at].named, sites[at].depth, sites[at].order))
-        else {
-            continue;
+        let listed = Listed {
+            sites: first..self.sites.len(),
+            nodes: list.len(),
+            steps: self.path.len(),
         };
-        let replaced: Vec<usize> = group
-            .iter()
-            .copied()
-            .filter(|&at| at != keep && sites[at].replaceable)
-            .filter(|&at| !inside(&sites[keep], &sites[at]) && !inside(&sites[at], &sites[keep]))
-            .collect();
-        // No two replaced copies may hold one another.
-        let mut disjoint = Vec::new();
-        for at in replaced {
-            if disjoint.iter().all(|&other: &usize| {
-                !inside(&sites[at], &sites[other]) && !inside(&sites[other], &sites[at])
-            }) {
-                disjoint.push(at);
+        self.ranges.insert(arm(list).0, listed);
+    }
+}
+
+/// The groups of equal copies worth merging.
+fn groups(nodes: &[Node], sites: &[Site], chains: &Chains, crowded: bool) -> Vec<Group> {
+    let mut by_block: HashMap<BlockId, Vec<usize>> = HashMap::new();
+    for (at, site) in sites.iter().enumerate() {
+        by_block.entry(site.block).or_default().push(at);
+    }
+    let mut blocks: Vec<Vec<usize>> = by_block
+        .into_values()
+        .filter(|places| places.len() > 1)
+        .collect();
+    blocks.sort_unstable();
+    let rest = |at: usize| &list_at(nodes, &sites[at].path)[sites[at].index + 1..];
+    let mut found = Vec::new();
+    for mut places in blocks {
+        while places.len() > 1 {
+            let first = places[0];
+            let code = rest(first);
+            let (group, others): (Vec<usize>, Vec<usize>) =
+                places.into_iter().partition(|&other| {
+                    other == first
+                        || (sites[other].after == sites[first].after
+                            && (!sites[first].jumps_out
+                                || (sites[other].in_loop == sites[first].in_loop
+                                    && sites[other].in_break == sites[first].in_break))
+                            && same_code(rest(other), code))
+                });
+            places = others;
+            if group.len() > 1 {
+                found.extend(group_of(sites, &group, code, chains, crowded));
             }
-        }
-        if disjoint.is_empty() {
-            continue;
-        }
-        let cost = i64::from(sites[first].cost);
-        // Each replaced copy becomes one line; a new label is one more.
-        let label = i64::from(!sites[keep].named);
-        let saving = disjoint.len() as i64 * (cost - 1) - label;
-        // A new label is printed for two jumps at least: one copy is
-        // read more easily twice than jumped to once. A cleanup chain is
-        // shared however short its tail, where that saves printed lines
-        // (an exit's value and a check the text leaves out are no lines).
-        let chain = silent.is_some_and(|silent| {
-            let printed = i64::from(printed_cost(&rest[1..], silent));
-            disjoint.len() + 1 >= MIN_CHAIN_COPIES
-                && printed >= i64::from(MIN_CHAIN_COST)
-                && disjoint.len() as i64 * (printed - 1) - label > 0
-        });
-        let long = cost >= i64::from(MIN_MERGED_COST)
-            && saving >= MIN_SAVING_PER_GOTO * disjoint.len() as i64;
-        if saving <= 0 || (label > 0 && disjoint.len() < 2) || !(chain || long) {
-            continue;
-        }
-        if best
-            .as_ref()
-            .is_none_or(|(best_saving, ..)| saving > *best_saving)
-        {
-            best = Some((saving, keep, disjoint, !long));
         }
     }
-    best.map(|(_, keep, replaced, chain)| (keep, replaced, chain))
+    found
+}
+
+/// Which copy of a group to keep and which to replace, where that pays.
+fn group_of(
+    sites: &[Site],
+    group: &[usize],
+    code: &[Node],
+    chains: &Chains,
+    crowded: bool,
+) -> Option<Group> {
+    // Where the text prints each copy.
+    let printed = |mut at: usize| {
+        for _ in 0..MAX_FOLD_DEPTH {
+            match sites[at].printed_at {
+                Some(place) => at = place,
+                None => return at,
+            }
+        }
+        at
+    };
+    let (real, copies): (Vec<usize>, Vec<usize>) = group.iter().partition(|&&at| printed(at) == at);
+    // Keep the copy jumps already name, else the least nested copy, then
+    // the last printed.
+    let keep = real
+        .iter()
+        .copied()
+        .filter(|&at| sites[at].keepable)
+        .min_by_key(|&at| {
+            let site = &sites[at];
+            (!site.named, site.depth, std::cmp::Reverse(site.order))
+        })?;
+    let within = |at: usize| {
+        let steps = sites[keep].in_loop.steps;
+        steps == 0
+            || (sites[at].path.len() >= steps
+                && sites[at].path[..steps - 1] == sites[keep].path[..steps - 1]
+                && sites[at].path[steps - 1].0 == sites[keep].path[steps - 1].0)
+    };
+    let mut replaced: Vec<usize> = Vec::new();
+    let mut left = Vec::new();
+    let mut count = 0;
+    for &at in &real {
+        let own: Vec<usize> = copies
+            .iter()
+            .copied()
+            .filter(|&copy| printed(copy) == at)
+            .collect();
+        if at == keep {
+            left = own;
+            continue;
+        }
+        // The arms the text prints once are replaced together, and no two
+        // replaced copies hold one another.
+        let all: Vec<usize> = [at].into_iter().chain(own).collect();
+        let apart = |&copy: &usize| {
+            sites[copy].replaceable
+                && within(copy)
+                && replaced.iter().chain([&keep]).all(|&other| {
+                    !inside(&sites[copy], &sites[other]) && !inside(&sites[other], &sites[copy])
+                })
+        };
+        if all.iter().all(apart) {
+            replaced.extend(all);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let jumps = count as i64;
+    // Each replaced copy becomes one line; a new label is one more.
+    let label = i64::from(!sites[keep].named);
+    let cost = i64::from(sites[keep].cost);
+    let saving = jumps * (cost - 1) - label;
+    let long = !crowded
+        && sites[keep].after.is_none()
+        && !sites[keep].jumps_out
+        && cost >= i64::from(MIN_MERGED_COST)
+        && saving >= MIN_SAVING_PER_GOTO * jumps
+        && (label == 0 || replaced.len() >= 2);
+    // What an exit's value and a check the text leaves out cost is no
+    // printed line.
+    let printed = i64::from(printed_cost(code, chains.silent));
+    let least = if count + 1 >= MIN_CHAIN_COPIES {
+        MIN_CHAIN_COST
+    } else {
+        MIN_SHARED_COST
+    };
+    let short = chains.enabled && printed >= i64::from(least) && jumps * (printed - 1) - label > 0;
+    (long || short).then_some(Group {
+        keep,
+        replaced,
+        left,
+        saving,
+        long,
+    })
 }
 
 /// Whether two node lists run the same: equal once the labels and memory
@@ -1462,29 +1842,14 @@ fn list_at_mut<'a>(nodes: &'a mut Vec<Node>, path: &[(usize, usize)]) -> &'a mut
     list
 }
 
-/// Remove every `Label(block)` but the one at `keep`.
-fn remove_labels(
-    list: &mut Vec<Node>,
-    path: &mut Path,
-    block: BlockId,
-    keep: Option<(&Path, usize)>,
-) {
-    for (index, node) in list.iter_mut().enumerate() {
-        for_each_list(node, |slot, inner| {
-            path.push((index, slot));
-            remove_labels(inner, path, block, keep);
-            path.pop();
-        });
+/// Mark every `Label(block)` as a copy's.
+fn mark_labels(list: &mut [Node], block: BlockId) {
+    for node in list {
+        if matches!(node, Node::Label(label) if *label == block) {
+            *node = Node::Label(block | COPY_MARK);
+        }
+        for_each_list(node, |_, inner| mark_labels(inner, block));
     }
-    let here = keep
-        .filter(|(keep_path, _)| **keep_path == *path)
-        .map(|(_, at)| at);
-    let mut index = 0;
-    list.retain(|node| {
-        let at = index;
-        index += 1;
-        !matches!(node, Node::Label(label) if *label == block && here != Some(at))
-    });
 }
 
 fn unmark_copies(list: &mut Vec<Node>, label_used: &[bool]) {
@@ -1582,6 +1947,19 @@ pub(crate) fn never_falls_through(nodes: &[Node]) -> bool {
     }
 }
 
+/// The same where a `break` or `continue` at the end counts too: control
+/// goes where that leads, not off the end.
+fn leaves(nodes: &[Node]) -> bool {
+    let last = nodes
+        .iter()
+        .rfind(|node| !matches!(node, Node::Stmt(Stmt::MemJoin { .. })));
+    match last {
+        Some(Node::Break { .. } | Node::Continue { .. }) => true,
+        Some(Node::If { then_, else_, .. }) => leaves(then_) && leaves(else_),
+        _ => never_falls_through(nodes),
+    }
+}
+
 /// Whether a `while (true)` body holds a `break` of its own loop.
 fn breaks(nodes: &[Node]) -> bool {
     nodes.iter().any(|node| match node {
@@ -1591,19 +1969,23 @@ fn breaks(nodes: &[Node]) -> bool {
     })
 }
 
-/// Whether a list holds a `break` or `continue` that leaves it (`loops` is
-/// the number of loops of the list that enclose the node), or the landing
-/// of an indirect jump.
-fn escapes(nodes: &[Node], loops: usize) -> bool {
+/// Whether a list holds a `break` or `continue` that leaves it (`breaks`,
+/// `continues`: such a jump at the top of the list would).
+fn escapes(nodes: &[Node], breaks: bool, continues: bool) -> bool {
     nodes.iter().any(|node| match node {
-        Node::Break { .. } | Node::Continue { .. } => loops == 0,
-        Node::Landing { .. } | Node::Switch { .. } => true,
-        Node::If { then_, else_, .. } => escapes(then_, loops) || escapes(else_, loops),
-        Node::While { prelude, body, .. } => {
-            escapes(prelude, loops + 1) || escapes(body, loops + 1)
+        Node::Break { .. } => breaks,
+        Node::Continue { .. } => continues,
+        Node::If { then_, else_, .. } => {
+            escapes(then_, breaks, continues) || escapes(else_, breaks, continues)
         }
-        Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
-            escapes(body, loops + 1)
+        // `do { } while (0)` takes a `continue` as a loop does.
+        Node::Switch { cases, default, .. } => {
+            cases
+                .iter()
+                .any(|case| escapes(&case.body, false, continues))
+                || default
+                    .as_ref()
+                    .is_some_and(|body| escapes(body, false, continues))
         }
         _ => false,
     })
@@ -1624,48 +2006,71 @@ pub(crate) fn names_labels(nodes: &[Node], label_used: &[bool]) -> bool {
         Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
             names_labels(body, label_used)
         }
+        Node::Switch { cases, default, .. } => {
+            cases
+                .iter()
+                .any(|case| names_labels(&case.body, label_used))
+                || default
+                    .as_ref()
+                    .is_some_and(|body| names_labels(body, label_used))
+        }
         _ => false,
     })
 }
 
 /// About the lines a list prints.
 pub(crate) fn cost(nodes: &[Node]) -> u32 {
-    nodes
-        .iter()
-        .map(|node| match node {
-            Node::Label(_) | Node::Stmt(Stmt::MemJoin { .. } | Stmt::HiddenSave { .. }) => 0,
-            Node::If { then_, else_, .. } => {
-                let else_cost = cost(else_);
-                1 + cost(then_) + if else_cost > 0 { 1 + else_cost } else { 0 }
+    nodes.iter().map(cost_of).sum()
+}
+
+fn cost_of(node: &Node) -> u32 {
+    match node {
+        Node::Label(_) | Node::Stmt(Stmt::MemJoin { .. } | Stmt::HiddenSave { .. }) => 0,
+        Node::If { then_, else_, .. } => {
+            match (cost(then_), cost(else_)) {
+                // `if (c) statement;`
+                (0 | 1, 0) => 1,
+                (then_, 0) => 1 + then_,
+                (then_, else_) => 2 + then_ + else_,
             }
-            Node::While { prelude, body, .. } => 2 + cost(prelude) + cost(body),
-            Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
-                2 + cost(body)
-            }
-            _ => 1,
-        })
-        .sum()
+        }
+        Node::While { prelude, body, .. } => 2 + cost(prelude) + cost(body),
+        Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
+            2 + cost(body)
+        }
+        Node::Switch { cases, default, .. } => {
+            let bodies = cases.iter().map(|case| 1 + cost(&case.body)).sum::<u32>();
+            2 + bodies + default.as_ref().map_or(0, |body| 1 + cost(body))
+        }
+        _ => 1,
+    }
 }
 
 /// Whether an effect prints nothing (a stack-cookie check the text leaves
 /// out).
 pub(crate) type Silent<'a> = dyn Fn(ValueId) -> bool + 'a;
 
-/// The cleanup-chain merges of one tree: whether they apply, what decides
-/// them, and the jumps they made.
+/// Whether a statement is a call the text may print in the `if` after it.
+pub(crate) type Folds<'a> = dyn Fn(&Stmt) -> bool + 'a;
+
+/// The sharing of short tails of one tree: whether it applies, what decides
+/// it, and whether it did anything.
 pub(crate) struct Chains<'a> {
-    /// Whether the cleanup-chain rule applies at all.
+    /// Whether short tails are shared at all.
     pub enabled: bool,
     pub silent: &'a Silent<'a>,
-    pub gotos: u32,
+    pub folds: &'a Folds<'a>,
+    /// Whether a rule only this mode applies changed the tree.
+    pub changed: bool,
 }
 
 impl<'a> Chains<'a> {
-    pub(crate) fn new(silent: &'a Silent<'a>) -> Self {
+    pub(crate) fn new(silent: &'a Silent<'a>, folds: &'a Folds<'a>) -> Self {
         Self {
             enabled: true,
             silent,
-            gotos: 0,
+            folds,
+            changed: false,
         }
     }
 }

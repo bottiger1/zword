@@ -5611,6 +5611,9 @@ impl Builder<'_> {
                 copies += 1;
                 self.copied[to as usize] = true;
                 self.stats.duplicated_blocks += 1;
+                if self.structured {
+                    out.push(Node::Label(to | super::structure_merge::COPY_MARK));
+                }
                 self.block_statements(to, out)?;
                 let edge = self.edge_copies(to, next)?;
                 self.flush_all(out);
@@ -7891,11 +7894,11 @@ pub fn build_declared(
 const MAX_SHARING_ROUNDS: usize = 3;
 
 /// Whether text shortened by `saved` lines, with `added` more `goto`s
-/// (fewer where negative), is kept over the plain text: it saves a line
-/// for each `goto` it adds and at least one, or it removes `goto`s and
-/// prints no more lines.
+/// (fewer where negative), is kept over the plain text: it saves more lines
+/// than it adds `goto`s and at least one, or it removes `goto`s and prints
+/// no more lines.
 pub(crate) fn shortening_pays(saved: i64, added: i64) -> bool {
-    saved >= added.max(1) || (added < 0 && saved >= 0)
+    saved > added.max(0) || (added < 0 && saved >= 0)
 }
 
 /// The tree with a short tail left where every path from a branch meets
@@ -7931,7 +7934,7 @@ fn build_inner(
     };
     // The layout is chosen as it is without the shortening passes; they
     // then run on the layout chosen.
-    let (plain, (extended, unshared)) = choose_layout(function, structured, layout(false))?;
+    let (plain, (extended, unshared)) = choose_layout(function, calls, structured, layout(false))?;
     if !plain.would_shorten {
         return Ok(plain);
     }
@@ -7940,10 +7943,10 @@ fn build_inner(
     };
     let tree = finish(function, tree, structured);
     // Cleanup-chain merges and inverted tails stay only where the finished
-    // text is shorter, by at least a line for each jump they add: either
+    // text is shorter, by more lines than they add jumps: either
     // can keep a later pass from joining arms (`or_chains`) or folding a
     // jump that the copies let it join or fold.
-    let lines = |tree: &Tree| i64::from(super::structure_merge::cost(&tree.nodes));
+    let lines = |tree: &Tree| i64::from(text_cost(function, calls, tree));
     let added = i64::from(tree.stats.gotos) - i64::from(plain.stats.gotos);
     if shortening_pays(lines(&plain) - lines(&tree), added) {
         let mut tree = tree;
@@ -7954,22 +7957,62 @@ fn build_inner(
     }
 }
 
+/// Whether an effect is a stack-cookie check, which the text leaves out
+/// (`condense`).
+fn left_out_call(function: &Function, calls: &CallTable, value: ValueId) -> bool {
+    matches!(function.value(value).op, Op::Call(_))
+        && calls.of_value(value).is_some_and(|call| call.keeps_result)
+}
+
+/// Whether a statement is a call whose only result is read once: `condense`
+/// may print it where it is read. (An operation of the machine whose result
+/// is a flags value stands on its own line.)
+fn may_fold(function: &Function, statement: &Stmt) -> bool {
+    let Stmt::Effect { value, binds } = statement else {
+        return false;
+    };
+    let mut results = binds
+        .iter()
+        .map(|&bind| function.value(bind))
+        .filter(|bound| bound.class != Class::Mem);
+    matches!(function.value(*value).op, Op::Call(_))
+        && matches!(
+            (results.next(), results.next()),
+            (Some(result), None) if result.uses == 1 && result.class != Class::Flags
+        )
+}
+
+/// About the lines a tree prints, the arms printed once for several tests
+/// (`joined_tests`) counted once.
+fn text_cost(function: &Function, calls: &CallTable, tree: &Tree) -> u32 {
+    let silent = |value| left_out_call(function, calls, value);
+    super::structure_merge::text_cost(&tree.nodes, &tree.label_used, &silent)
+}
+
 /// The layout [`build_inner`] chooses among those `layout` makes,
 /// finished, and how to make it again: whether it is the extended layout,
 /// and the tails it leaves copied.
 fn choose_layout(
     function: &Function,
+    calls: &CallTable,
     structured: bool,
     layout: impl Fn(bool, &[bool], &mut bool) -> Result<(Tree, Vec<bool>), EmitError>,
 ) -> Result<(Tree, (bool, Vec<bool>)), EmitError> {
     let mut fired = false;
+    let cost = |tree: &Tree| text_cost(function, calls, tree);
     let joined = layout(true, &[], &mut fired);
     let (base, extended) = if !fired && joined.is_ok() {
         (joined, true)
     } else {
         let copied = layout(false, &[], &mut fired);
         match (joined, copied) {
-            (Ok(joined), Ok(copied)) if copied.0.stats.gotos < joined.0.stats.gotos => {
+            // Fewer jumps, or as many and a shorter text.
+            (Ok(joined), Ok(copied))
+                if copied.0.stats.gotos < joined.0.stats.gotos
+                    || (structured
+                        && copied.0.stats.gotos == joined.0.stats.gotos
+                        && cost(&copied.0) < cost(&joined.0)) =>
+            {
                 (Ok(copied), false)
             }
             (Ok(joined), _) => (Ok(joined), true),
@@ -7980,7 +8023,7 @@ fn choose_layout(
     let (tree, unshared) = if !structured || !copies.contains(&true) {
         (base, Vec::new())
     } else {
-        shared_layout(base, copies, |unshared| {
+        shared_layout(base, copies, cost, |unshared| {
             layout(extended, unshared, &mut false)
         })
     };
@@ -8046,17 +8089,18 @@ fn indirect_targets(function: &Function) -> Vec<bool> {
 }
 
 /// The tree with the tails `base` copies (other than bare exits) laid out
-/// once each, where their paths meet, when that makes no more `goto`s and
-/// fewer lines; otherwise `base`. A tail the shared layout reaches only by
+/// once each, where their paths meet, when that makes fewer lines and
+/// `goto`s; otherwise `base`. A tail the shared layout reaches only by
 /// a `goto` is copied again and the tree is made once more: copies are
 /// exact C, and a join the structure can only reach by jumping is no
 /// likelier to be the source than the copies.
 fn shared_layout(
     base: Tree,
     mut unshared: Vec<bool>,
+    cost: impl Fn(&Tree) -> u32,
     layout: impl Fn(&[bool]) -> Result<(Tree, Vec<bool>), EmitError>,
 ) -> (Tree, Vec<bool>) {
-    let lines = super::structure_merge::cost(&base.nodes);
+    let lines = cost(&base);
     for _ in 0..MAX_SHARING_ROUNDS {
         let Ok((tree, _)) = layout(&unshared) else {
             break;
@@ -8069,8 +8113,14 @@ fn shared_layout(
             }
         }
         if !jumped {
-            if tree.stats.gotos <= base.stats.gotos
-                && super::structure_merge::cost(&tree.nodes) < lines
+            // Fewer lines and no more `goto`s, or lines and `goto`s
+            // together fewer without deeper nesting.
+            let shared = cost(&tree);
+            let (now, before) = (tree.stats.gotos, base.stats.gotos);
+            if (now <= before && shared < lines)
+                || (shared + now < lines + before
+                    && super::structure_merge::nesting(&tree.nodes)
+                        <= super::structure_merge::nesting(&base.nodes))
             {
                 return (tree, unshared);
             }
@@ -8325,24 +8375,20 @@ fn build_layout(
     let mut label_used = builder.label_used;
     let mut stats = builder.stats;
     let mut goto_causes = builder.goto_causes;
-    let silent = |value: ValueId| {
-        // A stack-cookie check, which the text leaves out (`condense`).
-        matches!(function.value(value).op, Op::Call(_))
-            && calls.of_value(value).is_some_and(|call| call.keeps_result)
-    };
-    let mut chains = super::structure_merge::Chains::new(&silent);
+    let silent = |value: ValueId| left_out_call(function, calls, value);
+    let folds = |statement: &Stmt| may_fold(function, statement);
+    let mut chains = super::structure_merge::Chains::new(&silent, &folds);
     chains.enabled = shorten;
     // Without the shortening passes, whether they would change anything:
     // run on a copy.
     let would_shorten = !shorten && {
         let mut nodes = nodes.clone();
         let mut label_used = label_used.clone();
-        let mut chains = super::structure_merge::Chains::new(&silent);
+        let mut chains = super::structure_merge::Chains::new(&silent, &folds);
         if structured {
             super::structure_merge::merge_tails(
                 &mut nodes,
                 &mut label_used,
-                &builder.tail,
                 &builder.copied,
                 &mut goto_causes.clone(),
                 &mut chains,
@@ -8356,13 +8402,12 @@ fn build_layout(
             &label_used,
             &silent,
         );
-        chains.gotos > 0 || super::structure_merge::cost(&nodes) < before
+        chains.changed || super::structure_merge::cost(&nodes) < before
     };
     if structured {
         let merged = super::structure_merge::merge_tails(
             &mut nodes,
             &mut label_used,
-            &builder.tail,
             &builder.copied,
             &mut goto_causes,
             &mut chains,
