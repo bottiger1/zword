@@ -120,6 +120,33 @@ impl Prototype {
         })
     }
 
+    /// The registers of the parameters where the row declares one of them a
+    /// floating-point number ([`declared_numbers`]): the parameters are then
+    /// no sequence of integer registers.
+    pub(super) fn numbers(
+        self,
+        convention: CallConvention,
+    ) -> Option<Vec<(&'static str, Option<FloatLane>)>> {
+        declared_numbers(
+            convention,
+            super::protos::by_row_id(super::protos::RowId(self.row))?,
+        )
+    }
+
+    /// The prototype, unless it declares a floating-point parameter: what
+    /// takes the parameters for the integer registers in order.
+    pub fn of_integers(self) -> Option<Self> {
+        let floats = super::protos::by_row_id(super::protos::RowId(self.row)).is_some_and(|row| {
+            row.params().any(|param| {
+                matches!(
+                    param.ty.resolved().kind(),
+                    super::protos::TypeKind::Float(_)
+                )
+            })
+        });
+        (!floats).then_some(self)
+    }
+
     /// A count read from a C++ symbol (see [`ITANIUM_EXACT_ROW`]): it says
     /// nothing about types or the result.
     pub fn from_itanium_symbol(self) -> bool {
@@ -1704,7 +1731,8 @@ pub(super) fn ambiguous_floats(
     mask
 }
 
-/// Whether the direct callee of `site` has code its analysis did not follow
+/// Whether the callee of `site` is not known (an import, a call through a
+/// pointer), or a direct one has code its analysis did not follow
 /// ([`ArgumentUses::unfollowed`](super::callee_reads::ArgumentUses)), a
 /// switch it could not resolve, say. What it was found to read is then less
 /// than what it may read: an XMM register that nothing shows it to take
@@ -1712,13 +1740,18 @@ pub(super) fn ambiguous_floats(
 /// call f` sets the third of three), and is shown as one the callee may
 /// not take.
 fn unfollowed_callee(site: &CallSite, callees: &dyn CalleeSource) -> bool {
-    let (Target::Direct { address }, Some(convention)) = (site.target, site.convention) else {
+    let Some(convention) = site.convention.filter(|convention| {
+        matches!(
+            convention,
+            CallConvention::MicrosoftX64 | CallConvention::SysvAmd64
+        )
+    }) else {
         return false;
     };
-    matches!(
-        convention,
-        CallConvention::MicrosoftX64 | CallConvention::SysvAmd64
-    ) && callees.argument_uses(address, convention).unfollowed
+    match site.target {
+        Target::Direct { address } => callees.argument_uses(address, convention).unfollowed,
+        Target::Indirect { .. } => true,
+    }
 }
 
 /// Microsoft x64: what the direct callee of `site` reads at entry
@@ -4266,6 +4299,91 @@ fn arguments(
     (args, source)
 }
 
+/// The registers the parameters of the library function `row` declares
+/// travel in, in the order declared, and whether each is a number and of
+/// which width; `None` unless one of them is a floating-point number and all
+/// of them travel in registers of `convention`.
+pub(super) fn declared_numbers(
+    convention: CallConvention,
+    row: super::protos::Prototype,
+) -> Option<Vec<(&'static str, Option<FloatLane>)>> {
+    use super::protos::{FloatKind, TypeKind};
+    let abi = match convention {
+        CallConvention::SysvAmd64 => super::abi::AbiId::SysvAmd64,
+        CallConvention::MicrosoftX64 => super::abi::AbiId::MicrosoftX64,
+        _ => return None,
+    };
+    if row.is_unprototyped() || row.is_variadic() {
+        return None;
+    }
+    let assignment = row.assign(abi)?;
+    if assignment.status != super::abi::AssignStatus::Complete {
+        return None;
+    }
+    let places = row
+        .params()
+        .zip(&assignment.params)
+        .map(|(param, loc)| {
+            let super::abi::Place::Regs(list) = &loc.place else {
+                return None;
+            };
+            let [register] = list.as_slice() else {
+                return None;
+            };
+            let lane = match param.ty.resolved().kind() {
+                TypeKind::Float(FloatKind::Float) => Some(FloatLane::Float),
+                TypeKind::Float(FloatKind::Double) => Some(FloatLane::Double),
+                _ if register.starts_with("xmm") => return None,
+                _ => None,
+            };
+            loc.certain.then_some((*register, lane))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (places.len() == row.param_count() && places.iter().any(|(_, lane)| lane.is_some()))
+        .then_some(places)
+}
+
+/// What the registers of `places` ([`declared_numbers`]) hold at a call. A
+/// register that holds nothing known ends the list, which is then shorter
+/// than the declaration.
+fn declared_arguments(
+    function: &Function,
+    site: &CallSite,
+    places: &[(&'static str, Option<FloatLane>)],
+    calls_at: &BTreeSet<InsnIx>,
+) -> Vec<RecoveredArg> {
+    places
+        .iter()
+        .map_while(|&(root, declared)| {
+            let var = register(function, root)?;
+            let arg = site
+                .args
+                .iter()
+                .find(|arg| arg.loc == ArgLoc::Register(var))?;
+            let Some(declared) = declared else {
+                return (held(function, arg) != Held::Unknown).then(|| RecoveredArg {
+                    place: ArgPlace::Register(var),
+                    value: narrow_argument(function, arg.value, calls_at),
+                    confidence: Confidence::High,
+                    float: None,
+                });
+            };
+            if float_held(function, arg) == Held::Unknown {
+                return None;
+            }
+            let (value, lane) = float_lane(function, arg.value)
+                .filter(|(_, lane)| *lane == declared)
+                .unwrap_or((arg.value, FloatLane::Register));
+            Some(RecoveredArg {
+                place: ArgPlace::Register(var),
+                value,
+                confidence: Confidence::High,
+                float: Some(lane),
+            })
+        })
+        .collect()
+}
+
 /// A tail call's stack arguments (`CallSite::stack`) appended to `args`,
 /// the register arguments in the convention's order. Stack arguments
 /// follow a full set of register positions: a position the list did not
@@ -5042,11 +5160,15 @@ fn first_slot_offset(
 /// The last arguments of a call whose registers may only be left over from
 /// a read before it: how many the callee is proven not to use
 /// (`RecoveredCall::unread`), how many hold [`base_address`]
-/// (`RecoveredCall::bases`), and how many it is not known to use. One written for the call and read by nothing
-/// else is an argument, whatever the callee does with it, and so is
+/// (`RecoveredCall::bases`), and how many it is not known to use. One
+/// written for the call and read by nothing else is an argument, whatever the callee does with it, and so is
 /// everything before it. So are the function's own parameter handed on,
 /// and the first argument: `if (p) p->empty();` reads `p` before it passes
 /// it to a member function that ignores its object.
+///
+/// A parameter of the function's own that is listed only because a register
+/// past it is, is as doubtful as that register where the callee's own code
+/// was followed and neither is found in use.
 fn leftovers(
     function: &Function,
     site: &CallSite,
@@ -5061,42 +5183,50 @@ fn leftovers(
     }) else {
         return (0, 0, 0);
     };
-    let last = |wanted: &dyn Fn(usize, &RecoveredArg) -> bool| {
+    let last = |own: bool, wanted: &dyn Fn(usize, &RecoveredArg) -> bool| {
+        let mut any = false;
         args.iter()
             .rev()
             .take_while(|arg| {
                 let ArgPlace::Register(var) = arg.place else {
                     return false;
                 };
-                let read = site
+                let doubtful = site
                     .args
                     .iter()
                     .find(|raw| raw.loc == ArgLoc::Register(var))
-                    .is_some_and(|raw| raw.spare && held(function, raw) == Held::Set);
-                arg.float.is_none()
-                    && read
+                    .is_some_and(|raw| match held(function, raw) {
+                        Held::Set => raw.spare,
+                        Held::Entry => own && any,
+                        Held::Unknown => false,
+                    });
+                let last = arg.float.is_none()
+                    && doubtful
                     && argument_registers(convention)
                         .iter()
                         .position(|root| register(function, root) == Some(var))
-                        .is_some_and(|index| index > 0 && wanted(index, arg))
+                        .is_some_and(|index| index > 0 && wanted(index, arg));
+                any |= last;
+                last
             })
             .count()
     };
-    let (unread, used) = match site.target {
+    let (unread, used, followed) = match site.target {
         Target::Direct { address } if !args.is_empty() => {
             let uses = callees.argument_uses(address, convention);
-            let reads = callees.argument_reads(address, convention).unwrap_or(0);
-            // A register a callee followed throughout is not proven to
-            // leave unread is one it may well read late, after a call.
-            let late = if uses.unfollowed { 0 } else { !uses.unread };
-            (uses.unread, uses.used | reads | late)
+            let reads = callees.argument_reads(address, convention);
+            (
+                uses.unread,
+                uses.used | uses.late | reads.unwrap_or(0),
+                reads.is_some() && !uses.unfollowed,
+            )
         }
-        _ => (0, 0),
+        _ => (0, 0, false),
     };
     (
-        last(&|index, _| unread & (1 << index) != 0),
-        last(&|_, arg| base_address(function, arg.value).is_some()),
-        last(&|index, _| used & (1 << index) == 0),
+        last(false, &|index, _| unread & (1 << index) != 0),
+        last(false, &|_, arg| base_address(function, arg.value).is_some()),
+        last(followed, &|index, _| used & (1 << index) == 0),
     )
 }
 
@@ -5693,11 +5823,22 @@ fn describe(
         .filter(|prototype| arc_contracts || prototype.row < u32::MAX - 2)
         // The image's own entry signature types the entry only.
         .filter(|prototype| !super::library_types::is_entry_row(prototype.row));
+    // A library function with a declared number among its parameters: the
+    // declaration says which registers it takes.
+    let declared_numbers = prototype
+        .filter(|_| explicit_call_arguments)
+        .and_then(|prototype| prototype.numbers(site.convention?));
+    let prototype = prototype.and_then(Prototype::of_integers);
     let contract_arg = site
         .darwin_stack_check(function)
         .map(|_| "x9")
         .or_else(|| objc_arc.and_then(ObjcArcRegister::register));
-    let (mut args, mut arity) = if contract_arg.is_some() || objc_arc.is_some() {
+    let (mut args, mut arity) = if let Some(places) = &declared_numbers {
+        (
+            declared_arguments(function, site, places, calls_at),
+            Source::Summary,
+        )
+    } else if contract_arg.is_some() || objc_arc.is_some() {
         let argument = contract_arg
             .and_then(|root| register(function, root))
             .and_then(|var| {
@@ -5792,6 +5933,9 @@ fn describe(
             || match arity {
                 Source::Prototype => prototype
                     .is_some_and(|prototype| args.len() < usize::from(prototype.parameters)),
+                Source::Summary if declared_numbers.is_some() => declared_numbers
+                    .as_ref()
+                    .is_some_and(|places| args.len() < places.len()),
                 Source::Summary if contract_arg.is_some() || objc_arc.is_some() => args.is_empty(),
                 _ => false,
             });
@@ -5841,11 +5985,29 @@ fn describe(
         arity = Source::Summary;
     }
     let (unread, bases) = if explicit_call_arguments && !hide_arguments && prototype.is_none() {
-        let (unread, bases, doubtful) = leftovers(function, site, &args, callees);
+        // System V passes numbers in registers of their own, listed last:
+        // that a call has one says nothing about the integers before it.
+        let numbers = match site.convention {
+            Some(CallConvention::SysvAmd64) => args
+                .iter()
+                .rev()
+                .take_while(|arg| arg.float.is_some())
+                .count(),
+            _ => 0,
+        };
+        let integers = args.len() - numbers;
+        let (unread, bases, doubtful) = leftovers(function, site, &args[..integers], callees);
+        // The header names the last registers of a list: before numbers
+        // those are marked instead.
+        let (unread, bases) = if numbers == 0 {
+            (unread, bases)
+        } else {
+            (0, 0)
+        };
         // Nothing but the register's content speaks for these: an earlier
         // call or an instruction already had the value. The text marks them
         // (`/*?*/`), those the callee is proven not to use in its header.
-        let (shown, listed) = (args.len(), args.len() - unread);
+        let (shown, listed) = (integers, integers - unread);
         if arity == Source::Heuristic {
             for arg in &mut args[listed.min(shown - doubtful)..listed] {
                 arg.confidence = Confidence::Low;
@@ -5882,7 +6044,7 @@ fn describe(
         incomplete_arguments,
         hide_arguments,
         variadic: prototype.map(|prototype| prototype.variadic),
-        prototyped: prototype.is_some(),
+        prototyped: prototype.is_some() || declared_numbers.is_some(),
         float_unshown: false,
         integer_unshown: false,
         undecided_positions: 0,

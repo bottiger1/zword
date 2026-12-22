@@ -520,7 +520,10 @@ fn char_pointer_parameter(
         } else {
             return false;
         };
-        let Some(prototype) = callees.prototype(&callee) else {
+        let Some(prototype) = callees
+            .prototype(&callee)
+            .and_then(super::calls::Prototype::of_integers)
+        else {
             return false;
         };
         let Some(row) = protos::by_row_id(protos::RowId(prototype.row)) else {

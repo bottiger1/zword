@@ -1064,7 +1064,10 @@ impl<'a> Pass<'a> {
             } else {
                 Callee::Address(call.target?)
             };
-            let prototype = self.callees.prototype(&callee)?;
+            let prototype = self
+                .callees
+                .prototype(&callee)
+                .and_then(calls::Prototype::of_integers)?;
             let row = protos::by_row_id(protos::RowId(prototype.row))?;
             if row.is_unprototyped() || call.args.len() > row.param_count() && !row.is_variadic() {
                 return None;
@@ -1503,6 +1506,7 @@ impl<'a> Pass<'a> {
             if let Some(own) = self
                 .callees
                 .prototype(&Callee::Address(self.function.entry))
+                .and_then(calls::Prototype::of_integers)
                 .filter(|own| !own.from_itanium_symbol())
             {
                 self.own_prototype(own.row, facts);
