@@ -1669,7 +1669,9 @@ fn decode_x86(
         tail.pass(&instruction);
         let mut strict = Hash::new(b'x');
         let mut loose = Hash::new(b'l');
-        strict.u32(instruction.code() as u32);
+        // A branch by its operation, whichever distance the assembler gave
+        // it: how far the target lies is the linker's placement.
+        strict.u32(instruction.code().as_near_branch() as u32);
         loose.u32(instruction.mnemonic() as u32);
         strict.byte(
             u8::from(instruction.has_rep_prefix())

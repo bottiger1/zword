@@ -822,3 +822,9 @@ for e in base edit; do
     -o cold_pad_${e}_n.elf cold_pad.c
   strip --strip-all -o cold_pad_$e.elf cold_pad_${e}_n.elf
 done
+# jump_width.c: the same jump with a distance of one byte and of four.
+for e in base edit; do
+  def=; [ $e = edit ] && def=-DEDIT
+  gcc $B -Wl,-e,jw_main -fno-toplevel-reorder $def -o jump_width_${e}_n.elf jump_width.c
+  strip --strip-all -o jump_width_$e.elf jump_width_${e}_n.elf
+done

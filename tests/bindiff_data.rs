@@ -3100,6 +3100,25 @@ fn zeros_a_linker_puts_behind_a_cold_part_are_no_code_of_it() {
 }
 
 #[test]
+fn the_same_jump_over_another_distance_is_no_change() {
+    // jw_mid grows between jw_near and the function it jumps to, so that
+    // the jump needs a distance of four bytes instead of one.
+    let scratch = Scratch::new("bindiff-data-jump-width");
+    let store = scratch.0.join("store");
+    let names = symbols(&fixture("jump_width_base_n.elf"));
+    for stripped in ["_n", ""] {
+        let old = fixture(&format!("jump_width_base{stripped}.elf"));
+        let new = fixture(&format!("jump_width_edit{stripped}.elf"));
+        let identical = rows(&store, &old, &new, "identical", &[], &names);
+        for function in ["jw_near", "jw_sink"] {
+            assert!(identical.contains_key(function), "{old}: {identical:?}");
+        }
+        let changed = rows(&store, &old, &new, "changed", &[], &names);
+        assert!(changed.contains_key("jw_mid"), "{old}: {changed:?}");
+    }
+}
+
+#[test]
 fn code_a_function_jumps_to_that_jumps_back_into_it_is_compared_as_its_own() {
     // jb_one and jb_two both jump to the block jb_rare, which jumps back
     // into the middle of jb_one: nothing ties the block to one function as
