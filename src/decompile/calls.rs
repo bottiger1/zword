@@ -429,7 +429,8 @@ pub trait CalleeSource {
     /// The integer argument registers of `convention` that no code a call
     /// of the function of the image at `address` reaches reads as an
     /// argument, and those that some does
-    /// (`callee_reads::resolve_argument_uses`): each bit is proven, none
+    /// (`callee_reads::resolve_argument_uses`), and the registers a call
+    /// destroys: each bit is proven, none
     /// where nothing is known.
     fn argument_uses(
         &self,
@@ -5013,12 +5014,15 @@ pub(crate) fn base_address(function: &Function, value: ValueId) -> Option<u64> {
 /// Whether a direct call under Microsoft x64 is known to pass nothing on
 /// the stack. The convention gives the first four arguments a register
 /// position each, so a call with a stack argument also has a third and a
-/// fourth one: in R8 and R9, or in XMM2 and XMM3. A position whose integer
-/// register holds what an earlier call left there, not known, and whose
-/// XMM register holds no candidate argument has none ([`held`]). A
-/// compiler that sees that the callee never uses a register may leave it
+/// fourth one: in R8 and R9, or in XMM2 and XMM3. A position has none where
+/// both its registers hold what an earlier call left there: on every way to
+/// the call (`since`), a callee shown to destroy the register follows the
+/// last write of it. That a callee is not known to keep a register proves
+/// nothing: MSVC keeps values in volatile registers over a call of a
+/// function that leaves them alone.
+/// A compiler that sees that the callee never uses a register may leave it
 /// as it is, so only a position whose register the callee is proven to use
-/// or to hand on to code nobody knows says so.
+/// says so ([`ArgumentUses::used`](super::callee_reads::ArgumentUses)).
 /// System V assigns stack slots apart from the registers (a structure
 /// passed by value takes them with registers left over): never known.
 fn passes_no_stack_argument(
@@ -5026,17 +5030,19 @@ fn passes_no_stack_argument(
     site: &CallSite,
     address: u64,
     convention: CallConvention,
+    since: Option<&[[super::register_flow::Since; 2]; 4]>,
     callees: &dyn CalleeSource,
 ) -> bool {
-    if convention != CallConvention::MicrosoftX64 {
+    let Some(since) = since.filter(|_| convention == CallConvention::MicrosoftX64) else {
         return false;
-    }
+    };
     let used = callees.argument_uses(address, convention).used;
     argument_registers(convention)
         .iter()
         .enumerate()
-        .filter(|(index, _)| used & (1 << index) != 0)
-        .any(|(index, root)| {
+        .zip(since)
+        .filter(|((index, _), _)| used & (1 << index) != 0)
+        .any(|((index, root), [integer, float])| {
             // A register with an unknown nothing else needed is no
             // candidate of the site (`ssa_build::Sink::peek`).
             let unknown = register(function, root).is_some_and(|var| {
@@ -5045,17 +5051,20 @@ fn passes_no_stack_argument(
                     .find(|arg| arg.loc == ArgLoc::Register(var))
                     .is_none_or(|arg| held(function, arg) == Held::Unknown)
             });
-            let float = register(function, &format!("xmm{index}"));
+            let listed = register(function, &format!("xmm{index}")).is_some_and(|float| {
+                site.args
+                    .iter()
+                    .any(|arg| arg.loc == ArgLoc::Register(float))
+            });
+            let destroys = |register: usize| {
+                move |callee| {
+                    callees.argument_uses(callee, convention).destroyed & (1 << register) != 0
+                }
+            };
             unknown
-                && !float.is_some_and(|float| {
-                    site.args
-                        .iter()
-                        .any(|arg| arg.loc == ArgLoc::Register(float))
-                        || function
-                            .values
-                            .iter()
-                            .any(|value| matches!(value.op, Op::LiveIn(var) if var == float))
-                })
+                && !listed
+                && integer.destroyed(destroys(index))
+                && float.destroyed(destroys(8 + index))
         })
 }
 
@@ -5361,6 +5370,7 @@ fn describe(
     explicit_call_arguments: bool,
     arc_contracts: bool,
     guard_dispatch: bool,
+    since: Option<&[[super::register_flow::Since; 2]; 4]>,
 ) -> RecoveredCall {
     let import = function
         .insns
@@ -5650,7 +5660,9 @@ fn describe(
                     // A callee that reads such a slot itself says there is
                     // an argument, whatever the registers say.
                     if stale & read == 0
-                        && passes_no_stack_argument(function, site, address, convention, callees)
+                        && passes_no_stack_argument(
+                            function, site, address, convention, since, callees,
+                        )
                     {
                         (0, 0)
                     } else {
@@ -6002,6 +6014,7 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
         false,
         false,
         false,
+        &BTreeMap::new(),
     )
 }
 
@@ -6057,6 +6070,7 @@ fn home_callee_reads(
 /// (`SemanticProfile::carries_registers_through_loads`). `guard_dispatch`:
 /// the profile shows a Control Flow Guard dispatch as a call through its
 /// target (`SemanticProfile::dispatches_guard_targets`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn recover_with_objc_arc(
     function: &Function,
     callees: &dyn CalleeSource,
@@ -6065,6 +6079,7 @@ pub(super) fn recover_with_objc_arc(
     arc_contracts: bool,
     carry_through_loads: bool,
     guard_dispatch: bool,
+    since_written: &BTreeMap<u64, [[super::register_flow::Since; 2]; 4]>,
 ) -> CallTable {
     let mut frames: Vec<(VarId, Frame)> = Vec::new();
     let mut frame_for = |convention: Option<CallConvention>| -> Option<usize> {
@@ -6129,6 +6144,10 @@ pub(super) fn recover_with_objc_arc(
                 explicit_call_arguments,
                 arc_contracts,
                 guard_dispatch,
+                function
+                    .insns
+                    .get(instruction as usize)
+                    .and_then(|insn| since_written.get(&insn.address)),
             );
             let index = table.calls.len() as u32;
             match value {

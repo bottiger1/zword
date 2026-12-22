@@ -1785,6 +1785,20 @@ impl CalleeNames {
     }
 }
 
+/// Whether the import `name` hands its caller's registers back: a stack
+/// probe, the check of a pointer's target (Control Flow Guard), which MSVC
+/// calls with the arguments of the call that follows in place, and the hooks
+/// `-pg` calls at a function's start, before the function has read its
+/// arguments.
+pub(super) fn keeps_registers(name: &str) -> bool {
+    let plain = name.split('@').next().unwrap_or(name);
+    super::callee_reads::is_stack_probe(name)
+        || matches!(
+            plain,
+            "mcount" | "_mcount" | "__fentry__" | "_guard_check_icall"
+        )
+}
+
 impl CalleeSource for CalleeNames {
     fn name(&self, address: u64) -> Option<String> {
         self.functions
@@ -2111,31 +2125,7 @@ impl CalleeSource for CalleeNames {
         convention: crate::ir::CallConvention,
     ) -> Option<super::callee_reads::FloatResults> {
         use super::callee_reads::Import;
-        let import = |address: u64| {
-            let stub = self
-                .functions
-                .get(&address)
-                .filter(|entry| matches!(entry.source, NameSource::ImportStub));
-            if !(self.bound_functions.contains_key(&address)
-                || self.defined_stubs.contains(&address)
-                || self.elf_slots.contains(&address)
-                || self.slots.contains_key(&address)
-                || stub.is_some())
-            {
-                return None;
-            }
-            let probe = stub
-                .or_else(|| self.slots.get(&address))
-                .is_some_and(|entry| {
-                    super::callee_reads::is_stack_probe(&entry.raw)
-                        || super::callee_reads::is_stack_probe(&entry.name)
-                });
-            Some(if probe {
-                Import::StackProbe
-            } else {
-                Import::Convention
-            })
-        };
+        let import = |address: u64| self.import_kind(address, &super::callee_reads::is_stack_probe);
         match import(address) {
             Some(Import::Convention) => {
                 return Some(super::callee_reads::FloatResults {
@@ -2240,17 +2230,25 @@ impl CalleeSource for CalleeNames {
         address: u64,
         convention: crate::ir::CallConvention,
     ) -> super::callee_reads::ArgumentUses {
-        if self.bound_functions.contains_key(&address)
-            || self.elf_slots.contains(&address)
-            || self.slots.contains_key(&address)
-            || self.import_stub(address)
-        {
-            return Default::default();
+        use super::callee_reads::{ArgumentUses, Import, destroyed_arguments};
+        let import = |address: u64| self.import_kind(address, &keeps_registers);
+        match import(address) {
+            // No compiler sees into it: it may do with a register what the
+            // convention lets it.
+            Some(Import::Convention) => ArgumentUses {
+                destroyed: destroyed_arguments(
+                    super::register_flow::volatile(convention),
+                    convention,
+                ),
+                ..ArgumentUses::default()
+            },
+            Some(Import::StackProbe) => ArgumentUses::default(),
+            None => self
+                .reads
+                .as_ref()
+                .map(|reads| reads.argument_uses(address, convention, import))
+                .unwrap_or_default(),
         }
-        self.reads
-            .as_ref()
-            .map(|reads| reads.argument_uses(address, convention))
-            .unwrap_or_default()
     }
 
     fn body_signature(
@@ -2317,6 +2315,38 @@ impl CalleeNames {
         self.functions
             .get(&address)
             .is_some_and(|entry| entry.source == NameSource::ImportStub)
+    }
+
+    /// What stands at `address` when it is no code of the image's own: a PLT
+    /// entry, an import slot or an import's stub, reached through a binding
+    /// no compiler sees into. `keeps` says by its name whether an import is
+    /// one that leaves the registers alone.
+    fn import_kind(
+        &self,
+        address: u64,
+        keeps: &dyn Fn(&str) -> bool,
+    ) -> Option<super::callee_reads::Import> {
+        use super::callee_reads::Import;
+        let stub = self
+            .functions
+            .get(&address)
+            .filter(|entry| matches!(entry.source, NameSource::ImportStub));
+        if !(self.bound_functions.contains_key(&address)
+            || self.defined_stubs.contains(&address)
+            || self.elf_slots.contains(&address)
+            || self.slots.contains_key(&address)
+            || stub.is_some())
+        {
+            return None;
+        }
+        let kept = stub
+            .or_else(|| self.slots.get(&address))
+            .is_some_and(|entry| keeps(&entry.raw) || keeps(&entry.name));
+        Some(if kept {
+            Import::StackProbe
+        } else {
+            Import::Convention
+        })
     }
 
     /// What the image holds at `address` (`CalleeSource::address_name`):
