@@ -3420,10 +3420,10 @@ mod callee_log {
         /// written also when 0.
         register_hand_ons: BTreeMap<u64, u32>,
         /// `CalleeSource::argument_uses` answers that say anything, by
-        /// address: the unread registers, the used ones shifted left by 8
-        /// and the destroyed ones by 16. Encoded after the register
+        /// address: the unread registers, the used ones shifted left by 8,
+        /// the destroyed ones by 16 and the ones read late by 32. Encoded after the register
         /// hand-ons, which are then written even when empty.
-        argument_uses: BTreeMap<u64, u32>,
+        argument_uses: BTreeMap<u64, u64>,
         /// `CalleeSource::left_alone` answers that are not 0, by address.
         /// Encoded last, only when not empty; the argument uses are then
         /// written even when empty.
@@ -3625,23 +3625,27 @@ mod callee_log {
             if call_used {
                 out.push(u8::from(self.clears_call_used));
             }
-            let mut push_masks = |masks: &BTreeMap<u64, u32>| {
+            fn push_masks<T: Copy + Into<u64>>(
+                out: &mut Vec<u8>,
+                entry: u64,
+                masks: &BTreeMap<u64, T>,
+            ) {
                 push_varint(out, masks.len() as u64);
                 let mut previous = entry;
                 for (&address, &mask) in masks {
                     push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
-                    push_varint(out, u64::from(mask));
+                    push_varint(out, mask.into());
                     previous = address;
                 }
-            };
+            }
             if registers {
-                push_masks(&self.register_hand_ons);
+                push_masks(out, entry, &self.register_hand_ons);
             }
             if uses {
-                push_masks(&self.argument_uses);
+                push_masks(out, entry, &self.argument_uses);
             }
             if !self.left_alone.is_empty() {
-                push_masks(&self.left_alone);
+                push_masks(out, entry, &self.left_alone);
             }
         }
 
@@ -4061,7 +4065,11 @@ mod callee_log {
     }
 
     /// Register masks by address, none of them 0.
-    fn read_masks(input: &mut Reader<'_>, entry: u64, what: &str) -> Result<BTreeMap<u64, u32>> {
+    fn read_masks<T: TryFrom<u64> + Default + PartialEq>(
+        input: &mut Reader<'_>,
+        entry: u64,
+        what: &str,
+    ) -> Result<BTreeMap<u64, T>> {
         let count = input.varint()?;
         ensure!(
             count <= input.0.len() as u64,
@@ -4071,9 +4079,9 @@ mod callee_log {
         let mut previous = entry;
         for _ in 0..count {
             let address = previous.wrapping_add(unzigzag(input.varint()?) as u64);
-            let mask = u32::try_from(input.varint()?)
+            let mask = T::try_from(input.varint()?)
                 .ok()
-                .filter(|&mask| mask != 0);
+                .filter(|mask| *mask != T::default());
             let Some(mask) = mask else {
                 bail!("callee answers have an invalid {what}");
             };
@@ -4582,9 +4590,10 @@ mod callee_log {
                 .copied()
                 .unwrap_or(0);
             ArgumentUses {
-                unread: masks & 0x7f,
-                used: masks >> 8 & 0xff,
-                destroyed: masks >> 16,
+                unread: (masks & 0x7f) as u32,
+                used: (masks >> 8 & 0xff) as u32,
+                late: (masks >> 32) as u32,
+                destroyed: (masks >> 16 & 0xffff) as u32,
                 unfollowed: masks & 0x80 != 0,
             }
         }
@@ -5037,6 +5046,7 @@ mod callee_log {
                 | u32::from(answer.unfollowed) << 7
                 | (answer.used & 0xff) << 8
                 | (answer.destroyed & 0xffff) << 16;
+            let masks = u64::from(masks) | u64::from(answer.late) << 32;
             if masks != 0 {
                 self.log
                     .borrow_mut()
@@ -5603,6 +5613,7 @@ mod callee_log_tests {
                 ArgumentUses {
                     unread,
                     used,
+                    late: unread & 0b10,
                     destroyed,
                     unfollowed: address == 0x9008,
                 }
@@ -5621,8 +5632,12 @@ mod callee_log_tests {
                 recording.argument_uses(address, MicrosoftX64)
             });
             assert_eq!(
-                answers.map(|uses| (uses.unread, uses.used, uses.destroyed)),
-                [(0b1000, 0b0011, 0), (0, 0, 0), (0b1111, 0, 0xff3f)]
+                answers.map(|uses| (uses.unread, uses.used, uses.destroyed, uses.late)),
+                [
+                    (0b1000, 0b0011, 0, 0),
+                    (0, 0, 0, 0),
+                    (0b1111, 0, 0xff3f, 0b10)
+                ]
             );
             let log = recording.into_log();
             let bytes = log.encode(0x1000)?;

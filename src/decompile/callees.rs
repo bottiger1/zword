@@ -1652,7 +1652,8 @@ fn record_import_library(
 /// uses: one integer register per parameter in convention order, then
 /// stack slots. A prototype whose parameters travel otherwise (a float, an
 /// aggregate split over registers) or whose locations are not certain gives
-/// no count, and the call keeps the heuristic one.
+/// no count, and the call keeps the heuristic one. One with numbers that
+/// all travel in registers is given as such (`Prototype::of_integers`).
 pub fn convert(
     prototype: protos::Prototype,
     format: &str,
@@ -1664,6 +1665,13 @@ pub fn convert(
     let abi = AbiId::default_for(format, architecture)?;
     let convention = calls::convention_for_image(format, architecture)?;
     let registers = calls::argument_registers(convention);
+    if let Some(places) = calls::declared_numbers(convention, prototype) {
+        return Some(Prototype {
+            parameters: places.len() as u8,
+            variadic: false,
+            row: prototype.row_id().0,
+        });
+    }
     let assignment = prototype.assign(abi)?;
     if assignment.status != AssignStatus::Complete || assignment.params.len() > 255 {
         return None;

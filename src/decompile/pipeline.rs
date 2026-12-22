@@ -3101,6 +3101,7 @@ fn call_reads_rax(
     }
     !target
         .and_then(|target| callees.prototype(&calls::Callee::Address(target)))
+        .and_then(calls::Prototype::of_integers)
         .is_some_and(|prototype| !prototype.variadic)
 }
 
@@ -4101,6 +4102,52 @@ fn slot_transfers(ir: &FunctionIr) -> BTreeMap<u64, u64> {
     out
 }
 
+/// List the XMM registers a library function's declaration says it takes
+/// (`calls::Prototype::numbers`) at each call of it, whatever they hold
+/// there: a value the text shows elsewhere as well (`sqrtf(x)` after `x < 0`
+/// was tested), or the function's own parameter.
+fn declared_numbers(
+    ir: &FunctionIr,
+    side: Option<&GraphSideInfo>,
+    abi: super::xmm_results::Abi,
+    callees: &dyn CalleeSource,
+    sites: &mut super::xmm_results::Sites,
+) {
+    let convention = match abi {
+        super::xmm_results::Abi::SystemV => CallConvention::SysvAmd64,
+        super::xmm_results::Abi::Microsoft => CallConvention::MicrosoftX64,
+    };
+    let registers = super::ssa_build::float_argument_registers(convention);
+    for (call, destination) in destinations(ir, side) {
+        let Some(places) = callees
+            .prototype(&match destination {
+                Destination::Function(address) => calls::Callee::Address(address),
+                Destination::Slot(slot) => calls::Callee::Slot(slot),
+            })
+            .and_then(|prototype| prototype.numbers(convention))
+        else {
+            continue;
+        };
+        let taken = registers
+            .iter()
+            .enumerate()
+            .filter(|(_, root)| places.iter().any(|(place, _)| place == *root))
+            .fold(0u8, |mask, (index, _)| mask | 1 << index)
+            & !sites.shown(call);
+        if taken != 0 {
+            *sites.results.entry(call).or_default() |= taken;
+        }
+    }
+}
+
+/// Where a call or a jump out of a function goes.
+#[derive(Clone, Copy)]
+enum Destination {
+    Function(u64),
+    /// The function a constant memory slot holds.
+    Slot(u64),
+}
+
 /// The calls and jumps out of `ir` whose destination `wanted` takes, by
 /// address: the function, or the slot of a call through one.
 fn calls_to(
@@ -4108,14 +4155,28 @@ fn calls_to(
     side: Option<&GraphSideInfo>,
     wanted: impl Fn(u64) -> bool,
 ) -> BTreeSet<u64> {
-    let mut to: BTreeMap<u64, u64> = side
+    destinations(ir, side)
+        .into_iter()
+        .filter(|(_, destination)| match *destination {
+            Destination::Function(address) | Destination::Slot(address) => wanted(address),
+        })
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// The calls and jumps out of `ir` with a constant destination, by address.
+fn destinations(ir: &FunctionIr, side: Option<&GraphSideInfo>) -> BTreeMap<u64, Destination> {
+    let mut to: BTreeMap<u64, Destination> = side
         .map(|side| tail_jump_destinations(ir, side))
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(at, address)| (at, Destination::Function(address)))
+        .collect();
     for instruction in ir.blocks.iter().flat_map(|block| &block.instructions) {
         let destination = instruction.effects.iter().find_map(|effect| match effect {
             Effect::AbiCall { target, .. } | Effect::Call { target } => match target {
-                ControlTarget::Direct { address } => Some(*address),
-                _ => crate::callee_effects::pointer_slot(target),
+                ControlTarget::Direct { address } => Some(Destination::Function(*address)),
+                _ => crate::callee_effects::pointer_slot(target).map(Destination::Slot),
             },
             _ => None,
         });
@@ -4123,8 +4184,7 @@ fn calls_to(
             to.insert(instruction.address, destination);
         }
     }
-    to.retain(|_, destination| wanted(*destination));
-    to.into_keys().collect()
+    to
 }
 
 /// The direct jumps of `ir` that leave for another function's start, the
@@ -4329,6 +4389,7 @@ pub(crate) fn native(
                 tail_jumps.entry(at).or_insert(slot);
             }
             entry_values_handed_on(ir, float_abi, callees, &tail_jumps, &mut sites);
+            declared_numbers(ir, side, float_abi, callees, &mut sites);
             if !sysv_float {
                 super::xmm_results::returns_across_kept_calls(ir, &xmm0_kept, &mut sites);
             }

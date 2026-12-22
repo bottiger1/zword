@@ -214,3 +214,84 @@ fn a_number_read_in_memory_is_an_argument() {
         "{gcc}"
     );
 }
+
+/// The declaration of a library function says which registers it takes, in
+/// which order, whatever else they and the others hold: the number a
+/// comparison read before, the function's own parameters, an integer
+/// declared after a number.
+#[test]
+fn a_library_function_takes_what_its_declaration_says() {
+    let calls: [(&str, &str, &[&str]); 4] = [
+        (
+            "numbers_gcc.so",
+            "below_root",
+            &["sqrtf(/*float*/ *(uint32_t*)&rsi->field_4)"],
+        ),
+        (
+            "numbers_o0.so",
+            "scaled",
+            &["ldexpf(/*float*/ local_c, (uint64_t)local_10)"],
+        ),
+        (
+            "numbers.dll",
+            "below_root",
+            &["sqrtf(/*float*/ *(uint32_t*)&rdx->field_4)"],
+        ),
+        (
+            "numbers_od.dll",
+            "below_root",
+            &["sqrtf(/*float*/ *(uint32_t*)(rdx + 4))"],
+        ),
+    ];
+    for (file, function, wanted) in calls {
+        Fixture::of("passed_arguments", file).check(function, wanted, wanted);
+    }
+    for (file, function, wanted) in [
+        ("numbers_gcc.so", "scaled", "ldexpf(/*xmm0*/ xmm0, rdi)"),
+        (
+            "numbers_gcc.so",
+            "turn",
+            "atan2(/*xmm0*/ xmm0, /*xmm1*/ xmm1)",
+        ),
+        // `ldexpf` is inline there: `(float)ldexp((double)a, n)`.
+        (
+            "numbers.dll",
+            "scaled",
+            "ldexp(/*double*/ __double_bits((double)xmm0), rdx)",
+        ),
+        ("numbers.dll", "turn", "atan2(/*xmm0*/ xmm0, /*xmm1*/ xmm1)"),
+        (
+            "numbers.dll",
+            "swapped",
+            "fmod(/*xmm0*/ xmm1, /*xmm1*/ xmm0)",
+        ),
+        (
+            "numbers_o0.so",
+            "swapped",
+            "fmod(/*double*/ local_18, /*double*/ local_10)",
+        ),
+    ] {
+        let fixture = Fixture::of("passed_arguments", file);
+        fixture.check(function, &[wanted], &[wanted]);
+        for flags in [&[][..], &["--readable"][..]] {
+            let text = fixture.text(function, flags);
+            assert!(!text.contains("// partial: "), "{file} {function}: {text}");
+            assert!(
+                !text.contains("arguments inferred"),
+                "{file} {function}: {text}"
+            );
+        }
+    }
+}
+
+/// `doubled(fabsf(s->base), n)`: GCC -O0 loads `n` into EDX, copies it to
+/// EDI, and leaves RSI as it came. Neither is shown to be an argument, and
+/// the number passed beside them does not make them one.
+#[test]
+fn a_number_does_not_vouch_for_the_integers_before_it() {
+    let list = "doubled(v1, /*?*/ rsi, /*?*/ v1, /*float*/ ";
+    Fixture::of("passed_arguments", "numbers_o0.so").check("doubled_size", &[list], &[list]);
+    // The MSVC callee's own code settles both positions.
+    let settled = "(/*xmm0*/ v1, home_10)";
+    Fixture::of("passed_arguments", "numbers_od.dll").check("doubled_size", &[settled], &[settled]);
+}
