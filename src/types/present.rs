@@ -6350,6 +6350,11 @@ impl Context<'_> {
     /// Taken as given: a pointer to a structure points to such a structure,
     /// and a callee leaves 0 or 1 in the `_Bool`s of an object it is handed
     /// as that object.
+    ///
+    /// Not seen, so such a `_Bool` stays shown as one: what a callee covers
+    /// that takes the address as an integer, as that of a global, at a
+    /// variable index, through a condition or through a variable, and a
+    /// block function on a global reached through an unnamed jump.
     fn covered_bools(
         &mut self,
         line: &SourceLine,
