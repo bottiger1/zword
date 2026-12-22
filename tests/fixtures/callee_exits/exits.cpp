@@ -62,3 +62,7 @@ extern "C" NOINLINE num reads_after(num a, num b) {
 /* `b` is still in its register there, and nothing takes it. */
 extern "C" NOINLINE num jumps_known(num a, num b) { return atoll((const char *)a); }
 extern "C" NOINLINE num calls_known(num a, num b) { return atoll((const char *)a) + 1; }
+
+/* `b` goes to the program's own `nan`. */
+extern "C" NOINLINE num jumps_own(num a, num b) { return nan((const char *)a + 2, b); }
+extern "C" NOINLINE num calls_own(num a, num b) { return nan((const char *)a, b) + 1; }

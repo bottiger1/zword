@@ -1,4 +1,4 @@
 LIBRARY outside
 EXPORTS
     outside
-    atoll
+    nan
