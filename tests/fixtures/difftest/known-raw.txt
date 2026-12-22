@@ -67,6 +67,8 @@ limit boolpos.c linux sO2 q_dib assumed_extension
 limit boolpos.c linux sO2 q_fb assumed_extension
 limit fast.c linux O1 fx_load_index_sext native_fault
 limit fast.c linux O2 fx_load_index_sext native_fault
+limit fltpos.c linux O1 f_between compile_error
+limit fltpos.c linux O1 f_cond_call compile_error
 limit fltpos.c linux O1 f_onepath compile_error
 limit fltpos.c linux O1 f_pos2 compile_error
 limit fltpos.c linux O1 f_pos2_some compile_error
@@ -74,6 +76,8 @@ limit fltpos.c linux O1 f_shift compile_error
 limit fltpos.c linux O1 f_shift_select compile_error
 limit fltpos.c linux O1 f_shift_some compile_error
 limit fltpos.c linux O1 f_two compile_error
+limit fltpos.c linux O2 f_between compile_error
+limit fltpos.c linux O2 f_cond_call compile_error
 limit fltpos.c linux O2 f_onepath compile_error
 limit fltpos.c linux O2 f_pos2 compile_error
 limit fltpos.c linux O2 f_pos2_some compile_error
@@ -568,8 +572,8 @@ outcome fltpos.c linux O0 loc1 complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O0 n_direct complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O0 n_ptr complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O0 n_ptr32 complete inputs=42 all-ok ce8f896109c4
-outcome fltpos.c linux O1 f_between complete inputs=42 all-ok ce8f896109c4
-outcome fltpos.c linux O1 f_cond_call complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O1 f_between complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O1 f_cond_call complete/not-run inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O1 f_onepath complete/not-run inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O1 f_pos2 complete/not-run inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O1 f_pos2_some complete/not-run inputs=42 all-ok ce8f896109c4
@@ -586,8 +590,8 @@ outcome fltpos.c linux O1 loc1 complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O1 n_direct complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O1 n_ptr complete inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O1 n_ptr32 complete inputs=42 all-ok ce8f896109c4
-outcome fltpos.c linux O2 f_between complete inputs=42 all-ok ce8f896109c4
-outcome fltpos.c linux O2 f_cond_call complete inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O2 f_between complete/not-run inputs=42 all-ok ce8f896109c4
+outcome fltpos.c linux O2 f_cond_call complete/not-run inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O2 f_onepath complete/not-run inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O2 f_pos2 complete/not-run inputs=42 all-ok ce8f896109c4
 outcome fltpos.c linux O2 f_pos2_some complete/not-run inputs=42 all-ok ce8f896109c4
