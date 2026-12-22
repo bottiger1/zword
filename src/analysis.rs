@@ -4042,6 +4042,12 @@ fn nothing_catches(
         })
 }
 
+/// The slot the x86-64 code at `target` jumps through when it does nothing
+/// else (an ELF PLT entry, a PE import's thunk).
+pub(crate) fn x86_64_stub_slot(image: &Image, target: u64) -> Option<u64> {
+    stub_slot(image, target, InstructionSet::X86)
+}
+
 /// The import slot a stub at `target` jumps through.
 fn stub_slot(image: &Image, target: u64, isa: InstructionSet) -> Option<u64> {
     if !image.is_executable_address(target) {

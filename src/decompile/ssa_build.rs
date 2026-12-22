@@ -58,6 +58,11 @@ pub struct BuildOptions {
     /// them unknown. Every other register the convention does not preserve
     /// stays unknown.
     pub call_results: bool,
+    /// List every argument register of a call, and every register of an
+    /// edge that leaves the function, also one that holds what an earlier
+    /// call left there or in another register, and keep every join of such
+    /// values.
+    pub list_unknown_arguments: bool,
     /// Lower an A64 conditional compare (CCMP, CCMN) to the flags it
     /// selects: the compare's flags when the condition holds on the
     /// incoming flags, else the flags of a constant compare that sets
@@ -82,6 +87,7 @@ impl Default for BuildOptions {
             record_bindings: false,
             observe_all_exits: false,
             call_results: false,
+            list_unknown_arguments: false,
             aarch64_ccmp_flags: false,
             observe_preserved: Vec::new(),
         }
@@ -4989,6 +4995,7 @@ impl<'a> Builder<'a> {
                 && !paired
                 && !moved
                 && !self.options.observe_all_exits
+                && !self.options.list_unknown_arguments
             {
                 if let Some(reach @ Reach::Lazy { .. }) =
                     self.stacks[usize::from(var)].last().copied()
@@ -5337,7 +5344,10 @@ impl<'a> Builder<'a> {
             .collect();
         // Greatest fixed point: assume every phi merges only unknowns and
         // withdraw the assumption wherever another value flows in.
-        let mut merged: HashMap<ValueId, bool> = phis.iter().map(|&phi| (phi, true)).collect();
+        // Under `list_unknown_arguments` each stays: its inputs say what the
+        // unknowns are of.
+        let merge = !self.options.list_unknown_arguments;
+        let mut merged: HashMap<ValueId, bool> = phis.iter().map(|&phi| (phi, merge)).collect();
         loop {
             let mut changed = false;
             for &phi in &phis {
@@ -5479,7 +5489,7 @@ impl<'a> Builder<'a> {
                 _ => None,
             })
             .collect();
-        let keep_all = self.options.observe_all_exits;
+        let keep_all = self.options.observe_all_exits || self.options.list_unknown_arguments;
         let assumptions = &self.function.assumptions;
         for value in &mut self.function.values {
             if let Op::Call(site) = &mut value.op {
@@ -5497,7 +5507,7 @@ impl<'a> Builder<'a> {
                             .first()
                             .and_then(|&instruction| self.function.insns.get(instruction as usize))
                             .is_some_and(|insn| self.objc_arc_calls.contains_key(&insn.address));
-                if !proved {
+                if !proved && !self.options.list_unknown_arguments {
                     // An XMM register that still holds what an earlier
                     // call left stays listed where `FloatSites::results`
                     // lists it: call recovery names it the earlier call's
@@ -6013,7 +6023,10 @@ impl Sink for Builder<'_> {
                 && position.is_some()
                 && matches!(self.stacks[usize::from(var)].last(),
                     Some(Reach::Lazy { var: source, .. }) if *source != var);
-            let value = if moved || position.is_some_and(|index| handed & (1 << index) != 0) {
+            let value = if moved
+                || self.options.list_unknown_arguments
+                || position.is_some_and(|index| handed & (1 << index) != 0)
+            {
                 Some(self.read(var)?)
             } else {
                 self.peek(var)?

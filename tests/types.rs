@@ -905,11 +905,10 @@ fn a_typed_call_shows_the_same_arguments_whatever_was_decompiled_before() {
 /// library is not the C library's.
 #[test]
 fn an_extra_argument_goes_only_where_no_unread_code_can_take_it() {
-    type Row = (&'static str, [(u64, u64); 2], bool);
     // Address of the function and its caller in the ELF and the PE, and
     // whether something may take `b * 3`. What follows a trap is not read,
     // so it stays there too.
-    let rows: [Row; 17] = [
+    let rows: [CalleeRow; 17] = [
         ("returns", [(0x1060, 0x1270), (0x1140, 0x13d0)], false),
         ("switches", [(0x1070, 0x1290), (0x1170, 0x1410)], false),
         ("traps", [(0x1110, 0x12b0), (0x1200, 0x1430)], true),
@@ -928,16 +927,52 @@ fn an_extra_argument_goes_only_where_no_unread_code_can_take_it() {
         ("jumps_own", [(0x1240, 0x1450), (0x10d0, 0x1310)], true),
         ("calls_own", [(0x1250, 0x1470), (0x1050, 0x1270)], true),
     ];
+    assert_extra_arguments("callee_exits", ["exits.so", "exits.dll"], &rows);
+}
+
+/// `tests/fixtures/callee_clobbers` (see its README): the second argument
+/// goes where the callee has called an import, or a function that uses the
+/// register itself or in what it calls, before any code that was not read: no
+/// compiler relies on an argument register over that call. It stays where the
+/// callee saves it, makes that call on one path only, or calls a function
+/// that leaves the register as it was, also when it goes on in another one.
+#[test]
+fn an_extra_argument_goes_after_a_call_that_loses_its_register() {
+    let rows: [CalleeRow; 13] = [
+        ("then_import", [(0x11a0, 0x1470), (0x11d0, 0x1480)], false),
+        ("then_pointer", [(0x11d0, 0x1490), (0x1200, 0x14a0)], false),
+        ("then_seen", [(0x1200, 0x14b0), (0x1230, 0x14c0)], false),
+        ("then_calls", [(0x12f0, 0x14d0), (0x1190, 0x1440)], false),
+        ("then_ends", [(0x1310, 0x14f0), (0x11b0, 0x1460)], false),
+        ("one_path", [(0x1230, 0x1510), (0x10c0, 0x1380)], true),
+        ("over_seen", [(0x1270, 0x1530), (0x1170, 0x1420)], true),
+        ("over_known", [(0x1290, 0x1550), (0x1120, 0x13e0)], true),
+        ("tls", [(0x12c0, 0x1570), (0x1260, 0x14e0)], true),
+        ("over_chain", [(0x1330, 0x1590), (0x1100, 0x13c0)], true),
+        ("over_address", [(0x13e0, 0x15b0), (0x12d0, 0x13a0)], true),
+        ("over_moved", [(0x1350, 0x15d0), (0x1150, 0x1400)], true),
+        ("handles", [(0x10cc, 0x15f0), (0x12f0, 0x1360)], true),
+    ];
+    assert_extra_arguments("callee_clobbers", ["clobbers.so", "clobbers.dll"], &rows);
+}
+
+/// A function's name, its address and that of its caller in the ELF and in
+/// the PE image, and whether something may take the second argument.
+type CalleeRow = (&'static str, [(u64, u64); 2], bool);
+
+/// Declares each function of the two images of `folder` with one parameter
+/// and checks that the call in its caller shows `b * 3` where it says so.
+fn assert_extra_arguments(folder: &str, files: [&str; 2], rows: &[CalleeRow]) {
     let mut wrong = Vec::new();
-    for (image, (file, base)) in [("exits.so", 0), ("exits.dll", 0x1_8000_0000u64)]
+    for (image, (file, base)) in [(files[0], 0), (files[1], 0x1_8000_0000u64)]
         .into_iter()
         .enumerate()
     {
-        let scratch = fixtures::Scratch::new(&format!("types-callee-exits-{image}"));
-        let path = fixture(&format!("../callee_exits/{file}"), &scratch.0.join("in"));
+        let scratch = fixtures::Scratch::new(&format!("types-{folder}-{image}"));
+        let path = fixture(&format!("../{folder}/{file}"), &scratch.0.join("in"));
         let path = path.to_str().unwrap();
         let store = scratch.0.join("store");
-        for (name, addresses, _) in &rows {
+        for (name, addresses, _) in rows {
             let applied = run(
                 &store,
                 &[
@@ -951,7 +986,7 @@ fn an_extra_argument_goes_only_where_no_unread_code_can_take_it() {
             );
             assert_eq!(applied["status"], "applied", "{applied}");
         }
-        for (name, addresses, taken) in &rows {
+        for (name, addresses, taken) in rows {
             let caller = format!("{:#x}", base + addresses[image].1);
             let shown = text(&store, path, &caller, &[]);
             let call = shown
