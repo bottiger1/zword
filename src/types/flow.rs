@@ -183,6 +183,9 @@ pub(crate) struct Body {
     pub vars: BTreeMap<String, Evidence>,
     pub calls: Vec<Call>,
     pub returns: Vec<Returned>,
+    /// Whether the text is `complete`: it prints every call the function's
+    /// graph holds.
+    pub complete: bool,
 }
 
 fn ident_byte(byte: u8) -> bool {
@@ -1372,36 +1375,41 @@ impl<'w> Propagator<'w> {
         }
         let count = self.text(entry)?.body.params.len();
         let mut found: Option<Fact> = None;
-        for (position, &(site, caller)) in callers.iter().enumerate() {
+        // Every call to look at, with its site where that is known.
+        let mut calls: Vec<(u64, Option<u64>, Arc<Text>, Call)> = Vec::new();
+        let mut counted = std::collections::BTreeSet::new();
+        for &(site, caller) in &callers {
             let text = self.text(caller)?;
             let to_entry = text.body.calls.iter().filter(|call| call.callee == entry);
-            // A sweep's texts say of no call which instruction it is. The
-            // calls such a text prints are the caller's sites where there
-            // are as many of one as of the other; which is which does not
-            // matter, since all of them must agree.
-            let printed = if text.body.calls.iter().all(|call| call.sites.is_empty()) {
-                let of_caller = |sites: &[(u64, u64)]| {
-                    sites.iter().filter(|&&(_, other)| other == caller).count()
-                };
-                if to_entry.clone().count() != of_caller(&callers) {
+            if text.body.calls.iter().any(|call| !call.sites.is_empty()) {
+                let mut printed = to_entry.filter(|call| call.sites.contains(&site));
+                let call = printed.next()?.clone();
+                // A call printed twice (a duplicated block) must say the same.
+                if printed.any(|other| *other != call) {
                     return None;
                 }
-                Some(of_caller(&callers[..position]))
-            } else {
-                None
-            };
-            let mut calls = to_entry
-                .enumerate()
-                .filter(|(number, call)| match printed {
-                    Some(printed) => *number == printed,
-                    None => call.sites.contains(&site),
-                })
-                .map(|(_, call)| call);
-            let call = calls.next()?.clone();
-            // A call printed twice (a duplicated block) must say the same.
-            if calls.any(|other| *other != call) {
+                calls.push((caller, Some(site), text, call));
+                continue;
+            }
+            // A sweep's texts say of no call which instruction it is. All
+            // of the calls such a text prints are looked at, once, where
+            // they show every site of the caller. Code printed twice shows
+            // a site twice, so as many calls as sites are no proof of that
+            // unless the text leaves no call out.
+            if !counted.insert(caller) {
+                continue;
+            }
+            let sites = callers.iter().filter(|&&(_, by)| by == caller).count();
+            let printed: Vec<Call> = to_entry.cloned().collect();
+            if printed.is_empty() || sites > 1 && (!text.body.complete || printed.len() < sites) {
                 return None;
             }
+            let site = (sites == 1).then_some(site);
+            for call in printed {
+                calls.push((caller, site, text.clone(), call));
+            }
+        }
+        for (caller, site, text, call) in calls {
             let var = match index {
                 Some(index) => {
                     if call.doubtful || call.args.len() != count {
@@ -1433,14 +1441,7 @@ impl<'w> Propagator<'w> {
                 Some(known) if !self.stated.same(&known.ty, &fact.ty) => return None,
                 Some(_) => {}
                 None => {
-                    // Which of several calls a sweep's text prints this is
-                    // is not known.
-                    let at = match printed {
-                        Some(_) if callers.iter().filter(|(_, by)| *by == caller).count() > 1 => {
-                            String::new()
-                        }
-                        _ => format!(" at 0x{site:x}"),
-                    };
+                    let at = site.map_or_else(String::new, |site| format!(" at 0x{site:x}"));
                     found = Some(match index {
                         Some(_) => fact.then(format!("{var} of 0x{caller:x}{at}")),
                         None => fact.then(format!("kept in {var} of 0x{caller:x}{at}")),
@@ -1613,8 +1614,13 @@ impl<'s> Stored<'s> {
             return body;
         }
         let body = fields::pinned_lines(self.session, entry, artifact, graph)
-            .filter(|lines| lines.len() <= MAX_LINES)
-            .map(|lines| Arc::new(Body::read(&lines, entry, self.pointer_bytes)));
+            .filter(|(_, lines)| lines.len() <= MAX_LINES)
+            .map(|(status, lines)| {
+                Arc::new(Body {
+                    complete: status == crate::decompile::DecompilationStatus::Complete,
+                    ..Body::read(&lines, entry, self.pointer_bytes)
+                })
+            });
         let mut bodies = bodies.lock().unwrap_or_else(|error| error.into_inner());
         if bodies.len() >= MAX_CACHED_BODIES {
             bodies.clear();
@@ -1659,7 +1665,7 @@ impl<'s> Stored<'s> {
         let (found, sound) = match opened {
             Some(found) => (found, true),
             None => {
-                let Ok(Ok((_, image))) = self.session.image() else {
+                let Ok(Ok((_, image))) = self.session.kept_image() else {
                     return None;
                 };
                 let found = callee_reads::analyze_whole(image, entry, convention, large);
@@ -1729,8 +1735,13 @@ impl World for Stored<'_> {
             whole &= found.as_ref().is_some_and(|(_, whole)| *whole);
             found.map(|(reads, _)| reads)
         };
-        let reads = callee_reads::resolve_reads(entry, &mut body)?;
-        let stack = callee_reads::resolve_stack_reads(entry, &mut body)?;
+        let depth = if all {
+            callee_reads::MAX_BODIES
+        } else {
+            callee_reads::MAX_DEPTH
+        };
+        let (reads, stack, followed) = callee_reads::resolve_all_reads(entry, depth, &mut body)?;
+        whole &= followed;
         let highest = |mask: u32| (32 - mask.leading_zeros()) as usize;
         let integers = (1u32 << registers) - 1;
         let floats = reads >> callee_reads::FLOAT_READS_SHIFT & 0xff;

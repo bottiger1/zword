@@ -1176,7 +1176,7 @@ impl<'a> Session<'a> {
     /// navigation answer repeats for each address. A long-lived process
     /// keeps the image of the binary such a call read last, so this call
     /// opens it only when another binary was read since, or none.
-    fn kept_image(&self) -> Result<&Opened> {
+    pub(crate) fn kept_image(&self) -> Result<&Opened> {
         let Some(cache) = self.cache else {
             return self.image();
         };

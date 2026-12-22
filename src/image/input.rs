@@ -23,7 +23,10 @@ pub(crate) fn pages_per_worker(len: u64) -> usize {
 
 /// One image reader used by both native metadata parsers and mapped byte reads.
 pub(crate) enum ImageInput {
-    File(File),
+    /// A file and this reader's position. The position is not the file's:
+    /// clones of one handle share that, and a reader on another thread
+    /// would move it between this one's seek and its read.
+    File(File, u64),
     Owned(Cursor<Arc<[u8]>>),
     /// A verified snapshot paged from its file, and this reader's position.
     Paged(Arc<PagedSnapshot>, u64),
@@ -32,8 +35,9 @@ pub(crate) enum ImageInput {
 }
 
 impl From<File> for ImageInput {
-    fn from(file: File) -> Self {
-        Self::File(file)
+    fn from(mut file: File) -> Self {
+        let position = file.stream_position().unwrap_or(0);
+        Self::File(file, position)
     }
 }
 
@@ -56,7 +60,7 @@ impl ImageInput {
 
     pub(super) fn owned_bytes(&self) -> Option<&Arc<[u8]>> {
         match self {
-            Self::File(_) | Self::Paged(..) | Self::Sparse(..) => None,
+            Self::File(..) | Self::Paged(..) | Self::Sparse(..) => None,
             Self::Owned(cursor) => Some(cursor.get_ref()),
         }
     }
@@ -72,7 +76,7 @@ impl ImageInput {
     /// `None` for a plain file.
     pub(crate) fn verified_capture(&self) -> Option<Self> {
         match self {
-            Self::File(_) | Self::Sparse(..) => None,
+            Self::File(..) | Self::Sparse(..) => None,
             Self::Owned(cursor) => Some(Self::from_bytes(Arc::clone(cursor.get_ref()))),
             Self::Paged(snapshot, _) => Some(Self::from_paged(Arc::clone(snapshot))),
         }
@@ -83,7 +87,7 @@ impl ImageInput {
     /// page that no longer matches its digest fails the read.
     pub(crate) fn capture_id(&self) -> Option<u64> {
         match self {
-            Self::File(_) | Self::Owned(_) | Self::Sparse(..) => None,
+            Self::File(..) | Self::Owned(_) | Self::Sparse(..) => None,
             Self::Paged(snapshot, _) => Some(snapshot.id),
         }
     }
@@ -91,7 +95,7 @@ impl ImageInput {
     /// The image tables shared by every handle on a paged verified capture.
     pub(super) fn capture_tables(&self) -> Option<Arc<super::ImageTables>> {
         match self {
-            Self::File(_) | Self::Owned(_) | Self::Sparse(..) => None,
+            Self::File(..) | Self::Owned(_) | Self::Sparse(..) => None,
             Self::Paged(snapshot, _) => Some(Arc::clone(&snapshot.tables)),
         }
     }
@@ -99,14 +103,14 @@ impl ImageInput {
     /// A reader of the same paged verified capture that any thread may use.
     pub(crate) fn capture_reader(&self) -> Option<CaptureReader> {
         match self {
-            Self::File(_) | Self::Owned(_) | Self::Sparse(..) => None,
+            Self::File(..) | Self::Owned(_) | Self::Sparse(..) => None,
             Self::Paged(snapshot, _) => Some(CaptureReader(Arc::clone(snapshot))),
         }
     }
 
     pub(crate) fn len(&self) -> io::Result<u64> {
         match self {
-            Self::File(file) => Ok(file.metadata()?.len()),
+            Self::File(file, _) => Ok(file.metadata()?.len()),
             Self::Owned(cursor) => Ok(cursor.get_ref().len() as u64),
             Self::Paged(snapshot, _) => Ok(snapshot.len),
             Self::Sparse(source, _) => Ok(source.manifest().source_size),
@@ -115,7 +119,7 @@ impl ImageInput {
 
     pub(crate) fn try_clone(&self) -> io::Result<Self> {
         match self {
-            Self::File(file) => Ok(Self::File(file.try_clone()?)),
+            Self::File(file, position) => Ok(Self::File(file.try_clone()?, *position)),
             Self::Owned(cursor) => Ok(Self::Owned(cursor.clone())),
             Self::Paged(snapshot, position) => Ok(Self::Paged(Arc::clone(snapshot), *position)),
             Self::Sparse(source, position) => Ok(Self::Sparse(Arc::clone(source), *position)),
@@ -124,18 +128,7 @@ impl ImageInput {
 
     pub(crate) fn read_exact_at(&mut self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
         match self {
-            Self::File(file) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::FileExt;
-                    file.read_exact_at(bytes, offset)
-                }
-                #[cfg(not(unix))]
-                {
-                    file.seek(SeekFrom::Start(offset))?;
-                    file.read_exact(bytes)
-                }
-            }
+            Self::File(file, _) => read_file_exact_at(file, offset, bytes),
             Self::Owned(_) if bytes.is_empty() => Ok(()),
             Self::Owned(cursor) => {
                 let source = usize::try_from(offset)
@@ -159,7 +152,11 @@ impl ImageInput {
 impl Read for ImageInput {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::File(file) => file.read(bytes),
+            Self::File(file, position) => {
+                let count = read_file_at(file, *position, bytes)?;
+                *position += count as u64;
+                Ok(count)
+            }
             Self::Owned(cursor) => cursor.read(bytes),
             Self::Paged(snapshot, position) => {
                 let left = snapshot.len.saturating_sub(*position);
@@ -185,7 +182,11 @@ impl Read for ImageInput {
 
     fn read_exact(&mut self, bytes: &mut [u8]) -> io::Result<()> {
         match self {
-            Self::File(file) => file.read_exact(bytes),
+            Self::File(file, position) => {
+                read_file_exact_at(file, *position, bytes)?;
+                *position += bytes.len() as u64;
+                Ok(())
+            }
             Self::Owned(cursor) => cursor.read_exact(bytes),
             Self::Paged(snapshot, position) => {
                 // As a cursor does, a short read leaves the position at the end.
@@ -213,7 +214,20 @@ impl Read for ImageInput {
 impl Seek for ImageInput {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         match self {
-            Self::File(file) => file.seek(position),
+            Self::File(file, current) => {
+                let target = match position {
+                    SeekFrom::Start(offset) => Some(offset),
+                    SeekFrom::End(_) => Some(file.seek(position)?),
+                    SeekFrom::Current(delta) => current.checked_add_signed(delta),
+                };
+                *current = target.ok_or_else(|| {
+                    io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "invalid seek to a negative or overflowing position",
+                    )
+                })?;
+                Ok(*current)
+            }
             Self::Owned(cursor) => cursor.seek(position),
             Self::Paged(snapshot, current) => {
                 let target = match position {
@@ -286,6 +300,28 @@ impl std::fmt::Debug for CaptureReader {
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // A page slot only ever holds a whole verified page or nothing.
     mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// One read at `offset`, whatever the position of the file is.
+fn read_file_at(file: &File, offset: u64, bytes: &mut [u8]) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_at(bytes, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        file.seek_read(bytes, offset)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, offset, bytes);
+        Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "positional file reads are unavailable on this platform",
+        ))
+    }
 }
 
 fn read_file_exact_at(file: &File, mut offset: u64, mut bytes: &mut [u8]) -> io::Result<()> {
@@ -600,6 +636,42 @@ mod tests {
     use crate::store;
     use std::io::Write;
     use std::path::PathBuf;
+
+    /// Clones of a file handle share one position in the kernel. A reader
+    /// that seeks and one that reads after it, on another thread, must not
+    /// see each other.
+    #[test]
+    fn file_inputs_cloned_from_one_another_have_positions_of_their_own() -> io::Result<()> {
+        let scratch = Scratch::new("clones", b"0123456789");
+        let mut file = File::open(&scratch.0)?;
+        file.seek(SeekFrom::Start(1))?;
+        let mut first = ImageInput::from(file);
+        let mut second = first.try_clone()?;
+        let mut byte = [0_u8; 1];
+        let mut two = [0_u8; 2];
+        // Both start where the file stood.
+        first.read_exact(&mut byte)?;
+        assert_eq!(&byte, b"1");
+        second.read_exact(&mut byte)?;
+        assert_eq!(&byte, b"1");
+        first.seek(SeekFrom::Start(4))?;
+        assert_eq!(second.seek(SeekFrom::End(-2))?, 8);
+        first.read_exact(&mut two)?;
+        assert_eq!(&two, b"45");
+        assert_eq!(second.read(&mut two)?, 2);
+        assert_eq!(&two, b"89");
+        assert_eq!(second.read(&mut two)?, 0);
+        // A read at an offset moves nothing.
+        second.read_exact_at(0, &mut two)?;
+        assert_eq!(&two, b"01");
+        assert_eq!(first.seek(SeekFrom::Current(-1))?, 5);
+        assert!(first.seek(SeekFrom::Current(-6)).is_err());
+        assert_eq!(
+            second.read_exact(&mut two).unwrap_err().kind(),
+            ErrorKind::UnexpectedEof
+        );
+        Ok(())
+    }
 
     #[test]
     fn owned_inputs_share_bytes_with_independent_positions_and_bounded_reads() -> io::Result<()> {
