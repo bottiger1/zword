@@ -31,3 +31,21 @@ API double swapped(double y, double x) { return fmod(x, y) + 1.0; }
 
 KEPT float doubled(float x, int n) { return n > 3 ? x * 2 : x; }
 API float doubled_size(struct sample *s, int n) { return doubled(fabsf(s->base), n) + 1.0f; }
+
+/* A number the function also computed with, for a callee nobody knows. */
+API float (*unknown)(float);
+API int asked(struct sample *s, float a) {
+    float sum = a + s->base;
+    s->scale = sum * 2;
+    return unknown(sum) > 0.25f;
+}
+
+/* Integer registers kept over a call, beside a number for a callee that
+ * takes nothing else. */
+KEPT float halved(float x) { return x * 0.5f; }
+API float kept_beside(struct sample *s, struct sample *t) {
+    float root = sqrtf(s->base);
+    t->scale = s->scale;
+    s->base = 1.0f;
+    return halved(root + 2.0f);
+}

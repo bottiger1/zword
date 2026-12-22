@@ -334,9 +334,12 @@ pub fn indirect_tail_calls(function: &mut Function, side: Option<&GraphSideInfo>
                 }
             }
         }
+        let read = side.map_or_else(Vec::new, |side| {
+            super::calls::read_integers(function, &side.float_sites, address, convention)
+        });
         let args: Vec<Arg> = inputs
             .iter()
-            .map(|&var| (var, false))
+            .map(|&var| (var, read.contains(&var)))
             .chain(float)
             .filter_map(|(var, spare)| {
                 let &(_, value) = values.iter().find(|(loc, _)| loc.var() == var)?;

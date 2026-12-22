@@ -1550,6 +1550,8 @@ mod tests;
 /// has those nothing else shows), for a callee that reads it or that was
 /// not followed (`callee_reads::ArgumentUses::unfollowed`). The jumps of `tail_jumps`
 /// (by address, the start each enters) are tail calls and count as calls.
+/// Under System V a callee nothing is known of (a call through a pointer, an
+/// import without a declaration) may take each register the function wrote.
 fn entry_values_handed_on(
     ir: &FunctionIr,
     abi: super::xmm_results::Abi,
@@ -1564,7 +1566,17 @@ fn entry_values_handed_on(
     for (call, (target, held, known)) in
         super::xmm_results::entry_held_at_calls(ir, abi, tail_jumps)
     {
-        let Some(reads) = callees.argument_reads(target, convention) else {
+        let reads = target.and_then(|target| callees.argument_reads(target, convention));
+        let (Some(target), Some(reads)) = (target, reads) else {
+            let declared = target.is_some_and(|target| {
+                [calls::Callee::Address(target), calls::Callee::Slot(target)]
+                    .iter()
+                    .any(|callee| callees.prototype(callee).is_some())
+            });
+            let written = known & !held & !sites.shown(call);
+            if abi == super::xmm_results::Abi::SystemV && !declared && written != 0 {
+                *sites.results.entry(call).or_default() |= written;
+            }
             continue;
         };
         let mut floats = (reads >> super::callee_reads::FLOAT_READS_SHIFT) as u8;

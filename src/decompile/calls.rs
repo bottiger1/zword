@@ -2666,6 +2666,14 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
             }
             None => continue,
         };
+        if let Some(side) = side {
+            spare.extend(read_integers(
+                function,
+                &side.float_sites,
+                address,
+                convention,
+            ));
+        }
         let args: Vec<Arg> = inputs
             .iter()
             .filter_map(|&var| {
@@ -4302,7 +4310,12 @@ fn arguments(
         && source != Source::Prototype
         && prototype.is_none_or(|prototype| prototype.open_bounds().is_none())
     {
-        args.extend(sysv_float_arguments(function, site, callees));
+        args.extend(sysv_float_arguments(
+            function,
+            site,
+            prototype.is_some(),
+            callees,
+        ));
     }
     (args, source)
 }
@@ -4522,10 +4535,11 @@ fn against_read(
 /// issue stays. A register read since it was written may hold a
 /// temporary: unless the callee reads it, it is shown as an argument the
 /// callee may not take, and it ends the list only where the callee was not
-/// followed ([`unfollowed_callee`]).
+/// followed ([`unfollowed_callee`]) or nothing is known of it.
 fn sysv_float_arguments(
     function: &Function,
     site: &CallSite,
+    declared: bool,
     callees: &dyn CalleeSource,
 ) -> Vec<RecoveredArg> {
     let float_registers = super::ssa_build::SYSV_FLOAT_ARGUMENTS
@@ -4536,8 +4550,9 @@ fn sysv_float_arguments(
         return Vec::new();
     }
     let mask = reads_address(function, site, CallConvention::SysvAmd64)
-        .and_then(|address| callees.argument_reads(address, CallConvention::SysvAmd64))
-        .unwrap_or(0);
+        .and_then(|address| callees.argument_reads(address, CallConvention::SysvAmd64));
+    let unfollowed = unfollowed_callee(site, callees) || (mask.is_none() && !declared);
+    let mask = mask.unwrap_or(0);
     let reads = mask >> super::callee_reads::FLOAT_READS_SHIFT;
     let entries: Vec<Option<(&Arg, ValueId, FloatLane)>> = super::ssa_build::SYSV_FLOAT_ARGUMENTS
         .iter()
@@ -4573,7 +4588,6 @@ fn sysv_float_arguments(
     if entries.iter().all(Option::is_none) {
         return Vec::new();
     }
-    let unfollowed = unfollowed_callee(site, callees);
     let count = entries
         .iter()
         .enumerate()
@@ -5204,7 +5218,11 @@ fn leftovers(
                     .iter()
                     .find(|raw| raw.loc == ArgLoc::Register(var))
                     .is_some_and(|raw| match held(function, raw) {
-                        Held::Set => raw.spare,
+                        // The register the call goes through held its target.
+                        Held::Set => {
+                            raw.spare
+                                || matches!(site.target, Target::Indirect { value } if value == raw.value)
+                        }
                         Held::Entry => own && any,
                         Held::Unknown => false,
                     });
@@ -5236,6 +5254,62 @@ fn leftovers(
         last(false, &|_, arg| base_address(function, arg.value).is_some()),
         last(followed, &|index, _| used & (1 << index) == 0),
     )
+}
+
+/// How many of the last arguments, all in integer registers, a direct callee
+/// is proven not to use and nothing was written to for the call alone.
+fn unread_arguments(
+    function: &Function,
+    site: &CallSite,
+    args: &[RecoveredArg],
+    callees: &dyn CalleeSource,
+) -> usize {
+    let (Target::Direct { address }, Some(convention)) = (site.target, site.convention) else {
+        return 0;
+    };
+    let unread = callees.argument_uses(address, convention).unread;
+    let registers = argument_registers(convention);
+    args.iter()
+        .rev()
+        .take_while(|arg| {
+            let ArgPlace::Register(var) = arg.place else {
+                return false;
+            };
+            registers
+                .iter()
+                .position(|root| register(function, root) == Some(var))
+                .is_some_and(|index| unread & (1 << index) != 0)
+                && site
+                    .args
+                    .iter()
+                    .find(|raw| raw.loc == ArgLoc::Register(var))
+                    .is_some_and(|raw| raw.spare || held(function, raw) == Held::Entry)
+        })
+        .count()
+}
+
+/// The integer argument registers of `convention` that reach the jump at
+/// `address` with nothing written for it alone
+/// (`xmm_results::Sites::read_integers`): `Arg::spare` of a tail call.
+pub(super) fn read_integers(
+    function: &Function,
+    sites: &super::xmm_results::Sites,
+    address: u64,
+    convention: CallConvention,
+) -> Vec<VarId> {
+    if !matches!(
+        convention,
+        CallConvention::MicrosoftX64 | CallConvention::SysvAmd64
+    ) {
+        return Vec::new();
+    }
+    let read = sites.read_integers.get(&address).copied().unwrap_or(0);
+    argument_registers(convention)
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| read & (1 << index) != 0)
+        .filter_map(|(_, root)| register(function, root))
+        .collect()
 }
 
 /// The constant `value` is, when it looks like the base of this image: a
@@ -6004,6 +6078,13 @@ fn describe(
             _ => 0,
         };
         let integers = args.len() - numbers;
+        // Beside a number, an integer register the callee is proven not to
+        // use is no argument it needs, the first one included.
+        let ignored = if numbers == 0 {
+            0
+        } else {
+            unread_arguments(function, site, &args[..integers], callees)
+        };
         let (unread, bases, doubtful) = leftovers(function, site, &args[..integers], callees);
         // The header names the last registers of a list: before numbers
         // those are marked instead.
@@ -6017,7 +6098,7 @@ fn describe(
         // (`/*?*/`), those the callee is proven not to use in its header.
         let (shown, listed) = (integers, integers - unread);
         if arity == Source::Heuristic {
-            for arg in &mut args[listed.min(shown - doubtful)..listed] {
+            for arg in &mut args[listed.min(shown - doubtful.max(ignored))..listed] {
                 arg.confidence = Confidence::Low;
             }
         }
