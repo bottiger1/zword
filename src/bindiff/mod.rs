@@ -1770,6 +1770,39 @@ impl Context<'_> {
         }
     }
 
+    /// Whether a pointer to `old` in the old build and one to `new` in the
+    /// new build go to the same function: matched with each other, by the
+    /// name the file gives or with equal code.
+    fn same_function(
+        &self,
+        pairs: &detail::PairMap,
+        old: u32,
+        new: u32,
+    ) -> crate::tables::compare::Functions {
+        use crate::tables::compare::Functions;
+        let names = (
+            observed_name(self.old_index, old as usize),
+            observed_name(self.new_index, new as usize),
+        );
+        let found = (pairs.of(false, old), pairs.of(true, new));
+        let equal_code =
+            |at: Option<u32>| at.is_some_and(|at| self.diff.pairs[at as usize].identical);
+        if found.0.is_some() && found.0 == found.1 {
+            return if equal_code(found.0) || names.0.is_some() && names.0 == names.1 {
+                Functions::Paired
+            } else {
+                Functions::Unknown
+            };
+        }
+        match names {
+            (Some(old), Some(new)) if old != new => Functions::Different,
+            (None, _) | (_, None) if equal_code(found.0) && equal_code(found.1) => {
+                Functions::Different
+            }
+            _ => Functions::Unknown,
+        }
+    }
+
     fn pair(&self, request: &PairRequest<'_, '_>) -> Result<Value> {
         let diff = self.diff;
         let which = self.request.side.unwrap_or(Which::Old);
@@ -1957,6 +1990,13 @@ impl Context<'_> {
             "decompilation": { "old": status_of(&old_text), "new": status_of(&new_text) },
             "normalised": "In pseudocode lines, a matched function's address reads as its name (old build first) or fn_<pair>, an unmatched one as fn_unmatched, an address inside the function as L<n>, a string address as its quoted text, an address the function's instructions use (named, or a table plus an offset, which decompile prints as one number) as data_<n>, and an offset from the address of a data name or label (&name + 0x10) that makes such an address as off_<n>, numbered by first use on each side; a data address or offset whose place the code comparison lists as differing (another field or element) stays as decompile prints it; any other number stays as decompile prints it.",
         });
+        if let Some(tables) = crate::tables::compare::tables(
+            (request.old, pair.old),
+            (request.new, pair.new),
+            &|old, new| self.same_function(&pairs, old, new),
+        ) {
+            reply["tables"] = tables;
+        }
         if reply["pseudocode_diff"]["status"] != "complete" {
             reply["status"] = json!("partial");
         }

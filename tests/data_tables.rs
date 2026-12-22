@@ -1,0 +1,551 @@
+//! Static tables a function names, decoded and compared row by row
+//! (`tests/fixtures/data_tables`: `tables.cpp` built by g++ and by MSVC, one
+//! build per edit). What is expected of each table is what `tables.cpp`
+//! writes in it: the rows, the one row an edit changes, and that no other
+//! row is reported changed. The two builds of `init.cpp` fill a table in a
+//! static initialiser that does not show what it leaves, and four of
+//! sixteen numbers or eight strings are no table of four rows: none of them
+//! may be printed as rows.
+
+mod common;
+
+use std::{path::Path, process::Command};
+
+use common::Scratch;
+use serde_json::Value;
+
+fn fixture(name: &str) -> String {
+    format!(
+        "{}/tests/fixtures/data_tables/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    )
+}
+
+fn run(store: &Path, args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+        .args(args)
+        .arg("--store")
+        .arg(store)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn json(store: &Path, args: &[&str]) -> Value {
+    serde_json::from_str(&run(store, args)).unwrap()
+}
+
+/// A function's decompiled answer once the function index is built, without
+/// which no table is read.
+fn decompiled(store: &Path, file: &str, function: &str) -> Value {
+    let budget = ["--budget-ms", "60000"];
+    let path = fixture(file);
+    run(
+        store,
+        &[&["callers", &path, function], &budget[..]].concat(),
+    );
+    let answer = json(
+        store,
+        &[&["decompile", &path, function], &budget[..]].concat(),
+    );
+    assert!(answer.get("tables_not_read").is_none(), "{answer}");
+    answer
+}
+
+/// The rows a decompiled function's answer prints of the one table it names.
+fn shown(store: &Path, file: &str, function: &str) -> Value {
+    let answer = decompiled(store, file, function);
+    let tables = answer["tables"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{file} {function}: {answer}"));
+    assert_eq!(tables.len(), 1, "{file} {function}: {tables:?}");
+    tables[0].clone()
+}
+
+fn rows(table: &Value) -> Vec<String> {
+    table["rows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{table}"))
+        .iter()
+        .map(|row| row.as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The pair's row and its compared tables.
+fn compared(store: &Path, old: &str, new: &str, function: &str) -> (Value, Vec<Value>) {
+    let answer = json(
+        store,
+        &[
+            "diff",
+            &fixture(old),
+            &fixture(new),
+            "--view",
+            "pair",
+            "--function",
+            function,
+            "--budget-ms",
+            "60000",
+        ],
+    );
+    let tables = answer["tables"]["compared"]
+        .as_array()
+        .cloned()
+        .unwrap_or_else(|| panic!("{old} {new} {function}: {answer}"));
+    (answer["pair"].clone(), tables)
+}
+
+fn list(table: &Value, key: &str) -> Vec<String> {
+    table[key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|row| row.as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn has_change(pair: &Value, kind: &str) -> bool {
+    pair["changes"]
+        .as_array()
+        .is_some_and(|changes| changes.iter().any(|change| change == kind))
+}
+
+/// The rows of `rows` in `door_describe`. The first one is empty and the map
+/// starts behind it. MSVC's image names nothing, so there the table starts
+/// where the code points.
+const DOOR: [&str; 7] = [
+    r#"+0x0 "its_health", +0x8 5, +0x10 1, +0x12 2, +0x14 0.5f"#,
+    r#"+0x0 "its_color", +0x8 9, +0xc 4, +0x10 1, +0x12 6"#,
+    r#"+0x0 "its_label", +0x8 2, +0xc 8, +0x10 16, +0x12 2"#,
+    r#"+0x0 "its_speed", +0x8 1, +0xc 24, +0x10 1, +0x12 6, +0x14 1.25f, +0x20 &speeds"#,
+    r#"+0x0 "its_owner", +0x8 13, +0xc 32, +0x10 1, +0x12 2"#,
+    r#"+0x0 "Open", +0x10 1, +0x12 8, +0x18 on_open"#,
+    r#"+0x0 "Close", +0x10 1, +0x12 8, +0x18 on_close"#,
+];
+
+#[test]
+fn a_table_is_shown_with_the_rows_its_source_gives() {
+    let scratch = Scratch::new("data-tables-shown");
+    let store = scratch.0.join("store");
+    let door = shown(&store, "tables_base.so", "door_describe");
+    let mut expected = vec!["[0] (empty)".to_owned()];
+    expected.extend(
+        DOOR.iter()
+            .enumerate()
+            .map(|(at, row)| format!("[{}] {row}", at + 1)),
+    );
+    assert_eq!(rows(&door), expected);
+    assert_eq!(door["record_size"], 0x28);
+    assert_eq!(door["layout"], "certain");
+
+    let door = shown(&store, "tables_base.dll", "door_describe");
+    let found = rows(&door);
+    assert_eq!(found.len(), 7, "{found:?}");
+    for (at, (row, expected)) in found.iter().zip(DOOR).enumerate() {
+        // Functions and data have no names here.
+        let part = expected
+            .split(", +0x18 on")
+            .next()
+            .unwrap()
+            .split(", +0x20 &")
+            .next()
+            .unwrap();
+        assert!(row.starts_with(&format!("[{at}] {part}")), "{row}");
+        assert_eq!(row.contains("+0x18 fn_"), at >= 5, "{row}");
+        assert_eq!(row.contains("+0x20 &"), at == 3, "{row}");
+    }
+
+    let angles = [
+        r#"[0] +0x0 "left", +0x8 270"#,
+        r#"[1] +0x0 "right", +0x8 90"#,
+        r#"[2] +0x0 "back", +0x8 180"#,
+        r#"[3] +0x0 "front", +0x8 360"#,
+        r#"[4] +0x0 "up", +0x8 1"#,
+    ];
+    for file in ["tables_base.so", "tables_base.dll"] {
+        assert_eq!(rows(&shown(&store, file, "sum_angles")), angles, "{file}");
+    }
+
+    let text = run(
+        &store,
+        &[
+            "decompile",
+            &fixture("tables_base.so"),
+            "sum_angles",
+            "--text",
+            "--budget-ms",
+            "60000",
+        ],
+    );
+    assert!(
+        text.contains(r#"//   [1] +0x0 "right", +0x8 90"#) && text.contains("5 records of 0x10"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_table_a_static_initialiser_fills_has_the_values_it_stores() {
+    let scratch = Scratch::new("data-tables-initialised");
+    let store = scratch.0.join("store");
+    let settings = shown(&store, "tables_base.so", "use_settings");
+    assert_eq!(
+        rows(&settings),
+        [
+            r#"[0] +0x0 "volume", +0x8 1, +0xc 10, +0x10 on_open"#,
+            r#"[1] +0x0 "bright", +0x8 1, +0xc 255"#,
+            r#"[2] +0x0 "title", +0x8 2, +0xc 64, +0x10 on_close"#,
+        ]
+    );
+    assert!(settings["filled_by"].is_string(), "{settings}");
+    // The second row's limit comes from another function: not known, which
+    // is not zero.
+    for file in ["tables_base.so", "tables_base.dll"] {
+        let unknown = shown(&store, file, "use_unknown");
+        assert_eq!(
+            rows(&unknown),
+            [
+                r#"[0] +0x0 "first", +0x8 1, +0xc 21"#,
+                r#"[1] +0x0 "second", +0x8 1, +0xc ?"#,
+                r#"[2] +0x0 "third", +0x8 3, +0xc 23"#,
+            ],
+            "{file}"
+        );
+    }
+    // The initialiser hands the table to another image, or stores after a
+    // branch: no value of it is known.
+    for file in ["init_escaped.so", "init_branched.so"] {
+        let answer = decompiled(&store, file, "use_rows");
+        let tables = answer["tables"].to_string();
+        assert!(
+            !tables.contains("alpha") && !tables.contains("42"),
+            "{file}: {tables}"
+        );
+    }
+}
+
+/// A decompilation at the address of a declared start builds no function
+/// index, so it reads no table, and says so instead of leaving the table out.
+#[test]
+fn a_decompilation_without_an_index_says_that_no_table_was_read() {
+    let scratch = Scratch::new("data-tables-cold");
+    let store = scratch.0.join("store");
+    let warm = decompiled(&store, "tables_base.so", "sum_angles");
+    assert_eq!(rows(&warm["tables"][0]).len(), 5, "{warm}");
+    let address = warm["address"].as_str().unwrap();
+    let store = scratch.0.join("cold");
+    let args = ["decompile", &fixture("tables_base.so"), address];
+    let cold = json(&store, &args);
+    assert!(cold["tables_not_read"].is_string(), "{cold}");
+    assert!(cold.get("tables").is_none(), "{cold}");
+    let text = run(&store, &[&args[..], &["--text"]].concat());
+    assert!(text.contains("static tables not read"), "{text}");
+    let warm = decompiled(&store, "tables_base.so", address);
+    assert_eq!(rows(&warm["tables"][0]).len(), 5, "{warm}");
+}
+
+#[test]
+fn a_count_that_does_not_give_the_rows_prints_none() {
+    let scratch = Scratch::new("data-tables-uncertain");
+    let store = scratch.0.join("store");
+    for (file, function) in [
+        ("tables_base.so", "first_ints"),
+        ("tables_base.dll", "first_ints"),
+        ("tables_base.so", "first_pairs"),
+        ("tables_base.dll", "first_pairs"),
+    ] {
+        let answer = decompiled(&store, file, function);
+        for table in answer["tables"].as_array().into_iter().flatten() {
+            assert_eq!(table["layout"], "uncertain", "{file} {function}: {table}");
+            assert!(table["reason"].is_string(), "{table}");
+            assert!(table.get("rows").is_none(), "{table}");
+        }
+    }
+    let pairs = shown(&store, "tables_base.so", "first_pairs");
+    assert_eq!(pairs["layout"], "uncertain", "{pairs}");
+}
+
+/// Both directions of each edit: the rows it changes, and nothing else.
+#[test]
+fn a_pair_lists_the_rows_that_changed_by_their_key() {
+    let scratch = Scratch::new("data-tables-changed");
+    let store = scratch.0.join("store");
+    for kind in ["so", "dll"] {
+        for (edit, function, there, back) in [
+            (
+                "value",
+                "door_describe",
+                r#"row "its_label": +0x8 2 -> 8, +0x10 16 -> 260"#,
+                r#"row "its_label": +0x8 8 -> 2, +0x10 260 -> 16"#,
+            ),
+            (
+                "sum",
+                "sum_angles",
+                r#"row "right": +0x8 90 -> 91"#,
+                r#"row "right": +0x8 91 -> 90"#,
+            ),
+            (
+                "runtime",
+                "use_settings",
+                r#"row "volume": +0xc 10 -> 11"#,
+                r#"row "volume": +0xc 11 -> 10"#,
+            ),
+        ] {
+            let (base, edited) = (
+                format!("tables_base.{kind}"),
+                format!("tables_{edit}.{kind}"),
+            );
+            for (old, new, expected) in [(&base, &edited, there), (&edited, &base, back)] {
+                let (pair, tables) = compared(&store, old, new, function);
+                assert_eq!(tables.len(), 1, "{old} {new}: {tables:?}");
+                assert_eq!(tables[0]["status"], "changed", "{old} {new}: {}", tables[0]);
+                assert_eq!(list(&tables[0], "changed"), [expected], "{old} {new}");
+                for key in ["added", "removed", "moved"] {
+                    assert!(tables[0].get(key).is_none(), "{old} {new}: {}", tables[0]);
+                }
+                // An ELF table in zero-filled data is the same in both
+                // files: what differs is the initialiser's code.
+                if edit != "runtime" || kind == "dll" {
+                    assert!(has_change(&pair, "data"), "{old} {new}: {pair}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_table_that_grew_or_moved_a_row_is_matched_by_key() {
+    let scratch = Scratch::new("data-tables-grown");
+    let store = scratch.0.join("store");
+    // The new member moves the two after it by its 260 bytes.
+    for (kind, at) in [("so", 4), ("dll", 3)] {
+        let (base, grown) = (format!("tables_base.{kind}"), format!("tables_grow.{kind}"));
+        let row = format!(r#"[{at}] +0x0 "its_material", +0x8 8, +0xc 24, +0x10 260, +0x12 2"#);
+        let (pair, tables) = compared(&store, &base, &grown, "door_describe");
+        assert_eq!(list(&tables[0], "added"), std::slice::from_ref(&row));
+        assert_eq!(
+            list(&tables[0], "changed"),
+            [
+                r#"row "its_speed": +0xc 24 -> 284"#,
+                r#"row "its_owner": +0xc 32 -> 288"#
+            ]
+        );
+        assert!(list(&tables[0], "removed").is_empty() && list(&tables[0], "moved").is_empty());
+        assert!(has_change(&pair, "data"), "{pair}");
+        let (_, tables) = compared(&store, &grown, &base, "door_describe");
+        assert_eq!(list(&tables[0], "removed"), [row]);
+        assert_eq!(
+            list(&tables[0], "changed"),
+            [
+                r#"row "its_speed": +0xc 284 -> 24"#,
+                r#"row "its_owner": +0xc 288 -> 32"#
+            ]
+        );
+        assert!(list(&tables[0], "added").is_empty());
+
+        let moved = format!("tables_move.{kind}");
+        for (old, new) in [(&base, &moved), (&moved, &base)] {
+            let (pair, tables) = compared(&store, old, new, "door_describe");
+            assert_eq!(tables[0]["status"], "changed");
+            assert_eq!(list(&tables[0], "moved").len(), 1, "{}", tables[0]);
+            for key in ["added", "removed", "changed"] {
+                assert!(tables[0].get(key).is_none(), "{}", tables[0]);
+            }
+            assert!(has_change(&pair, "data"), "{pair}");
+        }
+    }
+}
+
+#[test]
+fn what_a_rows_pointers_go_to_is_compared() {
+    let scratch = Scratch::new("data-tables-pointers");
+    let store = scratch.0.join("store");
+    for (edit, there, back) in [
+        (
+            "handler",
+            r#"row "Open": +0x18 on_open -> on_close"#,
+            r#"row "Open": +0x18 on_close -> on_open"#,
+        ),
+        (
+            "nested",
+            r#"row "its_speed": +0x20 &speeds: its contents differ: +0x28 60 -> 75"#,
+            r#"row "its_speed": +0x20 &speeds: its contents differ: +0x28 75 -> 60"#,
+        ),
+    ] {
+        let edited = format!("tables_{edit}.so");
+        for (old, new, expected) in [
+            ("tables_base.so", edited.as_str(), there),
+            (edited.as_str(), "tables_base.so", back),
+        ] {
+            let (pair, tables) = compared(&store, old, new, "door_describe");
+            assert_eq!(list(&tables[0], "changed"), [expected], "{old} {new}");
+            assert_eq!(tables[0]["rows_equal"], 6);
+            assert!(has_change(&pair, "data"), "{pair}");
+        }
+    }
+    let (_, tables) = compared(
+        &store,
+        "tables_base.dll",
+        "tables_handler.dll",
+        "door_describe",
+    );
+    let changed = list(&tables[0], "changed");
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    assert!(
+        changed[0].starts_with(r#"row "Open": +0x18 fn_"#),
+        "{changed:?}"
+    );
+    // Without a symbol nothing says how long the nested table is: its row is
+    // never equal, and what differs is given.
+    for new in ["tables_nested.dll", "tables_shift.dll"] {
+        let (_, tables) = compared(&store, "tables_base.dll", new, "door_describe");
+        let unproven = list(&tables[0], "unproven");
+        assert_eq!(unproven.len(), 1, "{unproven:?}");
+        assert!(unproven[0].starts_with(r#"row "its_speed": +0x20"#));
+        assert_eq!(
+            unproven[0].contains("60 -> 75"),
+            new.contains("nested"),
+            "{unproven:?}"
+        );
+        assert_eq!(tables[0]["status"], "unproven");
+    }
+}
+
+/// Everything moved and nothing changed: each pointer differs in the file.
+#[test]
+fn pointers_that_moved_to_equal_targets_are_equal() {
+    let scratch = Scratch::new("data-tables-shifted");
+    let store = scratch.0.join("store");
+    for (function, count) in [("door_describe", 7), ("sum_angles", 5), ("use_settings", 3)] {
+        for (old, new) in [
+            ("tables_base.so", "tables_shift.so"),
+            ("tables_shift.so", "tables_base.so"),
+        ] {
+            let (pair, tables) = compared(&store, old, new, function);
+            assert_eq!(tables[0]["status"], "equal", "{function}: {}", tables[0]);
+            assert_eq!(tables[0]["rows_equal"], count, "{function}");
+            assert!(!has_change(&pair, "data"), "{function}: {pair}");
+        }
+    }
+    let (_, tables) = compared(&store, "tables_base.so", "tables_shift.so", "use_unknown");
+    assert_eq!(tables[0]["status"], "unproven", "{}", tables[0]);
+    assert_eq!(list(&tables[0], "unproven").len(), 1);
+    let (pair, _) = compared(
+        &store,
+        "tables_base.dll",
+        "tables_shift.dll",
+        "door_describe",
+    );
+    assert!(!has_change(&pair, "data"), "{pair}");
+}
+
+/// A two-byte 65 reads as the text "A": what follows it still counts.
+#[test]
+fn a_short_text_is_told_from_a_small_number() {
+    let scratch = Scratch::new("data-tables-short");
+    let store = scratch.0.join("store");
+    for suffix in ["", "_stripped"] {
+        let plain = format!("short_plain{suffix}.so");
+        for edit in ["number", "text"] {
+            let edited = format!("short_{edit}{suffix}.so");
+            for (old, new) in [(&plain, &edited), (&edited, &plain)] {
+                let (pair, tables) = compared(&store, old, new, "use_named");
+                assert!(has_change(&pair, "data"), "{old} {new}: {pair}");
+                let table = &tables[0];
+                assert_ne!(table["status"], "equal", "{old} {new}: {table}");
+                if edit == "text" {
+                    // Its key is what changed: one row went, one came.
+                    assert!(list(table, "added")[0].contains("\"u"), "{table}");
+                    assert!(list(table, "removed")[0].contains("\"u"), "{table}");
+                } else {
+                    // Rows one and three share the numbers.
+                    let key = if suffix.is_empty() {
+                        "changed"
+                    } else {
+                        "unproven"
+                    };
+                    assert_eq!(
+                        list(table, key).len(),
+                        if key == "changed" { 2 } else { 3 },
+                        "{table}"
+                    );
+                }
+            }
+        }
+    }
+    let (pair, tables) = compared(&store, "short_plain.so", "short_moved.so", "use_named");
+    assert!(!has_change(&pair, "data"), "{pair}");
+    assert_eq!(tables[0]["status"], "equal", "{}", tables[0]);
+}
+
+#[test]
+fn a_table_at_an_address_is_printed_with_the_names_of_a_saved_type() {
+    let scratch = Scratch::new("data-tables-address");
+    let store = scratch.0.join("store");
+    let door = shown(&store, "tables_base.so", "door_describe");
+    let address = door["address"].as_str().unwrap();
+    let answer = json(
+        &store,
+        &["decompile", &fixture("tables_base.so"), "door_describe"],
+    );
+    let id = answer["binary_id"]
+        .as_str()
+        .or(answer["input"]["binary_id"].as_str())
+        .unwrap()
+        .to_owned();
+    let plain = json(
+        &store,
+        &["read-native-bytes", &id, address, "--rows", "--raw"],
+    );
+    assert_eq!(plain["rows"].as_array().unwrap().len(), 8, "{plain}");
+    // its_color: a pointer, then 9, 4, 1, 6.
+    let raw = plain["raw"][2].as_str().unwrap();
+    assert!(
+        raw.ends_with("0900000004000000 0100060000000000 0000000000000000 0000000000000000"),
+        "{raw}"
+    );
+
+    run(
+        &store,
+        &[
+            "types-define",
+            &id,
+            "--c",
+            "struct field_row { const char *name; int type; int offset; unsigned short count; \
+             short flags; float scale; void *handler; void *choices; };",
+        ],
+    );
+    let typed = json(
+        &store,
+        &[
+            "read-native-bytes",
+            &id,
+            address,
+            "--rows",
+            "--record",
+            "field_row",
+        ],
+    );
+    assert_eq!(
+        typed["rows"][4],
+        r#"[4] name="its_speed", type=1, offset=24, count=1, flags=6, scale=1.25f, choices=&speeds"#,
+        "{typed}"
+    );
+    // A size that does not divide the table is refused, not guessed at.
+    let refused = json(
+        &store,
+        &[
+            "read-native-bytes",
+            &id,
+            address,
+            "--rows",
+            "--record",
+            "0x30",
+        ],
+    );
+    assert_eq!(refused["layout"], "uncertain", "{refused}");
+    assert!(refused.get("rows").is_none(), "{refused}");
+}

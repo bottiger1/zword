@@ -70,7 +70,7 @@ impl PairMap {
         map
     }
 
-    fn of(&self, is_new: bool, ordinal: u32) -> Option<u32> {
+    pub(crate) fn of(&self, is_new: bool, ordinal: u32) -> Option<u32> {
         if is_new {
             self.new.get(&ordinal).copied()
         } else {

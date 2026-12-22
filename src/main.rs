@@ -626,6 +626,9 @@ impl OneCallTarget {
                 shape,
             );
             zword::classes::present::show_definitions(&mut result);
+            if tool == onecall::Tool::Decompile {
+                zword::tables::show::attach(&session, &mut result);
+            }
             if self.verbose == Some(true) {
                 zword::annotations::present::continue_verbose(&mut result);
             }
@@ -649,9 +652,11 @@ impl OneCallTarget {
         let mut text = None;
         let shape = Some((onecall::Tool::Decompile, detail.detail()?));
         self.run_with(shape, task, |result| {
-            text = result["pseudocode"]
-                .as_str()
-                .map(|pseudocode| zword::classes::present::text_with_notice(result, pseudocode));
+            text = result["pseudocode"].as_str().map(|pseudocode| {
+                let mut text = zword::classes::present::text_with_notice(result, pseudocode);
+                text.push_str(&zword::tables::show::comment(result));
+                text
+            });
             text.is_none()
         })?;
         if let Some(text) = text {
@@ -1586,7 +1591,8 @@ enum Command {
         #[arg(long, default_value_t = 4)]
         limit: usize,
     },
-    /// Read original file-backed bytes at a preferred native virtual address.
+    /// Read original file-backed bytes at a preferred native virtual address,
+    /// or (--rows) the records of the table there.
     ReadNativeBytes {
         binary_id: String,
         #[arg(value_parser = parse_address)]
@@ -1598,6 +1604,24 @@ enum Command {
         /// May return fewer bytes at the end of file backing.
         #[arg(long)]
         allow_short: bool,
+        /// Decode the static table at the address into rows, as the loader
+        /// leaves it: pointers as strings, symbols or functions, small
+        /// numbers, zero cells left out. The record size comes from the
+        /// code's counts and the table's pointers; where that is not
+        /// certain no rows are printed and the answer says why.
+        #[arg(long, conflicts_with_all = ["length", "allow_short"])]
+        rows: bool,
+        /// With --rows: the record size in bytes, or the name of a saved
+        /// struct (define_types), whose field names are used.
+        #[arg(long, requires = "rows")]
+        record: Option<String>,
+        /// With --rows: how many rows the table has, where its symbol gives
+        /// no size.
+        #[arg(long, requires = "rows")]
+        count: Option<u64>,
+        /// With --rows: print the bytes of each row too.
+        #[arg(long, requires = "rows")]
+        raw: bool,
     },
     /// Decode a bounded sequence of instructions with their original bytes.
     InstructionsAt {
@@ -4198,8 +4222,28 @@ fn run(command: Command) -> Result<()> {
             store,
             length,
             allow_short,
+            rows,
+            record,
+            count,
+            raw,
         } => {
             let path = store::open_snapshot(&store, &binary_id)?;
+            if rows {
+                let open = || {
+                    let image = lookup::open_image(&path, |path| {
+                        native_view::ImageSource::resolve_in_store(&store, path)
+                    })?;
+                    Ok((path.clone(), image))
+                };
+                let mut session = onecall::Session::new(&store, &binary_id, &open);
+                session.budget = onecall::Budget::new(None);
+                let asked = zword::tables::show::Asked { record, count, raw };
+                println!(
+                    "{}",
+                    zword::tables::show::at_address(&session, address, &asked)?
+                );
+                return Ok(());
+            }
             let source = native_view::ImageSource::resolve_in_store(&store, &path)?;
             let page = source.mapped_bytes(&binary_id, address, length, allow_short)?;
             println!("{}", serde_json::to_string(&page)?);
