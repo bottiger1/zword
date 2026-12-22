@@ -260,6 +260,15 @@ struct OpInfo {
     name: &'static str,
 }
 
+/// How many elements an array type has.
+#[derive(Debug, Clone, PartialEq)]
+enum Dim {
+    None,
+    Count(String),
+    /// The template argument of this index.
+    Param(usize),
+}
+
 enum Kind {
     /// Identifier, or a name made up by the demangler.
     Name(String),
@@ -287,7 +296,7 @@ enum Kind {
         params: Vec<N>,
     },
     Array {
-        dim: Option<String>,
+        dim: Dim,
         elem: N,
     },
     PtrMem(N, N),
@@ -1764,13 +1773,17 @@ impl<'a> Parser<'a> {
             return None;
         }
         let dim = if self.peek() == b'_' {
-            None
+            Dim::None
+        } else if self.peek() == b'T' {
+            // `template <size_t N> f(char (&)[N])`, the one expression read.
+            self.pos += 1;
+            Dim::Param(self.compact_number()? as usize)
         } else if self.peek().is_ascii_digit() {
             let start = self.pos;
             while self.peek().is_ascii_digit() {
                 self.pos += 1;
             }
-            Some(
+            Dim::Count(
                 std::str::from_utf8(&self.s[start..self.pos])
                     .ok()?
                     .to_string(),
@@ -2478,8 +2491,16 @@ impl Printer {
             self.append(" ");
         }
         self.append("[");
-        if let Some(d) = dim {
-            self.append(d);
+        match dim {
+            Dim::None => {}
+            Dim::Count(count) => self.append(count),
+            // The argument: a number, or this is not read correctly.
+            Dim::Param(index) => match self.lookup_indexed(*index) {
+                Some(argument) if matches!(argument.kind, Kind::Literal { .. }) => {
+                    self.comp(&argument);
+                }
+                _ => self.err = true,
+            },
         }
         self.append("]");
     }
@@ -4295,6 +4316,30 @@ mod tests {
         ] {
             assert_eq!(itanium_no_result(mangled), want, "{mangled}");
         }
+    }
+
+    /// Arrays whose size is a template argument, as `c++filt` prints them.
+    #[test]
+    fn arrays_sized_by_a_template_argument() {
+        for (mangled, want) in [
+            (
+                "_Z4formILm1024EEiRAT__cPKcz",
+                "int form<1024ul>(char (&) [1024ul], char const*, ...)",
+            ),
+            (
+                "_Z4gridILj3ELj4EEvRAT__AT0__i",
+                "void grid<3u, 4u>(int (&) [3u][4u])",
+            ),
+            (
+                "_ZN3Box3setILm9EEEvRAT__c",
+                "void Box::set<9ul>(char (&) [9ul])",
+            ),
+        ] {
+            let symbol = itanium_symbol(mangled).expect(mangled);
+            assert_eq!(symbol.text, want);
+        }
+        // A type is no size.
+        assert!(itanium_symbol("_Z4leftIiEvRAT__c").is_none());
     }
 
     #[test]
