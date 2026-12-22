@@ -11,7 +11,9 @@
 //! The bounds are upper bounds of registers read as unsigned numbers,
 //! carried along every path that reaches an instruction. Anything unknown
 //! (another function's jump into the code, an exception's landing pad, a
-//! limit reached) leaves the registers unbounded.
+//! limit reached) leaves the registers unbounded. So does a call: one that
+//! never returns has code after it that other paths enter, and nothing in
+//! the call says which it is.
 
 use std::collections::HashMap;
 
@@ -34,10 +36,6 @@ const MASKS: Bound = [0xff, 0xffff, 0xffff_ffff, u64::MAX];
 struct State([Bound; 16]);
 
 const UNKNOWN: State = State([MASKS; 16]);
-
-/// The registers a call keeps under both x86-64 calling conventions:
-/// `rbx`, `rbp`, `r12` to `r15`.
-const KEPT_BY_CALLS: u16 = 0b1111_0000_0010_1000;
 
 /// A general register: its number, which of [`MASKS`] its width is, and
 /// whether it is the second byte (`ah`).
@@ -253,7 +251,8 @@ fn compared(before: &Instruction, branch: &Instruction) -> Option<(bool, Registe
 /// or writes memory at a displacement plus registers whose sum is bounded,
 /// how many bytes from the displacement on it may reach. `entries` are the
 /// addresses control may reach from elsewhere: other code's jumps and
-/// calls, and where the code's own indirect jumps go. Empty when the code
+/// calls, exceptions' landing pads, places whose address is taken, and
+/// where the code's own indirect jumps go. Empty when the code
 /// is not followed to the end.
 pub(super) fn reach(start: u64, bytes: &[u8], entries: &[u64]) -> HashMap<u64, u64> {
     let mut decoder = Decoder::with_ip(64, bytes, start, DecoderOptions::NONE);
@@ -375,15 +374,15 @@ pub(super) fn reach(start: u64, bytes: &[u8], entries: &[u64]) -> HashMap<u64, u
         let mut successors: Vec<(usize, State)> = Vec::new();
         let target = at(instruction.near_branch_target());
         match instruction.flow_control() {
-            FlowControl::Next => successors.push((next, after)),
-            FlowControl::Call | FlowControl::IndirectCall => {
-                for (number, held) in after.0.iter_mut().enumerate() {
-                    if KEPT_BY_CALLS >> number & 1 == 0 {
-                        *held = MASKS;
-                    }
-                }
-                successors.push((next, after));
+            // Nothing runs on from these, or a call may not return: what
+            // follows may be entered only from elsewhere (a landing pad).
+            FlowControl::Call | FlowControl::IndirectCall => successors.push((next, UNKNOWN)),
+            FlowControl::Next
+                if matches!(instruction.mnemonic(), Mnemonic::Hlt | Mnemonic::Syscall) =>
+            {
+                successors.push((next, UNKNOWN));
             }
+            FlowControl::Next => successors.push((next, after)),
             FlowControl::ConditionalBranch => {
                 let (mut taken, mut not) = (after, after);
                 if let Some((on_taken, register, bound)) = ordinal
@@ -544,6 +543,13 @@ mod tests {
     fn a_call_a_loop_and_a_jump_from_elsewhere_unbound_an_index() {
         // call rax may change rcx.
         assert_eq!(table_reach(&[MASK, &[0xff, 0xd0], READ], &[]), None);
+        // and ebx, 7; call rax; mov eax, [rbx * 4 + 0x402000]: a call that
+        // returns keeps rbx, but one that throws has the landing pad of an
+        // earlier call after it.
+        let read_rbx: &[u8] = &[0x8b, 0x04, 0x9d, 0x00, 0x20, 0x40, 0x00, 0xc3];
+        let mask_rbx: &[u8] = &[0x83, 0xe3, 0x07];
+        assert_eq!(table_reach(&[mask_rbx, read_rbx], &[]), Some(32));
+        assert_eq!(table_reach(&[mask_rbx, &[0xff, 0xd0], read_rbx], &[]), None);
         // xor ecx, ecx; top: read; add rcx, 1; test eax, eax; jne top.
         assert_eq!(
             table_reach(

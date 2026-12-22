@@ -3022,6 +3022,94 @@ fn whole_texts(
     unproven
 }
 
+/// The addresses in code that control may reach though no instruction names
+/// them: the landing pads of an ELF image's exception tables, and what a
+/// pointer in the image's bytes or a relative relocation holds (the address
+/// of a label). `None` where they are not all read.
+fn hidden_entries(image: &Image) -> Option<Vec<u64>> {
+    const PIECE: u64 = 1 << 20;
+    // Exception tables no unwind index leads to: their landing pads are
+    // not read.
+    if image.info.format == "elf"
+        && image.unwind_index_rows().ok()?.is_empty()
+        && image.has_section(b".gcc_except_table")?
+    {
+        return None;
+    }
+    let mut entries: Vec<u64> = image
+        .elf_x64_call_site_tables()
+        .values()
+        .flat_map(|table| table.rows.iter().filter_map(|row| row.landing_pad))
+        .collect();
+    if image.info.format == "elf" {
+        let (rows, more) = image
+            .elf_relative_relocations(MAX_RELATIVE_RELOCATIONS)
+            .ok()?;
+        if more {
+            return None;
+        }
+        entries.extend(
+            rows.into_iter()
+                .map(|(_, held)| held)
+                .filter(|held| image.is_executable_address(*held)),
+        );
+    }
+    let code: Vec<(u64, u64)> = image
+        .info
+        .segments
+        .iter()
+        .filter(|segment| segment.executable)
+        .map(|segment| {
+            (
+                segment.address,
+                segment.address.saturating_add(segment.memory_size),
+            )
+        })
+        .collect();
+    for segment in &image.info.segments {
+        let size = segment.file_size.min(segment.memory_size);
+        let end = segment.address.saturating_add(size);
+        let mut at = segment.address.next_multiple_of(8);
+        while at < end {
+            let next = at.saturating_add(PIECE).min(end);
+            for word in mapped_bytes(image, at, next).as_chunks::<8>().0 {
+                let held = u64::from_le_bytes(*word);
+                if code
+                    .iter()
+                    .any(|(start, end)| *start <= held && held < *end)
+                {
+                    entries.push(held);
+                }
+            }
+            at = next;
+        }
+    }
+    entries.sort_unstable();
+    entries.dedup();
+    Some(entries)
+}
+
+/// The code of an ELF image whose exception tables are not read, by the
+/// unwind index's rows: each up to the next row. An exception may enter it
+/// at places [`hidden_entries`] does not have.
+fn unread_handlers(image: &Image) -> Vec<(u64, u64)> {
+    if image.info.format != "elf" {
+        return Vec::new();
+    }
+    let rows = image.unwind_index_rows().unwrap_or_default();
+    let facts = image.unwind_facts();
+    let tables = image.elf_x64_call_site_tables();
+    let ends = rows.iter().skip(1).map(|(start, _)| *start);
+    rows.iter()
+        .zip(ends.chain([u64::MAX]))
+        .filter(|((start, _), _)| {
+            !(facts.ranges.contains_key(start)
+                && (facts.without_handlers.contains(start) || tables.contains_key(start)))
+        })
+        .map(|((start, _), end)| (*start, end))
+        .collect()
+}
+
 /// `count` little-endian 32-bit words at `at`, when all are mapped.
 fn pe_words(image: &Image, at: u64, count: u64) -> Option<Vec<u32>> {
     let bytes = mapped_bytes(image, at, at.checked_add(count * 4)?);
@@ -3128,6 +3216,29 @@ struct ProvenSwitch {
     entries: Vec<(u32, u64)>,
     /// The table may be an array the source defines.
     source: bool,
+}
+
+/// Whether the instruction at ordinal `at` reads memory (and does not only
+/// take its address) and every instruction from it to the jump at ordinal
+/// `jump` runs on to the next.
+fn loads_before_jump(image: &Image, decoded: &Decoded, at: u32, jump: u32) -> bool {
+    let Some(between) = decoded.instructions.get(at as usize..jump as usize) else {
+        return false;
+    };
+    let Some(first) = between.first() else {
+        return false;
+    };
+    let bytes = mapped_bytes(image, first.address, first.address + 15);
+    let mut decoder = Decoder::with_ip(64, &bytes, first.address, DecoderOptions::NONE);
+    let load = decoder.decode();
+    matches!(
+        load.mnemonic(),
+        Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd
+    ) && load.op0_kind() == OpKind::Register
+        && load.op1_kind() == OpKind::Memory
+        && between
+            .iter()
+            .all(|instruction| instruction.flow == Flow::Next)
 }
 
 /// The ordinal of the load a jump through a register takes its target
@@ -3316,8 +3427,9 @@ fn place_rows(
         // the address of the jump, and whether the source may hold the
         // table too.
         let mut proven_entries: HashMap<u64, Vec<ProvenSwitch>> = HashMap::new();
-        // The end of each table of byte indices into a jump table.
-        let mut remaps: HashMap<u64, u64> = HashMap::new();
+        // The jumps through each table of byte indices into a jump table,
+        // with the end of what the jump's range check admits.
+        let mut remaps: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
         // Where each table the analysis recovers sends control, whatever it
         // assumes: what a switch may run, not what it is proven to.
         let mut recovered: HashMap<u64, Vec<u64>> = HashMap::new();
@@ -3356,12 +3468,11 @@ fn place_rows(
                         // (of functions, or of labels) and read elsewhere
                         // in the function, past what this switch admits. A
                         // compiler alone writes offsets from the table or
-                        // the image base.
+                        // the image base, whatever the image's format.
                         source: evidence.entries.iter().any(|entry| entry.bytes.len() > 8)
-                            || (image_base.is_none()
-                                && evidence
-                                    .target_base
-                                    .is_some_and(|base| base != evidence.table_address)),
+                            || evidence.target_base.is_some_and(|base| {
+                                base != evidence.table_address && Some(base) != image_base
+                            }),
                     });
                 // Only MSVC writes a table of indices into a jump table;
                 // elsewhere it is an array of the source's.
@@ -3371,8 +3482,7 @@ fn place_rows(
                     .filter(|_| image_base.is_some())
                 {
                     let end = remap.address.saturating_add(remap.bytes.len() as u64 / 2);
-                    let known = remaps.entry(remap.address).or_insert(end);
-                    *known = (*known).max(end);
+                    remaps.entry(remap.address).or_default().push((jump, end));
                 }
             }
         }
@@ -3462,6 +3572,14 @@ fn place_rows(
                     reference.target == table && reference.width == 0 && holds_data(reference.kind)
                 })
                 .collect();
+            // The one instruction of the function that names the table, where
+            // it reads it and always runs on to the jump.
+            let only = match readers[..] {
+                [only] => Some(references[only].instruction),
+                _ => None,
+            };
+            let only_load =
+                |jump: u32| only.filter(|at| loads_before_jump(image, &decoded, *at, jump));
             let mut give =
                 |readers: &mut Vec<usize>, view: TableView, holds_for: &dyn Fn(u32) -> bool| {
                     let bounds = !matches!(view, TableView::Jump { all: false, .. });
@@ -3489,7 +3607,7 @@ fn place_rows(
                     continue;
                 };
                 if let Some(view) = landing_of(switch.entries.clone()) {
-                    let load = jump_load(image, &decoded, jump);
+                    let load = jump_load(image, &decoded, jump).or_else(|| only_load(jump));
                     give(&mut readers, view, &|at| at == jump || Some(at) == load);
                 }
             }
@@ -3501,8 +3619,17 @@ fn place_rows(
                 .collect();
             if let Some(view) = landing_of(entries) {
                 give(&mut readers, view, &|_| true);
-            } else if let Some(end) = remaps.get(&table) {
-                give(&mut readers, TableView::Bytes(*end), &|_| true);
+            } else if let Some(remaps) = remaps.get(&table) {
+                if lies_in_code {
+                    let end = remaps.iter().map(|(_, end)| *end).max().unwrap_or(table);
+                    give(&mut readers, TableView::Bytes(end), &|_| true);
+                } else {
+                    // An array of bytes the source may hold, too.
+                    for &(jump, end) in remaps {
+                        let load = ordinal(jump).and_then(only_load);
+                        give(&mut readers, TableView::Bytes(end), &|at| Some(at) == load);
+                    }
+                }
             }
             if !readers.is_empty() {
                 table_landings.extend(
@@ -3538,11 +3665,17 @@ fn place_rows(
     // An index the code bounds itself: what it reads starts at the target,
     // whatever object the source names, and stays inside what the place
     // there holds.
-    if matches!(decoder.isa, Isa::X86 { bits: 64 }) {
+    if matches!(decoder.isa, Isa::X86 { bits: 64 })
+        && let Some(hidden) = hidden_entries(image)
+    {
+        let unread = unread_handlers(image);
+        // Every place code calls, jumps to or takes the address of, and
+        // those no instruction names.
         let mut entered: Vec<u64> = references
             .iter()
-            .filter(|reference| matches!(reference.kind, RefKind::Call | RefKind::Jump))
             .map(|reference| reference.target)
+            .filter(|target| image.is_executable_address(*target))
+            .chain(hidden)
             .chain((0..index.len()).map(|ordinal| index.function(ordinal).address))
             .chain(landed)
             .collect();
@@ -3592,6 +3725,16 @@ fn place_rows(
                 continue;
             }
             let (function_start, function_end) = (u64_at(row, 0), u64_at(row, 8));
+            // A PE image's language handlers keep the places they enter in
+            // forms of their own, not read here.
+            let next = unread.partition_point(|(_, end)| *end <= function_start);
+            if unread
+                .get(next)
+                .is_some_and(|(start, _)| *start < function_end)
+                || image.info.format == "pe" && !image.pe_x64_no_handler_covers(function_start)
+            {
+                continue;
+            }
             let first = unknown_jumps.partition_point(|address| *address < function_start);
             if unknown_jumps
                 .get(first)

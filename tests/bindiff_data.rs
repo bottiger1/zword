@@ -4725,3 +4725,38 @@ fn a_table_read_at_an_index_less_a_constant_is_not_the_object_before_it() {
     }
     assert_eq!(views["bi_open"], "same_code", "{views:?}");
 }
+
+#[test]
+fn a_catch_after_a_call_that_never_returns_has_no_bound_of_that_path() {
+    // lp_words[1] changes. The catch of lp_catch and lp_check reads it for
+    // an argument of 5, at an address in lp_before, which is the same: the
+    // mask and the check before the call it is laid after are on another
+    // path. lp_mask bounds the index in its catch and reads lp_same alone.
+    let views = views_of("landing_pad", "_n");
+    for name in ["lp_catch", "lp_check"] {
+        assert_ne!(views[name], "identical", "{name}: {views:?}");
+    }
+    assert_eq!(views["lp_mask"], "identical", "{views:?}");
+}
+
+#[test]
+fn a_checked_goto_bounds_no_other_reader_of_the_sources_offsets() {
+    // Two entries past the range check of the first goto are swapped, which
+    // the later gotos of lo_run take and lo_read reads as data. The table
+    // of lo_switch is the compiler's.
+    let scratch = Scratch::new("bindiff-data-label-offsets");
+    let store = scratch.0.join("store");
+    for (old, new) in [
+        ("label_offsets_base.exe", "label_offsets_edit.exe"),
+        ("label_offsets_base_n.elf", "label_offsets_edit_n.elf"),
+    ] {
+        let (one, two) = (fixture(old), fixture(new));
+        let names = symbols(&one);
+        let changed = rows(&store, &one, &two, "changed", &[], &names);
+        for name in ["lo_run", "lo_read"] {
+            assert!(changed.contains_key(name), "{old}: {name}: {changed:?}");
+        }
+        let identical = rows(&store, &one, &two, "identical", &[], &names);
+        assert!(identical.contains_key("lo_switch"), "{old}: {identical:?}");
+    }
+}

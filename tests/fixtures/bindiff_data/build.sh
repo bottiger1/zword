@@ -618,3 +618,11 @@ for t in shared_table biased; do
     strip --strip-all -o ${t}_$e.elf ${t}_${e}_n.elf
   done
 done
+# landing_pad.cpp: not position independent, with symbols. label_offsets.c:
+# the same source as a PE image (MinGW) and an ELF one.
+for e in base edit; do
+  def=; [ $e = edit ] && def=-DEDIT
+  g++ -O1 -fno-toplevel-reorder -fno-pie -no-pie -fcf-protection=none -Wl,--build-id=none $def -o landing_pad_${e}_n.elf landing_pad.cpp
+  gcc -O2 -fcf-protection=none -Wl,--build-id=none $def -o label_offsets_${e}_n.elf label_offsets.c
+  x86_64-w64-mingw32-gcc -O2 -Wl,--no-insert-timestamp,--strip-debug $def -o label_offsets_$e.exe label_offsets.c
+done

@@ -4587,6 +4587,20 @@ impl Image {
         (!ranges.is_empty()).then_some(ranges)
     }
 
+    /// Whether the image has a section of this name; `None` when the section
+    /// headers cannot be read.
+    pub(crate) fn has_section(&self, name: &[u8]) -> Option<bool> {
+        let clone = self.file.lock().ok()?.try_clone().ok()?;
+        let cache = object::read::ReadCache::new(clone);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let parsed = object::File::parse(&bounded).ok()?;
+        Some(
+            parsed
+                .sections()
+                .any(|section| section.name_bytes().ok() == Some(name)),
+        )
+    }
+
     /// The address ranges of the image's sections, sorted: no object lies
     /// across the start or end of one. Empty when the section headers
     /// cannot be read.
@@ -5458,6 +5472,16 @@ impl Image {
             && self.function_extents().contains_key(&address)
             && self.pe_x64_chained_owners_read()
             && self.pe_x64_chained_owner(address).is_none()
+            && pe_eh::handler_free(self, address)
+    }
+
+    /// Whether no unwind row of a PE x64 image that covers `address` declares
+    /// a language handler or could not be read; code no row covers (a leaf
+    /// function's) has none. `false` when the exception directory is not
+    /// indexed.
+    pub(crate) fn pe_x64_no_handler_covers(&self, address: u64) -> bool {
+        self.info.format == "pe"
+            && self.info.architecture == "x86_64"
             && pe_eh::handler_free(self, address)
     }
 
