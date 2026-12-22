@@ -51,7 +51,7 @@ use super::calls::{
     MAX_STACK_ARGUMENTS, PartKind, PartOwner, argument_registers, incoming_stack_base,
     stack_argument_slot_bytes, stack_pointer,
 };
-use super::hir::{ArgLoc, Function, Op, Target, Terminator, ValueId};
+use super::hir::{ArgLoc, Function, Op, RetLoc, Target, Terminator, ValueId};
 use super::library_types::{BodyReturn, BodySignature};
 use super::profile::ProfileId;
 use super::return_uses::{CallerIndex, UnreadResult};
@@ -138,6 +138,25 @@ pub struct BodyReads {
     /// functions reads its register or has no answer.
     pub variadic_registers: u32,
     pub variadic_unless: Vec<(u64, u32)>,
+    /// System V and Microsoft x64: what may read the registers, an upper
+    /// bound beside the lower one above; `None` when the body does not
+    /// give one.
+    pub uses: Option<RegisterUses>,
+}
+
+/// What a whole body may do with the integer argument registers it
+/// receives: the upper bound that shows a register is never read
+/// ([`resolve_argument_uses`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RegisterUses {
+    /// Registers whose entry value anything but a function named in
+    /// `passed` may use: an instruction (a store of it included), a
+    /// callee through a pointer, the caller through a result register.
+    pub used: u32,
+    /// Registers another function of the image may receive, by its
+    /// address: the entry value of the register of bit `.1` in that of
+    /// bit `.2` at a call or a jump there.
+    pub passed: Vec<(u64, u32, u32)>,
 }
 
 /// What a function leaves in the floating-point result registers where it
@@ -566,6 +585,247 @@ pub fn body_reads(
         }
     }
     result
+}
+
+/// What the modeled instructions of a built (unsimplified) function may do
+/// with the entry values of the integer argument registers of `convention`
+/// ([`RegisterUses`]; [`unmodeled_reads`] has the others). Unlike [`body_reads`] nothing is left
+/// out: a store of a register is a use whatever becomes of the slot, and a
+/// register that merely is in place at a call counts as passed there.
+/// `None` for a body with an exit it does not say.
+pub fn register_uses(
+    function: &Function,
+    convention: CallConvention,
+    tail_jumps: &[u64],
+) -> Option<RegisterUses> {
+    let registers = argument_registers(convention);
+    let var_of = |root: &str| {
+        function.vars.iter().position(
+            |var| matches!(&var.variable, Variable::Register { root: name } if name == root),
+        )
+    };
+    let mut bit_of: HashMap<usize, u32> = HashMap::new();
+    let mut unnamed = 0u32;
+    for (index, root) in registers.iter().enumerate() {
+        match var_of(root) {
+            Some(var) => {
+                bit_of.insert(var, 1 << index);
+            }
+            None => unnamed |= 1 << index,
+        }
+    }
+    // The registers whose entry value each value may be, whole or in part:
+    // through joins, partial writes and the low bits taken out again.
+    let mut flow = vec![0u32; function.values.len()];
+    loop {
+        let mut changed = false;
+        for (id, value) in function.values.iter().enumerate() {
+            let of = |id: ValueId| flow.get(id as usize).copied().unwrap_or(0);
+            let bits = match &value.op {
+                Op::LiveIn(var) => bit_of.get(&usize::from(*var)).copied().unwrap_or(0),
+                Op::Phi { inputs, .. } => {
+                    inputs.iter().fold(0, |bits, &(_, input)| bits | of(input))
+                }
+                Op::Insert { into, v, .. } => of(*into) | of(*v),
+                Op::Extract { v, .. } => of(*v),
+                _ => 0,
+            };
+            if bits & !flow[id] != 0 {
+                flow[id] |= bits;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let of = |id: ValueId| flow.get(id as usize).copied().unwrap_or(0);
+    // The blocks some path reaches without a call before: there a register
+    // the body never names may still hold its entry value.
+    let mut before_call = vec![false; function.blocks.len()];
+    let mut work = vec![0usize];
+    while let Some(index) = work.pop() {
+        let Some(block) = function.blocks.get(index) else {
+            continue;
+        };
+        if std::mem::replace(&mut before_call[index], true) {
+            continue;
+        }
+        if block
+            .body
+            .iter()
+            .any(|&id| matches!(function.value(id).op, Op::Call(_)))
+        {
+            continue;
+        }
+        match &block.term {
+            Terminator::Jump(next) => work.push(*next as usize),
+            Terminator::Branch { then_, else_, .. } => {
+                work.extend([*then_ as usize, *else_ as usize]);
+            }
+            Terminator::Switch { cases, default, .. } => {
+                work.extend(cases.iter().map(|&(_, next)| next as usize));
+                work.extend(default.map(|next| next as usize));
+            }
+            Terminator::IndirectJump { targets, .. } | Terminator::Unrecovered { targets, .. } => {
+                work.extend(targets.iter().map(|&next| next as usize));
+            }
+            Terminator::Return { .. } | Terminator::TailCall { .. } | Terminator::NoReturn => {}
+        }
+    }
+    let mut uses = RegisterUses::default();
+    let mut pass = |destination: u64, from: u32, to: u32| {
+        for bit in (0..registers.len()).map(|index| 1u32 << index) {
+            if from & bit != 0 && !uses.passed.contains(&(destination, bit, to)) {
+                uses.passed.push((destination, bit, to));
+            }
+        }
+    };
+    let mut used = 0u32;
+    // What a call or a jump to `target` receives: the registers in
+    // `values` and, where no call came before, those the body never names.
+    let mut receives = |target: Option<u64>,
+                        values: &mut dyn Iterator<Item = (usize, ValueId)>,
+                        untouched: bool,
+                        used: &mut u32| {
+        for (var, value) in values {
+            match (target, bit_of.get(&var)) {
+                (Some(address), Some(&to)) => pass(address, of(value), to),
+                _ => *used |= of(value),
+            }
+        }
+        if untouched {
+            for bit in (0..registers.len()).map(|index| 1u32 << index) {
+                if unnamed & bit == 0 {
+                    continue;
+                }
+                match target {
+                    Some(address) => pass(address, bit, bit),
+                    None => *used |= bit,
+                }
+            }
+        }
+    };
+    let destination = |site: &super::hir::CallSite| match site.target {
+        Target::Direct { address } if site.convention == Some(convention) => Some(address),
+        _ => None,
+    };
+    let rdx = (convention == CallConvention::SysvAmd64).then(|| var_of("rdx"));
+    for (index, block) in function.blocks.iter().enumerate() {
+        let mut untouched = before_call[index];
+        for &id in &block.body {
+            match &function.value(id).op {
+                Op::Phi { .. } | Op::Insert { .. } | Op::Extract { .. } => {}
+                // What an unmodeled instruction reads is in `unmodeled_reads`.
+                Op::OpaqueEffect { .. } => {}
+                Op::Bin(BinaryOp::Xor | BinaryOp::Subtract, a, b)
+                    if same_bits(function, *a, *b) => {}
+                Op::Flags {
+                    op: BinaryOp::Xor | BinaryOp::Subtract,
+                    a,
+                    b,
+                    prev,
+                    ..
+                } if same_bits(function, *a, *b) => {
+                    used |= prev.map_or(0, of);
+                }
+                Op::Call(site) => {
+                    if let Target::Indirect { value } = site.target {
+                        used |= of(value);
+                    }
+                    for &value in &site.stack {
+                        used |= of(value);
+                    }
+                    receives(
+                        destination(site),
+                        &mut site.args.iter().map(|arg| {
+                            let ArgLoc::Register(var) = arg.loc;
+                            (usize::from(var), arg.value)
+                        }),
+                        std::mem::replace(&mut untouched, false),
+                        &mut used,
+                    );
+                }
+                op => op.for_each_operand(|operand| used |= of(operand)),
+            }
+        }
+        let mut observed = |target: Option<u64>, values: &[(RetLoc, ValueId)]| {
+            receives(
+                target,
+                &mut values
+                    .iter()
+                    .map(|&(loc, value)| (usize::from(loc.var()), value)),
+                untouched,
+                &mut used,
+            );
+        };
+        match &block.term {
+            Terminator::Jump(_) | Terminator::NoReturn => {}
+            Terminator::Branch { cond, .. } => used |= of(*cond),
+            Terminator::Switch { sel, .. } => used |= of(*sel),
+            Terminator::TailCall { site, values } => {
+                let target = destination(site);
+                if let Target::Indirect { value } = site.target {
+                    used |= of(value);
+                }
+                for &value in &site.stack {
+                    used |= of(value);
+                }
+                receives(
+                    target,
+                    &mut site.args.iter().map(|arg| {
+                        let ArgLoc::Register(var) = arg.loc;
+                        (usize::from(var), arg.value)
+                    }),
+                    untouched,
+                    &mut used,
+                );
+                // Kept registers alone are no use.
+                let _ = values;
+            }
+            Terminator::IndirectJump {
+                target,
+                targets,
+                values,
+            } => {
+                if targets.is_empty() {
+                    observed(None, values);
+                }
+                used |= of(*target);
+            }
+            Terminator::Unrecovered {
+                target: Some(address),
+                targets,
+                values,
+            } if targets.is_empty()
+                && super::calls::exit_insn(function, index, tail_jumps)
+                    .is_some_and(|insn| tail_jumps.contains(&insn.address)) =>
+            {
+                observed(Some(*address), values);
+            }
+            Terminator::Unrecovered { .. } => return None,
+            Terminator::Return { values, target, .. } => {
+                used |= target.map_or(0, of);
+                // A result register the caller may read: RAX, and RDX of
+                // a System V pair, which the body may leave as it came.
+                for &(loc, value) in values {
+                    if matches!(loc, RetLoc::Integer(_)) {
+                        used |= of(value);
+                    }
+                }
+                match rdx {
+                    None => {}
+                    Some(None) if untouched => used |= 1 << 2,
+                    Some(None) => {}
+                    // Named: the return does not say what it holds there.
+                    Some(Some(_)) => used |= 1 << 2,
+                }
+            }
+        }
+    }
+    uses.used = used;
+    uses.passed.sort_unstable();
+    Some(uses)
 }
 
 /// The XMM0 to XMM7 whose entry value the body reads as a number
@@ -1578,6 +1838,12 @@ pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<
                             })
                     })
             }));
+    let graph_whole = graph.status == crate::analysis::AnalysisStatus::Complete
+        || (!graph.warnings.is_empty()
+            && graph
+                .warnings
+                .iter()
+                .all(|warning| says_every_path(warning)));
     // The landing pads: code of the function too, lifted on their own.
     let pads = graph.exception_cleanup.as_ref().map(|cleanup| {
         let complete = cleanup.evidence.status == crate::analysis::AnalysisStatus::Complete;
@@ -1643,7 +1909,186 @@ pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<
         reads.handed_unknown = (1 << argument_registers(convention).len()) - 1;
     }
     reads.results = paths;
+    // The upper bound needs every path and what every instruction of the
+    // body reads: a call through a pointer stops neither. What a landing
+    // pad reads of these registers it reads from memory, and a store of
+    // one is a use.
+    if abi.is_some()
+        && graph_whole
+        && !retpoline(&ir, &pops)
+        && let Some(unmodeled) = unmodeled_reads(&ir, convention)
+    {
+        reads.uses = register_uses(&build.function, convention, &tail_jumps).map(|mut uses| {
+            uses.used |= unmodeled;
+            uses
+        });
+    }
     Some(reads)
+}
+
+/// The integer argument registers of `convention` (System V or Microsoft
+/// x64) whose entry value an instruction of `ir` without a model (a vector
+/// move) may read, in the register itself or in one it was copied to. The
+/// instruction decoder says what each instruction reads and writes, and
+/// whatever an instruction writes may hold what it read. `None` when the
+/// registers one of them reads are not known.
+fn unmodeled_reads(ir: &crate::ir::FunctionIr, convention: CallConvention) -> Option<u32> {
+    use iced_x86::{
+        Decoder, DecoderOptions, FlowControl, InstructionInfoFactory, OpAccess, Register,
+    };
+    const REGISTERS: usize = 256;
+    let is_call = |effects: &[Effect]| {
+        matches!(effects, [Effect::AbiCall { .. } | Effect::Call { .. }, rest @ ..]
+            if rest.iter().all(|effect| matches!(effect, Effect::Write { .. })))
+    };
+    // The effect of a call is the callee's; the writes beside it are the
+    // registers the callee is known to hand back.
+    let unmodeled = |instruction: &crate::ir::InstructionIr| {
+        instruction.status != crate::ir::LiftStatus::Exact && !is_call(&instruction.effects)
+    };
+    if !ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .any(unmodeled)
+    {
+        return Some(0);
+    }
+    let mut factory = InstructionInfoFactory::new();
+    // Per instruction: what it reads, what it writes whole, what it writes
+    // in part or perhaps, and whether it is one without a model.
+    struct Access {
+        reads: Vec<usize>,
+        writes: Vec<usize>,
+        partial: Vec<usize>,
+        unmodeled: bool,
+    }
+    let mut code: Vec<Vec<Access>> = Vec::with_capacity(ir.blocks.len());
+    for block in &ir.blocks {
+        let mut accesses = Vec::with_capacity(block.instructions.len());
+        for instruction in &block.instructions {
+            let unmodeled = unmodeled(instruction);
+            if unmodeled
+                && instruction
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Opaque { .. }))
+            {
+                return None;
+            }
+            let bytes = crate::ir::decode_hex(instruction.bytes.as_str())?;
+            let decoded =
+                Decoder::with_ip(64, &bytes, instruction.address, DecoderOptions::NONE).decode();
+            if decoded.is_invalid() || (unmodeled && decoded.flow_control() != FlowControl::Next) {
+                return None;
+            }
+            let mut access = Access {
+                reads: Vec::new(),
+                writes: Vec::new(),
+                partial: Vec::new(),
+                unmodeled,
+            };
+            for used in factory.info(&decoded).used_registers() {
+                let register = used.register();
+                let full = register.full_register();
+                let index = full as usize;
+                if index >= REGISTERS {
+                    return None;
+                }
+                if matches!(full, Register::RSP | Register::RIP) {
+                    continue;
+                }
+                let whole = !register.is_gpr() || register.size() >= 4;
+                match used.access() {
+                    OpAccess::None | OpAccess::NoMemAccess => {}
+                    OpAccess::Read | OpAccess::CondRead => access.reads.push(index),
+                    OpAccess::Write if whole => access.writes.push(index),
+                    OpAccess::Write | OpAccess::CondWrite => access.partial.push(index),
+                    OpAccess::ReadWrite | OpAccess::ReadCondWrite => {
+                        access.reads.push(index);
+                        access.partial.push(index);
+                    }
+                }
+            }
+            accesses.push(access);
+        }
+        code.push(accesses);
+    }
+    let index_of: HashMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| (block.start, index))
+        .collect();
+    let mut start = [0u8; REGISTERS];
+    for (bit, root) in argument_registers(convention).iter().enumerate() {
+        let register = [
+            Register::RCX,
+            Register::RDX,
+            Register::R8,
+            Register::R9,
+            Register::RSI,
+            Register::RDI,
+        ]
+        .into_iter()
+        .find(|register| format!("{register:?}").eq_ignore_ascii_case(root))?;
+        start[register as usize] = 1 << bit;
+    }
+    let mut states = vec![[0u8; REGISTERS]; ir.blocks.len()];
+    let entry = *index_of.get(&ir.entry)?;
+    states[entry] = start;
+    let mut work: Vec<usize> = (0..ir.blocks.len()).rev().collect();
+    let mut read = 0u32;
+    while let Some(index) = work.pop() {
+        let mut state = states[index];
+        for access in &code[index] {
+            let held = access
+                .reads
+                .iter()
+                .fold(0, |bits, &register| bits | state[register]);
+            if access.unmodeled {
+                read |= u32::from(held);
+            }
+            for &register in &access.writes {
+                state[register] = held;
+            }
+            for &register in &access.partial {
+                state[register] |= held;
+            }
+        }
+        for next in &ir.blocks[index].successors {
+            let Some(&next) = index_of.get(next) else {
+                continue;
+            };
+            let mut changed = false;
+            for (into, from) in states[next].iter_mut().zip(state) {
+                changed |= from & !*into != 0;
+                *into |= from;
+            }
+            if changed {
+                work.push(next);
+            }
+        }
+    }
+    Some(read)
+}
+
+/// Whether a graph with this warning still holds every path from the entry
+/// up to where the function's registers are handed on ([`register_uses`]):
+/// a call through a pointer returns, a jump through one is an exit that
+/// receives every register, and the others only report what was found.
+fn says_every_path(warning: &str) -> bool {
+    [
+        "unresolved indirect call at 0x",
+        "unresolved indirect branch at 0x",
+        crate::analysis::TAIL_JUMP_WARNING_PREFIX,
+        crate::analysis::NORETURN_WARNING_PREFIX,
+        crate::analysis::STACK_PROBE_WARNING_PREFIX,
+        crate::callee_effects::CALLEE_PRESERVES_WARNING_PREFIX,
+        "Windows exception metadata: ",
+    ]
+    .iter()
+    .any(|prefix| warning.starts_with(prefix))
 }
 
 /// Whether `ir` starts (after an `endbr64`) with a call into a
@@ -2034,6 +2479,17 @@ impl StoredReads {
         resolve_handed_unknown(entry, |address| self.body(address, convention))
     }
 
+    /// What is known of the integer argument registers of the function at
+    /// `entry`; see [`resolve_argument_uses`].
+    pub fn argument_uses(&self, entry: u64, convention: CallConvention) -> ArgumentUses {
+        let registers = (1 << argument_registers(convention).len()) - 1;
+        let uses = resolve_argument_uses(entry, |address| self.body(address, convention));
+        ArgumentUses {
+            unread: uses.unread & registers,
+            used: uses.used & registers,
+        }
+    }
+
     /// Whether the function at `entry`, or a function it jumps to in tail
     /// position, jumps to a destination it does not know with its caller's
     /// stack arguments in place; see [`resolve_unknown_exit`].
@@ -2190,6 +2646,80 @@ pub fn resolve_reads(entry: u64, mut body: impl FnMut(u64) -> Option<BodyReads>)
         Some(mask)
     }
     visit(entry, &mut Vec::new(), &mut limited)
+}
+
+/// What is known of a callee's integer argument registers, as masks over
+/// [`argument_registers`]; a register in neither is not known.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ArgumentUses {
+    /// No code reached from a call reads the register as an argument.
+    pub unread: u32,
+    /// Code reached from a call uses the register's value, or hands it to
+    /// a destination that is not known: no compiler can take it for unread.
+    pub used: u32,
+}
+
+/// The [`ArgumentUses`] of the function at `entry`: what its own body and
+/// any function it may pass the registers to do with them
+/// ([`RegisterUses`], an upper bound of what is read). A destination
+/// without a body, one past the depth or the body budget, and a register
+/// passed around a chain of calls in another register's place count as
+/// reads that are not known, so each bit is a proof.
+pub fn resolve_argument_uses(
+    entry: u64,
+    mut body: impl FnMut(u64) -> Option<BodyReads>,
+) -> ArgumentUses {
+    let mut budget = MAX_BODIES;
+    let mut limited = |address: u64| {
+        budget = budget.checked_sub(1)?;
+        body(address)?.uses
+    };
+    /// The registers of `wanted` the function at `entry` may use, and
+    /// those it does.
+    fn visit(
+        entry: u64,
+        wanted: u32,
+        chain: &mut Vec<u64>,
+        body: &mut dyn FnMut(u64) -> Option<RegisterUses>,
+    ) -> (u32, u32) {
+        if chain.len() >= MAX_RESULT_DEPTH {
+            return (wanted, 0);
+        }
+        let Some(uses) = body(entry) else {
+            return (wanted, 0);
+        };
+        let mut known = uses.used & wanted;
+        let mut maybe = known;
+        chain.push(entry);
+        for &(destination, from, to) in &uses.passed {
+            if from & wanted == 0 || from & known != 0 {
+                continue;
+            }
+            // Passed to itself in its own place, a register is read there
+            // only where it is read here.
+            if destination == entry && from == to {
+                continue;
+            }
+            if chain.contains(&destination) {
+                maybe |= from;
+                continue;
+            }
+            let (there, certain) = visit(destination, to, chain, body);
+            if there != 0 {
+                maybe |= from;
+            }
+            if certain != 0 {
+                known |= from;
+            }
+        }
+        chain.pop();
+        (maybe, known)
+    }
+    let (maybe, used) = visit(entry, u32::MAX, &mut Vec::new(), &mut limited);
+    ArgumentUses {
+        unread: !maybe & 0xffff,
+        used: used & 0xffff,
+    }
 }
 
 /// A call target that is no code of the image's own ([`resolve_float_results`]).
