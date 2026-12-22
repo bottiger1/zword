@@ -84,6 +84,9 @@ pub(crate) enum Write {
     Copy(String),
     /// `v = <access through base at offset, pointer-wide>;`
     Load { base: String, offset: i64 },
+    /// The same through the pointers loaded on the way:
+    /// `v = *(uint64_t*)(base->field_80 + 8);` is of 0x80, then 8.
+    Through { base: String, offsets: Vec<i64> },
     /// `v = f(...);`: the call's index in [`Body::calls`].
     Result(usize),
     /// `v = g;` (`address: false`) or `v = &g;` (`true`) for the global at
@@ -733,6 +736,24 @@ impl Body {
                     offset: access.offset,
                 }
             }
+            Use::Access {
+                access,
+                address: false,
+            } if range.start < found.start
+                && fields::spelling_bytes(&access.spelling) == Some(pointer_bytes)
+                && !access.spelling.contains(['*', 'd']) =>
+            {
+                match loaded_through(text, &range, found.start..found.end, pointer_bytes) {
+                    Some(mut offsets) => {
+                        offsets.insert(0, access.offset);
+                        Write::Through {
+                            base: name.to_owned(),
+                            offsets,
+                        }
+                    }
+                    None => Write::Value,
+                }
+            }
             _ => Write::Value,
         }
     }
@@ -741,6 +762,47 @@ impl Body {
     fn holds_pointer(&self, name: &str) -> bool {
         self.decls.get(name).is_none_or(|decl| decl.pointer_wide)
     }
+}
+
+/// The offsets the pointer-wide loads around `inner` add, inner first, where
+/// `whole` is nothing else: `*(uint64_t*)(<inner> + 8)`. `inner` is an
+/// integer, so what is added is bytes.
+fn loaded_through(
+    text: &str,
+    whole: &Range<usize>,
+    inner: Range<usize>,
+    pointer_bytes: u64,
+) -> Option<Vec<i64>> {
+    let mut before = text.get(whole.start..inner.start)?;
+    let mut after = text.get(inner.end..whole.end)?;
+    let mut offsets = Vec::new();
+    while !before.is_empty() || !after.is_empty() {
+        let (outer, cast) = before.strip_suffix(")(")?.rsplit_once("*(")?;
+        let pointee = cast.strip_suffix('*')?;
+        if fields::spelling_bytes(pointee) != Some(pointer_bytes) || pointee == "double" {
+            return None;
+        }
+        let offset = match after.strip_prefix(" + ") {
+            Some(rest) => {
+                let end = rest.find(')')?;
+                let number = &rest[..end];
+                after = &rest[end..];
+                match number.strip_prefix("0x") {
+                    Some(hex) => i64::from_str_radix(hex, 16).ok()?,
+                    None => number.parse().ok()?,
+                }
+            }
+            None => 0,
+        };
+        after = after.strip_prefix(')')?;
+        before = outer;
+        // What it loads is added to again only as an integer.
+        if !before.is_empty() && pointee.contains('*') {
+            return None;
+        }
+        offsets.push(offset);
+    }
+    (offsets.len() < 4).then_some(offsets)
 }
 
 /// A type a variable or a parameter is found to have, with the steps that
@@ -913,6 +975,29 @@ impl Solver<'_, '_> {
                         chain: fact.then(format!("member {name} of {base}")).chain,
                     }),
                     _ => Evaluated::Unknown,
+                }
+            }
+            Write::Through { base, offsets } => {
+                let Some(fact) = self.known(base, found) else {
+                    return Evaluated::Unknown;
+                };
+                let mut fact = fact.clone();
+                let mut of = base.clone();
+                for offset in offsets {
+                    let Some((ty, name)) = self.facts.member(&fact.ty, *offset, self.pointer_bytes)
+                    else {
+                        return Evaluated::Unknown;
+                    };
+                    fact = Fact {
+                        ty,
+                        chain: fact.then(format!("member {name} of {of}")).chain,
+                    };
+                    of = name;
+                }
+                if self.facts.travels(&fact.ty) {
+                    Evaluated::Typed(fact)
+                } else {
+                    Evaluated::Unknown
                 }
             }
             Write::Result(call) => match self.result(*call) {

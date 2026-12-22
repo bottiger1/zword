@@ -1,0 +1,1929 @@
+//! Places and locals shown in their own types.
+//!
+//! The stored text loads and stores the bits of a `float` member as an
+//! integer (`*(uint32_t*)&a->x = 0x3f800000`) and keeps a pointer it
+//! follows in a `uint64_t`. Where the types say what such a place is and
+//! the statement only moves its value, it is shown as a move of that type:
+//!
+//! - `a->x = 1.0f;` for a normal number's or a zero's bits, `a->x = b->x;`
+//!   for a copy between two places of one floating-point type,
+//!   `a->x = y;` for the bits of a value that is one already. SSE moves
+//!   copy every bit, and so does an assignment of one type. A NaN's, an
+//!   infinity's or a subnormal number's bits stay an integer: what the
+//!   code stores there is likely no number;
+//! - `struct node *v1 = p->next;` for a variable the text declares as an
+//!   integer or as a pointer to something else, when a type reached it
+//!   ([`super::super::flow`]) and every use can be written with it: read
+//!   through as `v1->x`, converted back (`(uint64_t)v1 + 0x18`) wherever
+//!   the text computes with its address;
+//! - `float v2 = p->x;` for a variable whose one value is a `float` or
+//!   `double` place and that the text reads as that number.
+
+use super::*;
+
+/// A place the types name on the line at hand: where the stored text spells
+/// it, and what is shown for it.
+#[derive(Debug, Clone)]
+pub(super) struct Place {
+    pub start: usize,
+    pub end: usize,
+    pub member: String,
+    pub ty: Ty,
+    pub read: Read,
+    /// The bytes the text reads or writes.
+    pub bytes: u64,
+}
+
+/// An argument a callee's prototype gives an enum.
+#[derive(Debug, Clone)]
+pub(super) struct EnumArgument {
+    pub start: usize,
+    pub end: usize,
+    pub ty: Ty,
+    pub callee: u64,
+}
+
+/// What a variable is declared as in place of the stored declaration.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Own {
+    /// A pointer to what its type points to.
+    Pointer,
+    /// A `float` (4) or `double` (8).
+    Float(u64),
+    /// An enum the variable was loaded from a place of; the integer type
+    /// the stored text declares it with.
+    Enum(String),
+    /// An enum the variable holds constants of alone
+    /// ([`Context::enum_variables`]).
+    Constant,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Retyped {
+    pub ty: Ty,
+    pub own: Own,
+}
+
+/// Whether `name` is one of the printer's own variables (`v12`).
+pub(super) fn is_value(name: &str) -> bool {
+    name.strip_prefix('v')
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// The places the printer's own variables stand in `code`
+/// ([`operand::code`]).
+fn values(code: &str) -> Vec<(usize, usize)> {
+    let bytes = code.as_bytes();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if !word(bytes[at]) {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < bytes.len() && word(bytes[at]) {
+            at += 1;
+        }
+        if is_value(&code[start..at])
+            && !code[..start].ends_with("->")
+            && !code[..start].ends_with('.')
+        {
+            out.push((start, at));
+        }
+    }
+    out
+}
+
+/// Where the declaration on the line `code` names its first variable: a
+/// type of plain words, `*`s after it (`uint64_t v1, v2;`, `struct s *v3 =
+/// ...;`). None for any other statement.
+fn declaration(code: &str) -> Option<usize> {
+    let lead = code.len() - code.trim_start().len();
+    let stop = code.find(['=', ',', ';', '(', '[']).unwrap_or(code.len());
+    let head = code[lead..stop].trim_end();
+    let name = head
+        .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        .len();
+    let ty = head[..name].trim_end_matches('*');
+    let first = ty.split(' ').next()?;
+    let words = ty.strip_suffix(' ')?;
+    (name < head.len()
+        && !words.is_empty()
+        && words.bytes().all(|b| word(b) || b == b' ')
+        && !matches!(
+            first,
+            "return" | "else" | "goto" | "case" | "do" | "extern" | "static"
+        ))
+    .then_some(lead + name)
+}
+
+/// The names a declaration without a value lists (`uint32_t *v1, *v2;`),
+/// with the `*`s before each.
+fn declared(code: &str, first: usize) -> Option<Vec<(String, String)>> {
+    let list = code[first..].trim_end().strip_suffix(';')?;
+    let stars = code[..first].len() - code[..first].trim_end_matches('*').len();
+    list.split(',')
+        .enumerate()
+        .map(|(index, name)| {
+            let name = name.trim();
+            let bare = name.trim_start_matches('*');
+            let stars = if index == 0 {
+                stars
+            } else {
+                name.len() - bare.len()
+            };
+            (!bare.is_empty() && bare.bytes().all(word))
+                .then(|| ("*".repeat(stars), bare.to_owned()))
+        })
+        .collect()
+}
+
+/// An assignment that is a statement of its own.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Move {
+    pub place: (usize, usize),
+    pub value: (usize, usize),
+    /// The place is a variable declared here.
+    pub declares: bool,
+}
+
+/// The plain assignments of the line `code` whose value goes nowhere else,
+/// a declared variable's first value among them.
+pub(super) fn moves(code: &str) -> Vec<Move> {
+    let mut out: Vec<Move> = Vec::new();
+    if let Some(first) = declaration(code)
+        && let Some(equals) = code[first..].find(" = ").map(|at| first + at)
+        && code[first..equals].bytes().all(word)
+        && let Some(semi) = code.trim_end().strip_suffix(';').map(str::len)
+        && !code[equals..semi].contains(';')
+    {
+        out.push(Move {
+            place: (first, equals),
+            value: (equals + 3, semi),
+            declares: true,
+        });
+        return out;
+    }
+    for store in stores(code) {
+        let before = code[..store.place.0].trim_end();
+        let balanced = before.matches('(').count() == before.matches(')').count();
+        let opens = before.is_empty()
+            || before.ends_with([';', '{', '}'])
+            || before.ends_with(" else")
+            || before == "else"
+            || before.ends_with(':') && before.trim_start().starts_with("case ")
+            || before.ends_with(')')
+                && ["if (", "} else if (", "else if ("]
+                    .iter()
+                    .any(|word| before.trim_start().starts_with(word));
+        if store.operator == "="
+            && balanced
+            && opens
+            && code[store.value.1..].trim_start().starts_with(';')
+        {
+            out.push(Move {
+                place: store.place,
+                value: store.value,
+                declares: false,
+            });
+        }
+    }
+    out
+}
+
+/// The integer literals the value `at..end` of `code` may be: the whole
+/// value, or the arms of one conditional (`c ? 3 : 4`), under integer
+/// casts and parentheses, with the bytes the narrowest cast keeps; and
+/// whether the value is nothing else.
+pub(super) fn literals(
+    code: &str,
+    mut at: usize,
+    mut end: usize,
+) -> (Vec<(usize, usize, Option<u64>)>, bool) {
+    let mut width: Option<u64> = None;
+    loop {
+        end = at + code[at..end].trim_end().len();
+        at += code[at..end].len() - code[at..end].trim_start().len();
+        // Integer casts.
+        if let Some(close) = code[at..end]
+            .strip_prefix('(')
+            .and_then(|rest| rest.find(')'))
+            && let spelled = &code[at + 1..at + 1 + close]
+            && let Some(size) = cast_size(spelled).filter(|_| spelled.contains("int"))
+            && operand::operators(code, at, end).is_empty()
+        {
+            width = Some(width.map_or(size, |width| width.min(size)));
+            at += close + 2;
+            continue;
+        }
+        // Parentheses around the whole value.
+        if code[at..end].starts_with('(')
+            && code[at..end].ends_with(')')
+            && operand::enclosing(code, at + 1, at + 1)
+                .is_ok_and(|found| found.is_some_and(|(_, close)| close + 1 == end))
+        {
+            at += 1;
+            end -= 1;
+            continue;
+        }
+        break;
+    }
+    if at < end && literal_value(&code[at..end]).is_some() {
+        return (vec![(at, end, width)], true);
+    }
+    let operators = operand::operators(code, at, end);
+    let conditions: Vec<_> = operators
+        .iter()
+        .filter(|operator| matches!(operator.text, "?" | ":"))
+        .collect();
+    let assigned = operators
+        .iter()
+        .any(|operator| operator.precedence() == operand::ASSIGN);
+    let mut out = Vec::new();
+    let mut whole = false;
+    if let [question, colon] = conditions.as_slice()
+        && question.text == "?"
+        && colon.text == ":"
+        && !assigned
+    {
+        whole = true;
+        for (from, to) in [(question.end(), colon.at), (colon.end(), end)] {
+            let from = from + code[from..to].len() - code[from..to].trim_start().len();
+            let to = from + code[from..to].trim_end().len();
+            if from < to && literal_value(&code[from..to]).is_some() {
+                out.push((from, to, width));
+            } else {
+                whole = false;
+            }
+        }
+    }
+    (out, whole)
+}
+
+impl EnumValues {
+    /// The enum's constants of one bit, where it is one of flags: nothing
+    /// says so but its values. An enum that counts (`0, 1, 2, 3`) has the
+    /// bits of some and is none.
+    fn bits(&self) -> Vec<(&str, u64)> {
+        let mut single: Vec<(&str, u64)> = Vec::new();
+        let mut mixed = 0usize;
+        let mut known: BTreeSet<u64> = BTreeSet::new();
+        for (name, value) in &self.enumerators {
+            // Two names for one value are one constant.
+            let Ok(value) = u64::try_from(*value) else {
+                return Vec::new();
+            };
+            if value == 0 || !known.insert(value) {
+                continue;
+            }
+            if value.is_power_of_two() {
+                single.push((name, value));
+            } else {
+                mixed += 1;
+            }
+        }
+        let counts = known.len() > 2 && known.last() == Some(&(known.len() as u64));
+        if counts || mixed >= single.len() {
+            return Vec::new();
+        }
+        single
+    }
+
+    /// `value` as the names of its bits (`A | B`), where the enum is one of
+    /// flags and its constants cover the value exactly. A constant of the
+    /// value itself is not looked for.
+    pub(super) fn flags(&self, value: u64) -> Option<String> {
+        if value == 0 || value.is_power_of_two() || value > i32::MAX as u64 {
+            return None;
+        }
+        let mut left = value;
+        let mut names = Vec::new();
+        for (name, bit) in self.bits() {
+            if left & bit != 0 {
+                left &= !bit;
+                names.push(crate::ident::display(name).into_owned());
+            }
+        }
+        (left == 0).then(|| names.join(" | "))
+    }
+}
+
+/// What the function's text does with one of its variables.
+#[derive(Default)]
+struct Uses {
+    /// How many times it is declared.
+    declared: usize,
+    /// The assignments of it that are statements, by line.
+    moves: Vec<(usize, Move)>,
+    /// Every other occurrence, by line.
+    others: Vec<(usize, usize, usize)>,
+}
+
+/// The code of each line of the function, and the uses of its variables.
+fn uses(function: &[SourceLine]) -> Option<(Vec<String>, BTreeMap<String, Uses>)> {
+    let mut codes: Vec<String> = Vec::with_capacity(function.len());
+    let mut uses: BTreeMap<String, Uses> = BTreeMap::new();
+    for (index, line) in function.iter().enumerate() {
+        let code = operand::code(&line.text)?;
+        let found = moves(&code);
+        let listed = declaration(&code)
+            .filter(|_| found.is_empty())
+            .and_then(|first| declared(&code, first));
+        for (start, end) in values(&code) {
+            let entry = uses.entry(code[start..end].to_owned()).or_default();
+            if let Some(step) = found.iter().find(|step| step.place == (start, end)) {
+                entry.declared += usize::from(step.declares);
+                entry.moves.push((index, *step));
+            } else if listed.is_some() {
+                entry.declared += 1;
+            } else {
+                entry.others.push((index, start, end));
+            }
+        }
+        codes.push(code);
+    }
+    Some((codes, uses))
+}
+
+impl Context<'_> {
+    /// Whether the text declares `ident` with its own type now: a parameter
+    /// of the prototype, or a variable declared anew.
+    pub(super) fn own_declaration(&self, ident: &str) -> bool {
+        self.header == Header::Prototype && self.typed_params.contains(&ident)
+            || self
+                .retyped
+                .get(ident)
+                .is_some_and(|retyped| retyped.own == Own::Pointer)
+    }
+
+    /// `f` run for what it finds alone: what the page says of itself stays
+    /// as it was.
+    pub(super) fn quietly<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let used_types = self.used_types.clone();
+        let member_lookups_cut = self.member_lookups_cut;
+        let caller_left_floats = self.caller_left_floats.clone();
+        let extension_assumed = self.extension_assumed.get();
+        let extra_arguments_dropped = self.extra_arguments_dropped;
+        let unseen_folds = self.unseen_folds.borrow().clone();
+        let result_enums = self.result_enums.borrow().clone();
+        let found = f(self);
+        self.used_types = used_types;
+        self.member_lookups_cut = member_lookups_cut;
+        self.caller_left_floats = caller_left_floats;
+        self.extension_assumed.set(extension_assumed);
+        self.extra_arguments_dropped = extra_arguments_dropped;
+        self.unseen_folds.replace(unseen_folds);
+        self.result_enums.replace(result_enums);
+        found
+    }
+
+    /// The places the types name on `line`, and the arguments of its calls
+    /// that a prototype gives an enum.
+    pub(super) fn places_of(&mut self, line: &SourceLine) -> (Vec<Place>, Vec<EnumArgument>) {
+        self.quietly(|this| {
+            this.line(line, &mut Vec::new());
+            this.bools.take();
+            (this.places.take(), this.enum_arguments.take())
+        })
+    }
+
+    /// The bytes of the `float` or `double` `ty` is.
+    pub(super) fn number(&self, ty: &Ty) -> Option<u64> {
+        match self.strip(ty) {
+            Ty::Base {
+                encoding: Encoding::Float,
+                size: size @ (4 | 8),
+                ..
+            } => Some(size.into()),
+            _ => None,
+        }
+    }
+
+    /// The `float` or `double` place the text at `start..end` moves the bits
+    /// of.
+    fn number_place<'p>(
+        &self,
+        places: &'p [Place],
+        code: &str,
+        (start, end): (usize, usize),
+    ) -> Option<(&'p Place, u64)> {
+        let place = places.iter().find(|place| {
+            place.start == start
+                && place.end <= end
+                && blank(code, place.end, end)
+                && matches!(place.read, Read::Integer { .. })
+                // A frame slot or a global is declared by the text itself,
+                // as an integer.
+                && place.member.contains("->")
+        })?;
+        let size = self.number(&place.ty)?;
+        (size == place.bytes).then_some((place, size))
+    }
+
+    /// Decides which of the function's own variables are declared with the
+    /// type of the value they hold. All of the function's text decides, not
+    /// the page's: every page declares and reads a variable alike.
+    pub(super) fn plan_locals(
+        &mut self,
+        function: &[SourceLine],
+        body: &flow::Body,
+        held: Option<&str>,
+    ) {
+        if self.vars.is_empty() && self.globals.is_empty() {
+            return;
+        }
+        let Some((codes, uses)) = uses(function) else {
+            return;
+        };
+        let mut plan: HashMap<String, Retyped> = HashMap::new();
+        for (name, uses) in &uses {
+            if held == Some(name) || uses.declared != 1 || self.display(name) != *name {
+                continue;
+            }
+            if body
+                .vars
+                .get(name)
+                .is_some_and(|evidence| evidence.mixed || evidence.param.is_some())
+            {
+                continue;
+            }
+            if let Some(var) = self.vars.get(name) {
+                let Ty::Pointer { to, size, .. } = self.strip(&var.ty) else {
+                    continue;
+                };
+                let wide = match self.decls.get(name).and_then(|decl| decl.declared.as_ref()) {
+                    Some(fields::Declared::Integer(spelled)) => spelled == "uint64_t",
+                    Some(_) => true,
+                    None => false,
+                };
+                let ty = Ty::Pointer {
+                    to,
+                    size,
+                    reference: false,
+                };
+                if wide
+                    && self.abi.pointer_size == 8
+                    && !c::render(&ty, "").contains(['(', '['])
+                    && uses
+                        .others
+                        .iter()
+                        .all(|&(line, start, end)| pointer_reads(&codes[line], start, end))
+                {
+                    plan.insert(
+                        name.clone(),
+                        Retyped {
+                            ty,
+                            own: Own::Pointer,
+                        },
+                    );
+                }
+                continue;
+            }
+            // One value, from a place of the variable's own width.
+            let [(line, step)] = uses.moves.as_slice() else {
+                continue;
+            };
+            let spelled = self.spellings.get(name).cloned().unwrap_or_default();
+            let Some(bytes) = cast_size(&spelled).filter(|_| spelled.starts_with("uint")) else {
+                continue;
+            };
+            let (places, _) = self.places_of(&function[*line]);
+            let Some(place) = places.iter().find(|place| {
+                place.start == step.value.0
+                    && place.end <= step.value.1
+                    && codes[*line][place.end..step.value.1].trim().is_empty()
+                    && place.bytes == bytes
+                    && matches!(place.read, Read::Integer { .. })
+            }) else {
+                continue;
+            };
+            let taken = uses.others.iter().any(|&(line, start, end)| {
+                codes[line][..start].ends_with('&') && !codes[line][..start].ends_with("&&")
+                    || pointer_use(&codes[line], start, end) == Some(PointerUse::Updated)
+            });
+            if taken {
+                continue;
+            }
+            if self.number(&place.ty) == Some(bytes) {
+                // Only what `own_types` reads as the number.
+                let Some((_, size)) = self.number_place(&places, &codes[*line], step.value) else {
+                    continue;
+                };
+                let from_bits = if size == 4 {
+                    "__float_from_bits("
+                } else {
+                    "__double_from_bits("
+                };
+                let ty = self.strip(&place.ty);
+                let mut numbers = 0;
+                for &(line, start, end) in &uses.others {
+                    let code = &codes[line];
+                    if code[..start].ends_with(from_bits) && code[end..].starts_with(')') {
+                        numbers += 1;
+                    } else if let Some(step) =
+                        moves(code).iter().find(|step| step.value == (start, end))
+                    {
+                        let (places, _) = self.places_of(&function[line]);
+                        numbers += usize::from(
+                            self.number_place(&places, code, step.place)
+                                .is_some_and(|(_, bytes)| bytes == size),
+                        );
+                    }
+                }
+                // Mostly read as an integer: it stays one.
+                if numbers > 0 && numbers * 2 >= uses.others.len() {
+                    plan.insert(
+                        name.clone(),
+                        Retyped {
+                            ty,
+                            own: Own::Float(size),
+                        },
+                    );
+                }
+            } else if self.enum_of_type(&place.ty).is_some()
+                && self.size_of(&place.ty) == Some(bytes)
+            {
+                plan.insert(
+                    name.clone(),
+                    Retyped {
+                        ty: self.strip(&place.ty),
+                        own: Own::Enum(spelled),
+                    },
+                );
+            }
+        }
+        for (name, retyped) in &plan {
+            if matches!(retyped.own, Own::Enum(_)) {
+                self.vars.insert(
+                    name.clone(),
+                    Var {
+                        name: None,
+                        ty: retyped.ty.clone(),
+                        source: PROPAGATED.to_owned(),
+                    },
+                );
+            }
+        }
+        self.retyped = plan;
+    }
+
+    /// The edits that declare the variables of [`Self::plan_locals`] with
+    /// their types, convert what is assigned to them, and show the moves of
+    /// `float` and `double` places as moves of numbers.
+    pub(super) fn own_types(&mut self, line: &SourceLine, edits: &mut Vec<LineEdit>) {
+        let text = line.text.as_str();
+        let places = self.places.borrow().clone();
+        let Some(code) = operand::code(text) else {
+            return;
+        };
+        self.stored_floats(&code, text, edits);
+        let named = !self.retyped.is_empty()
+            && values(&code)
+                .iter()
+                .any(|&(start, end)| self.retyped.contains_key(&code[start..end]));
+        if places.is_empty() && !named && !code.contains('[') {
+            return;
+        }
+        let steps = moves(&code);
+        // A move between places of one floating-point type.
+        let mut settled: Vec<(usize, usize)> = Vec::new();
+        for step in &steps {
+            let target = &code[step.place.0..step.place.1];
+            let size = match self.retyped.get(target) {
+                Some(Retyped {
+                    own: Own::Float(size),
+                    ..
+                }) => *size,
+                Some(_) => continue,
+                None => match self.number_place(&places, &code, step.place) {
+                    Some((_, size)) => size,
+                    None => match self.float_element(&code, step.place) {
+                        Some((_, size)) => size,
+                        None => continue,
+                    },
+                },
+            };
+            let (from, to) = step.value;
+            let Some(value) = self.number_value(&places, &code, text, step.value, size, edits)
+            else {
+                // C would convert the integer of the bits to the number.
+                if self.retyped.contains_key(target) {
+                    let bits = if size == 4 {
+                        "__float_from_bits("
+                    } else {
+                        "__double_from_bits("
+                    };
+                    for (at, text) in [(from, bits), (to, ")")] {
+                        edits.push(LineEdit {
+                            start: at,
+                            end: at,
+                            text: text.to_owned(),
+                            kind: "variable",
+                            was: String::new(),
+                        });
+                    }
+                    edits.sort_by_key(|edit| (edit.start, edit.end));
+                }
+                continue;
+            };
+            if let Some((place, _)) = self.number_place(&places, &code, step.place) {
+                let (start, end, member) = (place.start, place.end, place.member.clone());
+                if !replace(edits, text, start, end, member, "field") {
+                    continue;
+                }
+            }
+            if let Some((end, _)) = self.float_element(&code, step.place) {
+                let start = step.place.0;
+                let name = self.display(&code[start..end]);
+                if !replace(edits, text, start, end, name, "parameter") {
+                    continue;
+                }
+            }
+            replace(edits, text, from, to, value, "field");
+            settled.push((from, to));
+        }
+        // `__float_from_bits(<the bits of a float place>)` is the place, and
+        // a variable that is a number now is read as one.
+        for (open, size) in [("__float_from_bits(", 4), ("__double_from_bits(", 8)] {
+            for (at, _) in code.match_indices(open) {
+                let start = at + open.len();
+                if let Ok(Some((_, close))) = operand::enclosing(&code, start, start)
+                    && let Some((end, bytes)) = self.float_element(&code, (start, close))
+                    && bytes == size
+                {
+                    let name = self.display(&code[start..end]);
+                    if replace(edits, text, start, end, name, "parameter") {
+                        replace(edits, text, at, start, String::new(), "field");
+                        replace(edits, text, close, close + 1, String::new(), "field");
+                    }
+                    continue;
+                }
+                let Some(place) = places.iter().find(|place| {
+                    place.start == start
+                        && code[place.end..].trim_start().starts_with(')')
+                        && self
+                            .number_place(&places, &code, (place.start, place.end))
+                            .is_some_and(|(_, bytes)| bytes == size)
+                }) else {
+                    continue;
+                };
+                let end = place.end + code[place.end..].find(')').unwrap_or(0) + 1;
+                replace(edits, text, at, end, place.member.clone(), "field");
+            }
+        }
+        for (start, end) in values(&code) {
+            let Some(Retyped {
+                own: Own::Float(size),
+                ..
+            }) = self.retyped.get(&code[start..end])
+            else {
+                continue;
+            };
+            if settled.iter().any(|&(from, to)| from <= start && end <= to)
+                || steps.iter().any(|step| step.place == (start, end))
+                || declaration(&code).is_some_and(|first| declared(&code, first).is_some())
+                    && steps.is_empty()
+            {
+                continue;
+            }
+            let (from_bits, bits) = if *size == 4 {
+                ("__float_from_bits(", "__float_bits")
+            } else {
+                ("__double_from_bits(", "__double_bits")
+            };
+            let name = code[start..end].to_owned();
+            if code[..start].ends_with(from_bits) && code[end..].starts_with(')') {
+                replace(
+                    edits,
+                    text,
+                    start - from_bits.len(),
+                    end + 1,
+                    name,
+                    "variable",
+                );
+            } else {
+                let shown = format!("{bits}({name})");
+                replace(edits, text, start, end, shown, "variable");
+            }
+        }
+        // An enum loaded into a variable of it needs no conversion.
+        for step in &steps {
+            if let Some(Retyped {
+                own: own @ (Own::Enum(_) | Own::Pointer),
+                ty,
+            }) = self.retyped.get(&code[step.place.0..step.place.1])
+                && let Some(place) = places.iter().find(|place| {
+                    place.start == step.value.0 && blank(&code, place.end, step.value.1)
+                })
+                && (!matches!(own, Own::Pointer) || flow::Stated::same(self, &place.ty, ty))
+            {
+                let (start, end, member) = (place.start, place.end, place.member.clone());
+                replace(edits, text, start, end, member, "field");
+            }
+        }
+        // A pointer stored in a pointer of its type.
+        for step in &steps {
+            if let Some(place) = places
+                .iter()
+                .find(|place| place.start == step.place.0 && blank(&code, place.end, step.place.1))
+            {
+                self.plain_pointer(line, &code, step.value, &places, &place.ty, edits);
+            }
+        }
+        self.assigned_pointer(line, &code, &steps, &places, edits);
+        self.declare(text, &code, &steps, edits);
+    }
+
+    /// The bytes of the `float` or `double` element `from..to` of `code`
+    /// is (`p[i]` of a `float *p` the text declares `uint32_t *p`), and
+    /// where the pointer's name ends.
+    fn float_element(&self, code: &str, (from, to): (usize, usize)) -> Option<(usize, u64)> {
+        let name = &code[from..from + code[from..to].bytes().take_while(|b| word(*b)).count()];
+        let end = from + name.len();
+        if !self.own_declaration(name) || !code[end..to].starts_with('[') {
+            return None;
+        }
+        let (_, close) = operand::enclosing(code, end + 1, end + 1).ok()??;
+        let Ty::Pointer { to: element, .. } = self.strip(&self.vars.get(name)?.ty) else {
+            return None;
+        };
+        let size = self.number(&element)?;
+        let fields::Declared::Pointer { bytes, .. } = self.decls.get(name)?.declared.as_ref()?
+        else {
+            return None;
+        };
+        (*bytes == size && blank(code, close + 1, to)).then_some((end, size))
+    }
+
+    /// The bytes of the `float` or `double` parameter `value` is the
+    /// register of.
+    fn float_register(&self, value: &str) -> Option<u64> {
+        let whole = value.starts_with("xmm")
+            && self.typed_params.contains(&value)
+            && (self.stored_params.contains_key(value)
+                || self.caller_left_floats.contains_key(value));
+        self.number(&self.vars.get(value).filter(|_| whole)?.ty)
+    }
+
+    /// Shows the register of a `float` or `double` parameter stored in a
+    /// place of its width (`*(uint32_t*)(rcx + 8) = xmm1;`) as the bits of
+    /// the parameter: C cuts the register off to them.
+    fn stored_floats(&self, code: &str, text: &str, edits: &mut Vec<LineEdit>) {
+        for step in moves(code) {
+            let (from, to) = step.value;
+            let value = code[from..to].trim();
+            let Some(size) = self.float_register(value) else {
+                continue;
+            };
+            let place = &code[step.place.0..step.place.1];
+            let (spelled, bits) = if size == 4 {
+                ("uint32_t", "__float_bits")
+            } else {
+                ("uint64_t", "__double_bits")
+            };
+            let field = place
+                .rsplit_once("->")
+                .and_then(|(base, field)| self.inferred(base, field))
+                .is_some_and(|known| known == (size, Read::Integer { signed: false }));
+            let through = place
+                .strip_prefix("*(")
+                .and_then(|rest| rest.strip_prefix(spelled))
+                .is_some_and(|rest| rest.starts_with("*)"));
+            // `v2[4]` of a `uint32_t *v2`.
+            let element = place
+                .split_once('[')
+                .and_then(|(name, _)| Some((name, self.decls.get(name)?.declared.as_ref()?)))
+                .is_some_and(|(name, decl)| {
+                    !self.retyped.contains_key(name)
+                        && !self.vars.contains_key(name)
+                        && place.ends_with(']')
+                        && place.matches('[').count() == 1
+                        && decl.spelled() == format!("{spelled} *")
+                });
+            let declared = self.spellings.get(place).map(String::as_str) == Some(spelled)
+                && !self.retyped.contains_key(place);
+            if through || field || element || declared {
+                let shown = format!("{bits}({})", self.display(value));
+                replace(edits, text, from, to, shown, "parameter");
+            }
+        }
+    }
+
+    /// The number of `size` bytes whose bits `from..to` of the line are, as
+    /// it is written.
+    fn number_value(
+        &self,
+        places: &[Place],
+        code: &str,
+        text: &str,
+        (from, to): (usize, usize),
+        size: u64,
+        edits: &[LineEdit],
+    ) -> Option<String> {
+        let value = code[from..to].trim();
+        if let Some(bits) = literal_value(value) {
+            return float_literal(bits, size);
+        }
+        if let Some((place, bytes)) = self.number_place(places, code, (from, to)) {
+            return (bytes == size).then(|| place.member.clone());
+        }
+        if let Some(Retyped {
+            own: Own::Float(bytes),
+            ..
+        }) = self.retyped.get(value)
+        {
+            return (*bytes == size).then(|| value.to_owned());
+        }
+        if self.float_register(value) == Some(size) {
+            return Some(self.display(value));
+        }
+        if let Some((end, bytes)) = self.float_element(code, (from, to)) {
+            let close = from + code[from..to].trim_end().len();
+            let mut shown = self.display(&code[from..end]);
+            let mut last = end;
+            for edit in edits
+                .iter()
+                .filter(|edit| edit.start >= end && edit.end <= close)
+            {
+                shown.push_str(text.get(last..edit.start)?);
+                shown.push_str(&edit.text);
+                last = edit.end;
+            }
+            shown.push_str(text.get(last..close)?);
+            return (bytes == size).then_some(shown);
+        }
+        // The bits of a parameter, or of a value computed as a number.
+        let (bits, cast) = if size == 4 {
+            ("__float_bits(", "((uint32_t)__float_bits(")
+        } else {
+            ("__double_bits(", "((uint64_t)__double_bits(")
+        };
+        if let Some(edit) = edits
+            .iter()
+            .find(|edit| edit.start == from && edit.end == from + value.len())
+        {
+            return edit
+                .text
+                .strip_prefix(cast)
+                .and_then(|rest| rest.strip_suffix("))"))
+                .filter(|name| is_identifier(name))
+                .map(str::to_owned);
+        }
+        let inner = value.strip_prefix(bits)?.strip_suffix(')')?;
+        let open = from + bits.len();
+        operand::enclosing(code, open, open)
+            .is_ok_and(|found| found.is_some_and(|(_, close)| close + 1 == from + value.len()))
+            .then_some(())?;
+        // An edit inside it is part of the value.
+        let mut out = String::new();
+        let (mut last, end) = (open, open + inner.len());
+        for edit in edits
+            .iter()
+            .filter(|edit| edit.start >= open && edit.end <= end)
+        {
+            out.push_str(text.get(last..edit.start)?);
+            out.push_str(&edit.text);
+            last = edit.end;
+        }
+        out.push_str(text.get(last..end)?);
+        Some(out)
+    }
+
+    /// Leaves out the conversion to an integer of `from..to` of the line,
+    /// where what is converted is a pointer of the type `ty` that takes it.
+    fn plain_pointer(
+        &self,
+        line: &SourceLine,
+        code: &str,
+        (from, to): (usize, usize),
+        places: &[Place],
+        ty: &Ty,
+        edits: &mut Vec<LineEdit>,
+    ) {
+        const CAST: &str = "(uint64_t)";
+        let from = from + code[from..to].len() - code[from..to].trim_start().len();
+        let value = from + CAST.len();
+        if self.abi.pointer_size == 8
+            && matches!(self.strip(ty), Ty::Pointer { .. })
+            && code[from..to].starts_with(CAST)
+            && self.has_type(line, code, (value, to), places, ty)
+        {
+            replace(edits, &line.text, from, value, String::new(), "variable");
+        }
+    }
+
+    /// The same for what a function whose shown prototype returns a pointer
+    /// returns.
+    pub(super) fn returned_pointer(
+        &self,
+        line: &SourceLine,
+        signature: &Signature,
+        edits: &mut Vec<LineEdit>,
+    ) {
+        let Some(ret) = &signature.ret else {
+            return;
+        };
+        if !matches!(self.strip(ret), Ty::Pointer { .. }) {
+            return;
+        }
+        let Some(code) = operand::code(&line.text) else {
+            return;
+        };
+        if let Some(keyword) = return_keyword(&code)
+            && let Some(semi) = code.trim_end().strip_suffix(';').map(str::len)
+            && keyword + "return".len() < semi
+        {
+            let places = self.places.borrow().clone();
+            let value = (keyword + "return".len(), semi);
+            self.plain_pointer(line, &code, value, &places, ret, edits);
+        }
+    }
+
+    /// Converts what a variable declared as a pointer is given, where C does
+    /// not already have it as a pointer of that type.
+    fn assigned_pointer(
+        &self,
+        line: &SourceLine,
+        code: &str,
+        steps: &[Move],
+        places: &[Place],
+        edits: &mut Vec<LineEdit>,
+    ) {
+        let text = line.text.as_str();
+        for step in steps {
+            let name = &code[step.place.0..step.place.1];
+            let Some(Retyped {
+                own: Own::Pointer,
+                ty,
+            }) = self.retyped.get(name)
+            else {
+                continue;
+            };
+            let (mut from, to) = step.value;
+            let value = code[from..to].trim();
+            if literal_value(value) == Some(0) || self.has_type(line, code, (from, to), places, ty)
+            {
+                continue;
+            }
+            // The conversion to what the stored text declares it as.
+            let mut was = 0;
+            if let Some(decl) = self.decls.get(name).and_then(|decl| decl.declared.as_ref())
+                && !matches!(decl, fields::Declared::Integer(_))
+                && value.starts_with(&format!("({})", decl.spelled()))
+                && operand::operators(code, from, to).is_empty()
+            {
+                was = decl.spelled().len() + 2;
+            }
+            let mut cast = format!("({})", c::render(ty, ""));
+            if was > 0 && self.has_type(line, code, (from + was, to), places, ty) {
+                cast.clear();
+            }
+            let compound = was == 0 && !operand::operators(code, from, to).is_empty();
+            if was > 0 {
+                if edits
+                    .iter()
+                    .any(|edit| edit.start < from + was && from < edit.end)
+                {
+                    continue;
+                }
+                let end = from + was;
+                edits.push(LineEdit {
+                    start: from,
+                    end,
+                    text: cast,
+                    kind: "variable",
+                    was: text[from..end].to_owned(),
+                });
+            } else {
+                from += code[from..to].len() - code[from..to].trim_start().len();
+                let end = from + value.len();
+                let mut added = vec![LineEdit {
+                    start: from,
+                    end: from,
+                    text: if compound { format!("{cast}(") } else { cast },
+                    kind: "variable",
+                    was: String::new(),
+                }];
+                if compound {
+                    added.push(LineEdit {
+                        start: end,
+                        end,
+                        text: ")".to_owned(),
+                        kind: "variable",
+                        was: String::new(),
+                    });
+                }
+                surround(edits, added);
+            }
+            edits.sort_by_key(|edit| (edit.start, edit.end));
+        }
+    }
+
+    /// Whether C has the value `from..to` of the line as a pointer of type
+    /// `ty`, as it is shown.
+    fn has_type(
+        &self,
+        line: &SourceLine,
+        code: &str,
+        (from, to): (usize, usize),
+        places: &[Place],
+        ty: &Ty,
+    ) -> bool {
+        let value = code[from..to].trim();
+        if self.own_declaration(value) {
+            return self
+                .vars
+                .get(value)
+                .is_some_and(|var| flow::Stated::same(self, &var.ty, ty))
+                && (self.retyped.contains_key(value) || self.stored_params.contains_key(value));
+        }
+        if let Some(place) = places
+            .iter()
+            .find(|place| place.start == from && blank(code, place.end, to))
+        {
+            return flow::Stated::same(self, &place.ty, ty);
+        }
+        // `f(...)`, whole.
+        let Some(token) = line
+            .tokens
+            .iter()
+            .find(|token| called(token).is_some() && (from..to).contains(&(token.start as usize)))
+        else {
+            return false;
+        };
+        let start = token.start as usize;
+        let end = start + usize::from(token.len);
+        if !code[from..start]
+            .bytes()
+            .all(|b| word(b) || matches!(b, b':' | b'~'))
+        {
+            return false;
+        }
+        let whole = call_arguments(&line.text, end)
+            .and_then(|spans| spans.last().copied())
+            .is_some_and(|(_, close)| code[close + 1..to].trim().is_empty());
+        whole
+            && called(token)
+                .and_then(|address| self.callee_signature(address))
+                .and_then(|signature| signature.ret)
+                .is_some_and(|ret| {
+                    let stripped = self.strip(&ret);
+                    let void = matches!(&stripped, Ty::Pointer { to, .. }
+                        if matches!(self.strip(to), Ty::Void));
+                    void || flow::Stated::same(self, &ret, ty)
+                })
+    }
+
+    /// The edit that declares the variables of the line with their types.
+    fn declare(&mut self, text: &str, code: &str, steps: &[Move], edits: &mut Vec<LineEdit>) {
+        let Some(first) = declaration(code) else {
+            return;
+        };
+        let lead = code.len() - code.trim_start().len();
+        if let [step] = steps {
+            let name = &code[step.place.0..step.place.1];
+            let Some(retyped) = self.retyped.get(name).filter(|_| step.declares) else {
+                return;
+            };
+            let ty = retyped.ty.clone();
+            let shown = c::render(&ty, name);
+            self.note_type(&ty);
+            replace(edits, text, lead, step.place.1, shown, "variable");
+            return;
+        }
+        if !steps.is_empty() {
+            return;
+        }
+        let Some(names) = declared(code, first) else {
+            return;
+        };
+        if !names
+            .iter()
+            .any(|(_, name)| self.retyped.contains_key(name))
+        {
+            return;
+        }
+        let base = text[lead..first].trim_end_matches('*').trim_end();
+        // One declaration for each type, in the order of its first name.
+        let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+        let mut noted = Vec::new();
+        for (stars, name) in &names {
+            let (spelled, name) = match self.retyped.get(name) {
+                Some(retyped) => {
+                    noted.push(retyped.ty.clone());
+                    let shown = c::render(&retyped.ty, name);
+                    let ty = shown[..shown.len() - name.len()].to_owned();
+                    let bare = ty.trim_end_matches('*').trim_end().to_owned();
+                    let stars = ty.len() - ty.trim_end_matches('*').len();
+                    (bare, format!("{}{name}", "*".repeat(stars)))
+                }
+                None => (base.to_owned(), format!("{stars}{name}")),
+            };
+            match groups.iter_mut().find(|(ty, _)| *ty == spelled) {
+                Some((_, names)) => names.push(name),
+                None => groups.push((spelled, vec![name])),
+            }
+        }
+        for ty in &noted {
+            self.note_type(ty);
+        }
+        let shown: Vec<String> = groups
+            .iter()
+            .map(|(ty, names)| format!("{ty} {};", names.join(", ")))
+            .collect();
+        let end = code.trim_end().len();
+        replace(edits, text, lead, end, shown.join(" "), "variable");
+    }
+}
+
+/// The integer casts and parentheses around all of `from..to` that a value
+/// under 2^31 comes through unchanged (casts to 4 bytes or more), as the
+/// range between them.
+fn uncast(code: &str, from: usize, to: usize) -> (usize, usize) {
+    let (mut from, mut to) = (from, to);
+    loop {
+        to = from + code[from..to].trim_end().len();
+        from += code[from..to].len() - code[from..to].trim_start().len();
+        if !operand::operators(code, from, to).is_empty() {
+            return (from, to);
+        }
+        if let Some(close) = code[from..to]
+            .strip_prefix('(')
+            .and_then(|rest| rest.find(')'))
+            && matches!(
+                &code[from + 1..from + 1 + close],
+                "uint32_t" | "int32_t" | "uint64_t" | "int64_t"
+            )
+        {
+            from += close + 2;
+        } else if code[from..to].starts_with('(')
+            && operand::enclosing(code, from + 1, from + 1)
+                .is_ok_and(|found| found.is_some_and(|(_, close)| close + 1 == to))
+        {
+            from += 1;
+            to -= 1;
+        } else {
+            return (from, to);
+        }
+    }
+}
+
+impl Context<'_> {
+    /// Every name the text shows on `lines`: an enumerator that is one of
+    /// them would read as that.
+    pub(super) fn taken_names(&self, lines: &[SourceLine]) -> HashSet<String> {
+        lines
+            .iter()
+            .flat_map(|line| {
+                line.tokens.iter().filter_map(|token| {
+                    let start = token.start as usize;
+                    line.text
+                        .get(start..start + usize::from(token.len))
+                        .map(str::to_owned)
+                })
+            })
+            .chain(self.vars.values().filter_map(|var| var.name.clone()))
+            .collect()
+    }
+
+    /// The enum of the place at `span`, where the text reads or writes all
+    /// of it.
+    fn enum_place(&self, places: &[Place], (start, end): (usize, usize)) -> Option<EnumValues> {
+        let place = places.iter().find(|place| {
+            place.start == start && place.end <= end && matches!(place.read, Read::Integer { .. })
+        })?;
+        self.enum_of_type(&place.ty)
+            .filter(|values| values.size == place.bytes)
+    }
+
+    /// The literals the line `code` stores into places of an enum, with the
+    /// bytes of each that count.
+    pub(super) fn enum_stores(
+        &self,
+        code: &str,
+        places: &[Place],
+    ) -> Vec<(usize, usize, u64, EnumValues)> {
+        let mut out = Vec::new();
+        if places.is_empty() {
+            return out;
+        }
+        for store in stores(code) {
+            if store.operator != "=" {
+                continue;
+            }
+            for (from, to, width) in literals(code, store.value.0, store.value.1).0 {
+                let Some(values) = self.enum_place(places, store.place) else {
+                    break;
+                };
+                let width = width.map_or(values.size, |width| width.min(values.size));
+                out.push((from, to, width, values));
+            }
+        }
+        out
+    }
+
+    /// The names of the flags the literal at `start..end` tests, sets or
+    /// clears in a value of an enum of flags: `p->flags & 6`,
+    /// `p->flags |= 2`, `p->flags = p->flags | 2`.
+    pub(super) fn flag_operand(
+        &self,
+        line: &SourceLine,
+        places: &[Place],
+        (start, end): (usize, usize),
+        value: u64,
+    ) -> Option<String> {
+        let text = line.text.as_str();
+        let before = text[..start].trim_end();
+        let operand = [" &", " |", " ^", " &=", " |=", " ^="]
+            .iter()
+            .find_map(|operator| before.strip_suffix(operator))?;
+        // The literal is the whole right operand.
+        let after = text[end..].trim_start();
+        if ![")", ";", ",", "&&", "||", "?", "|", "=="]
+            .iter()
+            .any(|next| after.starts_with(next))
+            && !after.starts_with("!=")
+        {
+            return None;
+        }
+        let (values, _, _) = self.enum_operand(line, places, operand.trim_end().len())?;
+        let bits = values.bits();
+        if bits.is_empty() {
+            return None;
+        }
+        bits.iter()
+            .find(|(_, bit)| *bit == value && value <= i32::MAX as u64)
+            .map(|(name, _)| crate::ident::display(name).into_owned())
+            .or_else(|| values.flags(value).map(|names| format!("({names})")))
+    }
+
+    /// Names the constants that reach an enum through the function's own
+    /// variables and through conditionals: `v1 = c ? RED : BLUE;` where
+    /// `v1` is what the function returns as the enum, passes to a parameter
+    /// of it or stores into a place of it. A variable that holds nothing
+    /// but such constants and goes nowhere else is declared as the enum:
+    /// every one of them is under 2^31, which each integer type and the
+    /// enum hold alike. One two enums claim, or the text computes with, is
+    /// left alone.
+    pub(super) fn enum_variables(
+        &mut self,
+        lines: &[SourceLine],
+        function: &[SourceLine],
+        arguments: &[Vec<EnumArgument>],
+        edits: &mut [Vec<LineEdit>],
+        returned: Option<&EnumValues>,
+    ) {
+        if returned.is_none() && arguments.iter().all(Vec::is_empty) && self.vars.is_empty() {
+            return;
+        }
+        let taken = self.taken_names(lines);
+        let shown = |values: &EnumValues, value: u64, width: Option<u64>| {
+            values
+                .name(value, Some(width.unwrap_or(8).min(values.size)))
+                .filter(|name| !taken.contains(name))
+        };
+        // `f(c ? 3 : 4)`.
+        for (index, arguments) in arguments.iter().enumerate() {
+            let Some(code) = operand::code(&lines[index].text) else {
+                continue;
+            };
+            for argument in arguments {
+                let Some(values) = self.enum_of_type(&argument.ty) else {
+                    continue;
+                };
+                for (from, to, width) in literals(&code, argument.start, argument.end).0 {
+                    if !edits[index]
+                        .iter()
+                        .any(|edit| (edit.start, edit.end) == (from, to))
+                        && let Some(value) = literal_value(&code[from..to])
+                        && let Some(name) = shown(&values, value, width)
+                        && replace(
+                            &mut edits[index],
+                            &lines[index].text,
+                            from,
+                            to,
+                            name,
+                            "enumerator",
+                        )
+                    {
+                        self.note_unseen_fold(argument.callee);
+                    }
+                }
+            }
+        }
+        let Some((codes, uses)) = uses(function) else {
+            return;
+        };
+        /// Where a variable's value goes.
+        #[derive(Default)]
+        struct Flow {
+            /// The enums that take it, and the callees whose prototype says so.
+            takes: Vec<Ty>,
+            callees: BTreeSet<u64>,
+            /// The variables it is copied to.
+            copies: Vec<String>,
+            /// Some use computes with it.
+            computed: bool,
+            /// Every use is one an enum has the same value in.
+            plain: bool,
+            /// Every value is a literal under 2^31 or a copy.
+            constant: bool,
+            sources: Vec<String>,
+        }
+        let mut flows: BTreeMap<&str, Flow> = BTreeMap::new();
+        let ret = returned.map(|values| values.ty.clone());
+        for (name, uses) in &uses {
+            let spelled = self.spellings.get(name).map(String::as_str);
+            if uses.declared != 1
+                || !matches!(
+                    spelled,
+                    Some("uint32_t" | "int32_t" | "uint64_t" | "int64_t")
+                )
+                || self.vars.contains_key(name)
+                || self.retyped.contains_key(name)
+                || self.display(name) != *name
+            {
+                continue;
+            }
+            let mut flow = Flow {
+                plain: true,
+                constant: true,
+                ..Flow::default()
+            };
+            let mut literal = false;
+            for (line, step) in &uses.moves {
+                let code = &codes[*line];
+                let (from, to) = uncast(code, step.value.0, step.value.1);
+                if is_value(&code[from..to]) && (from, to) == step.value {
+                    flow.sources.push(code[from..to].to_owned());
+                    continue;
+                }
+                let (found, whole) = literals(code, step.value.0, step.value.1);
+                literal |= !found.is_empty();
+                flow.constant &= whole
+                    && found.iter().all(|&(from, to, _)| {
+                        literal_value(&code[from..to]).is_some_and(|value| value <= i32::MAX as u64)
+                    });
+            }
+            if !literal && flow.sources.is_empty() {
+                continue;
+            }
+            for &(line, start, end) in &uses.others {
+                let code = &codes[line];
+                if pointer_use(code, start, end).is_some() || code[..start].ends_with('&') {
+                    flow.computed = true;
+                    break;
+                }
+                if let Some(step) = moves(code).iter().find(|step| step.value == (start, end)) {
+                    let target = &code[step.place.0..step.place.1];
+                    if is_value(target) {
+                        flow.copies.push(target.to_owned());
+                    } else {
+                        let (places, _) = self.places_of(&function[line]);
+                        if self.enum_place(&places, step.place).is_some()
+                            && let Some(place) =
+                                places.iter().find(|place| place.start == step.place.0)
+                        {
+                            flow.takes.push(place.ty.clone());
+                        }
+                    }
+                    continue;
+                }
+                let statement = code[..start].trim_end();
+                if (statement.ends_with(" return") || statement == "return")
+                    && code[end..].trim() == ";"
+                {
+                    match &ret {
+                        Some(ty) => flow.takes.push(ty.clone()),
+                        None => flow.plain = false,
+                    }
+                    continue;
+                }
+                let after = code[end..].trim_start();
+                if after.starts_with("== ")
+                    || after.starts_with("!= ")
+                    || statement.ends_with(" ==")
+                    || statement.ends_with(" !=")
+                {
+                    continue;
+                }
+                let (_, arguments) = self.places_of(&function[line]);
+                match arguments
+                    .iter()
+                    .find(|argument| (argument.start, argument.end) == (start, end))
+                {
+                    Some(argument) => {
+                        flow.takes.push(argument.ty.clone());
+                        flow.callees.insert(argument.callee);
+                    }
+                    None => flow.plain = false,
+                }
+            }
+            flows.insert(name.as_str(), flow);
+        }
+        // What takes a copy takes the value.
+        loop {
+            let mut more: Vec<(&str, Vec<Ty>, BTreeSet<u64>)> = Vec::new();
+            for (name, flow) in &flows {
+                for copy in &flow.copies {
+                    if let Some(to) = flows.get(copy.as_str()) {
+                        let takes: Vec<Ty> = to
+                            .takes
+                            .iter()
+                            .filter(|ty| !flow.takes.iter().any(|own| own == *ty))
+                            .cloned()
+                            .collect();
+                        if !takes.is_empty() || !to.callees.is_subset(&flow.callees) {
+                            more.push((name, takes, to.callees.clone()));
+                        }
+                    }
+                }
+            }
+            if more.is_empty() {
+                break;
+            }
+            for (name, takes, callees) in more {
+                if let Some(flow) = flows.get_mut(name) {
+                    for ty in takes {
+                        if !flow.takes.contains(&ty) {
+                            flow.takes.push(ty);
+                        }
+                    }
+                    flow.callees.extend(callees);
+                }
+            }
+        }
+        let mut named: BTreeMap<&str, Ty> = BTreeMap::new();
+        for (name, flow) in &flows {
+            if let Some(first) = flow.takes.first()
+                && !flow.computed
+                && flow
+                    .takes
+                    .iter()
+                    .all(|ty| flow::Stated::same(self, ty, first))
+            {
+                named.insert(name, self.strip(first));
+            }
+        }
+        // Declared as the enum: with everything it is copied from and to.
+        let mut anew: BTreeMap<&str, Ty> = named
+            .iter()
+            .filter(|(name, ty)| {
+                flows[*name].plain && flows[*name].constant && self.size_of(ty) == Some(4)
+            })
+            .map(|(name, ty)| (*name, ty.clone()))
+            .collect();
+        loop {
+            let before = anew.len();
+            let kept: BTreeSet<&str> = anew.keys().copied().collect();
+            anew.retain(|name, _| {
+                let flow = &flows[*name];
+                flow.sources
+                    .iter()
+                    .chain(&flow.copies)
+                    .all(|other| kept.contains(other.as_str()))
+            });
+            if anew.len() == before {
+                break;
+            }
+        }
+        for (name, ty) in &anew {
+            self.retyped.insert(
+                (*name).to_owned(),
+                Retyped {
+                    ty: ty.clone(),
+                    own: Own::Constant,
+                },
+            );
+        }
+        for (index, line) in lines.iter().enumerate() {
+            let Some(code) = operand::code(&line.text) else {
+                continue;
+            };
+            let steps = moves(&code);
+            for step in &steps {
+                let name = &code[step.place.0..step.place.1];
+                let Some(values) = named.get(name).and_then(|ty| self.enum_of_type(ty)) else {
+                    continue;
+                };
+                let mut all = true;
+                for (from, to, width) in literals(&code, step.value.0, step.value.1).0 {
+                    if let Some(value) = literal_value(&code[from..to])
+                        && let Some(shown) = shown(&values, value, width)
+                        && replace(&mut edits[index], &line.text, from, to, shown, "enumerator")
+                    {
+                        for callee in &flows[name].callees {
+                            self.note_unseen_fold(*callee);
+                        }
+                    } else {
+                        all = false;
+                    }
+                }
+                if anew.contains_key(name) && all {
+                    let (from, to) = uncast(&code, step.value.0, step.value.1);
+                    if from > step.value.0 {
+                        replace(
+                            &mut edits[index],
+                            &line.text,
+                            step.value.0,
+                            from,
+                            String::new(),
+                            "enumerator",
+                        );
+                        replace(
+                            &mut edits[index],
+                            &line.text,
+                            to,
+                            step.value.1,
+                            String::new(),
+                            "enumerator",
+                        );
+                    }
+                }
+            }
+            // The conversion a wider variable needed.
+            for (start, end) in values(&code) {
+                if let Some(ty) = anew.get(&code[start..end]) {
+                    let cast = format!("({})", c::render(ty, ""));
+                    edits[index].retain(|edit| {
+                        !(edit.start == start && edit.end == start && edit.text == cast)
+                    });
+                }
+            }
+            self.declare(&line.text, &code, &steps, &mut edits[index]);
+        }
+    }
+}
+
+/// The C literal of the number whose bits an integer literal gives: a zero
+/// or a normal number, which its shortest digits read back to.
+fn float_literal(bits: u64, size: u64) -> Option<String> {
+    if size == 4 {
+        let number = f32::from_bits(u32::try_from(bits).ok()?);
+        (number == 0.0 || number.is_normal()).then(|| format!("{number:?}f"))
+    } else {
+        let number = f64::from_bits(bits);
+        (number == 0.0 || number.is_normal()).then(|| format!("{number:?}"))
+    }
+}
+
+impl Context<'_> {
+    /// `p + k` passed whole as an argument, where `p` is a typed pointer:
+    /// the address of the member that starts there (`&p->queue`), the
+    /// outermost one, which has the address whatever its type.
+    pub(super) fn member_address(
+        &mut self,
+        text: &str,
+        start: usize,
+        ident: &str,
+    ) -> Option<LineEdit> {
+        let declared = match self.decls.get(ident) {
+            Some(decl) => decl.declared.clone()?,
+            None => fields::Declared::Integer("uint64_t".into()),
+        };
+        let found = fields::occurrence(text, start, ident.len(), &declared, &self.structs);
+        let (from, to, offset) = match found.shown {
+            fields::Use::Address(access) => (found.start, found.end, access.offset),
+            fields::Use::Access {
+                access,
+                address: true,
+            } => (found.start, found.end, access.offset),
+            // An integer: `p + 0x18`.
+            _ => {
+                let end = start + ident.len();
+                let step = i64::try_from(declared.step()?).ok()?;
+                let rest = text[end..].strip_prefix(" + ")?;
+                let length = rest
+                    .bytes()
+                    .take_while(|byte| byte.is_ascii_alphanumeric())
+                    .count();
+                let count = i64::try_from(literal_value(&rest[..length])?).ok()?;
+                (start, end + 3 + length, count.checked_mul(step)?)
+            }
+        };
+        let before = &text[..from];
+        let code = operand::code(text)?;
+        let after = code[to..].trim_start();
+        // A call's argument: `f(`, `, `; not a cast's or a group's.
+        let argument = (before.ends_with(", ")
+            || before.strip_suffix('(').is_some_and(|callee| {
+                callee.ends_with(|last: char| last.is_ascii_alphanumeric() || last == '_')
+            }))
+            && after.starts_with([',', ')'])
+            && !before.trim_start().starts_with("for (")
+            && !["if", "while", "switch"]
+                .iter()
+                .any(|word| before.trim_start() == format!("{word} ("));
+        if !argument || offset <= 0 {
+            return None;
+        }
+        let ty = self.vars.get(ident)?.ty.clone();
+        let Ty::Pointer { to: pointee, .. } = self.strip(&ty) else {
+            return None;
+        };
+        let path = self.starts_at(&pointee, u64::try_from(offset).ok()?)?;
+        let base = self.typed_base(ident, Some(&ty));
+        self.note_type(&pointee);
+        // A note of the bytes goes with the sum it explains.
+        let mut end = to;
+        if let Some(note) = text[to..].strip_prefix(" /* ")
+            && let Some(close) = note.find(" */")
+            && note[..close].ends_with(" bytes")
+        {
+            end = to + 4 + close + 3;
+        }
+        Some(LineEdit {
+            start: from,
+            end,
+            text: format!("&{base}->{path}"),
+            kind: "field",
+            was: text[from..end].to_owned(),
+        })
+    }
+
+    /// The outermost member of `ty` that starts at `offset`, where one does
+    /// and no union leaves the choice open.
+    fn starts_at(&self, ty: &Ty, offset: u64) -> Option<String> {
+        let mut path = String::new();
+        let mut ty = ty.clone();
+        let mut left = offset;
+        for _ in 0..16 {
+            if let Ty::Array { of, .. } = self.strip(&ty) {
+                let element = self.size_of(&of).filter(|size| *size > 0)?;
+                path.push_str(&format!("[{}]", left / element));
+                left %= element;
+                if left == 0 {
+                    return Some(path);
+                }
+                ty = *of;
+                continue;
+            }
+            let def = self
+                .aggregate(&ty)
+                .filter(|def| def.kind == DefKind::Struct)?;
+            let mut holds = def.fields.iter().filter(|field| {
+                self.size_of(&field.ty).is_some_and(|size| {
+                    field.offset <= left && left < field.offset.saturating_add(size)
+                })
+            });
+            let field = holds.next()?;
+            if holds.next().is_some() || field.bits.is_some() || field.name.is_empty() {
+                return None;
+            }
+            if !path.is_empty() {
+                path.push('.');
+            }
+            path.push_str(&crate::ident::display(&field.name));
+            left -= field.offset;
+            if left == 0 {
+                return Some(path);
+            }
+            ty = field.ty.clone();
+        }
+        None
+    }
+
+    /// Leaves out what a `void` function's text returns: the header says that
+    /// nobody reads it. A value whose computing does nothing else goes; a
+    /// call that returns something is made, then `return;`.
+    pub(super) fn no_result(&self, line: &SourceLine, edits: &mut Vec<LineEdit>) {
+        let text = line.text.as_str();
+        let Some(code) = operand::code(text) else {
+            return;
+        };
+        let Some(keyword) = return_keyword(&code) else {
+            return;
+        };
+        let from = keyword + "return".len();
+        let Some(semi) = code.trim_end().strip_suffix(';').map(str::len) else {
+            return;
+        };
+        let value = code[from.min(semi)..semi].trim();
+        if value.is_empty() || value.contains(';') {
+            return;
+        }
+        // The bits of a number are computed without a call.
+        let plain = value
+            .replace("__float_bits(", "(")
+            .replace("__double_bits(", "(");
+        if !value.contains('?') && pure_argument(&plain) {
+            replace(edits, text, from, semi, String::new(), "return");
+            return;
+        }
+        let start = semi - code[from..semi].trim_start().len();
+        if !self.is_call(line, &code, start, start + value.len()) {
+            return;
+        }
+        // `return f();` of a function that returns nothing says as much.
+        let nothing = line.tokens.iter().any(|token| {
+            token.start as usize == start
+                && called(token)
+                    .and_then(|address| self.callee_signature(address))
+                    .is_some_and(|signature| matches!(signature.ret, None | Some(Ty::Void)))
+        });
+        if nothing
+            || edits
+                .iter()
+                .any(|edit| edit.start < start && edit.end > keyword)
+        {
+            return;
+        }
+        let alone = code[..keyword].trim().is_empty();
+        edits.push(LineEdit {
+            start: keyword,
+            end: start,
+            text: if alone { "" } else { "{ " }.to_owned(),
+            kind: "return",
+            was: text[keyword..start].to_owned(),
+        });
+        edits.push(LineEdit {
+            start: semi + 1,
+            end: semi + 1,
+            text: if alone { " return;" } else { " return; }" }.to_owned(),
+            kind: "return",
+            was: String::new(),
+        });
+        edits.sort_by_key(|edit| (edit.start, edit.end));
+    }
+
+    /// The function `signature` as the convention has it called where it
+    /// returns its result in memory: a pointer to the result is one more
+    /// parameter, and what it returns in RAX.
+    pub(super) fn lowered(&self, signature: &Signature) -> Option<Signature> {
+        if !matches!(self.abi.name, "sysv-x86_64" | "win64") {
+            return None;
+        }
+        let at = self
+            .hidden_return(signature)
+            .ok()
+            .flatten()
+            .filter(|at| *at <= signature.params.len())?;
+        let pointer = Ty::Pointer {
+            to: Box::new(signature.ret.clone()?),
+            size: self.abi.pointer_size,
+            reference: false,
+        };
+        let mut lowered = signature.clone();
+        lowered.ret = Some(pointer.clone());
+        lowered
+            .params
+            .insert(at, ("__return_storage_ptr".to_owned(), pointer));
+        Some(lowered)
+    }
+}
+
+/// Shows `new` in place of `start..end` of `text` and of every edit inside
+/// it; false, and nothing changed, where an edit covers part of it only.
+pub(super) fn replace(
+    edits: &mut Vec<LineEdit>,
+    text: &str,
+    start: usize,
+    end: usize,
+    new: String,
+    kind: &'static str,
+) -> bool {
+    let inside = |edit: &LineEdit| start <= edit.start && edit.end <= end;
+    if edits
+        .iter()
+        .any(|edit| !inside(edit) && edit.start < end && start < edit.end)
+    {
+        return false;
+    }
+    // An insertion at either end belongs to what stands beside.
+    edits.retain(|edit| {
+        !inside(edit) || edit.start == edit.end && (edit.start == start || edit.start == end)
+    });
+    edits.push(LineEdit {
+        start,
+        end,
+        text: new,
+        kind,
+        was: text[start..end].to_owned(),
+    });
+    edits.sort_by_key(|edit| (edit.start, edit.end));
+    true
+}
+
+/// Whether the variable at `start..end` of `code` stands where a pointer in
+/// place of an integer of its width gives C the same value: not updated, no
+/// address taken, no arm of a conditional (whose other arm may be an
+/// integer), no floating-point conversion, subscript or selector.
+fn pointer_reads(code: &str, start: usize, end: usize) -> bool {
+    let before = &code[..start];
+    let after = code[end..].trim_start();
+    if pointer_use(code, start, end) == Some(PointerUse::Updated)
+        || before.ends_with('&') && !before.ends_with("&&")
+        || before.ends_with('[')
+        || before.ends_with("switch (")
+        || ["(float)", "(double)", "(long double)"]
+            .iter()
+            .any(|cast| before.ends_with(cast))
+        || after.starts_with("= ")
+    {
+        return false;
+    }
+    // An arm: `? v`, `: v`, `v :`.
+    let before = before.trim_end();
+    !(before.ends_with(['?', ':']) || after.starts_with(':'))
+}
+
+/// Whether only the low `bits` bits of the value at `start..end` of `text`
+/// reach what the line computes: shifted down and masked by constants that
+/// leave none of the bits above (`!((flags >> 25) & 1)`).
+pub(super) fn shifted_out(text: &str, start: usize, end: usize, bits: u64) -> bool {
+    let shifted = || {
+        let before = text[..start].strip_suffix('(')?;
+        let whole = before.ends_with('(')
+            || ["= ", "return ", "&& ", "|| "]
+                .iter()
+                .any(|lead| before.ends_with(lead));
+        let (count, rest) = text[end..].strip_prefix(" >> ")?.split_once(") & ")?;
+        let length = rest
+            .bytes()
+            .take_while(|byte| byte.is_ascii_alphanumeric())
+            .count();
+        let mask = literal_value(&rest[..length])?;
+        let ends = [")", ";", " &&", " ||", " ?"]
+            .iter()
+            .any(|next| rest[length..].starts_with(next));
+        let used = literal_value(count)?.checked_add(u64::from(64 - mask.leading_zeros()))?;
+        Some(whole && ends && used <= bits)
+    };
+    shifted() == Some(true)
+}
+
+/// Whether only the low `bits` bits of the 64-bit value at `start..end` of
+/// `text` reach what the line computes: shifted up by a constant that moves
+/// the others out of its 64 bits (`lo | (hi << 0x20)`).
+pub(super) fn shifted_up(text: &str, start: usize, end: usize, bits: u64) -> bool {
+    let shifted = || {
+        let whole = ["(", "= ", "| ", "^ ", "return "]
+            .iter()
+            .any(|lead| text[..start].ends_with(lead));
+        let rest = text[end..].strip_prefix(" << ")?;
+        let length = rest
+            .bytes()
+            .take_while(|byte| byte.is_ascii_alphanumeric())
+            .count();
+        let count = literal_value(&rest[..length])?;
+        let ends = [")", ";", ",", " |", " ^", " }"]
+            .iter()
+            .any(|next| rest[length..].starts_with(next));
+        Some(whole && ends && count < 64 && count.checked_add(bits)? >= 64)
+    };
+    shifted() == Some(true)
+}
+
+/// Whether `from..to` of `code` is there and holds spaces only.
+fn blank(code: &str, from: usize, to: usize) -> bool {
+    code.get(from..to)
+        .is_some_and(|between| between.trim().is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `x << 32` of 64 bits keeps the low 32 of `x`, `x << 31` one more;
+    /// `x << 32` of a wider conversion keeps all of them.
+    #[test]
+    fn a_shift_up_keeps_the_low_bits_alone() {
+        let low = |text: &str| {
+            let start = text.find("rsi").unwrap();
+            shifted_up(text, start, start + 3, 32)
+        };
+        assert!(low("    return v1 | (rsi << 0x20);"));
+        assert!(low("    return (zw_rax_rdx){ v1 | (rsi << 0x20), 1 };"));
+        assert!(low("    v1 = rsi << 0x28;"));
+        assert!(!low("    return v1 | (rsi << 0x1f);"));
+        assert!(!low("    return v1 | ((uint128_t)rsi << 0x20);"));
+        assert!(!low("    return v1 / rsi << 0x20;"));
+        assert!(!low("    return v1 | (rsi << 0x20 >> 3);"));
+        assert!(!low("    return v1 | (rsi << v2);"));
+    }
+
+    /// `(flags >> 25) & 1` of a 32-bit `flags` is the same whatever the
+    /// upper half of the register held; one bit more, or a use of what is
+    /// above the mask, is not.
+    #[test]
+    fn only_bits_below_the_width_reach_a_shifted_mask() {
+        for (text, whole) in [
+            ("return (rcx >> 25) & 1;", true),
+            ("return (rcx >> 31) & 1;", true),
+            ("return (rcx >> 31) & 3;", false),
+            ("return (rcx >> 32) & 1;", false),
+            ("return (rcx >> 25) & v1;", false),
+            ("return (rcx >> 25);", false),
+            ("return ~(rcx >> 25) & 1;", false),
+            ("return (rcx >> 25) & 1 | v1;", false),
+        ] {
+            let start = text.find("rcx").unwrap();
+            assert_eq!(shifted_out(text, start, start + 3, 32), whole, "{text}");
+        }
+    }
+}

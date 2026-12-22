@@ -332,30 +332,6 @@ limit fltpos.c windows O2 n_ptr32 compile_error
 limit fltpos.c windows O2 n_ptrf compile_error
 limit fltret.c windows O1 fr_clamp compile_error
 limit fltret.c windows O2 fr_clamp compile_error
-limit narrowpass.c linux O0 s_i8 compile_error
-limit narrowpass.c linux O0 s_u16 compile_error
-limit narrowpass.c linux O1 s_i8 compile_error
-limit narrowpass.c linux O1 s_u16 compile_error
-limit narrowpass.c linux O2 s_i8 compile_error
-limit narrowpass.c linux O2 s_u16 compile_error
-limit narrowpass.c linux gO0 s_i8 compile_error
-limit narrowpass.c linux gO0 s_u16 compile_error
-limit narrowpass.c linux gO1 s_i8 compile_error
-limit narrowpass.c linux gO1 s_u16 compile_error
-limit narrowpass.c linux gO2 s_i8 compile_error
-limit narrowpass.c linux gO2 s_u16 compile_error
-limit narrowpass.c linux sO0 s_i8 compile_error
-limit narrowpass.c linux sO0 s_u16 compile_error
-limit narrowpass.c linux sO1 s_i8 compile_error
-limit narrowpass.c linux sO1 s_u16 compile_error
-limit narrowpass.c linux sO2 s_i8 compile_error
-limit narrowpass.c linux sO2 s_u16 compile_error
-limit narrowpass.c windows O0 s_i8 compile_error
-limit narrowpass.c windows O0 s_u16 compile_error
-limit narrowpass.c windows O1 s_i8 compile_error
-limit narrowpass.c windows O1 s_u16 compile_error
-limit narrowpass.c windows O2 s_i8 compile_error
-limit narrowpass.c windows O2 s_u16 compile_error
 limit pairs.c linux O0 r_fff untranslatable
 limit pairs.c linux O0 r_il untranslatable
 limit pairs.c linux O0 v_add untranslatable
@@ -2570,8 +2546,8 @@ outcome narrowpass.c linux O0 r_b complete inputs=42 all-ok ce8f896109c4
 outcome narrowpass.c linux O0 r_bb complete inputs=16 all-ok ce8f896109c4
 outcome narrowpass.c linux O0 r_i8 complete inputs=30 all-ok ce8f896109c4
 outcome narrowpass.c linux O0 r_u8 complete inputs=30 all-ok ce8f896109c4
-outcome narrowpass.c linux O0 s_i8 complete/not-run inputs=30 all-ok ce8f896109c4
-outcome narrowpass.c linux O0 s_u16 complete/not-run inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 s_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O0 s_u16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c linux O0 x_b complete inputs=16 all-ok ce8f896109c4
 outcome narrowpass.c linux O0 x_i16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c linux O0 x_i8 complete inputs=30 all-ok ce8f896109c4
@@ -2603,8 +2579,8 @@ outcome narrowpass.c linux O1 r_b complete inputs=42 all-ok ce8f896109c4
 outcome narrowpass.c linux O1 r_bb complete inputs=16 all-ok ce8f896109c4
 outcome narrowpass.c linux O1 r_i8 complete inputs=30 all-ok ce8f896109c4
 outcome narrowpass.c linux O1 r_u8 complete inputs=30 all-ok ce8f896109c4
-outcome narrowpass.c linux O1 s_i8 complete/not-run inputs=30 all-ok ce8f896109c4
-outcome narrowpass.c linux O1 s_u16 complete/not-run inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux O1 s_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O1 s_u16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c linux O1 x_b complete inputs=16 all-ok ce8f896109c4
 outcome narrowpass.c linux O1 x_i16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c linux O1 x_i8 complete inputs=30 all-ok ce8f896109c4
@@ -2636,8 +2612,8 @@ outcome narrowpass.c linux O2 r_b complete inputs=42 all-ok ce8f896109c4
 outcome narrowpass.c linux O2 r_bb complete inputs=16 all-ok ce8f896109c4
 outcome narrowpass.c linux O2 r_i8 complete inputs=30 all-ok ce8f896109c4
 outcome narrowpass.c linux O2 r_u8 complete inputs=30 all-ok ce8f896109c4
-outcome narrowpass.c linux O2 s_i8 complete/not-run inputs=30 all-ok ce8f896109c4
-outcome narrowpass.c linux O2 s_u16 complete/not-run inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux O2 s_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux O2 s_u16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c linux O2 x_b complete inputs=16 all-ok ce8f896109c4
 outcome narrowpass.c linux O2 x_i16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c linux O2 x_i8 complete inputs=30 all-ok ce8f896109c4
@@ -2669,8 +2645,8 @@ outcome narrowpass.c linux gO0 r_b complete inputs=42 all-ok ce8f896109c4
 outcome narrowpass.c linux gO0 r_bb complete inputs=16 all-ok ce8f896109c4
 outcome narrowpass.c linux gO0 r_i8 complete inputs=30 all-ok ce8f896109c4
 outcome narrowpass.c linux gO0 r_u8 complete inputs=30 all-ok ce8f896109c4
-outcome narrowpass.c linux gO0 s_i8 complete/not-run inputs=30 all-ok ce8f896109c4
-outcome narrowpass.c linux gO0 s_u16 complete/not-run inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 s_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO0 s_u16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c linux gO0 x_b complete inputs=16 all-ok ce8f896109c4
 outcome narrowpass.c linux gO0 x_i16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c linux gO0 x_i8 complete inputs=30 all-ok ce8f896109c4
@@ -2702,8 +2678,8 @@ outcome narrowpass.c linux gO1 r_b complete inputs=42 all-ok ce8f896109c4
 outcome narrowpass.c linux gO1 r_bb complete inputs=16 all-ok ce8f896109c4
 outcome narrowpass.c linux gO1 r_i8 complete inputs=30 all-ok ce8f896109c4
 outcome narrowpass.c linux gO1 r_u8 complete inputs=30 all-ok ce8f896109c4
-outcome narrowpass.c linux gO1 s_i8 complete/not-run inputs=30 all-ok ce8f896109c4
-outcome narrowpass.c linux gO1 s_u16 complete/not-run inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 s_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO1 s_u16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c linux gO1 x_b complete inputs=16 all-ok ce8f896109c4
 outcome narrowpass.c linux gO1 x_i16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c linux gO1 x_i8 complete inputs=30 all-ok ce8f896109c4
@@ -2735,8 +2711,8 @@ outcome narrowpass.c linux gO2 r_b complete inputs=42 all-ok ce8f896109c4
 outcome narrowpass.c linux gO2 r_bb complete inputs=16 all-ok ce8f896109c4
 outcome narrowpass.c linux gO2 r_i8 complete inputs=30 all-ok ce8f896109c4
 outcome narrowpass.c linux gO2 r_u8 complete inputs=30 all-ok ce8f896109c4
-outcome narrowpass.c linux gO2 s_i8 complete/not-run inputs=30 all-ok ce8f896109c4
-outcome narrowpass.c linux gO2 s_u16 complete/not-run inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 s_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux gO2 s_u16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c linux gO2 x_b complete inputs=16 all-ok ce8f896109c4
 outcome narrowpass.c linux gO2 x_i16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c linux gO2 x_i8 complete inputs=30 all-ok ce8f896109c4
@@ -2768,8 +2744,8 @@ outcome narrowpass.c linux sO0 r_b complete inputs=42 all-ok ce8f896109c4
 outcome narrowpass.c linux sO0 r_bb complete inputs=16 all-ok ce8f896109c4
 outcome narrowpass.c linux sO0 r_i8 complete inputs=30 all-ok ce8f896109c4
 outcome narrowpass.c linux sO0 r_u8 complete inputs=30 all-ok ce8f896109c4
-outcome narrowpass.c linux sO0 s_i8 complete/not-run inputs=30 all-ok ce8f896109c4
-outcome narrowpass.c linux sO0 s_u16 complete/not-run inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux sO0 s_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux sO0 s_u16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c linux sO0 x_b complete inputs=16 all-ok ce8f896109c4
 outcome narrowpass.c linux sO0 x_i16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c linux sO0 x_i8 complete inputs=30 all-ok ce8f896109c4
@@ -2801,8 +2777,8 @@ outcome narrowpass.c linux sO1 r_b complete inputs=42 all-ok ce8f896109c4
 outcome narrowpass.c linux sO1 r_bb complete inputs=16 all-ok ce8f896109c4
 outcome narrowpass.c linux sO1 r_i8 complete inputs=30 all-ok ce8f896109c4
 outcome narrowpass.c linux sO1 r_u8 complete inputs=30 all-ok ce8f896109c4
-outcome narrowpass.c linux sO1 s_i8 complete/not-run inputs=30 all-ok ce8f896109c4
-outcome narrowpass.c linux sO1 s_u16 complete/not-run inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux sO1 s_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux sO1 s_u16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c linux sO1 x_b complete inputs=16 all-ok ce8f896109c4
 outcome narrowpass.c linux sO1 x_i16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c linux sO1 x_i8 complete inputs=30 all-ok ce8f896109c4
@@ -2834,8 +2810,8 @@ outcome narrowpass.c linux sO2 r_b complete inputs=42 all-ok ce8f896109c4
 outcome narrowpass.c linux sO2 r_bb complete inputs=16 all-ok ce8f896109c4
 outcome narrowpass.c linux sO2 r_i8 complete inputs=30 all-ok ce8f896109c4
 outcome narrowpass.c linux sO2 r_u8 complete inputs=30 all-ok ce8f896109c4
-outcome narrowpass.c linux sO2 s_i8 complete/not-run inputs=30 all-ok ce8f896109c4
-outcome narrowpass.c linux sO2 s_u16 complete/not-run inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c linux sO2 s_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c linux sO2 s_u16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c linux sO2 x_b complete inputs=16 all-ok ce8f896109c4
 outcome narrowpass.c linux sO2 x_i16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c linux sO2 x_i8 complete inputs=30 all-ok ce8f896109c4
@@ -2867,8 +2843,8 @@ outcome narrowpass.c windows O0 r_b complete inputs=42 all-ok ce8f896109c4
 outcome narrowpass.c windows O0 r_bb complete inputs=16 all-ok ce8f896109c4
 outcome narrowpass.c windows O0 r_i8 complete inputs=30 all-ok ce8f896109c4
 outcome narrowpass.c windows O0 r_u8 complete inputs=30 all-ok ce8f896109c4
-outcome narrowpass.c windows O0 s_i8 complete/not-run inputs=30 all-ok ce8f896109c4
-outcome narrowpass.c windows O0 s_u16 complete/not-run inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c windows O0 s_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c windows O0 s_u16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c windows O0 x_b complete inputs=16 all-ok ce8f896109c4
 outcome narrowpass.c windows O0 x_i16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c windows O0 x_i8 complete inputs=30 all-ok ce8f896109c4
@@ -2900,8 +2876,8 @@ outcome narrowpass.c windows O1 r_b complete inputs=42 all-ok ce8f896109c4
 outcome narrowpass.c windows O1 r_bb complete inputs=16 all-ok ce8f896109c4
 outcome narrowpass.c windows O1 r_i8 complete inputs=30 all-ok ce8f896109c4
 outcome narrowpass.c windows O1 r_u8 complete inputs=30 all-ok ce8f896109c4
-outcome narrowpass.c windows O1 s_i8 complete/not-run inputs=30 all-ok ce8f896109c4
-outcome narrowpass.c windows O1 s_u16 complete/not-run inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c windows O1 s_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c windows O1 s_u16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c windows O1 x_b complete inputs=16 all-ok ce8f896109c4
 outcome narrowpass.c windows O1 x_i16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c windows O1 x_i8 complete inputs=30 all-ok ce8f896109c4
@@ -2933,8 +2909,8 @@ outcome narrowpass.c windows O2 r_b complete inputs=42 all-ok ce8f896109c4
 outcome narrowpass.c windows O2 r_bb complete inputs=16 all-ok ce8f896109c4
 outcome narrowpass.c windows O2 r_i8 complete inputs=30 all-ok ce8f896109c4
 outcome narrowpass.c windows O2 r_u8 complete inputs=30 all-ok ce8f896109c4
-outcome narrowpass.c windows O2 s_i8 complete/not-run inputs=30 all-ok ce8f896109c4
-outcome narrowpass.c windows O2 s_u16 complete/not-run inputs=34 all-ok ce8f896109c4
+outcome narrowpass.c windows O2 s_i8 complete inputs=30 all-ok ce8f896109c4
+outcome narrowpass.c windows O2 s_u16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c windows O2 x_b complete inputs=16 all-ok ce8f896109c4
 outcome narrowpass.c windows O2 x_i16 complete inputs=34 all-ok ce8f896109c4
 outcome narrowpass.c windows O2 x_i8 complete inputs=30 all-ok ce8f896109c4
