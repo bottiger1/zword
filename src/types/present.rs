@@ -653,6 +653,16 @@ fn spellings<'l>(lines: impl Iterator<Item = &'l str>) -> HashMap<String, String
         .collect()
 }
 
+/// The address a token names a function by.
+fn called(token: &crate::decompile::tokens::Token) -> Option<u64> {
+    match (token.kind, token.entity) {
+        (TokenKind::Function | TokenKind::Import, Some(EntityRef::Address { address })) => {
+            Some(address)
+        }
+        _ => None,
+    }
+}
+
 /// Whether the header `line` declares a function that returns nothing.
 fn returns_nothing(line: &SourceLine) -> bool {
     line.tokens
@@ -665,6 +675,11 @@ fn returns_nothing(line: &SourceLine) -> bool {
 
 /// A `float` or `double` prototype's result the text does not show.
 const NO_FLOAT_SHOWN: &str = "the floating-point result of the prototype is not shown";
+
+/// A call returned under a `float` or `double` prototype that is not shown
+/// to leave its own result in XMM0.
+const KEPT_OVER_CALL: &str = "a returned float is not the result of the call before it: the \
+     callee is not shown to set XMM0, and its caller may keep a value there over the call";
 
 /// Where the frame slot the text calls `local_<hex>` or `home_<hex>` lies.
 fn slot_offset(name: &str) -> Option<i64> {
@@ -4074,8 +4089,12 @@ impl Context<'_> {
     /// - the register of a parameter is the parameter;
     /// - any other integer is the bits (`__double_from_bits(local_28)`), a
     ///   vector its low lane (`_mm_cvtsd_f64((__m128d)v1)`);
-    /// - a call whose own result is another type leaves the value in XMM0:
-    ///   `f(x); return __double_from_bits((uint64_t)__result_xmm0());`.
+    /// - a call whose own result is another type that XMM0 holds (a
+    ///   structure of floats), and one that nothing in the image says more
+    ///   of ([`Self::sets_xmm0`]), leaves the value in XMM0:
+    ///   `f(x); return __double_from_bits((uint64_t)__result_xmm0());`;
+    /// - after any other call XMM0 may still hold what the function had
+    ///   there: `f(x); return ? /* XMM0 after the call */;`, not proven.
     ///
     /// Where the text returns another register or fewer bytes than the
     /// prototype, or the type is not known, the text is not proven
@@ -4128,6 +4147,20 @@ impl Context<'_> {
             return;
         }
         let expression = &text[at..end];
+        // `f(x); return /*double*/ (uint64_t)__result_xmm0(); /* tail call */`
+        if code[at..end].contains("__result_xmm0()")
+            && let Some(address) = line
+                .tokens
+                .iter()
+                .filter(|token| (token.start as usize) < keyword)
+                .filter_map(called)
+                .next_back()
+            && self
+                .callee_signature(address)
+                .is_some_and(|signature| !self.returned_in_xmm0(&signature, size))
+        {
+            unproven(KEPT_OVER_CALL);
+        }
         let edit = |start: usize, end: usize, new: String| LineEdit {
             start,
             end,
@@ -4158,14 +4191,7 @@ impl Context<'_> {
                 let start = token.start as usize;
                 let named = matches!(token.kind, TokenKind::Function | TokenKind::Import)
                     && text.get(start..start + usize::from(token.len)) == Some(name);
-                match token.entity {
-                    Some(EntityRef::Address { address }) if named => {
-                        flow::Stated::signature(self, address).or_else(|| {
-                            flow::Stated::signature(self, *self.bound_callees.get(&address)?)
-                        })
-                    }
-                    _ => None,
-                }
+                self.callee_signature(called(token).filter(|_| named)?)
             })
         };
         let spelled = |name: &str| self.spellings.get(name).map(|spelling| spelling.as_str());
@@ -4252,13 +4278,19 @@ impl Context<'_> {
             // One statement under a condition becomes two.
             let braces = !code[..keyword].trim().is_empty();
             let uncertain = &text[keyword + "return ".len()..notes];
+            let value = if self.sets_xmm0(line, (at, end), size) {
+                format!("{from_bits}{register}__result_xmm0())")
+            } else {
+                unproven(KEPT_OVER_CALL);
+                "? /* XMM0 after the call */".to_owned()
+            };
             vec![
                 edit(keyword, notes, if braces { "{ " } else { "" }.to_owned()),
                 edit(
                     semi + 1,
                     semi + 1,
                     format!(
-                        " return {uncertain}{from_bits}{register}__result_xmm0());{}",
+                        " return {uncertain}{value};{}",
                         if braces { " }" } else { "" }
                     ),
                 ),
@@ -4353,6 +4385,58 @@ impl Context<'_> {
                 .rposition(|other| other.end <= last.start)
                 .map_or(0, |place| place + 1);
             edits.insert(place, last);
+        }
+    }
+
+    /// The prototype of the function called at `address`.
+    fn callee_signature(&self, address: u64) -> Option<Signature> {
+        flow::Stated::signature(self, address)
+            .or_else(|| flow::Stated::signature(self, *self.bound_callees.get(&address)?))
+    }
+
+    /// Whether a function with `signature` returns a value whose first
+    /// `size` bytes are the low lane of XMM0: a `float` or `double` of that
+    /// size, and, under System V, a structure of such or a vector.
+    fn returned_in_xmm0(&self, signature: &Signature, size: u64) -> bool {
+        if self.float_result(signature) == Some(size) {
+            return true;
+        }
+        self.abi.name == "sysv-x86_64"
+            && signature.ret.as_ref().is_some_and(|ret| {
+                self.size_of(ret).is_some_and(|all| all <= 16)
+                    && self.hidden_return(signature) == Ok(None)
+                    && self
+                        .homogeneous(ret, 0)
+                        .is_some_and(|(element, vector, _)| vector || element == size)
+            })
+    }
+
+    /// Whether XMM0 after the call that is all of `at..end` of `line` holds
+    /// what the callee returned in its low `size` bytes. A compiler that
+    /// knows its callee keeps values in registers the callee leaves alone
+    /// (GCC's `-fipa-ra`, MSVC with link-time code generation), and then
+    /// XMM0 is what the caller put there before the call. So: the callee's
+    /// prototype says it, or the callee is one the compiler cannot have seen
+    /// (another image's, or called through a pointer), or the function's
+    /// last act is to jump to it, so that its result is the function's.
+    fn sets_xmm0(&self, line: &SourceLine, (at, end): (usize, usize), size: u64) -> bool {
+        let Some(token) = line
+            .tokens
+            .iter()
+            .filter(|token| (at..end).contains(&(token.start as usize)))
+            .find(|token| called(token).is_some())
+        else {
+            return true;
+        };
+        let Some(address) = called(token) else {
+            return false;
+        };
+        match self.callee_signature(address) {
+            Some(signature) => self.returned_in_xmm0(&signature, size),
+            None => {
+                line.text.trim_end().ends_with("/* tail call */")
+                    || token.kind == TokenKind::Import && !self.bound_callees.contains_key(&address)
+            }
         }
     }
 
@@ -6229,10 +6313,7 @@ impl Context<'_> {
             }
             // A callee may write through what it is passed as other than
             // the object it is.
-            let signature = callee.and_then(|address| {
-                flow::Stated::signature(self, address)
-                    .or_else(|| flow::Stated::signature(self, *self.bound_callees.get(&address)?))
-            });
+            let signature = callee.and_then(|address| self.callee_signature(address));
             let arguments = arguments.unwrap_or_default();
             for (index, &argument) in arguments.iter().enumerate() {
                 let Some((pointee, offset)) = self.address_in(code, argument) else {
@@ -10211,7 +10292,8 @@ mod tests {
         let abi = Abi::SYSV_X86_64;
         let parsed = c::parse(
             "struct rec { char *cur; char *end; unsigned char *up; unsigned long ul; double d; \
-             float f; int idx; _Bool flag; _Bool more; unsigned long tail; };",
+             float f; int idx; _Bool flag; _Bool more; unsigned long tail; }; \
+             struct both { double a; double b; }; struct one { long a; };",
             &abi,
             &c::NoTypes,
             ParseOptions::default(),
@@ -10290,6 +10372,11 @@ mod tests {
                 ("0x1000", own.as_str()),
                 ("0x2000", "double get(struct rec *s)"),
                 ("0x2100", "struct rec *next(struct rec *s)"),
+                ("0x2600", "struct both both(struct rec *s)"),
+                ("0x2700", "void note(int x)"),
+                ("0x2800", "int cnt(int x)"),
+                ("0x2900", "struct one one(struct rec *s)"),
+                ("0x2a00", "float getf(struct rec *s)"),
             ],
             &texts,
         );
@@ -10387,9 +10474,9 @@ mod tests {
         }
     }
 
-    /// A callee with no float result that is returned under a `double`
-    /// prototype leaves the value in XMM0; one that returns a `double`
-    /// returns it.
+    /// A callee that returns a `double` returns the value; one whose result
+    /// is in XMM0 as something else, or that only its caller's jump to it
+    /// says is returned, leaves it in XMM0.
     #[test]
     fn a_returned_call_gives_the_register_the_prototype_returns_in() {
         for (stored, expected) in [
@@ -10399,12 +10486,57 @@ mod tests {
                 "    sub_3000(s); return __double_from_bits((uint64_t)__result_xmm0()); /* tail call */",
             ),
             (
-                "    if (rsi == 0) return sub_3000(rdi);",
-                "    if (n == 0) { sub_3000(s); return __double_from_bits((uint64_t)__result_xmm0()); }",
+                "    if (rsi == 0) return sub_2600(rdi);",
+                "    if (n == 0) { both(s); return __double_from_bits((uint64_t)__result_xmm0()); }",
+            ),
+            // Through a pointer: no compiler knows what the callee keeps.
+            (
+                "    return ((*v1)(3));",
+                "    ((*v1)(3)); return __double_from_bits((uint64_t)__result_xmm0());",
             ),
         ] {
             let (shown, unproven) = returned_as("double", &[stored]);
             assert_eq!((shown[0].as_str(), unproven), (expected, None), "{stored}");
+        }
+    }
+
+    /// `double t = s->d; s->e = t; note(3); return t;`: GCC knows that
+    /// `note` leaves XMM0 alone (`-fipa-ra`) and keeps `t` there. The value
+    /// is not `note`'s, which returns nothing, and not one the text shows.
+    #[test]
+    fn a_call_that_returns_no_float_is_not_the_float_returned() {
+        for ret in ["double", "float"] {
+            for call in [
+                // `void`, `int`, a structure in RAX, the other float.
+                "sub_2700(3)",
+                "sub_2800(3)",
+                "sub_2900(rdi)",
+                if ret == "double" {
+                    "sub_2a00(rdi)"
+                } else {
+                    "sub_2000(rdi)"
+                },
+                // Nothing known.
+                "sub_3000(rdi)",
+            ] {
+                for stored in [
+                    format!("    return {call};"),
+                    format!("    return /*?*/ {call} /* arguments inferred */;"),
+                    format!("    if (rsi == 0) return {call};"),
+                ] {
+                    let (shown, unproven) = returned_as(ret, &[&stored]);
+                    assert_eq!(unproven, Some(KEPT_OVER_CALL), "{stored}");
+                    assert!(!shown[0].contains("__result_xmm0"), "{}", shown[0]);
+                }
+            }
+        }
+        // A jump to it does not make it return one either.
+        for stored in [
+            "    return sub_2700(3); /* tail call */",
+            "    sub_2700(3); return /*double*/ (uint64_t)__result_xmm0(); /* tail call */",
+        ] {
+            let (_, unproven) = returned_as("double", &[stored]);
+            assert_eq!(unproven, Some(KEPT_OVER_CALL), "{stored}");
         }
     }
 
