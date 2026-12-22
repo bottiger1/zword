@@ -1139,6 +1139,7 @@ pub(crate) fn apply(
             }
             context.line(line, &mut line_edits);
             context.float_return(line, &mut line_edits);
+            context.float_argument_values(line, &mut line_edits);
             context.void_result(
                 line,
                 signature
@@ -1401,6 +1402,44 @@ pub(crate) fn apply(
         summary,
         unproven,
     })
+}
+
+/// Puts what opens and closes a value among the other edits of its line:
+/// what closes it stands after an insertion at its end, what opens it
+/// before one at its start. False, and nothing put, where another edit
+/// covers part of the same text.
+fn surround(edits: &mut Vec<LineEdit>, added: Vec<LineEdit>) -> bool {
+    let overlaps = |a: &LineEdit, b: &LineEdit| {
+        if a.start == a.end {
+            b.start < a.start && a.start < b.end
+        } else if b.start == b.end {
+            a.start < b.start && b.start < a.end
+        } else {
+            a.start < b.end && b.start < a.end
+        }
+    };
+    if added
+        .iter()
+        .any(|new| edits.iter().any(|old| overlaps(new, old)))
+    {
+        return false;
+    }
+    let mut added = added.into_iter();
+    if let Some(first) = added.next() {
+        let place = edits
+            .iter()
+            .position(|other| other.start >= first.start)
+            .unwrap_or(edits.len());
+        edits.insert(place, first);
+    }
+    for last in added {
+        let place = edits
+            .iter()
+            .rposition(|other| other.end <= last.start)
+            .map_or(0, |place| place + 1);
+        edits.insert(place, last);
+    }
+    true
 }
 
 /// The arguments at the top level of the call whose callee's name ends at
@@ -4237,53 +4276,7 @@ impl Context<'_> {
                 "(uint64_t)",
             )
         };
-        let returns_scalar = |signature: &Signature| self.float_result(signature);
-        let callee = |name: &str| {
-            line.tokens.iter().find_map(|token| {
-                let start = token.start as usize;
-                let named = matches!(token.kind, TokenKind::Function | TokenKind::Import)
-                    && text.get(start..start + usize::from(token.len)) == Some(name);
-                self.callee_signature(called(token).filter(|_| named)?)
-            })
-        };
-        let spelled = |name: &str| self.spellings.get(name).map(|spelling| spelling.as_str());
-        let kind = value::kind(
-            &code,
-            at,
-            end,
-            &value::Names {
-                variable: &|name| match spelled(name) {
-                    Some(spelling) => value::spelled(spelling),
-                    // A register the text reads as the caller left it.
-                    None if self.typed_params.contains(&name)
-                        || self.caller_left_reads.contains(name) =>
-                    {
-                        Kind::Integer
-                    }
-                    None => Kind::Unknown,
-                },
-                element: &|name| {
-                    spelled(name)
-                        .and_then(|spelling| {
-                            spelling
-                                .strip_suffix("[]")
-                                .or_else(|| spelling.strip_suffix('*'))
-                        })
-                        .map_or(Kind::Unknown, value::spelled)
-                },
-                field: &|name| match self.struct_fields.get(name) {
-                    Some(Some((_, false))) => Kind::Integer,
-                    _ => Kind::Unknown,
-                },
-                result: &|name| {
-                    callee(name)
-                        .as_ref()
-                        .and_then(returns_scalar)
-                        .map_or(Kind::Unknown, Kind::Float)
-                },
-            },
-            0,
-        );
+        let kind = self.printed_kind(line, &code, at, end);
         // `f(x)` whose result C has as something else than the number.
         let call =
             noted.is_none() && kind != Kind::Float(size) && self.is_call(line, &code, at, end);
@@ -4308,24 +4301,7 @@ impl Context<'_> {
             ]
         };
         let bare = operand::operators(&code, at, end).is_empty();
-        let member = self
-            .float_reads
-            .borrow()
-            .iter()
-            .find(|read| {
-                (read.start, read.size) == (at, size)
-                    && end <= read.end
-                    && code[end..read.end].trim().is_empty()
-            })
-            // A variable of the text is what the text declares, whatever
-            // its type is known to be (`local_18`, `*(uint64_t*)&local_18`).
-            .filter(|_| {
-                let name = expression
-                    .split_once('&')
-                    .map_or(expression, |(_, name)| name.trim_end_matches(')'));
-                name.starts_with("g_") || !self.spellings.contains_key(name)
-            })
-            .map(|read| read.member.clone());
+        let member = self.float_member(&code, expression, at, size);
         let added = if call {
             // One statement under a condition becomes two.
             let braces = !code[..keyword].trim().is_empty();
@@ -4405,38 +4381,174 @@ impl Context<'_> {
                 }
             }
         };
-        let overlaps = |a: &LineEdit, b: &LineEdit| {
-            if a.start == a.end {
-                b.start < a.start && a.start < b.end
-            } else if b.start == b.end {
-                a.start < b.start && b.start < a.end
-            } else {
-                a.start < b.end && b.start < a.end
-            }
-        };
-        if added
-            .iter()
-            .any(|new| edits.iter().any(|old| overlaps(new, old)))
-        {
+        if !surround(edits, added) {
             unproven("the type of a returned value is not known");
+        }
+    }
+
+    /// What C has the value printed at `at..end` of `line` as: a number, the
+    /// bits of one or a vector. `code` is the line without its comments.
+    fn printed_kind(&self, line: &SourceLine, code: &str, at: usize, end: usize) -> Kind {
+        let text = line.text.as_str();
+        let returns_scalar = |signature: &Signature| self.float_result(signature);
+        let callee = |name: &str| {
+            line.tokens.iter().find_map(|token| {
+                let start = token.start as usize;
+                let named = matches!(token.kind, TokenKind::Function | TokenKind::Import)
+                    && text.get(start..start + usize::from(token.len)) == Some(name);
+                self.callee_signature(called(token).filter(|_| named)?)
+            })
+        };
+        let spelled = |name: &str| self.spellings.get(name).map(|spelling| spelling.as_str());
+        value::kind(
+            code,
+            at,
+            end,
+            &value::Names {
+                variable: &|name| match spelled(name) {
+                    Some(spelling) => value::spelled(spelling),
+                    // A register the text reads as the caller left it.
+                    None if self.typed_params.contains(&name)
+                        || self.caller_left_reads.contains(name) =>
+                    {
+                        Kind::Integer
+                    }
+                    None => Kind::Unknown,
+                },
+                element: &|name| {
+                    spelled(name)
+                        .and_then(|spelling| {
+                            spelling
+                                .strip_suffix("[]")
+                                .or_else(|| spelling.strip_suffix('*'))
+                        })
+                        .map_or(Kind::Unknown, value::spelled)
+                },
+                field: &|name| match self.struct_fields.get(name) {
+                    Some(Some((_, false))) => Kind::Integer,
+                    _ => Kind::Unknown,
+                },
+                result: &|name| {
+                    callee(name)
+                        .as_ref()
+                        .and_then(returns_scalar)
+                        .map_or(Kind::Unknown, Kind::Float)
+                },
+            },
+            0,
+        )
+    }
+
+    /// The `float` or `double` member the load `expression` at `at` of the
+    /// line reads whole.
+    fn float_member(&self, code: &str, expression: &str, at: usize, size: u64) -> Option<String> {
+        let end = at + expression.len();
+        self.float_reads
+            .borrow()
+            .iter()
+            .find(|read| {
+                (read.start, read.size) == (at, size)
+                    && end <= read.end
+                    && code[end..read.end].trim().is_empty()
+            })
+            // A variable of the text is what the text declares, whatever
+            // its type is known to be (`local_18`, `*(uint64_t*)&local_18`).
+            .filter(|_| {
+                let name = expression
+                    .split_once('&')
+                    .map_or(expression, |(_, name)| name.trim_end_matches(')'));
+                name.starts_with("g_") || !self.spellings.contains_key(name)
+            })
+            .map(|read| read.member.clone())
+    }
+
+    /// The arguments an XMM register passes, noted `/*double*/ ` or
+    /// `/*float*/ `, as numbers of that type: C converts the bits of one,
+    /// an integer to it, to the nearest number (`f(/*double*/
+    /// *(uint64_t*)p)`). They are shown as [`Self::float_return`] shows a
+    /// returned value.
+    fn float_argument_values(&self, line: &SourceLine, edits: &mut Vec<LineEdit>) {
+        let text = line.text.as_str();
+        if !text.contains("(/*") && !text.contains(", /*") {
             return;
         }
-        // What closes the value stands after an insertion at its end, what
-        // opens it before one at its start.
-        let mut added = added.into_iter();
-        if let Some(first) = added.next() {
-            let place = edits
-                .iter()
-                .position(|other| other.start >= first.start)
-                .unwrap_or(edits.len());
-            edits.insert(place, first);
-        }
-        for last in added {
-            let place = edits
-                .iter()
-                .rposition(|other| other.end <= last.start)
-                .map_or(0, |place| place + 1);
-            edits.insert(place, last);
+        let Some(code) = operand::code(text) else {
+            return;
+        };
+        for (note, size) in [("/*float*/ ", 4), ("/*double*/ ", 8)] {
+            for (notes, _) in text.match_indices(note) {
+                if !code[..notes].trim_end().ends_with(['(', ',']) {
+                    continue;
+                }
+                let at = notes + note.len();
+                let mut depth = 0usize;
+                let Some(close) = code[at..].find(|c| {
+                    match c {
+                        '(' | '[' => depth += 1,
+                        ')' | ',' if depth == 0 => return true,
+                        ')' | ']' => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                    false
+                }) else {
+                    continue;
+                };
+                let end = at + code[at..at + close].trim_end().len();
+                let expression = &text[at..end];
+                // The name of a parameter of the type stands for the bits.
+                let named = edits.iter().any(|edit| {
+                    (edit.start, edit.end) == (at, end)
+                        && edit.kind == "parameter"
+                        && is_identifier(&edit.text)
+                });
+                if end <= at || named || operand::number(expression) == Some(0) {
+                    continue;
+                }
+                let kind = self.printed_kind(line, &code, at, end);
+                let edit = |start: usize, end: usize, new: String| LineEdit {
+                    start,
+                    end,
+                    text: new,
+                    kind: "argument",
+                    was: text[start..end].to_owned(),
+                };
+                let bare = operand::operators(&code, at, end).is_empty();
+                let scalar = if size == 4 { "float" } else { "double" };
+                let load = format!("*(uint{}_t*)", size * 8);
+                let wrap = |open: &str, close: &str| {
+                    vec![
+                        edit(notes, at, open.to_owned()),
+                        edit(end, end, close.to_owned()),
+                    ]
+                };
+                let added = match kind {
+                    Kind::Integer => {
+                        if let Some(member) = self.float_member(&code, expression, at, size) {
+                            edits.retain(|other| other.end <= at || other.start >= end);
+                            vec![edit(notes, end, member)]
+                        } else if bare
+                            && expression.starts_with(&load)
+                            && !edits
+                                .iter()
+                                .any(|other| other.start < at + load.len() && at < other.end)
+                        {
+                            vec![edit(notes, at + load.len(), format!("*({scalar}*)"))]
+                        } else {
+                            wrap(&format!("__{scalar}_from_bits("), ")")
+                        }
+                    }
+                    Kind::Vector => {
+                        let open = if size == 4 {
+                            "_mm_cvtss_f32((__m128)("
+                        } else {
+                            "_mm_cvtsd_f64((__m128d)("
+                        };
+                        wrap(open, "))")
+                    }
+                    Kind::Float(_) | Kind::Unknown => continue,
+                };
+                surround(edits, added);
+            }
         }
     }
 
@@ -10647,6 +10759,45 @@ mod tests {
             &["    uint64_t v1;", "    return /*?*/ v1;"],
         ] {
             assert_eq!(returned_as("unsigned long", body).1, None, "{body:?}");
+        }
+    }
+
+    /// C converts an integer argument to the `double` parameter: the bits
+    /// an XMM register passes are to be read as the number they are.
+    #[test]
+    fn a_float_argument_is_never_the_number_of_its_bits() {
+        for (stored, expected) in [
+            (
+                "sub_3000(rdi, /*double*/ *(uint64_t*)(rdi + 0x20), /*float*/ *(uint32_t*)(rdi + 0x28));",
+                "sub_3000(s, s->d, s->f);",
+            ),
+            (
+                "sub_3000(/*double*/ *(uint64_t*)v1);",
+                "sub_3000(*(double*)v1);",
+            ),
+            (
+                "sub_3000(/*double*/ *(uint64_t*)(rdi + 0x18), 3);",
+                "sub_3000(__double_from_bits(s->ul), 3);",
+            ),
+            (
+                "sub_3000(/*double*/ (uint64_t)((uint128_t)v1 ^ (uint128_t)g_2030));",
+                "sub_3000(__double_from_bits((uint64_t)((uint128_t)v1 ^ (uint128_t)g_2030)));",
+            ),
+            (
+                "if (rsi == 0) return sub_2800(/*float*/ *(uint32_t*)(rdi + 0x28));",
+                "if (n == 0) return cnt(s->f);",
+            ),
+            (
+                "sub_3000(/*double*/ 2.0 /* 0x2040 */, /*double*/ 0, /*float*/ 1.0f);",
+                "sub_3000(/*double*/ 2.0 /* 0x2040 */, /*double*/ 0, /*float*/ 1.0f);",
+            ),
+        ] {
+            let (shown, unproven) = returned_as(
+                "void",
+                &["    uint64_t v1;", &format!("    {stored}"), "    return;"],
+            );
+            assert_eq!(shown[1], format!("    {expected}"), "{stored}");
+            assert_eq!(unproven, None, "{stored}");
         }
     }
 
