@@ -77,6 +77,11 @@ fn word(byte: u8) -> bool {
 /// The places the printer's own variables stand in `code`
 /// ([`operand::code`]).
 fn values(code: &str) -> Vec<(usize, usize)> {
+    named(code, &[])
+}
+
+/// As [`values`], with the places of the `registers` that are parameters.
+fn named(code: &str, registers: &[&str]) -> Vec<(usize, usize)> {
     let bytes = code.as_bytes();
     let mut out = Vec::new();
     let mut at = 0;
@@ -89,7 +94,7 @@ fn values(code: &str) -> Vec<(usize, usize)> {
         while at < bytes.len() && word(bytes[at]) {
             at += 1;
         }
-        if is_value(&code[start..at])
+        if (is_value(&code[start..at]) || registers.contains(&&code[start..at]))
             && !code[..start].ends_with("->")
             && !code[..start].ends_with('.')
         {
@@ -325,7 +330,10 @@ struct Uses {
 }
 
 /// The code of each line of the function, and the uses of its variables.
-fn uses(function: &[SourceLine]) -> Option<(Vec<String>, BTreeMap<String, Uses>)> {
+fn uses(
+    function: &[SourceLine],
+    registers: &[&str],
+) -> Option<(Vec<String>, BTreeMap<String, Uses>)> {
     let mut codes: Vec<String> = Vec::with_capacity(function.len());
     let mut uses: BTreeMap<String, Uses> = BTreeMap::new();
     for (index, line) in function.iter().enumerate() {
@@ -334,7 +342,7 @@ fn uses(function: &[SourceLine]) -> Option<(Vec<String>, BTreeMap<String, Uses>)
         let listed = declaration(&code)
             .filter(|_| found.is_empty())
             .and_then(|first| declared(&code, first));
-        for (start, end) in values(&code) {
+        for (start, end) in named(&code, registers) {
             let entry = uses.entry(code[start..end].to_owned()).or_default();
             if let Some(step) = found.iter().find(|step| step.place == (start, end)) {
                 entry.declared += usize::from(step.declares);
@@ -451,20 +459,44 @@ impl Context<'_> {
         if self.vars.is_empty() && self.globals.is_empty() {
             return;
         }
-        let Some((codes, uses)) = uses(function) else {
+        let Some((codes, uses)) = uses(function, store::argument_registers(&self.abi)) else {
             return;
         };
         let mut plan: HashMap<String, Retyped> = HashMap::new();
+        let entry = function
+            .iter()
+            .position(|line| own_header(line, self.entry));
         for (name, uses) in &uses {
-            if held == Some(name) || uses.declared != 1 || self.display(name) != *name {
+            let param = self.carried_param(name);
+            if held == Some(name)
+                || uses.declared != usize::from(!param)
+                || self.display(name) != *name
+            {
                 continue;
             }
             if body
                 .vars
                 .get(name)
-                .is_some_and(|evidence| evidence.mixed || evidence.param.is_some())
+                .is_some_and(|evidence| evidence.mixed || evidence.param.is_some() != param)
             {
                 continue;
+            }
+            // The routines after the function (landing pads) name the
+            // register, not the parameter.
+            if param {
+                let end = entry.and_then(|entry| {
+                    let after = codes[entry..].iter().position(|code| code == "}")?;
+                    Some((entry, entry + after))
+                });
+                if !end.is_some_and(|(entry, end)| {
+                    uses.moves.is_empty()
+                        && uses
+                            .others
+                            .iter()
+                            .all(|(line, ..)| (entry..end).contains(line))
+                }) {
+                    continue;
+                }
             }
             if let Some(var) = self.vars.get(name) {
                 let Ty::Pointer { to, size, .. } = self.strip(&var.ty) else {
@@ -486,6 +518,7 @@ impl Context<'_> {
                     && uses
                         .others
                         .iter()
+                        .filter(|(line, ..)| !param || Some(*line) != entry)
                         .all(|&(line, start, end)| pointer_reads(&codes[line], start, end))
                 {
                     plan.insert(
@@ -587,6 +620,55 @@ impl Context<'_> {
             }
         }
         self.retyped = plan;
+    }
+
+    /// Whether `ident` is a parameter of the stored header that no prototype
+    /// types: what it points to is known from a variable's type or carried
+    /// from the calls it goes to.
+    pub(super) fn carried_param(&self, ident: &str) -> bool {
+        self.typed_params.is_empty() && self.untyped_param(ident)
+    }
+
+    /// Whether `ident` is a parameter's register the header shown gives the
+    /// stored type.
+    pub(super) fn untyped_param(&self, ident: &str) -> bool {
+        !self.typed_params.contains(&ident) && store::argument_registers(&self.abi).contains(&ident)
+    }
+
+    /// The edits that declare the parameters of the stored header with the
+    /// types [`Self::plan_locals`] gives them.
+    pub(super) fn carried_params(&mut self, line: &SourceLine, edits: &mut Vec<LineEdit>) {
+        if !own_header(line, self.entry) {
+            return;
+        }
+        for token in &line.tokens {
+            let start = token.start as usize;
+            let end = start + usize::from(token.len);
+            let Some(name) = line.text.get(start..end) else {
+                continue;
+            };
+            let Some(retyped) = self.retyped.get(name) else {
+                continue;
+            };
+            if token.kind != TokenKind::Param || !self.carried_param(name) {
+                continue;
+            }
+            let ty = retyped.ty.clone();
+            let before = &line.text[..start];
+            let Some(open) = before.rfind(['(', ',']) else {
+                continue;
+            };
+            let from = start - before[open + 1..].trim_start().len();
+            let shown = c::render(&ty, name);
+            self.note_type(&ty);
+            edits.push(LineEdit {
+                start: from,
+                end,
+                text: shown,
+                kind: "variable",
+                was: line.text[from..end].to_owned(),
+            });
+        }
     }
 
     /// The edits that declare the variables of [`Self::plan_locals`] with
@@ -1362,7 +1444,7 @@ impl Context<'_> {
                 }
             }
         }
-        let Some((codes, uses)) = uses(function) else {
+        let Some((codes, uses)) = uses(function, &[]) else {
             return;
         };
         /// Where a variable's value goes.

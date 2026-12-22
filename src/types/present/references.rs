@@ -135,22 +135,75 @@ impl Context<'_> {
             return true;
         }
         let result = result.and_then(|ty| self.referred(ty));
-        if result.is_none() && names.is_empty() {
+        let calls = self.referring(line);
+        if result.is_none() && names.is_empty() && calls.is_empty() {
             return true;
         }
         edits.sort_by_key(|edit| (edit.start, edit.end));
         let shown = shown(line, edits);
-        if !names.iter().any(|name| shown.text.contains(name.as_str()))
+        if calls.is_empty()
+            && !names.iter().any(|name| shown.text.contains(name.as_str()))
             && !(result.is_some() && shown.text.contains("return "))
         {
             return true;
         }
         let Some(code) = operand::code(&shown.text) else {
-            return false;
+            return names.is_empty() && result.is_none();
         };
         // Where the object itself stands: in an argument of a reference.
-        let mut objects = self.passed_on(line, &shown);
+        let mut objects = Vec::new();
         let mut changes: Vec<Change> = Vec::new();
+        for (from, to, ty) in self.passed_on(&calls, line, &shown) {
+            if names.iter().any(|name| *name == code[from..to])
+                && self
+                    .place(&code[from..to])
+                    .and_then(|own| self.referred(&own))
+                    .is_some_and(|own| self.canonical(&own, 0) == self.canonical(&ty, 0))
+            {
+                objects.push((from, to));
+            } else {
+                changes.extend(self.object(&code, from, to, &ty));
+            }
+        }
+        // A result that is a reference: `&f(x)` is the address the text
+        // computes with.
+        let mut taken: Vec<Change> = Vec::new();
+        for call in &calls {
+            let Some(object) = call.signature.ret.as_ref().and_then(|ty| self.referred(ty)) else {
+                continue;
+            };
+            let Some(at) = shown.place(call.at, line) else {
+                continue;
+            };
+            let Some(open) = shown
+                .place(call.after, line)
+                .filter(|&open| code[open..].starts_with('('))
+            else {
+                continue;
+            };
+            let returned = result.as_ref().is_some_and(|result| {
+                self.canonical(result, 0) == self.canonical(&object, 0)
+                    && returned_value(&code).is_some_and(|(from, to)| {
+                        from == at && operand::operators(&code, from, to).is_empty()
+                    })
+            });
+            if returned {
+                objects.push(returned_value(&code).unwrap_or((at, at)));
+            } else if !whole_statement(&code[..at]) {
+                let Ok(Some((_, close))) = operand::enclosing(&code, open + 1, open + 1) else {
+                    continue;
+                };
+                let end = close + 1;
+                if code[end..].starts_with("->") {
+                    taken.push((end, end + 2, ".".to_owned()));
+                } else if code[end..].starts_with('[') {
+                    taken.push((at, at, "(&".to_owned()));
+                    taken.push((end, end, ")".to_owned()));
+                } else {
+                    taken.push((at, at, "&".to_owned()));
+                }
+            }
+        }
         let named = |text: &str| names.iter().any(|name| name == text);
         if let Some(result) = &result
             && let Some((from, to)) = returned_value(&code)
@@ -176,34 +229,14 @@ impl Context<'_> {
                 (to - code[from..to].trim_start().len(), to)
             };
             let arms: Vec<(usize, usize)> = arms.into_iter().map(trim).collect();
-            if (choice || all.is_empty()) && arms.iter().all(|&(from, to)| named(&code[from..to])) {
-                objects.extend(arms);
-            } else if all.is_empty()
-                && code[from..to].starts_with('&')
-                && !named(&code[from + 1..to])
+            if objects.contains(&(from, to)) {
+                // What a call that returns a reference gives.
+            } else if (choice || all.is_empty())
+                && arms.iter().all(|&(from, to)| named(&code[from..to]))
             {
-                changes.push((from, from + 1, String::new()));
+                objects.extend(arms);
             } else {
-                let value = &code[from..to];
-                let same = self.own_declaration(value)
-                    && self.vars.get(value).is_some_and(|var| {
-                        matches!(self.strip(&var.ty), Ty::Pointer { to, .. }
-                            if self.canonical(&to, 0) == self.canonical(result, 0))
-                    });
-                let pointer = Ty::Pointer {
-                    to: Box::new(result.clone()),
-                    size: self.abi.pointer_size,
-                    reference: false,
-                };
-                let (open, close) = match (same, all.is_empty()) {
-                    (true, _) => ("*".to_owned(), ""),
-                    (_, true) => (format!("*({})", c::render(&pointer, "")), ""),
-                    _ => (format!("*({})(", c::render(&pointer, "")), ")"),
-                };
-                changes.push((from, from, open));
-                if !close.is_empty() {
-                    changes.push((to, to, close.to_owned()));
-                }
+                changes.extend(self.object(&code, from, to, result));
             }
         }
         for name in names {
@@ -229,8 +262,25 @@ impl Context<'_> {
                 }
             }
         }
-        // The last first, so those before keep their places.
+        // The last first, so those before keep their places; what goes in at
+        // one place is one change, a call's `&` next to the call.
+        changes.append(&mut taken);
         changes.sort_by_key(|(start, end, _)| (*start, *end));
+        changes.dedup_by(|next, before| {
+            let one = before.0 == before.1 && (next.0, next.1) == (before.0, before.1);
+            if one {
+                before.2.push_str(&next.2);
+            }
+            one
+        });
+        if names.is_empty()
+            && result.is_none()
+            && changes
+                .iter()
+                .any(|&(from, to, _)| shown.part(from, to).is_none())
+        {
+            return true;
+        }
         for (from, to, new) in changes.into_iter().rev() {
             let Some((start, edit, origin)) = shown.part(from, to) else {
                 return false;
@@ -257,36 +307,178 @@ impl Context<'_> {
         true
     }
 
-    /// The arguments of the line's calls that a callee's prototype takes as
-    /// references, in the text shown.
-    fn passed_on(&self, line: &SourceLine, shown: &Shown) -> Vec<(usize, usize)> {
+    /// The calls of the line whose callee's prototype takes or returns a
+    /// reference.
+    fn referring(&self, line: &SourceLine) -> Vec<Referring> {
+        line.tokens
+            .iter()
+            .filter_map(|token| {
+                let signature = self.callee_signature(called(token)?)?;
+                let refers = signature
+                    .params
+                    .iter()
+                    .map(|(_, ty)| ty)
+                    .chain(&signature.ret)
+                    .any(|ty| self.referred(ty).is_some());
+                let at = token.start as usize;
+                refers.then_some(Referring {
+                    at,
+                    after: at + usize::from(token.len),
+                    signature,
+                })
+            })
+            .collect()
+    }
+
+    /// The arguments of `calls` that a callee's prototype takes as
+    /// references, in the text shown, and what they refer to.
+    fn passed_on(
+        &self,
+        calls: &[Referring],
+        line: &SourceLine,
+        shown: &Shown,
+    ) -> Vec<(usize, usize, Ty)> {
         let mut out = Vec::new();
-        for token in &line.tokens {
-            let Some(signature) = called(token).and_then(|address| self.callee_signature(address))
-            else {
-                continue;
-            };
-            let after = token.start as usize + usize::from(token.len);
-            let Some(spans) = call_arguments(&line.text, after) else {
+        for Referring {
+            after, signature, ..
+        } in calls
+        {
+            let Some(spans) = call_arguments(&line.text, *after) else {
                 continue;
             };
             for (index, &(from, to)) in spans.iter().enumerate() {
-                let reference = index < signature.params.len()
-                    && flow::Stated::param(self, &signature, index, spans.len())
-                        .is_some_and(|ty| self.referred(&ty).is_some());
-                if reference
+                if index < signature.params.len()
+                    && let Some(ty) = flow::Stated::param(self, signature, index, spans.len())
+                        .and_then(|ty| self.referred(&ty))
                     && let Some(from) = shown.place(from, line)
                     && let Some(to) = shown.place(to, line)
                     && from < to
+                    // A comment is no part of the argument.
+                    && let Some(code) = operand::code(&shown.text[from..to])
                 {
-                    let text = &shown.text[from..to];
-                    let lead = text.len() - text.trim_start().len();
-                    out.push((from + lead, from + text.trim_end().len()));
+                    let lead = code.len() - code.trim_start().len();
+                    let end = code.trim_end().len();
+                    if lead < end {
+                        out.push((from + lead, from + end, ty));
+                    }
                 }
             }
         }
         out
     }
+
+    /// The argument at `from..to` of `code`, an address, as the `ty` there:
+    /// `*p`, `a.b` for `&a.b`, else `*(T *)` of it.
+    fn object(&self, code: &str, from: usize, to: usize, ty: &Ty) -> Vec<Change> {
+        let value = &code[from..to];
+        if value == "?" {
+            return Vec::new();
+        }
+        let single = operand::operators(code, from, to).is_empty();
+        let same = |found: Option<Ty>| {
+            found.is_some_and(|found| self.canonical(&found, 0) == self.canonical(ty, 0))
+        };
+        if single
+            && let Some(place) = value.strip_prefix('&')
+            && same(self.place(place))
+        {
+            return vec![(from, from + 1, String::new())];
+        }
+        if single
+            && let Some(Ty::Pointer { to, .. }) = self.place(value).map(|ty| self.strip(&ty))
+            && same(Some(*to))
+        {
+            return vec![(from, from, "*".to_owned())];
+        }
+        let pointer = Ty::Pointer {
+            to: Box::new(ty.clone()),
+            size: self.abi.pointer_size,
+            reference: false,
+        };
+        let cast = format!("*({})", c::render(&pointer, ""));
+        if single {
+            vec![(from, from, cast)]
+        } else {
+            vec![(from, from, cast + "("), (to, to, ")".to_owned())]
+        }
+    }
+
+    /// The declared type of the variable or member `text` names in the text
+    /// shown: `p`, `p->a.b[2]`.
+    fn place(&self, text: &str) -> Option<Ty> {
+        let length = text.bytes().take_while(|&b| word(b.into())).count();
+        let (name, mut rest) = text.split_at(length);
+        let mut found = self
+            .vars
+            .iter()
+            .filter(|(ident, _)| self.own_declaration(ident) && self.display(ident) == name);
+        let mut ty = found.next()?.1.ty.clone();
+        if found.next().is_some() {
+            return None;
+        }
+        while !rest.is_empty() {
+            if rest.starts_with('[') {
+                let close = operand::enclosing(rest, 1, 1).ok()??.1;
+                ty = match self.strip(&ty) {
+                    Ty::Array { of, .. } => *of,
+                    Ty::Pointer { to, .. } => *to,
+                    _ => return None,
+                };
+                rest = &rest[close + 1..];
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix("->") {
+                let Ty::Pointer { to, .. } = self.strip(&ty) else {
+                    return None;
+                };
+                ty = *to;
+                rest = after;
+            } else {
+                rest = rest.strip_prefix('.')?;
+            }
+            let length = rest.bytes().take_while(|&b| word(b.into())).count();
+            let member = self
+                .aggregate(&ty)?
+                .fields
+                .into_iter()
+                .find(|field| field.name == rest[..length] && field.bits.is_none())?;
+            ty = member.ty;
+            rest = &rest[length..];
+        }
+        Some(ty)
+    }
+}
+
+/// A call whose callee takes or returns a reference.
+struct Referring {
+    at: usize,
+    after: usize,
+    signature: Signature,
+}
+
+/// Whether what follows `before` is a statement of its own, whose value
+/// goes nowhere.
+fn whole_statement(before: &str) -> bool {
+    let before = before.trim();
+    if before.is_empty() || before.ends_with([';', '{', '}']) || before.ends_with("else") {
+        return true;
+    }
+    // `if (...) f(x);`, not the argument or the operand of a cast.
+    ["if (", "for (", "while ("].iter().any(|word| {
+        before.strip_prefix(word).is_some_and(|rest| {
+            let mut depth = 1usize;
+            rest.char_indices()
+                .find(|(_, c)| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                })
+                .is_some_and(|(at, _)| at + 1 == rest.len())
+        })
+    })
 }
 
 /// The value the `return` of a line gives.

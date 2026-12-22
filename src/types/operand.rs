@@ -4,7 +4,7 @@
 
 /// `text` with its comments and the contents of its string and character
 /// literals blanked, byte for byte; `None` for one that does not end.
-pub(super) fn code(text: &str) -> Option<String> {
+pub(crate) fn code(text: &str) -> Option<String> {
     let mut out = text.as_bytes().to_vec();
     let mut at = 0;
     while at < out.len() {

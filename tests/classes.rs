@@ -731,7 +731,7 @@ fn a_stated_type_of_this_is_kept() {
         text.contains("(uint64_t rdi /* this: Dog (proven"),
         "{text}"
     );
-    assert!(text.contains("rdi->legs"), "{text}");
+    assert!(text.contains("((struct pet *)rdi)->legs"), "{text}");
     assert!(!text.contains("Class_Dog"), "{text}");
     assert!(!text.contains("this->"), "{text}");
 }

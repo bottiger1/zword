@@ -1281,6 +1281,7 @@ fn apply_under(
             );
             context.bool_return(&line.text, &mut line_edits);
             context.own_types(line, &mut line_edits);
+            context.carried_params(line, &mut line_edits);
             if header_done && let Some((_, sig, _)) = &signature {
                 context.returned_pointer(line, sig, &mut line_edits);
             }
@@ -1492,13 +1493,13 @@ fn apply_under(
     // where the lines are a page of it.
     let prototype = prototype.unwrap_or((header_done, header_done || return_shown));
     let mut referred = true;
-    if let Some((_, sig, _)) = &signature {
-        let names = if prototype.0 {
-            context.reference_names(sig)
-        } else {
-            Vec::new()
+    {
+        let sig = signature.as_ref().map(|(_, sig, _)| sig);
+        let names = match sig {
+            Some(sig) if prototype.0 => context.reference_names(sig),
+            _ => Vec::new(),
         };
-        let result = sig.ret.as_ref().filter(|_| prototype.1);
+        let result = sig.and_then(|sig| sig.ret.as_ref()).filter(|_| prototype.1);
         for (index, line) in lines.iter().enumerate() {
             if Some(index) != header_line {
                 referred &= context.references(line, &mut edits[index], &names, result);
@@ -1692,7 +1693,7 @@ fn surround(edits: &mut Vec<LineEdit>, added: Vec<LineEdit>) -> bool {
 /// The arguments at the top level of the call whose callee's name ends at
 /// `after` in `text`, as spans of `text`; None where no complete argument
 /// list follows.
-fn call_arguments(text: &str, after: usize) -> Option<Vec<(usize, usize)>> {
+pub(crate) fn call_arguments(text: &str, after: usize) -> Option<Vec<(usize, usize)>> {
     if !text[after..].starts_with('(') {
         return None;
     }
@@ -2749,6 +2750,7 @@ impl Context<'_> {
         match ty.map(|ty| self.strip(ty)) {
             Some(Ty::Pointer { to, size, .. })
                 if slot && (declared || !value)
+                    || declared && shown == ident && self.untyped_param(ident)
                     || self.header == Header::Stored && self.typed_params.contains(&ident) =>
             {
                 let pointer = Ty::Pointer {
