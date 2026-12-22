@@ -711,9 +711,9 @@ pub(crate) fn entries_handed_on(
     found
 }
 
-/// At each direct call of `ir`, and at each jump of `tail_jumps` (by jump
+/// At each call of `ir`, and at each jump of `tail_jumps` (by jump
 /// address, the start of the function it enters), by the instruction's
-/// address: the callee and the XMM argument registers of `abi` that hold
+/// address: the callee, where a constant names it, and the XMM argument registers of `abi` that hold
 /// the function's entry value on every path to it, nothing having written
 /// them since the entry and no call that may having come between; and those
 /// that hold that or a value the function wrote, on every path.
@@ -721,7 +721,7 @@ pub(crate) fn entry_held_at_calls(
     ir: &FunctionIr,
     abi: Abi,
     tail_jumps: &BTreeMap<u64, u64>,
-) -> BTreeMap<u64, (u64, u8, u8)> {
+) -> BTreeMap<u64, (Option<u64>, u8, u8)> {
     let all: u8 = ((1u16 << abi.arguments()) - 1) as u8;
     let index: BTreeMap<u64, usize> = ir
         .blocks
@@ -747,7 +747,7 @@ pub(crate) fn entry_held_at_calls(
                     && known != 0
                     && let Some(&target) = tail_jumps.get(&instruction.address)
                 {
-                    found.insert(instruction.address, (target, held, known));
+                    found.insert(instruction.address, (Some(target), held, known));
                 }
                 match step(instruction, ir.schema_version, &Sites::NONE) {
                     Step::Plain { writes, .. } => {
@@ -765,11 +765,10 @@ pub(crate) fn entry_held_at_calls(
                             } => Some(*address),
                             _ => None,
                         });
-                        if report
-                            && known != 0
-                            && let Some(target) = target
-                        {
-                            found.insert(instruction.address, (target, held, known));
+                        if report && known != 0 {
+                            found
+                                .entry(instruction.address)
+                                .or_insert((target, held, known));
                         }
                         held &= kept as u8;
                         known &= kept as u8;
