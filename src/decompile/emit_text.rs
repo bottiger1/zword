@@ -7682,6 +7682,8 @@ impl Printer<'_> {
                     && super::xmm_results::float_parameter(self.summary.convention, &param.name)
             }) || self.calls.calls.iter().any(|call| {
                 call.convention == Some(crate::ir::CallConvention::SysvAmd64)
+                    // A declaration gives the order.
+                    && !call.prototyped
                     && call
                         .displayed_arguments()
                         .iter()

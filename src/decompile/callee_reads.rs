@@ -2977,6 +2977,7 @@ impl StoredReads {
         let registers = (1 << argument_registers(convention).len()) - 1;
         // One query's callees, each looked at once.
         let mut known: HashMap<u64, Registers> = HashMap::new();
+        let mut alone: HashMap<u64, Registers> = HashMap::new();
         let mut written = |entry: u64| {
             *known.entry(entry).or_insert_with(|| {
                 let mut budget = MAX_BODIES;
@@ -2996,10 +2997,17 @@ impl StoredReads {
             entry,
             |address| self.body(address, convention),
             |address, register| written(address) & (1 << register) != 0,
+            |address, register| {
+                *alone.entry(address).or_insert_with(|| {
+                    self.left_alone(address, convention, |callee| import(callee).is_some())
+                }) & (1 << register)
+                    != 0
+            },
         );
         ArgumentUses {
             unread: uses.unread & registers,
             used: uses.used & registers,
+            late: uses.late & registers,
             destroyed: destroyed_arguments(written(entry), convention),
             unfollowed: resolve_unfollowed(entry, |address| self.body(address, convention)),
         }
@@ -3173,6 +3181,10 @@ pub struct ArgumentUses {
     /// place where that code jumps through a pointer: a function there that
     /// takes a stack argument of the call takes the register too.
     pub used: u32,
+    /// Code reached from a call reads the register, or has it in place at a
+    /// jump through a pointer, only after calls that are all shown to leave
+    /// it alone.
+    pub late: u32,
     /// A call destroys the register, as a compiler that sees the callee
     /// reckons it (`register_flow::written`): bit N for the Nth integer
     /// argument register, bit `8 + N` for XMM N of the first eight.
@@ -3204,10 +3216,13 @@ pub fn destroyed_arguments(written: Registers, convention: CallConvention) -> u3
 /// reads that are not known, so each bit is a proof. `destroys` says whether
 /// a call of the function at an address is shown to destroy a register
 /// (`register_flow::written`): without that a value is still there after it.
+/// `keeps` says whether a call is shown to leave it alone
+/// (`register_flow::left_alone`).
 pub fn resolve_argument_uses(
     entry: u64,
     mut body: impl FnMut(u64) -> Option<BodyReads>,
     mut destroys: impl FnMut(u64, u8) -> bool,
+    mut keeps: impl FnMut(u64, u8) -> bool,
 ) -> ArgumentUses {
     let mut budget = MAX_BODIES;
     let mut limited = |address: u64| {
@@ -3215,50 +3230,72 @@ pub fn resolve_argument_uses(
         body(address)?.uses
     };
     /// The registers of `wanted` the function at `entry` may use, those it
-    /// reads, and those left in place at a jump through a pointer.
+    /// reads, those left in place at a jump through a pointer, and those
+    /// it reads after calls that keep them.
     fn visit(
         entry: u64,
         wanted: u32,
         chain: &mut Vec<u64>,
         body: &mut dyn FnMut(u64) -> Option<RegisterUses>,
         destroys: &mut dyn FnMut(u64, u8) -> bool,
-    ) -> [u32; 3] {
+        keeps: &mut dyn FnMut(u64, u8) -> bool,
+    ) -> [u32; 4] {
         if chain.len() >= MAX_RESULT_DEPTH {
-            return [wanted, 0, 0];
+            return [wanted, 0, 0, 0];
         }
         let Some(uses) = body(entry) else {
-            return [wanted, 0, 0];
+            return [wanted, 0, 0, 0];
         };
         let mut maybe = uses.used & wanted;
         let mut read = uses.read & wanted;
         let mut left = uses.left & wanted;
-        // What a call that may leave the register alone comes before: never
-        // a proof that the register is read.
-        let mut survives = |way: u128| {
+        let mut kept = 0;
+        // What a call that may leave the register alone comes before: a
+        // proof that the register is read only where the call is shown to
+        // leave it alone.
+        let conditions = |way: u128| {
             uses.late
                 .conditions
                 .iter()
                 .enumerate()
-                .filter(|(number, _)| way & (1 << number) != 0)
-                .all(|(_, &(callee, register))| !destroys(callee, register))
+                .filter(move |(number, _)| way & (1 << number) != 0)
+                .map(|(_, &condition)| condition)
         };
-        let mut passed: Vec<(u64, u32, u32, bool, bool)> = uses
+        // Destination, from, to, a jump, and whether the register is known
+        // to hold the value there: `None` before any call.
+        let mut passed: Vec<(u64, u32, u32, bool, Option<bool>)> = uses
             .passed
             .iter()
-            .map(|&(destination, from, to, jump)| (destination, from, to, jump, false))
+            .map(|&(destination, from, to, jump)| (destination, from, to, jump, None))
             .collect();
         for &(from, what, way) in &uses.late.facts {
-            if from & wanted == 0 || from & maybe != 0 || !survives(way) {
+            if from & wanted == 0
+                || from & maybe != 0 && from & (read | kept) != 0
+                || conditions(way).any(|(callee, register)| destroys(callee, register))
+            {
                 continue;
             }
+            let sure = conditions(way).all(|(callee, register)| keeps(callee, register));
             match what {
-                Late::Used => maybe |= from,
-                Late::Passed(destination, to) => passed.push((destination, from, to, false, true)),
+                Late::Used => {
+                    maybe |= from;
+                    if sure {
+                        kept |= from;
+                    }
+                }
+                Late::Passed(destination, to) => {
+                    passed.push((destination, from, to, false, Some(sure)));
+                }
             }
         }
         chain.push(entry);
         for (destination, from, to, jump, late) in passed {
-            if from & wanted == 0 || from & read != 0 || (late && from & maybe != 0) {
+            if from & wanted == 0
+                || from & read != 0
+                || (late.is_some()
+                    && from & maybe != 0
+                    && (late == Some(false) || from & kept != 0))
+            {
                 continue;
             }
             // Passed to itself in its own place, a register is read there
@@ -3270,30 +3307,36 @@ pub fn resolve_argument_uses(
                 maybe |= from;
                 continue;
             }
-            let [there, reads, leaves] = visit(destination, to, chain, body, destroys);
+            let [there, reads, leaves, lates] =
+                visit(destination, to, chain, body, destroys, keeps);
             if there != 0 {
                 maybe |= from;
             }
-            if reads != 0 && !late {
+            if reads != 0 && late.is_none() {
                 read |= from;
+            }
+            if lates != 0 && late.is_none() || (reads | lates) != 0 && late == Some(true) {
+                kept |= from;
             }
             if leaves != 0 && jump {
                 left |= from;
             }
         }
         chain.pop();
-        [maybe, read, left]
+        [maybe, read, left, kept]
     }
-    let [maybe, read, left] = visit(
+    let [maybe, read, left, kept] = visit(
         entry,
         u32::MAX,
         &mut Vec::new(),
         &mut limited,
         &mut destroys,
+        &mut keeps,
     );
     ArgumentUses {
         unread: !maybe & 0xff,
         used: (read | left) & 0xff,
+        late: kept & 0xff,
         destroyed: 0,
         unfollowed: false,
     }

@@ -107,10 +107,11 @@ fn a_register_the_callee_does_not_use_is_named_and_kept() {
     let gcc = Fixture::new("leftover_gcc.so");
     gcc.check(
         "passes_ignored_twice",
-        &["ignores(rsi, rdi, v1)", "ignores(rdi, rsi, 0x4e)"],
-        // 0x4e is set for the second call, so the callee takes a third
-        // argument, at both calls.
-        &["ignores(rsi, rdi, v1)", "ignores(rdi, rsi, 0x4e)"],
+        // RDX is also the second result register, so nothing proves that
+        // `ignores` leaves it unread, and nothing that it reads it: the
+        // product tested before is doubtful. 0x4e is set for its call.
+        &["ignores(rsi, rdi, /*?*/ v1)", "ignores(rdi, rsi, 0x4e)"],
+        &["ignores(rsi, rdi, /*?*/ v1)", "ignores(rdi, rsi, 0x4e)"],
     );
     gcc.check(
         "forwards",
