@@ -2726,6 +2726,19 @@ impl Pass<'_> {
                         && overlaps(bytes, other.bytes())
                 })
         });
+        // A place of several widths is named at all of them or at none: a
+        // load of a width that stays memory may read a store of another.
+        let partly: Vec<Place> = all
+            .iter()
+            .filter(|known| {
+                known.split
+                    && !named
+                        .iter()
+                        .any(|kept| kept.place == known.place && kept.bits == known.bits)
+            })
+            .map(|known| known.place)
+            .collect();
+        named.retain(|candidate| !candidate.split || !partly.contains(&candidate.place));
         // Every load of a slot whose address is not taken is preceded on
         // every path by a store to it.
         let uninitialised = if exact {

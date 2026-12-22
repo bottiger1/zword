@@ -1286,3 +1286,23 @@ fn a_home_slot_reached_by_an_index_keeps_its_spill() {
     has(&text, "*(uint64_t*)(rsp + 0x10) = rdx;");
     assert!(!text.contains("spills of"), "{text}");
 }
+
+#[test]
+fn a_slot_stored_in_halves_and_read_whole_has_no_name() {
+    // mov [rsp+8], ecx; mov [rsp+0xc], edx; mov rax, [rsp+8]; ret:
+    // `union { uint32_t w[2]; uint64_t u; } g; g.w[0] = a; g.w[1] = b;
+    // return g.u;`. The same below the return address.
+    for (displacement, name) in [(0x08u8, "rsp + 8"), (0xf0, "rsp - 0x10")] {
+        let graph = block(&[
+            &[0x89, 0x4c, 0x24, displacement],
+            &[0x89, 0x54, 0x24, displacement + 4],
+            &[0x48, 0x8b, 0x44, 0x24, displacement],
+            RET,
+        ]);
+        let text = run_with(&graph, profile::current()).decompilation.text();
+        // The load prints as memory, so the store of its low half must.
+        assert!(!text.contains("home_"), "{text}");
+        assert!(!text.contains("local_"), "{text}");
+        has(&text, &format!("*(uint32_t*)({name}) = rcx;"));
+    }
+}
