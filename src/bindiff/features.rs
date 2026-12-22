@@ -1357,13 +1357,18 @@ fn image_base_registers(
         .collect()
 }
 
-/// Whether the code behind `instruction` still has its function's epilogue
-/// before it, with no way in from elsewhere, where `behind` says so of the
-/// code before it. Only `leave` counts as the epilogue: gcc writes it
-/// nowhere else, and only the function's return or a tail call is left
-/// behind an epilogue. In particular no jump to the part gcc moved out of
-/// the function (`f.cold`) is: gcc chooses the parts before it writes the
-/// epilogues and merges no code of them after.
+/// Whether the code behind `instruction` follows its function's epilogue
+/// with no branch or call between, where `behind` says so of the code
+/// before it. Only `leave` counts as the epilogue: gcc writes it nowhere
+/// else, and only the function's return or a tail call is left behind an
+/// epilogue.
+///
+/// So a jump out of the function here does not go to the part gcc moved out
+/// of it (`f.cold`), though the code here may also be entered from
+/// elsewhere, by a path that never had a frame. gcc chooses the parts
+/// before it writes the epilogues. It does merge equal code afterwards,
+/// such as two tail calls, but only code of the same part, so no jump to
+/// the other part comes of that.
 ///
 /// Nothing else that restores the stack or a register is a sign of the
 /// epilogue: a `pop` of a register the ABI keeps may drop a stack argument
