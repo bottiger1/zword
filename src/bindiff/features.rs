@@ -4810,6 +4810,7 @@ fn place_rows(
     // What data more than one pointer away holds past a proven extent proves
     // nothing (see `KeyContext::pointed`), and is not read (`far`).
     let far = std::cell::Cell::new(false);
+    let relro = image.elf_relro_range();
     let mut place =
         |(target, width, view): (u64, u8, u16), pointed: bool, pointees: &mut Vec<u64>| {
             let thread_local = tls_offset(target);
@@ -4838,20 +4839,34 @@ fn place_rows(
             // Text: data points to it, or code takes it and it is not whole
             // (see `whole_texts`). Read-only text is keyed by its text alone,
             // as a string is, whole or not (see `Place::text`).
+            // One to three characters are text as well where they are all
+            // the object holds, or where other text follows them, as in a
+            // pool of strings: a small number reads as such a text too.
             let text = (pointed && view != ENTIRE && thread_local.is_none())
-                .then(|| string_at(image, target))
-                .flatten()
-                .map(|text| {
-                    let whole = text_tail(
-                        image,
-                        &decoder.layout,
-                        next_after(&text_ends, target),
-                        target,
-                        &text,
-                    )
-                    .is_some();
-                    (text_key(&text), whole)
+                .then(|| {
+                    let whole = |text: &str| {
+                        text_tail(
+                            image,
+                            &decoder.layout,
+                            next_after(&text_ends, target),
+                            target,
+                            text,
+                        )
+                        .is_some()
+                    };
+                    if let Some(text) = string_at(image, target) {
+                        return Some((text_key(&text), whole(&text)));
+                    }
+                    let text = short_string_at(image, target).filter(|_| !writable)?;
+                    let length = text.len() as u64 + 1;
+                    if may_hold_address(image, &decoder.layout, relro.as_ref(), target, length) {
+                        return None;
+                    }
+                    let whole = whole(&text);
+                    (whole || string_at(image, target + length).is_some())
+                        .then(|| (text_key(&text), whole))
                 })
+                .flatten()
                 .or_else(|| {
                     (!pointed && width == 0)
                         .then(|| unproven_texts.get(&target).map(|key| (*key, false)))
