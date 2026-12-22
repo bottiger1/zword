@@ -3073,6 +3073,33 @@ fn a_cold_part_an_unconditional_jump_or_a_table_enters_hides_no_change() {
 }
 
 #[test]
+fn zeros_a_linker_puts_behind_a_cold_part_are_no_code_of_it() {
+    // Only cp_main and the new cp_added differ; the part of cp_last is the
+    // last one in the old build alone, with gold's zeros behind it.
+    let scratch = Scratch::new("bindiff-data-cold-pad");
+    let store = scratch.0.join("store");
+    let names = symbols(&fixture("cold_pad_base_n.elf"));
+    for stripped in ["_n", ""] {
+        let old = fixture(&format!("cold_pad_base{stripped}.elf"));
+        let new = fixture(&format!("cold_pad_edit{stripped}.elf"));
+        for (old, new) in [(&old, &new), (&new, &old)] {
+            let base = symbols(&fixture(if old.contains("base") {
+                "cold_pad_base_n.elf"
+            } else {
+                "cold_pad_edit_n.elf"
+            }));
+            let changed = rows(&store, old, new, "changed", &[], &base);
+            for function in ["cp_first", "cp_last", "cp_last.cold"] {
+                assert!(!changed.contains_key(function), "{old}: {changed:?}");
+            }
+            assert!(changed.contains_key("cp_main"), "{old}: {changed:?}");
+        }
+        let identical = rows(&store, &old, &new, "identical", &[], &names);
+        assert!(identical.contains_key("cp_last"), "{old}: {identical:?}");
+    }
+}
+
+#[test]
 fn code_a_function_jumps_to_that_jumps_back_into_it_is_compared_as_its_own() {
     // jb_one and jb_two both jump to the block jb_rare, which jumps back
     // into the middle of jb_one: nothing ties the block to one function as

@@ -815,3 +815,10 @@ for e in base edit; do
   strip --strip-all -o cold_jump_ld_$e.elf cold_jump_ld_${e}_n.elf
   strip --strip-all -o cold_jump_fold_$e.elf cold_jump_fold_${e}_n.elf
 done
+# cold_pad.c: gold fills the gap behind the last cold part with zeros.
+for e in base edit; do
+  def=; [ $e = edit ] && def=-DEDIT
+  gcc $B -Wl,-e,cp_main -ffunction-sections -fuse-ld=gold $def \
+    -o cold_pad_${e}_n.elf cold_pad.c
+  strip --strip-all -o cold_pad_$e.elf cold_pad_${e}_n.elf
+done

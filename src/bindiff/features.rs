@@ -52,6 +52,8 @@ const MAX_REFERENCES: usize = 16_000_000;
 const MAX_CONSTANTS_PER_FUNCTION: usize = 64;
 /// Invalid encodings after which a function's decode stops.
 const MAX_INVALID: u32 = 64;
+/// Bytes behind a function's code read as padding.
+const MAX_PADDING: u64 = 4096;
 const BATCH_FUNCTIONS: usize = 256;
 /// Instructions after an `adrp` within which its page still pairs with a
 /// low-12 offset. Every write the decoder models to the register ends the
@@ -2833,6 +2835,38 @@ pub(crate) enum BuildOutcome {
     Preparing(f64),
 }
 
+/// Where the code of `function` ends: the index's end, or the end its own
+/// unwind row gives where only padding follows that, nops and then zeros.
+/// gold fills the gap behind the last cold part so, and the index counts
+/// the zeros to the function before them where no symbol gives a size,
+/// since they decode as instructions.
+fn code_end(image: &Image, function: &crate::function_index::Function) -> u64 {
+    match image.unwind_facts().ranges.get(&function.address) {
+        Some(&end)
+            if function.address < end
+                && end < function.end
+                && function.end - end <= MAX_PADDING =>
+        {
+            let bytes = mapped_bytes(image, end, function.end);
+            if bytes.len() as u64 != function.end - end {
+                return function.end;
+            }
+            let mut decoder = Decoder::with_ip(64, &bytes, end, DecoderOptions::NONE);
+            while bytes[decoder.position()..].iter().any(|byte| *byte != 0) {
+                if decoder.decode().mnemonic() != Mnemonic::Nop {
+                    return function.end;
+                }
+            }
+            if decoder.can_decode() {
+                end
+            } else {
+                function.end
+            }
+        }
+        _ => function.end,
+    }
+}
+
 #[derive(Default)]
 struct Tables {
     functions: Vec<u8>,
@@ -2960,7 +2994,7 @@ fn build_within(
                     ..Decoded::default()
                 }
             } else {
-                decoder.decode(function.address, function.end)
+                decoder.decode(function.address, code_end(image, &function))
             };
             for (bit, counter) in [
                 (flag::UNREADABLE, &mut coverage.unreadable_functions),
