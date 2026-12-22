@@ -2060,15 +2060,8 @@ pub(crate) struct Tied {
     /// shown under (see [`split_names`]).
     pub split: Vec<(u32, u32)>,
     /// A jump into a function may enter code of the function that jumps:
-    /// an x86-64 ELF image, whose conditional jumps and proven tail calls
-    /// the features mark.
+    /// an x86-64 ELF image, whose proven tail calls the features mark.
     pub branches: bool,
-    /// The symbols name the parts a compiler split off (one is `f.cold`),
-    /// so a function a symbol names that is no part by any of its names is
-    /// none of the function that jumps there. An image stripped of its
-    /// local symbols names no part, and gold drops the name of a part it
-    /// folds into a function.
-    pub names_parts: bool,
 }
 
 /// Where the suffix starts that a compiler gives the name of a part it
@@ -2161,7 +2154,8 @@ pub(crate) struct Side<'a> {
     jumps_back: Vec<Vec<u32>>,
     /// Per function: the other functions a jump of it enters, directly or
     /// through a jump table, where nothing says whether that code is its
-    /// own or a function it ends in a tail call to. A change there leaves what it runs unproven.
+    /// own or a function it ends in a tail call to. A change there leaves
+    /// what it runs unproven.
     may_run: Vec<Vec<u32>>,
     sorted_strict: Vec<Vec<u32>>,
     sorted_loose: Vec<Vec<u32>>,
@@ -2637,7 +2631,9 @@ impl<'a> Side<'a> {
     /// then that of a function of its own. But the name may also be all
     /// that is left on a cold part: of a function a linker folded the part
     /// into (`--icf=all`), or of one without code that lies at the same
-    /// address. The same goes for a function something else enters or
+    /// address. That other parts have their names says nothing: each
+    /// object may have been stripped of its local symbols before the link
+    /// or not. The same goes for a function something else enters or
     /// names as well. So any other function a conditional jump or a jump
     /// table enters is listed as code that may be the jumping function's
     /// own (`may_run`). A switch's table goes to parts of its function, but
@@ -2647,10 +2643,9 @@ impl<'a> Side<'a> {
     /// way where no test decides it (past the last case of a switch), and a
     /// function that keeps no frame tail-calls with the same instruction.
     /// Only where the jump is proven a tail call (`Reference::tail`) is the
-    /// function it enters another one, whose own row shows its change; so
-    /// is one such a jump or a table enters where the symbols would name
-    /// the part (`tied.names_parts`). A linker's stub (a lazy PLT entry
-    /// jumps to the table's start) has no parts.
+    /// function it enters another one, whose own row shows its change. A
+    /// linker's stub (a lazy PLT entry jumps to the table's start) is no
+    /// compiled code and has no parts.
     fn find_parts(&mut self, tied: &Tied, own_unwind: &[bool], symbols: &[bool]) {
         let count = self.len();
         let mut only_branched = vec![false; count];
@@ -2727,8 +2722,6 @@ impl<'a> Side<'a> {
             lands_in.dedup();
             self.lands_in[ordinal] = lands_in;
         }
-        // Another function by its symbol, where a part would have its own.
-        let named = |target: u32| tied.names_parts && symbols[target as usize];
         for ordinal in 0..count {
             let function = &self.features.functions[ordinal];
             let (mut jumps_back, mut may_run) = (Vec::new(), Vec::new());
@@ -2758,13 +2751,10 @@ impl<'a> Side<'a> {
                 .zip(&self.identities[ordinal])
             {
                 if let (RefKind::Jump, Identity::Function(target)) = (reference.kind, *identity) {
-                    run(
-                        target,
-                        reference.conditional || !(reference.tail || named(target)),
-                    );
+                    run(target, !reference.tail);
                 } else if tied.branches {
                     for target in self.table_entries(reference).flatten() {
-                        run(target, !named(target));
+                        run(target, true);
                     }
                 }
             }

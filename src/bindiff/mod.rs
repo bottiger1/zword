@@ -374,13 +374,10 @@ fn tied(session: &Session<'_>, index: &FunctionIndex) -> Result<matcher::Tied> {
                 .iter()
                 .filter_map(|&start| Some(index.at_entry(start)?.ordinal as u32))
                 .collect();
-            let split = matcher::split_names(index);
-            let folded_by_gold = image.has_section(b".note.gnu.gold-version") != Some(false);
             matcher::Tied {
                 chained,
                 branched,
-                names_parts: !split.is_empty() && !folded_by_gold,
-                split,
+                split: matcher::split_names(index),
                 branches: true,
             }
         }

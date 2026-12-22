@@ -2801,8 +2801,9 @@ fn code_only_one_functions_conditional_jump_enters_is_compared_as_its_own() {
     // to a .cold part that returns by itself, with an unwind row that
     // reads as a function's own. The edit changes ce_one's part, so ce_one
     // is neither identical nor the same code. It changes ce_leaf too, a
-    // function ce_tail ends in a tail call to: that jump is not
-    // conditional, so ce_tail stays identical. In a stripped
+    // function ce_tail ends in a tail call to. gcc also enters a cold part
+    // by such a jump (see cold_entry.c) and the image does not say which
+    // it is, so ce_tail is the same code, not identical. In a stripped
     // position-dependent executable no proof ties the part to its
     // function: the part keeps its row, and ce_one, whose conditional jump
     // is all that enters it, may run changed code. With symbols the part's
@@ -2851,10 +2852,10 @@ fn code_only_one_functions_conditional_jump_enters_is_compared_as_its_own() {
                 !listed.contains_key("ce_one"),
                 "{old} {extra:?} {view}: {listed:?}"
             );
-            for same in ["ce_two", "ce_tail"] {
+            for (same, expected) in [("ce_two", "identical"), ("ce_tail", "same_code")] {
                 assert_eq!(
                     listed.contains_key(same),
-                    view == "identical",
+                    view == expected,
                     "{old} {extra:?} {view} {same}: {listed:?}"
                 );
             }
@@ -3030,10 +3031,10 @@ fn a_cold_part_an_unconditional_jump_or_a_table_enters_hides_no_change() {
     // The edit changes the cold parts of cj_base (entered by unconditional
     // jumps) and cj_table (entered by its switch's table alone), so neither
     // is ever identical; with the parts' names they are changed. cj_leaf
-    // changes too. cj_tail and cj_frame tail-call it, one from code with no
-    // branch, one behind its epilogue: they stay identical without names.
-    // cj_maybe does so in the way cj_base enters its part, so without names
-    // it is not proven identical, and not changed. cj_calm has no edit.
+    // changes too. cj_tail, cj_frame and cj_maybe tail-call it by the kind of
+    // jump that enters cj_base's part, so they are not proven identical, and
+    // not changed. That holds with symbols too: a part may have lost its own
+    // name and show another. cj_calm has no edit.
     let scratch = Scratch::new("bindiff-data-cold-jump");
     let store = scratch.0.join("store");
     for (kind, stripped) in [("ld", "_n"), ("ld", ""), ("fold", "_n"), ("fold", "")] {
@@ -3055,21 +3056,66 @@ fn a_cold_part_an_unconditional_jump_or_a_table_enters_hides_no_change() {
             assert!(view.contains_key(owner), "{old} {owner}: {view:?}");
         }
         assert!(changed.contains_key("cj_leaf"), "{old}: {changed:?}");
-        for caller in ["cj_tail", "cj_frame"] {
-            assert!(identical.contains_key(caller), "{old}: {identical:?}");
+        for caller in ["cj_tail", "cj_frame", "cj_maybe"] {
+            assert!(same_code.contains_key(caller), "{old}: {same_code:?}");
         }
         assert!(!changed.contains_key("cj_calm"), "{old}: {changed:?}");
-        let maybe = if (kind, stripped) == ("ld", "_n") {
-            &identical
-        } else {
-            &same_code
-        };
-        assert!(maybe.contains_key("cj_maybe"), "{old}: {maybe:?}");
         for build in [&old, &new] {
             let changed = rows(&store, build, build, "changed", &[], &names);
             assert!(changed.is_empty(), "{build}: {changed:?}");
         }
     }
+}
+
+#[test]
+fn a_jump_into_a_cold_part_that_looks_like_a_tail_call_hides_no_change() {
+    // The edit changes the cold parts of ce2_wait, which jumps there without
+    // a branch or call before, and of ce2_flags, which does so right behind
+    // a pop. With the parts' names both are changed; stripped, nothing says
+    // whose the parts are, and neither is identical. ce2_leaf changes too:
+    // ce2_framed tail-calls it behind a `leave`, which only an epilogue has,
+    // so its own code is all of it and it stays identical.
+    let scratch = Scratch::new("bindiff-data-cold-entry");
+    let store = scratch.0.join("store");
+    let names = symbols(&fixture("cold_entry_base_n.elf"));
+    for (stripped, view) in [("_n", "changed"), ("", "same_code")] {
+        let old = fixture(&format!("cold_entry_base{stripped}.elf"));
+        let new = fixture(&format!("cold_entry_edit{stripped}.elf"));
+        let listed = rows(&store, &old, &new, view, &[], &names);
+        for owner in ["ce2_wait", "ce2_flags"] {
+            assert!(listed.contains_key(owner), "{old} {owner}: {listed:?}");
+        }
+        let changed = rows(&store, &old, &new, "changed", &[], &names);
+        assert!(changed.contains_key("ce2_leaf"), "{old}: {changed:?}");
+        let identical = rows(&store, &old, &new, "identical", &[], &names);
+        assert!(identical.contains_key("ce2_framed"), "{old}: {identical:?}");
+    }
+}
+
+#[test]
+fn a_cold_part_that_shows_another_functions_name_hides_no_change() {
+    // The object cx_switch is in lost its local symbols before the link, so
+    // its cold part, which the edit changes, shows only the name of cx_none,
+    // a function without code at the same address. The other object's part
+    // kept its name, which says nothing about this one.
+    let scratch = Scratch::new("bindiff-data-cold-mixed");
+    let store = scratch.0.join("store");
+    let (old, new) = (
+        fixture("cold_mixed_base.elf"),
+        fixture("cold_mixed_edit.elf"),
+    );
+    let names = symbols(&old);
+    assert!(names.values().any(|name| name == "cx_other.cold"));
+    assert!(!names.values().any(|name| name == "cx_switch.cold"));
+    let same_code = rows(&store, &old, &new, "same_code", &[], &names);
+    assert!(same_code.contains_key("cx_switch"), "{same_code:?}");
+    // With both objects' symbols the part is cx_switch's by name.
+    let (old, new) = (
+        fixture("cold_mixed_base_n.elf"),
+        fixture("cold_mixed_edit_n.elf"),
+    );
+    let changed = rows(&store, &old, &new, "changed", &[], &symbols(&old));
+    assert!(changed.contains_key("cx_switch"), "{changed:?}");
 }
 
 #[test]

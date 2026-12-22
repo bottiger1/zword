@@ -828,3 +828,17 @@ for e in base edit; do
   gcc $B -Wl,-e,jw_main -fno-toplevel-reorder $def -o jump_width_${e}_n.elf jump_width.c
   strip --strip-all -o jump_width_$e.elf jump_width_${e}_n.elf
 done
+# cold_entry.c: jumps into a cold part that look like a tail call.
+# cold_mixed_a.c, cold_mixed_b.c: one object stripped of its local symbols
+# before the link, one not (_n: neither).
+for e in base edit; do
+  def=; [ $e = edit ] && def=-DEDIT
+  gcc $B -Wl,-e,ce2_main $def -o cold_entry_${e}_n.elf cold_entry.c
+  strip --strip-all -o cold_entry_$e.elf cold_entry_${e}_n.elf
+  gcc $B -c $def -o cold_mixed_a.o cold_mixed_a.c
+  gcc $B -c -o cold_mixed_b.o cold_mixed_b.c
+  gcc $B -Wl,-e,cx_main -o cold_mixed_${e}_n.elf cold_mixed_a.o cold_mixed_b.o
+  strip -x cold_mixed_a.o
+  gcc $B -Wl,-e,cx_main -o cold_mixed_$e.elf cold_mixed_a.o cold_mixed_b.o
+  rm cold_mixed_a.o cold_mixed_b.o
+done

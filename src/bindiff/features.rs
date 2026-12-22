@@ -239,8 +239,9 @@ pub(crate) struct Reference {
     pub through: bool,
     /// An x86 conditional jump that leaves the function's extent.
     pub conditional: bool,
-    /// An x86-64 jump that ends the function in a tail call: no compiler
-    /// goes to a part of the function's own there (see [`TailJump`]).
+    /// An x86-64 jump behind the function's epilogue, a tail call: gcc
+    /// goes to no part of the function's own there (see
+    /// [`behind_epilogue`]).
     pub tail: bool,
 }
 
@@ -1354,80 +1355,22 @@ fn image_base_registers(
         .collect()
 }
 
-/// Whether an unconditional jump out of an x86-64 function can only be a
-/// tail call, as far as the code before it says. gcc jumps the same way to
-/// the part it moved out of the function (`f.cold`), but not from here:
+/// Whether the code behind `instruction` still has its function's epilogue
+/// before it, with no way in from elsewhere, where `behind` says so of the
+/// code before it. Only `leave` counts as the epilogue: gcc writes it
+/// nowhere else, and only the function's return or a tail call is left
+/// behind an epilogue. In particular no jump to the part gcc moved out of
+/// the function (`f.cold`) is: gcc chooses the parts before it writes the
+/// epilogues and merges no code of them after.
 ///
-/// - behind the function's epilogue (its frame given back: a register the
-///   ABI keeps popped, `leave`, or the bytes its first `sub rsp` took added
-///   again), where only its return or a tail call is left; or
-/// - at the end of a function that runs straight from its start to the
-///   jump and has no code behind it: a block with one way on, which nothing
-///   else enters, is one block with what follows, and one block lies in one
-///   part. A call ends the proof: the code behind one that does not return
-///   may be a landing pad.
-struct TailJump {
-    straight: bool,
-    restored: bool,
-    /// The bytes the first `sub rsp` takes, before any branch or call.
-    frame: Option<u64>,
-    /// The function's extent is known, so its start is one.
-    known: bool,
-}
-
-impl TailJump {
-    fn new(known: bool) -> Self {
-        Self {
-            straight: known,
-            restored: false,
-            frame: None,
-            known,
-        }
-    }
-
-    /// Goes past `instruction`.
-    fn pass(&mut self, instruction: &Instruction) {
-        if !self.known {
-            return;
-        }
-        if instruction.flow_control() != FlowControl::Next {
-            self.straight = false;
-            self.restored = false;
-            return;
-        }
-        let kept = || {
-            instruction.op0_kind() == OpKind::Register
-                && matches!(
-                    instruction.op0_register(),
-                    Register::RBX
-                        | Register::RBP
-                        | Register::R12
-                        | Register::R13
-                        | Register::R14
-                        | Register::R15
-                )
-        };
-        let of_stack = || {
-            (instruction.op0_kind() == OpKind::Register
-                && instruction.op0_register() == Register::RSP
-                && matches!(
-                    instruction.op1_kind(),
-                    OpKind::Immediate8to64 | OpKind::Immediate32to64
-                ))
-            .then(|| instruction.immediate(1))
-        };
-        match instruction.mnemonic() {
-            Mnemonic::Pop => self.restored = kept(),
-            Mnemonic::Leave => self.restored = true,
-            Mnemonic::Sub if self.straight && self.frame.is_none() => self.frame = of_stack(),
-            Mnemonic::Add => {
-                if let Some(bytes) = of_stack() {
-                    self.restored = self.frame == Some(bytes);
-                }
-            }
-            Mnemonic::Push => self.restored = false,
-            _ => {}
-        }
+/// Nothing else that restores the stack or a register is a sign of the
+/// epilogue: a `pop` of a register the ABI keeps may drop a stack argument
+/// or load a value just pushed, and an `add rsp` may drop arguments.
+fn behind_epilogue(behind: bool, instruction: &Instruction) -> bool {
+    match instruction.mnemonic() {
+        Mnemonic::Leave => true,
+        Mnemonic::Push => false,
+        _ => behind && instruction.flow_control() == FlowControl::Next,
     }
 }
 
@@ -1614,8 +1557,7 @@ fn decode_x86(
     // A local-dynamic sequence: `lea rdi, [module pair]`, the call that
     // returns the module's block, then an access at an offset into it.
     let mut dynamic = Dynamic::None;
-    let mut tail = TailJump::new(bits == 64 && known);
-    let mut straight_end: Option<usize> = None;
+    let mut epilogue = false;
     // The registers that hold the image base at each instruction, on
     // every path that reaches it (see `image_base_registers`).
     let based = layout
@@ -1659,14 +1601,8 @@ fn decode_x86(
         if let Some(frame) = &mut frame {
             frame.see(&instruction);
         }
-        // Code behind a jump at the end of straight code is entered from
-        // elsewhere, so the function does not end there.
-        if let Some(at) = straight_end.take() {
-            let reference: &mut Reference = &mut decoded.references[at];
-            reference.tail = false;
-        }
-        let (straight, restored) = (tail.straight, tail.restored);
-        tail.pass(&instruction);
+        let tail = bits == 64 && epilogue;
+        epilogue = behind_epilogue(epilogue, &instruction);
         let mut strict = Hash::new(b'x');
         let mut loose = Hash::new(b'l');
         // A branch by its operation, whichever distance the assembler gave
@@ -1981,10 +1917,7 @@ fn decode_x86(
                 Some(target) => {
                     decoded.reference(RefKind::Jump, target);
                     if let Some(reference) = decoded.references.last_mut() {
-                        reference.tail = straight || restored;
-                    }
-                    if straight && !restored {
-                        straight_end = Some(decoded.references.len() - 1);
+                        reference.tail = tail;
                     }
                     Flow::Jump(None)
                 }
