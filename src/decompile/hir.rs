@@ -601,7 +601,10 @@ pub struct Arg {
     pub written: bool,
     /// An XMM argument register that an instruction of the function read
     /// after writing it (`xmm_results::Sites::spare`): it holds an argument
-    /// or a temporary of the computation that read it.
+    /// or a temporary of the computation that read it. An integer argument
+    /// register (System V and Microsoft x64) that no path reaches the call
+    /// with a value written and not read since
+    /// (`xmm_results::Sites::read_integers`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub spare: bool,
 }

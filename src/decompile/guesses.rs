@@ -60,6 +60,16 @@
 //!   callee that resembles one of several functions, or that `possibly`
 //!   resembles one (a weaker match, or one with no declared prototype),
 //!   keeps its address name.
+//! - left over argument: a register the callee's own code is proven not to
+//!   use, or one holding the image's base, whose value the function read
+//!   before the call (the `// assumes:` clauses [`UNREAD`] and [`BASES`])
+//!   moves into a comment that names the register and the value,
+//!   `sub_X(a, b /*~ not read by the callee: r8 v5 */)`. The default text
+//!   keeps it: a parameter the callee ignores compiles to the same code.
+//!   So does the last argument of a call through a pointer that the
+//!   function compares with that very pointer, `if (v1 == sub_X) ...;
+//!   (*v1)(o, sub_X)`: GCC tests for a virtual call's likely target that
+//!   way and leaves its address in an argument register.
 //! - stack frame: a function that lets a frame address go keeps its frame
 //!   bytes as memory in the default text; this view declares the frame as
 //!   one structure local whose members are the objects and slots guessed
@@ -94,6 +104,16 @@ pub const ASSUMED_VTABLES: &str = "assumed_vtables";
 /// The `// assumes:` clause those names rest on, before their list.
 const VTABLES_BY_FORM: &str = "tables of the form {offset, typeinfo of a class, code...} are the \
      classes' vtables";
+
+/// The `// assumes:` clause listing the callees whose own code is proven
+/// not to use argument registers their calls list, with values the
+/// function read before: `<UNREAD>: sub_X r9, sub_Y r8 r9`.
+pub const UNREAD: &str = "listed arguments the callee does not use, in registers read before the call (left over, or ignored by the callee)";
+
+/// The `// assumes:` clause listing the base addresses calls list as
+/// arguments that code before them read: `<BASES>: 0x180000000`.
+pub const BASES: &str =
+    "listed arguments that may only be left over from reading a table by its base address";
 
 /// What the answer's `readable` object says about the marks.
 pub const NOTE: &str = "--readable: each /*~*/ marks the likelier of the renderings the code \
@@ -135,6 +155,9 @@ pub enum Candidate {
     /// A virtual call's table pointer, left in an argument register by
     /// the code that finds the target, taken as no argument.
     TablePointer,
+    /// A last argument the callee does not use or a base address, read by
+    /// the function before the call and taken as left over.
+    LeftoverArgument,
     /// No integer arguments for a System V call of floating-point ones
     /// whose integer positions are not known (`(?, /*float*/ x)`).
     NoIntegerArguments,
@@ -152,7 +175,7 @@ pub enum Candidate {
 }
 
 impl Candidate {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::InferredReturn,
         Self::LikelyVoid,
         Self::ByteResult,
@@ -167,6 +190,7 @@ impl Candidate {
         Self::StackFrame,
         Self::LibraryName,
         Self::TablePointer,
+        Self::LeftoverArgument,
         Self::NoIntegerArguments,
         Self::PositionRegister,
         Self::ByteArgument,
@@ -190,6 +214,7 @@ impl Candidate {
             Self::StackFrame => "stack_frame",
             Self::LibraryName => "library_name",
             Self::TablePointer => "table_pointer",
+            Self::LeftoverArgument => "leftover_argument",
             Self::NoIntegerArguments => "no_integer_arguments",
             Self::PositionRegister => "position_register",
             Self::ByteArgument => "byte_argument",
@@ -214,6 +239,7 @@ impl Candidate {
             Self::StackFrame => "stack frame",
             Self::LibraryName => "library name",
             Self::TablePointer => "table pointer",
+            Self::LeftoverArgument => "left over argument",
             Self::NoIntegerArguments => "no integer arguments",
             Self::PositionRegister => "integer register of a position",
             Self::ByteArgument => "byte argument",
@@ -354,6 +380,14 @@ pub fn apply_framed_with(
             }
         }
         guesses.add(Candidate::IntArgument, arguments);
+        guesses.add(
+            Candidate::LeftoverArgument,
+            leftover_arguments(lines, convention),
+        );
+        guesses.add(
+            Candidate::LeftoverArgument,
+            compared_targets(lines, convention),
+        );
         guesses.add(Candidate::LibraryName, library_names(lines));
         guesses.add(Candidate::TablePointer, table_pointers(lines, convention));
         guesses.add(Candidate::ByteArgument, byte_arguments(lines));
@@ -619,6 +653,217 @@ fn library_names(lines: &mut [String]) -> usize {
         named += usize::from(found);
     }
     named
+}
+
+/// Move the last argument of each call `(*T)(..., C)` whose pointer `T` the
+/// function compares with the name `C` (`T == C` or `T != C`) into a
+/// comment. A callback handed the default it was compared with compiles to
+/// the same code, which is why the default text keeps it. Returns the
+/// number of calls changed.
+fn compared_targets(lines: &mut [String], convention: Option<crate::ir::CallConvention>) -> usize {
+    // (T, C) of every such comparison.
+    let mut compared: Vec<(String, String)> = Vec::new();
+    for line in lines.iter().filter(|line| !line.starts_with("//")) {
+        let ranges = code_ranges(line);
+        for operator in [" == ", " != "] {
+            for (at, _) in line.match_indices(operator) {
+                if !in_code(&ranges, at) {
+                    continue;
+                }
+                let start = line[..at]
+                    .bytes()
+                    .rposition(|byte| !ident_byte(byte))
+                    .map_or(0, |at| at + 1);
+                let after = &line[at + operator.len()..];
+                let end = after
+                    .bytes()
+                    .position(|byte| !ident_byte(byte))
+                    .unwrap_or(after.len());
+                let (pointer, constant) = (&line[start..at], &after[..end]);
+                let name = |text: &str| !text.is_empty() && !text.as_bytes()[0].is_ascii_digit();
+                // Both whole operands: `*v1 == x` and `v1 == x[2]` are not.
+                let whole = line[..start].ends_with(['(', ' '])
+                    && matches!(after.as_bytes().get(end), None | Some(b')' | b' ' | b';'));
+                if name(pointer) && name(constant) && whole {
+                    compared.push((pointer.to_owned(), constant.to_owned()));
+                }
+            }
+        }
+    }
+    if compared.is_empty() {
+        return 0;
+    }
+    let Some(registers) = convention
+        .or_else(|| header_convention(&lines.join("\n")))
+        .map(argument_registers)
+    else {
+        return 0;
+    };
+    let mut changed = 0;
+    for line in lines.iter_mut().filter(|line| !line.starts_with("//")) {
+        for (pointer, constant) in &compared {
+            let callee = format!("(*{pointer})(");
+            let Some(at) = line.find(&callee) else {
+                continue;
+            };
+            let open = at + callee.len() - 1;
+            let ranges = code_ranges(line);
+            if !in_code(&ranges, open) {
+                continue;
+            }
+            let Some(close) = closing(line, open, &ranges) else {
+                continue;
+            };
+            let shown = arguments(line, open, close, &ranges);
+            let kept = shown.len() - 1;
+            let last = without_notes(shown[kept]);
+            let Some(register) = registers
+                .get(kept)
+                .filter(|_| kept > 0 && last.trim() == constant && !xmm_passed(shown[kept]))
+            else {
+                continue;
+            };
+            let text = format!(
+                "{}({} /*~ left over: {register} {constant} */{}",
+                &line[..open],
+                shown[..kept].join(", "),
+                &line[close..]
+            );
+            *line = text;
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// Move the last arguments the header's [`UNREAD`] and [`BASES`] clauses
+/// name into a comment at each call that lists them (see the module's
+/// documentation). An argument that is itself a call stays, and so does
+/// everything before it. Returns the number of calls changed.
+fn leftover_arguments(
+    lines: &mut [String],
+    convention: Option<crate::ir::CallConvention>,
+) -> usize {
+    let Some(header) = lines
+        .iter()
+        .find_map(|line| line.strip_prefix("// assumes: "))
+        .map(|header| header.trim_end_matches('.').to_owned())
+    else {
+        return 0;
+    };
+    let list = |clause: &str| {
+        header
+            .split("; ")
+            .find_map(|part| {
+                part.split_once(clause)
+                    .and_then(|(_, list)| list.strip_prefix(": "))
+            })
+            .unwrap_or("")
+            .to_owned()
+    };
+    let (unread, bases) = (list(UNREAD), list(BASES));
+    if unread.is_empty() && bases.is_empty() {
+        return 0;
+    }
+    let Some(registers) = convention
+        .or_else(|| header_convention(&lines.join("\n")))
+        .map(argument_registers)
+    else {
+        return 0;
+    };
+    let unread: Vec<(&str, Vec<&str>)> = unread
+        .split(", ")
+        .filter_map(|entry| {
+            let mut words = entry.split(' ');
+            Some((words.next()?, words.collect()))
+        })
+        .collect();
+    let bases: Vec<&str> = bases.split(", ").filter(|base| !base.is_empty()).collect();
+    let mut changed = 0;
+    for line in lines.iter_mut().filter(|line| !line.starts_with("//")) {
+        if !unread
+            .iter()
+            .map(|(callee, _)| callee)
+            .chain(&bases)
+            .any(|word| line.contains(word))
+        {
+            continue;
+        }
+        // From the last bracket back: what a change moves lies after it.
+        for open in (1..line.len()).rev() {
+            if line.as_bytes()[open] != b'(' {
+                continue;
+            }
+            let ranges = code_ranges(line);
+            let before = line.as_bytes()[open - 1];
+            if !in_code(&ranges, open)
+                || !(before == b')' || (ident_byte(before) && !keyword_before(line, open)))
+            {
+                continue;
+            }
+            let Some(close) = closing(line, open, &ranges) else {
+                continue;
+            };
+            let start = line[..open]
+                .bytes()
+                .rposition(|byte| !ident_byte(byte) && byte != b':')
+                .map_or(0, |at| at + 1);
+            let named = unread
+                .iter()
+                .find(|(callee, _)| *callee == &line[start..open])
+                .map(|(_, registers)| registers);
+            let shown = arguments(line, open, close, &ranges);
+            let last = |wanted: &dyn Fn(&str, &str) -> bool| {
+                shown
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .take_while(|&(index, argument)| {
+                        let value = without_notes(argument);
+                        let value = value.trim();
+                        registers
+                            .get(index)
+                            .is_some_and(|register| wanted(register, value))
+                            && !xmm_passed(argument)
+                            && !value.is_empty()
+                            && value != "?"
+                            && commentable(value)
+                    })
+                    .count()
+            };
+            let unread =
+                last(&|register, _| named.is_some_and(|registers| registers.contains(&register)));
+            let base = last(&|_, value| bases.contains(&value));
+            let (count, reason) = if unread >= base {
+                (unread, "not read by the callee")
+            } else {
+                (base, "left over")
+            };
+            if count == 0 {
+                continue;
+            }
+            let kept = shown.len() - count;
+            let moved: Vec<String> = shown
+                .iter()
+                .enumerate()
+                .skip(kept)
+                .map(|(index, argument)| {
+                    format!("{} {}", registers[index], without_notes(argument).trim())
+                })
+                .collect();
+            let list = shown[..kept].join(", ");
+            let space = if list.is_empty() { "" } else { " " };
+            let text = format!(
+                "{}({list}{space}/*~ {reason}: {} */{}",
+                &line[..open],
+                moved.join(", "),
+                &line[close..]
+            );
+            *line = text;
+            changed += 1;
+        }
+    }
+    changed
 }
 
 /// The tables the function loads from an object, `uint64_t *T =
