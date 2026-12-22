@@ -11855,6 +11855,132 @@ mod tests {
         }
     }
 
+    /// An element is `p[k]` only where the declared pointer's element is
+    /// of the kind the text reads or writes: C converts a float stored
+    /// through an `int *`, and an integer read through a `float *` is the
+    /// value, not the bits. Between integers of the same size the sign
+    /// matters only to `/`, `>>`, `<` and conversions.
+    #[test]
+    fn an_element_of_another_kind_keeps_its_own_pointer() {
+        let prototypes: &[(&str, &str)] = &[
+            ("0x2600", "void put(int *p, unsigned long long k)"),
+            ("0x2700", "int bits(float *p, unsigned long long k)"),
+            ("0x2800", "int half(double *p, unsigned long long k)"),
+            ("0x2900", "void flag(bool *p, unsigned long long k)"),
+            ("0x2a00", "int third(short *p, unsigned long long k)"),
+        ];
+        let run = |entry: u64, texts: &[&str]| {
+            flagged_texts(Abi::WIN64, prototypes, &[], entry, &[], texts, None)
+        };
+        let shown = run(
+            0x2600,
+            &[
+                "void sub_2600(float *rcx, uint64_t rdx) {",
+                "    rcx[rdx] = 1.5f;",
+                "    rcx[rdx + 1] = rcx[rdx] * 2.0f;",
+                "    g_180001000 = &rcx[rdx];",
+                "}",
+            ],
+        );
+        assert_eq!(
+            shown,
+            [
+                "void put(int *p, unsigned long long k) {",
+                "    ((float *)p)[k] = 1.5f;",
+                "    ((float *)p)[k + 1] = ((float *)p)[k] * 2.0f;",
+                "    g_180001000 = &p[k];",
+                "}",
+            ],
+            "{shown:#?}"
+        );
+        let shown = run(
+            0x2600,
+            &[
+                "void sub_2600(uint32_t *rcx, uint64_t rdx) {",
+                "    rcx[rdx] = rcx[rdx + 1] / 7;",
+                "    rcx[rdx] = rcx[rdx + 1] + 7;",
+                "    rcx[rdx + 2] >>= 3;",
+                "    if (rcx[rdx] < 9) return;",
+                "}",
+            ],
+        );
+        assert_eq!(
+            shown,
+            [
+                "void put(int *p, unsigned long long k) {",
+                "    p[k] = (uint32_t)p[k + 1] / 7;",
+                "    p[k] = (uint32_t)p[k + 1] + 7;",
+                "    ((uint32_t *)p)[k + 2] >>= 3;",
+                "    if ((uint32_t)p[k] < 9) return;",
+                "}",
+            ],
+            "{shown:#?}"
+        );
+        let shown = run(
+            0x2700,
+            &[
+                "uint32_t sub_2700(uint32_t *rcx, uint64_t rdx) {",
+                "    return rcx[rdx] >> 23 & 0xff;",
+                "}",
+            ],
+        );
+        assert_eq!(
+            shown[1], "    return ((uint32_t *)p)[k] >> 23 & 0xff;",
+            "{shown:#?}"
+        );
+        let shown = run(
+            0x2800,
+            &[
+                "uint64_t sub_2800(uint64_t *rcx, uint64_t rdx) {",
+                "    return rcx[rdx] & 0x7fffffffffffffff;",
+                "}",
+            ],
+        );
+        assert_eq!(
+            shown[1], "    return ((uint64_t *)p)[k] & 0x7fffffffffffffff;",
+            "{shown:#?}"
+        );
+        let shown = run(
+            0x2900,
+            &[
+                "void sub_2900(uint8_t *rcx, uint64_t rdx) {",
+                "    rcx[rdx] = 1;",
+                "    rcx[rdx + 1] = rdx;",
+                "}",
+            ],
+        );
+        assert_eq!(
+            shown[1..3],
+            ["    p[k] = 1;", "    ((uint8_t *)p)[k + 1] = k;",],
+            "{shown:#?}"
+        );
+        // A star after a conversion reads through the pointer too.
+        let shown = run(
+            0x2a00,
+            &[
+                "uint32_t sub_2a00(uint16_t *rcx, uint64_t rdx) {",
+                "    return (uint32_t)*rcx * 0xaaab >> 0x11;",
+                "}",
+            ],
+        );
+        assert_eq!(
+            shown[1], "    return (uint32_t)*(uint16_t *)p * 0xaaab >> 0x11;",
+            "{shown:#?}"
+        );
+        let shown = run(
+            0x2a00,
+            &[
+                "uint32_t sub_2a00(uint16_t *rcx, uint64_t rdx) {",
+                "    g_180001000 = (float)(int32_t)(uint32_t)*rcx;",
+                "}",
+            ],
+        );
+        assert_eq!(
+            shown[1], "    g_180001000 = (float)(int32_t)(uint32_t)*(uint16_t *)p;",
+            "{shown:#?}"
+        );
+    }
+
     /// A call whose callee's prototype has fewer parameters than the code
     /// sets shows only the parameters' arguments, where the others are
     /// computed without a load, a call or an assignment (the statement
