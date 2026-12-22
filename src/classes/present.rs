@@ -16,6 +16,9 @@
 //!   such a name in place of the callee too, marked as a guess. A call to a
 //!   slot function that the tables do not name (`sub_...`) shows
 //!   `Class::slot_N`. Lines are never added or removed.
+//! - `decompile`: the address of a vtable whose RTTI names its class prints
+//!   as `&Class::vftable` instead of `&g_<address>` ([`vtable_name`]);
+//!   `classes.vtables` lists the tables named.
 //! - `decompile`, with or without classes: the declaration shows the
 //!   parameter types the function's own Itanium symbol spells when their
 //!   count is the decompiler's and each takes one integer location, and a
@@ -35,6 +38,7 @@
 //! classes, or on a page without indirect calls, is returned unchanged,
 //! byte for byte.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -2080,6 +2084,11 @@ fn decompile(session: &Session<'_>, answer: &Value, readable: bool) -> Option<Ad
         }
         value["fields"] = fields;
     }
+    if let Some((rows, named)) = vtable_names(session, &lines, &mut texts, &mut changed) {
+        let value = value.get_or_insert_with(|| json!({"applied": true, "substitutions": 0}));
+        value["substitutions"] = json!(value["substitutions"].as_u64().unwrap_or(0) + named as u64);
+        value["vtables"] = json!(rows);
+    }
     if virtual_guesses > 0
         && let Some(value) = value.as_mut()
     {
@@ -2667,6 +2676,205 @@ fn virtual_layer(
     Some(value)
 }
 
+/// Name the vtables whose address the returned lines print as an unnamed
+/// data object (`&g_1801caee0`), in `texts`: `&Dog::vftable`. Only a table
+/// the image's RTTI gives a class is named ([`vtable_name`]). Returns a row
+/// for each table named, and how many places print one.
+fn vtable_names(
+    session: &Session<'_>,
+    lines: &[crate::decompile::SourceLine],
+    texts: &mut [String],
+    changed: &mut BTreeSet<usize>,
+) -> Option<(Vec<Value>, usize)> {
+    let mut places: Vec<(usize, u64, String)> = Vec::new();
+    for (position, (line, text)) in lines.iter().zip(texts.iter()).enumerate() {
+        for token in &line.tokens {
+            let Some(EntityRef::Address { address }) = token.entity else {
+                continue;
+            };
+            let printed = format!("&g_{address:x}");
+            if text.contains(&printed)
+                && !places
+                    .iter()
+                    .any(|place| (place.0, place.1) == (position, address))
+            {
+                places.push((position, address, printed));
+            }
+        }
+    }
+    if places.is_empty() {
+        return None;
+    }
+    let model = super::tools::prepared(session, false).ok()?.ok()?.1;
+    let mut names: BTreeMap<u64, Option<String>> = BTreeMap::new();
+    let mut named = 0usize;
+    for (position, address, printed) in places {
+        let Some(name) = names
+            .entry(address)
+            .or_insert_with(|| vtable_name(&model, address))
+        else {
+            continue;
+        };
+        let text = &mut texts[position];
+        let mut out = String::with_capacity(text.len() + name.len());
+        let mut rest = text.as_str();
+        let mut replaced = 0usize;
+        while let Some(at) = rest.find(&printed) {
+            let (before, after) = (&rest[..at], &rest[at + printed.len()..]);
+            out.push_str(before);
+            // The address of the whole name, not of a longer one and not
+            // the end of `&&g_...`.
+            if before.ends_with('&')
+                || after.starts_with(|next: char| next.is_ascii_alphanumeric() || next == '_')
+            {
+                out.push_str(&printed);
+            } else {
+                out.push('&');
+                out.push_str(name);
+                replaced += 1;
+            }
+            rest = after;
+        }
+        out.push_str(rest);
+        if replaced > 0 {
+            *text = out;
+            named += replaced;
+            changed.insert(position);
+        }
+    }
+    if named == 0 {
+        return None;
+    }
+    let rows = names
+        .into_iter()
+        .filter_map(|(address, name)| {
+            let table = &model.vtables[*model.by_address.get(&address)?];
+            Some(json!({
+                "address": hex(address),
+                "name": name?,
+                "class": shown_class(&model.classes[table.class?])?,
+                "subobject_offset": table.offset,
+                "source": table.source,
+            }))
+        })
+        .take(MAX_ROWS)
+        .collect();
+    Some((rows, named))
+}
+
+/// The name of the vtable whose first slot is at `address`, when the RTTI
+/// before it says which class it belongs to: `Dog::vftable` for the table
+/// at the start of a `Dog`, `Dog::vftable_at_0x10` for the one of the
+/// subobject at offset 0x10. The address is added (`Dog::vftable_180003210`)
+/// where that would not tell two tables apart:
+///
+/// - another table of the image has the same class name and offset (two
+///   translation units may each have an `(anonymous namespace)::Dog`);
+/// - an Itanium class has a virtual base and no `_ZTV` symbol covers the
+///   table: it may be a construction vtable, the one a base's constructor
+///   gives an object of a derived class.
+fn vtable_name(model: &ClassModel, address: u64) -> Option<String> {
+    let table = &model.vtables[*model.by_address.get(&address)?];
+    let class = &model.classes[table.class?];
+    if table.source.inferred() || table.offset < 0 {
+        return None;
+    }
+    let shown = shown_class(class)?;
+    let mut name = format!("{shown}::vftable");
+    if table.offset != 0 {
+        name.push_str(&format!("_at_{:#x}", table.offset));
+    }
+    let shared = model.vtables.iter().any(|other| {
+        other.address != address
+            && other.offset == table.offset
+            && other
+                .class
+                .and_then(|other| shown_class(&model.classes[other]))
+                .is_some_and(|other| other == shown)
+    });
+    let construction = model.abi == super::Abi::Itanium
+        && !model.symbol_vtables.contains(&address)
+        && may_have_virtual_base(model, table.class?);
+    // A model that stopped at a bound may lack the other table.
+    if shared || construction || model.vtables.len() >= super::MAX_VTABLES {
+        name.push_str(&format!("_{address:x}"));
+    }
+    Some(name)
+}
+
+/// The name of a class to print: as its RTTI spells it, or for an MSVC
+/// class defined in a function ([`local_class`]).
+fn shown_class(class: &super::Class) -> Option<Cow<'_, str>> {
+    if class.demangled {
+        return Some(Cow::Borrowed(&class.name));
+    }
+    local_class(class.raw_name.as_deref()?).map(Cow::Owned)
+}
+
+/// The name of a class an MSVC type descriptor places in a block of a
+/// function: `.?AUSink@?1??read@File@@QEAAHXZ@` is
+/// `` `File::read'::`2'::Sink ``, spelled as undname does without the
+/// function's type. Overloads therefore read alike; [`vtable_name`] tells
+/// their tables apart. Only a function whose name and scopes are plain
+/// identifiers is read: a digit there refers back to an earlier name.
+fn local_class(raw: &str) -> Option<String> {
+    let identifier = |part: &str| {
+        part.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_')
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$'))
+    };
+    let rest = raw.strip_prefix(".?A")?;
+    let rest = rest.strip_prefix(['U', 'V', 'T'])?;
+    let (class, rest) = rest.split_once("@?")?;
+    // The number of the block: a digit is one less, else base 16 in the
+    // letters A to P up to an `@`.
+    let first = rest.chars().next()?;
+    let (block, rest) = if let Some(digit) = first.to_digit(10) {
+        (u64::from(digit) + 1, &rest[1..])
+    } else {
+        let (digits, rest) = rest.split_once('@')?;
+        if digits.is_empty() || digits.len() > 8 {
+            return None;
+        }
+        let mut number = 0;
+        for digit in digits.bytes() {
+            number = number * 16 + u64::from(digit.checked_sub(b'A').filter(|&d| d < 16)?);
+        }
+        (number, rest)
+    };
+    let (function, _) = rest.strip_prefix("??")?.split_once("@@")?;
+    let mut scopes: Vec<&str> = function.split('@').collect();
+    if !identifier(class) || !scopes.iter().all(|scope| identifier(scope)) || !raw.ends_with('@') {
+        return None;
+    }
+    scopes.reverse();
+    Some(format!("`{}'::`{block}'::{class}", scopes.join("::")))
+}
+
+/// Whether a class has a virtual base, itself or through a base, or its
+/// bases are not all known.
+fn may_have_virtual_base(model: &ClassModel, class: usize) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut work = vec![class];
+    while let Some(next) = work.pop() {
+        if !seen.insert(next) {
+            continue;
+        }
+        let class = &model.classes[next];
+        if class.bases_partial || class.kind.is_none() {
+            return true;
+        }
+        for base in &class.bases {
+            let Some(known) = base.class.filter(|_| !base.virtual_base) else {
+                return true;
+            };
+            work.push(known);
+        }
+    }
+    false
+}
+
 fn subject_address(answer: &Value) -> Option<u64> {
     parse_hex(&answer["subject"]["function"]["address"])
 }
@@ -3033,6 +3241,35 @@ mod tests {
             *counts.entry(outcome).or_default() += 1;
         }
         println!("{counts:#?}");
+    }
+
+    /// Spellings of undname (`?1?` is block 2, `?CI@?` block 40), without
+    /// the function's type.
+    #[test]
+    fn classes_of_a_function_are_named_by_it() {
+        let named = super::local_class;
+        assert_eq!(
+            named(".?AUSink@?1??read@File@@QEAAHXZ@").as_deref(),
+            Some("`File::read'::`2'::Sink")
+        );
+        assert_eq!(
+            named(".?AVSink@?CI@??run@@YAXH@Z@").as_deref(),
+            Some("`run'::`40'::Sink")
+        );
+        for refused in [
+            // A back reference, a constructor, a template, an anonymous
+            // namespace, an enum, and names cut short.
+            ".?AUSink@?1??read@File@1@QEAAHXZ@",
+            ".?AUSink@?1???0File@@QEAA@XZ@",
+            ".?AUSink@?1???$read@H@File@@QEAAHXZ@",
+            ".?AUSink@?1??read@?A0x12345678@@YAHXZ@",
+            ".?AW4Sink@?1??read@File@@QEAAHXZ@",
+            ".?AUSink@?1??read@File",
+            ".?AUSink@?",
+            ".?AUSink@@",
+        ] {
+            assert_eq!(named(refused), None, "{refused}");
+        }
     }
 
     #[test]
