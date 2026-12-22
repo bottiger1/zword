@@ -62,6 +62,7 @@ pub mod home_space;
 pub mod inferred_types;
 pub(crate) mod insert_demand;
 mod joined_tests;
+mod left_over;
 pub mod library_types;
 pub mod limits;
 pub mod listing;
@@ -128,6 +129,9 @@ mod tail_inversion;
 pub mod tailcall;
 pub mod tokens;
 pub(crate) mod try_regions;
+mod unread_text;
+#[cfg(test)]
+mod unread_text_tests;
 mod vector_lanes;
 mod wide_stores;
 pub mod x86_atomic;

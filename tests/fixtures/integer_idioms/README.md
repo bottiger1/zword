@@ -25,3 +25,4 @@ the compilers turn into other arithmetic. Neither file is ever run.
 | `low_bits` | 0x1140 | 0x180001040 | a mask that is no remainder |
 | `half_down` | 0x1150 | 0x180001020 | a shift that is no division |
 | `two_values` | 0x1160 | 0x180001130 | a sum that is no multiple |
+| `wide_times12` | 0x1170 | 0x180001180 | a 64-bit `lea` pair over a value one path sets to 0x80000000 |

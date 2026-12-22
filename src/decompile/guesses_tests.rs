@@ -372,17 +372,54 @@ fn an_inferred_void_return_comments_out_its_value_without_the_notes() {
 }
 
 #[test]
-fn an_inferred_void_return_of_a_call_is_not_guessed() {
+fn an_inferred_void_return_of_a_call_becomes_a_statement() {
     // C returns no call's value from a `void` function, and the call must
-    // stay: the text keeps the register's type and its marks.
-    let text = "// return type: inferred void (no caller reads RAX, RDX or XMM0)\n\
-                /*?*/ uint64_t f() {\n\
-                \x20   if (g_1 != 0) return /*?*/ 0;\n\
-                \x20   return /*?*/ sub_7000(3);\n\
-                }";
-    let (shown, guesses) = readable(text);
-    assert_eq!(shown, text);
-    assert_eq!(guesses.total(), 0);
+    // stay.
+    let (shown, guesses) = readable(
+        "// return type: inferred void (no caller reads RAX, RDX or XMM0)\n\
+         /*?*/ uint64_t f() {\n\
+         \x20   if (g_1 != 0) return /*?*/ 0;\n\
+         \x20   return /*?*/ sub_7000(3);\n\
+         }",
+    );
+    assert_eq!(
+        shown,
+        "// return type: inferred void (no caller reads RAX, RDX or XMM0)\n\
+         // guesses: 1 marked /*~*/ (inferred return type 1)\n\
+         void /*~*/ f() {\n\
+         \x20   if (g_1 != 0) return /*~ 0 */;\n\
+         \x20   sub_7000(3);\n\
+         }"
+    );
+    assert_eq!(guesses.count(Candidate::InferredReturn), 1);
+}
+
+#[test]
+fn a_return_register_left_over_from_other_work_is_likely_void() {
+    let text = |line: &str| {
+        format!(
+            "// return type: unknown ({line})\n\
+             /*?*/ uint64_t f(uint64_t rcx) {{\n\
+             \x20   uint64_t v1 = sub_7000(3);\n\
+             \x20   *(uint32_t*)rcx = 1;\n\
+             \x20   return /*?*/ v1;\n\
+             }}"
+        )
+    };
+    let (shown, guesses) = readable(&text("RAX, or void; RAX looks left over from other work"));
+    assert!(
+        shown.ends_with(
+            "void /*~*/ f(uint64_t rcx) {\n\
+             \x20   sub_7000(3);\n\
+             \x20   *(uint32_t*)rcx = 1;\n\
+             }"
+        ),
+        "{shown}"
+    );
+    assert_eq!(guesses.count(Candidate::LikelyVoid), 1);
+    // Without that evidence nothing is guessed.
+    let plain = text("RAX, or void");
+    assert_eq!(readable(&plain).0, plain);
 }
 
 #[test]
@@ -464,12 +501,47 @@ fn a_function_writing_only_the_result_s_low_byte_returns_a_byte() {
          uint8_t /*~*/ f(uint64_t *rcx) {\n\
          \x20   uint64_t v1 = sub_2000(rcx);\n\
          \x20   if ((uint8_t)v1 == 0) return (uint8_t)v1;\n\
-         \x20   if (rcx[1] != 0) return 1 /*~ upper bits v1 */;\n\
+         \x20   if (rcx[1] != 0) return 1;\n\
          \x20   if (rcx[2] != 0) return 0;\n\
-         \x20   return (rcx[4] != 0) /*~ upper bits (uint64_t)rcx[3] */;\n\
+         \x20   return (rcx[4] != 0);\n\
          }"
     );
     assert_eq!(guesses.count(Candidate::ByteResult), 1);
+}
+
+#[test]
+fn a_byte_result_hands_on_calls_and_values_only_written_as_bytes() {
+    // Callers read RAX (`uint64_t /*~*/`), which says nothing of the width;
+    // `this /*~*/` is another guess's mark. `v2` is written through AL.
+    let (shown, _) = readable(
+        "uint64_t /*~*/ f(struct C *this /*~*/) {\n\
+         \x20   uint64_t v2;\n\
+         \x20   uint64_t v1 = sub_2000(this);\n\
+         \x20   g_1 = v1;\n\
+         \x20   if (this->field_8 == 0) return ((*v1)(this));\n\
+         \x20   if (v1 != 0) {\n\
+         \x20       v2 = (v1 & 0xffffffffffffff00) | 1;\n\
+         \x20   } else {\n\
+         \x20       v2 = (v1 & 0xffffffffffffff00) | 0;\n\
+         \x20   }\n\
+         \x20   return v2;\n\
+         }",
+    );
+    assert_eq!(
+        shown.lines().skip(1).collect::<Vec<_>>().join("\n"),
+        "uint8_t /*~*/ f(struct C *this /*~*/) {\n\
+         \x20   uint64_t v2;\n\
+         \x20   uint64_t v1 = sub_2000(this);\n\
+         \x20   g_1 = v1;\n\
+         \x20   if (this->field_8 == 0) return ((*v1)(this));\n\
+         \x20   if (v1 != 0) {\n\
+         \x20       v2 = 1;\n\
+         \x20   } else {\n\
+         \x20       v2 = 0;\n\
+         \x20   }\n\
+         \x20   return (uint8_t)v2;\n\
+         }"
+    );
 }
 
 #[test]
@@ -481,8 +553,6 @@ fn returns_of_more_than_a_byte_are_no_byte_result() {
         "uint64_t f() {\n    if (g()) return 0x100;\n    return (v1 & 0xffffffffffffff00) | 1;\n}",
         // A value the code never reads as a byte.
         "uint64_t f() {\n    if (g()) return v2;\n    return (v1 & 0xffffffffffffff00) | 1;\n}",
-        // A tail call.
-        "uint64_t f() {\n    if (g()) return h(); /* tail call */\n    return (v1 & 0xffffffffffffff00) | 1;\n}",
         // A path returning nothing (likely void instead).
         "uint32_t f() {\n    if (g()) return;\n    return (v1 & 0xffffffffffffff00) | 1;\n}",
         // Upper bits that cannot move into a comment.

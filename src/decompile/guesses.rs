@@ -17,22 +17,25 @@
 //!   decide (`// return type: inferred T (...)`, `return_type`) and whose
 //!   declaration claims none (`/*?*/`) is declared `T /*~*/` (`void`,
 //!   `uint64_t` or `double`); its returns drop the `/*?*/`, and under
-//!   `void` a value without a call moves into a comment, `return /*~ v1
-//!   */;`. Such a type rests on the callers alone: it is no signature to
+//!   `void` give nothing (`unread_text::drop_results`: a call stays as a
+//!   statement, another value as a comment, `return /*~ v1 */;`). Such a type rests on the callers alone: it is no signature to
 //!   hook or detour the function with.
 //! - likely void: a function declared `uint64_t` that returns on some path
 //!   with no value (`return;`: the return register holds its entry value
 //!   or an unknown one there) and returns no constant on any other is
 //!   declared `void /*~*/`. Its other returns keep their calls; a value
-//!   without a call moves into a comment, `return /*~ v1 */;`.
-//! - byte result: a function declared `uint64_t` whose every return writes
+//!   without a call moves into a comment, `return /*~ v1 */;`. The same
+//!   where the evidence of an unknown type says RAX looks left over
+//!   (`left_over`), its returns then giving nothing.
+//! - byte result: a function declared `uint64_t` of which a return writes
 //!   only RAX's low byte over what the register held,
 //!   `return (v1 & 0xffffffffffffff00) | 1;` (`mov al, 1`, `setcc al`: a
 //!   `bool` or `char` result, whose upper bits the conventions leave
-//!   undefined), or returns a constant below 0x100, or a value the function
-//!   also reads as its low byte, is declared `uint8_t /*~*/`. Each such
-//!   return gives the byte, `return 1 /*~ upper bits v1 */;`, and a value
-//!   read as a byte its low byte, `return (uint8_t)v1;`.
+//!   undefined), and every other one does, or returns a constant below
+//!   0x100, a call's result or a value the function holds or reads as a
+//!   byte, is declared `uint8_t /*~*/`. Each such return gives the byte,
+//!   `return 1;`, and a value read as a byte its low byte,
+//!   `return (uint8_t)v1;`.
 //! - compare without NaNs: `islessgreater(a, b)` (an equality compare
 //!   that does not test for unordered operands, as fast floating-point
 //!   code compiles `!=`) prints `a != b /*~*/`, and `!islessgreater(a, b)`
@@ -366,6 +369,7 @@ pub fn apply_framed_with(
         guesses.add(Candidate::TablePointer, table_pointers(lines, convention));
         guesses.add(Candidate::ByteArgument, byte_arguments(lines));
         guesses.add(Candidate::FloatResult, float_results(lines));
+        super::unread_text::drop_unread_values(lines);
         guesses.add(Candidate::NoIntegerArguments, no_integer_arguments(lines));
         guesses.add(
             Candidate::PositionRegister,
@@ -1141,13 +1145,13 @@ fn keyword_before(line: &str, at: usize) -> bool {
 }
 
 /// The mark of a declaration that claims no return type (`return_type`).
-const UNCLAIMED: &str = "/*?*/ ";
+pub(super) const UNCLAIMED: &str = "/*?*/ ";
 
 /// The line of the function's declaration: the first line that starts a
 /// definition (`T name(...) {`) at the left margin, perhaps claiming no
 /// return type ([`UNCLAIMED`]) and noting the bits of a floating-point
 /// result (`/*double*/ uint64_t`).
-fn declaration(lines: &[String]) -> Option<usize> {
+pub(super) fn declaration(lines: &[String]) -> Option<usize> {
     lines.iter().position(|line| {
         let line = line.strip_prefix(UNCLAIMED).unwrap_or(line);
         let line = ["/*double*/ ", "/*float*/ "]
@@ -1215,12 +1219,12 @@ pub(super) fn in_code(ranges: &[Range<usize>], at: usize) -> bool {
     ranges.iter().any(|range| range.contains(&at))
 }
 
-fn ident_byte(byte: u8) -> bool {
+pub(super) fn ident_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
 /// The places where the identifier `name` starts in the code of `line`.
-fn identifier_places(line: &str, name: &str, ranges: &[Range<usize>]) -> Vec<usize> {
+pub(super) fn identifier_places(line: &str, name: &str, ranges: &[Range<usize>]) -> Vec<usize> {
     line.match_indices(name)
         .map(|(at, _)| at)
         .filter(|&at| {
@@ -1236,7 +1240,7 @@ fn identifier_places(line: &str, name: &str, ranges: &[Range<usize>]) -> Vec<usi
 
 /// The index of the `)` that closes the `(` at `open`, skipping literals
 /// and comments.
-fn closing(line: &str, open: usize, ranges: &[Range<usize>]) -> Option<usize> {
+pub(super) fn closing(line: &str, open: usize, ranges: &[Range<usize>]) -> Option<usize> {
     let mut depth = 0usize;
     for (at, byte) in line.bytes().enumerate().skip(open) {
         if !in_code(ranges, at) {
@@ -1584,7 +1588,7 @@ fn int_argument(line: &str) -> Option<(Range<usize>, String)> {
 }
 
 /// What a `return` of the body gives back.
-enum Returned<'l> {
+pub(super) enum Returned<'l> {
     Nothing,
     Constant,
     Value(&'l str),
@@ -1592,7 +1596,7 @@ enum Returned<'l> {
 
 /// The `return` statements of `line`: what each returns, and the byte
 /// range of its expression.
-fn returns(line: &str) -> Vec<(Returned<'_>, Range<usize>)> {
+pub(super) fn returns(line: &str) -> Vec<(Returned<'_>, Range<usize>)> {
     let ranges = code_ranges(line);
     let mut found = Vec::new();
     for at in identifier_places(line, "return", &ranges) {
@@ -1671,7 +1675,7 @@ fn constant(expression: &str) -> bool {
 
 /// Whether `expression` may move into a comment: it calls nothing, writes
 /// nothing and holds no comment.
-fn commentable(expression: &str) -> bool {
+pub(super) fn commentable(expression: &str) -> bool {
     let bytes = expression.as_bytes();
     let calls = bytes.iter().enumerate().any(|(at, &byte)| {
         byte == b'(' && at > 0 && (ident_byte(bytes[at - 1]) || bytes[at - 1] == b')')
@@ -1692,19 +1696,15 @@ fn commentable(expression: &str) -> bool {
 
 /// The inferred-return-type guess on the whole function `lines`: 1 when
 /// made.
-fn inferred_return(lines: &mut [String]) -> usize {
-    const LINE: &str = "// return type: inferred ";
+fn inferred_return(lines: &mut Vec<String>) -> usize {
     let Some(at) = declaration(lines) else {
         return 0;
     };
-    let Some(rest) = lines[at].strip_prefix(UNCLAIMED) else {
+    let Some(rest) = lines[at].strip_prefix(UNCLAIMED).map(str::to_owned) else {
         return 0;
     };
-    let Some(ty) = lines[..at]
-        .iter()
-        .rev()
-        .take_while(|line| line.starts_with("//"))
-        .find_map(|line| line.strip_prefix(LINE))
+    let Some(ty) = return_type_line(&lines[..at])
+        .and_then(|line| line.strip_prefix("inferred "))
         .and_then(|inferred| inferred.split(' ').next())
     else {
         return 0;
@@ -1726,6 +1726,15 @@ fn inferred_return(lines: &mut [String]) -> usize {
     let Some(end) = lines[at + 1..].iter().position(|line| line == "}") else {
         return 0;
     };
+    if ty == "void" {
+        // The callers read no result: what the returns show goes.
+        lines[at] = format!("void {MARKER} {}", &rest[name..]);
+        if super::unread_text::drop_results(lines, at) {
+            return 1;
+        }
+        lines[at] = format!("{UNCLAIMED}{rest}");
+        return 0;
+    }
     let mut body = lines[at + 1..at + 1 + end].to_vec();
     for line in &mut body {
         if !line.contains(UNCLAIMED) {
@@ -1740,16 +1749,7 @@ fn inferred_return(lines: &mut [String]) -> usize {
             let Some(value) = expression.strip_prefix(UNCLAIMED) else {
                 continue;
             };
-            let replaced = if ty == "void" {
-                // A `void` function returns no value: the value goes into
-                // the guess's comment, without the notes on it, or the
-                // guess is not made (a call, which C cannot return there).
-                let value = without_notes(value);
-                if !commentable(&value) {
-                    return 0;
-                }
-                format!(" /*~ {value} */")
-            } else if ty == "double" {
+            let replaced = if ty == "double" {
                 // The double itself, not the bits the register holds.
                 let value = value
                     .strip_prefix("/*double*/ __double_bits(")
@@ -1770,7 +1770,7 @@ fn inferred_return(lines: &mut [String]) -> usize {
 
 /// `expression` without the `/* ... */` notes the text puts after its
 /// operands (`&g /* 0x5328 */`).
-fn without_notes(expression: &str) -> String {
+pub(super) fn without_notes(expression: &str) -> String {
     let mut out = String::new();
     let mut rest = expression;
     while let Some(open) = rest.find("/*") {
@@ -1784,8 +1784,16 @@ fn without_notes(expression: &str) -> String {
     out
 }
 
+/// What the header `lines` before a declaration say of the return type.
+/// The structs the text defines may stand between.
+fn return_type_line(lines: &[String]) -> Option<&str> {
+    lines
+        .iter()
+        .find_map(|line| line.strip_prefix("// return type: "))
+}
+
 /// The likely-void guess on the whole function `lines`: 1 when made.
-fn likely_void(lines: &mut [String]) -> usize {
+fn likely_void(lines: &mut Vec<String>) -> usize {
     const TYPE: &str = "uint64_t ";
     let Some(at) = declaration(lines) else {
         return 0;
@@ -1797,6 +1805,16 @@ fn likely_void(lines: &mut [String]) -> usize {
         return 0;
     }
     let rest = declared[TYPE.len()..].to_owned();
+    // RAX holds only what other work left (`left_over`).
+    if return_type_line(&lines[..at]).is_some_and(|line| {
+        line.starts_with("unknown (") && line.contains(super::left_over::EVIDENCE)
+    }) {
+        let kept = std::mem::replace(&mut lines[at], format!("void {MARKER} {rest}"));
+        if super::unread_text::drop_results(lines, at) {
+            return 1;
+        }
+        lines[at] = kept;
+    }
     let Some(end) = lines[at + 1..].iter().position(|line| line == "}") else {
         return 0;
     };
@@ -1833,7 +1851,7 @@ fn likely_void(lines: &mut [String]) -> usize {
 
 /// `expression` as RAX with only its low byte written,
 /// `(upper & 0xffffffffffffff00) | low`: (upper, low).
-fn byte_merge(expression: &str) -> Option<(&str, &str)> {
+pub(super) fn byte_merge(expression: &str) -> Option<(&str, &str)> {
     if !expression.starts_with('(') {
         return None;
     }
@@ -1916,64 +1934,55 @@ fn byte_arguments(lines: &mut [String]) -> usize {
 
 /// The byte-result guess on the whole function `lines`: 1 when made.
 fn byte_result(lines: &mut [String]) -> usize {
-    const TYPE: &str = "uint64_t ";
     let Some(at) = declaration(lines) else {
         return 0;
     };
     let declared = lines[at].strip_prefix(UNCLAIMED).unwrap_or(&lines[at]);
-    let Some(rest) = declared.strip_prefix(TYPE) else {
+    // `uint64_t /*~*/`: the callers read RAX (`inferred_return`), which
+    // says nothing of its width.
+    let Some(rest) = declared
+        .strip_prefix("uint64_t ")
+        .map(|rest| rest.strip_prefix("/*~*/ ").unwrap_or(rest))
+        .map(str::to_owned)
+    else {
         return 0;
     };
-    if rest.contains(MARKER) {
-        return 0;
-    }
-    let rest = rest.to_owned();
     let Some(end) = lines[at + 1..].iter().position(|line| line == "}") else {
         return 0;
     };
     let body = at + 1..at + 1 + end;
-    // A value the body reads as its low byte, `(uint8_t)v1`.
-    let read_as_byte = |name: &str| {
-        let cast = format!("(uint8_t){name}");
-        lines[body.clone()].iter().any(|line| {
-            let ranges = code_ranges(line);
-            line.match_indices(&cast).any(|(from, _)| {
-                in_code(&ranges, from)
-                    && !line[from + cast.len()..]
-                        .bytes()
-                        .next()
-                        .is_some_and(ident_byte)
-            })
-        })
-    };
     let mut merges = 0;
     let mut edits: Vec<(usize, Range<usize>, String)> = Vec::new();
     for index in body.clone() {
         for (returned, range) in returns(&lines[index]) {
+            let expression = lines[index][range.clone()].trim();
+            let expression = expression.strip_prefix(UNCLAIMED).unwrap_or(expression);
             let replaced = match returned {
                 Returned::Nothing => return 0,
-                Returned::Constant => {
-                    let expression = lines[index][range.clone()].trim();
-                    let expression = expression.strip_prefix(UNCLAIMED).unwrap_or(expression);
-                    match literal(expression) {
-                        Some((value, _)) if value < 0x100 => format!(" {expression}"),
-                        _ => return 0,
-                    }
-                }
-                Returned::Value(expression) => {
-                    let expression = expression.strip_prefix(UNCLAIMED).unwrap_or(expression);
+                Returned::Constant => match literal(expression) {
+                    Some((value, _)) if value < 0x100 => format!(" {expression}"),
+                    _ => return 0,
+                },
+                Returned::Value(_) => {
                     if let Some((upper, low)) = byte_merge(expression) {
-                        let upper = without_notes(upper);
-                        if !commentable(&upper) {
+                        if !commentable(&without_notes(upper)) {
                             return 0;
                         }
                         merges += 1;
-                        format!(" {low} /*~ upper bits {upper} */")
-                    } else if !expression.is_empty()
-                        && expression.bytes().all(ident_byte)
-                        && read_as_byte(expression)
-                    {
-                        format!(" (uint8_t){expression}")
+                        format!(" {low}")
+                    } else if !expression.is_empty() && expression.bytes().all(ident_byte) {
+                        match super::unread_text::held_as_byte(&lines[body.clone()], expression) {
+                            Some(true) => {
+                                merges += 1;
+                                format!(" (uint8_t){expression}")
+                            }
+                            Some(false) => format!(" (uint8_t){expression}"),
+                            None => return 0,
+                        }
+                    } else if expression.starts_with("(uint8_t)") || ends_in_call(expression) {
+                        // A callee's result handed on: C converts it to the
+                        // declared type.
+                        format!(" {expression}")
                     } else {
                         return 0;
                     }
@@ -1990,6 +1999,18 @@ fn byte_result(lines: &mut [String]) -> usize {
     }
     lines[at] = format!("uint8_t {MARKER} {rest}");
     1
+}
+
+/// Whether `expression` is one call, perhaps in parentheses.
+fn ends_in_call(expression: &str) -> bool {
+    let mut text = expression;
+    while text.starts_with('(')
+        && closing(text, 0, &code_ranges(text)) == Some(text.len() - 1)
+        && text.len() > 2
+    {
+        text = &text[1..text.len() - 1];
+    }
+    super::unread_text::single_call(text)
 }
 
 /// The counted loops of the whole function `lines`: each

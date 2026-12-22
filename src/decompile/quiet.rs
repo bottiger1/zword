@@ -19,6 +19,9 @@ use super::{SourceLine, Unknown, tokens::TokenKind};
 const ASSUMES: &str = "// assumes: ";
 const ARGUMENTS_INFERRED: &str = " /* arguments inferred */";
 
+/// A 64-bit value with only its low byte replaced, `(v1 & ~0xff) | 1`.
+const LOW_BYTE_WRITTEN: &str = " & 0xffffffffffffff00) | ";
+
 /// What the quiet view prints for one stored line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuietLine {
@@ -141,9 +144,14 @@ fn cuts(line: &SourceLine) -> Vec<Range<usize>> {
             continue;
         };
         let cut = match token.kind {
-            TokenKind::Punct if text.get(start..end) == Some(")") => gap
-                .starts_with(ARGUMENTS_INFERRED)
-                .then_some(ARGUMENTS_INFERRED.len()),
+            // The readable view reads the note where a call passes a register
+            // with only its low byte written (`guesses::byte_arguments`).
+            TokenKind::Punct
+                if text.get(start..end) == Some(")") && !text[..end].contains(LOW_BYTE_WRITTEN) =>
+            {
+                gap.starts_with(ARGUMENTS_INFERRED)
+                    .then_some(ARGUMENTS_INFERRED.len())
+            }
             TokenKind::String => address_comment(gap),
             _ => None,
         };

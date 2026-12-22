@@ -1,0 +1,234 @@
+//! Tests of the bodies of functions declared `void /*~*/`.
+
+use super::unread_text::{drop_results, drop_unread_values};
+
+fn body(text: &str) -> Option<String> {
+    let mut lines: Vec<String> = std::iter::once("void /*~*/ f() {")
+        .chain(text.lines())
+        .chain(["}"])
+        .map(str::to_owned)
+        .collect();
+    drop_results(&mut lines, 0).then(|| lines[1..lines.len() - 1].join("\n"))
+}
+
+#[test]
+fn a_leftover_threaded_through_joins_goes_with_the_arms_that_only_set_it() {
+    let text = "    uint32_t v2;
+    uint64_t v3;
+    uint32_t v1 = 1;
+    do {
+        v2 = v1;
+        v3 = sub_1000(v2);
+        if (v2 == 7) {
+            v3 = 0;
+        } else {
+            sub_2000(v2);
+            uint64_t v5 = sub_3000(v2) /* arguments inferred */;
+            if ((uint8_t)v5 == 0) {
+                v3 = v5;
+            } else if (v2 == 9) {
+                sub_4000();
+            }
+            if (v2 == 8) v3 = v5;
+        }
+        v1 = v2 + 1;
+    } while ((int32_t)(v2 + 1) <= 0x65);
+    return /*?*/ v3;";
+    assert_eq!(
+        body(text).unwrap(),
+        "    uint32_t v2;
+    uint32_t v1 = 1;
+    do {
+        v2 = v1;
+        sub_1000(v2);
+        if (v2 != 7) {
+            sub_2000(v2);
+            uint64_t v5 = sub_3000(v2) /* arguments inferred */;
+            if ((uint8_t)v5 == 0) {
+            } else if (v2 == 9) {
+                sub_4000();
+            }
+        }
+        v1 = v2 + 1;
+    } while ((int32_t)(v2 + 1) <= 0x65);"
+    );
+}
+
+#[test]
+fn what_the_function_reads_or_stores_stays() {
+    // `v1` is read by the store: the return names it in a comment.
+    assert_eq!(
+        body("    uint64_t v1 = sub_1000();\n    g_5000 = v1;\n    return /*?*/ (uint64_t)v1;")
+            .unwrap(),
+        "    uint64_t v1 = sub_1000();\n    g_5000 = v1;\n    return /*~ v1 */;"
+    );
+    // A global named only by the value that goes keeps its stores, and a
+    // store through a variable is no assignment of it.
+    assert_eq!(
+        body(
+            "    extern uint64_t g_5000;\n    g_5000 = 1;\n    uint64_t v1 = g_5000;\n    \
+             return /*?*/ v1;"
+        )
+        .unwrap(),
+        "    extern uint64_t g_5000;\n    g_5000 = 1;"
+    );
+    assert_eq!(
+        body("    uint64_t *v1 = sub_1000();\n    *v1 = 3;\n    return /*?*/ v1;").unwrap(),
+        "    uint64_t *v1 = sub_1000();\n    *v1 = 3;\n    return /*~ v1 */;"
+    );
+    // A condition with a call keeps the call.
+    assert_eq!(
+        body("    uint64_t v1 = 2;\n    if (sub_1000() != 0) v1 = 3;\n    return /*?*/ v1;")
+            .unwrap(),
+        "    if (sub_1000() != 0) {\n    }"
+    );
+    // The variables of a value that goes go with it; one also read stays.
+    assert_eq!(
+        body(
+            "    uint64_t v1, v4;\n    v1 = rcx[2];\n    v4 = rcx[3];\n    \
+             uint64_t v2 = v1 + v4;\n    sub_1000(v4);\n    return /*?*/ v2;"
+        )
+        .unwrap(),
+        "    uint64_t v4;\n    v4 = rcx[3];\n    sub_1000(v4);"
+    );
+}
+
+#[test]
+fn a_returned_call_becomes_a_statement() {
+    assert_eq!(
+        body("    if (rcx == 0) return /*?*/ sub_1000(rdx, \"a;b\");\n    return /*?*/ (*v1[2])(v1); /* tail call */")
+            .unwrap(),
+        "    if (rcx == 0) {\n        sub_1000(rdx, \"a;b\");\n        return;\n    }\n    \
+         (*v1[2])(v1); /* tail call */"
+    );
+    // A call among operators, or in a choice, is not read.
+    assert_eq!(body("    return /*?*/ sub_1000() + 1;"), None);
+    assert_eq!(
+        body("    return /*?*/ rcx != 0 ? sub_1000() : sub_2000();"),
+        None
+    );
+    assert_eq!(body("    return /*?*/ sub_1000()[2];"), None);
+}
+
+#[test]
+fn a_label_keeps_a_statement() {
+    assert_eq!(
+        body("    uint64_t v1;\n    if (rcx != 0) {\n        sub_1000();\n    label_1:\n        v1 = 2;\n    }\n    return /*?*/ v1;")
+            .unwrap(),
+        "    if (rcx != 0) {\n        sub_1000();\n    label_1:\n        ;\n    }"
+    );
+    assert_eq!(
+        body("    sub_1000();\nlabel_2:\n    return /*?*/ 0;").unwrap(),
+        "    sub_1000();\nlabel_2:\n    return /*~ 0 */;"
+    );
+}
+
+#[test]
+fn a_condition_turned_round_keeps_its_meaning() {
+    for (condition, other) in [
+        ("v1 == 0", "v1 != 0"),
+        ("(uint8_t)sub_1(a == b) != 0", "(uint8_t)sub_1(a == b) == 0"),
+        ("v1 < v2", "!(v1 < v2)"),
+        ("a == 1 && b == 2", "!(a == 1 && b == 2)"),
+        ("a == b == c", "!(a == b == c)"),
+        ("a != 0 ? b : c", "!(a != 0 ? b : c)"),
+        ("v1", "!(v1)"),
+    ] {
+        let text = format!(
+            "    uint64_t v9;\n    if ({condition}) {{\n        v9 = 1;\n    }} else {{\n        \
+             sub_1000();\n    }}\n    return /*?*/ v9;"
+        );
+        assert_eq!(
+            body(&text).unwrap(),
+            format!("    if ({other}) {{\n        sub_1000();\n    }}")
+        );
+    }
+}
+
+fn left(text: &str) -> String {
+    let mut lines: Vec<String> = std::iter::once("uint64_t f(uint64_t *rcx) {")
+        .chain(text.lines())
+        .chain(["}"])
+        .map(str::to_owned)
+        .collect();
+    drop_unread_values(&mut lines);
+    lines[1..lines.len() - 1].join("\n")
+}
+
+#[test]
+fn values_nothing_reads_go() {
+    assert_eq!(
+        left(
+            "    uint64_t v1, v2;
+    uint128_t v3 = (uint128_t)(uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(_mm_castps_si128(v7), 12));
+    uint128_t v4 = *(uint128_t*)&g_5000 /* 0x5000 */;
+    v2 = v9 + v1 * 2;
+    g_6000 = v9;
+    return v1;"
+        ),
+        "    uint64_t v1;\n    g_6000 = v9;\n    return v1;"
+    );
+    // A load may be a volatile read, a call acts, a global keeps its store,
+    // and a value read anywhere (its own address, a loop's step) stays.
+    let kept = "    uint32_t v1 = rcx[2];
+    uint32_t v2 = *(uint32_t*)rcx;
+    uint32_t v3 = g_5000;
+    uint64_t v4 = sub_1000();
+    uint32_t v5 = 0;
+    sub_2000(&v5);
+    uint64_t v6 = rcx->field_8;
+    for (v7 = 0; v8 < 3; v7 = v7 + 1) {
+    }
+    v9 = v9 + 1;
+    g_6000 = 1;
+    uint128_t v10 = _mm_loadu_si128(v8);
+    return 0;";
+    assert_eq!(left(kept), kept);
+}
+
+#[test]
+fn the_bits_above_a_byte_go_where_only_the_byte_is_read() {
+    let text = "    uint64_t v1, v2;
+    if (rcx[1] != 0) {
+        v2 = 3;
+        v1 = (v2 & 0xffffffffffffff00) | 1;
+    } else {
+        v1 = (rcx[3] & 0xffffffffffffff00) | (rcx[2] == 0);
+    }
+    if ((uint8_t)v1 != 0) sub_1000();
+    return 0;";
+    assert_eq!(
+        left(text),
+        "    uint64_t v1;
+    if (rcx[1] != 0) {
+        v1 = 1;
+    } else {
+        v1 = (rcx[2] == 0);
+    }
+    if ((uint8_t)v1 != 0) sub_1000();
+    return 0;"
+    );
+    // One wide reader, and nothing changes.
+    let wide = text.replace("return 0;", "return v1;");
+    assert_eq!(left(&wide), wide);
+    // An element of an array is no low byte of its address.
+    let element = text.replace("(uint8_t)v1 ", "(uint8_t)v1[2] ");
+    assert_eq!(left(&element), element);
+}
+
+#[test]
+fn a_variable_only_the_left_out_bits_name_goes() {
+    assert_eq!(
+        left(
+            "    uint64_t v5;
+    v5 = unknown_rdx_1000;
+    if (rcx[1] != 0) {
+        v5 = v6;
+    }
+    sub_1000(rcx, 1 /*~ low byte; upper bits of v5 kept */) /* arguments inferred */;
+    sub_2000(v6);"
+        ),
+        "    sub_1000(rcx, 1 /*~ low byte */) /* arguments inferred */;
+    sub_2000(v6);"
+    );
+}

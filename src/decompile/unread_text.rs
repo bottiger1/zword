@@ -1,0 +1,738 @@
+//! What the readable view (`super::guesses`) leaves out of a body because
+//! nothing reads it: values computed for no reader, the bits above a byte
+//! where only the byte is read ([`drop_unread_values`]), and the results of
+//! a function declared `void /*~*/` ([`drop_results`]).
+//!
+//! The default text shows RAX at each return, `return /*?*/ v3;`, and
+//! hands a leftover through the joins before it (`v3 = f(v2);`,
+//! `v3 = v5;`). With no result, a variable only returns name is no part of
+//! the function: its declaration and assignments go, a call stays as a
+//! statement, and an arm left empty goes with them. A value that stays
+//! named elsewhere is kept at the return in a comment, `return /*~ v1 */;`.
+//! Nothing is changed where a line is not one of the forms read here.
+
+use std::collections::HashMap;
+
+use super::guesses::{
+    Returned, UNCLAIMED, byte_merge, closing, code_ranges, commentable, ident_byte,
+    identifier_places, in_code, returns, without_notes,
+};
+
+/// Make the function whose declaration is `lines[at]` return nothing:
+/// false, with nothing changed, where a return's value cannot go.
+pub(super) fn drop_results(lines: &mut Vec<String>, at: usize) -> bool {
+    let Some(end) = lines[at + 1..].iter().position(|line| line == "}") else {
+        return false;
+    };
+    let mut body = lines[at + 1..at + 1 + end].to_vec();
+    let Some(returned) = plain_returns(&mut body) else {
+        return false;
+    };
+    drop_unread(&mut body, returned);
+    if body.last().is_some_and(|line| line.trim() == "return;")
+        && !body
+            .iter()
+            .rev()
+            .nth(1)
+            .is_some_and(|line| line.trim_end().ends_with(':'))
+    {
+        body.pop();
+    }
+    lines.splice(at + 1..at + 1 + end, body);
+    true
+}
+
+/// Take the values out of the returns of `body`: a variable's name is
+/// handed back (and stays in a comment until [`drop_unread`] knows whether
+/// it goes), a call becomes a statement before the return, anything else
+/// moves into a comment. `None` for a return this does not read.
+fn plain_returns(body: &mut Vec<String>) -> Option<Vec<String>> {
+    let mut variables: Vec<String> = Vec::new();
+    let mut at = 0;
+    while at < body.len() {
+        let line = body[at].clone();
+        let found = returns(&line);
+        let mut text = line.clone();
+        let mut call = None;
+        let several = found.len() > 1;
+        for (returned, range) in found.into_iter().rev() {
+            if matches!(returned, Returned::Nothing) {
+                continue;
+            }
+            let expression = line[range.clone()].trim();
+            let expression = expression
+                .strip_prefix(UNCLAIMED)
+                .unwrap_or(expression)
+                .trim();
+            let value = uncast(expression);
+            if identifier(value) {
+                if !variables.iter().any(|known| known == value) {
+                    variables.push(value.to_owned());
+                }
+                text.replace_range(range, &format!(" /*~ {value} */"));
+            } else if commentable(&without_notes(expression)) {
+                let value = without_notes(expression);
+                text.replace_range(range, &format!(" /*~ {value} */"));
+            } else if single_call(value) && !several {
+                call = Some((range, value.to_owned()));
+            } else {
+                return None;
+            }
+        }
+        if let Some((range, value)) = call {
+            let start = range.start.checked_sub("return".len())?;
+            let (before, after) = (&line[..start], line[range.end + 1..].trim());
+            // A note on the call (`/* arguments inferred */`) stays with it.
+            let after = if after.is_empty() {
+                String::new()
+            } else if after.starts_with("/*") && after.ends_with("*/") {
+                format!(" {after}")
+            } else {
+                return None;
+            };
+            let indent = &line[..line.len() - line.trim_start().len()];
+            if before.trim().is_empty() {
+                body[at] = format!("{indent}{value};{after}");
+                body.insert(at + 1, format!("{indent}return;"));
+                at += 2;
+            } else if guard(before.trim()) {
+                body[at] = format!("{indent}{} {{", before.trim());
+                body.insert(at + 1, format!("{indent}    {value};{after}"));
+                body.insert(at + 2, format!("{indent}    return;"));
+                body.insert(at + 3, format!("{indent}}}"));
+                at += 4;
+            } else {
+                return None;
+            }
+            continue;
+        }
+        body[at] = text;
+        at += 1;
+    }
+    Some(variables)
+}
+
+/// `line` without the comments that name `name` as left out.
+fn without_noted(line: &str, name: &str) -> String {
+    let mut line = line.replace(&format!("return /*~ {name} */;"), "return;");
+    for upper in [name.to_owned(), format!("(uint64_t){name}")] {
+        line = line.replace(
+            &format!("/*~ low byte; upper bits of {upper} kept */"),
+            "/*~ low byte */",
+        );
+    }
+    line
+}
+
+/// Leave out of the function `lines` what nothing in it reads. No guess:
+/// the text computes the same without it.
+/// - `v1 = (v2 & 0xffffffffffffff00) | x;`, `mov al, x`, where every reader
+///   of `v1` takes its low byte (`(uint8_t)v1`), is `v1 = x;`.
+/// - A variable of the text's own (`v1`) that is only assigned, with values
+///   that do nothing else, goes with its assignments. A load stays, since a
+///   compiler keeps an unread load only for its effect (a volatile read),
+///   unless it is the 128-bit copy of a global the printer made for a
+///   vector operation.
+pub(super) fn drop_unread_values(lines: &mut Vec<String>) {
+    let Some(at) = super::guesses::declaration(lines) else {
+        return;
+    };
+    let Some(end) = lines[at + 1..].iter().position(|line| line == "}") else {
+        return;
+    };
+    let mut body = lines[at + 1..at + 1 + end].to_vec();
+    let mut changed = false;
+    // Narrowing one value can take the last wide reader of another.
+    for _ in 0..4 {
+        let narrowed = byte_only(&body);
+        if narrowed.is_empty() {
+            break;
+        }
+        changed = true;
+        for (at, line) in narrowed {
+            body[at] = line;
+        }
+    }
+    let unread = never_read(&body);
+    if !unread.is_empty() {
+        changed = true;
+        drop_unread(&mut body, unread);
+    }
+    if changed {
+        lines.splice(at + 1..at + 1 + end, body);
+    }
+}
+
+/// Whether `text` is a name the printer makes for a value, `v12`.
+fn numbered(text: &str) -> bool {
+    text.strip_prefix('v')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The identifiers of `line` with where they start, comments included.
+fn words(line: &str) -> impl Iterator<Item = (usize, &str)> {
+    let start = line.as_ptr() as usize;
+    line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|word| !word.is_empty())
+        .map(move |word| (word.as_ptr() as usize - start, word))
+}
+
+/// The assignments of a merged low byte to a variable every reader takes
+/// only the low byte of, by line, narrowed.
+fn byte_only(body: &[String]) -> Vec<(usize, String)> {
+    let mut merged: Vec<(usize, String, String)> = Vec::new();
+    for (at, line) in body.iter().enumerate() {
+        if !line.contains(" & 0xffffffffffffff00) | ") {
+            continue;
+        }
+        let Some((_, name)) = line
+            .split_once(" = (")
+            .and_then(|(before, _)| words(before).last())
+        else {
+            continue;
+        };
+        if numbered(name)
+            && let Use::Assigned { value, .. } = use_of(line, name)
+            && let Some((upper, low)) = byte_merge(&value)
+            && pure(upper)
+        {
+            let narrowed = line.replace(&format!(" = {value};"), &format!(" = {low};"));
+            merged.push((at, name.to_owned(), narrowed));
+        }
+    }
+    let mut known: HashMap<String, bool> = HashMap::new();
+    merged.retain(|(_, name, _)| {
+        *known.entry(name.clone()).or_insert_with(|| {
+            let mut readers = body
+                .iter()
+                .filter(|line| mentions(line, name))
+                .filter(|line| matches!(use_of(line, name), Use::Read))
+                .peekable();
+            readers.peek().is_some() && readers.all(|line| read_as_byte(line, name))
+        })
+    });
+    merged
+        .into_iter()
+        .map(|(at, _, narrowed)| (at, narrowed))
+        .collect()
+}
+
+/// Whether every place `line` names `name` in is `(uint8_t)name`.
+fn read_as_byte(line: &str, name: &str) -> bool {
+    let ranges = code_ranges(line);
+    words(line)
+        .filter(|(_, word)| *word == name)
+        .all(|(at, _)| in_code(&ranges, at) && low_byte_at(line, name, at))
+}
+
+/// Whether `name` at `at` of `line` is read as its low byte.
+fn low_byte_at(line: &str, name: &str, at: usize) -> bool {
+    let after = &line[at + name.len()..];
+    // An operator that binds before the cast: `(uint8_t)v1[2]`.
+    line[..at].ends_with("(uint8_t)")
+        && !after.starts_with(['[', '.', '('])
+        && !after.starts_with("->")
+}
+
+/// Whether the variable `name` holds a byte as `body` shows it: `Some(true)`
+/// when every assignment is a byte and one writes only the low byte of a
+/// register, `Some(false)` when every assignment is a byte or the body reads
+/// its low byte.
+pub(super) fn held_as_byte(body: &[String], name: &str) -> Option<bool> {
+    let (mut read, mut merged, mut assigned, mut bytes) = (false, false, false, true);
+    for line in body.iter().filter(|line| mentions(line, name)) {
+        match use_of(line, name) {
+            Use::Assigned { value, .. } => {
+                assigned = true;
+                if byte_merge(&value).is_some() {
+                    merged = true;
+                } else if !value.starts_with("(uint8_t)") {
+                    bytes = false;
+                }
+            }
+            Use::Read => {
+                let ranges = code_ranges(line);
+                read |= words(line).any(|(at, word)| {
+                    word == name && in_code(&ranges, at) && low_byte_at(line, name, at)
+                });
+            }
+            Use::Declared | Use::Noted => {}
+        }
+    }
+    let bytes = assigned && bytes;
+    (bytes || read).then_some(bytes && merged)
+}
+
+/// The variables of `body` that are only declared, assigned values that do
+/// nothing else, and named in notes.
+fn never_read(body: &[String]) -> Vec<String> {
+    // How often each is named, and how often where a declaration, an
+    // assignment or a note would name it. `use_of` decides on those named
+    // nowhere else.
+    let mut named: HashMap<&str, (usize, usize)> = HashMap::new();
+    for line in body {
+        let line = line.as_str();
+        for (at, word) in words(line).filter(|(_, word)| numbered(word)) {
+            let entry = named.entry(word).or_default();
+            entry.0 += 1;
+            let after = &line[at + word.len()..];
+            entry.1 += usize::from(
+                [" = ", ";", ",", " kept */"]
+                    .iter()
+                    .any(|next| after.starts_with(next)),
+            );
+        }
+    }
+    let mut unread: Vec<String> = named
+        .into_iter()
+        .filter(|(_, (all, own))| all == own)
+        .map(|(name, _)| name.to_owned())
+        .collect();
+    unread.sort_unstable();
+    unread.retain(|name| {
+        body.iter()
+            .filter(|line| mentions(line, name))
+            .all(|line| match use_of(line, name) {
+                Use::Read => false,
+                Use::Declared | Use::Noted => true,
+                Use::Assigned { value, .. } => pure(&value) && !loads(&value),
+            })
+    });
+    unread
+}
+
+/// Whether `value` may read memory, the 128-bit copy of a global aside: a
+/// dereference, or a name that is no variable of the printer's.
+fn loads(value: &str) -> bool {
+    let value = without_notes(value);
+    let global = value
+        .strip_prefix("*(uint128_t*)&")
+        .or_else(|| value.strip_prefix("(uint128_t)"));
+    if global.is_some_and(|name| name.starts_with("g_") && identifier(name)) {
+        return false;
+    }
+    value.contains(['[', '&'])
+        || value.contains("->")
+        || dereferences(&value)
+        || variables(&value).iter().any(|word| {
+            !(numbered(word)
+                || word.starts_with("unknown_")
+                || word.starts_with("_mm_")
+                || word.ends_with("_t")
+                || matches!(
+                    word.as_str(),
+                    "float" | "double" | "__m128" | "__m128d" | "__m128i"
+                ))
+        })
+}
+
+/// Whether a `*` of `value` may be a dereference: one not between two
+/// operands with a space on each side.
+fn dereferences(value: &str) -> bool {
+    value
+        .match_indices('*')
+        .any(|(at, _)| !(value[..at].ends_with(' ') && value[at + 1..].starts_with(' ')))
+}
+
+/// How a line names a variable.
+enum Use {
+    /// It declares the variable, with no value.
+    Declared,
+    /// It is the statement `v = value;`, perhaps declaring `v`, perhaps
+    /// under the condition of an `if` on the same line.
+    Assigned {
+        condition: String,
+        value: String,
+        declares: bool,
+    },
+    /// It names it only in a comment that says what is left out: the
+    /// value of a `void` function's return ([`plain_returns`]), or the bits
+    /// above an argument's low byte (`guesses::byte_arguments`).
+    Noted,
+    /// Anything else.
+    Read,
+}
+
+/// Remove the variables of `work` that no line of `body` reads, and then
+/// those only their values read.
+fn drop_unread(body: &mut Vec<String>, mut work: Vec<String>) {
+    let mut done: Vec<String> = Vec::new();
+    while let Some(name) = work.pop() {
+        if done.contains(&name) {
+            continue;
+        }
+        done.push(name.clone());
+        let uses: Vec<(usize, Use)> = body
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| mentions(line, &name))
+            .map(|(at, line)| (at, use_of(line, &name)))
+            .collect();
+        // A local variable: a global's store is no leftover.
+        let local = uses
+            .iter()
+            .any(|(_, used)| matches!(used, Use::Declared | Use::Assigned { declares: true, .. }));
+        let goes = local
+            && uses.iter().all(|(_, used)| match used {
+                Use::Read => false,
+                Use::Declared | Use::Noted => true,
+                Use::Assigned {
+                    condition, value, ..
+                } => {
+                    let value = uncast(value);
+                    (pure(value) || single_call(value))
+                        && (condition.is_empty() || guard(condition))
+                }
+            });
+        if !goes {
+            continue;
+        }
+        for (at, used) in uses.into_iter().rev() {
+            let line = body[at].clone();
+            let indent = &line[..line.len() - line.trim_start().len()];
+            match used {
+                Use::Read => {}
+                Use::Noted => body[at] = without_noted(&line, &name),
+                Use::Declared => match without_declared(&line, &name) {
+                    Some(rest) => body[at] = rest,
+                    None => {
+                        body.remove(at);
+                    }
+                },
+                Use::Assigned {
+                    condition, value, ..
+                } => {
+                    let value = uncast(&value);
+                    if pure(value) {
+                        if condition.is_empty() {
+                            remove_statement(body, at);
+                        } else if pure(&condition["if ".len()..]) {
+                            remove_statement(body, at);
+                        } else {
+                            body[at] = format!("{indent}{condition} {{");
+                            body.insert(at + 1, format!("{indent}}}"));
+                        }
+                        work.extend(variables(value));
+                    } else if condition.is_empty() {
+                        body[at] = format!("{indent}{value};");
+                    } else {
+                        body[at] = format!("{indent}{condition} {value};");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Remove the statement `body[at]`, and the arm it was alone in.
+fn remove_statement(body: &mut Vec<String>, at: usize) {
+    body.remove(at);
+    let Some(open) = at.checked_sub(1) else {
+        return;
+    };
+    let (Some(head), Some(tail)) = (body.get(open), body.get(at)) else {
+        return;
+    };
+    let indent = head[..head.len() - head.trim_start().len()].to_owned();
+    // A label needs a statement.
+    if head.trim_end().ends_with(':') && tail.trim_start().starts_with('}') {
+        body.insert(at, format!("{indent}    ;"));
+        return;
+    }
+    let (head, tail) = (head.trim().to_owned(), tail.trim().to_owned());
+    if head == "} else {" && tail == "}" {
+        body.remove(open);
+    } else if let Some(condition) = head
+        .strip_prefix("if (")
+        .and_then(|rest| rest.strip_suffix(") {"))
+        && closing(&head, "if ".len(), &code_ranges(&head)) == Some(head.len() - ") {".len())
+    {
+        if tail == "} else {" {
+            body[open] = format!("{indent}if ({}) {{", negated(condition));
+            body.remove(at);
+        } else if tail == "}" && pure(condition) {
+            body.remove(at);
+            remove_statement(body, open);
+        }
+    }
+}
+
+/// `condition` false: `a != b` for `a == b` and the other way round, which
+/// holds for floating-point operands and NaNs too.
+fn negated(condition: &str) -> String {
+    let ranges = code_ranges(condition);
+    let mut depth = 0usize;
+    let mut found = None;
+    for (at, byte) in condition.bytes().enumerate() {
+        if !in_code(&ranges, at) {
+            continue;
+        }
+        match byte {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            _ if depth > 0 => {}
+            b'=' | b'!'
+                if condition[at..].starts_with("== ") || condition[at..].starts_with("!= ") =>
+            {
+                if found.is_some() {
+                    return format!("!({condition})");
+                }
+                found = Some(at);
+            }
+            // Another operator of the same or a lower precedence.
+            b'&' | b'|' | b'?' | b'^' => return format!("!({condition})"),
+            _ => {}
+        }
+    }
+    match found {
+        Some(at) => {
+            let other = if condition[at..].starts_with("==") {
+                "!="
+            } else {
+                "=="
+            };
+            format!("{}{other}{}", &condition[..at], &condition[at + 2..])
+        }
+        None => format!("!({condition})"),
+    }
+}
+
+/// Whether `text` is `if (...)`, the whole of it.
+fn guard(text: &str) -> bool {
+    text.starts_with("if (")
+        && closing(text, "if ".len(), &code_ranges(text)) == Some(text.len() - 1)
+}
+
+/// Whether `line` names `name`, in code or in a comment.
+fn mentions(line: &str, name: &str) -> bool {
+    line.match_indices(name).any(|(at, _)| {
+        !line[..at].bytes().next_back().is_some_and(ident_byte)
+            && !line[at + name.len()..]
+                .bytes()
+                .next()
+                .is_some_and(ident_byte)
+    })
+}
+
+fn use_of(line: &str, name: &str) -> Use {
+    let count = |line: &str| words(line).filter(|(_, word)| *word == name).count();
+    match count(line) {
+        0 => return Use::Read,
+        _ if count(&without_noted(line, name)) == 0 => return Use::Noted,
+        1 => {}
+        _ => return Use::Read,
+    }
+    let ranges = code_ranges(line);
+    let places = identifier_places(line, name, &ranges);
+    let [place] = places[..] else {
+        return Use::Read;
+    };
+    let text = line.trim_start();
+    let mut start = line.len() - text.len();
+    if text.starts_with("if (") {
+        let Some(close) = closing(line, start + "if ".len(), &ranges) else {
+            return Use::Read;
+        };
+        if place < close {
+            return Use::Read;
+        }
+        start = close + 1;
+    }
+    let condition = line[..start].trim().to_owned();
+    let before = line[start..place].trim_start();
+    let after = &line[place + name.len()..];
+    let Some(statement) = after.trim_end().strip_suffix(';') else {
+        return Use::Read;
+    };
+    // Nothing, or a type and other names of the same declaration. `*v = x`
+    // writes through the variable.
+    if !before
+        .bytes()
+        .all(|byte| ident_byte(byte) || matches!(byte, b' ' | b'*' | b','))
+        || before.starts_with('*')
+        || before.split([' ', '*', ',']).any(|word| {
+            matches!(
+                word,
+                "return" | "goto" | "else" | "do" | "case" | "extern" | "static"
+            )
+        })
+    {
+        return Use::Read;
+    }
+    if let Some(value) = statement.strip_prefix(" = ") {
+        // One statement, no other variable declared with it.
+        if before.contains(',')
+            || value.trim().is_empty()
+            || top_level(value, b',')
+            || top_level(value, b';')
+            || top_level(value, b'=')
+        {
+            return Use::Read;
+        }
+        return Use::Assigned {
+            condition,
+            value: value.to_owned(),
+            declares: !before.is_empty(),
+        };
+    }
+    let declares = !before.is_empty()
+        && condition.is_empty()
+        && statement
+            .bytes()
+            .all(|byte| ident_byte(byte) || matches!(byte, b' ' | b'*' | b','));
+    if declares { Use::Declared } else { Use::Read }
+}
+
+/// Whether `byte` stands in the code of `text` outside brackets, `==` and
+/// its like aside.
+fn top_level(text: &str, wanted: u8) -> bool {
+    let ranges = code_ranges(text);
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    for (at, &byte) in bytes.iter().enumerate() {
+        if !in_code(&ranges, at) {
+            continue;
+        }
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && byte == wanted => {
+                let comparison = wanted == b'='
+                    && (bytes.get(at + 1) == Some(&b'=')
+                        || at > 0 && matches!(bytes[at - 1], b'=' | b'!' | b'<' | b'>'));
+                if !comparison {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The declaration `line` without `name`: `None` when it declares nothing
+/// else.
+fn without_declared(line: &str, name: &str) -> Option<String> {
+    let indent = &line[..line.len() - line.trim_start().len()];
+    let list = line.trim().strip_suffix(';')?;
+    let mut names: Vec<&str> = list.split(", ").collect();
+    let first = names.first()?.rfind([' ', '*'])?;
+    // `uint64_t *` before the first name, and the `*` of that name.
+    let head = &names[0][..=first];
+    let ty = head.trim_end_matches('*');
+    let own = &names[0][ty.len()..];
+    names[0] = own;
+    names.retain(|declared| declared.trim_start_matches('*') != name);
+    (!names.is_empty()).then(|| format!("{indent}{ty}{};", names.join(", ")))
+}
+
+/// `text` without the casts in front: `(uint64_t)f(x)` is `f(x)`.
+fn uncast(text: &str) -> &str {
+    let mut text = text.trim();
+    while text.starts_with('(') {
+        let Some(close) = text.find(')') else {
+            break;
+        };
+        let inner = &text[1..close];
+        let ty = inner.trim_end_matches([' ', '*']);
+        let known = ty.starts_with("struct ")
+            || matches!(ty, "float" | "double" | "__m128" | "__m128d" | "__m128i")
+            || ((ty.starts_with("int") || ty.starts_with("uint")) && ty.ends_with("_t"));
+        if !known
+            || !inner
+                .bytes()
+                .all(|byte| ident_byte(byte) || matches!(byte, b' ' | b'*'))
+        {
+            break;
+        }
+        let rest = text[close + 1..].trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        text = rest;
+    }
+    text
+}
+
+fn identifier(text: &str) -> bool {
+    text.bytes()
+        .next()
+        .is_some_and(|byte| !byte.is_ascii_digit())
+        && text.bytes().all(ident_byte)
+        && !text.is_empty()
+}
+
+/// Whether `text` computes a value and does nothing else: it calls nothing
+/// but intrinsics on values (`_mm_srli_si128(v1, 4)`).
+fn pure(text: &str) -> bool {
+    let mut bare = without_notes(text);
+    while let Some(at) = bare.find("_mm_") {
+        let end = bare[at..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(bare.len(), |length| at + length);
+        if ["load", "store", "stream", "fence", "prefetch", "csr"]
+            .iter()
+            .any(|word| bare[at..end].contains(word))
+        {
+            return false;
+        }
+        // `0+(...)`: brackets after an operator, not a call.
+        bare.replace_range(at..end, "0+");
+    }
+    commentable(&bare)
+}
+
+/// Whether `text` is one call and nothing around it: it ends with the `)`
+/// of its arguments, and no operator stands outside brackets.
+pub(super) fn single_call(text: &str) -> bool {
+    let bare = without_notes(text);
+    let bare = bare.trim();
+    let ranges = code_ranges(bare);
+    let mut depth = 0usize;
+    let mut open = None;
+    for (at, byte) in bare.bytes().enumerate() {
+        if !in_code(&ranges, at) {
+            if depth == 0 {
+                return false;
+            }
+            continue;
+        }
+        match byte {
+            b'(' | b'[' | b'{' => {
+                if depth == 0 {
+                    open = Some(at);
+                }
+                depth += 1;
+            }
+            b')' | b']' | b'}' => {
+                let Some(less) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = less;
+            }
+            _ if depth > 0 => {}
+            _ if ident_byte(byte) || matches!(byte, b':' | b'~' | b'.') => {}
+            b'-' if bare[at..].starts_with("->") => {}
+            b'>' if at > 0 && bare[..at].ends_with('-') => {}
+            _ => return false,
+        }
+    }
+    depth == 0
+        && bare.ends_with(')')
+        && open.is_some_and(|open| {
+            open > 0
+                && bare[..open]
+                    .bytes()
+                    .next_back()
+                    .is_some_and(|byte| ident_byte(byte) || byte == b')')
+        })
+}
+
+/// The identifiers of `text` that may be variables.
+fn variables(text: &str) -> Vec<String> {
+    let bare = without_notes(text);
+    bare.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|word| identifier(word))
+        .map(str::to_owned)
+        .collect()
+}

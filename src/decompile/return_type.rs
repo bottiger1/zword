@@ -712,6 +712,19 @@ pub(crate) fn classify(
         (false, true) => allows,
         (true, _) => callers,
     };
+    // Nothing decides, but RAX looks like no result: the readable view may
+    // guess `void`.
+    let evidence = if microsoft
+        && status == ReturnTypeStatus::Unknown
+        && shown
+        && !shows_float
+        && !unrendered
+        && super::left_over::rax_left_over(function, ir, table)
+    {
+        format!("{evidence}; {}", super::left_over::EVIDENCE)
+    } else {
+        evidence
+    };
     let stored = ReturnType {
         status,
         ty: ty.map(str::to_owned),

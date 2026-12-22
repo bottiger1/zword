@@ -36,3 +36,10 @@ API int low_bits(int x) { return x & 0x80000003; }
 API int half_down(int x) { return x >> 1; }
 /* Not a multiple of one value. */
 API int two_values(int x, int y) { return x + y * 4; }
+/* A 64-bit product of a 32-bit value, one of whose two is a constant. */
+API i64 wide_times12(unsigned *n, i64 *add, i64 pick) {
+    unsigned x = *n;
+    if (pick & 1)
+        x = 0x80000000u;
+    return (i64)x * 12 + *add;
+}

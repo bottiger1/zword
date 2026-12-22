@@ -5429,6 +5429,84 @@ fn integer_idioms_print_as_the_source_operation() {
     }
 }
 
+/// The pseudocode `zword decompile` answers `args` with.
+fn decompiled(store: &Path, args: &[&str]) -> String {
+    let args: Vec<&str> = std::iter::once("decompile")
+        .chain(args.iter().copied())
+        .collect();
+    ok(store, &args)["pseudocode"].as_str().unwrap().to_owned()
+}
+
+/// `wide_times12` of the same files widens a 32-bit value and multiplies
+/// it by 12 in 64 bits; on one path the value is 0x80000000. In C the
+/// product of two 32-bit constants is 32 bits wide (0 here), so the text
+/// widens one or prints the product, 0x600000000.
+#[test]
+fn a_64_bit_product_of_a_32_bit_constant_is_not_printed_in_32_bits() {
+    for (file, address, by_two) in [
+        ("ints.so", "0x1170", "uint32_t*)rdi"),
+        ("ints.dll", "0x180001180", "(uint64_t)*rcx"),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/integer_idioms")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-wide-product-{file}"), &bytes);
+        let store = cold.store("store");
+        let text = decompiled(&store, &[&cold.path, address]);
+        assert!(text.contains(by_two), "{file}: {text}");
+        assert!(
+            text.contains("(uint64_t)0x80000000 * 0xc") || text.contains("0x600000000"),
+            "{file}: {text}"
+        );
+    }
+}
+
+/// `tests/fixtures/leftover_results` (see its README; the return types are
+/// the source's): the readable view guesses `void`, marked, where RAX holds
+/// only what other work left at every return, and only there. A result set
+/// for the return or left by the last call keeps the register's type. A
+/// function that writes AL alone returns a byte. The stored text claims
+/// none of it.
+#[test]
+fn a_return_register_left_over_from_other_work_is_guessed_void() {
+    let bytes = include_bytes!("fixtures/leftover_results/results.dll");
+    let cold = Cold::new("onecall-leftover-results", bytes);
+    let store = cold.store("store");
+    let head = |text: &str, name: &str| {
+        text.lines()
+            .find(|line| line.contains(&format!(" {name}(")) && line.ends_with('{'))
+            .unwrap_or_else(|| panic!("{name}: {text}"))
+            .to_owned()
+    };
+    for (name, readable) in [
+        ("v_call_then_store", "void /*~*/ "),
+        ("r_last_call", "/*?*/ uint64_t "),
+        ("r_next_limit", "/*?*/ uint64_t "),
+        ("r_find", "uint64_t "),
+        ("b_check", "uint8_t /*~*/ "),
+    ] {
+        let text = decompiled(&store, &[&cold.path, name, "--readable"]);
+        assert!(head(&text, name).starts_with(readable), "{name}: {text}");
+        let stored = decompiled(&store, &[&cold.path, name]);
+        assert!(!stored.contains("/*~"), "{name}: {stored}");
+        assert!(
+            head(&stored, name)
+                .trim_start_matches("/*?*/ ")
+                .starts_with("uint64_t "),
+            "{name}: {stored}"
+        );
+    }
+    // The call stays, and the byte is returned as the source writes it.
+    let text = decompiled(&store, &[&cold.path, "v_call_then_store", "--readable"]);
+    assert!(text.contains("sub_180001030("), "{text}");
+    assert!(!text.contains("return /*?*/"), "{text}");
+    let text = decompiled(&store, &[&cold.path, "b_check", "--readable"]);
+    assert_eq!(text.matches("return 1;").count(), 2, "{text}");
+}
+
 /// `tests/fixtures/inline_mem` (see its README): `rep stos` and `rep
 /// movs` with the direction flag clear print as the `memset` / `memcpy`
 /// they have the effect of; a fill whose bytes differ and a backward copy
@@ -12661,9 +12739,10 @@ fn half_loads_and_repeated_constants_under_a_float_are_the_whole_register() {
 /// header, and leaves out the -2 the FH3 `FuncInfo` places in the frame.
 /// It keeps what is no save: a register an `asm` put in a local array the
 /// function indexes, a slot a call is handed, a home slot that holds an
-/// argument, and a `volatile` local of the program's own set to -2. Where
-/// the frame is not known (an `alloca`) it keeps the saves. A sweep's
-/// export prints the same view.
+/// argument, and a `volatile` local of the program's own set to -2. An
+/// `alloca` below the saves (`stack_room`) is no reason to keep them; a
+/// slot of a save whose address a call may be handed (`handed`) is. A
+/// sweep's export prints the same view.
 #[test]
 fn the_readable_view_names_the_saves_and_the_exception_state_it_leaves_out() {
     const MINUS_TWO: &str = "= 0xfffffffffffffffe;";

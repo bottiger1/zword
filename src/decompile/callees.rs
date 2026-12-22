@@ -120,6 +120,9 @@ fn full_strength(row: &crate::libsig::matcher::MatchRow) -> bool {
         && row.references.confirmed >= 1
 }
 
+/// The most names the header lists for one callee.
+const MAX_LISTED_NAMES: usize = 3;
+
 /// Library names a binary's applied signatures suggest for starts no
 /// table names, without an exact match, each with the evidence text the
 /// default view prints:
@@ -128,13 +131,14 @@ fn full_strength(row: &crate::libsig::matcher::MatchRow) -> bool {
 ///   `name (set S, prototype: N parameters)`, which the readable view
 ///   names (`guesses`); `prototype` gives that part for a raw name;
 /// - any other tentative row: `possibly name (set S)`, a candidate only;
-/// - an ambiguous row: `one of a, b (set S)`.
+/// - an ambiguous row: `one of a, b (set S)`, past [`MAX_LISTED_NAMES`]
+///   `one of a, b, c and N more (set S)` (the annotations list them all).
 fn evidence_rows<'a>(
     applied: &'a crate::libsig::stored::Applied,
     prototype: &'a dyn Fn(&str) -> Option<String>,
 ) -> impl Iterator<Item = (u64, String)> + 'a {
     applied.doc.matches.iter().filter_map(move |row| {
-        let (names, more, row) = crate::libsig::stored::resemblance(row)?;
+        let (names, mut more, row) = crate::libsig::stored::resemblance(row)?;
         let mut declared = None;
         let mut text = match names.as_slice() {
             [name] if row.tentative => {
@@ -147,7 +151,11 @@ fn evidence_rows<'a>(
                     format!("possibly {}", c_identifier(name))
                 }
             }
-            _ => format!("one of {}", names.join(", ")),
+            _ => {
+                let listed = names.len().min(MAX_LISTED_NAMES);
+                more += names.len() - listed;
+                format!("one of {}", names[..listed].join(", "))
+            }
         };
         if more > 0 {
             text.push_str(&format!(" and {more} more"));
