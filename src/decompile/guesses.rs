@@ -65,6 +65,11 @@
 //!   one structure local whose members are the objects and slots guessed
 //!   from the function's own accesses (`super::stack_objects`).
 //!
+//! - vtable by its form: the class layer names a table without a `_ZTV`
+//!   symbol, `&Dog::vftable`, when it has the form {offset, typeinfo of the
+//!   class, code...}. The `// assumes:` line says so and lists the tables;
+//!   the names themselves carry no mark.
+//!
 //! Other layers make guesses of their own in this mode (the class layer
 //! types parameters and `this`, and names a virtual call by its object's
 //! static type's slot function); they hand their counts to [`apply`].
@@ -81,6 +86,14 @@ pub const MARKER: &str = "/*~*/";
 /// library code: `<words> RESEMBLES: sub_X ~ name (set S), sub_Y ~ one of
 /// a, b (set S)`.
 pub const RESEMBLES: &str = "whose code resembles library code without an exact match (not named)";
+
+/// The key of the class layer's `readable` object that lists the tables it
+/// named as vtables because they have the form of one.
+pub const ASSUMED_VTABLES: &str = "assumed_vtables";
+
+/// The `// assumes:` clause those names rest on, before their list.
+const VTABLES_BY_FORM: &str = "tables of the form {offset, typeinfo of a class, code...} are the \
+     classes' vtables";
 
 /// What the answer's `readable` object says about the marks.
 pub const NOTE: &str = "--readable: each /*~*/ marks the likelier of the renderings the code \
@@ -220,6 +233,10 @@ impl Candidate {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Guesses {
     counts: BTreeMap<Candidate, usize>,
+    /// The tables the text names as vtables by their form alone
+    /// (`Dog::vftable (g_4038)`). The `// assumes:` line lists them; they
+    /// are not marked and not counted.
+    assumed_vtables: Vec<String>,
 }
 
 impl Guesses {
@@ -241,6 +258,13 @@ impl Guesses {
     pub fn from_json(value: &Value) -> Self {
         let mut guesses = Self::default();
         if let Some(object) = value.as_object() {
+            guesses.assumed_vtables = object
+                .get(ASSUMED_VTABLES)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|name| Some(name.as_str()?.to_owned()))
+                .collect();
             for (key, count) in object {
                 if let (Some(candidate), Some(count)) = (Candidate::from_key(key), count.as_u64()) {
                     guesses.add(candidate, count as usize);
@@ -343,7 +367,34 @@ pub fn apply_framed_with(
         let at = declaration(lines).unwrap_or(0);
         lines.insert(at, line);
     }
+    assume_vtables(lines, &guesses.assumed_vtables);
     guesses
+}
+
+/// Say in the `// assumes:` line which tables the text names as vtables by
+/// their form: at the end of the one the text has, or in a line of its own
+/// before the count of guesses, or the declaration, or a page's first line.
+fn assume_vtables(lines: &mut Vec<String>, tables: &[String]) {
+    if tables.is_empty() {
+        return;
+    }
+    let clause = format!("{VTABLES_BY_FORM}: {}", tables.join(", "));
+    let declared = declaration(lines);
+    let head = declared.unwrap_or(lines.len());
+    if let Some(line) = lines[..head]
+        .iter_mut()
+        .find(|line| line.starts_with("// assumes: "))
+    {
+        line.push_str("; ");
+        line.push_str(&clause);
+        return;
+    }
+    let end = declared.unwrap_or(0);
+    let at = lines[..end]
+        .iter()
+        .position(|line| line.starts_with("// guesses: "))
+        .unwrap_or(end);
+    lines.insert(at, format!("// assumes: {clause}"));
 }
 
 /// [`apply`] to the `pseudocode` of a decompile answer, after every other
@@ -382,7 +433,7 @@ pub fn apply_answer_framed(
         convention,
         private_slots,
     );
-    if guesses.total() > 0 {
+    if guesses.total() > 0 || !guesses.assumed_vtables.is_empty() {
         let mut out = String::with_capacity(text.len() + 64);
         for line in &lines {
             out.push_str(line);

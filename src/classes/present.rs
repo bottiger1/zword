@@ -16,9 +16,11 @@
 //!   such a name in place of the callee too, marked as a guess. A call to a
 //!   slot function that the tables do not name (`sub_...`) shows
 //!   `Class::slot_N`. Lines are never added or removed.
-//! - `decompile`: the address of a vtable whose RTTI names its class prints
-//!   as `&Class::vftable` instead of `&g_<address>` ([`vtable_name`]);
-//!   `classes.vtables` lists the tables named.
+//! - `decompile`: the address of a table proven to be a class's vtable
+//!   ([`vtable_basis`]) prints as `&Class::vftable` instead of
+//!   `&g_<address>` ([`vtable_name`]); `classes.vtables` lists the tables
+//!   named. `--readable` also names those that only have the form of a
+//!   vtable, and the `// assumes:` line lists them.
 //! - `decompile`, with or without classes: the declaration shows the
 //!   parameter types the function's own Itanium symbol spells when their
 //!   count is the decompiler's and each takes one integer location, and a
@@ -2084,10 +2086,18 @@ fn decompile(session: &Session<'_>, answer: &Value, readable: bool) -> Option<Ad
         }
         value["fields"] = fields;
     }
-    if let Some((rows, named)) = vtable_names(session, &lines, &mut texts, &mut changed) {
+    // The line records of an answer with evidence have no `// assumes:` line
+    // to say what an assumed name rests on.
+    let assume = readable && !evidence;
+    let mut assumed = Vec::new();
+    if let Some(found) = vtable_names(session, &lines, &mut texts, &mut changed, assume) {
         let value = value.get_or_insert_with(|| json!({"applied": true, "substitutions": 0}));
-        value["substitutions"] = json!(value["substitutions"].as_u64().unwrap_or(0) + named as u64);
-        value["vtables"] = json!(rows);
+        value["substitutions"] =
+            json!(value["substitutions"].as_u64().unwrap_or(0) + found.places as u64);
+        if !found.rows.is_empty() {
+            value["vtables"] = json!(found.rows);
+        }
+        assumed = found.assumed;
     }
     if virtual_guesses > 0
         && let Some(value) = value.as_mut()
@@ -2098,6 +2108,11 @@ fn decompile(session: &Session<'_>, answer: &Value, readable: bool) -> Option<Ad
             virtual_guesses,
         );
         value["readable"] = guesses.candidates_json();
+    }
+    if !assumed.is_empty()
+        && let Some(value) = value.as_mut()
+    {
+        value["readable"][crate::decompile::guesses::ASSUMED_VTABLES] = json!(assumed);
     }
     let mut addition = Addition {
         pseudocode: None,
@@ -2676,16 +2691,56 @@ fn virtual_layer(
     Some(value)
 }
 
+/// The vtables [`vtable_names`] named.
+struct NamedVtables {
+    /// A row of `classes.vtables` for each table the image proves.
+    rows: Vec<Value>,
+    /// The tables only assumed to be vtables: `Dog::vftable (g_4038)`.
+    assumed: Vec<String>,
+    /// How many places print one.
+    places: usize,
+}
+
+/// What proves that `table` is a vtable of the class its header names: its
+/// MSVC complete object locator, which source code cannot write, or the ELF
+/// `_ZTV` symbol that covers it. An Itanium header without the symbol, an
+/// offset word and a `type_info` pointer before code addresses, proves
+/// nothing: `struct { long flags; const std::type_info *type; Make make; }`
+/// has the same bytes, and any code may store its address as a constructor
+/// does.
+fn vtable_basis(model: &ClassModel, table: &super::Vtable) -> Option<&'static str> {
+    match table.source {
+        super::Source::MsvcRtti => Some("locator"),
+        super::Source::ItaniumRtti if model.symbol_vtables.contains(&table.address) => {
+            Some("symbol")
+        }
+        _ => None,
+    }
+}
+
+/// Whether `table` has the form of a vtable: an Itanium header before slots
+/// of which one holds code or the runtime's `__cxa_pure_virtual`. (The
+/// destructor slots of an abstract class may be null.)
+fn vtable_form(table: &super::Vtable) -> bool {
+    table.source == super::Source::ItaniumRtti
+        && table.slots.iter().any(|slot| match slot {
+            super::SlotTarget::Code(_) => true,
+            super::SlotTarget::Import(name) => name.split('@').next() == Some("__cxa_pure_virtual"),
+            super::SlotTarget::Null => false,
+        })
+}
+
 /// Name the vtables whose address the returned lines print as an unnamed
 /// data object (`&g_1801caee0`), in `texts`: `&Dog::vftable`. Only a table
-/// the image's RTTI gives a class is named ([`vtable_name`]). Returns a row
-/// for each table named, and how many places print one.
+/// proven to be one is named ([`vtable_basis`]), and with `assume` also one
+/// that has the form ([`vtable_form`]).
 fn vtable_names(
     session: &Session<'_>,
     lines: &[crate::decompile::SourceLine],
     texts: &mut [String],
     changed: &mut BTreeSet<usize>,
-) -> Option<(Vec<Value>, usize)> {
+    assume: bool,
+) -> Option<NamedVtables> {
     let mut places: Vec<(usize, u64, String)> = Vec::new();
     for (position, (line, text)) in lines.iter().zip(texts.iter()).enumerate() {
         for token in &line.tokens {
@@ -2705,14 +2760,18 @@ fn vtable_names(
     if places.is_empty() {
         return None;
     }
-    let (index, model) = super::tools::prepared(session, false).ok()?.ok()?;
-    let (_, image) = session.image().ok()?.as_ref().ok()?;
-    let mut prover = super::proven_table::Prover::new(image, &index, &model);
-    let mut names: BTreeMap<u64, Option<(String, &'static str)>> = BTreeMap::new();
+    let (_, model) = super::tools::prepared(session, false).ok()?.ok()?;
+    // Each table's name and what proves it.
+    let mut names: BTreeMap<u64, Option<(String, Option<&'static str>)>> = BTreeMap::new();
+    let mut shown = BTreeSet::new();
     let mut named = 0usize;
     for (position, address, printed) in places {
         let Some((name, _)) = names.entry(address).or_insert_with(|| {
-            let basis = prover.basis(address)?;
+            let table = &model.vtables[*model.by_address.get(&address)?];
+            let basis = vtable_basis(&model, table);
+            if basis.is_none() && !(assume && vtable_form(table)) {
+                return None;
+            }
             Some((vtable_name(&model, address)?, basis))
         }) else {
             continue;
@@ -2741,29 +2800,40 @@ fn vtable_names(
         if replaced > 0 {
             *text = out;
             named += replaced;
+            shown.insert(address);
             changed.insert(position);
         }
     }
     if named == 0 {
         return None;
     }
-    let rows = names
-        .into_iter()
-        .filter_map(|(address, name)| {
-            let table = &model.vtables[*model.by_address.get(&address)?];
-            let (name, basis) = name?;
-            Some(json!({
+    let mut rows = Vec::new();
+    let mut assumed = Vec::new();
+    for (address, name) in names {
+        let Some((name, basis)) = name.filter(|_| shown.contains(&address)) else {
+            continue;
+        };
+        let Some(basis) = basis else {
+            assumed.push(format!("{name} (g_{address:x})"));
+            continue;
+        };
+        let table = &model.vtables[*model.by_address.get(&address)?];
+        if rows.len() < MAX_ROWS {
+            rows.push(json!({
                 "address": hex(address),
                 "name": name,
                 "basis": basis,
                 "class": shown_class(&model.classes[table.class?])?,
                 "subobject_offset": table.offset,
                 "source": table.source,
-            }))
-        })
-        .take(MAX_ROWS)
-        .collect();
-    Some((rows, named))
+            }));
+        }
+    }
+    Some(NamedVtables {
+        rows,
+        assumed,
+        places: named,
+    })
 }
 
 /// The name of the vtable whose first slot is at `address`, when the RTTI

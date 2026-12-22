@@ -16,17 +16,23 @@ inlined there, those of Left, Right and Both are not.
 - Both files define a class `Hidden` in an anonymous namespace.
 - `Inner` is a class of the function `make_local`.
 
-`proofs.so` (GCC 14, stripped) has `proofs.cpp`: one class for each thing that
-proves a vtable no symbol names, and one without.
+`proofs.so` (GCC 14, stripped) has `proofs.cpp`: classes whose vtables no
+symbol names.
 
 - `File`: its two destructors store its table.
 - `Button`: one function stores its two tables into one object.
 - `Node` is abstract. GCC writes 0 for its destructors, so its first slot is
   null, and the next holds `__cxa_pure_virtual`. Its constructor is not inlined.
-- `Sum` derives from Node. `new_sum` calls Node's constructor on the object it
-  then stores Sum's table into. `make_sum` does the same on the stack, which
-  alone would prove nothing.
+- `Sum` derives from Node.
 - `Plain`: only an inlined constructor stores its table.
+
+`rows.so` (GCC 14, stripped) has `rows.cpp`, where a program's own data is all
+of that as well and still no vtable. A row is a number, a `type_info` and
+functions: `serial`'s two functions store the row's address, `quota` holds
+`__cxa_pure_virtual`, the two rows of `pairs` go into one object, and the
+address of `torch` goes where an object of a base of Torch was. Serial, Quota
+and Pair have no virtual function. So without a symbol no Itanium table is
+proven, and only `--readable` names one, as an assumption it states.
 
 `registry.so` (stripped) and `registry_symbols.so` have `registry.cpp`: rows
 of a number, a `type_info` and functions, which have the bytes of a vtable and

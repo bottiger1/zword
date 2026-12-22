@@ -1,4 +1,4 @@
-// One class for each thing that proves a vtable without a symbol, and one with none. Built by build.sh; see README.md.
+// Classes whose vtables no symbol names, with what code does to a vtable. Built by build.sh; see README.md.
 #include "proofs.h"
 
 // The destructor in its table stores its address before it calls `note`.
@@ -31,7 +31,7 @@ struct Node {
 struct Sum : Node {
     int eval() override { return (int)line + 4; }
 };
-// Nothing here tells its constructor from code that stores the address of an array.
+// Only an inlined constructor stores its table.
 struct Plain {
     int value;
     Plain(int v) : value(v) {}

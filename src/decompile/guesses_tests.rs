@@ -738,3 +738,37 @@ fn a_call_argument_with_only_its_low_byte_written_is_that_byte_as_a_guess() {
         ]
     );
 }
+
+/// Names that rest on a table's form are listed by the `// assumes:` line:
+/// the one the text has, or one of its own, also on a later page.
+#[test]
+fn assumed_vtables_are_listed_by_the_assumes_line() {
+    const CLAUSE: &str = "tables of the form {offset, typeinfo of a class, code...} are the \
+                          classes' vtables: Dog::vftable (g_4038), Cat::vftable (g_4060)";
+    let shown = |text: &str, offset: usize| {
+        let mut answer = json!({
+            "offset": offset,
+            "pseudocode": text,
+            "classes": {"readable": {
+                "virtual_target": 1,
+                "assumed_vtables": ["Dog::vftable (g_4038)", "Cat::vftable (g_4060)"],
+            }},
+        });
+        apply_answer(&mut answer);
+        assert_eq!(answer["readable"]["guesses"], 1);
+        answer["pseudocode"].as_str().unwrap().to_owned()
+    };
+    let count = "// guesses: 1 marked /*~*/ (virtual call target 1)";
+    assert_eq!(
+        shown("// assumes: no aliasing\nvoid f(void) {\n}\n", 0),
+        format!("// assumes: no aliasing; {CLAUSE}\n{count}\nvoid f(void) {{\n}}\n")
+    );
+    assert_eq!(
+        shown("void f(void) {\n}\n", 0),
+        format!("// assumes: {CLAUSE}\n{count}\nvoid f(void) {{\n}}\n")
+    );
+    assert_eq!(
+        shown("    g();\n}\n", 40),
+        format!("// assumes: {CLAUSE}\n{count}\n    g();\n}}\n")
+    );
+}
