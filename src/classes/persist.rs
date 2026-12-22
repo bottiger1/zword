@@ -727,21 +727,21 @@ pub struct CallsRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parameters: Vec<RecordedParameter>,
     /// The functions whose summaries the parameter classes were read
-    /// from, and the stored graph each was read from (`None`: the store
-    /// had none), by function: the record holds only while the store
-    /// still gives those graphs.
+    /// from, and the stored graph each was read from (`None`: no finished
+    /// sweep had one), by function: the record holds only while an answer
+    /// would still read those graphs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<(u64, Option<String>)>,
 }
 
 impl CallsRecord {
-    /// Whether the store still gives every function the record read the
-    /// graph it read.
-    pub fn inputs_hold(&self, root: &Path, binary_id: &str) -> bool {
-        self.inputs.iter().all(|(entry, graph)| {
-            store::best_function_graph_id(root, binary_id, *entry)
-                .is_ok_and(|current| current == *graph)
-        })
+    /// Whether an answer would read every function the record read from the
+    /// graph it read: `graph_of` gives the graph of a function
+    /// ([`super::propagate::graph_of`]).
+    pub fn inputs_hold(&self, graph_of: impl Fn(u64) -> Option<String>) -> bool {
+        self.inputs
+            .iter()
+            .all(|(entry, graph)| graph_of(*entry) == *graph)
     }
 }
 
@@ -1195,12 +1195,13 @@ mod tests {
             serde_json::to_value(&record).unwrap()
         );
         assert!(load_calls(&root, &id, &key("{}", "h")).unwrap().is_none());
-        // The store has no graph at 0x1040, as when it was read; one with
-        // a graph read there no longer holds.
-        assert!(read.inputs_hold(&root, &id));
+        // No sweep has a graph at 0x1040, as when it was read; one with a
+        // graph read there no longer holds.
+        let current = |_| None;
+        assert!(read.inputs_hold(current));
         let mut other = read.clone();
         other.inputs = vec![(0x1040, Some("graph".into()))];
-        assert!(!other.inputs_hold(&root, &id));
+        assert!(!other.inputs_hold(current));
         let _ = fs::remove_dir_all(&root);
     }
 }

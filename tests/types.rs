@@ -724,8 +724,7 @@ fn applied_types_travel_to_other_functions() {
         let store = scratch.0.join("store");
         let path = fixture(file, &scratch.0.join("in"));
         let path = path.to_str().unwrap();
-        // Every function is decompiled once, so the store holds the text
-        // of each caller.
+        // Types travel through the functions of a finished sweep.
         let first = run(&store, &["decompile", path, feed]);
         let id = first["binary_id"].as_str().unwrap().to_owned();
         let plain: Vec<String> = functions
@@ -737,6 +736,7 @@ fn applied_types_travel_to_other_functions() {
                     .to_owned()
             })
             .collect();
+        sweep(&store, &id);
         let defined = run(&store, &["types-define", &id, "--c", struct_dog]);
         assert_eq!(defined["status"], "applied", "{defined}");
         let applied = run(
@@ -826,6 +826,132 @@ fn applied_types_travel_to_other_functions() {
             assert!(again["types"].get("propagated").is_none(), "{again}");
         }
     }
+}
+
+/// Sweep every function of the binary `id`.
+fn sweep(store: &Path, id: &str) {
+    let prepared = run(store, &["sweep-prepare", id]);
+    let sweep_id = prepared["sweep_id"].as_str().unwrap().to_owned();
+    run(store, &["sweep-run", id, &sweep_id, "--all"]);
+}
+
+/// The text of `decompile --text` for the function at `address`.
+fn text(store: &Path, binary: &str, address: &str, flags: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+        .args(["decompile", binary, address, "--text"])
+        .args(flags)
+        .arg("--store")
+        .arg(store)
+        .output()
+        .expect("running zword");
+    assert!(output.status.success(), "{binary} {address}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// `tests/fixtures/extra_argument` (see its README): the caller sets a
+/// second argument register that the callee, whose prototype has one
+/// parameter, never reads. The text of the call is the same whether or not
+/// the callee was decompiled before.
+#[test]
+fn a_typed_call_shows_the_same_arguments_whatever_was_decompiled_before() {
+    let scratch = fixtures::Scratch::new("types-extra-argument");
+    let path = fixture("../extra_argument/extra.so", &scratch.0.join("in"));
+    let path = path.to_str().unwrap();
+    let mut shown = Vec::new();
+    for (number, order) in [
+        &["0x1000", "0x1020", "0x1040"][..],
+        &["0x1040", "0x1020", "0x1000"][..],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let store = scratch.0.join(format!("store-{number}"));
+        let applied = run(
+            &store,
+            &[
+                "types-apply",
+                path,
+                "--address",
+                "0x1040",
+                "--signature",
+                "long scale(long a)",
+            ],
+        );
+        assert_eq!(applied["status"], "applied", "{applied}");
+        let mut texts: Vec<(&str, String)> = order
+            .iter()
+            .map(|address| (*address, text(&store, path, address, &[])))
+            .collect();
+        texts.sort();
+        // `b * 5` is not among what the callee takes.
+        assert!(texts[0].1.contains("return scale(rdi + 1)"), "{texts:?}");
+        assert!(
+            texts[0]
+                .1
+                .contains("a callee's prototype lists every parameter it reads"),
+            "{texts:?}"
+        );
+        shown.push(texts);
+    }
+    assert_eq!(shown[0], shown[1]);
+}
+
+/// The types a signature gives other functions travel through a finished
+/// sweep only: without one, each function's text is the same in whatever
+/// order the functions are decompiled, and the answer says that no other
+/// function was read.
+#[test]
+fn types_do_not_travel_through_what_happens_to_be_stored() {
+    let scratch = fixtures::Scratch::new("types-order");
+    let path = fixture("../type_flow/dogs.so", &scratch.0.join("in"));
+    let path = path.to_str().unwrap();
+    let functions = [
+        "0x15e0", "0x1610", "0x1600", "0x14d0", "0x1570", "0x15b0", "0x1520",
+    ];
+    let mut shown = Vec::new();
+    for reversed in [false, true] {
+        let store = scratch.0.join(format!("store-{reversed}"));
+        let struct_dog = "struct Dog { int legs; int age; struct Dog *next; long weight; };";
+        run(&store, &["types-define", path, "--c", struct_dog]);
+        let applied = run(
+            &store,
+            &[
+                "types-apply",
+                path,
+                "--address",
+                "0x15e0",
+                "--signature",
+                "void feed(struct Dog *d)",
+            ],
+        );
+        assert_eq!(applied["status"], "applied", "{applied}");
+        let mut order = functions;
+        if reversed {
+            order.reverse();
+        }
+        let mut texts: Vec<(&str, String)> = order
+            .iter()
+            .map(|address| (*address, text(&store, path, address, &[])))
+            .collect();
+        texts.sort();
+        let answer = run(&store, &["decompile", path, "0x1610"]);
+        assert!(
+            answer["types"]["other_functions"]
+                .as_str()
+                .is_some_and(|other| other.starts_with("not read")),
+            "{answer}"
+        );
+        let id = answer["binary_id"].as_str().unwrap().to_owned();
+        sweep(&store, &id);
+        let answer = run(&store, &["decompile", path, "0x1610"]);
+        assert!(
+            answer["types"]["other_functions"]["sweep_id"].is_string(),
+            "{answer}"
+        );
+        assert_eq!(answer["types"]["propagated"]["count"], 1, "{answer}");
+        shown.push(texts);
+    }
+    assert_eq!(shown[0], shown[1]);
 }
 
 /// `tests/fixtures/msvc_members` (see its README): an MSVC DLL and its PDB.
