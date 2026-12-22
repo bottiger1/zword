@@ -3,7 +3,7 @@
 //! diff of the two pseudocode texts with addresses normalised.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Range,
 };
 
@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::{function_index::FunctionIndex, image::Image, onecall::hex};
 
 use super::{
+    align::{self, Class, Entity, Text, mark, unmarked},
     features::{
         Decoded, Features, FunctionDecoder, Hash, Isa, Layout, mapped_bytes, short_string_at,
         string_at,
@@ -39,7 +40,7 @@ const MAX_ANCHOR_DEPTH: usize = 8;
 /// Line comparisons the shortest diffs of the parts between anchors may
 /// take in all (each costs up to its lines times [`MAX_EDITS`]).
 const MAX_ANCHORED_WORK: usize = 100_000_000;
-const CONTEXT_LINES: usize = 3;
+pub(crate) const CONTEXT_LINES: usize = 3;
 
 /// One build of the pair.
 pub(crate) struct PairSide<'a> {
@@ -218,11 +219,11 @@ impl<'a> Labeller<'a> {
             Some(pair) => self.label(pair),
             None => {
                 let address = index.function(ordinal as usize).address;
-                format!(
-                    "{} function {} (unmatched)",
-                    if is_new { "new" } else { "old" },
-                    hex(address)
-                )
+                let build = if is_new { "new" } else { "old" };
+                match observed_name(index, ordinal as usize) {
+                    Some(name) => format!("{name} ({build} function {}, unmatched)", hex(address)),
+                    None => format!("{build} function {} (unmatched)", hex(address)),
+                }
             }
         }
     }
@@ -342,28 +343,6 @@ const DATA_TAGS: [u8; 4] = [5, 6, 7, 9];
 /// and read-only values, which are listed under `constants`.
 const PLACE_TAGS: [u8; 5] = [5, 6, 7, 9, READ_ONLY_VALUE];
 
-/// The addresses of the data places of one body whose keys `other` does
-/// not have, as [`data_places`] counts them.
-fn differing_places(decoded: &Decoded, keys: &[(u8, u64)], other: &[(u8, u64)]) -> HashSet<u64> {
-    let mut counts: HashMap<(u8, u64), usize> = HashMap::new();
-    for key in other {
-        *counts.entry(*key).or_default() += 1;
-    }
-    let mut out = HashSet::new();
-    for (reference, key) in decoded.references.iter().zip(keys) {
-        if reference.kind.is_transfer() || !PLACE_TAGS.contains(&(key.0 & !QUALIFIERS)) {
-            continue;
-        }
-        match counts.get_mut(key) {
-            Some(count) if *count > 0 => *count -= 1,
-            _ => {
-                out.insert(reference.target);
-            }
-        }
-    }
-    out
-}
-
 /// The references of one body whose keys are unproven (see
 /// [`super::matcher::UNPROVEN`]), as display labels: a call or a function
 /// taken as data by its name or address, a place by its data name and
@@ -379,7 +358,7 @@ fn unproven_references(
         .iter()
         .zip(keys)
         .filter(|(_, key)| key.0 & UNPROVEN != 0)
-        .map(|(reference, _)| {
+        .map(|(reference, key)| {
             let target = resolver.target(reference.kind, reference.target, reference.width);
             if let Target::Indirect(slot, _) = target {
                 return resolver.indirect_label(slot);
@@ -400,7 +379,15 @@ fn unproven_references(
                 None if reference.kind.is_transfer() => {
                     format!("code at {}", hex(reference.target))
                 }
-                None => resolver.data_label(reference.target),
+                None => match text_at(side.image, reference.target)
+                    .filter(|_| key.0 & !QUALIFIERS == TEXT_TAG)
+                {
+                    Some(text) => format!(
+                        "text {text:?} ({}): nothing says that the code reads no further",
+                        hex(reference.target)
+                    ),
+                    None => resolver.data_label(reference.target),
+                },
             }
         })
         .collect();
@@ -519,6 +506,11 @@ fn blocks(old: &Decoded, old_tokens: &[u32], new: &Decoded, new_tokens: &[u32]) 
     })
 }
 
+/// The text at `address`, short text too.
+fn text_at(image: &Image, address: u64) -> Option<String> {
+    string_at(image, address).or_else(|| short_string_at(image, address))
+}
+
 /// Calls of one body, each as what it calls (a pair, an import, an
 /// unmatched function or an address) and its display label; strings and
 /// constants as display labels.
@@ -527,10 +519,11 @@ fn references(
     side: &PairSide<'_>,
     resolver: &Resolver<'_>,
     labeller: &Labeller<'_>,
+    keys: &[(u8, u64)],
     is_new: bool,
 ) -> (Vec<(String, String)>, [Vec<String>; 2]) {
     let (mut calls, mut strings) = (Vec::new(), Vec::new());
-    for reference in &decoded.references {
+    for (reference, key) in decoded.references.iter().zip(keys) {
         let target = resolver.target(reference.kind, reference.target, reference.width);
         if reference.kind.is_transfer() {
             // An import at a version is named with it: `ext@VERS_1`. A
@@ -567,10 +560,11 @@ fn references(
                 _ => format!("address {is_new} {}", reference.target),
             };
             calls.push((key, label));
-        } else if let Target::String(_) = target
-            && let Some(text) = string_at(side.image, reference.target)
-                .or_else(|| short_string_at(side.image, reference.target))
+        } else if (matches!(target, Target::String(_)) || key.0 & !QUALIFIERS == TEXT_TAG)
+            && let Some(text) = text_at(side.image, reference.target)
         {
+            // Also text whose end nothing proves to be its place's (see
+            // `Place::text`): it reads the same in both builds or not.
             strings.push(text);
         }
     }
@@ -628,9 +622,11 @@ pub(crate) fn code(
     old: &PairSide<'_>,
     new: &PairSide<'_>,
     isa: Isa,
-) -> (Value, [HashSet<u64>; 2]) {
-    let old_resolver = Resolver::new(old.features, old.index, new.features, new.index);
-    let new_resolver = Resolver::new(new.features, new.index, old.features, old.index);
+) -> (Value, Correspondence) {
+    let mut old_resolver = Resolver::new(old.features, old.index, new.features, new.index);
+    let mut new_resolver = Resolver::new(new.features, new.index, old.features, old.index);
+    old_resolver.read_object_ends(old.image);
+    new_resolver.read_object_ends(new.image);
     let old_decoded = decode(old, isa);
     let new_decoded = decode(new, isa);
     let use_names = diff.header.use_names;
@@ -693,14 +689,16 @@ pub(crate) fn code(
     let old_tokens = tokens(&old_decoded, &old_keys);
     let new_tokens = tokens(&new_decoded, &new_keys);
     let labeller = Labeller::new(diff, pairs, old, new);
-    let (old_calls, [old_strings, old_constants]) =
-        references(&old_decoded, old, &old_resolver, &labeller, false);
+    let (old_calls, [old_strings, old_constants]) = references(
+        &old_decoded,
+        old,
+        &old_resolver,
+        &labeller,
+        &old_keys,
+        false,
+    );
     let (new_calls, [new_strings, new_constants]) =
-        references(&new_decoded, new, &new_resolver, &labeller, true);
-    let differing = [
-        differing_places(&old_decoded, &old_keys, &new_keys),
-        differing_places(&new_decoded, &new_keys, &old_keys),
-    ];
+        references(&new_decoded, new, &new_resolver, &labeller, &new_keys, true);
     let value = json!({
         "blocks": blocks(&old_decoded, &old_tokens, &new_decoded, &new_tokens),
         "calls": {
@@ -725,7 +723,285 @@ pub(crate) fn code(
         },
         "instructions": {"old": old_decoded.instructions.len(), "new": new_decoded.instructions.len()},
     });
-    (value, differing)
+    let correspondence = Correspondence::new(
+        map,
+        [
+            (&old_decoded, &old_keys, &old_resolver),
+            (&new_decoded, &new_keys, &new_resolver),
+        ],
+    );
+    (value, correspondence)
+}
+
+/// Which data places and callees of the two bodies correspond.
+pub(crate) struct Correspondence {
+    map: DataMap,
+    /// Old, then new.
+    sides: [Places; 2],
+    /// The number a place both builds have goes by, per key that proves it:
+    /// a reference key, or the new address the mapping of the builds gives.
+    ids: std::cell::RefCell<HashMap<(u8, u64), u32>>,
+    next_id: std::cell::Cell<u32>,
+    /// Tables whose rows moved, and places that hold other data, as lines of
+    /// the reply.
+    notes: Vec<Value>,
+}
+
+#[derive(Default)]
+struct Places {
+    known: HashMap<u64, Known>,
+    /// Places no reference of the other body names the like of.
+    differing: HashSet<u64>,
+    /// What unmatched code the body refers to does, by its address.
+    code: HashMap<u64, u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Known {
+    /// The same place as the other build's of this number.
+    Same(u32),
+    /// Holds what the key says; nothing says which place it is.
+    Holds(u64),
+}
+
+/// The key tag of text.
+const TEXT_TAG: u8 = 4;
+/// The key tag, of this module's own, of a place by its new address.
+const MAPPED_TAG: u8 = 0xff;
+/// The same, of a place by its name and offset.
+const NAMED_TAG: u8 = 0xfe;
+/// Places of one table that must have moved alike to be shown as one line.
+const MIN_SHIFTED: usize = 3;
+
+type Keyed<'a> = (&'a Decoded, &'a [(u8, u64)], &'a Resolver<'a>);
+
+impl Correspondence {
+    fn new(map: DataMap, bodies: [Keyed<'_>; 2]) -> Self {
+        let mut out = Self {
+            map,
+            sides: Default::default(),
+            ids: Default::default(),
+            next_id: Default::default(),
+            notes: Vec::new(),
+        };
+        let place = |tag: u8| {
+            let tag = tag & !QUALIFIERS;
+            PLACE_TAGS.contains(&tag) || tag == TEXT_TAG
+        };
+        let plain: [HashSet<(u8, u64)>; 2] = [bodies[0].1, bodies[1].1].map(|keys| {
+            keys.iter()
+                .map(|key| (key.0 & !QUALIFIERS, key.1))
+                .collect()
+        });
+        for (side, (decoded, keys, _)) in bodies.iter().enumerate() {
+            let mut proven: BTreeMap<u64, Vec<(u8, u64)>> = BTreeMap::new();
+            let mut held: HashMap<u64, u64> = HashMap::new();
+            let mut like: HashSet<u64> = HashSet::new();
+            let mut all: Vec<u64> = Vec::new();
+            for (reference, key) in decoded.references.iter().zip(*keys) {
+                let known = (key.0 & !QUALIFIERS, key.1);
+                if !place(key.0) || reference.kind.is_transfer() {
+                    let mut hash = Hash::new(known.0);
+                    hash.u64(known.1);
+                    out.sides[side].code.insert(reference.target, hash.finish());
+                    continue;
+                }
+                all.push(reference.target);
+                if plain[1 - side].contains(&known) {
+                    like.insert(reference.target);
+                }
+                // Text is what it says, wherever it lies.
+                if key.0 & UNPROVEN == 0 || known.0 == TEXT_TAG {
+                    let keys = proven.entry(reference.target).or_default();
+                    keys.push(known);
+                } else {
+                    held.entry(reference.target).or_insert_with(|| {
+                        let mut hash = Hash::new(known.0);
+                        hash.u64(known.1);
+                        hash.finish()
+                    });
+                }
+            }
+            for (address, mut keys) in proven {
+                if !like.contains(&address) {
+                    continue;
+                }
+                if keys
+                    .iter()
+                    .all(|key| key.0 != TEXT_TAG && key.0 != READ_ONLY_VALUE)
+                    && let Some(new) = out.new_address(side == 1, address)
+                {
+                    keys.push((MAPPED_TAG, new));
+                }
+                let id = out.id(&keys);
+                out.sides[side].known.insert(address, Known::Same(id));
+            }
+            for (address, key) in held {
+                out.sides[side]
+                    .known
+                    .entry(address)
+                    .or_insert(Known::Holds(key));
+            }
+            out.sides[side].differing = all
+                .into_iter()
+                .filter(|address| !like.contains(address))
+                .collect();
+        }
+        out.shifted_tables(&bodies);
+        out.other_data(&bodies);
+        out
+    }
+
+    /// The new build's address of a place the mapping of the builds puts
+    /// in both.
+    fn new_address(&self, is_new: bool, address: u64) -> Option<u64> {
+        if is_new {
+            self.map.covering(address).map(|_| address)
+        } else {
+            self.map.mapped(address)
+        }
+    }
+
+    /// The number of the place `keys` prove.
+    fn id(&self, keys: &[(u8, u64)]) -> u32 {
+        let mut ids = self.ids.borrow_mut();
+        let id = keys
+            .iter()
+            .find_map(|key| ids.get(key).copied())
+            .unwrap_or_else(|| self.fresh());
+        for key in keys {
+            ids.entry(*key).or_insert(id);
+        }
+        id
+    }
+
+    fn fresh(&self) -> u32 {
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
+        id
+    }
+
+    fn known(&self, is_new: bool, address: u64) -> Option<Known> {
+        let side = &self.sides[usize::from(is_new)];
+        if side.differing.contains(&address) {
+            return None;
+        }
+        if let Some(known) = side.known.get(&address) {
+            return Some(*known);
+        }
+        let new = self.new_address(is_new, address)?;
+        Some(Known::Same(self.id(&[(MAPPED_TAG, new)])))
+    }
+
+    fn differs(&self, is_new: bool, address: u64) -> bool {
+        self.sides[usize::from(is_new)].differing.contains(&address)
+    }
+
+    /// Places both bodies name whose position corresponds (one name and
+    /// offset, or a writable place where the mapping of the builds puts it)
+    /// but whose data does not: the code names the same place, and one line
+    /// each says that the data differs.
+    fn other_data(&mut self, bodies: &[Keyed<'_>; 2]) {
+        let mut found: [BTreeMap<(u8, u64), u64>; 2] = Default::default();
+        for (side, (decoded, keys, resolver)) in bodies.iter().enumerate() {
+            for (reference, key) in decoded.references.iter().zip(*keys) {
+                let address = reference.target;
+                if reference.kind.is_transfer() || !self.sides[side].differing.contains(&address) {
+                    continue;
+                }
+                let position = match resolver.data_name_key(address) {
+                    Some(name) if resolver.data_name_at(address).is_some() => {
+                        Some((NAMED_TAG, name))
+                    }
+                    _ if matches!(key.0 & !QUALIFIERS, 5 | 9) => self
+                        .new_address(side == 1, address)
+                        .map(|new| (MAPPED_TAG, new)),
+                    _ => None,
+                };
+                if let Some(position) = position {
+                    found[side].insert(position, address);
+                }
+            }
+        }
+        for (position, old) in &found[0] {
+            let Some(new) = found[1].get(position) else {
+                continue;
+            };
+            let id = self.fresh();
+            for (side, address) in [(0, *old), (1, *new)] {
+                self.sides[side].differing.remove(&address);
+                self.sides[side].known.insert(address, Known::Same(id));
+            }
+            self.notes.push(json!({
+                "kind": "data",
+                "text": format!(
+                    "{} -> {}: the same place, but the data it holds differs, or where that data ends is not proven the same",
+                    bodies[0].2.data_label(*old),
+                    bodies[1].2.data_label(*new),
+                ),
+            }));
+        }
+    }
+
+    /// Tables (one data symbol of both builds, holding other data in each)
+    /// where every place the code names from some offset on lies the same
+    /// distance further in the new build: rows were added or removed. The
+    /// code is shown as naming the same places, and one line says so.
+    fn shifted_tables(&mut self, bodies: &[Keyed<'_>; 2]) {
+        type Offsets = BTreeMap<u64, u64>;
+        let mut tables: BTreeMap<&str, [Offsets; 2]> = BTreeMap::new();
+        for (side, (decoded, keys, resolver)) in bodies.iter().enumerate() {
+            for (reference, key) in decoded.references.iter().zip(*keys) {
+                if !reference.kind.is_transfer()
+                    && DATA_TAGS.contains(&(key.0 & !QUALIFIERS))
+                    && let Some((name, offset)) = resolver.data_name_at(reference.target)
+                {
+                    tables.entry(name).or_default()[side].insert(offset, reference.target);
+                }
+            }
+        }
+        for (name, [old, new]) in tables {
+            let differs = |side: usize, places: &Offsets| {
+                places
+                    .values()
+                    .any(|address| self.sides[side].differing.contains(address))
+            };
+            if old.len() != new.len() || !differs(0, &old) || !differs(1, &new) {
+                continue;
+            }
+            let rows: Vec<((u64, u64), (u64, u64))> = old
+                .into_iter()
+                .zip(new)
+                .skip_while(|(old, new)| old.0 == new.0)
+                .collect();
+            let Some((first, last)) = rows.first().zip(rows.last()) else {
+                continue;
+            };
+            let by = first.1.0.wrapping_sub(first.0.0) as i64;
+            if rows.len() < MIN_SHIFTED
+                || rows
+                    .iter()
+                    .any(|(old, new)| new.0.wrapping_sub(old.0) as i64 != by)
+            {
+                continue;
+            }
+            let sign = if by < 0 { "-" } else { "+" };
+            self.notes.push(json!({"kind": "moved_rows", "text": format!(
+                "{name}: the {} places named from +{:#x} to +{:#x} lie at {sign}{:#x} in the new build (rows added or removed before them); what the rows hold is not compared here",
+                rows.len(),
+                first.0.0,
+                last.0.0,
+                by.unsigned_abs(),
+            )}));
+            for ((_, old), (_, new)) in &rows {
+                let id = self.fresh();
+                for (side, address) in [(0, old), (1, new)] {
+                    self.sides[side].differing.remove(address);
+                    self.sides[side].known.insert(*address, Known::Same(id));
+                }
+            }
+        }
+    }
 }
 
 /// One pseudocode line and, per token, the addresses of the instructions
@@ -746,8 +1022,6 @@ pub(crate) struct OperandAddresses {
     by_instruction: HashMap<u64, (Vec<u64>, Vec<u64>)>,
     /// Every address an operand names.
     targets: Vec<u64>,
-    /// The data places the other build has nothing compared equal to.
-    differing: HashSet<u64>,
 }
 
 /// Most displacements combined with the targets when a line's
@@ -829,32 +1103,86 @@ impl OperandAddresses {
     }
 }
 
-/// Rewrites the addresses in pseudocode of one build so the text of two
-/// builds compares: a function becomes its pair label, an address inside
-/// the function `L<n>`, a string its quoted text, other mapped addresses
-/// `data_<n>`, and the offset from the address of a data name or label
-/// `off_<n>`, numbered by first use. Data and offsets are renamed only
-/// where the place compares equal to one of the other build (the same
-/// bytes, moved); a place the comparison lists as differing stays as
-/// printed. A number is rewritten only where the instructions the
-/// decompiler printed it from use it as an address: a constant that
-/// equals an address used elsewhere, or that falls in a mapped range,
-/// stays a number, as decompile shows it.
+/// The numbers places both builds have are shown with (`data_<n>`), by
+/// their number in the [`Correspondence`].
+type Numbers = std::cell::RefCell<HashMap<u32, usize>>;
+
+/// Rewrites pseudocode of one build so the text of two builds compares. A
+/// function becomes its pair label and a string its quoted text. What each
+/// text numbers or places its own way becomes an entity of [`align`]: the
+/// variables and labels the decompiler numbers, the structures it names by
+/// the function's address, offsets in the frame, and data places: `data_<n>`
+/// for one both builds are proven to have (`off_<n>` for an offset from a
+/// name that makes its address), `data_u<n>` for one nothing proves to
+/// correspond. A place the comparison finds nothing like in the other build
+/// stays as printed. A number is rewritten only where the instructions the
+/// decompiler printed it from use it as an address: a constant that equals
+/// an address used elsewhere, or that falls in a mapped range, stays a
+/// number, as decompile shows it.
 pub(crate) struct Normaliser<'a> {
     labeller: &'a Labeller<'a>,
     side: &'a PairSide<'a>,
     layout: Layout,
     addresses: &'a OperandAddresses,
+    places: &'a Correspondence,
+    numbers: &'a Numbers,
+    /// Names the images give to something of their own that read like a
+    /// name the decompiler numbers.
+    fixed: &'a HashSet<String>,
     is_new: bool,
+    entities: Vec<Entity>,
+    /// What an address inside the text's numbers reads as, once asked.
     labels: HashMap<u64, String>,
     offsets: HashMap<u64, String>,
-    data_names: Option<HashMap<&'a str, u64>>,
+    /// The entity of each numbered name, frame offset and callee.
+    named: HashMap<String, usize>,
+    /// The address of each data name as the tables and as the decompiler
+    /// write it, `None` for one that several places have.
+    data_names: Option<HashMap<String, Option<u64>>>,
     /// The address last written as a label on the current line, and where
     /// its label starts and ends in the output.
     last: Option<(usize, usize, u64)>,
+    /// Functions shown by the other build's name, with how decompile
+    /// prints them.
+    unnamed: BTreeMap<String, String>,
     next_label: usize,
-    next_data: usize,
-    next_offset: usize,
+    next_unproven: usize,
+}
+
+/// What a name the decompiler gives by counting, or by an address or
+/// offset of this function, names: `v12`, `local_38`, `landing_pad_401080`,
+/// `s_401000_2`.
+fn numbered(word: &str) -> Option<Class> {
+    let hex = |text: &str| {
+        !text.is_empty() && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let decimal = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    if word.strip_prefix('v').is_some_and(decimal) || word.strip_prefix("local_").is_some_and(hex) {
+        return Some(Class::Variable);
+    }
+    if word.strip_prefix("landing_pad_").is_some_and(hex) {
+        return Some(Class::Label);
+    }
+    let (address, number) = word.strip_prefix("s_")?.split_once('_')?;
+    (hex(address) && decimal(number)).then_some(Class::Structure)
+}
+
+/// The names of either build that read as [`numbered`].
+fn fixed_names(sides: [&PairSide<'_>; 2]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for side in sides {
+        for ordinal in 0..side.index.name_count() {
+            let name = side.index.name(ordinal);
+            for text in [Some(name.name), name.detail].into_iter().flatten() {
+                let last = text.split('(').next().unwrap_or(text);
+                let last = last.rsplit(':').next().unwrap_or(last);
+                if numbered(last).is_some() {
+                    out.insert(last.to_owned());
+                }
+            }
+        }
+    }
+    out
 }
 
 impl<'a> Normaliser<'a> {
@@ -863,43 +1191,145 @@ impl<'a> Normaliser<'a> {
         side: &'a PairSide<'a>,
         is_new: bool,
         addresses: &'a OperandAddresses,
+        places: &'a Correspondence,
+        numbers: &'a Numbers,
+        fixed: &'a HashSet<String>,
     ) -> Self {
         Self {
             labeller,
             side,
             layout: Layout::new(side.image),
             addresses,
+            places,
+            numbers,
+            fixed,
             is_new,
+            entities: Vec::new(),
             labels: HashMap::new(),
             offsets: HashMap::new(),
+            named: HashMap::new(),
             data_names: None,
             last: None,
             next_label: 0,
-            next_data: 0,
-            next_offset: 0,
+            unnamed: BTreeMap::new(),
+            next_unproven: 0,
         }
+    }
+
+    fn entity(&mut self, class: Class, text: String, printed: &str) -> String {
+        self.entities.push(Entity {
+            class,
+            text,
+            printed: printed.to_owned(),
+        });
+        mark(self.entities.len() - 1)
+    }
+
+    /// The entity of a name, frame offset or callee, made on first use.
+    fn once(&mut self, key: String, class: Class, text: &str, printed: &str) -> String {
+        if let Some(at) = self.named.get(&key) {
+            return mark(*at);
+        }
+        let out = self.entity(class, text.to_owned(), printed);
+        self.named.insert(key, self.entities.len() - 1);
+        out
+    }
+
+    /// How a place both builds have is numbered.
+    fn number(&self, id: u32) -> usize {
+        let mut numbers = self.numbers.borrow_mut();
+        let next = numbers.len() + 1;
+        *numbers.entry(id).or_insert(next)
+    }
+
+    /// A function by its label: the pair it is of, or itself.
+    fn callee(&mut self, ordinal: u32, shown: Option<&str>) -> String {
+        let hash = |kind: u8, value: u64| {
+            let mut hash = Hash::new(kind);
+            hash.u64(value);
+            hash.finish()
+        };
+        let address = self.side.index.function(ordinal as usize).address;
+        if let Some(pair) = self.labeller.pairs.of(self.is_new, ordinal) {
+            let label = self.labeller.label(pair);
+            let readable = self.labeller.readable(pair);
+            let text = match (shown, &readable) {
+                (Some(shown), Some(readable)) if *readable != label => format!("{shown}/fn_{pair}"),
+                (Some(shown), _) => shown.to_owned(),
+                (None, _) => label.clone(),
+            };
+            // A name one pair alone has is that pair's wherever it is read.
+            if readable.is_some_and(|readable| readable == label) {
+                // The other build's, where this one has none.
+                if observed_name(self.side.index, ordinal as usize).is_none() {
+                    self.unnamed
+                        .insert(text.clone(), format!("sub_{address:x}"));
+                }
+                return text;
+            }
+            let symbol = observed_name(self.side.index, ordinal as usize);
+            let class = Class::Callee {
+                exact: hash(b'p', u64::from(pair)),
+                key: symbol.map_or(hash(b'p', u64::from(pair)), name_hash),
+                imported: symbol.is_some().then_some(false),
+            };
+            return self.once(format!("p{pair}"), class, &text, &hex(address));
+        }
+        let own = [b'o', b'n'][usize::from(self.is_new)];
+        let code = self.places.sides[usize::from(self.is_new)]
+            .code
+            .get(&address)
+            .copied();
+        let symbol = observed_name(self.side.index, ordinal as usize);
+        let class = Class::Callee {
+            exact: hash(own, address),
+            key: symbol.map_or_else(|| code.unwrap_or(hash(own, address)), name_hash),
+            imported: symbol.is_some().then_some(false),
+        };
+        let printed = format!("sub_{address:x}");
+        let text = shown
+            .map(str::to_owned)
+            .or_else(|| symbol.map(|name| self.labeller.printed(name)))
+            .unwrap_or_else(|| printed.clone());
+        self.once(format!("u{address:x}"), class, &text, &printed)
     }
 
     /// The address of a data name the tables give.
     fn data_name(&mut self, name: &str) -> Option<u64> {
         let index = self.side.index;
+        let labeller = self.labeller;
         self.data_names
             .get_or_insert_with(|| {
-                (0..index.name_count())
-                    .map(|ordinal| index.name(ordinal))
-                    .filter(|name| name.kind == crate::function_index::NameKind::Data)
-                    .map(|name| (name.name, name.address))
-                    .collect()
+                let mut out: HashMap<String, Option<u64>> = HashMap::new();
+                for ordinal in 0..index.name_count() {
+                    let name = index.name(ordinal);
+                    if name.kind != crate::function_index::NameKind::Data {
+                        continue;
+                    }
+                    let printed = labeller.printed(name.name);
+                    for name in [name.name.to_owned(), printed] {
+                        out.entry(name)
+                            .and_modify(|address| {
+                                if *address != Some(index.name(ordinal).address) {
+                                    *address = None;
+                                }
+                            })
+                            .or_insert(Some(index.name(ordinal).address));
+                    }
+                }
+                out
             })
             .get(name)
             .copied()
+            .flatten()
     }
 
-    /// The text for a number of the decompiled text; `named` when the
-    /// decompiler wrote it as an address (`sub_`, `g_`, `L_`); `from` the
-    /// instructions it was printed from, when known.
+    /// The text for a number of the decompiled text, printed as `word`;
+    /// `named` when the decompiler wrote it as an address (`sub_`, `g_`,
+    /// `L_`); `from` the instructions it was printed from, when known.
     fn address(
         &mut self,
+        word: &str,
         value: u64,
         label: bool,
         named: bool,
@@ -912,43 +1342,61 @@ impl<'a> Normaliser<'a> {
         // A name the decompiler gave a value no operand uses as an address
         // (an immediate with no relocation) stays as printed.
         if !used && !label {
-            return None;
+            return self.bound_slot(value).filter(|_| named);
         }
         if let Some(known) = self.labels.get(&value) {
             return Some(known.clone());
         }
         let function = &self.side.features.functions[self.side.ordinal as usize];
         let inside = value >= function.address && value < function.end.max(function.address + 1);
-        let text = if label {
+        let entry = self.side.index.at_entry(value);
+        let text = if label || entry.is_none() && inside && value >= 0x1000 {
             self.next_label += 1;
-            format!("L{}", self.next_label)
-        } else if let Some(entry) = self.side.index.at_entry(value) {
-            match self.labeller.pairs.of(self.is_new, entry.ordinal as u32) {
-                Some(pair) => self.labeller.label(pair),
-                None => "fn_unmatched".to_owned(),
-            }
-        } else if inside && value >= 0x1000 {
-            self.next_label += 1;
-            format!("L{}", self.next_label)
+            self.entity(Class::Label, format!("L{}", self.next_label), word)
+        } else if let Some(entry) = entry {
+            self.callee(entry.ordinal as u32, None)
         } else if !(value >= 0x1000 && self.layout.is_mapped(value)) {
             return None;
         } else if let Some(text) = string_at(self.side.image, value) {
-            format!("{text:?}")
-        } else if self.addresses.differing.contains(&value) {
+            format!("{:?}", unmarked(&text))
+        } else if self.places.differs(self.is_new, value) {
             // A place the data comparison found different (another field
-            // or element) stays as decompile prints it, so the text shows
-            // the difference.
-            return None;
+            // or element, or one that holds other data) stays as decompile
+            // prints it, so the text shows the difference.
+            self.entity(Class::Differs, word.to_owned(), word)
         } else {
-            self.next_data += 1;
-            format!("data_{}", self.next_data)
+            self.place(value, "data", word)
         };
         self.labels.insert(value, text.clone());
         Some(text)
     }
 
+    fn place(&mut self, value: u64, kind: &str, word: &str) -> String {
+        match self.places.known(self.is_new, value) {
+            Some(Known::Same(id)) => {
+                let text = format!("{kind}_{}", self.number(id));
+                let is_offset = u32::from(kind != "data");
+                self.entity(Class::Shared(id * 2 + is_offset), text, word)
+            }
+            known => {
+                self.next_unproven += 1;
+                let text = format!("{kind}_u{}", self.next_unproven);
+                let key = match known {
+                    Some(Known::Holds(key)) => key,
+                    _ => 0,
+                };
+                let class = Class::Place {
+                    key,
+                    address: value,
+                };
+                self.entity(class, text, word)
+            }
+        }
+    }
+
     pub fn line(&mut self, source: &SourceText) -> String {
-        let line = source.text.as_str();
+        let line = unmarked(&source.text);
+        let line = line.as_ref();
         let instructions_at = |at: usize| -> Option<&[u64]> {
             source
                 .tokens
@@ -960,8 +1408,28 @@ impl<'a> Normaliser<'a> {
         self.last = None;
         let mut out = String::with_capacity(line.len());
         let mut at = 0;
+        let mut quoted = false;
         while at < bytes.len() {
             let start = at;
+            // What a string says is no name or number of the code.
+            if quoted || bytes[at] == b'"' {
+                let escaped = quoted && bytes[at] == b'\\';
+                if bytes[at] == b'"' {
+                    quoted = !quoted;
+                }
+                for _ in 0..=usize::from(escaped) {
+                    if let Some(character) = line[at..].chars().next() {
+                        out.push(character);
+                        at += character.len_utf8();
+                    }
+                }
+                continue;
+            }
+            if let Some(rest) = line[at..].strip_prefix("'\"'") {
+                out.push_str("'\"'");
+                at = line.len() - rest.len();
+                continue;
+            }
             // A function printed by a name another pair shows too keeps the
             // pair it names, as its label does.
             if let Some(&(_, len, address)) = source
@@ -978,35 +1446,47 @@ impl<'a> Normaliser<'a> {
             {
                 // An import thunk is the import it jumps through, as in the
                 // call lists: one printed like another reads with its symbol.
+                at += len;
                 if let Some(import) = thunk_import(self.side.index, entry.ordinal) {
-                    out.push_str(name);
-                    if self.labeller.import_shared(import) {
-                        // Another import printed alike has another symbol.
-                        if self.labeller.printed(import) == import {
-                            out.push_str("/import");
-                        } else {
-                            out.push_str(&format!("/{import}"));
-                        }
-                    }
-                    at += len;
+                    // Another import printed alike has another symbol.
+                    let text = if !self.labeller.import_shared(import) {
+                        name.to_owned()
+                    } else if self.labeller.printed(import) == import {
+                        format!("{name}/import")
+                    } else {
+                        format!("{name}/{import}")
+                    };
+                    let class = Class::Callee {
+                        exact: {
+                            let mut hash = Hash::new(b'i');
+                            hash.u64(name_hash(import));
+                            hash.finish()
+                        },
+                        key: name_hash(import),
+                        imported: Some(true),
+                    };
+                    let printed = format!("{import} (import)");
+                    let text = self.once(format!("i{import}"), class, &text, &printed);
+                    out.push_str(&text);
                     continue;
                 }
-                if let Some(pair) = self.labeller.pairs.of(self.is_new, entry.ordinal as u32) {
-                    out.push_str(name);
-                    if let Some(readable) = self.labeller.readable(pair)
-                        && self.labeller.label(pair) != readable
-                    {
-                        out.push_str(&format!("/fn_{pair}"));
-                    }
-                    at += len;
-                    continue;
-                }
+                let text = self.callee(entry.ordinal as u32, Some(name));
+                out.push_str(&text);
+                continue;
             }
             if bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_' {
                 while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
                     at += 1;
                 }
                 let word = &line[start..at];
+                if let Some(class) = numbered(word)
+                    && !self.fixed.contains(word)
+                    && !out.ends_with(['.', ':', '>'])
+                {
+                    let text = self.once(word.to_owned(), class, word, word);
+                    out.push_str(&text);
+                    continue;
+                }
                 let parsed = if let Some(digits) = word.strip_prefix("0x") {
                     u64::from_str_radix(digits, 16)
                         .ok()
@@ -1041,6 +1521,7 @@ impl<'a> Normaliser<'a> {
                         .map(<[u64]>::to_vec);
                     if self.addresses.contains(value, from.as_deref())
                         || from.is_none() && self.layout.is_mapped(value)
+                        || self.says_name_and_offset(&line[..before], value)
                     {
                         out.truncate(out.len() - " /* ".len());
                         at += " */".len();
@@ -1061,13 +1542,22 @@ impl<'a> Normaliser<'a> {
                         .then(|| word.parse().ok())
                         .flatten(),
                 };
+                if let Some(value) = number.filter(|value| *value > 0)
+                    && let Some(before) = out.strip_suffix("rsp - ")
+                    && !before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    let class = Class::Stack(value);
+                    let text = self.once(format!("k{value}"), class, word, word);
+                    out.push_str(&text);
+                    continue;
+                }
                 let offset =
-                    number.and_then(|value| self.name_offset(&out, value, from.as_deref()));
+                    number.and_then(|value| self.name_offset(&out, value, word, from.as_deref()));
                 let is_offset = offset.is_some();
                 let label_start = out.len();
                 match offset.or_else(|| {
                     parsed.and_then(|(value, label, named)| {
-                        self.address(value, label, named, from.as_deref())
+                        self.address(word, value, label, named, from.as_deref())
                     })
                 }) {
                     Some(text) => {
@@ -1089,11 +1579,51 @@ impl<'a> Normaliser<'a> {
 }
 
 impl Normaliser<'_> {
+    /// Whether `before` ends with `&name + 0x10)` and that makes `value`: a
+    /// note of the number then says nothing the text does not.
+    fn says_name_and_offset(&mut self, before: &str, value: u64) -> bool {
+        let Some((base, offset)) = before
+            .strip_suffix(')')
+            .and_then(|text| text.rsplit_once(" + "))
+        else {
+            return false;
+        };
+        let offset = match offset.strip_prefix("0x") {
+            Some(digits) => u64::from_str_radix(digits, 16).ok(),
+            None => offset.parse().ok(),
+        };
+        let name = base
+            .rsplit_once('&')
+            .map(|(_, name)| name)
+            .filter(|name| name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            .and_then(|name| self.data_name(name));
+        offset
+            .zip(name)
+            .is_some_and(|(offset, name)| name.wrapping_add(offset) == value)
+    }
+
+    /// A slot the loader fills with the address of a symbol of the image's
+    /// own, by that symbol: where the linker put the slot says nothing.
+    fn bound_slot(&self, slot: u64) -> Option<String> {
+        let slots = &self.side.features.header.defined_slots;
+        let (_, name, version, ..) = slots.iter().find(|bound| bound.0 == slot)?;
+        Some(if version.is_empty() {
+            format!("got_{}", unmarked(name))
+        } else {
+            format!("got_{}@{version}", unmarked(name))
+        })
+    }
+
     /// The offset in `&name + 0x10` or `&data_1 + 0x10`, where the address
-    /// it makes is one the instructions use and a place the other build
-    /// has one compared equal to: `off_<n>`, numbered by first use. `None`
-    /// keeps the number.
-    fn name_offset(&mut self, before: &str, offset: u64, from: Option<&[u64]>) -> Option<String> {
+    /// it makes is one the instructions use and a place both builds are
+    /// proven to have: `off_<n>`. `None` keeps the number.
+    fn name_offset(
+        &mut self,
+        before: &str,
+        offset: u64,
+        word: &str,
+        from: Option<&[u64]>,
+    ) -> Option<String> {
         let rest = before.strip_suffix(" + ")?;
         let base = match self.last {
             // Only the address of a label (`&data_1 + 8`): a label read as
@@ -1106,10 +1636,8 @@ impl Normaliser<'_> {
             }
             _ => {
                 let start = rest
-                    .rfind(|character: char| {
-                        !(character.is_ascii_alphanumeric() || character == '_')
-                    })
-                    .map_or(0, |at| at + 1);
+                    .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                    .len();
                 let name = rest[start..].to_owned();
                 if !rest[..start].ends_with('&') || name.is_empty() {
                     return None;
@@ -1120,14 +1648,18 @@ impl Normaliser<'_> {
         let value = base.wrapping_add(offset);
         // A place the data comparison found different (another field or
         // element) keeps its offset, so the text shows the difference.
-        if !self.addresses.contains(value, from) || self.addresses.differing.contains(&value) {
+        if !self.addresses.contains(value, from) {
             return None;
         }
         if let Some(known) = self.offsets.get(&value) {
             return Some(known.clone());
         }
-        self.next_offset += 1;
-        let text = format!("off_{}", self.next_offset);
+        // An offset that nothing proves to make the same place stays a
+        // number.
+        if !matches!(self.places.known(self.is_new, value), Some(Known::Same(_))) {
+            return None;
+        }
+        let text = self.place(value, "off", word);
         self.offsets.insert(value, text.clone());
         Some(text)
     }
@@ -1143,7 +1675,7 @@ pub(crate) enum Edit {
 
 /// Myers' diff of two line lists. `None` when the edit distance passes
 /// [`MAX_EDITS`].
-pub(crate) fn line_diff(old: &[String], new: &[String]) -> Option<Vec<Edit>> {
+pub(crate) fn line_diff<T: PartialEq>(old: &[T], new: &[T]) -> Option<Vec<Edit>> {
     let (n, m) = (old.len() as isize, new.len() as isize);
     let max = (n + m) as usize;
     let limit = max.min(MAX_EDITS);
@@ -1222,7 +1754,7 @@ pub(crate) fn line_diff(old: &[String], new: &[String]) -> Option<Vec<Edit>> {
 /// still too far apart, anchored again on the lines unique within it,
 /// and at the last level given as replaced (all removed, all added).
 /// Returns the edits and the number of parts given as replaced.
-pub(crate) fn anchored_diff(old: &[String], new: &[String]) -> (Vec<Edit>, usize) {
+pub(crate) fn anchored_diff<T: Eq + std::hash::Hash>(old: &[T], new: &[T]) -> (Vec<Edit>, usize) {
     let mut state = Anchoring {
         edits: Vec::with_capacity(old.len().max(new.len())),
         replaced: 0,
@@ -1239,9 +1771,9 @@ struct Anchoring {
     work: usize,
 }
 
-fn anchored(
-    old: &[String],
-    new: &[String],
+fn anchored<T: Eq + std::hash::Hash>(
+    old: &[T],
+    new: &[T],
     mut a: Range<usize>,
     mut b: Range<usize>,
     depth: usize,
@@ -1293,10 +1825,10 @@ impl Anchoring {
 
     /// The shortest diff of a part, while work is left. The first level
     /// is the whole text, which the shortest diff already gave up on.
-    fn shortest(
+    fn shortest<T: PartialEq>(
         &mut self,
-        old: &[String],
-        new: &[String],
+        old: &[T],
+        new: &[T],
         a: &Range<usize>,
         b: &Range<usize>,
         depth: usize,
@@ -1315,20 +1847,20 @@ impl Anchoring {
 /// The lines found exactly once in `a` of `old` and once in `b` of `new`,
 /// the longest run of them in the same order on both sides, as (old line,
 /// new line).
-fn unique_anchors(
-    old: &[String],
-    new: &[String],
+fn unique_anchors<T: Eq + std::hash::Hash>(
+    old: &[T],
+    new: &[T],
     a: Range<usize>,
     b: Range<usize>,
 ) -> Vec<(usize, usize)> {
     // Per line text: (count in old, line in old, count in new, line in new).
-    let mut seen: HashMap<&str, (u32, usize, u32, usize)> = HashMap::new();
+    let mut seen: HashMap<&T, (u32, usize, u32, usize)> = HashMap::new();
     for at in a {
         let entry = seen.entry(&old[at]).or_insert((0, at, 0, 0));
         entry.0 += 1;
     }
     for at in b {
-        if let Some(entry) = seen.get_mut(new[at].as_str()) {
+        if let Some(entry) = seen.get_mut(&new[at]) {
             entry.2 += 1;
             entry.3 = at;
         }
@@ -1411,7 +1943,9 @@ pub(crate) fn hunk_lines(edits: &[Edit], old: &[String], new: &[String]) -> Vec<
     lines
 }
 
-/// Normalise two pseudocode texts and diff them.
+/// Normalise two pseudocode texts and compare them: by [`align`], or line
+/// by line with each side's own names for `raw`. Also returns the changed
+/// lines, removed and added, by hunk.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pseudocode(
     diff: &Diff,
@@ -1421,31 +1955,28 @@ pub(crate) fn pseudocode(
     isa: Isa,
     old_text: &[SourceText],
     new_text: &[SourceText],
-    differing: [HashSet<u64>; 2],
+    places: &Correspondence,
     cuts: [Option<&str>; 2],
+    raw: bool,
     offset: usize,
     limit: usize,
-) -> Value {
+) -> (Value, Vec<(Vec<String>, Vec<String>)>) {
     // The addresses each body's instructions use as addresses (memory
     // operands, transfers, immediates the decoder proved to be addresses,
     // and those plus a displacement).
-    let [old_differing, new_differing] = differing;
-    let old_addresses = OperandAddresses {
-        differing: old_differing,
-        ..OperandAddresses::new(old, isa, &decode(old, isa))
-    };
-    let new_addresses = OperandAddresses {
-        differing: new_differing,
-        ..OperandAddresses::new(new, isa, &decode(new, isa))
-    };
+    let old_addresses = OperandAddresses::new(old, isa, &decode(old, isa));
+    let new_addresses = OperandAddresses::new(new, isa, &decode(new, isa));
+    let numbers = Numbers::default();
+    let fixed = fixed_names([old, new]);
     let labeller = Labeller::new(diff, pairs, old, new);
     let mut cut = false;
     let mut normalise = |text: &[SourceText],
                          side: &PairSide<'_>,
                          is_new: bool,
                          addresses: &OperandAddresses|
-     -> Vec<String> {
-        let mut normaliser = Normaliser::new(&labeller, side, is_new, addresses);
+     -> Text {
+        let mut normaliser =
+            Normaliser::new(&labeller, side, is_new, addresses, places, &numbers, &fixed);
         // Header comments are left out, but for `// partial:`, which says
         // why a text is incomplete (its address dropped: it moves).
         let lines: Vec<String> = text
@@ -1454,7 +1985,7 @@ pub(crate) fn pseudocode(
             .take(MAX_DIFF_LINES + 1)
             .map(|line| {
                 if line.text.starts_with("// partial:") {
-                    without_address(&line.text)
+                    unmarked(&without_address(&line.text)).into_owned()
                 } else {
                     normaliser.line(line)
                 }
@@ -1463,7 +1994,11 @@ pub(crate) fn pseudocode(
         if lines.len() > MAX_DIFF_LINES {
             cut = true;
         }
-        lines.into_iter().take(MAX_DIFF_LINES).collect()
+        Text {
+            lines: lines.into_iter().take(MAX_DIFF_LINES).collect(),
+            entities: normaliser.entities,
+            unnamed: normaliser.unnamed,
+        }
     };
     let mut old_lines = normalise(old_text, old, false, &old_addresses);
     let mut new_lines = normalise(new_text, new, true, &new_addresses);
@@ -1471,16 +2006,125 @@ pub(crate) fn pseudocode(
     // so: a cut on one side only is a changed line.
     for (lines, cut) in [(&mut old_lines, cuts[0]), (&mut new_lines, cuts[1])] {
         if let Some(reason) = cut {
-            lines.push(format!("// cut: {reason}"));
+            lines.lines.push(format!("// cut: {reason}"));
         }
     }
     let mut reply = json!({
-        "old_lines": old_lines.len(),
-        "new_lines": new_lines.len(),
+        "old_lines": old_lines.lines.len(),
+        "new_lines": new_lines.lines.len(),
         "lines_cut_at": if cut { Some(MAX_DIFF_LINES) } else { None },
     });
-    diff_reply(&mut reply, &old_lines, &new_lines, cut, offset, limit);
-    reply
+    if raw {
+        let (old, new) = (old_lines.plain(), new_lines.plain());
+        diff_reply(&mut reply, &old, &new, cut, offset, limit);
+        reply["compared"] = json!("raw_lines");
+        (reply, Vec::new())
+    } else {
+        let compared = align::compare(&old_lines, &new_lines);
+        let changed = compared.changed.clone();
+        aligned_reply(&mut reply, compared, &places.notes, cut, offset, limit);
+        (reply, changed)
+    }
+}
+
+/// The answer of [`align::compare`] into `reply`.
+fn aligned_reply(
+    reply: &mut Value,
+    compared: align::Compared,
+    notes: &[Value],
+    cut: bool,
+    offset: usize,
+    limit: usize,
+) {
+    let mut lines = compared.lines;
+    lines.extend(notes.iter().cloned());
+    let same = compared.removed + compared.added + compared.moved == 0 && notes.is_empty();
+    reply["status"] = json!(if cut { "partial" } else { "complete" });
+    reply["compared"] = json!("aligned");
+    reply["equal"] = match (same, compared.doubtful) {
+        (true, true) => Value::Null,
+        (same, _) => json!(same),
+    };
+    reply["lines_added"] = json!(compared.added);
+    reply["lines_removed"] = json!(compared.removed);
+    reply["summary"] = compared.summary;
+    reply["method"] = json!(compared.method);
+    if compared.method == "anchored" {
+        reply["note"] = json!(anchored_note(compared.replaced));
+        reply["replaced_parts"] = json!(compared.replaced);
+    }
+    page(reply, &lines, offset, limit);
+}
+
+/// One page of `lines` into `reply`.
+fn page(reply: &mut Value, lines: &[Value], offset: usize, limit: usize) {
+    let total = lines.len();
+    let end = offset.saturating_add(limit).min(total);
+    reply["total"] = json!(total);
+    reply["offset"] = json!(offset);
+    reply["hunk_lines"] = json!(lines.get(offset.min(total)..end).unwrap_or_default());
+    reply["next_offset"] = json!((end < total).then_some(end));
+}
+
+fn anchored_note(replaced: usize) -> String {
+    format!(
+        "The texts differ in more than {MAX_EDITS} lines, so the diff is anchored on lines found once in each text, in the same order: every line is listed, but the edits are not always the fewest. {replaced} parts between anchors were too far apart to diff and are given as replaced: all their old lines removed, all their new lines added."
+    )
+}
+
+/// The numbers that alone tell a removed line from an added line of its
+/// hunk, as (old, new). An index of a table of pointers (`v1[0x10]`) counts
+/// as the offset it makes too.
+pub(crate) fn moved_numbers(changed: &[(Vec<String>, Vec<String>)]) -> BTreeSet<(i64, i64)> {
+    fn split(line: &str) -> (String, Vec<(i64, bool)>) {
+        let (mut shape, mut numbers) = (String::new(), Vec::new());
+        let mut rest = line.trim_start();
+        while let Some(first) = rest.chars().next() {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            if end == 0 {
+                shape.push(first);
+                rest = &rest[first.len_utf8()..];
+                continue;
+            }
+            let word = &rest[..end];
+            let value = match word.strip_prefix("0x") {
+                Some(digits) => i64::from_str_radix(digits, 16).ok(),
+                None => word.parse().ok(),
+            };
+            match value {
+                Some(value) => {
+                    numbers.push((value, shape.ends_with('[')));
+                    shape.push('#');
+                }
+                None => shape.push_str(word),
+            }
+            rest = &rest[end..];
+        }
+        (shape, numbers)
+    }
+    let mut out = BTreeSet::new();
+    for (removed, added) in changed {
+        let added: Vec<_> = added.iter().map(|line| split(line)).collect();
+        for (shape, old) in removed.iter().map(|line| split(line)) {
+            let mut like = added.iter().filter(|(other, _)| *other == shape);
+            let (Some((_, new)), None) = (like.next(), like.next()) else {
+                continue;
+            };
+            for ((old, index), (new, _)) in old.iter().zip(new) {
+                if old != new {
+                    out.insert((*old, *new));
+                    if *index
+                        && let (Some(old), Some(new)) = (old.checked_mul(8), new.checked_mul(8))
+                    {
+                        out.insert((old, new));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A `// partial:` line without the ` (at 0x...)` of its reason.
@@ -1517,21 +2161,14 @@ fn diff_reply(
         .filter(|e| matches!(e, Edit::Removed(_)))
         .count();
     let lines = hunk_lines(&edits, old_lines, new_lines);
-    let total = lines.len();
-    let end = offset.saturating_add(limit).min(total);
     reply["status"] = json!(if cut { "partial" } else { "complete" });
     reply["equal"] = json!(added == 0 && removed == 0);
     reply["lines_added"] = json!(added);
     reply["lines_removed"] = json!(removed);
-    reply["total"] = json!(total);
-    reply["offset"] = json!(offset);
-    reply["hunk_lines"] = json!(lines.get(offset.min(total)..end).unwrap_or_default());
-    reply["next_offset"] = json!((end < total).then_some(end));
+    page(reply, &lines, offset, limit);
     reply["method"] = json!(method);
     if method == "anchored" {
-        reply["note"] = json!(format!(
-            "The texts differ in more than {MAX_EDITS} lines, so the diff is anchored on lines found once in each text, in the same order: every line is listed, but the edits are not always the fewest. {replaced} parts between anchors were too far apart to diff and are given as replaced: all their old lines removed, all their new lines added."
-        ));
+        reply["note"] = json!(anchored_note(replaced));
         reply["replaced_parts"] = json!(replaced);
     }
 }

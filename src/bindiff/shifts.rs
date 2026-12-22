@@ -185,6 +185,15 @@ fn moved(old: &Instruction, new: &Instruction) -> (Vec<(Kind, i64, i64)>, bool) 
     (out, other)
 }
 
+/// A signed number in hex.
+pub(crate) fn hex(value: i64) -> String {
+    if value < 0 {
+        format!("-{:#x}", value.unsigned_abs())
+    } else {
+        format!("{value:#x}")
+    }
+}
+
 /// One row per shift, with the pair indexes it names as examples.
 pub(crate) type Rows = Vec<(Value, Vec<u32>)>;
 
@@ -272,13 +281,6 @@ pub(crate) fn shifts(
             .then(b.1.instructions.cmp(&a.1.instructions))
             .then(a.0.cmp(&b.0))
     });
-    let hex = |value: i64| {
-        if value < 0 {
-            format!("-{:#x}", value.unsigned_abs())
-        } else {
-            format!("{value:#x}")
-        }
-    };
     let rows = rows
         .into_iter()
         .map(|((kind, delta), moved)| {

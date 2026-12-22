@@ -28,7 +28,7 @@ use std::{collections::HashMap, path::Path, process::Command};
 
 use common::Scratch;
 use object::{Object, ObjectSymbol};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const EDITS: [&str; 23] = [
     "glob", "order", "store", "elem", "member", "table", "pointers", "cases", "winit", "wtbl",
@@ -6737,5 +6737,169 @@ fn a_change_read_in_data_a_limit_cuts_stays_a_change() {
                 }
             }
         }
+    }
+}
+
+/// The pair view of one function of the pair_view fixtures (view.cpp built
+/// by GCC 13, GCC 14 and MSVC; `a` is the old build).
+fn viewed(store: &Path, build: &str, function: &str, more: &[&str]) -> (Vec<String>, Value) {
+    let file = |side: &str| {
+        let end = if build == "msvc" { "dll" } else { "so" };
+        fixture(&format!("../pair_view/{build}_{side}.{end}"))
+    };
+    let (old, new) = (file("a"), file("b"));
+    let mut arguments = vec![
+        "diff",
+        &old,
+        &new,
+        "--view",
+        "pair",
+        "--function",
+        function,
+        "--limit",
+        "256",
+    ];
+    arguments.extend(more);
+    let reply = zword(store, &arguments);
+    let lines = reply["pseudocode_diff"]["hunk_lines"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{build} {function}: {reply}"))
+        .iter()
+        .filter(|line| line["kind"] != " " && line["kind"] != "hunk")
+        .map(|line| {
+            format!(
+                "{}{}",
+                line["kind"].as_str().unwrap(),
+                line["text"].as_str().unwrap().trim()
+            )
+        })
+        .collect();
+    (lines, reply)
+}
+
+const VIEWED: [&str; 3] = ["gcc13", "gcc14", "msvc"];
+
+/// `one_more` has one statement more at its start. Everything the source
+/// repeats after it is the same code with other variable numbers, so no
+/// line of it is a change, and the added call and store are.
+#[test]
+fn a_statement_added_at_the_start_does_not_change_the_lines_after_it() {
+    let scratch = Scratch::new("bindiff-data-view-1");
+    let store = scratch.0.join("store");
+    for build in VIEWED {
+        let (lines, reply) = viewed(&store, build, "one_more", &[]);
+        assert!(
+            lines.iter().any(|line| line.starts_with('+')
+                && line.contains("look")
+                && line.contains("0x4d")),
+            "{build}: {lines:#?}"
+        );
+        for same in [
+            "= join",
+            "field_4 =",
+            "field_8 =",
+            "struct s_",
+            "do {",
+            "while (",
+        ] {
+            assert!(
+                !lines.iter().any(|line| line.contains(same)
+                    && !line.contains("auto")
+                    && !line.contains("one_more")),
+                "{build} {same}: {lines:#?}"
+            );
+        }
+        let reply = &reply["pseudocode_diff"];
+        assert_eq!(reply["compared"], "aligned", "{build}");
+        assert_eq!(reply["equal"], false, "{build}");
+        // The flag gives each build's own names back.
+        let (raw, reply) = viewed(&store, build, "one_more", &["--raw-lines"]);
+        assert_eq!(reply["pseudocode_diff"]["compared"], "raw_lines", "{build}");
+        assert!(raw.len() > lines.len(), "{build}: {raw:#?}");
+    }
+}
+
+/// `join(two, one)` became `join(one, two)`: renaming never hides it.
+#[test]
+fn exchanged_arguments_are_a_change_of_the_pair_view() {
+    let scratch = Scratch::new("bindiff-data-view-2");
+    let store = scratch.0.join("store");
+    for build in VIEWED {
+        let (lines, _) = viewed(&store, build, "exchanged", &[]);
+        assert_eq!(lines.len(), 2, "{build}: {lines:#?}");
+        let first = |line: &str| {
+            line.split_once("join")
+                .and_then(|(_, tail)| tail.split_once('('))
+                .and_then(|(_, tail)| tail.split_once([',', ')']))
+                .map(|(first, _)| first.to_owned())
+                .unwrap()
+        };
+        assert!(lines[0].starts_with('-') && lines[1].starts_with('+'));
+        assert_ne!(first(&lines[0]), first(&lines[1]), "{build}: {lines:#?}");
+    }
+}
+
+/// A callee only the new build has is given by its name, and the message
+/// that became another is under strings, on both sides.
+#[test]
+fn a_new_callee_and_another_message_are_named() {
+    let scratch = Scratch::new("bindiff-data-view-3");
+    let store = scratch.0.join("store");
+    for build in VIEWED {
+        let (_, reply) = viewed(&store, build, "gated", &[]);
+        let added = reply["code"]["calls"]["added"].to_string();
+        assert!(added.contains("allowed"), "{build}: {added}");
+        let strings = &reply["code"]["strings"];
+        assert_eq!(
+            strings["added"]["items"],
+            json!(["only the owner may do this"]),
+            "{build}: {strings}"
+        );
+        assert_eq!(
+            strings["removed"]["items"],
+            json!(["not possible here"]),
+            "{build}: {strings}"
+        );
+    }
+}
+
+/// Text both builds use is no change, wherever it lies.
+#[test]
+fn text_at_a_moved_address_is_no_change() {
+    let scratch = Scratch::new("bindiff-data-view-4");
+    let store = scratch.0.join("store");
+    for build in VIEWED {
+        let (lines, reply) = viewed(&store, build, "same_text", &[]);
+        assert!(lines.is_empty(), "{build}: {lines:#?}");
+        let strings = &reply["code"]["strings"];
+        for side in ["added", "removed"] {
+            assert_eq!(strings[side]["total"], 0, "{build}: {strings}");
+        }
+    }
+}
+
+/// Rows added at a table's start move every place the function stores to:
+/// one line says so, and the constant that is another is the change.
+#[test]
+fn rows_added_to_a_table_are_one_line() {
+    let scratch = Scratch::new("bindiff-data-view-5");
+    let store = scratch.0.join("store");
+    for build in ["gcc13", "gcc14"] {
+        let (lines, reply) = viewed(&store, build, "fill", &[]);
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("moved_rows"))
+                .count(),
+            1,
+            "{build}: {lines:#?}"
+        );
+        let changed: Vec<_> = lines
+            .iter()
+            .filter(|line| line.starts_with(['-', '+']))
+            .collect();
+        assert_eq!(changed.len(), 2, "{build}: {lines:#?}");
+        assert!(changed[0].contains("0x28") && changed[1].contains("0x2c"));
+        assert_eq!(reply["pseudocode_diff"]["equal"], false);
     }
 }

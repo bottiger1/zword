@@ -151,7 +151,7 @@ const SWITCH_LIMITS: crate::analysis::Limits = crate::analysis::Limits {
 /// Most chained unwind rows read after a function for its extent.
 const MAX_CHAINED_PARTS: usize = 64;
 /// Relative relocations read to find pointers in read-only data.
-const MAX_RELATIVE_RELOCATIONS: usize = 16_000_000;
+pub(crate) const MAX_RELATIVE_RELOCATIONS: usize = 16_000_000;
 /// Token of an encoding the decoder rejects.
 const INVALID_TOKEN: u32 = 0x1bad_c0de;
 

@@ -298,6 +298,9 @@ pub(crate) struct Resolver<'a> {
     /// than one place (static data of one name in two units): such a name
     /// tells none of its places from another, so it keys none of them.
     shared_data_names: HashSet<u64>,
+    /// Where the objects data symbols size end, by address: read for the
+    /// pair view alone (see [`Self::read_object_ends`]).
+    object_ends: HashMap<u64, u64>,
 }
 
 /// Which run of an indirect function's resolver fills a slot.
@@ -717,6 +720,7 @@ impl<'a> Resolver<'a> {
             indirect_names,
             other_names,
             shared_data_names,
+            object_ends: HashMap::new(),
         };
         resolver.leads_to_indirect = resolver.places_that_lead_to_indirect();
         resolver
@@ -1007,19 +1011,34 @@ impl<'a> Resolver<'a> {
             .then(|| data_place_key(name, target - address))
     }
 
+    /// Read where each sized data symbol's object ends, for
+    /// [`Self::data_name_at`].
+    pub fn read_object_ends(&mut self, image: &crate::image::Image) {
+        for (start, end) in image.data_objects(super::features::MAX_RELATIVE_RELOCATIONS) {
+            let known = self.object_ends.entry(start).or_insert(end);
+            *known = end.max(*known);
+        }
+    }
+
+    /// The data name at or before `target` and the offset into its object.
+    /// `None` past the end the symbol's size gives the object.
+    pub fn data_name_at(&self, target: u64) -> Option<(&'a str, u64)> {
+        let at = self.data_names.partition_point(|row| row.0 <= target);
+        let (address, _, name) = *self.data_names.get(at.checked_sub(1)?)?;
+        let inside = match self.object_ends.get(&address) {
+            Some(end) => target < *end || target == address,
+            None => target - address < MAX_DATA_SPAN,
+        };
+        inside.then_some((name, target - address))
+    }
+
     /// A data address as the name the tables give the place at or before
     /// it and the offset into it, then the address.
     pub fn data_label(&self, target: u64) -> String {
-        let at = self.data_names.partition_point(|row| row.0 <= target);
-        match at.checked_sub(1).and_then(|at| self.data_names.get(at)) {
-            Some((address, _, name)) if target - address < MAX_DATA_SPAN => {
-                if target == *address {
-                    format!("{name} (0x{target:x})")
-                } else {
-                    format!("{name}+0x{:x} (0x{target:x})", target - address)
-                }
-            }
-            _ => format!("0x{target:x}"),
+        match self.data_name_at(target) {
+            Some((name, 0)) => format!("{name} (0x{target:x})"),
+            Some((name, offset)) => format!("{name}+0x{offset:x} (0x{target:x})"),
+            None => format!("0x{target:x}"),
         }
     }
 

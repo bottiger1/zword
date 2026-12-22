@@ -12,6 +12,7 @@
 //! tables, string bytes. Inferred: function starts and extents, every
 //! match, similarity and classification, and the pseudocode.
 
+mod align;
 pub(crate) mod detail;
 mod features;
 mod index_bounds;
@@ -137,6 +138,8 @@ pub struct Request {
     pub to: Option<u64>,
     pub offset: usize,
     pub limit: Option<usize>,
+    /// In the pair view, diff the pseudocode line by line, unaligned.
+    pub raw_lines: bool,
     /// False to match without names, as for stripped builds.
     pub use_names: bool,
     pub detail: onecall::Detail,
@@ -181,6 +184,7 @@ impl Default for Request {
             offset: 0,
             limit: None,
             use_names: true,
+            raw_lines: false,
             detail: onecall::Detail::Brief,
             also_changed_in: None,
             except_changed_in: None,
@@ -898,6 +902,9 @@ fn source_text(
     )
 }
 
+/// Pairs that must share a move for the pair view to point to it.
+const MIN_SHARED_SHIFT: u64 = 3;
+
 struct PairRequest<'a, 's> {
     old: &'a Session<'s>,
     new: &'a Session<'s>,
@@ -1111,6 +1118,66 @@ impl Context<'_> {
     /// What the operand changes of the changed pairs (kept by the
     /// filters) have in common, one row per shift: kind, amount, how many
     /// pairs it explains, and example pairs.
+    /// The numbers the changed lines of a pair move by an amount that view
+    /// shifts finds in several changed pairs, for a value in the range it
+    /// moved there: a member or a virtual function added elsewhere, rather
+    /// than a change of this function. A hint beside the changed lines,
+    /// which stay listed.
+    fn shared_shifts(
+        &self,
+        changed: &[(Vec<String>, Vec<String>)],
+        request: &PairRequest<'_, '_>,
+        old_image: &Image,
+        new_image: &Image,
+    ) -> Vec<Value> {
+        let moved = detail::moved_numbers(changed);
+        if moved.is_empty() {
+            return Vec::new();
+        }
+        let pairs: Vec<(u32, &Pair)> = self
+            .diff
+            .changed
+            .iter()
+            .map(|at| (*at, &self.diff.pairs[*at as usize]))
+            .collect();
+        let Some(found) = shifts::shifts(
+            request.isa,
+            &pairs,
+            (old_image, request.old_features),
+            (new_image, request.new_features),
+        ) else {
+            return Vec::new();
+        };
+        let number = |value: &Value| -> Option<i64> {
+            i64::from_str_radix(value.as_str()?.strip_prefix("0x")?, 16).ok()
+        };
+        let mut out = Vec::new();
+        for (old, new) in moved {
+            for kind in ["call_slot", "member_offset"] {
+                let row = found.rows.iter().map(|(row, _)| row).find(|row| {
+                    row["kind"] == kind
+                        && row["pairs"]
+                            .as_u64()
+                            .is_some_and(|pairs| pairs >= MIN_SHARED_SHIFT)
+                        && row["delta"] == json!(shifts::hex(new - old))
+                        && number(&row["old_from"]).is_some_and(|from| from <= old)
+                        && number(&row["old_to"]).is_some_and(|to| old <= to)
+                });
+                if let Some(row) = row {
+                    out.push(json!({
+                        "old": shifts::hex(old),
+                        "new": shifts::hex(new),
+                        "kind": kind,
+                        "delta": row["delta"],
+                        "pairs": row["pairs"],
+                        "note": "view shifts has this move",
+                    }));
+                }
+            }
+        }
+        out
+    }
+
     fn shifts(&self, request: &PairRequest<'_, '_>) -> Result<Value> {
         let images = (image_of(request.old)?, image_of(request.new)?);
         let (old_image, new_image) = match images {
@@ -1863,7 +1930,7 @@ impl Context<'_> {
             ordinal: pair.new,
             annotated: new_annotated.as_deref(),
         };
-        let (code, differing) = detail::code(diff, &pairs, &old_side, &new_side, request.isa);
+        let (code, places) = detail::code(diff, &pairs, &old_side, &new_side, request.isa);
         // With each line's tokens, so a number is read as an address
         // only where the instructions it was printed from use it as one.
         let options = onecall::DecompileOptions {
@@ -1916,7 +1983,7 @@ impl Context<'_> {
         ) {
             (Some(left), Some(right)) => {
                 let (old_cut, new_cut) = (text_cut(&old_text), text_cut(&new_text));
-                let mut lines = detail::pseudocode(
+                let (mut lines, changed) = detail::pseudocode(
                     diff,
                     &pairs,
                     &old_side,
@@ -1924,11 +1991,16 @@ impl Context<'_> {
                     request.isa,
                     &left,
                     &right,
-                    differing,
+                    &places,
                     [old_cut, new_cut],
+                    self.request.raw_lines,
                     self.request.offset,
                     self.limit,
                 );
+                let known = self.shared_shifts(&changed, request, &old_image, &new_image);
+                if !known.is_empty() {
+                    lines["shared_shifts"] = json!(known);
+                }
                 if old_cut.is_some() || new_cut.is_some() {
                     // Lines past a cut are not compared: equal is not known.
                     lines["status"] = json!("partial");
@@ -1955,7 +2027,7 @@ impl Context<'_> {
             "code": code,
             "pseudocode_diff": lines,
             "decompilation": { "old": status_of(&old_text), "new": status_of(&new_text) },
-            "normalised": "In pseudocode lines, a matched function's address reads as its name (old build first) or fn_<pair>, an unmatched one as fn_unmatched, an address inside the function as L<n>, a string address as its quoted text, an address the function's instructions use (named, or a table plus an offset, which decompile prints as one number) as data_<n>, and an offset from the address of a data name or label (&name + 0x10) that makes such an address as off_<n>, numbered by first use on each side; a data address or offset whose place the code comparison lists as differing (another field or element) stays as decompile prints it; any other number stays as decompile prints it.",
+            "normalised": "In pseudocode lines, a matched function reads as its name (old build first) or fn_<pair>, a string address as its quoted text, an address inside the function as L<n>, and an address the function's instructions use as data_<n> when both builds are proven to have the place (off_<n>: an offset from a name that makes such an address), as data_u<n> when nothing proves which place of the other build it is, and as decompile prints it, marked differs, when the other body names nothing like it; any other number stays as decompile prints it. The lines are compared under one one-to-one mapping of variables, labels, structures, frame offsets (all moved by one amount) and data_u places for the whole function, and shown with the old side's names; a name ending in _new has no counterpart in the old text. Indentation, the order of declarations and the place of a block that is entered and left only by jumps say nothing and are not compared; a variable's type is, once per variable. lines_equal_by_use counts equal lines whose place or callee only its use matches (listed in matched_by_use), lines_equal_with_unknown those with a value decompile does not know (?): equal is null when nothing but such lines speaks against it. raw_lines gives the line by line diff with each side's own names.",
         });
         if reply["pseudocode_diff"]["status"] != "complete" {
             reply["status"] = json!("partial");

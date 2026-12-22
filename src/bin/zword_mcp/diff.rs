@@ -60,6 +60,11 @@ pub(crate) struct DiffRequest {
     /// Rows per page, from 1 to 256. Defaults to 32 (64 hunk lines for
     /// pair).
     pub limit: Option<usize>,
+    /// For view pair: diff the pseudocode line by line with each build's own
+    /// variable names, labels and frame offsets, instead of comparing it
+    /// under one mapping of them. Defaults to false.
+    #[serde(default)]
+    pub raw_lines: bool,
     /// Match without symbol and export names, as for stripped builds.
     /// Import thunks still match by import. Defaults to false.
     #[serde(default)]
@@ -155,6 +160,7 @@ impl DiffRequest {
             offset: self.offset.unwrap_or(0),
             limit: self.limit,
             use_names: !self.no_names,
+            raw_lines: self.raw_lines,
             detail: self.detail.as_deref().unwrap_or("brief").parse()?,
             also_changed_in: self.also_changed_in.clone(),
             except_changed_in: self.except_changed_in.clone(),

@@ -4904,6 +4904,11 @@ struct DiffArgs {
     /// Rows per page, 1 to 256 (default 32; pseudocode lines for pair, default 64).
     #[arg(long)]
     limit: Option<usize>,
+    /// For --view pair: diff the pseudocode line by line with each build's
+    /// own variable names, labels and frame offsets, instead of comparing
+    /// it under one mapping of them.
+    #[arg(long)]
+    raw_lines: bool,
     /// Match without symbol or export names, as for stripped builds.
     #[arg(long)]
     no_names: bool,
@@ -5000,6 +5005,7 @@ impl DiffArgs {
             offset: self.offset,
             limit: self.limit,
             use_names: !self.no_names,
+            raw_lines: self.raw_lines,
             detail: self.detail.detail()?,
             also_changed_in: self.also_changed_in.clone(),
             except_changed_in: self.except_changed_in.clone(),
