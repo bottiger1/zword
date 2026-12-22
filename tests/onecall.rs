@@ -7599,8 +7599,8 @@ fn sweep_export_rows_show_what_decompile_shows() {
     assert!(
         use_shape.contains("\nuint32_t use_shape(Shape const* rdi) {\n")
             && use_shape.contains(
-                "uint32_t v1 = (**(uint64_t*)(*rdi + 0x10))(?);  // virtual: Shape::slot_2, \
-                 overridden in"
+                "uint32_t v1 = (**(uint64_t*)(*(uint64_t*)rdi + 0x10))(?);  // virtual: \
+                 Shape::slot_2, overridden in"
             ),
         "{use_shape}"
     );

@@ -999,7 +999,11 @@ fn folded_names_that_disagree_type_no_parameter() {
     assert!(!text.contains("Counter const*"), "{text}");
     let single = zword(&store, &["decompile", path, "0xb10", "--detail", "full"]);
     let text = single["pseudocode"].as_str().unwrap();
-    assert!(text.contains("Shape::sides(Shape const* rdi"), "{text}");
+    // The structure of the members it reads, and the symbol's type.
+    assert!(
+        text.contains("Shape::sides(struct Class_Shape *this /* Shape const* */"),
+        "{text}"
+    );
     // The complete and base object constructors share one body and agree.
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/symbol_void/box.so");
     let store = scratch.0.join("store-box");
@@ -1014,7 +1018,10 @@ fn folded_names_that_disagree_type_no_parameter() {
         ],
     );
     let text = shared["pseudocode"].as_str().unwrap();
-    assert!(text.contains("Box::Box(Box* rdi, long rsi)"), "{text}");
+    assert!(
+        text.contains("Box::Box(struct s_1640_1 *rdi /* Box* */, long rsi)"),
+        "{text}"
+    );
 }
 
 /// The linker folds `U::u` with `uw`, whose address `utable` holds, and
@@ -1177,4 +1184,60 @@ fn annotated_vtable_sizes_prove_given_the_annotation() {
     assert_eq!(applied["status"], "applied", "{applied}");
     let shown = square(&store);
     assert!(!shown.contains("(proven"), "{shown}");
+}
+
+/// `symbol_units`: the header states the type the mangled name gives a
+/// parameter, so the body counts in that type's unit, or says by a cast in
+/// which other one.
+#[test]
+fn the_type_of_a_symbol_fixes_the_unit_of_the_body() {
+    let scratch = fixtures::Scratch::new("classes-units");
+    let store = scratch.0.join("store");
+    let image = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/symbol_units/units.so");
+    let image = image.to_str().unwrap();
+    for (symbol, header, holds) in [
+        (
+            "_Z6def_ofPK4Item",
+            "(Item const* rdi)",
+            "*(uint16_t*)((uint64_t)rdi + 0x30)",
+        ),
+        (
+            "_Z7kind_ofPK4Item",
+            "(Item const* rdi)",
+            "*(uint8_t*)((uint64_t)rdi + 0x34)",
+        ),
+        (
+            "_Z5tableP3Reg",
+            "(Reg* rdi)",
+            "*(uint64_t*)((uint64_t)rdi + 0x18)",
+        ),
+        (
+            "_Z6shortsPK5Smalli",
+            "(Small const* rdi, int rsi)",
+            "*(uint16_t*)((uint64_t)rdi + 6)",
+        ),
+        ("_Z5givenPK4Item", "(Item const* rdi)", "size_of(*rdi, 3)"),
+        ("_Z6handedR4Item", "(Item& rdi)", "size_of(rdi, 4)"),
+        ("_Z4stepRli", "(long& rdi, int rsi)", "(&rdi)[3]"),
+        ("_Z4wordPKc", "(char const* rdi)", "*(uint32_t*)(rdi + 8)"),
+        ("_Z6letterPKc", "(char const* rdi)", "*(uint8_t*)(rdi + 3)"),
+        (
+            "_Z4widePKj",
+            "(unsigned int const* rdi)",
+            "*(uint64_t*)((uint64_t)rdi + 8)",
+        ),
+    ] {
+        let answer = zword(&store, &["decompile", image, symbol]);
+        let text = answer["pseudocode"].as_str().unwrap();
+        assert!(text.contains(header), "{symbol}: no `{header}` in\n{text}");
+        assert!(text.contains(holds), "{symbol}: no `{holds}` in\n{text}");
+    }
+    // The structure the body reads is the parameter's declared type.
+    let answer = zword(&store, &["decompile", image, "_Z4bothPK4Item"]);
+    let text = answer["pseudocode"].as_str().unwrap();
+    assert!(
+        text.contains(" *rdi") && text.contains("rdi->field_30"),
+        "{text}"
+    );
+    assert!(!text.contains("Item const* rdi"), "{text}");
 }
