@@ -6371,3 +6371,219 @@ fn another_run_of_one_resolver_may_return_another_function() {
         }
     }
 }
+
+/// The class of every row, by its old name, with lower limits on the data
+/// read and compared (`ZWORD_DIFF_LIMITS`).
+fn classes_within(
+    limits: &str,
+    old: &str,
+    new: &str,
+    extra: &[&str],
+) -> HashMap<String, &'static str> {
+    let label: String = format!("{limits}-{old}-{new}")
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    let scratch = Scratch::new(&format!(
+        "bindiff-data-within-{:x}-{}",
+        label.bytes().fold(0u64, |hash, byte| hash
+            .wrapping_mul(0x100_0000_01b3)
+            .wrapping_add(byte.into())),
+        extra.len()
+    ));
+    let store = scratch.0.join("store");
+    let (old, new) = (fixture(old), fixture(new));
+    let mut classes = HashMap::new();
+    for view in ["identical", "same_code", "changed"] {
+        let answer = (0..20)
+            .find_map(|_| {
+                let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+                    .args(["diff", &old, &new, "--view", view, "--limit", "256"])
+                    .args(extra)
+                    .arg("--store")
+                    .arg(&store)
+                    .env("ZWORD_DIFF_LIMITS", limits)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{limits} {old} {new}");
+                let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+                (answer["status"] != "preparing").then_some(answer)
+            })
+            .expect("still preparing");
+        for row in answer["rows"].as_array().unwrap() {
+            if let Some(name) = row["old"]["name"].as_str() {
+                classes.insert(name.to_owned(), view);
+            }
+        }
+    }
+    assert!(!classes.is_empty(), "{limits} {old} {new}");
+    classes
+}
+
+/// The functions of data_graph.c whose data comes to name the copy of an
+/// object in build 2.
+const GRAPH_EDITED: [&str; 8] = [
+    "g_table", "g_ring", "g_copy", "g_member", "g_list", "g_tails", "g_other", "g_runs",
+];
+/// Those whose data is the same in every build.
+const GRAPH_KEPT: [&str; 4] = ["k_table", "k_ring", "k_copy", "k_one"];
+
+#[test]
+fn a_pointer_to_a_copy_of_an_object_is_not_a_pointer_to_the_object() {
+    // Each edited function's data has one pointer that names, in build 2, a
+    // second object that holds the same as the first: `{&a, &a, &b}` becomes
+    // `{&a, &b, &b}`, and a ring comes back to a copy of its head, so that a
+    // walk until it meets its head goes round again. Builds 1 and 3 differ
+    // only in where objects that hold the same lie.
+    for mode in DEEP_MODES {
+        let path = |edit: u32| format!("data_graph_{mode}_{edit}.elf");
+        for pair in [(1, 2), (2, 1), (3, 2), (1, 3), (3, 1), (1, 1), (2, 2)] {
+            let classes = classes_within("", &path(pair.0), &path(pair.1), &[]);
+            let edited = (pair.0 == 2) != (pair.1 == 2);
+            for name in GRAPH_EDITED {
+                assert_eq!(
+                    classes[name] == "identical",
+                    // The slots of a static program are not named by data
+                    // whose extent is known.
+                    !edited && !(mode == "static" && ["g_table", "g_runs"].contains(&name)),
+                    "{mode} {pair:?} {name}: {classes:?}"
+                );
+                assert!(
+                    edited || classes[name] != "changed",
+                    "{mode} {pair:?} {name}"
+                );
+            }
+            for name in GRAPH_KEPT {
+                if mode == "static" && name == "k_table" {
+                    continue;
+                }
+                assert_eq!(classes[name], "identical", "{mode} {pair:?} {name}");
+            }
+        }
+    }
+    // MSVC's image gives no object a size, so none of these is proven.
+    for pair in [(1, 2), (2, 1)] {
+        let path = |edit: u32| format!("data_graph_{edit}.dll");
+        let classes = classes_within("", &path(pair.0), &path(pair.1), &[]);
+        for name in GRAPH_EDITED.iter().filter(|name| **name != "g_runs") {
+            assert_ne!(classes[*name], "identical", "{pair:?} {name}");
+        }
+    }
+}
+
+#[test]
+fn a_call_to_rivals_whose_data_differs_in_shape_is_unproven() {
+    // Without names nothing pairs the two functions of `alike`, or those of
+    // `unlike`. Both of `alike` do the same: whichever t_alike calls, the
+    // same code runs on data of one shape. Those of `unlike` tell whether
+    // two entries are one object, and their tables do not agree on that;
+    // build 2 has t_unlike call the other one.
+    for pair in [(1, 2), (2, 1), (1, 1)] {
+        let path = |edit: u32| format!("data_rivals_{edit}.elf");
+        let (old, new) = (path(pair.0), path(pair.1));
+        let classes = classes_within("", &old, &new, &["--no-names"]);
+        assert_eq!(classes["t_alike"], "identical", "{pair:?}: {classes:?}");
+        assert_eq!(classes["t_unlike"], "same_code", "{pair:?}: {classes:?}");
+        // Data of rivals that is not followed to the end proves nothing.
+        for limit in ["graph=0", "graph=2"] {
+            let classes = classes_within(limit, &old, &new, &["--no-names"]);
+            assert_eq!(classes["t_alike"], "same_code", "{limit} {pair:?}");
+        }
+    }
+}
+
+#[test]
+fn an_object_read_past_the_limit_is_not_what_one_instruction_reads_of_it() {
+    // t_low and t_high read the first number of an object each, which stays
+    // the same; t_to_low and t_to_high return a pointer to a pointer to the
+    // same objects, whose second numbers change. A table with 4200 pointers
+    // into the middle of 64 KB lies between them.
+    let classes = classes_within("", "data_limit_1.elf", "data_limit_2.elf", &[]);
+    for (name, class) in [
+        ("t_low", "identical"),
+        ("t_high", "identical"),
+        ("t_to_low", "changed"),
+        ("t_to_high", "changed"),
+        ("t_table", "identical"),
+    ] {
+        assert_eq!(classes[name], class, "{name}: {classes:?}");
+    }
+    let classes = classes_within("", "data_limit_1.elf", "data_limit_1.elf", &[]);
+    assert!(
+        classes.values().all(|class| *class == "identical"),
+        "{classes:?}"
+    );
+}
+
+/// Compares builds of data_graph.c with one limit at each of `values`:
+/// what a cut leaves out is never identical where it changed, nor changed
+/// where it did not. Returns how many rows each value left unproven of
+/// build 1 against itself.
+fn within_each(limit: &str, values: &[u32]) -> Vec<usize> {
+    let far = ["l_first", "l_word", "l_text", "l_inside", "l_word_inside"];
+    let mut unproven = Vec::new();
+    for value in values {
+        let limits = format!("{limit}={value}");
+        for (mode, path) in [
+            ("so", "data_graph_so_%.elf"),
+            ("static_pie", "data_graph_static_pie_%.elf"),
+            ("dll", "data_graph_%.dll"),
+        ] {
+            let path = |edit: u32| path.replace('%', &edit.to_string());
+            let classes = |new: u32| classes_within(&limits, &path(1), &path(new), &[]);
+            let own = classes(1);
+            assert!(
+                own.values().all(|class| *class != "changed"),
+                "{limits} {mode}: {own:?}"
+            );
+            if mode == "so" {
+                unproven.push(own.values().filter(|class| **class == "same_code").count());
+            }
+            let copies = classes(2);
+            for name in GRAPH_EDITED
+                .iter()
+                .filter(|name| copies.contains_key(**name))
+            {
+                assert_ne!(copies[*name], "identical", "{limits} {mode} {name}");
+            }
+            // Build 3 lays its objects out in another order, so the limit
+            // leaves out others than in build 1. (In MSVC's, objects of no
+            // known size are read into the next.)
+            if mode != "dll" {
+                let moved = classes(3);
+                for (name, class) in moved.iter().filter(|(name, _)| !name.contains("calls")) {
+                    assert_ne!(*class, "changed", "{limits} {mode} {name}");
+                }
+            }
+            // The code itself reads another number of these objects, or
+            // takes the text up to its end.
+            let numbers = classes(4);
+            for name in far {
+                assert_ne!(numbers[name], "identical", "{limits} {mode} {name}");
+            }
+            for name in ["g_first", "g_text"] {
+                assert_eq!(numbers[name], "identical", "{limits} {mode} {name}");
+            }
+        }
+    }
+    unproven
+}
+
+#[test]
+fn data_past_the_limit_of_bytes_is_unproven_for_every_reader() {
+    let unproven = within_each("bytes", &[0, 1, 40, 100, 200, 400, u32::MAX]);
+    assert!(unproven[0] > unproven[6] + 10, "{unproven:?}");
+}
+
+#[test]
+fn data_past_the_limit_of_places_is_unproven_for_every_reader() {
+    let unproven = within_each("places", &[0, 1, 2, 3, 5, 8, 13, 21, u32::MAX]);
+    assert!(unproven[0] > unproven[8] + 10, "{unproven:?}");
+}
+
+#[test]
+fn a_ring_past_the_limit_of_a_group_is_unproven_for_every_reader() {
+    // The rings have three objects, or four with the copy.
+    let unproven = within_each("group", &[1, 2, 3, u32::MAX]);
+    assert!(unproven[0] > unproven[3], "{unproven:?}");
+}

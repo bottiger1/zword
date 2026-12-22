@@ -65,7 +65,7 @@ const MIN_STRING_CHARS: usize = 4;
 const FUNC_BYTES: usize = 72;
 const REF_BYTES: usize = 16;
 const STRING_BYTES: usize = 16;
-const PLACE_BYTES: usize = 40;
+const PLACE_BYTES: usize = 48;
 const PIECE_BYTES: usize = 24;
 const VTABLE_BYTES: usize = 32;
 /// Slots of one virtual table read.
@@ -76,13 +76,57 @@ const MAX_BASE_CLASSES: u32 = 4096;
 const MAX_PIECES: usize = 1_000_000;
 /// The view of an address inside an object of known extent that a pointer in
 /// data names (a virtual table's functions, the middle of a table read by
-/// signed index): the whole object and the offset into it, as code may read
-/// either side of the address. A reference in code has no such place.
-const INSIDE: u16 = u16::MAX;
-/// The most bytes and the most places read of the data that only data
-/// points to (see [`FeaturesHeader::places_cut`]).
-const MAX_POINTED_BYTES: u64 = 256 << 20;
-const MAX_POINTED_PLACES: usize = 2_000_000;
+/// signed index): the offset into the object, and a pointer to the whole of
+/// it, as code may read either side of the address. A reference in code has
+/// no such place.
+pub(crate) const INSIDE: u16 = u16::MAX;
+/// The view of the start of such an object where the place there is not all
+/// it holds, or is keyed by where it lies (see [`entire_target`]).
+const ENTIRE: u16 = u16::MAX - 1;
+
+/// How far the data that only data points to is read and compared. What lies
+/// past a limit is unproven for every reader.
+pub(crate) struct Limits {
+    /// Bytes and places read (see [`FeaturesHeader::places_cut`]).
+    pub pointed_bytes: u64,
+    pub pointed_places: usize,
+    /// Places that lead back to each other keyed as one graph: the pointers
+    /// between those of a larger group are unproven.
+    pub group: usize,
+    /// Places followed to compare the data of two rivals for one pair (see
+    /// `matcher::same_graph`): a call to rivals that read more is unproven.
+    pub graph: usize,
+}
+
+/// Lower limits, for tests: `bytes=N,places=N,group=N,graph=N`, each
+/// optional.
+const LOWER_LIMITS: &str = "ZWORD_DIFF_LIMITS";
+
+impl Limits {
+    pub fn get() -> Self {
+        let mut limits = Self {
+            pointed_bytes: 256 << 20,
+            pointed_places: 2_000_000,
+            group: 256,
+            graph: 1 << 16,
+        };
+        let lower = std::env::var(LOWER_LIMITS).unwrap_or_default();
+        for (name, value) in lower.split(',').filter_map(|limit| limit.split_once('=')) {
+            let Ok(value) = value.parse::<u64>() else {
+                continue;
+            };
+            let count = usize::try_from(value).unwrap_or(usize::MAX);
+            match name {
+                "bytes" => limits.pointed_bytes = limits.pointed_bytes.min(value),
+                "places" => limits.pointed_places = limits.pointed_places.min(count),
+                "group" => limits.group = limits.group.min(count),
+                "graph" => limits.graph = limits.graph.min(count),
+                _ => {}
+            }
+        }
+        limits
+    }
+}
 
 /// Entries of a jump table read (eight bytes each fit one mapped read).
 const MAX_TABLE_ENTRIES: usize = 512;
@@ -1001,6 +1045,21 @@ pub(crate) fn indirect_target(slot: u64) -> u64 {
 /// The slot whose function `target` names (see [`indirect_target`]).
 pub(crate) fn indirect_slot(target: u64) -> Option<u64> {
     (target >> 48 == INDIRECT_SPACE >> 48).then_some(target & !INDIRECT_SPACE)
+}
+
+/// Where a pointer to the whole of an object lies (see [`ENTIRE`]).
+const ENTIRE_SPACE: u64 = 0xffe1_0000_0000_0000;
+
+/// The target that names the whole of the object that starts at `origin`,
+/// in place of what a pointer to its start reads there (text up to its
+/// terminator).
+fn entire_target(origin: u64) -> u64 {
+    ENTIRE_SPACE | origin
+}
+
+/// The start of the object `target` names the whole of.
+pub(crate) fn entire_object(target: u64) -> Option<u64> {
+    (target >> 48 == ENTIRE_SPACE >> 48).then_some(target & !ENTIRE_SPACE)
 }
 
 /// The slots of indirect functions (see `Image::elf_irelative_slots`), at
@@ -2495,6 +2554,9 @@ pub(crate) struct Place {
     /// text's key, as a string's is, whole or not: text one build proves
     /// whole and the other does not compares equal, and unproven.
     pub text: bool,
+    /// The start of the object of known extent the address lies in, or the
+    /// address itself where none does.
+    pub object: u64,
 }
 
 impl Features {
@@ -2516,20 +2578,40 @@ impl Features {
 
     /// The place at `address` as a reference accesses it: `width` bytes
     /// at a time (zero: its address taken or indexed), through `view`.
-    pub fn place_at(&self, address: u64, (width, view): (u8, u16)) -> Option<&Place> {
+    pub fn place_at(&self, address: u64, access: (u8, u16)) -> Option<&Place> {
+        Some(&self.places[self.place_index(address, access)?])
+    }
+
+    /// Which of the places [`Self::place_at`] gives.
+    pub fn place_index(&self, address: u64, (width, view): (u8, u16)) -> Option<usize> {
         self.places
             .binary_search_by_key(&(address, width, view), |place| {
                 (place.address, place.width, place.view)
             })
             .ok()
-            .map(|at| &self.places[at])
     }
 
-    /// The place a pointer in data to `address` names: the object it points
-    /// into, where there is one (see [`INSIDE`]), or any place there.
+    /// The place a pointer in data to `address` names (see
+    /// [`Self::pointed_index`]).
     pub fn place_pointed(&self, address: u64) -> Option<&Place> {
-        self.place_at(address, (0, INSIDE))
-            .or_else(|| self.place_any(address))
+        Some(&self.places[self.pointed_index(address)?])
+    }
+
+    /// Which place a pointer in data to `address` names: the object it
+    /// points into, where there is one (see [`INSIDE`]), or what every
+    /// reference that takes the address reads there. Never what one
+    /// instruction reads there, which is not all a pointer to it gives.
+    /// `None` too where the place was not read for a limit.
+    pub fn pointed_index(&self, address: u64) -> Option<usize> {
+        if let Some(origin) = entire_object(address) {
+            return self.place_index(origin, (0, ENTIRE));
+        }
+        self.place_index(address, (0, INSIDE)).or_else(|| {
+            let at = self.place_index(address, (0, 0))?;
+            // Code takes the address, and the object around it was not read.
+            let cut = self.header.places_cut && self.places[at].object != address;
+            (!cut).then_some(at)
+        })
     }
 
     /// Any place at `address`: the one every reference that takes the
@@ -2727,6 +2809,7 @@ fn open(loaded: nav_file::Loaded, binary_id: &str, function_index_id: &str) -> R
             width: u32_at(row, 28) as u8,
             view: (u32_at(row, 28) >> 16) as u16,
             open: u64_at(row, 32),
+            object: u64_at(row, 40),
         })
         .collect();
     ensure!(
@@ -4010,15 +4093,19 @@ fn place_rows(
             .map(|object| object.1)
             .max()
     };
-    // The object of known extent `address` lies inside, past its start.
+    // The object of known extent `address` lies in. Symbols that overlap
+    // name parts of one.
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (start, end) in &objects {
+        match merged.last_mut() {
+            Some(last) if *start < last.1 => last.1 = last.1.max(*end),
+            _ => merged.push((*start, *end)),
+        }
+    }
     let object_around = |address: u64| {
-        let at = objects.partition_point(|object| object.0 < address);
-        objects[..at]
-            .iter()
-            .rev()
-            .take(8)
-            .find(|object| address < object.1)
-            .map(|object| (object.0, object.1))
+        let at = merged.partition_point(|object| object.0 <= address);
+        let object = merged[..at].last()?;
+        (address < object.1).then_some(*object)
     };
     // The end of the section holding `address`; with no section headers,
     // the end of the read-only range. An address outside every section
@@ -4705,6 +4792,9 @@ fn place_rows(
     // at the start of an object of known extent: that whole object, past
     // any place inside it. A place only data points to that holds a string
     // is that string.
+    // What data more than one pointer away holds past a proven extent proves
+    // nothing (see `KeyContext::pointed`), and is not read (`far`).
+    let far = std::cell::Cell::new(false);
     let mut place =
         |(target, width, view): (u64, u8, u16), pointed: bool, pointees: &mut Vec<u64>| {
             let thread_local = tls_offset(target);
@@ -4733,7 +4823,7 @@ fn place_rows(
             // Text: data points to it, or code takes it and it is not whole
             // (see `whole_texts`). Read-only text is keyed by its text alone,
             // as a string is, whole or not (see `Place::text`).
-            let text = (pointed && thread_local.is_none())
+            let text = (pointed && view != ENTIRE && thread_local.is_none())
                 .then(|| string_at(image, target))
                 .flatten()
                 .map(|text| {
@@ -4829,6 +4919,25 @@ fn place_rows(
                 } else {
                     content = Some(key);
                 }
+            } else if let Some((origin, end)) =
+                (view == INSIDE).then(|| object_around(target)).flatten()
+            {
+                // The object once, however many pointers lead into it.
+                let entire = writable
+                    || object_end(origin) != Some(end)
+                    || strings.get(&origin).is_some_and(Option::is_some)
+                    || unproven_texts.contains_key(&origin)
+                    || string_at(image, origin).is_some();
+                let pointee = if entire {
+                    entire_target(origin)
+                } else {
+                    origin
+                };
+                hash.byte(b'+');
+                hash.u64(target - origin);
+                pointers.extend_from_slice(&pointee.to_le_bytes());
+                pointees.push(pointee);
+                sized = true;
             } else if let Some((material, functions)) =
                 (!writable).then(|| throw_info(target)).flatten()
             {
@@ -4843,16 +4952,12 @@ fn place_rows(
                 // A table a proven switch reads ends where its range check
                 // says; otherwise a data symbol's size, taken as the object's
                 // extent on the stated assumption (see `Place::sized`).
-                let around = (view == INSIDE).then(|| object_around(target)).flatten();
-                let origin = around.map_or(target, |object| object.0);
-                let object = (width == 0)
-                    .then(|| around.map(|object| object.1))
-                    .flatten()
-                    .or_else(|| {
-                        (width == 0)
-                            .then(|| proven.or_else(|| object_end(target)))
-                            .flatten()
-                    });
+                let object = match view {
+                    ENTIRE => object_around(target).map(|object| object.1),
+                    _ => (width == 0)
+                        .then(|| proven.or_else(|| object_end(target)))
+                        .flatten(),
+                };
                 let next = object.unwrap_or_else(|| {
                     starts
                         .get(starts.partition_point(|start| *start <= target))
@@ -4880,7 +4985,11 @@ fn place_rows(
                 };
                 whole = whole_end == Some(end);
                 sized = whole && by_symbol;
-                let mut bytes = mapped_bytes(image, origin, end);
+                let mut bytes = if far.get() && !writable && !whole {
+                    Vec::new()
+                } else {
+                    mapped_bytes(image, target, end)
+                };
                 if pointed {
                     bytes_read.set(bytes_read.get() + bytes.len() as u64);
                 }
@@ -4894,8 +5003,8 @@ fn place_rows(
                 // `open`, which the two builds' keys check apart.
                 let mut length = bytes.len() as u64;
                 if writable {
-                    let extent = end.saturating_sub(origin);
-                    let held = initial_bytes_end(origin, &bytes, |slot, word| {
+                    let extent = end.saturating_sub(target);
+                    let held = initial_bytes_end(target, &bytes, |slot, word| {
                         named.contains_key(&slot) || pointer_at(slot, word).is_some()
                     });
                     bytes.truncate(held);
@@ -4908,13 +5017,9 @@ fn place_rows(
                 }
                 hash.u64(length);
                 run_end = Some(end);
-                if origin != target {
-                    hash.byte(b'+');
-                    hash.u64(target - origin);
-                }
                 let mut at = 0;
                 while at < bytes.len() {
-                    let slot = origin + at as u64;
+                    let slot = target + at as u64;
                     if slot.is_multiple_of(8)
                         && at + 8 <= bytes.len()
                         && let Some(symbol) = named.get(&slot)
@@ -4974,6 +5079,8 @@ fn place_rows(
             row.extend_from_slice(&flags.to_le_bytes());
             row.extend_from_slice(&(u32::from(width) | u32::from(view) << 16).to_le_bytes());
             row.extend_from_slice(&open.to_le_bytes());
+            let object = object_around(target).map_or(target, |object| object.0);
+            row.extend_from_slice(&object.to_le_bytes());
             row
         };
     // One place per address and access width: an instruction that reads
@@ -4992,6 +5099,7 @@ fn place_rows(
     }
     // The data those places point to, so a pointer compares by what it
     // points to, and that by what it points to, to the end.
+    let limits = Limits::get();
     let mut pointed = std::collections::HashSet::new();
     let mut cut = false;
     while !pointees.is_empty() && !cut {
@@ -5000,19 +5108,28 @@ fn place_rows(
         for pointee in std::mem::take(&mut pointees) {
             // As every reader shares it: no function's switch bounds what is
             // read through a pointer.
-            let inside = is_place(pointee)
-                && object_end(pointee).is_none()
-                && object_around(pointee).is_some();
-            let key = (pointee, 0, if inside { INSIDE } else { 0 });
-            if pointed.len() >= MAX_POINTED_PLACES || bytes_read.get() > MAX_POINTED_BYTES {
+            let key = if let Some(origin) = entire_object(pointee) {
+                (origin, 0, ENTIRE)
+            } else if !is_place(pointee) {
+                continue;
+            } else if object_end(pointee).is_none()
+                && object_around(pointee).is_some_and(|object| object.0 >> 48 == 0)
+            {
+                (pointee, 0, INSIDE)
+            } else {
+                (pointee, 0, 0)
+            };
+            if targets.binary_search(&key).is_ok() || pointed.contains(&key) {
+                continue;
+            }
+            if pointed.len() >= limits.pointed_places || bytes_read.get() >= limits.pointed_bytes {
                 cut = true;
                 break;
             }
-            if is_place(pointee) && targets.binary_search(&key).is_err() && pointed.insert(pointee)
-            {
-                rows.push((key, place(key, true, &mut pointees)));
-            }
+            pointed.insert(key);
+            rows.push((key, place(key, true, &mut pointees)));
         }
+        far.set(true);
     }
     rows.sort_unstable_by_key(|row| row.0);
     let places = rows.into_iter().flat_map(|row| row.1).collect();
@@ -5611,9 +5728,9 @@ mod tests {
         let file = object_directory(&root, &binary_id, false)
             .unwrap()
             .join(FILE_NAME);
-        // One row of 40 bytes and one pointer per entry, and the header.
+        // One row of 48 bytes and one pointer per entry, and the header.
         let bytes = std::fs::metadata(file).unwrap().len();
-        assert!(bytes < ENTRIES as u64 * 48 + 8192, "{bytes} bytes");
+        assert!(bytes < ENTRIES as u64 * 56 + 8192, "{bytes} bytes");
     }
 
     /// Features above the bound they are read with are refused with the

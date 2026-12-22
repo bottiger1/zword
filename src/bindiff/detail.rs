@@ -672,9 +672,10 @@ pub(crate) fn code(
         &slot_only,
         &dependent,
     );
-    super::matcher::unprove_other_runs(
+    super::matcher::unprove_apart(
         (&old_resolver, &old_decoded.references, &mut old_keys),
         (&new_resolver, &new_decoded.references, &mut new_keys),
+        use_names,
     );
     align_copies(
         (&old_resolver, &old_decoded.references, &mut old_keys),

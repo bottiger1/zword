@@ -879,3 +879,16 @@ for m in so static_pie static; do
     strip -x -o indirect_deep_${m}_${e}_x.elf indirect_deep_${m}_$e.elf
   done
 done
+# data_graph.c: data whose pointers meet at one object or at equal copies: a
+# shared object, a static PIE and a static program.
+for e in 1 2 3 4; do
+  gcc $FN -DEDIT=$e -fPIC -shared -Wl,-Bsymbolic -o data_graph_so_$e.elf data_graph.c
+  gcc $FN -DEDIT=$e -DEXE -fPIE -static-pie -Wl,-e,k_ring -o data_graph_static_pie_$e.elf data_graph.c
+  gcc $FN -DEDIT=$e -DEXE -fno-pie -static -Wl,-e,k_ring -o data_graph_static_$e.elf data_graph.c
+done
+for e in 1 2; do
+  gcc $FN -DEDIT=$e -fPIC -shared -Wl,-Bsymbolic -o data_limit_$e.elf data_limit.c
+  gcc $FN -DEDIT=$e -fPIC -shared -Wl,-Bsymbolic -o data_rivals_$e.elf data_rivals.c
+done
+# By MSVC (cl 19.50), where cl is:
+#   cl /nologo /O2 /GS- /LD /TC /DEDIT=$e data_graph.c /Fe:data_graph_$e.dll /link /NOENTRY /NODEFAULTLIB

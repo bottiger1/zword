@@ -12,8 +12,8 @@ use crate::function_index::{FunctionIndex, NameKind, evidence};
 use crate::image::SlotLookup;
 
 use super::features::{
-    Features, Hash, Place, RefKind, Reference, TLS_UNKNOWN, flag, indirect_slot, indirect_target,
-    is_thread_local, near_object, sequence_hash,
+    Features, Hash, INSIDE, Limits, Place, RefKind, Reference, TLS_UNKNOWN, entire_object, flag,
+    indirect_slot, indirect_target, is_thread_local, near_object, sequence_hash,
 };
 
 /// Lowest structural score a match needs.
@@ -276,6 +276,8 @@ pub(crate) struct Resolver<'a> {
     /// The addresses of the places whose pointers lead to indirect
     /// functions, through data to the end.
     leads_to_indirect: HashSet<u64>,
+    /// How far data is compared.
+    limits: Limits,
     /// The names symbols give indirect functions of this build, at their
     /// resolvers' addresses, that the other build gives none (see
     /// [`Self::function_name`]).
@@ -679,6 +681,7 @@ impl<'a> Resolver<'a> {
             irelative,
             runs: resolver_runs(features),
             leads_to_indirect: HashSet::new(),
+            limits: Limits::get(),
             indirect_names,
             other_names,
             shared_data_names,
@@ -700,7 +703,8 @@ impl<'a> Resolver<'a> {
                 if indirect_slot(*pointer).is_some() || self.stub_slot(*pointer).is_some() {
                     open.push(place.address);
                 } else {
-                    holders.entry(*pointer).or_default().push(place.address);
+                    let target = entire_object(*pointer).unwrap_or(*pointer);
+                    holders.entry(target).or_default().push(place.address);
                 }
             }
         }
@@ -776,37 +780,30 @@ impl<'a> Resolver<'a> {
         self.ifunc_slot(self.index.at_entry(address)?.ordinal)
     }
 
-    /// The slots of indirect functions a reference reaches, in order: the
-    /// one it names, the one of the stub whose address it takes, or those of
-    /// the pointers the place it reads holds, and those that data they lead
-    /// to holds.
-    fn indirect_slots(&self, reference: &Reference) -> Vec<u64> {
+    /// The slot of the indirect function a reference names or takes the
+    /// address of the stub of.
+    fn slot_reached(&self, reference: &Reference) -> Option<u64> {
         if self.irelative.is_empty() {
-            return Vec::new();
+            return None;
         }
-        if let Some(slot) = self.indirect(reference.kind, reference.target, reference.width) {
-            return vec![slot];
+        self.indirect(reference.kind, reference.target, reference.width)
+            .or_else(|| {
+                (!matches!(reference.kind, RefKind::Call | RefKind::Jump))
+                    .then(|| self.stub_slot(reference.target))
+                    .flatten()
+            })
+    }
+
+    /// The slot of the indirect function a pointer in data names.
+    fn slot_pointed(&self, pointer: u64) -> Option<u64> {
+        if self.irelative.is_empty() {
+            return None;
         }
-        if matches!(reference.kind, RefKind::Call | RefKind::Jump) {
-            return Vec::new();
-        }
-        if let Some(slot) = self.stub_slot(reference.target) {
-            return vec![slot];
-        }
-        let place = self
-            .features
-            .place_at(reference.target, reference.access())
-            .filter(|place| self.leads_to_indirect.contains(&place.address));
-        let mut slots = Vec::new();
-        self.each_pointee(place, |pointer| {
-            let slot = indirect_slot(pointer).or_else(|| self.stub_slot(pointer));
-            slots.extend(slot);
-        });
-        slots
+        indirect_slot(pointer).or_else(|| self.stub_slot(pointer))
     }
 
     /// Every address the pointers `place` holds name, then those the data
-    /// they name holds, level by level to the end, each once.
+    /// they name holds, level by level to the end: a set, each once.
     fn each_pointee(&self, place: Option<&Place>, mut visit: impl FnMut(u64)) {
         let mut places: Vec<&Place> = place.into_iter().collect();
         let mut seen = HashSet::new();
@@ -822,37 +819,72 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// Whether two references keyed alike reach the same indirect
-    /// functions, as far as the builds say. A slot is known by its resolver
-    /// alone, and several indirect functions may share one: nothing in a
-    /// slot says which of them it is, and a resolver may return another
-    /// function each time it runs. Two slots correspond only where the same
-    /// run of the resolver, of as many, fills them. Symbols prove no more:
-    /// a table may lack those of local functions. (A slot bound by a
-    /// symbol's name is keyed by the name.)
-    fn same_run(&self, own: &Reference, other: &Resolver<'_>, theirs: &Reference) -> bool {
-        let (left, right) = (self.indirect_slots(own), other.indirect_slots(theirs));
-        left.len() == right.len()
-            && left.iter().zip(&right).all(|(left, right)| {
-                match (self.runs.get(left), other.runs.get(right)) {
-                    (Some(left), Some(right)) => left == right,
-                    (left, right) => left.is_none() && right.is_none(),
-                }
-            })
+    /// Whether two slots keyed alike hold the same indirect function, as far
+    /// as the builds say. A slot is known by its resolver alone, and several
+    /// indirect functions may share one: nothing in a slot says which of
+    /// them it is, and a resolver may return another function each time it
+    /// runs. Two slots correspond only where the same run of the resolver,
+    /// of as many, fills them. Symbols prove no more: a table may lack those
+    /// of local functions. (A slot bound by a symbol's name is keyed by the
+    /// name.)
+    fn same_run(&self, slot: Option<u64>, other: &Resolver<'_>, theirs: Option<u64>) -> bool {
+        let (Some(slot), Some(theirs)) = (slot, theirs) else {
+            return false;
+        };
+        self.runs.get(&slot) == other.runs.get(&theirs)
     }
 
     /// What tells the slots a reference reaches from others of the same
-    /// resolvers in one build and between builds (see [`Self::same_run`]):
-    /// nothing where each resolver fills one slot.
+    /// resolvers in one build and between builds (see [`Self::same_run`]),
+    /// by the pointers that lead to each: nothing where each resolver fills
+    /// one slot.
     fn run_key(&self, reference: &Reference) -> u64 {
         let mut hash = Hash::new(b'U');
-        for slot in self.indirect_slots(reference) {
-            if let Some(run) = self.runs.get(&slot).filter(|run| run.runs > 1) {
+        let none = hash.finish();
+        if self.irelative.is_empty() {
+            return none;
+        }
+        let shared = |slot: &u64| self.runs.get(slot).copied().filter(|run| run.runs > 1);
+        if let Some(slot) = self.slot_reached(reference) {
+            if let Some(run) = shared(&slot) {
                 hash.u32(run.before);
                 hash.u32(run.runs);
             }
+            return hash.finish();
         }
-        hash.finish()
+        let leads = |place: &&Place| self.leads_to_indirect.contains(&place.address);
+        if matches!(reference.kind, RefKind::Call | RefKind::Jump) {
+            return none;
+        }
+        let mut places: Vec<&Place> = self
+            .features
+            .place_at(reference.target, reference.access())
+            .filter(leads)
+            .into_iter()
+            .collect();
+        let mut numbers = HashMap::new();
+        let (mut at, mut found) = (0, false);
+        while let Some(place) = places.get(at).copied() {
+            at += 1;
+            for (position, pointer) in self.features.pointers_of(place).iter().enumerate() {
+                if let Some(slot) = self.slot_pointed(*pointer) {
+                    if let Some(run) = shared(&slot) {
+                        found = true;
+                        hash.u32(position as u32);
+                        hash.u32(run.before);
+                        hash.u32(run.runs);
+                    }
+                } else if let Some(next) = self.features.place_pointed(*pointer).filter(leads) {
+                    let number = *numbers.entry(*pointer).or_insert_with(|| {
+                        places.push(next);
+                        places.len()
+                    });
+                    hash.u32(position as u32);
+                    hash.u64(number as u64);
+                }
+            }
+        }
+        if found { hash.finish() } else { none }
     }
 
     /// The name that says which function of the other build a function is:
@@ -1772,11 +1804,16 @@ pub(crate) const ASSUMED: u8 = 0x40;
 /// code reads text only up to its terminator, which the pair then states.
 pub(crate) const TERMINATED: u8 = 0x20;
 
+/// Set, with [`UNPROVEN`], on the tag of a reference key that lacks data a
+/// limit kept from being read (see `FeaturesHeader::places_cut`): it may
+/// differ from the other build's though nothing changed.
+const CUT: u8 = 0x10;
+
 /// The qualifiers that carry an assumption.
 pub(crate) const ASSUMPTIONS: u8 = ASSUMED | TERMINATED;
 
 /// The tag bits that qualify a key rather than say what it names.
-pub(crate) const QUALIFIERS: u8 = UNPROVEN | ASSUMPTIONS;
+pub(crate) const QUALIFIERS: u8 = UNPROVEN | ASSUMPTIONS | CUT;
 
 /// The assumption a pair rests on when a key carries [`ASSUMED`].
 pub(crate) const SYMBOL_SIZE_ASSUMPTION: &str = "objects are read within their symbol size";
@@ -1847,6 +1884,12 @@ pub(crate) struct DeepKeys {
     /// The key of each place a pointer in data names, by its address and
     /// the depth of the code that leads to it.
     places: RefCell<HashMap<(u64, u32), (u8, u64)>>,
+    /// The key of each place code refers to, by its address, how the code
+    /// reads it and the depth of the code.
+    read: RefCell<HashMap<ReadPlace, (u8, u64)>>,
+    /// The key of each place of no proven extent that such a place points
+    /// to (see [`KeyContext::place`]).
+    behind: RefCell<HashMap<(u64, u32), (u8, u64)>>,
     /// Whether code with no pair is keyed with where the data mapping
     /// puts the places it reads. Only to choose among rivals for a pair:
     /// the layout tells apart the copies of one function that each unit
@@ -1854,6 +1897,10 @@ pub(crate) struct DeepKeys {
     /// they hold, so a pair's changes are never keyed by it.
     placed: bool,
 }
+
+/// A place's address, how code reads it (see [`Reference::access`]) and
+/// the depth of that code.
+type ReadPlace = (u64, Option<(u8, u16)>, u32);
 
 impl DeepKeys {
     /// Keys that choose among rivals for a pair (see `placed`).
@@ -1940,6 +1987,10 @@ fn group_keys(
     let (old_deep, new_deep) = (DeepKeys::default(), DeepKeys::default());
     let (mut old_keys, mut new_keys) = (HashMap::new(), HashMap::new());
     for (olds, news) in groups {
+        let members = || {
+            let olds = olds.iter().map(|o| (old, *o));
+            olds.chain(news.iter().map(|n| (new, *n)))
+        };
         let mut keys = olds
             .iter()
             .map(|o| {
@@ -1955,7 +2006,17 @@ fn group_keys(
         let Some(Some((first, true))) = keys.next() else {
             continue;
         };
-        if keys.all(|key| key == Some((first, true))) {
+        let alike = |(side, member): (&Side<'_>, u32)| {
+            let references = |side: &Side<'_>, member: u32| {
+                let function = &side.features.functions[member as usize];
+                side.features.references_of(function).to_vec()
+            };
+            same_graph(
+                (&old.resolver, &references(old, olds[0])),
+                (&side.resolver, &references(side, member)),
+            )
+        };
+        if keys.all(|key| key == Some((first, true))) && members().skip(1).all(alike) {
             old_keys.extend(olds.iter().map(|o| (*o, first)));
             new_keys.extend(news.iter().map(|n| (*n, first)));
         }
@@ -2195,11 +2256,21 @@ impl KeyContext<'_, '_> {
         }
     }
 
-    /// A place that is no function, import or string. A plain place the
-    /// mapping does not place is keyed by what it holds alone, and
+    /// What a place that is no function, import or string is and holds,
+    /// before what its pointers name (see [`Self::place`]). A plain place
+    /// the mapping does not place is keyed by what it holds alone, and
     /// unproven.
-    /// What the pointers in it name is left to [`Self::place`].
     fn place_head(&self, target: u64, access: Option<(u8, u16)>, level: u32) -> PlaceHead<'_> {
+        // The whole of an object, which the pointer into it places.
+        if entire_object(target).is_some() {
+            return match self.resolver.features.place_pointed(target) {
+                Some(place) => {
+                    let unproven = if place.whole { 0 } else { UNPROVEN };
+                    PlaceHead::Holds(7 | ASSUMED | unproven, 0, place)
+                }
+                None => PlaceHead::Key(7 | UNPROVEN | CUT, 0),
+            };
+        }
         if target == TLS_UNKNOWN {
             return PlaceHead::Key(9 | UNPROVEN, 0);
         }
@@ -2284,17 +2355,31 @@ impl KeyContext<'_, '_> {
     /// A place the code refers to, by what it is and holds and by what each
     /// pointer in it names, through data to the end (see [`Self::pointed`]).
     fn place(&self, target: u64, access: Option<(u8, u16)>, level: u32) -> (u8, u64) {
-        self.place_with(target, access, level, &|pointee| {
+        let at = (target, access, level);
+        if let Some(key) = self.deep.read.borrow().get(&at) {
+            return *key;
+        }
+        let key = self.place_with(target, access, level, &|pointee| {
             // Of data right behind the place, bytes that may run into its
             // neighbour's still count: more likely than not they are its
             // own, and where they differ the row says so.
             match self.place_head(pointee, None, level) {
                 PlaceHead::Holds(tag, _, place) if tag & UNPROVEN != 0 && !place.whole => {
-                    self.place_with(pointee, None, level, &|deeper| self.pointed(deeper, level))
+                    let known = self.deep.behind.borrow().get(&(pointee, level)).copied();
+                    known.unwrap_or_else(|| {
+                        let key = self.place_with(pointee, None, level, &|deeper| {
+                            self.pointed(deeper, level)
+                        });
+                        let mut behind = self.deep.behind.borrow_mut();
+                        behind.insert((pointee, level), key);
+                        key
+                    })
                 }
                 _ => self.pointed(pointee, level),
             }
-        })
+        });
+        self.deep.read.borrow_mut().insert(at, key);
+        key
     }
 
     /// See [`Self::place`]: `data` keys the data its pointers name.
@@ -2324,7 +2409,7 @@ impl KeyContext<'_, '_> {
             // what it holds: the same pointee proven in one build only
             // leaves the place unproven, not different.
             tag |= pointee_tag & QUALIFIERS;
-            hash.byte(pointee_tag & !UNPROVEN);
+            hash.byte(pointee_tag & !(UNPROVEN | CUT));
             hash.u64(value);
         }
         (tag, hash.finish())
@@ -2333,10 +2418,11 @@ impl KeyContext<'_, '_> {
     /// The key of the data a pointer in data names, by what it holds and
     /// what each pointer in it names in turn. Places whose pointers lead
     /// back to them (a list, a type's information and its virtual table)
-    /// are keyed together, each by the graph of them seen from itself:
-    /// equal keys mean graphs of one shape that hold the same. A place of no
-    /// proven extent, whose bytes may be its neighbour's, is unproven and
-    /// keyed by where it lies alone.
+    /// are keyed together, each by the graph of them seen from itself. Equal
+    /// keys mean that following the same pointers gives the same values, not
+    /// that two paths meet at one object in both builds or in neither: that
+    /// is left to [`Graphs`]. A place of no proven extent, whose bytes may be
+    /// its neighbour's, is unproven and keyed by where it lies alone.
     fn pointed(&self, root: u64, level: u32) -> (u8, u64) {
         let known = |target: u64| self.deep.places.borrow().get(&(target, level)).copied();
         if let Some(key) = known(root) {
@@ -2354,8 +2440,14 @@ impl KeyContext<'_, '_> {
         }
         let node = |target: u64, at: usize| {
             let head = match self.place_head(target, None, level) {
+                // Whether it holds pointers is not known either (see
+                // `place_rows`).
                 PlaceHead::Holds(tag, key, place) if tag & UNPROVEN != 0 && !place.whole => {
-                    PlaceHead::Key(tag, key)
+                    let kind = match tag & !QUALIFIERS {
+                        READ_ONLY_VALUE => 7,
+                        kind => kind,
+                    };
+                    PlaceHead::Key(kind | tag & QUALIFIERS, key)
                 }
                 head => head,
             };
@@ -2378,6 +2470,7 @@ impl KeyContext<'_, '_> {
                 open: true,
             }
         };
+        let limit = self.resolver.limits.group;
         let mut nodes = vec![node(root, 0)];
         let mut index = HashMap::from([(root, 0)]);
         let (mut path, mut group) = (vec![0], vec![0]);
@@ -2401,7 +2494,7 @@ impl KeyContext<'_, '_> {
                         .map(|member| (&nodes[*member].head, nodes[*member].pointees.as_slice()))
                         .collect();
                     let keys: Vec<(u8, u64)> = (0..members.len())
-                        .map(|from| group_key_from(from, &graph, &places, &known))
+                        .map(|from| group_key_from(from, &graph, &places, &known, limit))
                         .collect();
                     for (member, key) in members.iter().zip(keys) {
                         nodes[*member].open = false;
@@ -2430,12 +2523,12 @@ impl KeyContext<'_, '_> {
         known(root).unwrap_or((UNPROVEN, 0))
     }
 
-    /// The qualifier of an address with no place: unproven where not all
+    /// The qualifiers of an address with no place: unproven where not all
     /// the data the image's pointers lead to was read.
     fn unread(&self, target: u64) -> u8 {
         let features = self.resolver.features;
         if features.header.places_cut && features.place_pointed(target).is_none() {
-            UNPROVEN
+            UNPROVEN | CUT
         } else {
             0
         }
@@ -2465,6 +2558,9 @@ impl KeyContext<'_, '_> {
             (1, pair) if (self.slot_only)(pair as u32) => (1 | UNPROVEN, pair),
             key => key,
         };
+        if entire_object(target).is_some() {
+            return Pointee::Data(0);
+        }
         // An indirect function whose resolver starts no function.
         if indirect_slot(target).is_some()
             && self.resolver.identity(RefKind::Data, target, 0) == Identity::Other
@@ -2529,20 +2625,18 @@ impl Pointee {
     }
 }
 
-/// The most places that lead back to each other compared as one graph: the
-/// pointers between those of a larger group are left unproven.
-const MAX_PLACE_GROUP: usize = 256;
-
 /// The key of place `from` of a group whose places all lead to each other,
 /// given what each is and what its pointers name: the places in the order
 /// the pointers reach them from it, each with what it holds, its pointers
 /// inside the group by that order and those that leave it by their keys
-/// (`known`). `places` gives the place of the group at an address.
+/// (`known`). `places` gives the place of the group at an address. The
+/// pointers inside a group of more than `limit` places are unproven.
 fn group_key_from(
     from: usize,
     group: &[(&PlaceHead<'_>, &[(u64, Pointee)])],
     places: &HashMap<u64, usize>,
     known: &dyn Fn(u64) -> Option<(u8, u64)>,
+    limit: usize,
 ) -> (u8, u64) {
     let inside = |target: &u64, pointee: &Pointee| match pointee {
         Pointee::Data(_) => places.get(target).copied(),
@@ -2575,7 +2669,7 @@ fn group_key_from(
         hash.u64(place.content);
         for (target, pointee) in pointees {
             let (tag, value) = match (inside(target, pointee), pointee) {
-                (Some(_), _) if group.len() > MAX_PLACE_GROUP => (UNPROVEN, 0),
+                (Some(_), _) if group.len() > limit => (UNPROVEN, 0),
                 (Some(inner), pointee) => {
                     let next = order.len() as u64;
                     let number = *reached.entry(inner).or_insert_with(|| {
@@ -2591,7 +2685,7 @@ fn group_key_from(
                 }
             };
             qualifiers |= tag & QUALIFIERS;
-            hash.byte(tag & !UNPROVEN);
+            hash.byte(tag & !(UNPROVEN | CUT));
             hash.u64(value);
         }
     }
@@ -2765,6 +2859,9 @@ pub(crate) struct CodeKeys<'k, 'a> {
     /// The assumptions the last [`CodeKeys::key`] rests on, as key
     /// qualifiers (see [`assumptions`]).
     assumed: std::cell::Cell<u8>,
+    /// The read-only objects the references of the function being keyed
+    /// name, and the pointers in them, in the order they are named.
+    objects: RefCell<HashMap<u64, u64>>,
 }
 
 impl<'k, 'a> CodeKeys<'k, 'a> {
@@ -2779,6 +2876,7 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
             functions_by_name,
             data_name_count,
             assumed: std::cell::Cell::new(0),
+            objects: RefCell::default(),
         }
     }
 
@@ -2861,6 +2959,32 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
         self.assumed.set(self.assumed.get() | bits);
     }
 
+    /// Which of the objects named before a read-only place is of, and where
+    /// in it (see [`Graphs`]).
+    fn object(&self, place: &super::features::Place) -> u64 {
+        let mut objects = self.objects.borrow_mut();
+        let next = objects.len() as u64;
+        let mut hash = Hash::new(b'o');
+        hash.u64(*objects.entry(place.object).or_insert(next));
+        hash.u64(place.address - place.object);
+        hash.finish()
+    }
+
+    /// What a read-only place with no pointer holds, or the object without
+    /// one that it lies in.
+    fn plain_content(&self, place: &super::features::Place) -> Option<u64> {
+        let features = self.resolver.features;
+        let mut key = Hash::new(b'e');
+        key.u64(place.content);
+        let holds = match features.pointers_of(place) {
+            [] => Some(place),
+            [object] if place.view == INSIDE => features.place_pointed(*object),
+            _ => None,
+        }?;
+        key.u64(holds.content);
+        (place.whole && holds.whole && holds.pointer_count == 0).then(|| key.finish())
+    }
+
     /// A place by its bytes and, for each pointer it holds, what that
     /// names in every build alike: a function as a callee, an import, a
     /// string, a named place with no pointers, or read-only bytes with no
@@ -2875,14 +2999,14 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
         // say the code is the same with no pairing to check it apart.
         key.u64(place.open);
         for pointee in features.pointers_of(place) {
-            let named = resolver.target(RefKind::Data, *pointee, 0);
-            if matches!(named, Target::Other | Target::String(_))
+            let target = resolver.target(RefKind::Data, *pointee, 0);
+            if matches!(target, Target::Other | Target::String(_))
                 && let Some((copied, proven)) = resolver.copied_import(*pointee, 0)
             {
                 key.u64(copied.filter(|_| proven)?);
                 continue;
             }
-            key.u64(match named {
+            let named = match target {
                 Target::Function(callee) => self.callee(callee)?,
                 Target::Indirect(_, resolver) => self.indirect(resolver)?,
                 Target::Import(_) if resolver.slot_unproven(RefKind::Data, *pointee) => {
@@ -2906,13 +3030,18 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
                         }
                         named.finish()
                     }
-                    PlaceKind::ReadOnly(inner) if inner.pointer_count == 0 && inner.whole => {
+                    PlaceKind::ReadOnly(inner) => {
                         self.assume(inner);
-                        inner.content
+                        // The same text is one string.
+                        if !inner.text {
+                            key.u64(self.object(inner));
+                        }
+                        self.plain_content(inner)?
                     }
-                    _ => return None,
+                    PlaceKind::Plain(_) => return None,
                 },
-            });
+            };
+            key.u64(named);
         }
         Some(key.finish())
     }
@@ -2929,6 +3058,7 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
     /// these): such code is never taken to be the same.
     pub fn key(&self, ordinal: u32) -> Option<u64> {
         self.assumed.set(0);
+        self.objects.borrow_mut().clear();
         let resolver = self.resolver;
         let features = resolver.features;
         let function = features.functions.get(ordinal as usize)?;
@@ -2977,7 +3107,12 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
                 Target::Other if reference.kind.is_transfer() => return None,
                 Target::Other => {
                     match resolver.place(reference.target, Some(reference.access()), true) {
-                        PlaceKind::ReadOnly(place) if place.whole => self.place(place)?,
+                        PlaceKind::ReadOnly(place) if place.whole => {
+                            if reference.width == 0 && !place.jump_table && !place.text {
+                                hash.u64(self.object(place));
+                            }
+                            self.place(place)?
+                        }
                         PlaceKind::ReadOnly(_) => return None,
                         PlaceKind::Named(key, initial) => {
                             let mut named = Hash::new(b'n');
@@ -4694,6 +4829,9 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
     let mut queue: Option<Vec<usize>> = None;
     let mut previous_groups = None;
     let mut referrers = None;
+    // What the data of the pairs says of which object is which, over all of
+    // them and every round.
+    let graphs = RefCell::new(Graphs::new(&old.resolver, &new.resolver, use_names));
     // A check of the worklist: with this set, every round classifies every
     // pair, which must give the same rows (see `referring_pairs`).
     let reclassify_all = std::env::var_os(RECLASSIFY_ALL).is_some();
@@ -4731,10 +4869,10 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
                 &map,
                 (&old_deep, &new_deep),
                 (old_groups, new_groups),
+                &graphs,
                 pair,
             );
         }
-        pairs.clone_from(&classified);
         // Two parts of paired owners compared as classify compares a pair,
         // whatever the matching made of them (see `compare_parts`).
         let judge = |old_part: u32, new_part: u32| {
@@ -4764,18 +4902,32 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
                 &map,
                 (&old_deep, &new_deep),
                 (old_groups, new_groups),
+                &graphs,
                 &mut pair,
             );
+            unprove_pair(old, new, &graphs.borrow(), &mut pair);
             pair
         };
-        compare_parts(
-            old,
-            new,
-            &matching.old_pair,
-            &matching.new_pair,
-            &judge,
-            &mut pairs,
-        );
+        // Again where two parts compared say more of the data, until every
+        // row is judged by all of it.
+        loop {
+            graphs.borrow_mut().settle((&old.resolver, &new.resolver));
+            pairs.clone_from(&classified);
+            for pair in &mut pairs {
+                unprove_pair(old, new, &graphs.borrow(), pair);
+            }
+            compare_parts(
+                old,
+                new,
+                &matching.old_pair,
+                &matching.new_pair,
+                &judge,
+                &mut pairs,
+            );
+            if graphs.borrow().is_settled() {
+                break;
+            }
+        }
         let marked: Vec<bool> = pairs
             .iter()
             .zip(&dependent_pairs)
@@ -4842,23 +4994,401 @@ pub(crate) fn rests_on_callers(pair: &Pair) -> bool {
         )
 }
 
+/// Two places of the two builds that the same pointers lead to, by their
+/// index in each build's table.
+type PlacePair = (usize, usize);
+
+/// The pairs of places the pointers of two places keyed alike name, in
+/// order. `None` where a pointer names an indirect function that is not
+/// proven the same (see [`Resolver::same_run`]).
+fn pointed_pairs(
+    (old, new): (&Resolver<'_>, &Resolver<'_>),
+    (left, right): PlacePair,
+) -> Option<Vec<PlacePair>> {
+    let (left, right) = (&old.features.places[left], &new.features.places[right]);
+    let (left, right) = (
+        old.features.pointers_of(left),
+        new.features.pointers_of(right),
+    );
+    if left.len() != right.len() {
+        return None;
+    }
+    let mut pairs = Vec::new();
+    for (left, right) in left.iter().zip(right) {
+        let slots = (old.slot_pointed(*left), new.slot_pointed(*right));
+        if slots != (None, None) {
+            if !old.same_run(slots.0, new, slots.1) {
+                return None;
+            }
+            continue;
+        }
+        // Functions, imports and strings have no place: their keys say
+        // which they are. Text read here is its key too.
+        if let (Some(left), Some(right)) = (
+            old.features.pointed_index(*left),
+            new.features.pointed_index(*right),
+        ) && !old.features.places[left].text
+            && !new.features.places[right].text
+        {
+            pairs.push((left, right));
+        }
+    }
+    Some(pairs)
+}
+
+/// The new object an old one is, and how much further into it the same place
+/// lies; and whether a name says so.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Same {
+    object: u64,
+    further: u64,
+    named: bool,
+}
+
+/// Which read-only objects of two builds are the same, as the names of both
+/// and the data of the functions keyed alike say. Keys say what each pointer
+/// leads to holds, not which of several objects that hold the same it names:
+/// `{&a, &a, &b}` and `{&a, &b, &b}` are keyed alike where a and b hold the
+/// same, and so is a ring that comes back to its head and one that comes
+/// back to a copy of it. So the pointers of both are followed side by side:
+/// each object must stand for one of the other build and no other, wherever
+/// code takes its address or data points to it. One that stands for two
+/// proves nothing for any function that reaches it, unless a name says which
+/// it is. (Writable data is keyed by where it lies, which says as much.)
+#[derive(Default)]
+pub(crate) struct Graphs {
+    /// Each old object's new one; `None` where it stands for two.
+    new_of: HashMap<u64, Option<Same>>,
+    /// The same the other way, without the distance.
+    old_of: HashMap<u64, Option<u64>>,
+    followed: HashSet<PlacePair>,
+    /// The pairs that hold, or lead to, data that is not proven the same, as
+    /// of `settled` contradictions found.
+    apart: HashSet<PlacePair>,
+    settled: usize,
+    contradictions: usize,
+    /// The objects, and the distances, found not to be the same: each is one
+    /// contradiction, however often it is met.
+    refuted: HashSet<(u64, Same)>,
+}
+
+impl Graphs {
+    /// With the objects whose name each build gives to one place, by that
+    /// name. A compiler numbers the names it makes up (`table.3`): one says
+    /// nothing in another build.
+    fn new(old: &Resolver<'_>, new: &Resolver<'_>, use_names: bool) -> Self {
+        let mut graphs = Self::default();
+        if !use_names {
+            return graphs;
+        }
+        let unique = |resolver: &Resolver<'_>| -> Vec<(u64, u64)> {
+            let shared = &resolver.shared_data_names;
+            let rows = resolver.data_names.iter();
+            rows.filter(|(_, hash, name)| !shared.contains(hash) && !name.contains('.'))
+                .map(|(address, hash, _)| (*hash, *address))
+                .collect()
+        };
+        let new_names: HashMap<u64, u64> = unique(new).into_iter().collect();
+        for (name, object) in unique(old) {
+            if let Some(to) = new_names.get(&name) {
+                let same = Same {
+                    object: *to,
+                    further: 0,
+                    named: true,
+                };
+                graphs.new_of.insert(object, Some(same));
+                graphs.old_of.insert(*to, Some(object));
+            }
+        }
+        graphs
+    }
+
+    fn same_of(old: &Place, new: &Place) -> Same {
+        Same {
+            object: new.object,
+            further: (new.address - new.object).wrapping_sub(old.address - old.object),
+            named: false,
+        }
+    }
+
+    /// Note that `old` and `new` are named in the same way.
+    fn note(&mut self, old: &Place, new: &Place) {
+        if old.writable || new.writable {
+            return;
+        }
+        if self.holds(old, new) {
+            return;
+        }
+        let same = Self::same_of(old, new);
+        let named = |object: Option<&u64>| {
+            let same = object.and_then(|object| self.new_of.get(object).copied().flatten());
+            same.is_some_and(|same| same.named)
+        };
+        let holder = self.old_of.get(&new.object).copied().flatten();
+        let mut refuted = named(Some(&old.object)) || named(holder.as_ref());
+        if !refuted {
+            let to = self.new_of.entry(old.object).or_insert(Some(same));
+            if *to != Some(same) {
+                *to = None;
+                refuted = true;
+            }
+            let from = self.old_of.entry(new.object).or_insert(Some(old.object));
+            if *from != Some(old.object) {
+                *from = None;
+                refuted = true;
+            }
+        }
+        if refuted && self.refuted.insert((old.object, same)) {
+            self.contradictions += 1;
+        }
+    }
+
+    /// Whether `old` and `new` are the same object, as far as is known.
+    fn holds(&self, old: &Place, new: &Place) -> bool {
+        if old.writable || new.writable {
+            return true;
+        }
+        let same = Self::same_of(old, new);
+        let known = self.new_of.get(&old.object).copied().flatten();
+        known.is_some_and(|known| known.object == same.object && known.further == same.further)
+            && self.old_of.get(&new.object) == Some(&Some(old.object))
+    }
+
+    /// Follow the data two bodies keyed alike refer to. `false` where that
+    /// takes more than `limit` places.
+    fn follow(
+        &mut self,
+        (old, own): (&Resolver<'_>, &[Reference]),
+        (new, theirs): (&Resolver<'_>, &[Reference]),
+        limit: usize,
+    ) -> bool {
+        let mut open = Vec::new();
+        for (own, theirs) in own.iter().zip(theirs) {
+            if let Some((root, takes)) = places_read((old, own), (new, theirs)) {
+                if takes {
+                    self.note(&old.features.places[root.0], &new.features.places[root.1]);
+                }
+                open.push(root);
+            }
+        }
+        while let Some(pair) = open.pop() {
+            if !self.followed.insert(pair) {
+                continue;
+            }
+            if self.followed.len() > limit {
+                return false;
+            }
+            let Some(pointees) = pointed_pairs((old, new), pair) else {
+                self.contradictions += 1;
+                continue;
+            };
+            for (left, right) in &pointees {
+                self.note(&old.features.places[*left], &new.features.places[*right]);
+            }
+            open.extend(pointees);
+        }
+        true
+    }
+
+    /// Whether no contradiction was found since `apart` was last filled.
+    fn is_settled(&self) -> bool {
+        self.settled == self.contradictions
+    }
+
+    /// Find the pairs that lead to a contradiction, where one was found
+    /// since this was last done.
+    fn settle(&mut self, builds: (&Resolver<'_>, &Resolver<'_>)) {
+        if self.is_settled() {
+            return;
+        }
+        self.settled = self.contradictions;
+        let mut holders: HashMap<PlacePair, Vec<PlacePair>> = HashMap::new();
+        let mut open = Vec::new();
+        for pair in &self.followed {
+            let Some(pointees) = pointed_pairs(builds, *pair) else {
+                open.push(*pair);
+                continue;
+            };
+            for pointee in pointees {
+                let (old, new) = (
+                    &builds.0.features.places[pointee.0],
+                    &builds.1.features.places[pointee.1],
+                );
+                if self.holds(old, new) {
+                    holders.entry(pointee).or_default().push(*pair);
+                } else {
+                    open.push(*pair);
+                }
+            }
+        }
+        self.apart.clear();
+        while let Some(pair) = open.pop() {
+            if self.apart.insert(pair) {
+                open.extend(holders.get(&pair).into_iter().flatten());
+            }
+        }
+    }
+
+    /// The references of two bodies keyed alike, followed and settled before,
+    /// whose data is not proven the same.
+    fn apart<'r>(
+        &'r self,
+        (old, own): (&'r Resolver<'_>, &'r [Reference]),
+        (new, theirs): (&'r Resolver<'_>, &'r [Reference]),
+    ) -> impl Iterator<Item = usize> + 'r {
+        let references = own.iter().zip(theirs).enumerate();
+        references.filter_map(move |(at, (own, theirs))| {
+            let (root, takes) = places_read((old, own), (new, theirs))?;
+            let (left, right) = (&old.features.places[root.0], &new.features.places[root.1]);
+            (takes && !self.holds(left, right) || self.apart.contains(&root)).then_some(at)
+        })
+    }
+}
+
+/// The places two references read or take the address of, and whether they
+/// take it: a value read, or called through, says nothing of which object
+/// holds it.
+fn places_read(
+    (old, own): (&Resolver<'_>, &Reference),
+    (new, theirs): (&Resolver<'_>, &Reference),
+) -> Option<(PlacePair, bool)> {
+    // A function, an import or a string is what it is keyed by, not the
+    // slot or the bytes that say so.
+    let place = |resolver: &Resolver<'_>, reference: &Reference| {
+        !matches!(reference.kind, RefKind::Call | RefKind::Jump)
+            && resolver.identity(reference.kind, reference.target, reference.width)
+                == Identity::Other
+    };
+    if !place(old, own) || !place(new, theirs) {
+        return None;
+    }
+    let left = old.features.place_index(own.target, own.access())?;
+    let right = new.features.place_index(theirs.target, theirs.access())?;
+    let takes =
+        own.kind == RefKind::Data && own.width == 0 && !old.features.places[left].jump_table;
+    Some(((left, right), takes))
+}
+
+/// Whether two references name no indirect function, or the same (see
+/// [`Resolver::same_run`]).
+fn same_slots(
+    (old, own): (&Resolver<'_>, &Reference),
+    (new, theirs): (&Resolver<'_>, &Reference),
+) -> bool {
+    let slots = (old.slot_reached(own), new.slot_reached(theirs));
+    slots == (None, None) || old.same_run(slots.0, new, slots.1)
+}
+
+/// Whether two bodies keyed alike, of one build or of two, reach the same
+/// indirect functions and data of one shape (see [`Graphs`]). Not where that
+/// takes more than [`Limits::graph`] places.
+fn same_graph(
+    (old, own): (&Resolver<'_>, &[Reference]),
+    (new, theirs): (&Resolver<'_>, &[Reference]),
+) -> bool {
+    let mut graphs = Graphs::default();
+    if own.len() != theirs.len()
+        || !own
+            .iter()
+            .zip(theirs)
+            .all(|(own, theirs)| same_slots((old, own), (new, theirs)))
+        || !graphs.follow((old, own), (new, theirs), old.limits.graph)
+    {
+        return false;
+    }
+    graphs.settle((old, new));
+    graphs.apart((old, own), (new, theirs)).next().is_none()
+}
+
 /// Marks unproven the references of two bodies that are keyed alike and may
 /// reach indirect functions that share a resolver but are not the same (see
-/// [`Resolver::same_run`]).
-pub(crate) fn unprove_other_runs(
+/// [`Resolver::same_run`]); and those whose keys lack data a limit left out
+/// of either build, which say neither that it is the same nor that it
+/// differs. Whether every reference is then proven the same by its key.
+fn unprove_unsaid(
     old: (&Resolver<'_>, &[Reference], &mut [(u8, u64)]),
     new: (&Resolver<'_>, &[Reference], &mut [(u8, u64)]),
-) {
+) -> bool {
     let ((old, old_references, old_keys), (new, new_references, new_keys)) = (old, new);
-    if old_keys.len() != new_keys.len() || old.runs.is_empty() && new.runs.is_empty() {
-        return;
+    if old_keys.len() != new_keys.len() {
+        return false;
     }
+    let mut proven = true;
     let keys = old_keys.iter_mut().zip(new_keys);
     for ((left, right), (own, theirs)) in keys.zip(old_references.iter().zip(new_references)) {
-        if left == right && left.0 & UNPROVEN == 0 && !old.same_run(own, new, theirs) {
+        let kind = left.0 & !QUALIFIERS;
+        if (left.0 | right.0) & CUT != 0 && kind == right.0 & !QUALIFIERS {
+            left.0 |= right.0 | UNPROVEN;
+            *right = *left;
+        } else if left == right && left.0 & UNPROVEN == 0 && !same_slots((old, own), (new, theirs))
+        {
             left.0 |= UNPROVEN;
             right.0 |= UNPROVEN;
         }
+        proven &= left == right && left.0 & UNPROVEN == 0;
+    }
+    proven
+}
+
+/// [`unprove_unsaid`] for one pair shown by itself, and marks the references
+/// whose data the pair itself or the names of both builds show to be another
+/// (see [`Graphs`]). What the data of other pairs says of it is left out.
+pub(crate) fn unprove_apart(
+    old: (&Resolver<'_>, &[Reference], &mut [(u8, u64)]),
+    new: (&Resolver<'_>, &[Reference], &mut [(u8, u64)]),
+    use_names: bool,
+) {
+    let ((old, old_references, old_keys), (new, new_references, new_keys)) = (old, new);
+    if !unprove_unsaid(
+        (old, old_references, &mut *old_keys),
+        (new, new_references, &mut *new_keys),
+    ) {
+        return;
+    }
+    let mut graphs = Graphs::new(old, new, use_names);
+    graphs.follow((old, old_references), (new, new_references), usize::MAX);
+    graphs.settle((old, new));
+    for at in graphs.apart((old, old_references), (new, new_references)) {
+        old_keys[at].0 |= UNPROVEN;
+        new_keys[at].0 |= UNPROVEN;
+    }
+}
+
+/// Two thunks of one import with the same instructions: what differs is the
+/// index of the stub's relocation, a placement.
+fn same_thunk(old: &Side<'_>, new: &Side<'_>, pair: &Pair) -> bool {
+    let (of, nf) = (
+        &old.features.functions[pair.old as usize],
+        &new.features.functions[pair.new as usize],
+    );
+    let import = old.thunk[pair.old as usize];
+    import.is_some()
+        && import == new.thunk[pair.new as usize]
+        && old.features.loose_of(of) == new.features.loose_of(nf)
+}
+
+/// A pair classified identical whose data is not proven the same (see
+/// [`Graphs`]) is the same code only.
+fn unprove_pair(old: &Side<'_>, new: &Side<'_>, graphs: &Graphs, pair: &mut Pair) {
+    let (of, nf) = (
+        &old.features.functions[pair.old as usize],
+        &new.features.functions[pair.new as usize],
+    );
+    let (own, theirs) = (
+        old.features.references_of(of),
+        new.features.references_of(nf),
+    );
+    if pair.identical
+        && !same_thunk(old, new, pair)
+        && own.len() == theirs.len()
+        && graphs
+            .apart((&old.resolver, own), (&new.resolver, theirs))
+            .next()
+            .is_some()
+    {
+        pair.identical = false;
+        pair.same_code = true;
+        pair.unproven |= unproven::DATA;
     }
 }
 
@@ -5407,6 +5937,7 @@ fn classify(
     map: &DataMap,
     deep: (&DeepKeys, &DeepKeys),
     groups: (&HashMap<u32, u64>, &HashMap<u32, u64>),
+    graphs: &RefCell<Graphs>,
     pair: &mut Pair,
 ) {
     let old_group = |ordinal: u32| groups.0.get(&ordinal).copied();
@@ -5423,14 +5954,9 @@ fn classify(
     if of.token_count != nf.token_count || of.end - of.address != nf.end - nf.address {
         changes |= change::SIZE;
     }
-    // Two thunks of one import with the same instructions: what differs
-    // is the index of the stub's relocation, a placement. Where one build
-    // imports the name at a version and the other at none, nothing says
-    // they reach one function.
-    if let (Some(left), Some(right)) = (old.thunk[pair.old as usize], new.thunk[pair.new as usize])
-        && left == right
-        && old.features.loose_of(of) == new.features.loose_of(nf)
-    {
+    if same_thunk(old, new, pair) {
+        // Where one build imports the name at a version and the other at
+        // none, nothing says they reach one function.
         let unproven =
             old.resolver.binds_unproven(pair.old) || new.resolver.binds_unproven(pair.new);
         pair.identical = !unproven;
@@ -5462,7 +5988,7 @@ fn classify(
             }
         }
     }
-    unprove_other_runs(
+    let proven = unprove_unsaid(
         (&old.resolver, old.features.references_of(of), &mut old_keys),
         (&new.resolver, new.features.references_of(nf), &mut new_keys),
     );
@@ -5577,6 +6103,13 @@ fn classify(
         changes |= change::CONSTANTS;
     }
     pair.identical = left == right && changes & !change::SIZE == 0;
+    if proven && pair.identical {
+        graphs.borrow_mut().follow(
+            (&old.resolver, old.features.references_of(of)),
+            (&new.resolver, new.features.references_of(nf)),
+            usize::MAX,
+        );
+    }
     pair.assumes = 0;
     if pair.identical {
         // The same code, but a reference names what the mapping does not
