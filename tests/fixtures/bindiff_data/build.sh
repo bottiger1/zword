@@ -439,6 +439,8 @@ gcc $FI -fno-plt -shared -Wl,--build-id=none -Wl,-Bsymbolic -Wl,--no-relax -o ow
 # .plt.sec (plt), a lazy .plt (lazy) and the GOT (noplt). imp_exe.c: the
 # same library's variables and a function's address in a program with a
 # fixed base, stripped too, where ld.bfd names no copied variable.
+# imp_end.c and imp_many.c: programs that copy the variables of
+# imp_end_lib.c, linked with the same three libraries.
 mkdir -p /tmp/impv
 for v in n v1 v2 d; do
   map=; [ $v = v1 ] || [ $v = v2 ] && map=-Wl,--version-script=imp_ver_$v.map
@@ -450,6 +452,13 @@ for v in n v1 v2 d; do
   [ $v = d ] && continue
   gcc $FI -fno-pic -no-pie -Wl,--build-id=none -o imp_exe_sym_$v imp_exe.c $lib
   strip -o imp_exe_strip_$v imp_exe_sym_$v
+done
+for v in n v1 v2; do
+  map=; [ $v = n ] || map=-Wl,--version-script=imp_ver_$v.map
+  gcc $FI -shared -Wl,--build-id=none -Wl,-soname,libimpe.so $map -o /tmp/impv/libimpe.so imp_end_lib.c
+  gcc $FI -fno-pic -no-pie -fuse-ld=gold -Wl,--build-id=none -o imp_end_$v imp_end.c -L/tmp/impv -limpe
+  gcc $FI -fno-pic -no-pie -Wl,--build-id=none -o imp_many_exe_$v imp_many.c -L/tmp/impv -limpe
+  gcc $FI -fPIE -pie -Wl,--build-id=none -o imp_many_pie_$v imp_many.c -L/tmp/impv -limpe
 done
 rm -rf /tmp/impv
 # own_read.c, own_read_def.c: every form of a read of such a slot: cmp,

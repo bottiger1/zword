@@ -12,7 +12,7 @@ use crate::function_index::{FunctionIndex, NameKind, evidence};
 use crate::image::SlotLookup;
 
 use super::features::{
-    Features, Hash, Place, RefKind, Reference, TLS_UNKNOWN, flag, sequence_hash,
+    Features, Hash, Place, RefKind, Reference, TLS_UNKNOWN, flag, near_object, sequence_hash,
 };
 
 /// Lowest structural score a match needs.
@@ -245,6 +245,9 @@ pub(crate) struct Resolver<'a> {
     /// address, where the other build has a copy of the name too and one of
     /// the two asks for a version (see [`Self::copied_import`]).
     copied_imports: BTreeMap<u64, CopiedImport<'a>>,
+    /// Whether the other build copies one of them at another version, or
+    /// at none (see [`Self::may_name_a_copy`]).
+    copies_differ: bool,
     /// The symbol a slot binds that the image defines itself, by slot (see
     /// [`Self::defined_key`]).
     defined_slots: HashMap<u64, Defined<'a>>,
@@ -413,6 +416,39 @@ fn copied_imports<'a>(features: &'a Features, other: &Features) -> BTreeMap<u64,
     places
 }
 
+/// Whether a data reference takes an address, to compare it, to pass it or
+/// to add a register to it, rather than read what lies there.
+fn takes_address(reference: &Reference) -> bool {
+    reference.kind == RefKind::Data
+        && !reference.through
+        && reference.target < TLS_UNKNOWN
+        && (reference.width == 0 || reference.indexed || reference.view != 0)
+}
+
+/// Give the references of a pair's two functions that may name one variable
+/// at a version in one build only (see [`Resolver::one_copy`]) one key,
+/// unproven, where what lies at the two addresses keys apart.
+pub(crate) fn align_copies(
+    (old, old_references, old_keys): (&Resolver<'_>, &[Reference], &mut [(u8, u64)]),
+    (new, new_references, new_keys): (&Resolver<'_>, &[Reference], &mut [(u8, u64)]),
+) {
+    if !old.copies_differ || old_references.len() != new_references.len() {
+        return;
+    }
+    let keys = old_keys.iter_mut().zip(new_keys);
+    for ((left, right), (old_key, new_key)) in old_references.iter().zip(new_references).zip(keys) {
+        if left.instruction == right.instruction
+            && takes_address(left)
+            && takes_address(right)
+            && *old_key != *new_key
+            && old.one_copy(new, left.target, right.target, true)
+        {
+            *old_key = (6 | UNPROVEN, 0);
+            *new_key = *old_key;
+        }
+    }
+}
+
 /// Furthest a reference may lie past a data name and still be read as an
 /// offset into it, or past a mapped place to be placed by it.
 const MAX_DATA_SPAN: u64 = 64 * 1024;
@@ -529,6 +565,7 @@ impl<'a> Resolver<'a> {
             import_libraries,
             import_versions,
             unproven_imports,
+            copies_differ: copied_imports.values().any(|copied| !copied.same_version),
             copied_imports,
             defined_slots,
             defined_reads,
@@ -826,6 +863,57 @@ impl<'a> Resolver<'a> {
         hash.u64(defined_function_key(copied.name, version));
         hash.u64(offset);
         Some((Some(hash.finish()), copied.proven))
+    }
+
+    /// Whether a reference takes an address that may stand for a variable
+    /// the two builds copy at other versions. A compiler folds constants
+    /// into the address of an object: `table[c - 97]` reads at `table`
+    /// less 97 elements, and a loop's bound is an element before the start
+    /// or past the end. So the address may lie anywhere, in another copy,
+    /// in an object of the image's own or in no segment, and the code
+    /// looks the same whichever it means. Only a place read at its fixed
+    /// address, and an address loaded from a slot bound by name, are what
+    /// they say.
+    fn may_name_a_copy(&self, reference: &Reference) -> bool {
+        self.copies_differ && takes_address(reference)
+    }
+
+    /// Whether `function` holds a number that may be such an address (see
+    /// [`Self::may_name_a_copy`]).
+    fn holds_far_address(&self, function: &super::features::Function) -> bool {
+        self.copies_differ && function.flags & flag::FAR_FROM_COPY != 0
+    }
+
+    /// Whether `target` lies in no segment of an executable with a fixed
+    /// base: a number, whatever object it was computed from.
+    fn is_number(&self, target: u64) -> bool {
+        let segments = &self.features.header.fixed_segments;
+        !segments.is_empty()
+            && target < TLS_UNKNOWN
+            && !segments
+                .iter()
+                .any(|range| (range.0..range.1).contains(&target))
+    }
+
+    /// Whether the addresses `old` of this build and `new` of the other
+    /// may be one expression of a variable the two copy at other versions:
+    /// as far from its copy in both, and near it (see [`near_object`]). A
+    /// linker may order the copies by names that hold the version, so what
+    /// lies there differs for the version alone. `one_sided` takes only a
+    /// variable one build copies at no version.
+    fn one_copy(&self, other: &Self, old: u64, new: u64, one_sided: bool) -> bool {
+        self.copies_differ
+            && self.copied_imports.iter().any(|(left, copied)| {
+                let offset = old.wrapping_sub(*left);
+                !(copied.same_version || one_sided && copied.proven)
+                    && other
+                        .copied_imports
+                        .get(&new.wrapping_sub(offset))
+                        .is_some_and(|counterpart| {
+                            counterpart.name == copied.name
+                                && near_object(offset as i64, copied.size.max(counterpart.size))
+                        })
+            })
     }
 
     /// Whether the slot of a reference (see [`Self::import_hash`]) binds
@@ -1174,6 +1262,13 @@ impl DataMap {
                 {
                     continue;
                 }
+                // What lies there may not be what the code means.
+                if takes_address(l) && old.one_copy(new, l.target, r.target, false)
+                    || old.is_number(l.target)
+                    || new.is_number(r.target)
+                {
+                    continue;
+                }
                 let (PlaceKind::Plain(left_place), PlaceKind::Plain(right_place)) = (
                     old.place(l.target, Some(l.access()), use_names),
                     new.place(r.target, Some(r.access()), use_names),
@@ -1490,7 +1585,7 @@ fn member_key(
     for constant in features.constants_of(function) {
         hash.u64(*constant);
     }
-    let mut proven = true;
+    let mut proven = !side.resolver.holds_far_address(function);
     for key in side.keys(
         ordinal,
         pair_of,
@@ -1668,7 +1763,8 @@ impl KeyContext<'_, '_> {
             .iter()
             .zip(references)
             .map(|(identity, reference)| {
-                let copied = (reference.kind == RefKind::Data
+                // A call through a copied pointer reads the copy.
+                let copied = (!matches!(reference.kind, RefKind::Call | RefKind::Jump)
                     && matches!(identity, Identity::Other | Identity::String(_)))
                 .then(|| {
                     self.resolver
@@ -1681,7 +1777,11 @@ impl KeyContext<'_, '_> {
                 // What lies at an address a register is added to is not
                 // proven to be what the code reads, whatever it is (see
                 // `Reference::indexed`).
-                let unproven = if reference.indexed { UNPROVEN } else { 0 };
+                let unproven = if reference.indexed || self.resolver.may_name_a_copy(reference) {
+                    UNPROVEN
+                } else {
+                    0
+                };
                 let key = (tag | unproven, key);
                 match self.resolver.slot_symbol(reference) {
                     Some(symbol) => Self::through_slot(symbol, key),
@@ -1743,6 +1843,9 @@ impl KeyContext<'_, '_> {
                 let next = code.len() as u64;
                 let order = *code.entry(reference.target).or_insert(next);
                 self.code_at(reference.target, level, order)
+            }
+            Identity::Other if !reference.indexed && self.resolver.is_number(reference.target) => {
+                Self::number(reference.target)
             }
             Identity::Other => {
                 let place = self.place(reference.target, Some(reference.access()), 0, level);
@@ -1880,6 +1983,13 @@ impl KeyContext<'_, '_> {
             .any(|range| range.0 <= target && target < range.1)
     }
 
+    /// An address in no segment (see [`Resolver::is_number`]): its value.
+    fn number(target: u64) -> (u8, u64) {
+        let mut hash = Hash::new(b'#');
+        hash.u64(target);
+        (6, hash.finish())
+    }
+
     fn pointee(&self, target: u64, level: u32) -> (u8, u64) {
         match self.resolver.target(RefKind::Data, target, 0) {
             Target::Function(ordinal) => match self.function(ordinal, level + 1) {
@@ -1896,6 +2006,7 @@ impl KeyContext<'_, '_> {
             ),
             named => Self::copied_import(self.resolver.copied_import(target, 0), || match named {
                 Target::String(hash) => (4 | TERMINATED, hash),
+                _ if self.resolver.is_number(target) => Self::number(target),
                 _ => self.place(target, None, 1, level),
             }),
         }
@@ -2225,6 +2336,9 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
         let resolver = self.resolver;
         let features = resolver.features;
         let function = features.functions.get(ordinal as usize)?;
+        if resolver.holds_far_address(function) {
+            return None;
+        }
         let mut hash = Hash::new(b'Q');
         hash.u32(function.token_count);
         hash.u32(function.constant_count);
@@ -2241,11 +2355,11 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
             hash.byte(reference.width);
             // An address a register is added to names nothing (see
             // `Reference::indexed`).
-            if reference.indexed {
+            if reference.indexed || resolver.may_name_a_copy(reference) {
                 return None;
             }
             let named = resolver.target(reference.kind, reference.target, reference.width);
-            if reference.kind == RefKind::Data
+            if !matches!(reference.kind, RefKind::Call | RefKind::Jump)
                 && matches!(named, Target::Other | Target::String(_))
                 && let Some((copied, proven)) =
                     resolver.copied_import(reference.target, reference.width)
@@ -4634,10 +4748,14 @@ fn classify(
     let new_keys = new.keys(
         pair.new, &new_of, &slot_only, &new_group, &dependent, use_names, map, false, deep.1,
     );
+    let (mut old_keys, mut new_keys) = (old_keys, new_keys);
+    align_copies(
+        (&old.resolver, old.features.references_of(of), &mut old_keys),
+        (&new.resolver, new.features.references_of(nf), &mut new_keys),
+    );
     // A reference one build proves and the other does not, to what holds
     // the same (text one build proves whole): unproven on both sides, not
     // a change.
-    let (mut old_keys, mut new_keys) = (old_keys, new_keys);
     if old_keys.len() == new_keys.len() {
         for (left, right) in old_keys.iter_mut().zip(new_keys.iter_mut()) {
             if left.1 == right.1 && left.0 ^ right.0 == UNPROVEN {
@@ -4776,7 +4894,10 @@ fn classify(
                         }
                     })
             };
-        let bits = unproven_kinds(old, of, &old_keys) | unproven_kinds(new, nf, &new_keys);
+        let mut bits = unproven_kinds(old, of, &old_keys) | unproven_kinds(new, nf, &new_keys);
+        if old.resolver.holds_far_address(of) || new.resolver.holds_far_address(nf) {
+            bits |= unproven::DATA;
+        }
         pair.assumes = old_keys
             .iter()
             .chain(&new_keys)

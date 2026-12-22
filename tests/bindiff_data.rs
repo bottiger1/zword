@@ -1375,6 +1375,114 @@ fn a_copied_variable_and_a_stub_s_address_compare_by_the_version_of_the_import()
     }
 }
 
+/// The status of every function two fixtures share, by its name.
+fn statuses(one: &str, two: &str) -> HashMap<String, &'static str> {
+    let scratch = Scratch::new(&format!("bindiff-data-{one}-{two}"));
+    let store = scratch.0.join("store");
+    let (one, two) = (fixture(one), fixture(two));
+    let mut status = HashMap::new();
+    for view in ["identical", "same_code", "changed"] {
+        for (name, _) in rows_by_name(&store, &one, &two, view) {
+            status.insert(name, view);
+        }
+    }
+    status
+}
+
+#[test]
+fn an_address_outside_a_copied_variable_is_not_proven_when_its_version_changed() {
+    // u_end and u_left use the end of e_points, which is the end of the
+    // image, and u_table a table that holds it; u_back compares against an
+    // address before e_records, in data of the program's own; u_below,
+    // u_above and u_far index e_table from an address below the image's
+    // data, past the image, and far past it. v1 and v2 have the same code
+    // at the same addresses, so only the version of the copy differs.
+    let outside = [
+        "u_end", "u_left", "u_table", "u_back", "u_below", "u_above", "u_far",
+    ];
+    let of = |one: &str, two: &str| statuses(&format!("imp_end_{one}"), &format!("imp_end_{two}"));
+    let found = of("v1", "v2");
+    for name in outside {
+        assert!(
+            matches!(found.get(name), Some(&("same_code" | "changed"))),
+            "v1 v2 {name}: {found:?}"
+        );
+    }
+    for name in ["k_none", "k_own"] {
+        assert_eq!(found.get(name), Some(&"identical"), "{name}: {found:?}");
+    }
+    for (one, two) in [("n", "v1"), ("v1", "n"), ("n", "v2")] {
+        let found = of(one, two);
+        for name in outside {
+            assert_ne!(
+                found.get(name),
+                Some(&"identical"),
+                "{one} {two} {name}: {found:?}"
+            );
+        }
+        for name in ["k_none", "k_own"] {
+            assert_eq!(found.get(name), Some(&"identical"), "{name}: {found:?}");
+        }
+    }
+    // The same versions, or none, on both sides prove what they did.
+    for build in ["n", "v1", "v2"] {
+        let found = of(build, build);
+        for name in ["u_end", "u_left", "u_table", "u_back", "k_none"] {
+            assert_eq!(
+                found.get(name),
+                Some(&"identical"),
+                "{build} {name}: {found:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn copies_a_version_reorders_leave_their_readers_unproven_not_changed() {
+    // GNU ld orders the copies by a hash of their names, the version
+    // included. Each function reads one array, from its start, from its
+    // end or up to its end, where another array starts in one build and
+    // none, or yet another, in the other.
+    let arrays = ["first", "second", "third", "fourth", "fifth"];
+    for kind in ["exe", "pie"] {
+        let of = |one: &str, two: &str| {
+            statuses(
+                &format!("imp_many_{kind}_{one}"),
+                &format!("imp_many_{kind}_{two}"),
+            )
+        };
+        for (one, two) in [("n", "v1"), ("v1", "n"), ("n", "v2")] {
+            let found = of(one, two);
+            for array in arrays {
+                for form in ["sum", "all", "tot"] {
+                    let name = format!("{form}_{array}");
+                    assert_eq!(
+                        found.get(&name),
+                        Some(&"same_code"),
+                        "{kind} {one} {two} {name}: {found:?}"
+                    );
+                }
+            }
+        }
+        let (changed, same) = (of("v1", "v2"), of("v1", "v1"));
+        for array in arrays {
+            for form in ["sum", "all", "tot"] {
+                let name = format!("{form}_{array}");
+                assert_ne!(
+                    changed.get(&name),
+                    Some(&"identical"),
+                    "{kind} {name}: {changed:?}"
+                );
+                assert_eq!(
+                    same.get(&name),
+                    Some(&"identical"),
+                    "{kind} {name}: {same:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn a_got_slot_of_the_image_s_own_export_proves_a_reference_only_bound_alike() {
     // Built with -fno-plt, c_f and c_g call the library's own exports o_f

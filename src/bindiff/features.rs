@@ -105,6 +105,10 @@ pub(crate) mod flag {
     /// The binary's instruction or reference bound was reached before
     /// this function.
     pub const SKIPPED: u32 = 32;
+    /// The function holds a number that may be an address outside the
+    /// image, moved there from a variable the loader copies into it (see
+    /// [`super::Layout::may_leave_a_copy`]).
+    pub const FAR_FROM_COPY: u32 = 64;
 }
 
 /// FNV-1a with a final mix: a fixed, portable hash. The standard library's
@@ -545,7 +549,22 @@ pub(crate) struct Layout {
     /// An x64 PE image's preferred base (`__ImageBase`): code that loads
     /// it into a register reads tables at the base plus a displacement.
     image_base: Option<u64>,
+    /// The variables of other modules the loader copies into the image, as
+    /// (address, size).
+    copies: Vec<(u64, u64)>,
 }
+
+/// Whether an address `offset` bytes from the start of an object of `size`
+/// bytes is where a compiler moves the bound or the base of a loop over
+/// the object to: the object, its end, and one step either way. A step is
+/// an element at most, and no element is longer than the object.
+pub(crate) fn near_object(offset: i64, size: u64) -> bool {
+    let size = size.clamp(1, i64::MAX as u64 / 2) as i64;
+    (-size..=2 * size).contains(&offset)
+}
+
+/// Below this a number is not taken for an address.
+const LOWEST_ADDRESS: u64 = 0x10000;
 
 impl Layout {
     pub fn new(image: &Image) -> Self {
@@ -562,7 +581,9 @@ impl Layout {
             })
             .collect();
         mapped.sort_unstable();
-        let immediates_can_be_addresses = mapped.first().is_some_and(|first| first.0 >= 0x10000);
+        let immediates_can_be_addresses = mapped
+            .first()
+            .is_some_and(|first| first.0 >= LOWEST_ADDRESS);
         Self {
             mapped,
             immediates_can_be_addresses,
@@ -570,6 +591,11 @@ impl Layout {
             image_base: (image.info.format == "pe" && image.info.architecture == "x86_64")
                 .then(|| image.pe64_layout().map(|layout| layout.image_base))
                 .flatten(),
+            copies: image
+                .elf_copied_imports(MAX_RELATIVE_RELOCATIONS)
+                .into_iter()
+                .map(|(address, size, _, _)| (address, size))
+                .collect(),
         }
     }
 
@@ -596,6 +622,49 @@ impl Layout {
                 (Some(_), None) => false,
                 (None, _) => true,
             }
+    }
+
+    /// Whether `value`, which no segment holds, is near a variable the
+    /// loader copies into an image with a fixed base (see [`near_object`]):
+    /// the end of a copy that ends the image, or a loop's bound past it.
+    fn unmapped_near_copy(&self, value: u64) -> bool {
+        self.immediates_can_be_addresses
+            && !self.is_mapped(value)
+            && self
+                .copies
+                .iter()
+                .any(|(address, size)| near_object(value.wrapping_sub(*address) as i64, *size))
+    }
+
+    /// The segments, by address, of an image with a fixed base that copies
+    /// variables of other modules; none for any other image.
+    fn fixed_segments(&self) -> Vec<(u64, u64)> {
+        if self.immediates_can_be_addresses && !self.copies.is_empty() {
+            self.mapped.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Whether `value`, which no segment holds, is the end of such a
+    /// variable: the furthest a pointer that data holds goes past one.
+    fn ends_image_and_copy(&self, value: u64) -> bool {
+        self.immediates_can_be_addresses
+            && !self.is_mapped(value)
+            && self
+                .copies
+                .iter()
+                .any(|(address, size)| value.checked_sub(*address) == Some(*size))
+    }
+
+    /// Whether `value`, taken for a number, may be an address in one of the
+    /// copies less a constant of any size (`table[c - 1000]`): an image
+    /// with a fixed base holds it in 32 bits, and nothing tells it from a
+    /// number.
+    fn may_leave_a_copy(&self, value: u64) -> bool {
+        self.immediates_can_be_addresses
+            && !self.copies.is_empty()
+            && (LOWEST_ADDRESS..1 << 31).contains(&value)
     }
 
     /// Whether `value` lies between two segments of an image with no
@@ -1389,7 +1458,13 @@ fn decode_x86(
                         } else {
                             decoded.reference(RefKind::Data, value);
                         }
+                    } else if wide && layout.unmapped_near_copy(value) {
+                        strict.byte(4);
+                        decoded.reference(RefKind::Data, value);
                     } else {
+                        if wide && layout.may_leave_a_copy(value) {
+                            decoded.flags |= flag::FAR_FROM_COPY;
+                        }
                         strict.byte(5);
                         strict.u64(value);
                         decoded.constant(value);
@@ -1418,7 +1493,8 @@ fn decode_x86(
                     } else {
                         (instruction.memory_displ_size() >= 4
                             && (layout.address_in_field(displacement, field)
-                                || layout.between_segments(displacement)))
+                                || layout.between_segments(displacement)
+                                || layout.unmapped_near_copy(displacement)))
                         .then_some(displacement)
                     };
                     // A table the code indexes from the image base: the
@@ -1492,13 +1568,21 @@ fn decode_x86(
                                     None if taken => decoded.reference(RefKind::Data, target),
                                     None => decoded.access(target, bytes),
                                 }
-                            } else if direct {
+                            } else if direct
+                                || !(layout.is_mapped(target) || layout.between_segments(target))
+                            {
                                 decoded.reference(RefKind::Data, target);
                             } else {
                                 decoded.indexed_reference(target);
                             }
                         }
                         None => {
+                            if instruction.memory_displ_size() >= 4
+                                && instruction.segment_prefix() == Register::None
+                                && layout.may_leave_a_copy(displacement)
+                            {
+                                decoded.flags |= flag::FAR_FROM_COPY;
+                            }
                             strict.byte(0);
                             strict.u64(displacement);
                             let width = u8::try_from(instruction.memory_size().size()).unwrap_or(0);
@@ -1886,6 +1970,11 @@ pub(crate) struct FeaturesHeader {
     /// `Image::elf_copied_imports`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copied_imports: Vec<(u64, u64, String, String)>,
+    /// Where the segments of such an executable lie, by address, when its
+    /// base is fixed: a reference to any other address is a number the code
+    /// holds (see `Layout::unmapped_near_copy`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fixed_segments: Vec<(u64, u64)>,
     /// The lazy-binding PLT entries of an x86-64 ELF image that stand apart
     /// from its import stubs, with the import slot each binds where that is
     /// proven (see `Image::elf_lazy_plt_entries`).
@@ -2700,6 +2789,7 @@ fn build_within(
             places.sort_unstable();
             places
         },
+        fixed_segments: decoder.layout.fixed_segments(),
         lazy_plt: image.elf_lazy_plt_entries(),
         defined_slots: image.elf_defined_slots(MAX_RELATIVE_RELOCATIONS),
         called_slots: called_slots(&decoder.slots, &tables, &piece_references),
@@ -4137,9 +4227,8 @@ fn place_rows(
             return Some(relative[at].1);
         }
         let value = u64::from_le_bytes(word.try_into().ok()?);
-        decoder
-            .layout
-            .address_in_field(value, Some(slot))
+        let layout = &decoder.layout;
+        (layout.address_in_field(value, Some(slot)) || layout.ends_image_and_copy(value))
             .then_some(value)
     };
     // MSVC x64 RTTI, read by what it says rather than where it lies, so
@@ -4745,6 +4834,7 @@ mod tests {
             immediates_can_be_addresses: true,
             relocated: None,
             image_base: None,
+            copies: Vec::new(),
         }
     }
 
@@ -4940,6 +5030,7 @@ mod tests {
             import_tables: None,
             import_versions: Vec::new(),
             copied_imports: Vec::new(),
+            fixed_segments: Vec::new(),
             lazy_plt: Vec::new(),
             defined_slots: Vec::new(),
             called_slots: Vec::new(),
@@ -5179,6 +5270,7 @@ mod tests {
             import_tables: None,
             import_versions: Vec::new(),
             copied_imports: Vec::new(),
+            fixed_segments: Vec::new(),
             lazy_plt: Vec::new(),
             defined_slots: Vec::new(),
             called_slots: Vec::new(),
