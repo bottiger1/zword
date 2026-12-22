@@ -4576,26 +4576,51 @@ fn stored_snapshot_is_verified(root: &Path, binary_id: &str) -> Result<(), Strin
     }
 }
 
+/// Keyed by store and binary: one process (the MCP server, a test run) may
+/// hold several stores. The revision of the binary's applied library
+/// signatures is part of the key: applying or clearing them names other
+/// starts. So is their directory: a store made again at the same path has the
+/// same revisions.
+fn cache_key(root: &Path, binary_id: &str) -> String {
+    format!(
+        "{}\0{binary_id}\0{}",
+        root.display(),
+        crate::libsig::stored::generation(root, binary_id)
+    )
+}
+
 fn cache() -> &'static Mutex<Vec<(String, Slot)>> {
     static CACHE: OnceLock<Mutex<Vec<(String, Slot)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// `callee_reads::analyze_whole` with the image a decompile of this process
+/// has opened to read callees: its tables (unwind data, imports, names) are
+/// built once, which costs more than reading a function. `None` when there is
+/// none; an image opened from the store then gives the same answer.
+pub(crate) fn analyze_opened(
+    root: &Path,
+    binary_id: &str,
+    entry: u64,
+    convention: crate::ir::CallConvention,
+    large: bool,
+) -> Option<Option<(super::callee_reads::BodyReads, bool)>> {
+    let key = cache_key(root, binary_id);
+    let slot = {
+        let cache = cache().lock().unwrap_or_else(|error| error.into_inner());
+        cache.iter().find(|(id, _)| *id == key)?.1.clone()
+    };
+    slot.get()?
+        .reads
+        .as_ref()?
+        .analyze_opened(entry, convention, large)
 }
 
 /// The names of a stored binary's call targets, built once per process.
 /// `image` is an open handle of the same binary, when the caller has one.
 /// An image that cannot be opened has no names.
 pub fn for_binary(root: &Path, binary_id: &str, image: Option<&Image>) -> Arc<CalleeNames> {
-    // Keyed by store and binary: one process (the MCP server, a test run)
-    // may hold several stores.
-    // The revision of the binary's applied library signatures is part of
-    // the key: applying or clearing them names other starts. So is their
-    // directory: a store made again at the same path has the same
-    // revisions.
-    let key = format!(
-        "{}\0{binary_id}\0{}",
-        root.display(),
-        crate::libsig::stored::generation(root, binary_id)
-    );
+    let key = cache_key(root, binary_id);
     let slot: Slot = {
         let mut cache = cache().lock().unwrap_or_else(|error| error.into_inner());
         match cache.iter().find(|(id, _)| *id == key) {

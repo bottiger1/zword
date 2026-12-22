@@ -249,7 +249,13 @@ pub fn resolve(
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .iter()
-        .find(|(known, _)| *known == key)
+        .find(|(known, hit)| {
+            *known == key
+                && hit
+                    .inputs
+                    .iter()
+                    .all(|(function, graph)| propagate::graph_of(session, *function) == *graph)
+        })
     {
         return Ok(Ok(hit.clone()));
     }
@@ -306,8 +312,8 @@ pub fn resolve(
     Ok(Ok(resolution))
 }
 
-/// Keep a resolution for this process, unless it read a function the
-/// store had no graph for, which may get one later.
+/// Keep a resolution for this process, unless it asked for a function no
+/// finished sweep had a graph of: a later sweep may have one.
 fn remember_resolution(key: CacheKey, resolution: &Arc<Resolution>) {
     if resolution.inputs.iter().any(|(_, graph)| graph.is_none()) {
         return;
@@ -359,23 +365,19 @@ pub(crate) fn sweep_observe(
 }
 
 /// The direct calls of the function at `entry` and what it passes in them
-/// ([`propagate::Summary`]), from its best stored graph, and that graph's
-/// artifact ID (`None`: the store has none); no summary when the
+/// ([`propagate::Summary`]), from its stored graph `graph`; `None` when the
 /// decompiler does not read the graph into SSA values.
 pub(crate) fn summary_of(
     session: &Session<'_>,
     model: &ClassModel,
     entry: u64,
-) -> Result<(Option<String>, Option<propagate::Summary>)> {
-    let Some(graph) = crate::store::best_function_graph_id(session.root, session.binary_id, entry)?
-    else {
-        return Ok((None, None));
-    };
-    let Ok((function, convention, _, _)) = ssa_of(session, entry, Some(&graph))? else {
-        return Ok((Some(graph), None));
+    graph: &str,
+) -> Result<Option<propagate::Summary>> {
+    let Ok((function, convention, _, _)) = ssa_of(session, entry, Some(graph))? else {
+        return Ok(None);
     };
     let walk = Walk::new(&function, convention, model);
-    Ok((Some(graph), Some(walk.summary(&constructors(model)))))
+    Ok(Some(walk.summary(&constructors(model))))
 }
 
 /// Each constructor of the model and its class (`None` when it constructs

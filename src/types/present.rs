@@ -304,9 +304,10 @@ struct Context<'a> {
     /// The functions the page names by a symbol of a compiler's copy of a
     /// function (`f.isra.0`): their prototype is the source function's.
     clones: HashSet<u64>,
-    /// How many parameters each callee's own text declares: the
-    /// registers it reads.
-    callee_reads: HashMap<u64, usize>,
+    /// What says how many parameters a callee takes in its own code.
+    neighbours: Option<&'a dyn flow::World>,
+    /// The parameters each callee's code reads, as asked.
+    callee_reads: std::cell::RefCell<HashMap<(u64, bool), Option<flow::ParametersRead>>>,
     /// The callees an argument or result enumerator was named from whose
     /// prototype a PDB gives (one name per address, folds not seen).
     unseen_folds: std::cell::RefCell<BTreeSet<u64>>,
@@ -1015,7 +1016,8 @@ fn apply_under(
                 })
             })
             .collect(),
-        callee_reads: HashMap::new(),
+        neighbours,
+        callee_reads: Default::default(),
         unseen_folds: std::cell::RefCell::new(BTreeSet::new()),
         struct_fields: struct_fields(
             definitions
@@ -1195,33 +1197,6 @@ fn apply_under(
                 }
             }
         }
-        // What each callee whose prototype the set states reads.
-        for line in lines {
-            for token in &line.tokens {
-                if let (
-                    TokenKind::Function | TokenKind::Import,
-                    Some(EntityRef::Address { address }),
-                ) = (token.kind, token.entity)
-                {
-                    let callee = context
-                        .bound_callees
-                        .get(&address)
-                        .copied()
-                        .unwrap_or(address);
-                    if callee != entry
-                        && !context.callee_reads.contains_key(&callee)
-                        && context
-                            .set
-                            .get(store::SIGNATURE, &annotations::address_key(callee))
-                            .is_some()
-                        && let Some(text) = neighbours.text(callee)
-                        && text.body.declared
-                    {
-                        context.callee_reads.insert(callee, text.body.params.len());
-                    }
-                }
-            }
-        }
     }
     for line in lines {
         if line.text.ends_with(") {") || line.text.starts_with("//") {
@@ -1362,18 +1337,25 @@ fn apply_under(
     context.enumerators(lines, &places, &mut edits, returned.as_ref());
     context.enum_variables(lines, function, &arguments, &mut edits, returned.as_ref());
     // A `float` or `double` parameter every read of which shows it is no
-    // register the caller left: the `// assumes:` line no longer says so.
-    let bound: Vec<&str> = context
+    // register the caller left: the `// assumes:` line no longer says so,
+    // nor of a register read only in arguments the text leaves out.
+    let unread = if function.len() == lines.len() {
+        unread_registers(lines, &edits, &context.dropped_params)
+    } else {
+        Vec::new()
+    };
+    let mut bound: Vec<&str> = context
         .caller_left_floats
         .iter()
         .filter(|(_, kept)| !**kept)
         .map(|(register, _)| register.as_str())
         .collect();
+    bound.extend(unread.iter().map(String::as_str));
     // A parameter of the stored header the prototype does not have is a
     // value the caller left, which the prototype from where the signature
     // comes says.
     let mut dropped = context.dropped_params.clone();
-    dropped.retain(|name| context.forwarded_only.contains_key(name));
+    dropped.retain(|name| context.forwarded_only.contains_key(name) && !unread.contains(name));
     let assumes = lines
         .iter()
         .position(|line| line.text.starts_with("// assumes: "));
@@ -1468,6 +1450,15 @@ fn apply_under(
         let assumes = lines
             .iter()
             .position(|line| line.text.starts_with("// assumes: "));
+        // The line lost its only clause: it is not left out after all.
+        if let Some(index) = assumes
+            && let Some(emptied) = edits[index].iter_mut().find(|edit| {
+                edit.start == 0 && edit.end == lines[index].text.len() && edit.text.is_empty()
+            })
+        {
+            emptied.text = format!("// assumes: {clause}");
+            continue;
+        }
         let place = assumes
             .map(|index| (index, format!("; {clause}")))
             .or_else(|| {
@@ -1767,6 +1758,60 @@ fn whole_argument(line: &SourceLine, index: usize) -> bool {
     })
 }
 
+const ASSUMES: &str = "// assumes: ";
+const CALLER_LEFT: &str = " read as the caller left ";
+
+/// The registers the header or the `// assumes:` line of the whole text
+/// `lines` says the caller left (`dropped`, and those the line lists) that
+/// it reads only in arguments `edits` leave out of a call: the text shown
+/// reads them nowhere.
+fn unread_registers(
+    lines: &[SourceLine],
+    edits: &[Vec<LineEdit>],
+    dropped: &[String],
+) -> Vec<String> {
+    let listed = lines
+        .iter()
+        .filter_map(|line| line.text.strip_prefix(ASSUMES))
+        .filter_map(|clauses| clauses.split("; ").find_map(|c| c.split_once(CALLER_LEFT)))
+        .flat_map(|(names, _)| names.split(", "))
+        .map(str::to_owned);
+    let mut out: Vec<String> = Vec::new();
+    for name in dropped.iter().cloned().chain(listed) {
+        if out.contains(&name) {
+            continue;
+        }
+        let mut gone = false;
+        let read = lines.iter().zip(edits).any(|(line, edits)| {
+            let text = line.text.as_str();
+            // The function's own comments and header read nothing.
+            if text.starts_with("//") || !text.starts_with(' ') && text.ends_with(") {") {
+                return false;
+            }
+            let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+            let bytes = text.as_bytes();
+            text.match_indices(name.as_str()).any(|(at, _)| {
+                let end = at + name.len();
+                if at > 0 && word(bytes[at - 1]) || bytes.get(end).is_some_and(|&b| word(b)) {
+                    return false;
+                }
+                let left_out = edits.iter().any(|edit| {
+                    edit.text.is_empty()
+                        && edit.kind == "argument"
+                        && edit.start <= at
+                        && end <= edit.end
+                });
+                gone |= left_out;
+                !left_out
+            })
+        });
+        if gone && !read {
+            out.push(name);
+        }
+    }
+    out
+}
+
 /// The edit of the clause of the `// assumes:` line `text` that lists the
 /// registers read as the caller left them (`xmm2, rbx read as the caller
 /// left them; no parameter carries them`): without the registers `bound`,
@@ -1774,8 +1819,8 @@ fn whole_argument(line: &SourceLine, index: usize) -> bool {
 /// where it was the only one; a clause added at the end where there is
 /// none. None where nothing changes.
 fn reassume(text: &str, bound: &[&str], added: &[String]) -> Option<LineEdit> {
-    const PREFIX: &str = "// assumes: ";
-    const READ: &str = " read as the caller left ";
+    const PREFIX: &str = ASSUMES;
+    const READ: &str = CALLER_LEFT;
     let edit = |start: usize, end: usize, new: String| LineEdit {
         start,
         end,
@@ -1860,11 +1905,12 @@ pub(crate) fn propagation_report(
     use flow::World;
     use std::collections::{BTreeSet, VecDeque};
     let pointer_bytes = store::config_of(after).map_or(8, |(abi, _)| u64::from(abi.pointer_size));
-    let Some(stored) = flow::Stored::new(session, pointer_bytes) else {
-        return json!({
-            "status": "unavailable",
-            "reason": "the binary has no function index in the store yet",
-        });
+    let stored = flow::Stored::new(session, pointer_bytes);
+    // Without a finished sweep only the function itself is looked at.
+    let pin = |function: u64| {
+        (function == entry || fields::sweep_texts(session).is_some())
+            .then(|| fields::shown_pin(session, function))
+            .flatten()
     };
     // The functions near `entry`, nearest first.
     let mut queue = VecDeque::from([(entry, 0usize)]);
@@ -1876,13 +1922,16 @@ pub(crate) fn propagation_report(
             cut = true;
             break;
         }
-        let Some(text) = stored.text(function) else {
+        if pin(function).is_none() {
             continue;
-        };
+        }
         order.push(function);
         if depth >= flow::MAX_DEPTH {
             continue;
         }
+        let Some(text) = stored.text(function) else {
+            continue;
+        };
         let callers = stored.callers(function).unwrap_or_default();
         let near = text
             .body
@@ -1902,7 +1951,7 @@ pub(crate) fn propagation_report(
         let mut typed = BTreeMap::new();
         let mut conflicts = BTreeSet::new();
         for &function in &order {
-            let Some((artifact, graph)) = fields::stored_pin(session, function) else {
+            let Some((artifact, graph)) = pin(function) else {
                 continue;
             };
             let Some(lines) = fields::pinned_lines(session, function, &artifact, &graph) else {
@@ -1990,7 +2039,8 @@ pub(crate) fn propagation_report(
         "typed": typed,
         "note": "Read-time only: nothing else was stored. Each listed variable now shows the \
                  type its chain carries (source propagated), in the functions within a few \
-                 direct calls of this one whose stored text the store holds.",
+                 direct calls of this one that the newest finished sweep holds.",
+        "other_functions": fields::other_functions(session),
     });
     if !untyped.is_empty() {
         out["untyped"] = json!(untyped);
@@ -4163,6 +4213,18 @@ impl Context<'_> {
         }
     }
 
+    /// The parameters the code of `callee` reads, all of it with `all`.
+    fn callee_reads(&self, callee: u64, all: bool) -> Option<flow::ParametersRead> {
+        if callee == self.entry {
+            return None;
+        }
+        *self
+            .callee_reads
+            .borrow_mut()
+            .entry((callee, all))
+            .or_insert_with(|| self.neighbours?.parameters_read(callee, self.abi.name, all))
+    }
+
     /// What the prototype of `callee` (the definition a direct call or a
     /// bound import reaches) changes of the call whose callee's name ends
     /// at `after` in `text`, under an x86-64 convention, where its
@@ -4172,6 +4234,11 @@ impl Context<'_> {
     /// and each argument's register class is its parameter's
     /// (Microsoft x64 by position; System V only where nothing is
     /// floating-point):
+    ///
+    /// A callee whose code reads more registers than its prototype has
+    /// parameters says the prototype is not how the code takes its values (a
+    /// compiler's copy, an attribute the prototype omits): its calls stay as
+    /// printed.
     ///
     /// - arguments after the parameters of a prototype without `...` go
     ///   (into `removed`), where each is a value computed without a load,
@@ -4187,6 +4254,45 @@ impl Context<'_> {
     /// - a literal to an enum parameter: its enumerator, or the literal
     ///   cast to the enum ([`EnumValues::name`]).
     fn call_prototype(
+        &self,
+        text: &str,
+        after: usize,
+        callee: u64,
+        signature: &Signature,
+        out: &mut Vec<LineEdit>,
+        removed: &mut Vec<(usize, usize)>,
+    ) {
+        let (kept, kept_removed) = (out.len(), removed.len());
+        let folds = self.unseen_folds.borrow().clone();
+        self.prototyped_call(text, after, callee, signature, out, removed);
+        // The callee's code is read only where the prototype changes the
+        // call.
+        if signature.variadic || out.len() == kept && removed.len() == kept_removed {
+            return;
+        }
+        let parameters = signature.params.len();
+        let mut reads = self.callee_reads(callee, false);
+        let fits = |reads: &flow::ParametersRead| reads.count <= parameters;
+        let applies = if removed.len() == kept_removed {
+            reads.is_none_or(|reads| fits(&reads))
+        } else {
+            // An argument goes only where the callee's own code, all of it,
+            // shows that it does not read it.
+            if reads.is_none_or(|reads| fits(&reads) && !reads.whole) {
+                reads = self.callee_reads(callee, true);
+            }
+            reads.is_some_and(|reads| fits(&reads) && reads.whole)
+        };
+        if !applies {
+            out.truncate(kept);
+            removed.truncate(kept_removed);
+            self.unseen_folds.replace(folds);
+        }
+    }
+
+    /// The changes of [`Self::call_prototype`], but for what the callee's
+    /// code says.
+    fn prototyped_call(
         &self,
         text: &str,
         after: usize,
@@ -4262,35 +4368,7 @@ impl Context<'_> {
             return;
         }
         let close = spans.last().map_or(after + 1, |&(_, to)| to);
-        // The callee's own text reading more registers than its prototype
-        // has parameters says the prototype is not how the code takes its
-        // values (a compiler's copy, an attribute the prototype omits).
-        let reads = self.callee_reads.get(&callee).copied();
-        if !signature.variadic && reads.is_some_and(|reads| reads > params.len()) {
-            return;
-        }
         if spans.len() > params.len() && !signature.variadic {
-            // An argument goes only where the callee's own text shows it
-            // does not read it.
-            if reads.is_none() {
-                // Microsoft x64 numbers an argument by its position: those
-                // the prototype has are where it says.
-                if self.abi.name == "win64" {
-                    for (&(from, to), (_, float, _, ty)) in spans.iter().zip(&params) {
-                        let argument = &text[from..to];
-                        if !*float && !argument.contains("/*") && self.enum_of_type(ty).is_some() {
-                            let lead = argument.len() - argument.trim_start().len();
-                            self.enum_arguments.borrow_mut().push(own::EnumArgument {
-                                start: from + lead,
-                                end: from + argument.trim_end().len(),
-                                ty: ty.clone(),
-                                callee,
-                            });
-                        }
-                    }
-                }
-                return;
-            }
             let extra = &spans[params.len()..];
             if !extra
                 .iter()
@@ -11826,6 +11904,156 @@ mod tests {
         ))
     }
 
+    /// What an image says of its functions where the store holds no text of
+    /// them.
+    struct Code(HashMap<u64, flow::ParametersRead>);
+
+    impl Code {
+        fn new(functions: &[(u64, usize, bool)]) -> Self {
+            Self(
+                functions
+                    .iter()
+                    .map(|&(entry, count, whole)| (entry, flow::ParametersRead { count, whole }))
+                    .collect(),
+            )
+        }
+    }
+
+    impl flow::World for Code {
+        fn text(&self, _entry: u64) -> Option<flow::Text> {
+            None
+        }
+
+        fn callers(&self, _entry: u64) -> Option<Vec<(u64, u64)>> {
+            None
+        }
+
+        fn parameters_read(
+            &self,
+            entry: u64,
+            _abi: &str,
+            _all: bool,
+        ) -> Option<flow::ParametersRead> {
+            self.0.get(&entry).copied()
+        }
+    }
+
+    /// The arguments a callee's prototype does not list go by what the
+    /// callee's code reads, whether or not other functions' texts are read
+    /// for the answer; a callee that reads them keeps them.
+    #[test]
+    fn extra_arguments_go_by_the_code_of_the_callee_not_by_the_texts_at_hand() {
+        let prototypes: &[(&str, &str)] = &[
+            ("0x6000", "long one(long a)"),
+            ("0x6100", "long two(long a)"),
+            ("0x6200", "long cut(long a)"),
+        ];
+        let texts = [
+            "uint64_t sub_5000(uint64_t rdi, uint64_t rsi) {",
+            "    sub_6000(rdi, rsi);",
+            "    sub_6100(rdi, rsi);",
+            "    sub_6200(rdi, rsi);",
+            "}",
+        ];
+        // The last callee's code was not read whole: it may read more.
+        let code = Code::new(&[(0x6000, 1, true), (0x6100, 2, true), (0x6200, 1, false)]);
+        let shown = flagged_texts(
+            Abi::SYSV_X86_64,
+            prototypes,
+            &[],
+            0x5000,
+            &[],
+            &texts,
+            Some(&code),
+        );
+        assert_eq!(shown[1], "    one(rdi);", "{shown:#?}");
+        assert_eq!(shown[2], "    two(rdi, rsi);", "{shown:#?}");
+        assert_eq!(shown[3], "    cut(rdi, rsi);", "{shown:#?}");
+    }
+
+    /// A register read only in arguments a callee's prototype leaves out is
+    /// read nowhere in the text shown: neither the header nor the
+    /// `// assumes:` line says the caller left it. One still read stays,
+    /// and a line that loses its only clause says what the text rests on
+    /// instead.
+    #[test]
+    fn a_register_that_goes_with_its_argument_is_no_register_the_caller_left() {
+        let prototypes: &[(&str, &str)] =
+            &[("0x5000", "long f(long a)"), ("0x6000", "long one(long a)")];
+        let code = Code::new(&[(0x6000, 1, true)]);
+        let rests = "a callee's prototype lists every parameter it reads";
+        let lists = "the prototype the declaration gives lists every parameter";
+        let run = |caller_left: &[&str], texts: &[&str]| {
+            flagged_texts(
+                Abi::SYSV_X86_64,
+                prototypes,
+                &[],
+                0x5000,
+                caller_left,
+                texts,
+                Some(&code),
+            )
+        };
+        let header = "uint64_t sub_5000(uint64_t rdi, uint64_t rsi) {";
+        // The header's own parameter.
+        let shown = run(&[], &[header, "    return sub_6000(rdi, rsi);", "}"]);
+        assert_eq!(
+            shown[..2],
+            [
+                format!("long f(long a) {{ // assumes: {rests}"),
+                "    return one((uint64_t)a);".to_owned(),
+            ],
+        );
+        // It is still read by another call.
+        let shown = run(
+            &[],
+            &[
+                header,
+                "    sub_9000(rdi, rsi);",
+                "    return sub_6000(rdi, rsi);",
+                "}",
+            ],
+        );
+        assert_eq!(
+            shown[0],
+            format!(
+                "long f(long a) {{ // assumes: rsi read as the caller left it; no parameter \
+                 carries it; {lists}; {rests}"
+            )
+        );
+        // Registers of the `// assumes:` line, one of them still read.
+        let one = "uint64_t sub_5000(uint64_t rdi) {";
+        let shown = run(
+            &["rbx"],
+            &[
+                "// assumes: rbx read as the caller left it; no parameter carries it",
+                one,
+                "    return sub_6000(rdi, rbx);",
+                "}",
+            ],
+        );
+        assert_eq!(shown[0], format!("// assumes: {rests}"));
+        assert_eq!(shown[2], "    return one((uint64_t)a);");
+        let shown = run(
+            &["rbx", "r12"],
+            &[
+                "// assumes: default MXCSR; rbx, r12 read as the caller left them; no \
+                 parameter carries them",
+                one,
+                "    sub_6000(rdi, rbx);",
+                "    return sub_6000(r12, rbx);",
+                "}",
+            ],
+        );
+        assert_eq!(
+            shown[0],
+            format!(
+                "// assumes: default MXCSR; r12 read as the caller left it; no parameter \
+                 carries it; {rests}"
+            )
+        );
+    }
+
     #[test]
     fn a_register_is_part_of_its_64_bit_register() {
         for (part, whole) in [
@@ -12795,11 +13023,24 @@ mod tests {
         fn callers(&self, _: u64) -> Option<Vec<(u64, u64)>> {
             None
         }
+
+        fn parameters_read(
+            &self,
+            entry: u64,
+            _abi: &str,
+            _all: bool,
+        ) -> Option<flow::ParametersRead> {
+            let text = self.text(entry)?;
+            text.body.declared.then_some(flow::ParametersRead {
+                count: text.body.params.len(),
+                whole: true,
+            })
+        }
     }
 
     /// A type that travels through another function's text is carried
-    /// once that text is stored, although an answer before it was stored
-    /// kept what it solved.
+    /// once a finished sweep has that text, although an answer before it
+    /// had kept what it solved.
     #[test]
     fn a_kept_flow_is_solved_again_once_a_text_it_missed_is_stored() {
         let set = set();

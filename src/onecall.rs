@@ -950,6 +950,9 @@ pub struct Session<'a> {
     /// A read-time layer needed the reference index and the budget ended
     /// before it was built.
     references_pending: Cell<bool>,
+    /// The finished sweep the read-time layers read other functions from
+    /// (`classes::fields::sweep_texts`), looked up once for this answer.
+    pub(crate) sweep_texts: OnceCell<Option<Arc<crate::classes::fields::SweepTexts>>>,
     /// Whether this answer shows saved annotations (false under
     /// `--no-annotations`, `annotations: false`): the read-time layers use
     /// what an annotation states only then. False until a view that shows
@@ -1075,6 +1078,7 @@ impl<'a> Session<'a> {
             returned: RefCell::new(None),
             built: RefCell::new(Vec::new()),
             references_pending: Cell::new(false),
+            sweep_texts: OnceCell::new(),
             annotations_shown: Cell::new(false),
             types_shown: Cell::new(false),
         }

@@ -7230,6 +7230,74 @@ fn sweep_rows_and_one_call_texts_agree() {
     }
 }
 
+/// The class layer lays out a class from the methods of a finished sweep.
+/// Without one it reads the function shown alone, so that a text does not
+/// depend on which methods were decompiled before it; and an export is the
+/// same from a store that holds none of the functions and one that holds
+/// them all.
+#[test]
+fn class_texts_do_not_depend_on_what_was_decompiled_before() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for file in ["classes/hier-msvc-O0.exe", "this_classes/shapes.so"] {
+        let cold = Cold::new(
+            &format!("class-order-{}", file.replace('/', "-")),
+            &fs::read(root.join(file)).unwrap(),
+        );
+        let exported = sweep_export_with(&cold, "swept", "swept.tsv", &[]);
+        let text = |store: &str, address: &str, flags: &[&str]| {
+            let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+                .args(["decompile", "--text", "--store"])
+                .arg(cold.store(store))
+                .args([cold.path.as_str(), address])
+                .args(flags)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{file} {address}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        // Which stored graph and text a row was made from: a sweep reuses
+        // the ones a decompile of the function left, under their own ids.
+        let but_ids = |mut rows: Vec<ExportRow>| {
+            for row in &mut rows {
+                let about = row.3.as_object_mut().unwrap();
+                assert!(about.remove("graph_artifact_id").is_some());
+                assert!(about.remove("decompilation_artifact_id").is_some());
+            }
+            rows
+        };
+        // The functions whose text names a class.
+        let methods: Vec<&str> = exported
+            .iter()
+            .filter(|row| row.2.contains("Class_") || row.2.contains("// this: "))
+            .map(|row| row.0.as_str())
+            .take(8)
+            .collect();
+        assert!(methods.len() >= 2, "{file}: {}", methods.len());
+        for flags in [&[][..], &["--readable"][..]] {
+            let kind = if flags.is_empty() {
+                "plain"
+            } else {
+                "readable"
+            };
+            let alone: Vec<String> = methods
+                .iter()
+                .map(|address| text(&format!("{kind}-{address}"), address, flags))
+                .collect();
+            let filled = format!("{kind}-filled");
+            for row in &exported {
+                text(&filled, &row.0, flags);
+            }
+            for (address, alone) in methods.iter().zip(&alone) {
+                assert_eq!(&text(&filled, address, flags), alone, "{file} {address}");
+            }
+            if flags.is_empty() {
+                let refilled = sweep_export_with(&cold, &filled, "filled.tsv", &[]);
+                assert_eq!(but_ids(refilled), but_ids(exported.clone()), "{file}");
+            }
+        }
+    }
+}
+
 #[test]
 fn sweep_export_rows_show_what_decompile_shows() {
     let bytes =

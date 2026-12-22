@@ -982,7 +982,7 @@ fn rewrite_decompilation(
         .then(|| {
             let pointer_bytes = crate::types::store::config_of(set)
                 .map_or(8, |(abi, _)| u64::from(abi.pointer_size));
-            session.and_then(|session| crate::types::flow::Stored::new(session, pointer_bytes))
+            session.map(|session| crate::types::flow::Stored::new(session, pointer_bytes))
         })
         .flatten();
     // The class layer's `this` keeps its class: a type carried to it
@@ -1041,7 +1041,13 @@ fn rewrite_decompilation(
             answer["status"] = json!("partial");
         }
     }
-    summary.types = applied.map(|applied| applied.summary);
+    summary.types = applied.map(|applied| {
+        let mut types = applied.summary;
+        if let Some(session) = session {
+            types["other_functions"] = crate::classes::fields::other_functions(session);
+        }
+        types
+    });
     if evidence {
         let rows = answer["lines"].as_array_mut().expect("checked above");
         ensure!(
