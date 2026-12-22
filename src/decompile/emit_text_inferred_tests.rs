@@ -1306,3 +1306,24 @@ fn a_slot_stored_in_halves_and_read_whole_has_no_name() {
         has(&text, &format!("*(uint32_t*)({name}) = rcx;"));
     }
 }
+
+#[test]
+fn a_parameter_whose_end_pointer_is_passed_stays_memory() {
+    // mov [rsp+8], rcx; sub rsp, 0x28; lea rcx, [rsp+0x38]; call;
+    // mov rax, [rsp+0x30]; add rsp, 0x28; ret:
+    // `clear_before(&a + 1); return a;` with `p[-1] = 0` in the callee.
+    let graph = block(&[
+        &[0x48, 0x89, 0x4c, 0x24, 0x08],
+        &[0x48, 0x83, 0xec, 0x28],
+        &[0x48, 0x8d, 0x4c, 0x24, 0x38],
+        CALL,
+        &[0x48, 0x8b, 0x44, 0x24, 0x30],
+        &[0x48, 0x83, 0xc4, 0x28],
+        RET,
+    ]);
+    let text = run_with(&graph, profile::current()).decompilation.text();
+    assert!(!text.contains("spills of"), "{text}");
+    has(&text, "*(uint64_t*)(rsp + 8) = rcx;");
+    assert!(!text.contains("return rcx"), "{text}");
+    assert!(text.contains("*(uint64_t*)(rsp + 8);"), "{text}");
+}

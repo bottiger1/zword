@@ -13,8 +13,9 @@
 //! A slot qualifies when every store that touches its bytes is a 64-bit
 //! store of the entry value of the slot's own register at the slot, every
 //! load that touches it is a 64-bit load at the slot that a store reaches
-//! on every path, no address in the home space at or below the slot is
-//! used as a value (a callee given one could reach the slot), no address in
+//! on every path, no address in the home space at or below the slot,
+//! nor the one just past it, is used as a value (a callee given one could
+//! reach the slot), no address in
 //! or above the home space is computed with an index (`[rsp + rcx*4 + 16]`
 //! reads an array or union kept there), and the function has no instruction
 //! whose effects are not modeled. Like a hidden save, this rests on no
@@ -57,8 +58,9 @@ pub fn parameter_homes(function: &Function, sp: VarId) -> Homes {
         let start = 8 + 8 * slot as i64;
         let end = start + 8;
         // A callee handed an address at or below the slot (up to the
-        // return address) could reach it.
-        if let_go.iter().any(|&offset| (0..end).contains(&offset)) {
+        // return address) could reach it, and so could one handed the
+        // address just past it, as the end of the range `&a .. &a + 1`.
+        if let_go.iter().any(|&offset| (0..=end).contains(&offset)) {
             continue;
         }
         let touching: Vec<&(i64, i64, ValueId, bool)> = accesses
@@ -634,8 +636,8 @@ impl StackParams {
 /// every store is of one width and no load is wider (a load then reads the
 /// low bits of what the variable holds; the bytes above the widest access
 /// are never read), no frame address from the return address up to the
-/// slot's end is used as a value (a callee given one could reach the
-/// slot; a `va_start` in the home space is such a use), the function has
+/// slot's end, that one included, is used as a value (a callee given one
+/// could reach the slot, from its end as `&a + 1`; a `va_start` in the home space is such a use), the function has
 /// no instruction whose effects on memory are not modeled, and, if the
 /// slot is stored, no tail call (whose callee takes its stack arguments
 /// from the same slots, so the store may be the callee's argument rather
@@ -661,7 +663,7 @@ pub fn stack_parameters(function: &Function, sp: VarId, declared: &[(i64, String
         .any(|block| matches!(block.term, super::hir::Terminator::TailCall { .. }));
     for (offset, name) in declared {
         let (start, end) = (*offset, *offset + 8);
-        if let_go.iter().any(|&other| (0..end).contains(&other)) {
+        if let_go.iter().any(|&other| (0..=end).contains(&other)) {
             continue;
         }
         let touching: Vec<&Access> = accesses
