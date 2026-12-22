@@ -1792,7 +1792,8 @@ pub(crate) fn propagation_report(
             let Some((artifact, graph)) = pin(function) else {
                 continue;
             };
-            let Some(lines) = fields::pinned_lines(session, function, &artifact, &graph) else {
+            let Some((_, lines)) = fields::pinned_lines(session, function, &artifact, &graph)
+            else {
                 continue;
             };
             let held = fields::class_register(session, function, &lines);
