@@ -2642,8 +2642,10 @@ impl<'a> Side<'a> {
     /// So is one an unconditional jump enters: gcc reaches a cold part that
     /// way where no test decides it (past the last case of a switch), and a
     /// function that keeps no frame tail-calls with the same instruction.
-    /// Only where the jump is proven a tail call (`Reference::tail`) is the
-    /// function it enters another one, whose own row shows its change. A
+    /// Only where the jump is proven to enter no part of the function that
+    /// jumps (`Reference::tail`: by the epilogue before it, or by the order of
+    /// the unwind table) is the function it enters another one, whose own row
+    /// shows its change. A
     /// linker's stub (a lazy PLT entry jumps to the table's start) is no
     /// compiled code and has no parts.
     fn find_parts(&mut self, tied: &Tied, own_unwind: &[bool], symbols: &[bool]) {

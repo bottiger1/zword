@@ -27,6 +27,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind, Register};
+
 use crate::image::Image;
 
 /// Bytes of one LSDA read: a longer call-site table is not read.
@@ -491,6 +493,117 @@ fn settle(
     found
 }
 
+/// The longest first part [`may_enter`] decodes.
+const MAX_FIRST_PART: u64 = 1 << 20;
+
+/// Whether the code of `first` may go to `second`, where the two may be a
+/// function up to where gcc switched sections and its rest, the cold part. A
+/// function enters its cold part, or the part never runs: by a direct
+/// jump, through a jump table or a computed goto, by a landing pad, or at a
+/// label whose address the code takes (the receiver of `__builtin_setjmp`).
+/// So true where an instruction jumps there or names an address there,
+/// where any jump goes to a computed address (also by a thunk of
+/// `-mindirect-branch`, or through a slot of the program's own data, which
+/// a computed goto reads too), where a landing pad lies there, and where any of
+/// this cannot be read. A call is no way into a part, but one that stays in
+/// `first` is such a thunk put inline.
+pub(crate) fn may_enter(image: &Image, first: (u64, u64), second: (u64, u64)) -> bool {
+    let within = |range: (u64, u64), address: u64| range.0 <= address && address < range.1;
+    if first.1 <= first.0 || first.1 - first.0 > MAX_FIRST_PART {
+        return true;
+    }
+    if !image.unwind_facts().without_handlers.contains(&first.0) {
+        let Some(table) = image.elf_x64_call_site_tables().get(&first.0) else {
+            return true;
+        };
+        if table
+            .landing_pads()
+            .iter()
+            .any(|(pad, _)| within(second, *pad))
+        {
+            return true;
+        }
+    }
+    let Some(bytes) = read_range(image, first.0, first.1) else {
+        return true;
+    };
+    for instruction in Decoder::with_ip(64, &bytes, first.0, DecoderOptions::NONE) {
+        if instruction.is_invalid() {
+            return true;
+        }
+        let target = instruction.near_branch_target();
+        match instruction.flow_control() {
+            FlowControl::ConditionalBranch if within(second, target) => return true,
+            FlowControl::UnconditionalBranch
+                if within(second, target)
+                    || !within(first, target) && goes_to_a_computed_address(image, target) =>
+            {
+                return true;
+            }
+            FlowControl::Call if within(first, target) && target != first.0 => return true,
+            FlowControl::IndirectBranch if !through_linkers_slot(image, &instruction) => {
+                return true;
+            }
+            _ => {}
+        }
+        if instruction.is_ip_rel_memory_operand()
+            && within(second, instruction.ip_rel_memory_address())
+        {
+            return true;
+        }
+        if instruction.memory_base() == Register::None
+            && within(second, instruction.memory_displacement64())
+        {
+            return true;
+        }
+        for operand in 0..instruction.op_count() {
+            match instruction.op_kind(operand) {
+                OpKind::Immediate32 | OpKind::Immediate32to64
+                    if within(second, instruction.immediate(operand)) =>
+                {
+                    return true;
+                }
+                // An offset from the GOT in the large code model: a constant
+                // this small takes four bytes otherwise.
+                OpKind::Immediate64
+                    if within(second, instruction.immediate(operand))
+                        || i32::try_from(instruction.immediate(operand) as i64).is_ok() =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Whether an indirect jump is `jmp *slot(%rip)` through a slot of the
+/// linker's: a tail call.
+fn through_linkers_slot(image: &Image, jump: &iced_x86::Instruction) -> bool {
+    jump.is_ip_rel_memory_operand() && image.elf_x64_linkers_slot(jump.ip_rel_memory_address())
+}
+
+/// Whether the code at `target` jumps to an address in a register or on
+/// the stack at once: a thunk of `-mindirect-branch` starts with a call over
+/// its trap, `-mindirect-branch=thunk-extern` may give it any form. An entry
+/// of the import table jumps through its slot instead.
+fn goes_to_a_computed_address(image: &Image, target: u64) -> bool {
+    let Ok(bytes) = image.read_code(target, 32) else {
+        return true;
+    };
+    let mut decoder = Decoder::with_ip(64, &bytes, target, DecoderOptions::NONE);
+    let first = decoder
+        .iter()
+        .find(|instruction| instruction.mnemonic() != Mnemonic::Endbr64);
+    first.is_none_or(|first| match first.flow_control() {
+        FlowControl::Call => (target..target + 64).contains(&first.near_branch_target()),
+        FlowControl::IndirectBranch => !through_linkers_slot(image, &first),
+        FlowControl::Return => true,
+        _ => first.is_invalid(),
+    })
+}
+
 /// Code outside every unwind row, as the source of a transfer.
 const UNKNOWN: u64 = u64::MAX;
 
@@ -631,7 +744,6 @@ fn descend(
     entries: &[u64],
     switches: impl FnOnce() -> Vec<(u64, Vec<u64>)>,
 ) -> Option<Descent> {
-    use iced_x86::{Decoder, DecoderOptions, FlowControl};
     let end = start + bytes.len() as u64;
     let mut switches = Some(switches);
     let mut tables: Vec<(u64, Vec<u64>)> = Vec::new();
@@ -861,7 +973,6 @@ pub(crate) fn parts_of(image: &Image, owner: u64) -> Vec<(u64, u64)> {
 /// landing pad at `pad`, decoded straight on (a call returns to the next
 /// instruction) up to the first unconditional transfer.
 fn pad_jumps(image: &Image, pad: u64) -> Vec<u64> {
-    use iced_x86::{Decoder, DecoderOptions, FlowControl};
     let Ok(bytes) = image.read_code(pad, MAX_PAD_INSTRUCTIONS * 15) else {
         return Vec::new();
     };

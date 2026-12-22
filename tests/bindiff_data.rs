@@ -2802,8 +2802,9 @@ fn code_only_one_functions_conditional_jump_enters_is_compared_as_its_own() {
     // reads as a function's own. The edit changes ce_one's part, so ce_one
     // is neither identical nor the same code. It changes ce_leaf too, a
     // function ce_tail ends in a tail call to. gcc also enters a cold part
-    // by such a jump (see cold_entry.c) and the image does not say which
-    // it is, so ce_tail is the same code, not identical. In a stripped
+    // by such a jump (see cold_entry.c), and an image without a dynamic
+    // section does not say which it is, so ce_tail is the same code, not
+    // identical. In a stripped
     // position-dependent executable no proof ties the part to its
     // function: the part keeps its row, and ce_one, whose conditional jump
     // is all that enters it, may run changed code. With symbols the part's
@@ -3033,7 +3034,9 @@ fn a_cold_part_an_unconditional_jump_or_a_table_enters_hides_no_change() {
     // is ever identical; with the parts' names they are changed. cj_leaf
     // changes too. cj_tail, cj_frame and cj_maybe tail-call it by the kind of
     // jump that enters cj_base's part, so they are not proven identical, and
-    // not changed. That holds with symbols too: a part may have lost its own
+    // not changed: gold folds, and GNU ld's image has no dynamic section,
+    // so nothing shows that its linker does not (see cold_order.c for one
+    // that has). That holds with symbols too: a part may have lost its own
     // name and show another. cj_calm has no edit.
     let scratch = Scratch::new("bindiff-data-cold-jump");
     let store = scratch.0.join("store");
@@ -3089,6 +3092,93 @@ fn a_jump_into_a_cold_part_that_looks_like_a_tail_call_hides_no_change() {
         assert!(changed.contains_key("ce2_leaf"), "{old}: {changed:?}");
         let identical = rows(&store, &old, &new, "identical", &[], &names);
         assert!(identical.contains_key("ce2_framed"), "{old}: {identical:?}");
+    }
+}
+
+#[test]
+fn a_jump_to_a_function_not_next_in_the_unwind_table_is_a_tail_call() {
+    // gcc writes the FDE of a cold part right behind its function's, and GNU
+    // ld keeps that order. The edit changes ct_far, which ct_past_far
+    // tail-calls past the FDE of ct_mid, and ct_near, whose FDE is right
+    // before ct_past_near's, which tail-calls it; ct_near never goes to
+    // ct_past_near, so that is no part of it. Both callers are unchanged
+    // code. It also changes the cold part of ct_wait, the next FDE, and so
+    // ct_wait. gold folds equal code, and then the FDE at the target may be
+    // another function's: no tail call is proven there.
+    let scratch = Scratch::new("bindiff-data-cold-order");
+    let store = scratch.0.join("store");
+    for (kind, stripped) in [("ld", "_n"), ("ld", ""), ("fold", "_n"), ("fold", "")] {
+        let names = symbols(&fixture(&format!("cold_order_{kind}_base_n.elf")));
+        let old = fixture(&format!("cold_order_{kind}_base{stripped}.elf"));
+        let new = fixture(&format!("cold_order_{kind}_edit{stripped}.elf"));
+        let [changed, same_code, identical] = ["changed", "same_code", "identical"]
+            .map(|view| rows(&store, &old, &new, view, &[], &names));
+        for function in ["ct_far", "ct_near"] {
+            assert!(changed.contains_key(function), "{old}: {changed:?}");
+        }
+        let callers = if kind == "ld" { &identical } else { &same_code };
+        for caller in ["ct_past_far", "ct_past_near"] {
+            assert!(callers.contains_key(caller), "{old} {caller}: {callers:?}");
+        }
+        assert!(changed.contains_key("ct_wait"), "{old}: {changed:?}");
+        assert!(identical.contains_key("ct_mid"), "{old}: {identical:?}");
+    }
+}
+
+#[test]
+fn a_jump_through_a_slot_of_the_programs_own_may_enter_the_function() {
+    // cs_run goes to its cold part by `jmp *slot(%rip)` through a static
+    // variable alone, and the part jumps back to cs_run's start: that is no
+    // tail call, and the edit changes the code it goes to. The part's own
+    // bytes are the same.
+    let scratch = Scratch::new("bindiff-data-cold-slot");
+    let store = scratch.0.join("store");
+    let names = symbols(&fixture("cold_slot_base_n.elf"));
+    for stripped in ["_n", ""] {
+        let old = fixture(&format!("cold_slot_base{stripped}.elf"));
+        let new = fixture(&format!("cold_slot_edit{stripped}.elf"));
+        let [changed, same_code] =
+            ["changed", "same_code"].map(|view| rows(&store, &old, &new, view, &[], &names));
+        assert!(changed.contains_key("cs_run"), "{old}: {changed:?}");
+        assert!(
+            same_code.contains_key("cs_run.cold"),
+            "{old}: {same_code:?}"
+        );
+    }
+}
+
+#[test]
+fn a_tail_call_through_a_static_pointer_hides_no_change_in_a_table() {
+    // ht_idle reads a constant table whose first entries are its own
+    // address, and leaves by `jmp *slot(%rip)`. The table is no jump table:
+    // the edit changes a number behind those entries, so ht_idle, the same
+    // code, is changed.
+    let scratch = Scratch::new("bindiff-data-hook-table");
+    let store = scratch.0.join("store");
+    let names = symbols(&fixture("hook_table_base_n.elf"));
+    for stripped in ["_n", ""] {
+        let old = fixture(&format!("hook_table_base{stripped}.elf"));
+        let new = fixture(&format!("hook_table_edit{stripped}.elf"));
+        let changed = rows(&store, &old, &new, "changed", &[], &names);
+        assert!(changed.contains_key("ht_idle"), "{old}: {changed:?}");
+    }
+}
+
+#[test]
+fn a_linker_that_folds_is_not_taken_for_gnu_ld_by_its_layout() {
+    // lld folded the cold part of ct_two into that of ct_one, so ct_two's
+    // jump goes past the FDE of ct_mid, and -Ttext gives the image GNU ld's
+    // order of sections. The edit changes the part, so ct_two is not
+    // identical.
+    let scratch = Scratch::new("bindiff-data-cold-text");
+    let store = scratch.0.join("store");
+    let names = symbols(&fixture("cold_text_base_n.elf"));
+    for stripped in ["_n", ""] {
+        let old = fixture(&format!("cold_text_base{stripped}.elf"));
+        let new = fixture(&format!("cold_text_edit{stripped}.elf"));
+        let identical = rows(&store, &old, &new, "identical", &[], &names);
+        assert!(!identical.contains_key("ct_two"), "{old}: {identical:?}");
+        assert!(identical.contains_key("ct_mid"), "{old}: {identical:?}");
     }
 }
 
@@ -5115,9 +5205,10 @@ fn a_function_reached_only_by_a_tail_jump_is_listed_as_its_own_function() {
     // edit changes tw_mix. Nothing proves tw_mix part of tw_wrap (no
     // name; cl gives it an unwind record of its own), so its change is a
     // row of its own and tw_wrap is not changed. cl's record proves it
-    // apart, so there tw_wrap is identical. In the stripped gcc build
-    // nothing does: gcc jumps from a function without a frame to its cold
-    // part in the same way (see cold_jump.c), so tw_wrap is the same code.
+    // apart. In the stripped gcc build the unwind table does: gcc jumps
+    // from a function without a frame to its cold part in the same way (see
+    // cold_jump.c), but writes that part's FDE right behind the function's
+    // (see cold_order.c). So tw_wrap is identical in both.
     for compiler in ["gcc", "cl"] {
         let suffix = if compiler == "cl" { "dll" } else { "so" };
         let old = tail_wrap(&format!("wrap_{compiler}_base.{suffix}"));
@@ -5135,15 +5226,10 @@ fn a_function_reached_only_by_a_tail_jump_is_listed_as_its_own_function() {
                 .unwrap();
             names.insert(mix, "tw_mix".to_owned());
         }
-        let view = if compiler == "cl" {
-            "identical"
-        } else {
-            "same_code"
-        };
-        let listed = rows(&store, &old, &new, view, &[], &names);
+        let listed = rows(&store, &old, &new, "identical", &[], &names);
         assert!(
             listed.contains_key("tw_wrap"),
-            "{compiler}: tw_wrap is not {view}: {listed:?}"
+            "{compiler}: tw_wrap is not identical: {listed:?}"
         );
         let changed = rows(&store, &old, &new, "changed", &[], &names);
         assert!(

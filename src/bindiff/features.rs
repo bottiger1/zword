@@ -239,9 +239,10 @@ pub(crate) struct Reference {
     pub through: bool,
     /// An x86 conditional jump that leaves the function's extent.
     pub conditional: bool,
-    /// An x86-64 jump behind the function's epilogue, a tail call: gcc
-    /// goes to no part of the function's own there (see
-    /// [`behind_epilogue`]).
+    /// An x86-64 unconditional jump that goes to no part of the function's
+    /// own: a tail call. Behind the epilogue gcc jumps to none (see
+    /// [`behind_epilogue`]), and the order of the unwind table may prove
+    /// that the target is none (see [`leaves`]).
     pub tail: bool,
 }
 
@@ -1194,6 +1195,7 @@ impl<'a> FunctionDecoder<'a> {
                     &bytes,
                     known,
                     &read_u32,
+                    &|from, target| leaves(image, from, target),
                     &mut decoded,
                 )
             }
@@ -1355,6 +1357,23 @@ fn image_base_registers(
         .zip(entry)
         .filter_map(|(instruction, holds)| Some((instruction.ip(), holds.filter(|h| *h != 0)?)))
         .collect()
+}
+
+/// Whether the unwind table proves that a jump at `from` goes to no part of
+/// the function it is in. In an image GNU ld linked, the FDE of a cold part
+/// follows its function's (see [`crate::unwind_fragments::UnwindOrder`]).
+/// Code whose FDE starts in a frame entered elsewhere is no function, so no
+/// jump there is a tail call.
+fn leaves(image: &Image, from: u64, target: u64) -> bool {
+    let facts = image.unwind_facts();
+    if facts.fragments.contains_key(&target) || facts.cold_parts.contains_key(&target) {
+        return false;
+    }
+    image.elf_x64_unwind_order().is_some_and(|order| {
+        order.apart(from, target, |first, second| {
+            crate::elf_cold_parts::may_enter(image, first, second)
+        })
+    })
 }
 
 /// Whether the code behind `instruction` follows its function's epilogue
@@ -1552,6 +1571,7 @@ fn decode_x86(
     bytes: &[u8],
     known: bool,
     read_u32: &dyn Fn(u64) -> Option<u32>,
+    apart: &dyn Fn(u64, u64) -> bool,
     decoded: &mut Decoded,
 ) {
     let end = start + bytes.len() as u64;
@@ -1925,7 +1945,7 @@ fn decode_x86(
                 Some(target) => {
                     decoded.reference(RefKind::Jump, target);
                     if let Some(reference) = decoded.references.last_mut() {
-                        reference.tail = tail;
+                        reference.tail = tail || bits == 64 && apart(instruction.ip(), target);
                     }
                     Flow::Jump(None)
                 }
@@ -5148,6 +5168,7 @@ mod tests {
             bytes,
             true,
             &|_| None,
+            &|_, _| false,
             &mut decoded,
         );
         decoded
@@ -5264,6 +5285,7 @@ mod tests {
             &[0x31, 0xc0, 0xc3, 0x0f, 0x0b],
             false,
             &|_| None,
+            &|_, _| false,
             &mut decoded,
         );
         assert_eq!(decoded.instructions.len(), 2);

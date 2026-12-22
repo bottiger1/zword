@@ -208,6 +208,10 @@ struct ImageTables {
     /// x86-64 ELF call-site tables by the start of the unwind row that
     /// names them (see [`Image::elf_x64_call_site_tables`]).
     elf_x64_call_site_tables: OnceLock<BTreeMap<u64, crate::lsda::CallSiteTable>>,
+    /// The ranges of `.got` and `.got.plt`.
+    elf_import_tables: OnceLock<Vec<(u64, u64)>>,
+    /// See [`Image::elf_x64_unwind_order`].
+    elf_x64_unwind_order: OnceLock<Option<crate::unwind_fragments::UnwindOrder>>,
     /// x86-64 ELF routines that resume unwinding, with the number of
     /// cleanup landing pads that call them (see
     /// [`Image::elf_x64_resume_routine`]).
@@ -4744,6 +4748,98 @@ impl Image {
         (!sections.is_empty()).then_some(sections)
     }
 
+    /// The order of the frame descriptions of an x86-64 ELF image GNU ld
+    /// linked (see [`crate::unwind_fragments::UnwindOrder`]). None where the
+    /// image does not show that.
+    ///
+    /// Only GNU ld never folds equal code. gold, lld and mold can
+    /// (`--icf`): a folded cold part loses its FDE, and the jump then goes to
+    /// another function's, so the order says nothing there. The image shows
+    /// its linker by the order of its dynamic tags, which each linker has
+    /// in its code and no option changes (see
+    /// [`Image::elf_dynamic_tags_are_gnu_lds`]). An image without a dynamic
+    /// section shows nothing. The layout of GNU ld's default scripts has to
+    /// be there too: `.text`, later `.eh_frame_hdr`, right behind that
+    /// `.eh_frame`. Other linkers do not write it by default, but lld does
+    /// with `-Ttext`, and any does with a linker script. The marks others
+    /// leave (`.note.gnu.gold-version`, `Linker: LLD` and `mold` in
+    /// `.comment`) and a rewriting by BOLT, which folds too, rule it out as
+    /// well, and so does the order of the entries.
+    pub(crate) fn elf_x64_unwind_order(&self) -> Option<&crate::unwind_fragments::UnwindOrder> {
+        self.function_evidence
+            .elf_x64_unwind_order
+            .get_or_init(|| self.read_elf_x64_unwind_order())
+            .as_ref()
+    }
+
+    /// Whether the dynamic section holds the tags of the symbol table in the
+    /// order GNU ld writes them: STRTAB, SYMTAB, STRSZ, SYMENT, one behind
+    /// the other (`bfd_elf_size_dynamic_sections`). gold, lld and mold write
+    /// SYMTAB, SYMENT, STRTAB, STRSZ.
+    fn elf_dynamic_tags_are_gnu_lds(&self) -> bool {
+        const GNU_LD: [u64; 4] = [5, 6, 10, 11];
+        let Ok(Some((dynamic, endian))) = self.elf_dynamic_bytes() else {
+            return false;
+        };
+        let tags: Vec<u64> = dynamic
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .map_while(|row| u64_at(row, 0, endian).ok())
+            .take_while(|tag| *tag != 0)
+            .collect();
+        tags.windows(4).any(|part| part == GNU_LD)
+            && tags.iter().filter(|tag| GNU_LD.contains(tag)).count() == 4
+    }
+
+    fn read_elf_x64_unwind_order(&self) -> Option<crate::unwind_fragments::UnwindOrder> {
+        if self.info.format != "elf"
+            || self.info.architecture != "x86_64"
+            || !self.elf_dynamic_tags_are_gnu_lds()
+        {
+            return None;
+        }
+        let file = self.file.lock().ok()?;
+        let clone = file.try_clone().ok()?;
+        let cache = object::read::ReadCache::new(clone);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let parsed = object::File::parse(&bounded).ok()?;
+        let mut names = Vec::new();
+        for section in parsed.sections() {
+            let name = section.name().ok()?.to_owned();
+            if name.contains("gold") || name.contains("bolt") {
+                return None;
+            }
+            if name == ".comment" {
+                let text = section.data().ok()?;
+                let marked = |mark: &[u8]| text.windows(mark.len()).any(|part| part == mark);
+                if marked(b"Linker:") || marked(b"mold") || marked(b"gold") {
+                    return None;
+                }
+            }
+            names.push((name, section));
+        }
+        let place = |wanted: &str| {
+            let mut found = (0..names.len()).filter(|at| names[*at].0 == wanted);
+            found.next().filter(|_| found.next().is_none())
+        };
+        let (text, header, frame) = (
+            place(".text")?,
+            place(".eh_frame_hdr")?,
+            place(".eh_frame")?,
+        );
+        let address = |at: usize| names[at].1.address();
+        if text >= header
+            || header + 1 != frame
+            || address(text) >= address(header)
+            || address(header) >= address(frame)
+        {
+            return None;
+        }
+        let bytes = names[frame].1.data().ok()?;
+        crate::unwind_fragments::UnwindOrder::read(bytes, address(frame))
+    }
+
     /// The ranges of an ELF image's import table proper, its `.got` and
     /// `.got.plt`: a slot there stands for the import it is bound to. None
     /// when the image is no ELF image or gives no such section, so every
@@ -4768,6 +4864,23 @@ impl Image {
             })
             .collect();
         (!ranges.is_empty()).then_some(ranges)
+    }
+
+    /// Whether the slot at `address` of an x86-64 ELF image is the linker's,
+    /// so that a jump through it leaves for the function it holds: one a
+    /// GLOB_DAT or JUMP_SLOT relocation binds, or one in `.got` or
+    /// `.got.plt`. A slot in the program's own data may hold the address of
+    /// a label: gcc writes `goto *p` with a static `p` as the same
+    /// `jmp *slot(%rip)`. This assumes that no source puts a variable of
+    /// its own in the linker's sections (`section(".got")`, which gcc and
+    /// GNU ld accept): nothing in the image tells such a slot apart.
+    pub(crate) fn elf_x64_linkers_slot(&self, address: u64) -> bool {
+        self.function_evidence
+            .elf_import_tables
+            .get_or_init(|| self.elf_import_table_ranges().unwrap_or_default())
+            .iter()
+            .any(|(start, end)| (*start..*end).contains(&address))
+            || self.import_slots().contains_key(&address)
     }
 
     /// Whether the image has a section of this name; `None` when the section

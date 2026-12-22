@@ -263,6 +263,116 @@ pub(crate) fn register_saves(
     (cursor.at == program.len()).then_some(saves)
 }
 
+/// Where each FDE of an x86-64 ELF image stands in `.eh_frame`, in an image
+/// whose order there is the order of the compiler's output (see
+/// [`crate::image::Image::elf_x64_unwind_order`]).
+///
+/// gcc writes a function and the part it moved out of it (`f.cold`) one
+/// right after the other: the section switch in the middle of the function's
+/// output ends the one FDE and starts the other, and nothing else is put out
+/// between. A function has one such part at most. The assembler writes the
+/// FDEs in the order the source starts them, whichever sections the code
+/// goes to, and GNU ld keeps the order of an object's FDEs; it may only drop
+/// some. So the FDE next to a function's, on one side or the other, is the
+/// only one that can describe the rest of that function.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct UnwindOrder {
+    /// Start, exclusive end and place of each FDE, ascending. No two
+    /// overlap; one of no bytes may have the start of another.
+    rows: Vec<(u64, u64, u32)>,
+}
+
+impl UnwindOrder {
+    /// The order of the FDEs of the whole `.eh_frame` section in `bytes`,
+    /// at `address`. None when any entry is not understood, when two FDEs
+    /// overlap, or when the entries look as a linker other than GNU ld
+    /// writes them: gold, lld and mold put each CIE's FDEs together behind
+    /// it, or all CIEs first, where GNU ld leaves each object's FDEs in
+    /// their order and points them back to an equal earlier CIE.
+    pub(crate) fn read(bytes: &[u8], address: u64) -> Option<Self> {
+        let mut cies: BTreeMap<u64, Cie> = BTreeMap::new();
+        let mut rows = Vec::new();
+        let (mut at, mut latest) = (0_usize, 0);
+        // A CIE that follows an FDE, and an FDE that follows another CIE
+        // than its own, a later one.
+        let (mut mixed, mut back) = (false, false);
+        while at < bytes.len() {
+            let entry = &bytes[at..];
+            let length = u32::from_le_bytes(entry.get(..4)?.try_into().ok()?);
+            if length == 0 {
+                // The terminator: nothing but padding may follow it.
+                if entry.iter().any(|byte| *byte != 0) {
+                    return None;
+                }
+                break;
+            }
+            let end = (length as usize).checked_add(4)?;
+            if length == u32::MAX || end < 8 {
+                return None;
+            }
+            let entry = entry.get(..end)?;
+            let here = address.checked_add(at as u64)?;
+            if entry[4..8] == [0; 4] {
+                mixed |= !rows.is_empty();
+                cies.insert(here, parse_cie(entry)?);
+                latest = here;
+            } else {
+                let cie = cie_of(entry, here)?;
+                back |= mixed && cie != latest;
+                let fde = parse_fde(entry, here, cies.get(&cie)?)?;
+                let place = u32::try_from(rows.len()).ok()?;
+                rows.push((fde.begin, fde.begin.checked_add(fde.range)?, place));
+            }
+            at += end;
+        }
+        if cies.len() > 1 && !back {
+            return None;
+        }
+        rows.sort_unstable();
+        rows.windows(2)
+            .all(|pair| pair[0].1 <= pair[1].0)
+            .then_some(Self { rows })
+    }
+
+    /// The FDEs that start at `address` or cover it.
+    fn at(&self, address: u64) -> impl Iterator<Item = &(u64, u64, u32)> {
+        let after = self.rows.partition_point(|row| row.0 <= address);
+        self.rows[..after]
+            .iter()
+            .rev()
+            .take_while(move |row| row.0 == address || row.1 > address)
+    }
+
+    /// Whether the code at `from` and that at `target` are proven not to be
+    /// parts of one function, where the first jumps to the second. None of
+    /// the FDEs at the target is that of the jump or the one after it, which
+    /// may be its function's cold part. The one before may be the function
+    /// whose cold part jumps; it is not where its code never enters the
+    /// part: `may_enter(first, second)` says whether the code of one range
+    /// may go to the other. A target without an FDE is no part either: gcc
+    /// gives both parts of a function one, or neither.
+    pub(crate) fn apart(
+        &self,
+        from: u64,
+        target: u64,
+        mut may_enter: impl FnMut((u64, u64), (u64, u64)) -> bool,
+    ) -> bool {
+        let mut covered = false;
+        for own in self.at(from) {
+            covered = true;
+            for other in self.at(target) {
+                if other.2 == own.2
+                    || other.2 == own.2 + 1
+                    || other.2 + 1 == own.2 && may_enter((other.0, other.1), (own.0, own.1))
+                {
+                    return false;
+                }
+            }
+        }
+        covered
+    }
+}
+
 /// The parts of an FDE this module reads.
 struct Fde {
     begin: u64,
@@ -1197,5 +1307,81 @@ mod tests {
         assert_eq!(found.args_size_at(0xa000, 2), Some(32));
         // No row covers it.
         assert_eq!(found.args_size_at(0x9000, 5), None);
+    }
+
+    /// An `.eh_frame` at `at` with an entry for each of `entries`: a CIE
+    /// (none), or the FDE of a range under the CIE at an index. Closed by the
+    /// terminator.
+    fn table(at: u64, entries: &[Option<(usize, u64, u32)>]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut starts = Vec::new();
+        for entry in entries {
+            let here = at + bytes.len() as u64;
+            starts.push(here);
+            bytes.extend(match *entry {
+                None => cie(),
+                Some((under, begin, range)) => fde(here, starts[under], begin, range, &[]),
+            });
+        }
+        bytes.extend([0; 4]);
+        bytes
+    }
+
+    #[test]
+    fn only_the_next_entry_can_be_the_cold_part_of_a_function() {
+        // f, its part (whose first rules may be a function's), then g; an
+        // empty function at the part's start, h's code, and code with no
+        // entry at 0x9000.
+        let (f, part, g, h) = (0x5000, 0x1000, 0x5100, 0x5200);
+        let bytes = table(
+            0x2000,
+            &[
+                None,
+                Some((0, h, 0x20)),
+                Some((0, part, 0)),
+                Some((0, f, 0x40)),
+                Some((0, part, 0x10)),
+                Some((0, g, 0x40)),
+            ],
+        );
+        let order = UnwindOrder::read(&bytes, 0x2000).expect("order");
+        let enters = |_, _| true;
+        let never = |_, _| false;
+        // Forward the part may be entered whatever its function's code is;
+        // back into the function only where that code enters the part.
+        assert!(!order.apart(f + 0x3b, part, never));
+        assert!(!order.apart(part + 8, f, enters));
+        assert!(order.apart(part + 8, f, |first, second| {
+            assert_eq!((first, second), ((f, f + 0x40), (part, part + 0x10)));
+            false
+        }));
+        assert!(!order.apart(f, f + 0x10, never));
+        // Past another entry, or to code without one.
+        assert!(order.apart(f + 0x3b, g, enters));
+        assert!(order.apart(g + 4, f, enters));
+        assert!(order.apart(g + 4, 0x9000, enters));
+        // A jump from code without an entry says nothing.
+        assert!(!order.apart(0x9000, g, never));
+        // h is next to the empty function at the part's start.
+        assert!(!order.apart(h, part, never));
+    }
+
+    #[test]
+    fn an_unwind_table_not_in_the_compilers_order_proves_nothing() {
+        let read = |entries: &[_]| UnwindOrder::read(&table(0x2000, entries), 0x2000);
+        let row = |cie: usize, at: u64| Some((cie, 0x5000 + at * 0x100, 0x40));
+        // GNU ld points an entry back to an equal CIE of an earlier object.
+        assert!(read(&[None, row(0, 0), None, row(2, 1), row(0, 2)]).is_some());
+        // Each CIE's entries together (gold, lld), or the CIEs first (mold).
+        assert!(read(&[None, row(0, 0), row(0, 2), None, row(3, 1)]).is_none());
+        assert!(read(&[None, None, row(0, 0), row(1, 1), row(0, 2)]).is_none());
+        // Two entries for the same code.
+        assert!(read(&[None, row(0, 0), row(0, 0)]).is_none());
+        // Entries behind the terminator, or cut off.
+        let mut bytes = table(0x2000, &[None, row(0, 0)]);
+        assert!(UnwindOrder::read(&bytes, 0x2000).is_some());
+        assert!(UnwindOrder::read(&bytes[..bytes.len() - 6], 0x2000).is_none());
+        bytes.extend(fde(0x2000 + bytes.len() as u64, 0x2000, 0x6000, 0x40, &[]));
+        assert!(UnwindOrder::read(&bytes, 0x2000).is_none());
     }
 }
