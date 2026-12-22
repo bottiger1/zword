@@ -903,10 +903,11 @@ fn a_typed_call_shows_the_same_arguments_whatever_was_decompiled_before() {
 /// from the function itself or from one it jumps to.
 #[test]
 fn an_extra_argument_goes_only_where_no_unread_code_can_take_it() {
+    type Row = (&'static str, [(u64, u64); 2], bool);
     // Address of the function and its caller in the ELF and the PE, and
     // whether something may take `b * 3`. What follows a trap is not read,
     // so it stays there too.
-    let rows: [(&str, [(u64, u64); 2], bool); 15] = [
+    let rows: [Row; 15] = [
         ("returns", [(0x1050, 0x1230), (0x1110, 0x1360)], false),
         ("switches", [(0x1060, 0x1250), (0x1140, 0x13a0)], false),
         ("traps", [(0x1100, 0x1270), (0x11d0, 0x13c0)], true),
