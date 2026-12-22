@@ -51,6 +51,15 @@
 //!   with the field's width from the definition the text prints above the
 //!   function (`uint32_t field_10;`): known types come before inferred
 //!   ones.
+//!
+//! What is shown has the value the stored text computes, by C's own
+//! conversions of the types it then has ([`Context::exact`]): a member of
+//! another signedness is converted to the stored type wherever more than its
+//! low bits matter, a `char *` whose address the text computes with unsigned
+//! is converted where the difference of two pointers, which is signed, would
+//! be ordered, shifted or divided, and a `_Bool` stored to with a byte that
+//! is not known to be 0 or 1 is written, and then read, through its address
+//! ([`Context::settle_bools`]).
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -65,6 +74,7 @@ use super::{
     flow,
     layout::{self, PathStep},
     model::{Abi, DefKind, Encoding, Signature, Ty, TypeDef},
+    operand,
     store::{self, Resolvers},
 };
 use crate::{
@@ -338,6 +348,8 @@ struct Context<'a> {
     /// The variables whose one value is the result of a direct call, by
     /// the callee.
     result_vars: HashMap<String, u64>,
+    /// The `_Bool`s shown on the line at hand, in the order found.
+    bools: std::cell::RefCell<Vec<BoolAccess>>,
     /// The callees whose prototype's enum result named a constant.
     result_enums: std::cell::RefCell<BTreeSet<u64>>,
 }
@@ -653,6 +665,7 @@ pub(crate) fn apply(
         stored_params: HashMap::new(),
         extra_arguments_dropped: false,
         result_vars: HashMap::new(),
+        bools: std::cell::RefCell::new(Vec::new()),
         result_enums: std::cell::RefCell::new(BTreeSet::new()),
         float_result: None,
         bool_result: false,
@@ -855,6 +868,7 @@ pub(crate) fn apply(
         }
     }
     let mut edits = Vec::with_capacity(lines.len());
+    let mut bools = Vec::with_capacity(lines.len());
     let mut header_done = false;
     // Only the return type of the stored header replaced.
     let mut return_shown = false;
@@ -894,7 +908,9 @@ pub(crate) fn apply(
             context.bool_return(&line.text, &mut line_edits);
         }
         edits.push(line_edits);
+        bools.push(context.bools.take());
     }
+    context.settle_bools(lines, function, &bools, &mut edits);
     // Constants compared with, switched on or returned as a value of an
     // enum the function states: the enumerator of exactly that value.
     let returned = signature
@@ -3694,7 +3710,13 @@ impl Context<'_> {
         }
         let step = declared.map_or(Some(1), |declared| declared.step());
         // The same element: the text steps as the type does.
-        if matches!(self.strip(&to), Ty::Base { .. }) && step.is_some() && self.size_of(&to) == step
+        if matches!(self.strip(&to), Ty::Base { .. })
+            && step.is_some()
+            && self.size_of(&to) == step
+            && (matches!(
+                declared,
+                Some(fields::Declared::Pointer { .. } | fields::Declared::Struct(_))
+            ) || self.byte_pointer_stands(text, start, end))
         {
             return None;
         }
@@ -3785,11 +3807,9 @@ impl Context<'_> {
         if !self.bool_result {
             return;
         }
-        let indent = text.len() - text.trim_start().len();
-        if !text[indent..].starts_with("return ") {
+        let Some(mut at) = returned(text) else {
             return;
-        }
-        let mut at = indent + "return ".len();
+        };
         if text[at..].starts_with("/*?*/ ") {
             at += "/*?*/ ".len();
         }
@@ -3838,11 +3858,9 @@ impl Context<'_> {
         } else {
             ("__double_bits(", "__double_from_bits(")
         };
-        let indent = text.len() - text.trim_start().len();
-        if !text[indent..].starts_with("return ") {
+        let Some(mut at) = returned(text) else {
             return;
-        }
-        let mut at = indent + "return ".len();
+        };
         if text[at..].starts_with("/*?*/ ") {
             at += "/*?*/ ".len();
         }
@@ -4233,6 +4251,8 @@ impl Context<'_> {
             Same,
             Convert,
             ConvertComputed,
+            /// Converted wherever it stands.
+            ConvertValue,
             Through,
         }
         let fit = match (read, self.strip(ty)) {
@@ -4279,7 +4299,11 @@ impl Context<'_> {
                 if signed {
                     Fit::Convert
                 } else if self.step_of(&to) == Some(1) {
-                    Fit::Same
+                    if self.byte_pointer_stands(text, start, end) {
+                        Fit::Same
+                    } else {
+                        Fit::ConvertValue
+                    }
                 } else {
                     Fit::ConvertComputed
                 }
@@ -4307,6 +4331,25 @@ impl Context<'_> {
         if declarator(text, start, end) {
             return Some(member);
         }
+        let standing = standing(text, start, end);
+        if matches!(read, Read::Integer { .. })
+            && matches!(
+                self.strip(ty),
+                Ty::Base {
+                    encoding: Encoding::Bool,
+                    ..
+                }
+            )
+        {
+            self.bools.borrow_mut().push(BoolAccess {
+                start,
+                end,
+                through: through(),
+                member: member.clone(),
+                memory: !self.typed_params.contains(&&text[start..end]),
+                standing,
+            });
+        }
         // An integer cast no wider than the read already gives the bits
         // whatever the member's signedness.
         if matches!(fit, Fit::Convert)
@@ -4333,16 +4376,18 @@ impl Context<'_> {
         {
             return Some(member);
         }
-        let standing = standing(text, start, end);
         Some(match (fit, standing) {
             (Fit::Same, _) => member,
             (Fit::Through, _) => through(),
-            (Fit::Convert | Fit::ConvertComputed, Standing::Computed(PointerUse::Updated)) => {
-                through()
-            }
-            (Fit::Convert | Fit::ConvertComputed, Standing::Computed(PointerUse::Indexed)) => {
-                converted(true)
-            }
+            (
+                Fit::Convert | Fit::ConvertComputed | Fit::ConvertValue,
+                Standing::Computed(PointerUse::Updated),
+            ) => through(),
+            (
+                Fit::Convert | Fit::ConvertComputed | Fit::ConvertValue,
+                Standing::Computed(PointerUse::Indexed),
+            ) => converted(true),
+            (Fit::ConvertValue, _) => converted(false),
             (Fit::Convert | Fit::ConvertComputed, Standing::Computed(PointerUse::Value)) => {
                 converted(false)
             }
@@ -4352,12 +4397,57 @@ impl Context<'_> {
         })
     }
 
+    /// Whether a pointer that steps by one byte may stand at `start..end` of
+    /// `text`, where the stored text computes with its address as an unsigned
+    /// integer ([`operand::pointer_stands`]).
+    fn byte_pointer_stands(&self, text: &str, start: usize, end: usize) -> bool {
+        // An update in place: only a step takes a pointer.
+        if pointer_use(text, start, end) == Some(PointerUse::Updated) {
+            let after = &text[end..];
+            return text[..start].ends_with(['+', '-'])
+                || ["++", "--", " += ", " -= "]
+                    .iter()
+                    .any(|update| after.starts_with(update));
+        }
+        let shown_as_integer = |term: &str| {
+            if operand::number(term).is_some() {
+                return true;
+            }
+            if let Some((spelling, _)) =
+                term.strip_prefix('(').and_then(|rest| rest.split_once(')'))
+            {
+                return operand::integer(spelling).is_some();
+            }
+            if !is_identifier(term) {
+                return false;
+            }
+            match self.typed_params.iter().find(|param| **param == term) {
+                Some(param) => self
+                    .vars
+                    .get(*param)
+                    .is_some_and(|var| matches!(self.strip(&var.ty), Ty::Base { .. })),
+                // `v1` is declared by the text and keeps its declaration.
+                None => term.starts_with('v') && self.integer_vars.contains(term),
+            }
+        };
+        operand::code(text).is_some_and(|code| {
+            operand::pointer_stands(
+                &code,
+                start,
+                end,
+                u64::from(self.abi.pointer_size),
+                &shown_as_integer,
+            )
+        })
+    }
+
     /// Whether `start..end` of `text` is an operand of a statement
     /// `place = expression;` whose place is at most `bytes` wide and whose
     /// expression uses only operators whose result's low bits do not
     /// depend on the signedness of their operands (`+ - * & | ^ <<`, and
     /// integer conversions): no comparison, division, right shift, float
-    /// conversion or call.
+    /// conversion or call. A value that goes into an address, an index or a
+    /// shift count on the way is used whole ([`operand::used_whole`]).
     fn truncated(&self, text: &str, start: usize, end: usize, bytes: u64) -> bool {
         let indent = text.len() - text.trim_start().len();
         let (at, from) = if let Some(value) = text.trim_start().strip_prefix("return ") {
@@ -4375,21 +4465,13 @@ impl Context<'_> {
         if start < from || end > from + rest.len() {
             return false;
         }
+        // An address, an index or a shift count takes the whole value.
+        if operand::code(text).is_none_or(|code| operand::used_whole(&code, start, end, bytes)) {
+            return false;
+        }
         // Without the printer's notes (`/* 0x4010 */`).
-        let uncommented = |part: &str| {
-            let mut out = String::with_capacity(part.len());
-            let mut rest = part;
-            while let Some(open) = rest.find("/*") {
-                out.push_str(&rest[..open]);
-                match rest[open..].find("*/") {
-                    Some(close) => rest = &rest[open + close + 2..],
-                    None => return None,
-                }
-            }
-            out.push_str(rest);
-            Some(out)
-        };
-        let (Some(place), Some(rest)) = (uncommented(&text[..at]), uncommented(rest)) else {
+        let (Some(place), Some(rest)) = (without_comments(&text[..at]), without_comments(rest))
+        else {
             return false;
         };
         let place = place.trim();
@@ -4401,7 +4483,7 @@ impl Context<'_> {
             .and_then(|inner| inner.split_once("*)"))
             .map(|(spelling, _)| spelling)
         {
-            cast_size(spelling)
+            operand::integer(spelling)
         } else if place == text[start..end].trim() {
             Some(bytes)
         } else {
@@ -4417,6 +4499,8 @@ impl Context<'_> {
         // conversion or an operator that reads high bits does not.
         let operators = rest.replace("->", "").replace("<<", "");
         !operators.contains(['<', '>', '/', '%', '?', '!', '=', ','])
+            && !operators.contains("&&")
+            && !operators.contains("||")
             && !rest
                 .match_indices('.')
                 .any(|(dot, _)| rest[..dot].ends_with(|last: char| last.is_ascii_digit()))
@@ -4745,7 +4829,357 @@ impl Context<'_> {
     }
 }
 
+/// A `_Bool` the layer shows on a line.
+#[derive(Debug, Clone)]
+struct BoolAccess {
+    /// Its place in the stored line.
+    start: usize,
+    end: usize,
+    member: String,
+    /// The byte itself: `*(uint8_t*)&s->flag`.
+    through: String,
+    /// In memory, not a parameter's register.
+    memory: bool,
+    standing: Standing,
+}
+
+impl BoolAccess {
+    fn written(&self) -> bool {
+        matches!(
+            self.standing,
+            Standing::Stored | Standing::Computed(PointerUse::Updated)
+        )
+    }
+
+    /// What tells it from other `_Bool`s: the member's own name, whatever
+    /// object holds it, or a global's or local's. `None` for one reached
+    /// through a pointer to `_Bool`, which may be any.
+    fn place(&self) -> Option<&str> {
+        let last = self
+            .member
+            .rsplit_once("->")
+            .map_or(self.member.as_str(), |(_, last)| last);
+        let last = last.rsplit_once('.').map_or(last, |(_, last)| last);
+        let plain = last.split_once('[').map_or(last, |(name, _)| name);
+        let named = plain.len() == last.len() || last.len() < self.member.len();
+        (named && is_identifier(plain)).then_some(plain)
+    }
+
+    fn may_be(&self, raw: &[Option<String>]) -> bool {
+        self.memory
+            && raw.iter().any(|written| match (written, self.place()) {
+                (Some(written), Some(place)) => written == place,
+                _ => true,
+            })
+    }
+}
+
+/// A line of the function: its text as code ([`operand::code`]) and the
+/// `_Bool`s on it.
+struct BoolLine<'l> {
+    code: Option<String>,
+    accesses: &'l [BoolAccess],
+}
+
+/// The values the text computes (`v1`) that are 0 or 1 in every assignment
+/// on `lines`, given that the `_Bool`s in memory `raw` does not name are.
+fn bit_values(
+    lines: &[BoolLine<'_>],
+    raw: &[Option<String>],
+    calls: &HashSet<String>,
+) -> HashSet<String> {
+    let mut writes: HashMap<&str, Vec<(usize, usize, usize)>> = HashMap::new();
+    let mut other: HashSet<&str> = HashSet::new();
+    for (index, line) in lines.iter().enumerate() {
+        let Some(code) = line.code.as_deref() else {
+            // A line that cannot be read may assign any.
+            return HashSet::new();
+        };
+        let all = operand::operators(code, 0, code.len());
+        for (at, _) in code.match_indices('v') {
+            let end = code[at..]
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .map_or(code.len(), |end| at + end);
+            let name = &code[at..end];
+            if code[..at].ends_with(|last: char| last.is_ascii_alphanumeric() || last == '_')
+                || name.len() < 2
+                || !name[1..].bytes().all(|byte| byte.is_ascii_digit())
+            {
+                continue;
+            }
+            let after = &code[end..];
+            let updated = after
+                .strip_prefix(' ')
+                .and_then(|rest| rest.split_once(' '))
+                .is_some_and(|(operator, _)| {
+                    operator.ends_with('=') && !matches!(operator, "==" | "!=" | "<=" | ">=")
+                });
+            if let Some(assign) = all
+                .iter()
+                .position(|operator| operator.at == end + 1 && operator.text == "=")
+            {
+                let to = all[assign + 1..]
+                    .iter()
+                    .find(|operator| operator.text == ",")
+                    .map(|operator| operator.at)
+                    .or_else(|| code[end..].find(';').map(|semi| end + semi));
+                match to {
+                    Some(to) if !code[..at].ends_with('*') => {
+                        writes
+                            .entry(name)
+                            .or_default()
+                            .push((index, all[assign].end(), to));
+                    }
+                    _ => {
+                        other.insert(name);
+                    }
+                }
+            } else if updated
+                || after.starts_with("++")
+                || after.starts_with("--")
+                || code[..at].ends_with("++")
+                || code[..at].ends_with("--")
+                || code[..at].ends_with('&')
+            {
+                other.insert(name);
+            }
+        }
+    }
+    let mut bits: HashSet<String> = writes
+        .keys()
+        .filter(|name| !other.contains(*name))
+        .map(|name| (*name).to_owned())
+        .collect();
+    // Assumed of all and withdrawn until it holds of every assignment, so
+    // values that only copy each other around a loop count.
+    loop {
+        let failed: Vec<String> = bits
+            .iter()
+            .filter(|name| {
+                !writes[name.as_str()]
+                    .iter()
+                    .all(|&(index, from, to)| lines[index].bit(from, to, raw, &bits, calls))
+            })
+            .cloned()
+            .collect();
+        if failed.is_empty() {
+            return bits;
+        }
+        for name in failed {
+            bits.remove(&name);
+        }
+    }
+}
+
+impl BoolLine<'_> {
+    /// Whether the expression at `from..to` is 0 or 1.
+    fn bit(
+        &self,
+        from: usize,
+        to: usize,
+        raw: &[Option<String>],
+        bits: &HashSet<String>,
+        calls: &HashSet<String>,
+    ) -> bool {
+        self.code.as_deref().is_some_and(|code| {
+            operand::zero_or_one(
+                code,
+                from,
+                to,
+                &operand::Known {
+                    place: &|start, end| {
+                        self.accesses.iter().any(|access| {
+                            (access.start, access.end) == (start, end) && !access.may_be(raw)
+                        })
+                    },
+                    value: &|name| bits.contains(name) || calls.contains(name),
+                },
+                0,
+            )
+        })
+    }
+
+    /// Whether the write to `access` leaves 0 or 1 in it and C's conversion
+    /// to `_Bool` stores the same.
+    fn writes_bit(
+        &self,
+        access: &BoolAccess,
+        raw: &[Option<String>],
+        bits: &HashSet<String>,
+        calls: &HashSet<String>,
+    ) -> bool {
+        let Some(code) = self.code.as_deref() else {
+            return false;
+        };
+        let all = operand::operators(code, 0, code.len());
+        let Some(assign) = all
+            .iter()
+            .find(|operator| operator.at >= access.end)
+            .filter(|operator| code[access.end..operator.at].trim().is_empty())
+        else {
+            return false;
+        };
+        let Some(to) = code[assign.end()..]
+            .find(';')
+            .map(|semi| assign.end() + semi)
+        else {
+            return false;
+        };
+        let value = || self.bit(assign.end(), to, raw, bits, calls);
+        match assign.text {
+            "=" => value(),
+            "&=" => !access.may_be(raw),
+            "|=" | "^=" => !access.may_be(raw) && value(),
+            _ => false,
+        }
+    }
+}
+
 impl Context<'_> {
+    /// Show the byte of a `_Bool` where the stored text writes one that is
+    /// not known to be 0 or 1: C converts what is assigned to a `_Bool`
+    /// with `!= 0`, the code stores the byte. Such a `_Bool` is then read as
+    /// its byte in the function too: a compiler takes a `_Bool` it reads to
+    /// be 0 or 1. `bools` are those [`Self::line`] found on each of `lines`.
+    fn settle_bools(
+        &mut self,
+        lines: &[SourceLine],
+        function: &[SourceLine],
+        bools: &[Vec<BoolAccess>],
+        edits: &mut [Vec<LineEdit>],
+    ) {
+        if bools.iter().flatten().all(|access| !access.memory) {
+            return;
+        }
+        // A page of the function: the rest of it writes them too.
+        let rest = if function.len() > lines.len() {
+            self.bools_of(function)
+        } else {
+            Vec::new()
+        };
+        let (texts, accesses) = if rest.is_empty() {
+            (lines, bools)
+        } else {
+            (function, rest.as_slice())
+        };
+        let read = |texts: &[SourceLine]| -> Vec<Option<String>> {
+            texts.iter().map(|line| operand::code(&line.text)).collect()
+        };
+        let all: Vec<BoolLine<'_>> = read(texts)
+            .into_iter()
+            .zip(accesses)
+            .map(|(code, accesses)| BoolLine { code, accesses })
+            .collect();
+        if !all
+            .iter()
+            .any(|line| line.accesses.iter().any(BoolAccess::written))
+        {
+            return;
+        }
+        let calls = self.bool_calls(texts);
+        let mut raw: Vec<Option<String>> = Vec::new();
+        let bits = loop {
+            // Without the whole function another assignment may be unseen.
+            let bits = if function.is_empty() {
+                HashSet::new()
+            } else {
+                bit_values(&all, &raw, &calls)
+            };
+            let before = raw.len();
+            for line in &all {
+                for access in line.accesses {
+                    let place = access.place().map(str::to_owned);
+                    if access.memory
+                        && access.written()
+                        && !raw.contains(&place)
+                        && !line.writes_bit(access, &raw, &bits, &calls)
+                    {
+                        raw.push(place);
+                    }
+                }
+            }
+            if raw.len() == before {
+                break bits;
+            }
+        };
+        if raw.is_empty() {
+            return;
+        }
+        for ((line, accesses), edits) in read(lines).into_iter().zip(bools).zip(edits) {
+            let line = BoolLine {
+                code: line,
+                accesses,
+            };
+            for access in accesses {
+                let raw = if access.written() {
+                    access.memory && !line.writes_bit(access, &raw, &bits, &calls)
+                } else {
+                    access.may_be(&raw)
+                };
+                if raw
+                    && let Some(edit) = edits
+                        .iter_mut()
+                        .find(|edit| (edit.start, edit.end) == (access.start, access.end))
+                {
+                    edit.text.clone_from(&access.through);
+                }
+            }
+        }
+    }
+
+    /// The `_Bool`s on each line of `function`, leaving what the page says
+    /// of itself as it was.
+    fn bools_of(&mut self, function: &[SourceLine]) -> Vec<Vec<BoolAccess>> {
+        let used_types = self.used_types.clone();
+        let member_lookups_cut = self.member_lookups_cut;
+        let caller_left_floats = self.caller_left_floats.clone();
+        let extension_assumed = self.extension_assumed.get();
+        let extra_arguments_dropped = self.extra_arguments_dropped;
+        let unseen_folds = self.unseen_folds.borrow().clone();
+        let result_enums = self.result_enums.borrow().clone();
+        let found = function
+            .iter()
+            .map(|line| {
+                self.line(line, &mut Vec::new());
+                self.bools.take()
+            })
+            .collect();
+        self.used_types = used_types;
+        self.member_lookups_cut = member_lookups_cut;
+        self.caller_left_floats = caller_left_floats;
+        self.extension_assumed.set(extension_assumed);
+        self.extra_arguments_dropped = extra_arguments_dropped;
+        self.unseen_folds.replace(unseen_folds);
+        self.result_enums.replace(result_enums);
+        found
+    }
+
+    /// The names `lines` call functions by whose prototype returns a
+    /// `_Bool`: the convention has them leave 0 or 1 in the byte.
+    fn bool_calls(&self, lines: &[SourceLine]) -> HashSet<String> {
+        let mut calls = HashSet::new();
+        for line in lines {
+            for token in &line.tokens {
+                if let (
+                    TokenKind::Function | TokenKind::Import,
+                    Some(EntityRef::Address { address }),
+                ) = (token.kind, token.entity)
+                    && let Some(name) = line
+                        .text
+                        .get(token.start as usize..token.start as usize + usize::from(token.len))
+                    && flow::Stated::signature(
+                        self,
+                        self.bound_callees.get(&address).copied().unwrap_or(address),
+                    )
+                    .is_some_and(|signature| self.bool_result(&signature))
+                {
+                    calls.insert(name.to_owned());
+                }
+            }
+        }
+        calls
+    }
+
     /// The type with typedefs and qualifiers followed everywhere a
     /// pointer or an array reaches: two spellings of one type compare
     /// equal.
@@ -5144,6 +5578,21 @@ fn masked(expression: &str, limit: u64) -> bool {
     })
 }
 
+/// Where the returned expression starts in a line that is a `return`
+/// statement, alone or under a condition (`if (v1 > 3) return v2;`).
+fn returned(text: &str) -> Option<usize> {
+    let mut at = text.len() - text.trim_start().len();
+    if text[at..].starts_with("if (") {
+        let code = operand::code(text)?;
+        let open = at + "if (".len();
+        let (_, close) = operand::enclosing(&code, open, open).ok()??;
+        at = close + 1 + text[close + 1..].strip_prefix(' ').map(|_| 1)?;
+    }
+    text[at..]
+        .starts_with("return ")
+        .then_some(at + "return ".len())
+}
+
 /// The expression of `text` when it is a statement `return expression;`
 /// (with `true`) or `place = expression;` (with `false`), without the
 /// printer's notes.
@@ -5157,7 +5606,7 @@ fn statement(text: &str) -> Option<(bool, String)> {
     Some((false, value.trim().to_owned()))
 }
 
-fn cast_size(name: &str) -> Option<u64> {
+pub(super) fn cast_size(name: &str) -> Option<u64> {
     Some(match name {
         "int8_t" | "uint8_t" | "char" | "bool" => 1,
         "int16_t" | "uint16_t" => 2,
@@ -5831,7 +6280,11 @@ mod tests {
     }
 
     fn shown(set: &AnnotationSet, text: &str) -> String {
-        let lines = [line(text)];
+        shown_lines(set, &[text]).remove(0)
+    }
+
+    fn shown_lines(set: &AnnotationSet, texts: &[&str]) -> Vec<String> {
+        let lines: Vec<SourceLine> = texts.iter().map(|text| line(text)).collect();
         let applied = apply(
             set,
             &"a".repeat(64),
@@ -5844,15 +6297,238 @@ mod tests {
             None,
         )
         .unwrap();
-        let mut out = String::new();
-        let mut last = 0;
-        for edit in &applied.edits[0] {
-            out.push_str(&text[last..edit.start]);
-            out.push_str(&edit.text);
-            last = edit.end;
+        let replaced = |(text, edits): (&&str, &Vec<LineEdit>)| {
+            let mut out = String::new();
+            let mut last = 0;
+            for edit in edits {
+                out.push_str(&text[last..edit.start]);
+                out.push_str(&edit.text);
+                last = edit.end;
+            }
+            out.push_str(&text[last..]);
+            out
+        };
+        texts.iter().zip(&applied.edits).map(replaced).collect()
+    }
+
+    /// `prototype` at 0x1000 with a parser's cursor: `cur` 0x0, `end` 0x8,
+    /// `sc` 0x10, `flag` 0x11, `more` 0x12, `sh` 0x14, `idx` 0x18.
+    fn scan_set(prototype: &str) -> AnnotationSet {
+        let abi = Abi::SYSV_X86_64;
+        let parsed = c::parse(
+            "struct scan { char *cur; char *end; signed char sc; _Bool flag; _Bool more; \
+             short sh; int idx; };",
+            &abi,
+            &c::NoTypes,
+            ParseOptions::default(),
+        )
+        .unwrap();
+        let mut set = AnnotationSet::default();
+        for def in &parsed.types {
+            let value = store::def_to_json(def, store::DECLARED, &abi, &c::NoTypes, None);
+            set.insert_for_tests(store::def_kind_name(def.kind), &def.name, entry(value));
         }
-        out.push_str(&text[last..]);
-        out
+        let (name, sig) =
+            c::parse_prototype(prototype, &abi, &store::SetResolver::new(&set)).unwrap();
+        set.insert_for_tests(
+            store::SIGNATURE,
+            "0x1000",
+            entry(store::signature_to_json(Some(&name), &sig, store::DECLARED)),
+        );
+        set.insert_for_tests(
+            store::CONFIG,
+            store::CONFIG_KEY,
+            entry(store::config_value(&abi, Platform::Posix, "elf", "x86_64")),
+        );
+        set
+    }
+
+    /// An address takes all 64 bits of its index, so a signed member read
+    /// as unsigned keeps its conversion there, however narrow the place the
+    /// loaded value goes to: -1 indexes 255 in the machine code, and -1 in C
+    /// without it. Outside the address, or under a conversion that keeps the
+    /// low bits only, the sign does not matter and nothing is added.
+    #[test]
+    fn a_signed_member_keeps_its_conversion_in_an_address() {
+        let set = scan_set("long f(struct scan *s)");
+        let cases = [
+            (
+                "    v1 = (uint8_t)*(uint8_t*)(v2 + *(uint8_t*)(rdi + 0x10));",
+                "    v1 = (uint8_t)*(uint8_t*)(v2 + (uint8_t)s->sc);",
+            ),
+            (
+                "    *(uint8_t*)v3 = *(uint8_t*)(v2 + *(uint8_t*)(rdi + 0x10));",
+                "    *(uint8_t*)v3 = *(uint8_t*)(v2 + (uint8_t)s->sc);",
+            ),
+            (
+                "    *(uint8_t*)v3 = v2[*(uint16_t*)(rdi + 0x14)];",
+                "    *(uint8_t*)v3 = v2[(uint16_t)s->sh];",
+            ),
+            (
+                "    *(uint8_t*)v3 = v2 << *(uint8_t*)(rdi + 0x10);",
+                "    *(uint8_t*)v3 = v2 << (uint8_t)s->sc;",
+            ),
+            (
+                "    *(uint8_t*)v3 = *(uint8_t*)(rdi + 0x10) + 3;",
+                "    *(uint8_t*)v3 = s->sc + 3;",
+            ),
+            (
+                "    *(uint8_t*)v3 = *(uint8_t*)(v2 + (uint8_t)(*(uint8_t*)(rdi + 0x10) ^ 0x55));",
+                "    *(uint8_t*)v3 = *(uint8_t*)(v2 + (uint8_t)(s->sc ^ 0x55));",
+            ),
+        ];
+        for (stored, expected) in cases {
+            assert_eq!(shown(&set, stored), expected, "{stored}");
+        }
+    }
+
+    /// `char * - char *` is a signed `ptrdiff_t` in C and the stored text
+    /// computes the difference as `uint64_t`: they differ where the sign is
+    /// used (order, division, right shift, conversion to a wider or a
+    /// floating-point type). An integer cast, a store, or an equality takes
+    /// the same bits, and pointers compared with each other are unsigned
+    /// already.
+    #[test]
+    fn a_difference_of_byte_pointers_stays_unsigned() {
+        let set = scan_set("long f(struct scan *s)");
+        let end = "*(uint64_t*)(rdi + 0x8)";
+        let cur = "*(uint64_t*)rdi";
+        let unsigned = "(uint64_t)s->end - (uint64_t)s->cur";
+        for (before, after) in [
+            ("    if (", " > 15) {"),
+            ("    if (15 < ", ") {"),
+            ("    v1 = (", ") / 24;"),
+            ("    v1 = (", ") % 24;"),
+            ("    v1 = (", ") >> 4;"),
+            ("    v1 = (double)(", ");"),
+            ("    if (", " - 2 >= 8) {"),
+        ] {
+            assert_eq!(
+                shown(&set, &format!("{before}{end} - {cur}{after}")),
+                format!("{before}{unsigned}{after}")
+            );
+        }
+        for (before, after) in [
+            ("    v1 = ", ";"),
+            ("    if ((int64_t)(", ") > 15) {"),
+            ("    v1 = (uint64_t)(", ") >> 4;"),
+        ] {
+            assert_eq!(
+                shown(&set, &format!("{before}{end} - {cur}{after}")),
+                format!("{before}s->end - s->cur{after}")
+            );
+        }
+        assert_eq!(
+            shown(&set, &format!("    if ({cur} < {end}) {{")),
+            "    if (s->cur < s->end) {"
+        );
+        assert_eq!(
+            shown(&set, &format!("    if ({cur} + 16 <= {end}) {{")),
+            "    if (s->cur + 16 <= s->end) {"
+        );
+        // Moved by an integer and read through, whatever the width.
+        assert_eq!(
+            shown(
+                &set,
+                &format!("    *(uint128_t*)({cur} + 0x10) = *(uint128_t*)({end} + 1);")
+            ),
+            "    *(uint128_t*)(s->cur + 0x10) = *(uint128_t*)(s->end + 1);"
+        );
+        // C has no `&` on a pointer.
+        assert_eq!(
+            shown(&set, &format!("    if (({cur} & 7) == 0) {{")),
+            "    if (((uint64_t)s->cur & 7) == 0) {"
+        );
+    }
+
+    /// A store to a `_Bool` converts to 0 or 1 in C and the machine code
+    /// writes the byte. Only a value that is 0 or 1 is assigned to the
+    /// member; any other is written through its address, and the member is
+    /// then read as a byte, since the compiler takes a `_Bool` for 0 or 1.
+    #[test]
+    fn a_byte_stored_to_a_bool_keeps_its_value() {
+        let set = scan_set("long f(struct scan *s)");
+        for truth in ["1", "0", "v2 > 5", "v2 == v3 | v4 != 0", "v2 & 1"] {
+            assert_eq!(
+                shown(&set, &format!("    *(uint8_t*)(rdi + 0x11) = {truth};")),
+                format!("    s->flag = {truth};")
+            );
+        }
+        for byte in ["2", "v2", "v2 + 1", "v2 & 3", "v2 > 5 ? v3 : 0"] {
+            assert_eq!(
+                shown(&set, &format!("    *(uint8_t*)(rdi + 0x11) = {byte};")),
+                format!("    *(uint8_t*)&s->flag = {byte};")
+            );
+        }
+        // A value named first.
+        assert_eq!(
+            shown_lines(
+                &set,
+                &[
+                    "    uint8_t v2 = v1 > 5;",
+                    "    *(uint8_t*)(rdi + 0x11) = v2;"
+                ]
+            )[1],
+            "    s->flag = v2;"
+        );
+        assert_eq!(
+            shown_lines(
+                &set,
+                &[
+                    "    *(uint8_t*)(rdi + 0x11) = v2;",
+                    "    v3 = *(uint8_t*)(rdi + 0x11) + 1;",
+                    "    v4 = *(uint8_t*)(rdi + 0x12) + 1;",
+                ]
+            ),
+            [
+                "    *(uint8_t*)&s->flag = v2;",
+                "    v3 = *(uint8_t*)&s->flag + 1;",
+                "    v4 = s->more + 1;",
+            ]
+        );
+    }
+
+    /// A result returned under a condition is shown by its type as one
+    /// returned alone is.
+    #[test]
+    fn a_return_under_a_condition_has_the_result_type() {
+        typed_texts(
+            Abi::SYSV_X86_64,
+            &[
+                ("0x2000", "double wide(unsigned long n)"),
+                ("0x3000", "_Bool low(long k, unsigned long v)"),
+            ],
+            &[
+                (
+                    0x2000,
+                    &[
+                        "uint64_t sub_2000(uint64_t rdi) {",
+                        "    if ((int64_t)rdi >= 0) return /*double*/ __double_bits((double)(int64_t)rdi);",
+                        "    return /*double*/ __double_bits(1.0);",
+                        "}",
+                    ],
+                    &[
+                        "    if ((int64_t)n >= 0) return (double)(int64_t)n;",
+                        "    return 1.0;",
+                        "}",
+                    ],
+                ),
+                (
+                    0x3000,
+                    &[
+                        "uint64_t sub_3000(int64_t rdi, uint64_t rsi) {",
+                        "    if (rdi > 5) return rsi + 1;",
+                        "    return rsi + 2;",
+                        "}",
+                    ],
+                    &[
+                        "    if (k > 5) return (uint8_t)(v + 1);",
+                        "    return (uint8_t)(v + 2);",
+                        "}",
+                    ],
+                ),
+            ],
+        );
     }
 
     #[test]

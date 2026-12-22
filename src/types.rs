@@ -27,6 +27,7 @@ pub mod dwarf;
 pub mod flow;
 pub mod layout;
 pub mod model;
+mod operand;
 pub mod pdb;
 pub mod present;
 pub mod store;
