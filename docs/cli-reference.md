@@ -94,6 +94,7 @@ zword xref-build <binary-id> <sweep-id> [--include-data] [--store DIR]
 zword xref-to <binary-id> <index-id> 0xTARGET [--store DIR] [--offset N] [--limit N]
 zword xref-from <binary-id> 0xADDRESS <graph-artifact-id> [--store DIR] [--offset N] [--limit N]
 zword read-native-bytes <binary-id> 0xADDRESS [--store DIR] [--length N] [--allow-short]
+zword read-native-bytes <binary-id> 0xADDRESS --rows [--record SIZE|TYPE] [--count N] [--raw] [--store DIR]
 zword instructions-at <binary-id> 0xADDRESS [--store DIR] [--count N]
 zword catalog [--binary-id ID] [--store DIR] [--offset N] [--limit N]
 zword strings-build <binary-id> [--store DIR]
@@ -190,6 +191,8 @@ Each command prepares what it needs inside the call: a function index from disco
 - `import_thunk`: a stub or PLT entry that jumps through an import slot.
 - `import`: an import slot that the loader fills with the imported address. It is not code.
 - `data`: a symbol-table name for an address that no table or discovery marks as a function start, such as a variable, a constant or a pointer. It is not code.
+
+`read-native-bytes --rows` prints the table at an address as records. Each row lists the fields that are not zero by offset: a pointer as its text, symbol or function, a number by its value; relocated pointers have the value the loader gives them. `layout` is `certain` (a row count and the object's size give one record size), `likely` (the size is inferred from the repeat of pointers) or `uncertain`, which prints no rows and says why in `reason`. `--record` gives the record size, or the name of a type saved with `types-define`, whose field names are then used; `--count` gives the row count; `--raw` adds each row's bytes. `decompile` lists the tables a function names under `tables` (a call by the address of a declared function start does not build the function index, and says `tables_not_read` until `callers`, `xrefs` or `diff` has built it), and `diff --view pair` lists rows added, removed, changed and moved under `tables.compared`, matched by their text or symbol column. A row that cannot be shown equal is `unproven`.
 
 `function` and `import_thunk` rows are code (`decompilable: true`). `import` and `data` rows are not code. A `data` row adds `pointee`: what its stored bytes hold, read through Mach-O fixups (with the arm64e `pac` key and diversity), ELF relative relocations or import slots. `next` is written from the kinds on the page. `function-at` on an address in a gap that a data symbol holds adds `data_symbol`. The MCP tool `resolve_data` reads one data symbol in full. See [the agent quick start](quickstart-agents.md#3-one-question-one-call) for every `pointee` kind.
 
