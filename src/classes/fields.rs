@@ -2200,7 +2200,7 @@ impl Texts {
             Self::Shown(shown, pin) if *shown == entry => pin.as_ref()?,
             Self::Shown(..) => return None,
         };
-        pinned_lines(session, entry, artifact, graph)
+        pinned_lines(session, entry, artifact, graph).map(|(_, lines)| lines)
     }
 }
 
@@ -2219,8 +2219,8 @@ pub(crate) fn pinned_lines(
     entry: u64,
     artifact: &str,
     graph: &str,
-) -> Option<Vec<SourceLine>> {
-    let (_, _, lines) = crate::decomp_store::read_pseudocode_source_lines(
+) -> Option<(crate::decompile::DecompilationStatus, Vec<SourceLine>)> {
+    let (summary, _, lines) = crate::decomp_store::read_pseudocode_source_lines(
         session.root,
         session.binary_id,
         entry,
@@ -2228,7 +2228,7 @@ pub(crate) fn pinned_lines(
         Some(graph),
     )
     .ok()?;
-    Some(lines)
+    Some((summary.status, lines))
 }
 
 /// Whether the definition shown before a method holds every field of its

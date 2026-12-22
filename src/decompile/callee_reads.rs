@@ -172,6 +172,21 @@ pub const FLOAT_DOUBLE_SHIFT: u32 = 24;
 pub const FLOAT_SINGLE_SHIFT: u32 = 28;
 
 impl BodyReads {
+    /// The functions whose reads decide what this one reads.
+    fn handed_to(&self) -> Vec<u64> {
+        let more = |bits: u32| bits & !self.direct != 0;
+        let forwarded = self.forwarded.iter().filter(|to| more(to.1)).map(|to| to.0);
+        let moved = self.moved.iter().filter(|to| more(to.1)).map(|to| to.0);
+        let spilled = self.variadic_unless.iter().map(|to| to.0);
+        let pushed = self.stack_handed.iter().map(|to| to.0);
+        forwarded
+            .chain(moved)
+            .chain(spilled)
+            .chain(pushed)
+            .chain(self.stack_forwarded.iter().copied())
+            .collect()
+    }
+
     /// The registers the body reads, with each forwarded register counted
     /// when `reads` says its destination reads it.
     pub fn resolve(&self, reads: impl FnMut(u64) -> Option<u32>) -> u32 {
@@ -2400,6 +2415,81 @@ pub fn resolve_float_results(
         }
     }
     answered.then_some(results)
+}
+
+/// What the function at `entry` reads of its arguments, with the functions
+/// it hands them on to: the registers as [`resolve_reads`] gives them, the
+/// stack slots as [`resolve_stack_reads`] does, and whether the bodies of all
+/// those functions were asked and had an answer. Where one had none, or lies
+/// further away than `depth` steps or past [`MAX_BODIES`] bodies, the reads
+/// are a lower bound. `None` when `entry` itself has no answer.
+pub(crate) fn resolve_all_reads(
+    entry: u64,
+    depth: usize,
+    mut body: impl FnMut(u64) -> Option<BodyReads>,
+) -> Option<(u32, u32, bool)> {
+    let mut bodies = std::collections::BTreeMap::from([(entry, body(entry)?)]);
+    let mut asked = BTreeSet::from([entry]);
+    let mut all = true;
+    let mut level = vec![entry];
+    for step in 0.. {
+        let next: BTreeSet<u64> = level
+            .iter()
+            .filter_map(|at| bodies.get(at))
+            .flat_map(BodyReads::handed_to)
+            .filter(|destination| !asked.contains(destination))
+            .collect();
+        if next.is_empty() {
+            break;
+        }
+        if step == depth || asked.len() + next.len() > MAX_BODIES {
+            all = false;
+            break;
+        }
+        asked.extend(&next);
+        level.clear();
+        for destination in next {
+            match body(destination) {
+                Some(found) => {
+                    bodies.insert(destination, found);
+                    level.push(destination);
+                }
+                None => all = false,
+            }
+        }
+    }
+    // The least registers and slots that agree with every body: a function
+    // that hands an argument round to itself does not read it by that.
+    let mut found: HashMap<u64, (u32, u32)> = bodies.keys().map(|&at| (at, (0, 0))).collect();
+    loop {
+        let mut changed = false;
+        for (at, reads) in &bodies {
+            let registers = reads.resolve_with(
+                |destination| found.get(&destination).map(|known| known.0),
+                |destination| {
+                    bodies.get(&destination).and_then(|callee| {
+                        (callee.stack_forwarded.is_empty() && !callee.unknown_exit)
+                            .then_some(callee.stack)
+                    })
+                },
+            );
+            let slots = reads
+                .stack_forwarded
+                .iter()
+                .filter_map(|destination| found.get(destination))
+                .fold(reads.stack, |slots, known| {
+                    slots | known.1 & !reads.stack_stored
+                });
+            if found.insert(*at, (registers, slots)) != Some((registers, slots)) {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let (registers, slots) = found[&entry];
+    Some((registers, slots, all))
 }
 
 /// The stack parameter slots the function at `entry` reads: those its

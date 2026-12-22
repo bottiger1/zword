@@ -1219,3 +1219,68 @@ fn a_long_function_past_many_unwind_rows_is_traversed_with_the_larger_bounds() {
         assert_eq!(owner_limits(&opened.image, short).max_instructions, 8192);
     }
 }
+
+/// What a function reads with those it hands its arguments on to, and
+/// whether all of them were followed.
+#[test]
+fn all_reads_say_when_the_walk_was_cut() {
+    // 0 hands its second register on, down a chain whose last function
+    // reads it.
+    let chain = |length: u64| {
+        move |address: u64| {
+            Some(BodyReads {
+                direct: if address == length { 0b10 } else { 0 },
+                forwarded: (address < length)
+                    .then_some((address + 1, 0b10))
+                    .into_iter()
+                    .collect(),
+                ..BodyReads::default()
+            })
+        }
+    };
+    assert_eq!(resolve_all_reads(0, 3, chain(3)), Some((0b10, 0, true)));
+    assert_eq!(resolve_all_reads(0, 3, chain(4)), Some((0, 0, false)));
+    assert_eq!(resolve_all_reads(0, 64, chain(63)), Some((0b10, 0, true)));
+    // One body more than are read.
+    assert_eq!(resolve_all_reads(0, 64, chain(64)), Some((0, 0, false)));
+    // 1 and 2 hand the register round; 2 also hands it to 3 in another
+    // place, which reads it there. 1 is asked first, and still learns it.
+    let ring = |address: u64| {
+        Some(match address {
+            1 => BodyReads {
+                forwarded: vec![(2, 0b1)],
+                ..BodyReads::default()
+            },
+            2 => BodyReads {
+                forwarded: vec![(1, 0b1)],
+                moved: vec![(3, 0b1, 0b100)],
+                ..BodyReads::default()
+            },
+            3 => BodyReads {
+                direct: 0b100,
+                ..BodyReads::default()
+            },
+            _ => return None,
+        })
+    };
+    assert_eq!(resolve_all_reads(1, 64, ring), Some((0b1, 0, true)));
+    // A destination without an answer: a lower bound.
+    let open = |address: u64| {
+        (address == 0).then(|| BodyReads {
+            direct: 0b1,
+            forwarded: vec![(9, 0b10)],
+            ..BodyReads::default()
+        })
+    };
+    assert_eq!(resolve_all_reads(0, 64, open), Some((0b1, 0, false)));
+    assert_eq!(resolve_all_reads(9, 64, open), None);
+    // A register the body reads itself needs no one else.
+    let settled = |address: u64| {
+        (address == 0).then(|| BodyReads {
+            direct: 0b10,
+            forwarded: vec![(9, 0b10)],
+            ..BodyReads::default()
+        })
+    };
+    assert_eq!(resolve_all_reads(0, 64, settled), Some((0b10, 0, true)));
+}

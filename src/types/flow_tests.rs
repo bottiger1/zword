@@ -409,17 +409,17 @@ fn a_variable_read_past_the_type_it_is_offered_stays_untyped() {
 }
 
 /// The texts of a sweep say of no call which instruction it is: a caller
-/// that prints as many calls as it has sites passes what all of them do; one
-/// that prints fewer (or more) says nothing.
+/// passes what all of the calls it prints do, where they show each of its
+/// sites. Code may be printed twice, so two calls printed for two sites are
+/// both of them only in a text that leaves none out.
 #[test]
 fn a_caller_without_call_sites_counts_its_calls() {
-    let found = |calls: &[&'static str], sites: &[(u64, u64)]| {
+    let found = |complete: bool, calls: &[&'static str], sites: &[(u64, u64)]| {
         let mut caller = vec![("void sub_1000(uint64_t rdi, uint64_t rsi) {", None)];
         caller.push(("    sub_100(rdi);", None));
         caller.extend(calls.iter().map(|call| (*call, None)));
         caller.push(("}", None));
-        let graph = Graph::default()
-            .add(0x1000, &caller)
+        let mut graph = Graph::default()
             .add(
                 0x2000,
                 &[
@@ -429,22 +429,26 @@ fn a_caller_without_call_sites_counts_its_calls() {
                 ],
             )
             .called(0x2000, sites);
+        let mut body = function(0x1000, &caller);
+        body.complete = complete;
+        graph.bodies.insert(0x1000, Arc::new(body));
         let mut types = Types::default().sign(FEED, None, &[named("Dog")]);
         solved(&graph, &mut types, 0x2000, 2)
     };
     let dog = || one("rdi", named("Dog"));
     let two = [(0x1020, 0x1000), (0x1030, 0x1000)];
-    assert_eq!(found(&["    sub_2000(rdi);"], &two[..1]), dog());
-    assert_eq!(
-        found(&["    sub_2000(rdi);", "    sub_2000(rdi);"], &two),
-        dog()
-    );
-    // One passes a value of no known type; one is not printed.
-    assert_eq!(
-        found(&["    sub_2000(rdi);", "    sub_2000(rsi);"], &two),
-        vec![]
-    );
-    assert_eq!(found(&["    sub_2000(rdi);"], &two), vec![]);
+    let (passed, other) = ("    sub_2000(rdi);", "    sub_2000(rsi);");
+    // One site, printed once or twice.
+    assert_eq!(found(false, &[passed], &two[..1]), dog());
+    assert_eq!(found(false, &[passed, passed], &two[..1]), dog());
+    assert_eq!(found(true, &[passed, other], &two[..1]), vec![]);
+    assert_eq!(found(true, &[], &two[..1]), vec![]);
+    // Two sites.
+    assert_eq!(found(true, &[passed, passed], &two), dog());
+    assert_eq!(found(true, &[passed, passed, passed], &two), dog());
+    assert_eq!(found(false, &[passed, passed], &two), vec![]);
+    assert_eq!(found(true, &[passed, other], &two), vec![]);
+    assert_eq!(found(true, &[passed], &two), vec![]);
 }
 
 #[test]
