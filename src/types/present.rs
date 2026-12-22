@@ -4479,7 +4479,9 @@ impl Context<'_> {
     /// `/*float*/ `, as numbers of that type: C converts the bits of one,
     /// an integer to it, to the nearest number (`f(/*double*/
     /// *(uint64_t*)p)`). They are shown as [`Self::float_return`] shows a
-    /// returned value.
+    /// returned value, behind their note: System V numbers integers and
+    /// floats apart, and where the text cannot place one among the other it
+    /// is the note that says which register it is in.
     fn float_argument_values(&self, line: &SourceLine, edits: &mut Vec<LineEdit>) {
         let text = line.text.as_str();
         if !text.contains("(/*") && !text.contains(", /*") {
@@ -4530,7 +4532,7 @@ impl Context<'_> {
                 let load = format!("*(uint{}_t*)", size * 8);
                 let wrap = |open: &str, close: &str| {
                     vec![
-                        edit(notes, at, open.to_owned()),
+                        edit(at, at, open.to_owned()),
                         edit(end, end, close.to_owned()),
                     ]
                 };
@@ -4539,7 +4541,7 @@ impl Context<'_> {
                     surround(
                         edits,
                         vec![
-                            edit(notes, inner.0, String::new()),
+                            edit(at, inner.0, String::new()),
                             edit(inner.1, end, String::new()),
                         ],
                     );
@@ -4549,14 +4551,14 @@ impl Context<'_> {
                     Kind::Integer => {
                         if let Some(member) = self.float_member(&code, expression, at, size) {
                             edits.retain(|other| other.end <= at || other.start >= end);
-                            vec![edit(notes, end, member)]
+                            vec![edit(at, end, member)]
                         } else if bare
                             && expression.starts_with(&load)
                             && !edits
                                 .iter()
                                 .any(|other| other.start < at + load.len() && at < other.end)
                         {
-                            vec![edit(notes, at + load.len(), format!("*({scalar}*)"))]
+                            vec![edit(at, at + load.len(), format!("*({scalar}*)"))]
                         } else {
                             wrap(&format!("__{scalar}_from_bits("), ")")
                         }
@@ -10836,27 +10838,27 @@ mod tests {
         for (stored, expected) in [
             (
                 "sub_3000(rdi, /*double*/ *(uint64_t*)(rdi + 0x20), /*float*/ *(uint32_t*)(rdi + 0x28));",
-                "sub_3000(s, s->d, s->f);",
+                "sub_3000(s, /*double*/ s->d, /*float*/ s->f);",
             ),
             (
                 "sub_3000(/*double*/ *(uint64_t*)v1);",
-                "sub_3000(*(double*)v1);",
+                "sub_3000(/*double*/ *(double*)v1);",
             ),
             (
                 "sub_3000(/*double*/ *(uint64_t*)(rdi + 0x18), 3);",
-                "sub_3000(__double_from_bits(s->ul), 3);",
+                "sub_3000(/*double*/ __double_from_bits(s->ul), 3);",
             ),
             (
                 "sub_3000(/*double*/ (uint64_t)((uint128_t)v1 ^ (uint128_t)g_2030));",
-                "sub_3000(__double_from_bits((uint64_t)((uint128_t)v1 ^ (uint128_t)g_2030)));",
+                "sub_3000(/*double*/ __double_from_bits((uint64_t)((uint128_t)v1 ^ (uint128_t)g_2030)));",
             ),
             (
                 "sub_3000(/*double*/ __double_bits(v2 + 1.0 /* 0x2040 */), 3);",
-                "sub_3000(v2 + 1.0 /* 0x2040 */, 3);",
+                "sub_3000(/*double*/ v2 + 1.0 /* 0x2040 */, 3);",
             ),
             (
                 "if (rsi == 0) return sub_2800(/*float*/ *(uint32_t*)(rdi + 0x28));",
-                "if (n == 0) return cnt(s->f);",
+                "if (n == 0) return cnt(/*float*/ s->f);",
             ),
             (
                 "sub_3000(/*double*/ 2.0 /* 0x2040 */, /*double*/ 0, /*float*/ 1.0f);",
