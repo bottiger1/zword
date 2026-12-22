@@ -10,7 +10,11 @@
 //! built from. A build that runs out of budget saves what it has between
 //! batches and continues on the next call.
 
-use std::{collections::HashMap, path::Path, time::Instant};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    time::Instant,
+};
 
 use anyhow::{Context, Result, ensure};
 use iced_x86::{
@@ -212,18 +216,30 @@ pub(crate) struct Reference {
     /// the code reads. Not set where the function's own switch bounds the
     /// index (see [`place_rows`]).
     pub indexed: bool,
+    /// A data reference that reads a GOT slot a `GLOB_DAT` or `JUMP_SLOT`
+    /// relocation binds to a symbol the image defines (another module may
+    /// interpose it): the target is the symbol's address in the image,
+    /// which the slot holds only where nothing interposes it. Where the
+    /// instruction does more than read the slot's value (it takes the
+    /// slot's address, writes it, or reads past it), the target is the
+    /// place it names, and nothing proves the reference.
+    pub through: bool,
 }
 
 /// Views of one place: the most a stored reference row holds, in the bits
-/// from [`VIEW_SHIFT`] up to the indexed mark. Bit 16 is left free.
+/// from [`VIEW_SHIFT`] up to the indexed mark.
 const MAX_VIEW: u16 = 0x3fff;
 const VIEW_SHIFT: u32 = 17;
+/// The bit of that word that says the reference is through a slot.
+const THROUGH: u32 = 1 << 16;
 
 impl Reference {
-    /// The kind, width, view and indexed mark in a stored row's last word.
+    /// The kind, width, slot mark, view and indexed mark in a stored row's
+    /// last word.
     fn packed(&self) -> u32 {
         self.kind as u32
             | u32::from(self.width) << 8
+            | if self.through { THROUGH } else { 0 }
             | u32::from(self.view & MAX_VIEW) << VIEW_SHIFT
             | u32::from(self.indexed) << 31
     }
@@ -238,6 +254,7 @@ impl Reference {
             width: (packed >> 8) as u8,
             view: (packed >> VIEW_SHIFT) as u16 & MAX_VIEW,
             indexed: packed >> 31 != 0,
+            through: packed & THROUGH != 0,
         })
     }
 
@@ -313,6 +330,7 @@ impl Decoded {
             width: 0,
             view: 0,
             indexed: false,
+            through: false,
         });
     }
 
@@ -326,6 +344,22 @@ impl Decoded {
             width: 0,
             view: 0,
             indexed: true,
+            through: false,
+        });
+    }
+
+    /// A data reference to `address` read from a slot bound to the
+    /// image's own symbol at `address`, or to the place `address` in such
+    /// a slot (see [`Reference::through`]).
+    fn reference_through(&mut self, address: u64, width: u8) {
+        self.references.push(Reference {
+            target: address,
+            instruction: self.instructions.len() as u32,
+            kind: RefKind::Data,
+            width,
+            view: 0,
+            indexed: false,
+            through: true,
         });
     }
 
@@ -338,6 +372,7 @@ impl Decoded {
             width,
             view: 0,
             indexed: false,
+            through: false,
         });
     }
 
@@ -764,7 +799,28 @@ pub(crate) const TLS_UNKNOWN: u64 = TLS_SPACE - 0x1000;
 pub(crate) struct Slots {
     /// A pointer slot and the address it holds once loaded.
     bound: HashMap<u64, u64>,
+    /// The slots of `bound` in the GOT, which the loader fills once: every
+    /// instruction that reads one reads the address, where a pointer
+    /// elsewhere may be written.
+    got: HashMap<u64, u64>,
+    /// The slots a relocation binds to a symbol the image defines by its
+    /// name, with the symbol's address (see [`Reference::through`]).
+    named: BTreeMap<u64, u64>,
     tls: Option<TlsSlots>,
+}
+
+/// Bytes of a slot the loader fills.
+const SLOT_BYTES: u64 = 8;
+
+/// What an instruction reads of a slot the loader binds.
+enum SlotRead {
+    /// The address the slot holds.
+    Address(u64),
+    /// The address of a symbol of the image's own that another module may
+    /// interpose.
+    Through(u64),
+    /// Part of such a slot, in a way that is not followed.
+    Unproven,
 }
 
 /// The thread-local storage of an image, as the decoder resolves it.
@@ -799,7 +855,61 @@ impl Slots {
                 block: tls.memory_size.next_multiple_of(tls.align),
             }
         });
-        Self { bound, tls }
+        let named = image
+            .elf_defined_slots(MAX_RELATIVE_RELOCATIONS)
+            .into_iter()
+            .map(|(slot, _, _, address, _)| (slot, address))
+            .collect();
+        Self {
+            bound,
+            got: image.elf_got_slots(MAX_RELATIVE_RELOCATIONS),
+            named,
+            tls,
+        }
+    }
+
+    /// The reference of an instruction's `operand`, memory at the fixed
+    /// address `target`, `width` bytes (zero where the instruction only
+    /// takes the address), where a slot the loader binds decides it.
+    fn read(
+        &self,
+        instruction: &Instruction,
+        operand: u32,
+        target: u64,
+        width: usize,
+    ) -> Option<SlotRead> {
+        // The instruction reads the slot's value, or its low part, and
+        // does nothing else with it.
+        let reads = || {
+            (1..=SLOT_BYTES as usize).contains(&width)
+                && matches!(
+                    iced_x86::InstructionInfoFactory::new()
+                        .info(instruction)
+                        .op_access(operand),
+                    iced_x86::OpAccess::Read | iced_x86::OpAccess::CondRead
+                )
+        };
+        let end = target.saturating_add(width.max(1) as u64);
+        let first = target.saturating_sub(SLOT_BYTES - 1);
+        if self.named.range(first..end).next().is_some() {
+            return Some(match self.named.get(&target) {
+                Some(&address) if address != 0 && reads() => SlotRead::Through(address),
+                _ => SlotRead::Unproven,
+            });
+        }
+        // A pointer loaded from a slot the loader binds: the code takes
+        // that address, as `lea` of it would, and what lies there is
+        // compared as for a direct reference.
+        let load = width == SLOT_BYTES as usize
+            && instruction.mnemonic() == Mnemonic::Mov
+            && instruction.op0_kind() == OpKind::Register;
+        if load && let Some(&address) = self.bound.get(&target) {
+            return Some(SlotRead::Address(address));
+        }
+        self.got
+            .get(&target)
+            .filter(|_| reads())
+            .map(|&address| SlotRead::Address(address))
     }
 
     /// The variable an access through the thread pointer at `offset`
@@ -1334,24 +1444,26 @@ fn decode_x86(
                                 dynamic = Dynamic::Pair(variable);
                             } else if is_transfer && direct {
                                 slot = Some(target);
-                            } else if direct
-                                && instruction.mnemonic() != Mnemonic::Lea
-                                && instruction.memory_index() == Register::None
-                            {
-                                let width = instruction.memory_size().size();
-                                match slots.bound.get(&target) {
-                                    // A pointer loaded from a slot the loader
-                                    // binds: the code takes that address, as
-                                    // `lea` of it would, and what lies there
-                                    // is compared as for a direct reference.
-                                    Some(&address)
-                                        if width == 8
-                                            && instruction.mnemonic() == Mnemonic::Mov
-                                            && instruction.op0_kind() == OpKind::Register =>
-                                    {
+                            } else if direct && instruction.memory_index() == Register::None {
+                                let taken = instruction.mnemonic() == Mnemonic::Lea;
+                                let width = if taken {
+                                    0
+                                } else {
+                                    instruction.memory_size().size()
+                                };
+                                let bytes = u8::try_from(width).unwrap_or(0);
+                                match slots.read(&instruction, operand, target, width) {
+                                    Some(SlotRead::Address(address)) => {
                                         decoded.reference(RefKind::Data, address);
                                     }
-                                    _ => decoded.access(target, u8::try_from(width).unwrap_or(0)),
+                                    Some(SlotRead::Through(address)) => {
+                                        decoded.reference_through(address, 0);
+                                    }
+                                    Some(SlotRead::Unproven) => {
+                                        decoded.reference_through(target, bytes);
+                                    }
+                                    None if taken => decoded.reference(RefKind::Data, target),
+                                    None => decoded.access(target, bytes),
                                 }
                             } else if direct {
                                 decoded.reference(RefKind::Data, target);
@@ -1747,12 +1859,22 @@ pub(crate) struct FeaturesHeader {
     /// proven (see `Image::elf_lazy_plt_entries`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lazy_plt: Vec<(u64, Option<u64>)>,
-    /// The `JUMP_SLOT` slots of an x86-64 ELF image bound to a function it
-    /// defines itself, with the name and version (see
-    /// `Image::elf_defined_jump_slots`): what a lazy PLT entry that binds
-    /// such a slot stands for.
+    /// The `JUMP_SLOT` and `GLOB_DAT` slots of an x86-64 ELF image bound to
+    /// a symbol it defines itself, with the name, the version, the
+    /// symbol's address and how the loader looks it up (see
+    /// `Image::elf_defined_slots`): what a lazy PLT entry that binds such
+    /// a slot stands for, and what a call or a load through it reaches.
+    #[serde(
+        default,
+        alias = "defined_jump_slots",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub defined_slots: Vec<crate::image::DefinedSlot>,
+    /// The other GOT slots of an x86-64 ELF image that a call or a jump
+    /// goes through and the loader fills with an address of the image
+    /// itself (see `Image::elf_got_slots`), with that address.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub defined_jump_slots: Vec<(u64, String, String)>,
+    pub called_slots: Vec<(u64, u64)>,
     /// The slots of an x86-64 ELF image an indirect function's resolver
     /// fills, with the resolver's address (see
     /// `Image::elf_irelative_slots`).
@@ -2516,7 +2638,8 @@ pub(crate) fn build(
         import_tables: image.elf_import_table_ranges(),
         import_versions: image.elf_import_slot_versions(MAX_RELATIVE_RELOCATIONS),
         lazy_plt: image.elf_lazy_plt_entries(),
-        defined_jump_slots: image.elf_defined_jump_slots(MAX_RELATIVE_RELOCATIONS),
+        defined_slots: image.elf_defined_slots(MAX_RELATIVE_RELOCATIONS),
+        called_slots: called_slots(&decoder.slots, &tables, &piece_references),
         irelative: image.elf_irelative_slots(MAX_RELATIVE_RELOCATIONS),
         needed: image.elf_needed_libraries().unwrap_or_default(),
         headerless_code: headerless_code(image),
@@ -2807,6 +2930,22 @@ fn initial_bytes_end(target: u64, bytes: &[u8], holds: impl Fn(u64, &[u8]) -> bo
         slot -= 8;
     }
     end
+}
+
+/// See [`FeaturesHeader::called_slots`].
+fn called_slots(slots: &Slots, tables: &Tables, piece_references: &[u8]) -> Vec<(u64, u64)> {
+    if slots.got.is_empty() {
+        return Vec::new();
+    }
+    let mut called: Vec<(u64, u64)> = reference_rows(tables, piece_references)
+        .iter()
+        .filter(|reference| matches!(reference.kind, RefKind::SlotCall | RefKind::SlotJump))
+        .filter(|reference| !slots.named.contains_key(&reference.target))
+        .filter_map(|reference| Some((reference.target, *slots.got.get(&reference.target)?)))
+        .collect();
+    called.sort_unstable();
+    called.dedup();
+    called
 }
 
 /// The references of the functions' and the pieces' rows.
@@ -3578,6 +3717,11 @@ fn place_rows(
                 [only] => Some(references[only].instruction),
                 _ => None,
             };
+            // A read of a slot bound to a symbol of the image's own gives
+            // the table another module may have in its place, which no
+            // switch over the image's own bytes bounds: it has the view
+            // every reference shares.
+            readers.retain(|at| !references[*at].through);
             let only_load =
                 |jump: u32| only.filter(|at| loads_before_jump(image, &decoded, *at, jump));
             let mut give =
@@ -4437,8 +4581,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_stored_reference_keeps_every_field_and_leaves_bit_16_free() {
-        for (view, indexed) in [(0, false), (0, true), (1, false), (MAX_VIEW, true)] {
+    fn a_stored_reference_keeps_every_field() {
+        for (view, indexed, through) in [
+            (0, false, false),
+            (0, false, true),
+            (0, true, false),
+            (1, false, false),
+            (MAX_VIEW, true, false),
+            (MAX_VIEW, true, true),
+        ] {
             let reference = Reference {
                 target: 0x40_2000,
                 instruction: 7,
@@ -4446,16 +4597,18 @@ mod tests {
                 width: 0xff,
                 view,
                 indexed,
+                through,
             };
-            let word = reference.packed();
-            assert_eq!(word & 1 << 16, 0);
             let mut row = 0x40_2000_u64.to_le_bytes().to_vec();
             row.extend(7_u32.to_le_bytes());
-            row.extend((word | 1 << 16).to_le_bytes());
+            row.extend(reference.packed().to_le_bytes());
             let read = Reference::from_row(&row).unwrap();
             assert_eq!((read.target, read.instruction), (0x40_2000, 7));
             assert_eq!((read.kind, read.width), (RefKind::Data, 0xff));
-            assert_eq!((read.view, read.indexed), (view, indexed));
+            assert_eq!(
+                (read.view, read.indexed, read.through),
+                (view, indexed, through)
+            );
         }
     }
 
@@ -4678,7 +4831,8 @@ mod tests {
             import_tables: None,
             import_versions: Vec::new(),
             lazy_plt: Vec::new(),
-            defined_jump_slots: Vec::new(),
+            defined_slots: Vec::new(),
+            called_slots: Vec::new(),
             irelative: Vec::new(),
             needed: Vec::new(),
             headerless_code: Vec::new(),
@@ -4758,7 +4912,8 @@ mod tests {
             import_tables: None,
             import_versions: Vec::new(),
             lazy_plt: Vec::new(),
-            defined_jump_slots: Vec::new(),
+            defined_slots: Vec::new(),
+            called_slots: Vec::new(),
             irelative: Vec::new(),
             needed: Vec::new(),
             headerless_code: Vec::new(),

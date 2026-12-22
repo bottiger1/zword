@@ -20,7 +20,7 @@ use object::{
         },
     },
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     arm32::{ArmLocation, ArmMode},
@@ -80,6 +80,30 @@ pub struct MappedBytes {
     pub source_index: u32,
     pub file_offset: u64,
     pub bytes: Vec<u8>,
+}
+
+/// A slot [`Image::elf_defined_slots`] gives: its address, the symbol's
+/// name, version and address, and how the loader looks the symbol up.
+pub(crate) type DefinedSlot = (u64, String, String, u64, SlotLookup);
+
+/// How the loader looks up the symbol of the image's own that a slot
+/// binds. References of two kinds may reach different definitions of one
+/// name in one process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SlotLookup {
+    /// The first definition in the library's scope, which starts at the
+    /// program and the preloaded libraries.
+    Scope,
+    /// A unique symbol (`STB_GNU_UNIQUE`): the first definition in that
+    /// scope too, but where that one is unique, the definition the process
+    /// already uses for the name, in whatever module.
+    Unique,
+    /// A unique symbol of a `DT_SYMBOLIC` image, whose scope starts at the
+    /// image itself: the definition found first is the image's own unique
+    /// one, so a definition of the program's that is not unique (a copy
+    /// relocation's, say), which [`Self::Unique`] binds, is never found.
+    UniqueOwnFirst,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -4450,21 +4474,53 @@ impl Image {
         Ok(slots)
     }
 
-    /// The `JUMP_SLOT` slots of an x86-64 ELF image bound to a symbol the
-    /// image defines itself (a function other modules may interpose, which
-    /// its own calls reach through the PLT), each with the symbol's name
-    /// and its version (`.gnu.version`, `.gnu.version_d`), empty where it
-    /// has none. Empty when the tables do not read. At most `limit` slots.
-    pub(crate) fn elf_defined_jump_slots(&self, limit: usize) -> Vec<(u64, String, String)> {
-        self.read_elf_defined_jump_slots(limit).unwrap_or_default()
+    /// The `JUMP_SLOT` and `GLOB_DAT` slots of an x86-64 ELF image bound to
+    /// a symbol the image defines itself (a function other modules may
+    /// interpose, which its own calls reach through the PLT or, built
+    /// without one, through the GOT), each with the symbol's name and its
+    /// version (`.gnu.version`, `.gnu.version_d`), empty where it has none,
+    /// its address, and how the loader looks it up. Empty when the tables do
+    /// not read. At most `limit` slots.
+    ///
+    /// In an image linked with `-Bsymbolic` (`DT_SYMBOLIC`) the loader
+    /// finds the image's own definition first, and binds the slot to it
+    /// as a `RELATIVE` one is, unless it is unique, when another module's
+    /// unique definition may take its place: such an image gives its
+    /// unique symbols' slots only, looked up in a way of their own
+    /// ([`SlotLookup::UniqueOwnFirst`]).
+    pub(crate) fn elf_defined_slots(&self, limit: usize) -> Vec<DefinedSlot> {
+        self.read_elf_defined_slots(limit).unwrap_or_default()
     }
 
-    fn read_elf_defined_jump_slots(&self, limit: usize) -> Result<Vec<(u64, String, String)>> {
+    /// Whether an ELF image's dynamic table says that its own definitions
+    /// come before any other module's (`DT_SYMBOLIC`, or `DF_SYMBOLIC` in
+    /// `DT_FLAGS`).
+    fn elf_binds_own_first(&self) -> Result<bool> {
+        if !self.elf_metadata.little_endian_elf64 {
+            return Ok(false);
+        }
+        let Some((dynamic, endian)) = self.elf_dynamic_bytes()? else {
+            return Ok(false);
+        };
+        for row in dynamic.as_chunks::<16>().0 {
+            match u64_at(row, 0, endian)? {
+                0 => break,
+                16 => return Ok(true),
+                30 if u64_at(row, 8, endian)? & 2 != 0 => return Ok(true),
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
+    fn read_elf_defined_slots(&self, limit: usize) -> Result<Vec<DefinedSlot>> {
+        const STB_GNU_UNIQUE: u8 = 10;
         use object::{Object, ObjectSymbol, ObjectSymbolTable, RelocationFlags, RelocationTarget};
         let mut slots = Vec::new();
         if self.info.format != "elf" || self.info.architecture != "x86_64" {
             return Ok(slots);
         }
+        let own_first = self.elf_binds_own_first()?;
         let file = self
             .file
             .lock()
@@ -4496,8 +4552,8 @@ impl Image {
             let RelocationTarget::Symbol(index) = relocation.target() else {
                 continue;
             };
-            // R_X86_64_JUMP_SLOT.
-            if r_type.0 != 7 {
+            // R_X86_64_GLOB_DAT and R_X86_64_JUMP_SLOT.
+            if !matches!(r_type.0, 6 | 7) {
                 continue;
             }
             let Ok(symbol) = symbols.symbol_by_index(index) else {
@@ -4506,6 +4562,13 @@ impl Image {
             if symbol.is_undefined() {
                 continue;
             }
+            let unique = symbol.elf_symbol().st_bind().0 == STB_GNU_UNIQUE;
+            let lookup = match (unique, own_first) {
+                (false, false) => SlotLookup::Scope,
+                (false, true) => continue,
+                (true, false) => SlotLookup::Unique,
+                (true, true) => SlotLookup::UniqueOwnFirst,
+            };
             let Ok(name) = symbol.name() else { continue };
             if name.is_empty() {
                 continue;
@@ -4519,7 +4582,7 @@ impl Image {
                 .and_then(|version| std::str::from_utf8(version.name()).ok())
                 .map(str::to_owned)
                 .unwrap_or_default();
-            slots.push((address, name.to_owned(), version));
+            slots.push((address, name.to_owned(), version, symbol.address(), lookup));
         }
         Ok(slots)
     }

@@ -1,0 +1,2 @@
+V1 { global: o_g; c_f; c_g; c_r; c_n; local: *; };
+V2 { global: o_f; o_n; } V1;

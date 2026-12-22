@@ -1219,6 +1219,341 @@ fn a_lazy_plt_entry_pairs_only_with_the_entry_of_the_same_import() {
 }
 
 #[test]
+fn a_call_through_a_slot_of_the_image_s_own_export_compares_by_what_it_binds() {
+    // c_f calls the library's own export o_f through the PLT (ld.bfd's
+    // .plt.sec for IBT, and a lazy .plt) or, built with -fno-plt, through
+    // the GOT. In build 2, o_f is an import of the same name (ibt, lazy),
+    // or the export moves from version node V1 to V2 (ver, nopltver): the
+    // call's bytes are the same, but it reaches another function. c_g
+    // calls o_g, which no build changes.
+    for stem in [
+        "own_call_ibt",
+        "own_call_lazy",
+        "own_call_ver",
+        "own_call_nopltver",
+    ] {
+        let scratch = Scratch::new(&format!("bindiff-data-{stem}"));
+        let store = scratch.0.join("store");
+        let (one, two) = (
+            fixture(&format!("{stem}_1.so")),
+            fixture(&format!("{stem}_2.so")),
+        );
+        let identical = rows_by_name(&store, &one, &two, "identical");
+        let changed = rows_by_name(&store, &one, &two, "changed");
+        assert!(
+            changed
+                .get("c_f")
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "call_targets")),
+            "{stem}: identical {identical:?} changed {changed:?}"
+        );
+        assert!(
+            identical.contains_key("c_g"),
+            "{stem}: identical {identical:?} changed {changed:?}"
+        );
+    }
+}
+
+#[test]
+fn a_got_slot_of_the_image_s_own_export_proves_a_reference_only_bound_alike() {
+    // Built with -fno-plt, c_f and c_g call the library's own exports o_f
+    // and o_g through GOT slots, c_r takes o_f's address from its slot,
+    // and c_n reads the variable o_n through its slot. Every build has the
+    // same code at the same addresses; the slots' relocations differ.
+    let status = |one: &str, two: &str| {
+        let scratch = Scratch::new(&format!("bindiff-data-{one}-{two}"));
+        let store = scratch.0.join("store");
+        let (one, two) = (fixture(one), fixture(two));
+        let mut status = HashMap::new();
+        for view in ["identical", "same_code", "changed"] {
+            for (name, _) in rows_by_name(&store, &one, &two, view) {
+                status.insert(name, view);
+            }
+        }
+        status
+    };
+    // Each slot names the same symbol at no version in both builds (o_f's
+    // body changes): bound alike, so every reader is identical.
+    let both = status("own_got_np_1.so", "own_got_np_2.so");
+    for name in ["c_f", "c_g", "c_r", "c_n"] {
+        assert_eq!(both.get(name), Some(&"identical"), "{name}: {both:?}");
+    }
+    // The same source with a version script: o_f@@V1 against o_f. An
+    // unversioned reference and a versioned one are not looked up alike,
+    // so no reader is proven the same, nor another.
+    for (one, two) in [
+        ("own_got_np_1.so", "own_got_ver_1.so"),
+        ("own_got_ver_1.so", "own_got_np_1.so"),
+    ] {
+        let rows = status(one, two);
+        for name in ["c_f", "c_g", "c_r", "c_n"] {
+            assert_eq!(
+                rows.get(name),
+                Some(&"same_code"),
+                "{one} {two} {name}: {rows:?}"
+            );
+        }
+    }
+    // Bound to its own definitions (-Bsymbolic, RELATIVE slots) against
+    // slots another module may interpose (GLOB_DAT): neither.
+    for (one, two) in [
+        ("own_got_np_1.so", "own_got_bsym_1.so"),
+        ("own_got_bsym_1.so", "own_got_np_1.so"),
+    ] {
+        let rows = status(one, two);
+        for name in ["c_f", "c_g", "c_r", "c_n"] {
+            assert_eq!(
+                rows.get(name),
+                Some(&"same_code"),
+                "{one} {two} {name}: {rows:?}"
+            );
+        }
+    }
+    // o_f and o_n move from version node V1 to V2: the slots bind other
+    // symbols, so their readers are changed; c_g's o_g stays in V1.
+    let moved = status("own_got_ver_1.so", "own_got_ver_2.so");
+    for name in ["c_f", "c_r", "c_n"] {
+        assert_eq!(moved.get(name), Some(&"changed"), "{name}: {moved:?}");
+    }
+    assert_eq!(moved.get("c_g"), Some(&"identical"), "{moved:?}");
+}
+
+#[test]
+fn every_read_of_a_slot_of_the_image_s_own_export_compares_by_what_it_binds() {
+    // GCC reads such a slot as an operand of whatever uses the address:
+    // cmp, and, sub, add, push, movq, movhps, vmovq, vpinsrq, vmovddup, and
+    // a mov of the low 4 bytes. The code of every build has the same bytes;
+    // only what the loader puts in the slots differs, so each reader
+    // compares as the plain mov of the slot does.
+    let forms = [
+        "cmp", "pair", "push", "and", "test", "low", "cmpd", "subd", "addd", "paird",
+    ];
+    for build in ["o2", "v3"] {
+        let status = |one: &str, two: &str| {
+            let scratch = Scratch::new(&format!("bindiff-data-read-{build}-{one}-{two}"));
+            let store = scratch.0.join("store");
+            let one = fixture(&format!("own_read_{build}_{one}.so"));
+            let two = fixture(&format!("own_read_{build}_{two}.so"));
+            let mut status = HashMap::new();
+            for view in ["identical", "same_code", "changed"] {
+                for (name, _) in rows_by_name(&store, &one, &two, view) {
+                    status.insert(name, view);
+                }
+            }
+            status
+        };
+        let mut moved: Vec<String> = forms.iter().map(|form| format!("r_{form}_f")).collect();
+        moved.extend(["r_two_f".to_owned(), "r_twod_f".to_owned()]);
+        let kept: Vec<String> = forms.iter().map(|form| format!("r_{form}_g")).collect();
+        let check = |one: &str, two: &str, names: &[String], expected: &str| {
+            let rows = status(one, two);
+            for name in names {
+                assert_eq!(
+                    rows.get(name),
+                    Some(&expected),
+                    "{build} {one} {two} {name}: {rows:?}"
+                );
+            }
+        };
+        let all: Vec<String> = moved.iter().chain(&kept).cloned().collect();
+        // One build against itself: the slots bind alike.
+        check("np", "np", &all, "identical");
+        check("ver_1", "ver_1", &all, "identical");
+        // o_f and o_n move from V1 to V2; o_g and o_m stay.
+        check("ver_1", "ver_2", &moved, "changed");
+        check("ver_1", "ver_2", &kept, "identical");
+        // A version on one side only, and GLOB_DAT against RELATIVE:
+        // neither the same nor another.
+        for (one, two) in [
+            ("np", "ver_1"),
+            ("ver_1", "np"),
+            ("np", "bsym"),
+            ("bsym", "np"),
+        ] {
+            check(one, two, &all, "same_code");
+        }
+    }
+}
+
+#[test]
+fn an_exported_indirect_function_compares_by_what_its_slot_binds() {
+    // Another module may interpose an exported indirect function as any
+    // other export, so its version, and whether its slot is bound by name,
+    // decide what a call through the slot or the PLT, or a read of the
+    // slot, reaches; the resolver, which no build changes, does not.
+    for build in ["noplt", "plt"] {
+        for (one, two, expected, other) in [
+            ("np", "np", "identical", "identical"),
+            ("ver_1", "ver_1", "identical", "identical"),
+            ("ver_1", "ver_2", "changed", "identical"),
+            ("np", "ver_1", "same_code", "same_code"),
+            ("ver_1", "np", "same_code", "same_code"),
+            ("np", "bsym", "same_code", ""),
+            ("bsym", "np", "same_code", ""),
+        ] {
+            let scratch = Scratch::new(&format!("bindiff-data-ifunc-{build}-{one}-{two}"));
+            let store = scratch.0.join("store");
+            let old = fixture(&format!("own_ifunc_{build}_{one}.so"));
+            let new = fixture(&format!("own_ifunc_{build}_{two}.so"));
+            let mut status = HashMap::new();
+            for view in ["identical", "same_code", "changed"] {
+                for (name, _) in rows_by_name(&store, &old, &new, view) {
+                    status.insert(name, view);
+                }
+            }
+            for name in ["i_call", "i_cmp", "i_tail"] {
+                assert_eq!(
+                    status.get(name),
+                    Some(&expected),
+                    "{build} {one} {two} {name}: {status:?}"
+                );
+            }
+            // With a PLT, -Bsymbolic calls o_g directly: another call.
+            if !other.is_empty() {
+                assert_eq!(
+                    status.get("i_other"),
+                    Some(&other),
+                    "{build} {one} {two}: {status:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_unique_symbol_stays_bound_by_name_in_a_symbolic_library() {
+    // The loader binds a symbol to the first definition in the library's
+    // scope, but where the symbol and that definition are both unique, to
+    // the unique definition the process already uses. The scope starts at
+    // the program, and that of a -Bsymbolic library at the library itself:
+    // there a unique symbol may still bind another module's unique
+    // definition, and any other symbol is the library's own (a RELATIVE
+    // slot). The readers' code is the same, but where the lookups differ
+    // they may reach different variables.
+    for (one, two, expected) in [
+        ("uniq_np", "uniq_np", "identical"),
+        ("uniq_bsym", "uniq_bsym", "identical"),
+        // A program with "extern int o_u" holds a copy of the variable
+        // that is not unique. The default library binds to the copy, the
+        // -Bsymbolic one to its own: after the program sets o_u to 100,
+        // u_read gives 700 in one and 35 in the other.
+        ("uniq_np", "uniq_bsym", "same_code"),
+        ("uniq_bsym", "uniq_np", "same_code"),
+        // The library's own on both sides.
+        ("weak_bsym", "plain_bsym", "identical"),
+        // By name in the library's scope on both sides.
+        ("weak_np", "plain_np", "identical"),
+        ("uniq_bsym", "plain_bsym", "same_code"),
+        ("plain_bsym", "uniq_bsym", "same_code"),
+        ("uniq_bsym", "weak_bsym", "same_code"),
+        ("uniq_np", "weak_np", "same_code"),
+        ("plain_np", "uniq_np", "same_code"),
+        ("plain_np", "plain_bsym", "same_code"),
+    ] {
+        let scratch = Scratch::new(&format!("bindiff-data-unique-{one}-{two}"));
+        let store = scratch.0.join("store");
+        let old = fixture(&format!("own_unique_{one}.so"));
+        let new = fixture(&format!("own_unique_{two}.so"));
+        let rows = rows_by_name(&store, &old, &new, expected);
+        for name in ["u_cmp", "u_sub", "u_take", "u_read", "u_pair", "u_push"] {
+            assert!(rows.contains_key(name), "{one} {two} {name}: {rows:?}");
+        }
+    }
+}
+
+#[test]
+fn a_call_moved_from_an_indirect_function_to_its_resolver_is_changed() {
+    // r_get's resolver is r_pick. Build 2 calls r_pick itself, through its
+    // own slot, and gets the address of the implementation that build 1
+    // runs: another callee, however little is proven of either slot.
+    for link in ["np", "bsym"] {
+        for (one, two, expected) in [(1, 1, "identical"), (1, 2, "changed"), (2, 1, "changed")] {
+            let scratch = Scratch::new(&format!("bindiff-data-resolver-{link}-{one}-{two}"));
+            let store = scratch.0.join("store");
+            let old = fixture(&format!("own_resolver_{link}_{one}.so"));
+            let new = fixture(&format!("own_resolver_{link}_{two}.so"));
+            let rows = rows_by_name(&store, &old, &new, expected);
+            for name in ["r_call", "r_cond"] {
+                assert!(
+                    rows.contains_key(name),
+                    "{link} {one} {two} {name}: {rows:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_jump_through_an_unproven_slot_compares_by_the_function_it_holds() {
+    // Linked by gold, with a version script in one build only. The jumps
+    // go to the same functions of the library's own, looked up at a version
+    // in one build and at none in the other: neither the same nor changed.
+    for (one, two, expected) in [
+        ("np", "np", "identical"),
+        ("np", "ver", "same_code"),
+        ("ver", "np", "same_code"),
+    ] {
+        let scratch = Scratch::new(&format!("bindiff-data-tail-{one}-{two}"));
+        let store = scratch.0.join("store");
+        let old = fixture(&format!("own_tail_{one}.so"));
+        let new = fixture(&format!("own_tail_{two}.so"));
+        let rows = rows_by_name(&store, &old, &new, expected);
+        for name in ["t_cond", "t_switch", "t_cmpf", "t_cmpg"] {
+            assert!(rows.contains_key(name), "{one} {two} {name}: {rows:?}");
+        }
+    }
+}
+
+#[test]
+fn a_table_reached_through_a_slot_of_the_image_s_own_export_is_what_the_slot_binds() {
+    // The library exports the tables ot_ops and ot_ints, and its own code
+    // takes their addresses from GOT slots. ot_low jumps through ot_ops
+    // under a range check, ot_any and ot_both call any entry, ot_less and
+    // ot_mask read ot_ints at an index.
+    let status = |one: &str, two: &str| {
+        let scratch = Scratch::new(&format!("bindiff-data-table-{one}-{two}"));
+        let store = scratch.0.join("store");
+        let one = fixture(&format!("own_table_{one}.so"));
+        let two = fixture(&format!("own_table_{two}.so"));
+        let mut status = HashMap::new();
+        for view in ["identical", "same_code", "changed"] {
+            for (name, _) in rows_by_name(&store, &one, &two, view) {
+                status.insert(name, view);
+            }
+        }
+        status
+    };
+    let readers = ["ot_low", "ot_any", "ot_both", "ot_less", "ot_mask"];
+    for (one, two, expected) in [
+        ("np", "np", "identical"),
+        ("bsym", "bsym", "identical"),
+        // Another symbol: ot_ops@V1 and ot_ints@V1, or @V2.
+        ("ver_1", "ver_2", "changed"),
+        // A version on one side only, and GLOB_DAT against RELATIVE: the
+        // range check and the mask prove nothing of another module's table.
+        ("np", "ver_1", "same_code"),
+        ("ver_1", "np", "same_code"),
+        ("np", "bsym", "same_code"),
+        ("bsym", "np", "same_code"),
+    ] {
+        let rows = status(one, two);
+        for name in readers {
+            assert_eq!(
+                rows.get(name),
+                Some(&expected),
+                "{one} {two} {name}: {rows:?}"
+            );
+        }
+    }
+    // ot_ops[5] and ot_ints[2] change. The check of ot_low, and that of the
+    // tail call in ot_both, are not of the calls of any entry.
+    let rows = status("np", "np_edit");
+    for name in ["ot_any", "ot_both", "ot_less", "ot_mask"] {
+        assert_eq!(rows.get(name), Some(&"changed"), "{name}: {rows:?}");
+    }
+    assert_eq!(rows.get("ot_none"), Some(&"identical"), "{rows:?}");
+}
+
+#[test]
 fn a_stub_of_one_name_at_another_version_is_another_import() {
     // f calls x_v@V1 in builds 1 and 3 and x_v@V2 in build 2; build 3's g
     // calls x_v@V2 too. Every stub is named x_v@plt. The stubs, by

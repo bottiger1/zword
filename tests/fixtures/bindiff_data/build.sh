@@ -408,6 +408,83 @@ rm -rf /tmp/pltp
 for e in 1 2; do
   gcc $FI -shared -Wl,--build-id=none -DEDIT=$e -o plt_def_ibt_$e.so plt_def.c
 done
+# own_call.c: calls through the PLT (IBT, lazy) or the GOT (-fno-plt) to
+# the library's own export o_f, which moves to own_call_lib.c as an import
+# (EDIT=2) or from version node V1 to V2.
+mkdir -p /tmp/ownc
+gcc $FI -shared -Wl,--build-id=none -Wl,-soname,libownc.so -o /tmp/ownc/libownc.so own_call_lib.c
+for s in "ibt -fcf-protection=full" "lazy -fcf-protection=none"; do set -- $s
+  gcc $FI $2 -shared -Wl,--build-id=none -DEDIT=1 -o own_call_$1_1.so own_call.c
+  gcc $FI $2 -shared -Wl,--build-id=none -DEDIT=2 -o own_call_$1_2.so own_call.c -L/tmp/ownc -lownc
+done
+rm -rf /tmp/ownc
+for s in "ver" "nopltver -fno-plt"; do set -- $s
+  for v in 1 2; do
+    gcc $FI $2 -shared -Wl,--build-id=none -Wl,--version-script=own_call_v$v.map -o own_call_$1_$v.so own_call.c
+  done
+done
+# own_got.c, own_got_def.c: calls and reads through the GOT (-fno-plt) of
+# the library's own exports: default (np), with a version script (ver: V1,
+# or o_f and o_n in V2), and
+# bound to its own definitions (-Bsymbolic --no-relax, RELATIVE slots).
+for e in 1 2; do
+  gcc $FI -fno-plt -shared -Wl,--build-id=none -DEDIT=$e -o own_got_np_$e.so own_got.c own_got_def.c
+done
+for v in 1 2; do
+  gcc $FI -fno-plt -shared -Wl,--build-id=none -Wl,--version-script=own_got_v$v.map -o own_got_ver_$v.so own_got.c own_got_def.c
+done
+gcc $FI -fno-plt -shared -Wl,--build-id=none -Wl,-Bsymbolic -Wl,--no-relax -o own_got_bsym_1.so own_got.c own_got_def.c
+# own_read.c, own_read_def.c: every form of a read of such a slot: cmp,
+# movq, movhps, push, and, sub, a 4-byte mov (o2), and add, vmovddup, vmovq,
+# vpinsrq (v3); with the same builds: np, V1 (ver_1), o_f and o_n in V2
+# (ver_2), and bsym.
+for s in "o2 -O2" "v3 -O1 -ftree-slp-vectorize -march=x86-64-v3"; do set -- $s; n=$1; shift
+  FR="$FI $* -fno-plt -shared -Wl,--build-id=none -Wl,--no-relax"
+  gcc $FR -o own_read_${n}_np.so own_read.c own_read_def.c
+  gcc $FR -Wl,-Bsymbolic -o own_read_${n}_bsym.so own_read.c own_read_def.c
+  for v in 1 2; do
+    gcc $FR -Wl,--version-script=own_read_v$v.map -o own_read_${n}_ver_$v.so own_read.c own_read_def.c
+  done
+done
+# own_ifunc.c: calls and an address of the library's own exported indirect
+# function, through the GOT (noplt) and the PLT (plt); the same builds, with
+# i_f in V2 (ver_2).
+for s in "noplt -fno-plt" "plt"; do set -- $s; n=$1; shift
+  FR="$FI $* -shared -Wl,--build-id=none -Wl,--no-relax"
+  gcc $FR -o own_ifunc_${n}_np.so own_ifunc.c
+  gcc $FR -Wl,-Bsymbolic -o own_ifunc_${n}_bsym.so own_ifunc.c
+  gcc $FR -Wl,--version-script=own_read_v1.map -o own_ifunc_${n}_ver_1.so own_ifunc.c
+  gcc $FR -Wl,--version-script=own_ifunc_v2.map -o own_ifunc_${n}_ver_2.so own_ifunc.c
+done
+# own_resolver.c: calls of an indirect function (1), and of its resolver in
+# its place (2), through their slots, with default binding (np) and
+# -Bsymbolic (bsym).
+for e in 1 2; do
+  FR="$FI -fno-plt -DEDIT=$e -shared -Wl,--build-id=none -Wl,--no-relax"
+  gcc $FR -o own_resolver_np_$e.so own_resolver.c
+  gcc $FR -Wl,-Bsymbolic -o own_resolver_bsym_$e.so own_resolver.c
+done
+# own_unique.cc: a unique variable (uniq), a weak one (weak) and a plain one
+# (plain), with default binding (np) and -Bsymbolic (bsym), which leaves the
+# unique one bound by name, but looked up in the library first.
+for s in "uniq" "weak -fno-gnu-unique" "plain -DPLAIN"; do set -- $s; n=$1; shift
+  FR="$FI $* -std=c++17 -shared -Wl,--build-id=none -Wl,--no-relax"
+  g++ $FR -o own_unique_${n}_np.so own_unique.cc
+  g++ $FR -Wl,-Bsymbolic -o own_unique_${n}_bsym.so own_unique.cc
+done
+# own_tail.c, linked by gold: default (np), with a version script (ver).
+FR="$FI -fno-plt -shared -fuse-ld=gold -Wl,--build-id=none"
+gcc $FR -o own_tail_np.so own_tail.c own_read_def.c
+gcc $FR -Wl,--version-script=own_read_v1.map -o own_tail_ver.so own_tail.c own_read_def.c
+# own_table.c: tables the library exports, reached through the GOT: default
+# (np, and np_edit), in V1 (ver_1) or V2 (ver_2), and bsym.
+FR="$FI -fno-plt -fno-toplevel-reorder -shared -Wl,--build-id=none -Wl,--no-relax"
+gcc $FR -o own_table_np.so own_table.c
+gcc $FR -DEDIT -o own_table_np_edit.so own_table.c
+gcc $FR -Wl,-Bsymbolic -o own_table_bsym.so own_table.c
+for v in 1 2; do
+  gcc $FR -Wl,--version-script=own_table_v$v.map -o own_table_ver_$v.so own_table.c
+done
 # plt_ver.c: stubs of one import name at two versions (ld.lld, with
 # plt_ver_lib.c as libpltv.so).
 mkdir -p /tmp/pltv

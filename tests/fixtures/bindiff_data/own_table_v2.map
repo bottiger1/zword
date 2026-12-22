@@ -1,0 +1,2 @@
+V1 { global: ot_f*; ot_low; ot_any; ot_both; ot_less; ot_mask; ot_none; };
+V2 { global: ot_ops; ot_ints; } V1;
