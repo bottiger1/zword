@@ -293,3 +293,18 @@ fn constants_after_a_stack_pointer_use_extend_the_frame() {
         "{text}"
     );
 }
+
+/// MSVC puts an array of 8 bytes in a home slot and reads an element at the
+/// stack pointer below the frame plus index and constant. The frame ends
+/// below the return address, so it does not hold that byte.
+#[test]
+fn an_index_that_reaches_the_home_space_is_not_in_the_frame() {
+    let source = "uint64_t f(uint32_t rcx) {\n\
+         \x20   fill(rsp + 8, 8);\n\
+         \x20   fill(rsp - 0x18, 0x10);\n\
+         \x20   return *(uint8_t*)(rsp - 0x38 + (uint64_t)(rcx & 7) + 0x40);\n\
+         }";
+    let (text, guesses) = framed(source, Some(-0x38));
+    assert_eq!(text, source);
+    assert_eq!(guesses.total(), 0);
+}

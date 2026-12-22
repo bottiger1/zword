@@ -465,6 +465,8 @@ pub fn apply(
     // (the return address, home and argument slots): they keep their
     // spelling. An access running across it, a use of the register that
     // writes it, or any other use of it beside them leaves the text alone.
+    // So does an address made from one side that ends on the other
+    // (`rsp - 0x58 + i * 4 + 0x60`, an array in the home space).
     let caller = |occurrence: &Occurrence| {
         !matches!(occurrence.kind, Kind::Register { .. }) && occurrence.offset >= 0
     };
@@ -472,7 +474,10 @@ pub fn apply(
         Kind::Access { bytes, .. } => {
             occurrence.offset < 0 && occurrence.offset + bytes.unwrap_or(1) > 0
         }
-        _ => false,
+        Kind::Address { reach, .. } => {
+            occurrence.offset >= 0 && *reach < 0 || occurrence.offset < 0 && *reach >= 8
+        }
+        Kind::Register { reach } => *reach >= 8,
     });
     let registers: Vec<&Occurrence> = all
         .iter()
