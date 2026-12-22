@@ -1,0 +1,652 @@
+//! What x86-64 machine code keeps in registers over its own calls.
+//!
+//! A convention says which registers a call may destroy, and a compiler that
+//! knows the callee's code knows better: GCC (`-fipa-ra`) and MSVC keep a
+//! value in a volatile register across a call of a function that leaves the
+//! register alone. That a callee destroys a register is therefore a claim,
+//! and it needs evidence here: code of the callee, or of a function it calls,
+//! that writes the register, or a call no compiler sees into (through a
+//! pointer or an import), before which every compiler gives up its volatile
+//! registers. A limit reached, a body not found and a register that cannot
+//! be followed leave the answer open, and whoever asks takes an open answer
+//! for "may still be there".
+//!
+//! The registers of a mask ([`Registers`]) are numbered as x86 encodes them:
+//! bit N for general-purpose register N (RAX, RCX, RDX, RBX, ...), bit
+//! `16 + N` for XMM N of the first eight.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use iced_x86::{
+    Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess,
+    OpKind, Register,
+};
+
+use super::calls::argument_registers;
+use crate::ir::{CallConvention, ControlTarget, Effect, FunctionIr, InstructionIr};
+
+/// A set of registers, as the module says.
+pub type Registers = u32;
+
+/// The register of `name` (`"r8"`, `"xmm2"`), as its bit's number.
+pub fn number(name: &str) -> Option<usize> {
+    if let Some(vector) = name.strip_prefix("xmm") {
+        return vector
+            .parse()
+            .ok()
+            .filter(|&vector: &usize| vector < 8)
+            .map(|vector| 16 + vector);
+    }
+    [
+        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12",
+        "r13", "r14", "r15",
+    ]
+    .iter()
+    .position(|register| *register == name)
+}
+
+/// The registers a call may destroy under `convention`.
+pub fn volatile(convention: CallConvention) -> Registers {
+    let general = 1 | 1 << 1 | 1 << 2 | 0b1111 << 8;
+    match convention {
+        CallConvention::SysvAmd64 => general | 1 << 6 | 1 << 7 | 0xff << 16,
+        _ => general | 0x3f << 16,
+    }
+}
+
+/// The general-purpose registers volatile under both conventions.
+const VOLATILE_EVERYWHERE: Registers = 0b1111_0000_0111;
+
+/// Which registers one body writes, itself and through what it calls: the
+/// parts [`written`] puts together.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Writes {
+    /// Registers an instruction writes, anywhere and in any part.
+    pub own: Registers,
+    /// A call or a jump through a pointer: what is there may use every
+    /// volatile register, and no compiler takes it for less.
+    pub unseen: bool,
+    /// Calls and jumps out by address, and through pointer slots at a
+    /// fixed address (an import's).
+    pub callees: Vec<u64>,
+    pub slots: Vec<u64>,
+    /// Volatile registers a `pop` writes: a routine in assembly that saves
+    /// its caller's registers (a profiling hook) hands them back.
+    pub popped: Registers,
+}
+
+/// One condition of a value that outlived calls: the callee of this address
+/// (or behind this slot) left this register alone.
+pub type Survived = (u64, u8);
+
+/// What may become of the entry value of an argument register after a call
+/// of the body that may have left it in its register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Late {
+    /// An instruction reads it, code not known receives it, or it is
+    /// returned.
+    Used,
+    /// The function at the address receives it in the register of this bit
+    /// of [`argument_registers`].
+    Passed(u64, u32),
+}
+
+/// The integer argument registers whose entry value may be read after a
+/// call, each fact true only if every callee named kept the value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LateUses {
+    pub conditions: Vec<Survived>,
+    /// The bit of the register received, what becomes of it, and the
+    /// `conditions` (by index) it needs.
+    pub facts: Vec<(u32, Late, u128)>,
+}
+
+/// How many alternatives a register keeps before they are taken together.
+const MAX_WAYS: usize = 6;
+/// Conditions or callees one body numbers; what lies past them is left out,
+/// which claims less.
+const MAX_NAMED: usize = 127;
+
+/// Adds `way` to `ways`, a list of sets none of which holds another. Fewer
+/// members claim less, so past the limit the common members stand for all.
+fn add_way(ways: &mut Vec<u128>, way: u128) -> bool {
+    if ways.iter().any(|known| known & !way == 0) {
+        return false;
+    }
+    ways.retain(|known| way & !known != 0);
+    ways.push(way);
+    if ways.len() > MAX_WAYS {
+        let common = ways.iter().fold(u128::MAX, |all, way| all & way);
+        *ways = vec![common];
+    }
+    true
+}
+
+/// Numbers `item` in `names`.
+fn numbered<T: PartialEq>(names: &mut Vec<T>, item: T) -> Option<u32> {
+    if let Some(known) = names.iter().position(|name| *name == item) {
+        return Some(known as u32);
+    }
+    (names.len() < MAX_NAMED).then(|| {
+        names.push(item);
+        names.len() as u32 - 1
+    })
+}
+
+enum Callee {
+    /// Code of the image, by address.
+    Direct(u64),
+    /// Through the pointer at a fixed address.
+    Slot(u64),
+    Unseen,
+}
+
+struct Step<'a> {
+    source: &'a InstructionIr,
+    decoded: Instruction,
+    reads: Registers,
+    writes: Registers,
+    /// Registers written whole: nothing of the value before is left.
+    whole: Registers,
+    call: Option<(Callee, Option<CallConvention>)>,
+}
+
+/// The bit of `register`, when it is one of a mask's.
+fn bit(register: Register) -> Registers {
+    let full = register.full_register();
+    if full.is_gpr() {
+        1 << full.number()
+    } else if full.is_vector_register() && full.number() < 8 {
+        1 << (16 + full.number())
+    } else {
+        0
+    }
+}
+
+/// The instruction with the registers it names; `None` when its bytes do
+/// not decode.
+fn step<'a>(source: &'a InstructionIr, factory: &mut InstructionInfoFactory) -> Option<Step<'a>> {
+    let bytes = crate::ir::decode_hex(source.bytes.as_str())?;
+    let decoded = Decoder::with_ip(64, &bytes, source.address, DecoderOptions::NONE).decode();
+    if decoded.is_invalid() {
+        return None;
+    }
+    let (mut reads, mut writes, mut whole) = (0, 0, 0);
+    // `vzeroupper` leaves the XMM registers alone.
+    let clears_upper = decoded.mnemonic() == Mnemonic::Vzeroupper;
+    for used in factory.info(&decoded).used_registers() {
+        let register = used.register();
+        let mask = if clears_upper { 0 } else { bit(register) };
+        match used.access() {
+            OpAccess::None | OpAccess::NoMemAccess => {}
+            OpAccess::Read | OpAccess::CondRead => reads |= mask,
+            OpAccess::Write => {
+                writes |= mask;
+                // A 32-bit write clears the rest; a vector write may leave
+                // the upper lanes.
+                if register.is_gpr() && register.size() >= 4 {
+                    whole |= mask;
+                }
+            }
+            OpAccess::CondWrite => writes |= mask,
+            OpAccess::ReadWrite | OpAccess::ReadCondWrite => {
+                reads |= mask;
+                writes |= mask;
+            }
+        }
+    }
+    let call = source.effects.iter().find_map(|effect| {
+        let (target, convention) = match effect {
+            Effect::AbiCall {
+                target, convention, ..
+            } => (target, Some(*convention)),
+            Effect::Call { target } => (target, None),
+            _ => return None,
+        };
+        let callee = match target {
+            ControlTarget::Direct { address } => Callee::Direct(*address),
+            _ => crate::callee_effects::pointer_slot(target).map_or(Callee::Unseen, Callee::Slot),
+        };
+        Some((callee, convention))
+    });
+    Some(Step {
+        source,
+        decoded,
+        reads,
+        writes,
+        whole: whole & !reads,
+        call,
+    })
+}
+
+/// The registers a call hands back as the IR says (a stack probe's).
+fn handed_back(source: &InstructionIr) -> Registers {
+    crate::callee_effects::kept_registers(&source.effects)
+        .into_iter()
+        .filter_map(number)
+        .fold(0, |mask, register| mask | 1 << register)
+}
+
+/// Where a jump that ends a block leaves the body: `Some(Some(address))`
+/// for an address outside its blocks, `Some(None)` for one not known.
+fn leaves(
+    step: &Step<'_>,
+    successors: &[u64],
+    inside: &HashMap<u64, usize>,
+) -> Option<Option<u64>> {
+    match step.decoded.flow_control() {
+        FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch => {
+            let target = step.decoded.near_branch_target();
+            (!inside.contains_key(&target)).then_some(Some(target))
+        }
+        FlowControl::IndirectBranch if successors.is_empty() => Some(None),
+        _ => None,
+    }
+}
+
+fn places(ir: &FunctionIr) -> HashMap<u64, usize> {
+    ir.blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| (block.start, index))
+        .collect()
+}
+
+/// The [`Writes`] of the instructions of `ir` that `counts` takes for the
+/// function's own.
+pub fn writes(ir: &FunctionIr, counts: impl Fn(u64) -> bool) -> Writes {
+    let inside = places(ir);
+    let mut factory = InstructionInfoFactory::new();
+    let mut found = Writes::default();
+    let (mut callees, mut slots) = (BTreeSet::new(), BTreeSet::new());
+    for block in &ir.blocks {
+        for source in &block.instructions {
+            if !counts(source.address) {
+                continue;
+            }
+            let Some(step) = step(source, &mut factory) else {
+                continue;
+            };
+            found.own |= step.writes;
+            if step.decoded.mnemonic() == Mnemonic::Pop {
+                found.popped |= step.writes & VOLATILE_EVERYWHERE;
+            }
+            match step.call {
+                Some((Callee::Direct(address), _)) => {
+                    callees.insert(address);
+                }
+                Some((Callee::Slot(slot), _)) => {
+                    slots.insert(slot);
+                }
+                Some((Callee::Unseen, _)) => found.unseen = true,
+                None => match leaves(&step, &block.successors, &inside) {
+                    Some(Some(address)) => {
+                        callees.insert(address);
+                    }
+                    // Through a fixed slot (an import's stub) or a register.
+                    Some(None) if step.decoded.is_ip_rel_memory_operand() => {
+                        slots.insert(step.decoded.ip_rel_memory_address());
+                    }
+                    Some(None) => found.unseen = true,
+                    None => {}
+                },
+            }
+        }
+    }
+    found.callees = callees.into_iter().collect();
+    found.slots = slots.into_iter().collect();
+    found
+}
+
+/// The registers the function at `entry` destroys as a compiler reckons it:
+/// what its code or a function it reaches writes, and every volatile one
+/// where it calls what no compiler sees into. Each bit has its evidence; one
+/// not set says nothing. `import` as for `resolve_float_results`.
+pub fn written(
+    entry: u64,
+    convention: CallConvention,
+    body: &mut dyn FnMut(u64) -> Option<Writes>,
+    import: &dyn Fn(u64) -> Option<super::callee_reads::Import>,
+) -> Registers {
+    use super::callee_reads::Import;
+    let all = volatile(convention);
+    let mut found = 0;
+    let mut seen = BTreeSet::new();
+    let mut work = vec![entry];
+    let mut next = Vec::new();
+    // Nearest functions first: most reach a call through a pointer soon.
+    while !work.is_empty() {
+        for address in work.drain(..) {
+            if !seen.insert(address) {
+                continue;
+            }
+            match import(address) {
+                Some(Import::Convention) => return all,
+                Some(Import::StackProbe) => continue,
+                None => {}
+            }
+            let Some(writes) = body(address).filter(|writes| writes.popped == 0) else {
+                continue;
+            };
+            found |= writes.own & all;
+            if writes.unseen
+                || writes
+                    .slots
+                    .iter()
+                    .any(|&slot| !matches!(import(slot), Some(Import::StackProbe)))
+            {
+                return all;
+            }
+            if found == all {
+                return all;
+            }
+            next.extend(writes.callees);
+        }
+        std::mem::swap(&mut work, &mut next);
+    }
+    found
+}
+
+/// What may become of the argument registers' entry values after calls of
+/// `ir` ([`LateUses`]); what happens to them before is
+/// `callee_reads::register_uses`'s to say. `None` when an instruction does
+/// not decode.
+pub fn late_uses(ir: &FunctionIr, convention: CallConvention) -> Option<LateUses> {
+    /// In a register: the argument it came in, whether a call lies between,
+    /// and the ways it can have got here.
+    type State = BTreeMap<(u8, u8, bool), Vec<u128>>;
+    let arguments: Vec<u8> = argument_registers(convention)
+        .iter()
+        .map(|name| number(name).map(|number| number as u8))
+        .collect::<Option<_>>()?;
+    let mut factory = InstructionInfoFactory::new();
+    let mut code: Vec<Vec<Step<'_>>> = Vec::with_capacity(ir.blocks.len());
+    let mut calls = false;
+    for block in &ir.blocks {
+        let steps = block
+            .instructions
+            .iter()
+            .map(|source| step(source, &mut factory))
+            .collect::<Option<Vec<_>>>()?;
+        calls |= steps.iter().any(|step| step.call.is_some());
+        code.push(steps);
+    }
+    let mut late = LateUses::default();
+    if !calls {
+        return Some(late);
+    }
+    let inside = places(ir);
+    let all = volatile(convention);
+    let mut facts: BTreeMap<(u32, Late), Vec<u128>> = BTreeMap::new();
+    let mut states: Vec<State> = vec![State::new(); ir.blocks.len()];
+    let entry = *inside.get(&ir.entry)?;
+    for (index, &register) in arguments.iter().enumerate() {
+        states[entry].insert((register, index as u8, false), vec![0]);
+    }
+    let mut work: Vec<usize> = (0..ir.blocks.len()).rev().collect();
+    while let Some(index) = work.pop() {
+        let block = &ir.blocks[index];
+        let mut state = states[index].clone();
+        // What a call or a jump out receives of the late values.
+        let receives = |facts: &mut BTreeMap<(u32, Late), Vec<u128>>,
+                        state: &State,
+                        target: Option<u64>| {
+            for ((register, argument, after), ways) in state {
+                let Some(place) = arguments.iter().position(|known| known == register) else {
+                    continue;
+                };
+                if !after {
+                    continue;
+                }
+                let late = target.map_or(Late::Used, |address| Late::Passed(address, 1 << place));
+                let known = facts.entry((1 << argument, late)).or_default();
+                for &way in ways {
+                    add_way(known, way);
+                }
+            }
+        };
+        for (position, step) in code[index].iter().enumerate() {
+            let last = position + 1 == code[index].len();
+            let out = last
+                .then(|| leaves(step, &block.successors, &inside))
+                .flatten();
+            if let Some((callee, called)) = &step.call {
+                let target = match callee {
+                    Callee::Direct(address) if *called == Some(convention) => Some(*address),
+                    _ => None,
+                };
+                receives(&mut facts, &state, target);
+                let back = handed_back(step.source);
+                let mut after = State::new();
+                for ((register, argument, _), ways) in state {
+                    let mask = 1u32 << register;
+                    let condition = if all & mask == 0 || back & mask != 0 {
+                        0
+                    } else {
+                        match callee {
+                            Callee::Direct(address) | Callee::Slot(address) => {
+                                numbered(&mut late.conditions, (*address, register))
+                                    .map_or(0, |number| 1 << number)
+                            }
+                            Callee::Unseen => continue,
+                        }
+                    };
+                    let kept = after.entry((register, argument, true)).or_default();
+                    for way in ways {
+                        add_way(kept, way | condition);
+                    }
+                }
+                state = after;
+                continue;
+            }
+            if let Some(target) = out {
+                receives(&mut facts, &state, target);
+            }
+            // A copy into another register is no use of its own, and an
+            // operation that clears a register does not read it.
+            let same = step.decoded.op_count() == 2
+                && step.decoded.op0_kind() == OpKind::Register
+                && step.decoded.op1_kind() == OpKind::Register;
+            let copy = same && step.decoded.mnemonic() == Mnemonic::Mov;
+            let clears = same
+                && matches!(step.decoded.mnemonic(), Mnemonic::Xor | Mnemonic::Sub)
+                && step.decoded.op0_register() == step.decoded.op1_register();
+            let mut reads = if clears { 0 } else { step.reads };
+            if step.decoded.flow_control() == FlowControl::Return {
+                // RAX, and the second half of a System V result.
+                reads |= 1;
+                if convention == CallConvention::SysvAmd64 {
+                    reads |= 1 << 2;
+                }
+            }
+            let held: Vec<(u8, bool, Vec<u128>)> = state
+                .iter()
+                .filter(|((register, ..), _)| reads & (1 << register) != 0)
+                .map(|(&(_, argument, after), ways)| (argument, after, ways.clone()))
+                .collect();
+            if !copy {
+                for (argument, _, ways) in held.iter().filter(|(_, after, _)| *after) {
+                    let known = facts.entry((1 << argument, Late::Used)).or_default();
+                    for &way in ways {
+                        add_way(known, way);
+                    }
+                }
+            }
+            state.retain(|(register, ..), _| step.whole & (1 << register) == 0);
+            for register in (0..16u8).filter(|register| step.writes & (1 << register) != 0) {
+                for (argument, after, ways) in &held {
+                    let kept = state.entry((register, *argument, *after)).or_default();
+                    for &way in ways {
+                        add_way(kept, way);
+                    }
+                }
+            }
+        }
+        for next in &block.successors {
+            let Some(&next) = inside.get(next) else {
+                continue;
+            };
+            let mut changed = false;
+            for (&place, ways) in &state {
+                let into = states[next].entry(place).or_default();
+                for &way in ways {
+                    changed |= add_way(into, way);
+                }
+            }
+            if changed && !work.contains(&next) {
+                work.push(next);
+            }
+        }
+    }
+    late.facts = facts
+        .into_iter()
+        .flat_map(|((argument, what), ways)| ways.into_iter().map(move |way| (argument, what, way)))
+        .collect();
+    Some(late)
+}
+
+/// What the calls since a register was last written may have done to it:
+/// one list of callees per way to the place, and the register holds nothing
+/// of the function's there when some callee of every way destroys it. An
+/// empty way is one without a call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Since {
+    ways: Vec<Vec<Called>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Called {
+    /// Code or an import's stub, by address.
+    At(u64),
+    /// Through a pointer or an import's slot: destroys every volatile register.
+    Unseen,
+}
+
+impl Since {
+    /// Whether every way passes a callee that `destroys` the register.
+    pub fn destroyed(&self, mut destroys: impl FnMut(u64) -> bool) -> bool {
+        !self.ways.is_empty()
+            && self.ways.iter().all(|way| {
+                way.iter().any(|called| match called {
+                    Called::Unseen => true,
+                    Called::At(address) => destroys(*address),
+                })
+            })
+    }
+}
+
+/// At each call and jump out of `ir` named in `at`, for each integer argument
+/// register of Microsoft x64 and the XMM register of its position, what the
+/// calls since its last write may have done to it. Empty when an
+/// instruction does not decode. `keeps` says whether the function behind the
+/// pointer at an address leaves the registers alone.
+pub fn since_written(
+    ir: &FunctionIr,
+    at: &BTreeSet<u64>,
+    keeps: impl Fn(u64) -> bool,
+) -> BTreeMap<u64, [[Since; 2]; 4]> {
+    const PLACES: [[u8; 2]; 4] = [[1, 16], [2, 17], [8, 18], [9, 19]];
+    let mut found = BTreeMap::new();
+    if at.is_empty() {
+        return found;
+    }
+    let mut factory = InstructionInfoFactory::new();
+    let mut code: Vec<Vec<Step<'_>>> = Vec::with_capacity(ir.blocks.len());
+    for block in &ir.blocks {
+        let Some(steps) = block
+            .instructions
+            .iter()
+            .map(|source| step(source, &mut factory))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return found;
+        };
+        code.push(steps);
+    }
+    let inside = places(ir);
+    let Some(&entry) = inside.get(&ir.entry) else {
+        return found;
+    };
+    let mut names: Vec<Called> = Vec::new();
+    type State = [[Vec<u128>; 2]; 4];
+    let mut states: Vec<State> = vec![State::default(); ir.blocks.len()];
+    states[entry] = std::array::from_fn(|_| [vec![0], vec![0]]);
+    let mut work: Vec<usize> = (0..ir.blocks.len()).rev().collect();
+    let mut settled = false;
+    loop {
+        let Some(index) = work.pop() else {
+            if settled {
+                break;
+            }
+            // Once more over every block, with the final states.
+            settled = true;
+            work = (0..ir.blocks.len()).collect();
+            continue;
+        };
+        let mut state = states[index].clone();
+        for step in &code[index] {
+            if settled && at.contains(&step.source.address) {
+                let listed = |ways: &Vec<u128>| Since {
+                    ways: ways
+                        .iter()
+                        .map(|way| {
+                            names
+                                .iter()
+                                .enumerate()
+                                .filter(|(number, _)| way & (1 << number) != 0)
+                                .map(|(_, called)| *called)
+                                .collect()
+                        })
+                        .collect(),
+                };
+                found.insert(
+                    step.source.address,
+                    std::array::from_fn(|place| {
+                        std::array::from_fn(|kind| listed(&state[place][kind]))
+                    }),
+                );
+            }
+            let called = step.call.as_ref().and_then(|(callee, _)| match callee {
+                Callee::Direct(address) => Some(Called::At(*address)),
+                Callee::Slot(slot) if keeps(*slot) => None,
+                Callee::Slot(_) | Callee::Unseen => Some(Called::Unseen),
+            });
+            let number = called.and_then(|called| numbered(&mut names, called));
+            let back = handed_back(step.source);
+            for (place, kinds) in PLACES.iter().zip(&mut state) {
+                for (&register, ways) in place.iter().zip(kinds) {
+                    let mask = 1u32 << register;
+                    if step.call.is_some() {
+                        if let Some(number) = number.filter(|_| back & mask == 0) {
+                            for way in ways.iter_mut() {
+                                *way |= 1 << number;
+                            }
+                        }
+                    } else if step.writes & mask != 0 && !ways.is_empty() {
+                        *ways = vec![0];
+                    }
+                }
+            }
+        }
+        if settled {
+            continue;
+        }
+        for next in &ir.blocks[index].successors {
+            let Some(&next) = inside.get(next) else {
+                continue;
+            };
+            let mut changed = false;
+            for (into, from) in states[next].iter_mut().zip(&state) {
+                for (into, from) in into.iter_mut().zip(from) {
+                    for &way in from {
+                        changed |= add_way(into, way);
+                    }
+                }
+            }
+            if changed && !work.contains(&next) {
+                work.push(next);
+            }
+        }
+    }
+    found
+}

@@ -248,6 +248,11 @@ pub struct Sites {
     /// that no path reaches it with a value written and not read since
     /// ([`read_integers`]).
     pub read_integers: BTreeMap<u64, u8>,
+    /// Microsoft x64: at a call or a jump out whose callee may hand its
+    /// stack arguments on, what the calls since each argument register was
+    /// last written may have done to it
+    /// ([`super::register_flow::since_written`]).
+    pub since_written: BTreeMap<u64, [[super::register_flow::Since; 2]; 4]>,
 }
 
 impl Sites {
@@ -260,6 +265,7 @@ impl Sites {
         shared: false,
         pair: None,
         read_integers: BTreeMap::new(),
+        since_written: BTreeMap::new(),
     };
 
     pub fn is_empty(&self) -> bool {
