@@ -7484,6 +7484,21 @@ impl Printer<'_> {
             else {
                 continue;
             };
+            // Overloads print alike: the address tells which is meant, and
+            // no call of the name is taken for it by its text.
+            let alike = self.calls.calls.iter().any(|other| {
+                other.target != call.target
+                    && match (&other.name, other.target) {
+                        (Some(name), _) => *name == callee,
+                        (None, Some(target)) => format!("sub_{target:x}") == callee,
+                        (None, None) => false,
+                    }
+            });
+            let callee = if alike {
+                format!("{callee}@0x{target:x}")
+            } else {
+                callee
+            };
             let entry = format!("{callee} {}", names.join(" "));
             if !unread.contains(&entry) {
                 unread.push(entry);
