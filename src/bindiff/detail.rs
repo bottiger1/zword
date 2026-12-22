@@ -1275,7 +1275,7 @@ impl<'a> Normaliser<'a> {
             };
             return self.once(format!("p{pair}"), class, &text, &hex(address));
         }
-        let own = [b'o', b'n'][usize::from(self.is_new)];
+        let own = b"on"[usize::from(self.is_new)];
         let code = self.places.sides[usize::from(self.is_new)]
             .code
             .get(&address)
@@ -1960,7 +1960,7 @@ pub(crate) fn pseudocode(
     raw: bool,
     offset: usize,
     limit: usize,
-) -> (Value, Vec<(Vec<String>, Vec<String>)>) {
+) -> (Value, align::Hunks) {
     // The addresses each body's instructions use as addresses (memory
     // operands, transfers, immediates the decoder proved to be addresses,
     // and those plus a displacement).

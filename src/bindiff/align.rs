@@ -35,6 +35,9 @@ const MAX_CANDIDATES: usize = 48;
 /// Names listed in a reply.
 const MAX_LISTED: usize = 64;
 
+/// The removed and the added lines of each hunk.
+pub(crate) type Hunks = Vec<(Vec<String>, Vec<String>)>;
+
 /// What a marked token of a text names.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Class {
@@ -972,7 +975,7 @@ pub(crate) struct Compared {
     /// Hunk lines, then one line per moved block.
     pub lines: Vec<Value>,
     /// The changed lines as shown, removed and added, per hunk: for notes.
-    pub changed: Vec<(Vec<String>, Vec<String>)>,
+    pub changed: Hunks,
     pub removed: usize,
     pub added: usize,
     pub moved: usize,
@@ -1150,7 +1153,7 @@ pub(crate) fn compare(old: &Text, new: &Text) -> Compared {
     // What is declared: a type per variable, compared where the variable
     // (or place) has a counterpart.
     let mut hunks = Vec::new();
-    let mut changes: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    let mut changes: Hunks = Vec::new();
     let (mut removed, mut added) = (0, 0);
     let read = |text: &Text, marked: &str, reading: Reading<'_>| {
         show(&pieces(marked), |entity| {
