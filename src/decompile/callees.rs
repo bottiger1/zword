@@ -1555,6 +1555,8 @@ impl CalleeNames {
             variadic,
             floats: 0,
             by_value: 0,
+            floats_more: 0,
+            inherits: false,
             ..
         } = itanium_counts(raw, &self.structor_twins)?
         else {
@@ -4808,21 +4810,32 @@ fn itanium_counts(raw: &str, twins: &HashSet<Box<str>>) -> Option<ItaniumCounts>
             hidden: false,
             variadic: false,
             floats: 0,
+            floats_more: 0,
             by_value: 0,
+            inherits: false,
             fixed: true,
         });
     }
     let shape = crate::classes::demangle::itanium_parameter_shape(symbol)?;
-    let least = shape.parameters
-        + usize::from(shape.this == Some(true))
-        + usize::from(shape.in_charge)
-        + usize::from(shape.vtt == Some(true));
     // A VTT the symbol leaves open counts as one more argument, unless
     // the complete-object structor shares the body.
     let vtt = shape
         .vtt
         .or_else(|| twins.contains(symbol).then_some(false));
-    let more = usize::from(shape.this.is_none())
+    // An inheriting constructor of a class with a virtual base may be passed
+    // none of the declared parameters.
+    let inherits = shape.inherits && vtt.is_none();
+    let (parameters, floats) = if inherits {
+        (0, 0)
+    } else {
+        (shape.parameters, shape.floats)
+    };
+    let least = parameters
+        + usize::from(shape.this == Some(true))
+        + usize::from(shape.in_charge)
+        + usize::from(shape.vtt == Some(true));
+    let more = shape.parameters - parameters
+        + usize::from(shape.this.is_none())
         + usize::from(shape.hidden_result.is_none())
         + usize::from(vtt.is_none());
     Some(ItaniumCounts {
@@ -4830,8 +4843,10 @@ fn itanium_counts(raw: &str, twins: &HashSet<Box<str>>) -> Option<ItaniumCounts>
         more,
         hidden: shape.hidden_result.is_none(),
         variadic: shape.variadic,
-        floats: shape.floats,
+        floats,
+        floats_more: shape.floats - floats,
         by_value: shape.by_value,
+        inherits,
         fixed: false,
     })
 }
@@ -4839,15 +4854,19 @@ fn itanium_counts(raw: &str, twins: &HashSet<Box<str>>) -> Option<ItaniumCounts>
 /// The integer arguments an Itanium symbol says a call passes: `least`, at
 /// most `more` beside them (a `this`, a hidden result pointer, `hidden`, or
 /// a VTT the symbol leaves open), and any number after those when the
-/// function is variadic; `floats` in SSE registers, and `by_value` whose
-/// place the symbol does not say.
+/// function is variadic; `floats` in SSE registers, at most `floats_more`
+/// beside them, and `by_value` whose place the symbol does not say. Of a
+/// constructor that `inherits` the declared parameters are only possible
+/// ([`CallShape::inherits`](crate::classes::demangle::CallShape::inherits)).
 struct ItaniumCounts {
     least: usize,
     more: usize,
     hidden: bool,
     variadic: bool,
     floats: usize,
+    floats_more: usize,
     by_value: usize,
+    inherits: bool,
     fixed: bool,
 }
 
@@ -4870,10 +4889,10 @@ fn symbol_bounds<'a>(
                 least: byte(counts.least),
                 most: (!counts.variadic).then(|| byte(counts.least + more)),
                 hidden: counts.hidden,
-                by_value: counts.by_value != 0 || counts.floats > 8,
+                by_value: counts.by_value != 0 || counts.floats + counts.floats_more > 8,
                 floats: byte(counts.floats).min(8),
                 floats_most: (!counts.variadic)
-                    .then(|| byte(counts.floats + 2 * counts.by_value).min(8)),
+                    .then(|| byte(counts.floats + counts.floats_more + 2 * counts.by_value).min(8)),
                 saved: 0,
                 fixed: counts.fixed,
             }

@@ -98,3 +98,30 @@ fn a_register_in_the_place_of_a_this_is_only_possible() {
         "{text}"
     );
 }
+
+/// The base-object variant of a constructor `Mid` inherits from its virtual
+/// base takes `this` and the VTT: the most derived object calls `Base`, and
+/// GCC leaves the parameters out. `Side` inherits from a plain base (another
+/// one is virtual), and takes all.
+#[test]
+fn an_inheriting_constructor_of_a_virtual_base_takes_no_parameters() {
+    let gcc = Fixture::of("places_gcc.so");
+    let mid = "_ZN3MidCI24BaseEiiii";
+    assert_eq!(parameters(&gcc.text(mid)), ["rdi", "rsi"]);
+    let text = gcc.text("_ZN4Low1C2Eii");
+    assert!(
+        call(&text, "Mid::Base").starts_with("Mid::Base(rdi, (uint64_t)rsi + 8)"),
+        "{text}"
+    );
+    assert_eq!(parameters(&text), ["rdi", "rsi", "rdx", "rcx"], "{text}");
+    let side = "_ZN4SideCI24BaseEiiii";
+    assert_eq!(
+        parameters(&gcc.text(side)),
+        ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
+    );
+    let text = gcc.text("_ZN6Under1C2Eii");
+    assert!(
+        call(&text, "Side::Base").starts_with("Side::Base(rdi, (uint64_t)rsi + 8, rdx, 7, 3, 4)"),
+        "{text}"
+    );
+}

@@ -721,6 +721,31 @@ fn the_symbols_of_a_defined_function_bound_its_arguments() {
     );
 }
 
+/// `zoo::Mid::Mid(int, long, double)` inherited from `zoo::Base`. The
+/// complete-object variant takes all of it. The base-object one takes
+/// `this` and the VTT alone where `Base` is a virtual base (GCC and the
+/// Itanium ABI leave the parameters out: the most derived object calls that
+/// constructor), all of it and a VTT where another base is virtual, and is
+/// the complete-object one where none is.
+#[test]
+fn an_inheriting_constructor_may_be_passed_none_of_its_parameters() {
+    let bounds = |name: &str, twins: &[&str]| {
+        let twins = twins.iter().map(|&twin| twin.into()).collect();
+        symbol_bounds([(0x1000, name)].into_iter(), &twins)
+            .get(&0x1000)
+            .map(|told| (told.least, told.most, told.floats, told.floats_most))
+    };
+    let (whole, base) = ("_ZN3zoo3MidCI1NS_4BaseEEild", "_ZN3zoo3MidCI2NS_4BaseEEild");
+    assert_eq!(bounds(whole, &[]), Some((3, Some(3), 1, Some(1))));
+    assert_eq!(bounds(base, &[]), Some((1, Some(4), 0, Some(1))));
+    assert_eq!(bounds(base, &[base]), Some((3, Some(3), 1, Some(1))));
+    // An ordinary constructor is passed what it declares.
+    assert_eq!(
+        bounds("_ZN3zoo3MidC2Eild", &[]),
+        Some((3, Some(4), 1, Some(1)))
+    );
+}
+
 #[test]
 fn structor_twins_differ_only_in_the_structor_kind() {
     assert!(structor_twin("_ZN3zoo6AnimalC1El", "_ZN3zoo6AnimalC2El"));
