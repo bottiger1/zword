@@ -2,7 +2,8 @@
 # build.sh gcc: kept.so, with DWARF in it (gcc 13.3.0).
 # build.sh lines: lines.so, the same with -g1, whose DWARF names functions
 # without their parameters and types.
-# build.sh string: string.so, string.c with DWARF in it.
+# build.sh call: call.so, call.c with DWARF in it, its functions with the
+# parameters of the source.
 # build.sh msvc: kept.dll with kept.pdb, and old.dll with old.pdb, by MSVC
 # 14.50 (cl.exe 19.50.35741, x64) under Wine with msvc-wine, without the C
 # runtime, with whole-program optimization and link-time code generation. Run with MSVC's bin/x64 on
@@ -15,9 +16,9 @@ gcc)
     gcc -O2 -g -fPIC -fcf-protection=none -fvisibility=hidden -shared -nostdlib \
         -Wl,--build-id=none -o kept.so kept.c
     ;;
-string)
+call)
     gcc -O2 -g -fPIC -fcf-protection=none -fvisibility=hidden -shared -nostdlib \
-        -Wl,--build-id=none -o string.so string.c
+        -fno-ipa-sra -Wl,--build-id=none -o call.so call.c
     ;;
 lines)
     gcc -O2 -g1 -fPIC -fcf-protection=none -fvisibility=hidden -shared -nostdlib \

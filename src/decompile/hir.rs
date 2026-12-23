@@ -1332,6 +1332,11 @@ pub struct Function {
     /// (`pipeline::unknown_float_returns`). Not stored.
     #[serde(skip)]
     pub ambiguous_returns: Vec<(BlockId, String)>,
+    /// The entry stack pointer a return finds in RAX is what a Microsoft
+    /// x64 prologue left there (`callee_effects::prologue_copy_returned`),
+    /// not a result. Not stored.
+    #[serde(skip)]
+    pub prologue_copy_returned: bool,
     /// What the function's return type rests on, and what the text says
     /// of it (`return_type::classify`). Not stored.
     #[serde(skip)]

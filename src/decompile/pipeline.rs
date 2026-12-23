@@ -4029,14 +4029,14 @@ fn keep_floats_across_calls(
 /// Microsoft x64 calls never write (`CalleeSource::left_alone`): GCC
 /// (`-fipa-ra`) and MSVC (in one unit, or with /LTCG) keep arguments of a
 /// later call, a result and other values in them. Returns the callees that
-/// leave RAX alone, which is not added
-/// (`crate::callee_effects::keep_result_where_read`).
+/// leave RAX alone, which is not added, and whether they leave XMM0 alone too
+/// (`crate::callee_effects::keep_result`).
 fn keep_untouched_registers(
     ir: &FunctionIr,
     callees: &dyn CalleeSource,
     kept: &mut Vec<(u64, Vec<String>)>,
-) -> BTreeSet<u64> {
-    let mut result_kept = BTreeSet::new();
+) -> BTreeMap<u64, bool> {
+    let mut result_kept = BTreeMap::new();
     let mut asked = BTreeSet::new();
     for instruction in ir.blocks.iter().flat_map(|block| &block.instructions) {
         let [
@@ -4053,12 +4053,10 @@ fn keep_untouched_registers(
             continue;
         }
         let mut roots = super::register_flow::names(callees.left_alone(*address, *convention));
-        roots.retain(|root| {
-            if root == "rax" {
-                result_kept.insert(*address);
-            }
-            root != "rax"
-        });
+        if roots.iter().any(|root| root == "rax") {
+            result_kept.insert(*address, roots.iter().any(|root| root == "xmm0"));
+            roots.retain(|root| root != "rax");
+        }
         if roots.is_empty() {
             continue;
         }
@@ -4308,7 +4306,7 @@ pub(crate) fn native(
     // The callees known to leave XMM0 as it was (`keep_floats_across_calls`).
     let mut xmm0_kept = BTreeSet::new();
     // The callees known to leave RAX as it was.
-    let mut result_kept = BTreeSet::new();
+    let mut result_kept = BTreeMap::new();
     // The XMM argument registers each callee is known to leave as they
     // were, as bits (XMM0 to XMM3).
     let mut xmm_kept: BTreeMap<u64, u8> = BTreeMap::new();
@@ -4329,7 +4327,7 @@ pub(crate) fn native(
             keep_floats_across_calls(&ir, callees, &mut side.kept_across_calls);
             result_kept = keep_untouched_registers(&ir, callees, &mut side.kept_across_calls);
             crate::callee_effects::keep_across_calls(&mut ir, &side.kept_across_calls);
-            crate::callee_effects::keep_result_where_read(&mut ir, &result_kept);
+            crate::callee_effects::keep_result(&mut ir, &result_kept);
             xmm0_kept = side
                 .kept_across_calls
                 .iter()
@@ -4500,7 +4498,7 @@ pub(crate) fn native(
                     &mut again,
                     &trimmed_side.kept_across_calls,
                 );
-                crate::callee_effects::keep_result_where_read(&mut again, &result_kept);
+                crate::callee_effects::keep_result(&mut again, &result_kept);
                 let retry_options = BuildOptions {
                     work_budget: options.work_budget.saturating_sub(earlier),
                     ..options.clone()
@@ -4539,6 +4537,11 @@ pub(crate) fn native(
     match built {
         Ok(build) => {
             let mut function = build.function;
+            function.prologue_copy_returned =
+                matches!(
+                    calls::function_convention(&ir, side.as_ref()),
+                    Some(CallConvention::MicrosoftX64)
+                ) && crate::callee_effects::prologue_copy_returned(&ir);
             // Read before any pass removes a store into the return address.
             // A part of another function, or a landing pad's routine, starts
             // in that function's frame: its entry stack pointer does not

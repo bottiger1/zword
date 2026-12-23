@@ -13691,8 +13691,8 @@ fn the_readable_view_names_no_slots_of_a_part_of_a_function() {
 }
 
 /// `says` names a string, then keeps its result in RAX over the call of a
-/// function that returns nothing (`string.so` of fixture `kept_result`), and
-/// its text returns nothing: with the prototypes it is partial. The excerpt
+/// function that returns nothing (`call.so` of fixture `kept_result`), and
+/// its text returns what that call does: with the prototypes it is partial. The excerpt
 /// around the string's use, which shows them, says so where the text of the
 /// row, which does not, is cut.
 #[test]
@@ -13700,8 +13700,8 @@ fn an_excerpt_has_the_status_of_the_text_with_its_types() {
     let scratch = fixtures::Scratch::new("onecall-excerpt-status");
     let import_root = scratch.0.join("inputs");
     std::fs::create_dir_all(&import_root).unwrap();
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/kept_result/string.so");
-    let path = import_root.join("string.so");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/kept_result/call.so");
+    let path = import_root.join("call.so");
     std::fs::copy(source, &path).unwrap();
     let store = scratch.0.join("store");
     let loaded = Command::new(env!("CARGO_BIN_EXE_zword"))
@@ -13717,7 +13717,7 @@ fn an_excerpt_has_the_status_of_the_text_with_its_types() {
         let found = text_payload(&server.call(
             "find_string",
             json!({
-                "path": "string.so", "text": "the pool is counted", "annotations": types,
+                "path": "call.so", "text": "the pool is counted", "annotations": types,
                 "decompile_rows": 1, "decompile_bytes": 200,
             }),
         ));

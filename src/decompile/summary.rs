@@ -442,7 +442,9 @@ pub fn summarize(
 /// function produced on every path: not the register's own entry value,
 /// not an unbound result, and not a join that some path reaches with either. A
 /// function that leaves the register alone on one path does not return a
-/// value a caller could use.
+/// value a caller could use. Nor is the entry stack pointer one that a
+/// Microsoft prologue left in RAX
+/// (`callee_effects::prologue_copy_returned`).
 pub fn returned_value(function: &Function, var: VarId, value: ValueId) -> bool {
     let mut seen: Vec<ValueId> = Vec::new();
     let mut work = vec![(value, 0u8)];
@@ -462,6 +464,11 @@ pub fn returned_value(function: &Function, var: VarId, value: ValueId) -> bool {
                 ) => {}
             Op::Unknown { .. } => return false,
             Op::LiveIn(same) if *same == var => return false,
+            Op::LiveIn(same)
+                if function.prologue_copy_returned && function.var_name(*same) == "rsp" =>
+            {
+                return false;
+            }
             Op::Phi { inputs, .. } if depth < 8 && seen.len() < 64 => {
                 work.extend(inputs.iter().map(|&(_, input)| (input, depth + 1)));
             }

@@ -2276,7 +2276,9 @@ fn a_pointer_given_to_a_reference_is_its_object() {
 fn a_returned_reference_is_a_number_in_byte_arithmetic() {
     let scratch = fixtures::Scratch::new("types-results");
     let [msvc, gcc] = both_images(&scratch.0, "results");
-    for text in [&msvc, &gcc] {
+    // MSVC's `passed` keeps the pointer in RAX over the call of `settle`.
+    let passed = [("v1 = &", ";"), ("settle(&", ")")];
+    for (text, passed) in [&msvc, &gcc].into_iter().zip(passed) {
         // The callee, what stands before the call and what after it.
         for (name, callee, before, after) in [
             // `Item` is 32 bytes: `b` at 8, `c` at 12, `next` at 24.
@@ -2291,7 +2293,7 @@ fn a_returned_reference_is_a_number_in_byte_arithmetic() {
             ("method", "Box::at", "*(uint32_t*)((uint64_t)&", " + 8)"),
             // No arithmetic: the pointer is the address.
             ("first", "pick", "*(uint64_t*)&", " + 1;"),
-            ("passed", "pick", "settle(&", ")"),
+            ("passed", "pick", passed.0, passed.1),
             ("plain", "pick", "return &", ";"),
         ] {
             let text = text(name).replace(" /* arguments inferred */", "");
@@ -2309,6 +2311,7 @@ fn a_returned_reference_is_a_number_in_byte_arithmetic() {
             assert!(rest.starts_with(after), "{name}: `{after}` in\n{text}");
         }
     }
+    assert!(msvc("passed").contains("settle(v1)"));
 }
 
 /// `typed_calls`: a callee's prototype says what a call passes and gives. A
@@ -2502,19 +2505,20 @@ fn a_sum_that_is_a_number_is_computed_as_one() {
 }
 
 /// `note` returns nothing and leaves RAX alone, and its callers keep a value
-/// there over the call (fixtures `kept_result` and `lost_result`). A parameter
-/// kept there is that parameter after the call where the code of `note` proves
-/// it, so both texts are complete. Where the text returns nothing, which only
-/// the prototype contradicts, it is partial with the types. A row of
-/// `sweep-export` says so as `decompile` does, in its status, its metadata and
-/// its first line, and without the types neither does.
+/// there over the call (fixtures `kept_result` and `lost_result`). The code of
+/// `note` proves it, so the text shows that value and is complete with the
+/// types and without. In `call.so` the callee writes XMM0, where its result may
+/// be: the text returns what that call does, which only the prototypes
+/// contradict, and is partial with the types. A row of `sweep-export` says so
+/// as `decompile` does, in its status, its metadata and its first line, and
+/// without the types neither does.
 #[test]
 fn an_exported_row_has_the_status_decompile_gives_the_function() {
     // By the source: `reset`, `plain` and `says` keep `p`, `kept` its result; MSVC
     // inlined `note` into `kept`. `done` keeps nothing.
     // Its address, and whether its text with the types is partial.
     type Function = (u64, bool);
-    let images: [(&str, &str, &[Function]); 7] = [
+    let images: [(&str, &str, &[Function]); 8] = [
         // -g1: every function is `void name(void)`. `kept` says that its
         // return type is unknown.
         (
@@ -2545,12 +2549,17 @@ fn an_exported_row_has_the_status_decompile_gives_the_function() {
             "kept_result/kept.so",
             "",
             &[
-                (0x1010, true),
+                (0x1010, false),
                 (0x1030, false),
                 (0x1050, false),
                 (0x1070, false),
                 (0x1090, false),
             ],
+        ),
+        (
+            "kept_result/call.so",
+            "",
+            &[(0x1030, true), (0x1040, true), (0x1060, false)],
         ),
         (
             "kept_result/kept.dll",
@@ -2576,13 +2585,13 @@ fn an_exported_row_has_the_status_decompile_gives_the_function() {
                 (0x10f0, false), // after_cold
                 (0x1100, false), // after_outer
                 (0x1110, false), // after_through
-                (0x1130, true),  // keep_note
+                (0x1130, false), // keep_note
                 (0x1150, false), // keep_spin: in RDX, which GCC moves to RAX
                 (0x1170, false), // keep_pool
                 (0x1180, false), // keep_cold
                 (0x11a0, false), // keep_outer
                 (0x11c0, false), // keep_through
-                (0x11e0, true),  // keep_early
+                (0x11e0, false), // keep_early
                 (0x1200, true),  // keep_half
                 (0x1220, true),  // keep_unused
             ],
