@@ -13,6 +13,10 @@ left out with `-x`; the PE image with MSVC `cl /Od /GS- /GR- /MD /LD`.
 | `arrays.so` | `arrays.cpp`, `-fno-rtti -s` | `1e4de4c3156b1a3b825b8978ced5764cb54255e830a93807ee00109ee55ac787` |
 | `arrays.dll` | `arrays.cpp` | `cc0ae8fb42f1a2ca9d5f4b9ca13ea9a2b0484a080d298bd88f3640be74e1c926` |
 | `names.dll` | `names.cpp`, `/O2 /GR` | `20f4647064eb0fb67bc976524abfee500b43433fd478cc92247fc43d0bc1d603` |
+| `zeros-nortti.so` | `zeros.cpp`, `-fno-rtti` | `ecb377449ccd3225cd690406462c5c02f8992916866f0c69e10a5b020aec0da2` |
+| `parts.so` | `parts.cpp` twice, one part `-fno-rtti`, `-s` | `9c37f33727c3529197460bf331e47fab9238b7ecbec1b181bf3c42cbea64e09c` |
+| `parts.dll` | `parts.cpp` twice, `/O2`, one part `/GR-` | `60a710b45bc94e061c591e07cc9a5bf003908946265d74a5ce431fa47f417a5b` |
+| `stream.so` | `stream.cpp` | `91a018d4cc22cf3aaf992efe2d76962f4511ee7a5131ea8fe4af24689bc4d810` |
 
 `ends.cpp`:
 
@@ -44,3 +48,19 @@ left out with `-x`; the PE image with MSVC `cl /Od /GS- /GR- /MD /LD`.
 object. `plan` stores the address of the array `steps` in the second field of
 an object, and without optimization `walk` keeps that of `others` on the
 stack. Both arrays look like tables without type information.
+
+`zeros.cpp`, without type information:
+
+- `Used` and `Kept` have a virtual base at offset 0, so two offsets, the
+  offset to the top and the typeinfo are four zeros before their only
+  function. Their tables of tables hold the address of the first slot.
+- `Bare` starts with the two entries of a destructor that nothing needs:
+  four zeros, two of which are slots, and no address says so.
+
+`parts.cpp`: one part without type information (`Local`, whose one object is
+on the stack, and `Fixed`, whose one object is in data and holds the table's
+address from the start), one with it (`Typed`). In `parts.so` the list of
+functions the loader calls follows the tables without a gap.
+
+`stream.cpp`: the construction tables of `Pipe` for the bases of its stream
+hold only zeros, and their typeinfo is another library's.

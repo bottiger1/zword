@@ -22,7 +22,7 @@
 //! vtable is a typeinfo pointer preceded by an offset-to-top word (zero or
 //! negative, not itself a pointer).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::{
     Abi, Base, Class, ClassModel, Data, Groups, LONG_NAME, MAX_BASES, MAX_CLASSES, MAX_SLOTS,
@@ -217,20 +217,34 @@ pub(super) struct Extra {
     /// The class, as an imported typeinfo or the table's symbol names it.
     pub class: String,
     pub table: Vtable,
+    /// Zeros before the table may be slots of it.
+    pub open: bool,
 }
 
-/// Classes and vtables of the image, into `model`, and the vtables whose
-/// typeinfo is another module's or not read.
+/// What the model does not hold.
+#[derive(Default)]
+pub(super) struct Rest {
+    /// Tables whose typeinfo is another module's or was not read, and
+    /// construction tables of a base that lies before their object.
+    pub extra: Vec<Extra>,
+    /// Words before and after a typeinfo pointer that may be a header, of
+    /// tables that were not taken.
+    pub rejected: BTreeSet<u64>,
+}
+
+/// Classes and vtables of the image, into `model`, and the other tables
+/// with a typeinfo pointer.
 pub(super) fn read(
     image: &Image,
     data: &Data,
     symbols: &Symbols,
     groups: &Groups,
     model: &mut ClassModel,
-) -> Vec<Extra> {
+) -> Rest {
+    let mut rest = Rest::default();
     let found = typeinfos(data, symbols);
     if found.is_empty() {
-        return Vec::new();
+        return rest;
     }
     model.abi = Abi::Itanium;
     let arm64 = image.info.architecture == "aarch64";
@@ -359,7 +373,10 @@ pub(super) fn read(
         let position = extents.partition_point(|&(start, _)| start <= word);
         position > 0 && word < extents[position - 1].1
     };
+    let elf = image.info.format == "elf";
     let mut headers: Vec<(u64, usize, i64)> = Vec::new();
+    // The tables of a base before the object that is built.
+    let mut before: Vec<(u64, String, i64)> = Vec::new();
     for word in data.words() {
         let Some(value) = data.pointer(word) else {
             continue;
@@ -374,11 +391,27 @@ pub(super) fn read(
             continue;
         };
         if offset_to_top > 0 || offset_to_top <= -MAX_OFFSET_TO_TOP || offset_to_top % 4 != 0 {
+            if elf && offset_to_top % 8 == 0 {
+                if offset_to_top < MAX_OFFSET_TO_TOP && groups.end_of(word).is_some() {
+                    before.push((word, model.classes[class].name.clone(), offset_to_top));
+                } else {
+                    rest.rejected.insert(word);
+                }
+            }
             continue;
         }
         headers.push((word, class, offset_to_top));
     }
-    let foreign = foreign_headers(image, data, groups, &found, &class_at, &inside_typeinfo);
+    let mut foreign = foreign_headers(
+        image,
+        data,
+        groups,
+        &found,
+        &class_at,
+        &inside_typeinfo,
+        &mut rest.rejected,
+    );
+    foreign.append(&mut before);
     // Where each table's header starts.
     let mut starts: Vec<u64> = headers
         .iter()
@@ -386,10 +419,17 @@ pub(super) fn read(
         .chain(foreign.iter().map(|&(word, _, _)| word - 8))
         .collect();
     starts.sort_unstable();
+    let mut sections: Vec<(u64, u64)> = image
+        .named_data_section_ranges()
+        .into_iter()
+        .map(|(_, start, end)| (start, end))
+        .collect();
+    sections.sort_unstable();
     let reader = Reader {
         data,
         groups,
         starts,
+        sections,
         inside_typeinfo: &inside_typeinfo,
     };
     for (word, class, offset_to_top) in headers {
@@ -406,6 +446,7 @@ pub(super) fn read(
             && slots.iter().all(|slot| *slot == SlotTarget::Null)
             && !data.relocated(word)
         {
+            rest.rejected.insert(word);
             continue;
         }
         model.vtables.push(Vtable {
@@ -419,7 +460,6 @@ pub(super) fn read(
             stores: Vec::new(),
         });
     }
-    let mut extra = Vec::new();
     for (word, class, offset_to_top) in foreign {
         let table = word + 8;
         let (slots, end) = reader.slots(table, || false);
@@ -430,10 +470,12 @@ pub(super) fn read(
                 .find(|slot| **slot != SlotTarget::Null)
                 .is_none()
         {
+            rest.rejected.insert(word);
             continue;
         }
-        extra.push(Extra {
+        rest.extra.push(Extra {
             class,
+            open: false,
             table: Vtable {
                 address: table,
                 class: None,
@@ -446,7 +488,7 @@ pub(super) fn read(
             },
         });
     }
-    extra
+    rest
 }
 
 /// Table headers `(typeinfo word, class, offset to top)` whose typeinfo is
@@ -462,6 +504,7 @@ fn foreign_headers(
     found: &BTreeMap<u64, &'static str>,
     class_at: &HashMap<u64, usize>,
     inside_typeinfo: &dyn Fn(u64) -> bool,
+    rejected: &mut BTreeSet<u64>,
 ) -> Vec<(u64, String, i64)> {
     if image.info.format != "elf" {
         return Vec::new();
@@ -488,18 +531,12 @@ fn foreign_headers(
             }
         }
     }
-    for &(start, size, _) in &groups.rows {
-        for word in (start..start.saturating_add(size))
-            .step_by(8)
-            .take(MAX_SLOTS)
-        {
-            let Some(value) = data.pointer(word) else {
-                if data.raw64(word).is_none() {
-                    break;
-                }
-                continue;
-            };
-            if value != 0 && found.contains_key(&value) && !class_at.contains_key(&value) {
+    if found.keys().any(|address| !class_at.contains_key(address)) {
+        for word in data.words() {
+            if let Some(value) = data.pointer(word)
+                && found.contains_key(&value)
+                && !class_at.contains_key(&value)
+            {
                 words.push((word, format!("typeinfo_{value:x}")));
             }
         }
@@ -511,8 +548,18 @@ fn foreign_headers(
         })
         .filter_map(|(word, class)| {
             let offset = data.raw64(word - 8)? as i64;
-            (offset <= 0 && offset > -MAX_OFFSET_TO_TOP && offset % 4 == 0)
-                .then_some((word, class, offset))
+            let limit = if groups.end_of(word).is_some() {
+                MAX_OFFSET_TO_TOP
+            } else {
+                1
+            };
+            if offset < limit && offset > -MAX_OFFSET_TO_TOP && offset % 4 == 0 {
+                return Some((word, class, offset));
+            }
+            if offset % 8 == 0 {
+                rejected.insert(word);
+            }
+            None
         })
         .collect();
     headers.sort_unstable();
@@ -538,7 +585,13 @@ fn foreign_headers(
         }
         wanted = held;
     }
-    headers.retain(|&(word, ..)| groups.end_of(word + 8).is_some() || wanted.contains(&(word + 8)));
+    headers.retain(|&(word, ..)| {
+        let taken = groups.end_of(word + 8).is_some() || wanted.contains(&(word + 8));
+        if !taken {
+            rejected.insert(word);
+        }
+        taken
+    });
     headers
 }
 
@@ -573,6 +626,8 @@ struct Reader<'a> {
     /// Where the header of each table (its offset to the top) lies,
     /// ascending.
     starts: Vec<u64>,
+    /// The sections of the image's data, ascending.
+    sections: Vec<(u64, u64)>,
     inside_typeinfo: &'a dyn Fn(u64) -> bool,
 }
 
@@ -618,6 +673,12 @@ impl Reader<'_> {
             .starts
             .get(self.starts.partition_point(|&start| start < table))
             .copied();
+        let section = self.sections.partition_point(|&(start, _)| start <= table);
+        let section_end = section
+            .checked_sub(1)
+            .map(|at| self.sections[at].1)
+            .filter(|&end| table < end)
+            .unwrap_or(u64::MAX);
         let stop = next.unwrap_or(u64::MAX).min(group_end.unwrap_or(u64::MAX));
         let at_next = next == Some(stop);
         let slot_at = |at: u64| {
@@ -633,6 +694,11 @@ impl Reader<'_> {
             if at >= stop {
                 return (slots, if at_next { "next_table" } else { "symbol_end" });
             }
+            // The next section is other data (the lists of functions the
+            // loader calls).
+            if at >= section_end {
+                return (slots, "non_code_word");
+            }
             if let Some(target) = slot_at(at) {
                 if slots.len() == MAX_SLOTS {
                     return (slots, "slot_bound");
@@ -646,13 +712,12 @@ impl Reader<'_> {
             let run = zeros(self.data, at, stop, MAX_SLOTS + 1);
             let after = at + 8 * run as u64;
             // The destructors of an abstract class, which g++ writes as two
-            // zeros: slots where a slot follows, or where the table must
-            // end right after them.
+            // zeros: slots where the table's symbol holds a slot after them,
+            // or must end right after them. Without a symbol they can as
+            // well be the header of a table without type information.
             let follows = after < stop && slot_at(after).is_some();
-            let last = after == stop && group_end.is_some() && (!at_next || no_offsets());
-            if run > 0
-                && slots.len() + run <= MAX_SLOTS
-                && (follows && (run == 2 || group_end.is_some()) || last && run == 2)
+            let last = after == stop && (!at_next || no_offsets());
+            if run > 0 && slots.len() + run <= MAX_SLOTS && group_end.is_some() && (follows || last)
             {
                 slots.extend(std::iter::repeat_n(SlotTarget::Null, run));
                 continue;
@@ -662,8 +727,8 @@ impl Reader<'_> {
                 match group_end {
                     // Offsets of the next table may be zero too, and other
                     // data after a table without a sized symbol.
-                    _ if run >= 2 && !follows => "zero_words",
-                    Some(_) if at_next && !follows => "next_table",
+                    _ if run >= 1 => "zero_words",
+                    Some(_) if at_next => "next_table",
                     _ if self
                         .data
                         .bound(at)
@@ -680,23 +745,38 @@ impl Reader<'_> {
 }
 
 /// The tables of the groups that hold no typeinfo pointer, by their sized
-/// symbols (`-fno-rtti`), and how many groups were not understood.
-/// `known` has the address points of the other tables.
+/// symbols (`-fno-rtti`), and the start of each group that was not
+/// understood. `known` has the address points of the other tables, and
+/// `referenced` says whether code or data holds an address.
 ///
 /// The header of a table is its offset to the top and a zero for the
 /// typeinfo; offsets of virtual bases may precede it. The first table's
-/// offset is zero, a later one's negative.
+/// offset to the top is zero. A later one's is not: each table of a group is
+/// that of another place in the object.
+///
+/// Zeros before the first slot can be offsets of virtual bases, the header,
+/// or slots (the destructors of an abstract class). Where the addresses in
+/// use do not say which, the table is listed from its first certain slot.
 pub(super) fn symbol_tables(
     data: &Data,
     groups: &[(u64, u64, String)],
-    known: &std::collections::BTreeSet<u64>,
-) -> (Vec<Extra>, usize) {
+    known: &BTreeSet<u64>,
+    referenced: &dyn Fn(u64) -> bool,
+) -> (Vec<Extra>, BTreeSet<u64>) {
     enum Word {
         Slot(SlotTarget),
         Number(i64),
     }
+    /// A table: its address point, the offset to the top, where the numbers
+    /// before its header begin, and whether slots may precede it.
+    struct Point {
+        at: usize,
+        offset: i64,
+        numbers: usize,
+        open: bool,
+    }
     let mut tables = Vec::new();
-    let mut unread = 0;
+    let mut unread = BTreeSet::new();
     let mut done = HashSet::new();
     for (start, size, name) in groups {
         let end = start.saturating_add(*size);
@@ -719,30 +799,61 @@ pub(super) fn symbol_tables(
             at += 8;
         }
         if at < end {
-            unread += 1;
+            unread.insert(*start);
             continue;
         }
-        let zero = |at: usize| matches!(words.get(at), Some(Word::Number(0)));
-        let slot = |at: usize| matches!(words.get(at), Some(Word::Slot(_)));
+        let zero = |at: usize| matches!(words[at], Word::Number(0));
+        let slot = |at: usize| matches!(words[at], Word::Slot(_));
         let next_slot = |from: usize| (from..words.len()).find(|&at| slot(at));
-        // Address points, with the offset to the top and where the words
-        // before each header begin.
-        let mut points: Vec<(usize, i64, usize)> = Vec::new();
-        let mut understood = true;
-        // A class with virtual bases and no virtual function has no slot.
         let Some(first) = next_slot(0) else {
+            // Without a function: a class with virtual bases has just the
+            // header after their offsets. More zeros may be slots.
+            if (0..words.len()).filter(|&at| zero(at)).count() > 2 {
+                unread.insert(*start);
+            }
             continue;
         };
-        match (0..first).rev().take_while(|&at| zero(at)).count() {
-            4 if first == 4 => points.push((2, 0, 0)),
-            run if run >= 2 => points.push((first, 0, 0)),
-            _ => {
-                unread += 1;
-                continue;
-            }
+        let run = (0..first).rev().take_while(|&at| zero(at)).count();
+        // The word before the zeros is the offset to the top of a second
+        // table if the first one's header can be before it.
+        let second = (first - run).checked_sub(1).filter(|&number| {
+            (1..number).any(|at| zero(at) && zero(at - 1))
+                && matches!(words[number], Word::Number(offset) if offset % 8 == 0)
+        });
+        let mut candidates: Vec<usize> = (first - run + 2..=first).collect();
+        candidates.extend(second.map(|number| number + 2).filter(|&at| at <= first));
+        let used: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|&at| referenced(start + 8 * at as u64))
+            .collect();
+        let point = match (&*candidates, &*used) {
+            ([], _) => None,
+            (_, &[at]) | (&[at], _) => Some((at, false)),
+            _ if second.is_some() => None,
+            _ => Some((first, true)),
+        };
+        let Some((at, open)) = point else {
+            unread.insert(*start);
+            continue;
+        };
+        let mut offset = 0;
+        if let Some(number) = second
+            && at == number + 2
+            && let Word::Number(second) = words[number]
+        {
+            offset = second;
+            unread.insert(*start);
         }
+        let mut points = vec![Point {
+            at,
+            offset,
+            numbers: 0,
+            open,
+        }];
+        let mut understood = true;
         let mut at = first;
-        while understood && at < words.len() {
+        while at < words.len() {
             if slot(at) {
                 at += 1;
                 continue;
@@ -750,77 +861,56 @@ pub(super) fn symbol_tables(
             let Some(next) = next_slot(at) else {
                 break;
             };
-            let header = (at..next)
-                .rev()
-                .find(|&word| matches!(words[word], Word::Number(number) if number != 0));
-            match header {
-                None if next - at == 2 => {}
-                Some(header) => {
-                    let Word::Number(offset) = words[header] else {
-                        break;
-                    };
-                    let point = match next - header {
-                        2 => next,
-                        4 => next - 2,
-                        _ => 0,
-                    };
-                    if point == 0 || offset > 0 || offset <= -MAX_OFFSET_TO_TOP || offset % 4 != 0 {
-                        understood = false;
-                    } else {
-                        points.push((point, offset, at));
-                    }
+            let header = (at..next).rev().find(|&word| !zero(word));
+            if let Some(header) = header
+                && let Word::Number(offset) = words[header]
+            {
+                if next - header < 2 || offset.abs() >= MAX_OFFSET_TO_TOP || offset % 4 != 0 {
+                    understood = false;
+                    break;
                 }
-                None => understood = false,
+                points.push(Point {
+                    at: header + 2,
+                    offset,
+                    numbers: at,
+                    open: false,
+                });
             }
-            if understood {
-                at = next;
-            }
+            at = next;
         }
         if !understood {
-            unread += 1;
+            unread.insert(*start);
         }
         let class = demangle::itanium_symbol(name)
             .map_or_else(|| name[4..].to_owned(), |symbol| symbol.qualified);
-        for (position, &(point, offset, _)) in points.iter().enumerate() {
-            // Up to the numbers before the next header, or to the end.
-            let next = points.get(position + 1);
-            let stop = next.map_or(if understood { words.len() } else { at }, |next| next.2);
-            let mut slots: Vec<SlotTarget> = words[point..stop]
+        for (position, point) in points.iter().enumerate() {
+            // Zeros among the numbers before the next header, or in those of
+            // a last table without a function, may be slots. Only zeros up
+            // to the end of the group are.
+            let (stop, mut why) = match points.get(position + 1) {
+                Some(next) if (next.numbers..next.at - 2).any(zero) => (next.numbers, "zero_words"),
+                Some(next) => (next.numbers, "next_table"),
+                None if (at..words.len()).all(zero) => (words.len(), "symbol_end"),
+                None => (at, "zero_words"),
+            };
+            let mut slots: Vec<SlotTarget> = words[point.at..stop]
                 .iter()
                 .map(|word| match word {
                     Word::Slot(target) => target.clone(),
                     Word::Number(_) => SlotTarget::Null,
                 })
                 .collect();
-            let zeros_at_end = slots
-                .iter()
-                .rev()
-                .take_while(|slot| **slot == SlotTarget::Null)
-                .count();
-            let mut why = if next.is_some() {
-                "next_table"
-            } else {
-                "symbol_end"
-            };
-            let numbers = words[stop..]
-                .iter()
-                .take_while(|word| matches!(word, Word::Number(0)));
-            if next.is_none() && !understood || next.is_some() && numbers.count() >= 2 {
-                why = "zero_words";
-            } else if next.is_none() && zeros_at_end != 0 && zeros_at_end != 2 {
-                slots.truncate(slots.len() - zeros_at_end);
-                why = "zero_words";
-            }
             if slots.len() > MAX_SLOTS {
                 slots.truncate(MAX_SLOTS);
                 why = "slot_bound";
             }
             tables.push(Extra {
                 class: class.clone(),
+                open: point.open,
                 table: Vtable {
-                    address: start + 8 * point as u64,
+                    address: start + 8 * point.at as u64,
                     class: None,
-                    offset: -offset,
+                    offset: -point.offset,
                     header: None,
                     slots,
                     end: why,
@@ -831,6 +921,35 @@ pub(super) fn symbol_tables(
         }
     }
     (tables, unread)
+}
+
+/// The groups with a word the loader writes, or a pointer, that is in none
+/// of the tables read. `covered` says whether a word is.
+pub(super) fn unlisted_groups(
+    data: &Data,
+    groups: &Groups,
+    covered: &dyn Fn(u64) -> bool,
+) -> BTreeSet<u64> {
+    groups
+        .rows
+        .iter()
+        .filter(|&&(start, size, _)| {
+            // One too long to be looked through may hold more.
+            size > 32 * MAX_SLOTS as u64
+                || (start.next_multiple_of(8)..start.saturating_add(size))
+                    .step_by(8)
+                    .take(4 * MAX_SLOTS)
+                    .any(|word| {
+                        !covered(word)
+                            && (data.relocated(word)
+                                || slot_word(data, word, true).is_some()
+                                || data
+                                    .pointer(word)
+                                    .is_some_and(|value| value != 0 && data.contains(value)))
+                    })
+        })
+        .map(|&(start, ..)| start)
+        .collect()
 }
 
 /// Members, constructors and destructors named by the image's function
