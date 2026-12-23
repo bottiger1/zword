@@ -3,7 +3,8 @@
 //! The readers call the base classes of a type `__base_0`, `__base_1`: the
 //! source has no name for them, and writes `p->id` for what is
 //! `p->__base_0.__base_0.id`. So does the text, where the class and all its
-//! bases have one member of the name.
+//! bases have one member of the name and nothing else that is called so. Only
+//! a PDB says that.
 
 use super::{Context, PathStep, path_text};
 use crate::types::layout::ScaledStep;
@@ -44,9 +45,19 @@ fn is_base(name: &str) -> bool {
 impl Context<'_> {
     /// The members named `name` of `def`, its bases and the structures
     /// without a name of their own among its members, whose members count
-    /// as its own; None past [`MAX_CLASSES`].
+    /// as its own; None past [`MAX_CLASSES`], and where one of them has the
+    /// name for something else (a static member, an enumerator, a type or a
+    /// function hides the base's member), or that is not known.
     fn members_named(&self, def: &TypeDef, name: &str, left: &mut usize) -> Option<usize> {
         *left = left.checked_sub(1)?;
+        // Its own name is one of its names. `_vptr.S` can be none in C++.
+        let own = def.name.split('<').next().unwrap_or("");
+        if !name.contains('.')
+            && (def.other_names.as_ref()?.iter().any(|other| other == name)
+                || own.rsplit("::").next() == Some(name))
+        {
+            return None;
+        }
         let mut count = 0;
         for field in &def.fields {
             if field.name == name {

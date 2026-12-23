@@ -10871,6 +10871,7 @@ mod tests {
                 member_functions: false,
                 virtuals: Vec::new(),
                 virtual_table: false,
+                other_names: None,
                 pass_by_reference: None,
                 members_cut: false,
             };

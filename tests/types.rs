@@ -2985,3 +2985,34 @@ fn a_table_read_before_the_object_changes_names_nothing() {
         &[("same_table", "node->__vftable->visit(node, ", &[])],
     );
 }
+
+/// `typed_names`: `p->id` is a base's member only where nothing nearer has
+/// the name. DWARF does not say that: g++ leaves out what is not used.
+#[test]
+fn a_hidden_member_of_a_base_keeps_the_base() {
+    let scratch = fixtures::Scratch::new("types-names-hidden");
+    let [msvc, gcc] = both_images(&scratch.0, "names");
+    for (image, text) in [("msvc", &msvc), ("gcc", &gcc)] {
+        names_hold(
+            image,
+            text,
+            &[
+                ("counted_id", "p->__base_0.id", &["p->id"]),
+                ("below_id", "p->__base_0.__base_0.id = ", &["p->id"]),
+                ("listed_id", "p->__base_0.id", &["p->id"]),
+                ("named_id", "p->__base_0.id", &["p->id"]),
+                ("asked_id", "p->__base_0.id", &["p->id"]),
+                ("typed_id", "p->__base_0.id", &["p->id"]),
+            ],
+        );
+    }
+    names_hold(
+        "msvc",
+        &msvc,
+        &[
+            ("plain_id", "p->id", &["__base_0"]),
+            ("counted_far", "p->far", &["__base_0"]),
+        ],
+    );
+    names_hold("gcc", &gcc, &[("plain_id", "p->__base_0.id", &[])]);
+}

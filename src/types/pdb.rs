@@ -9,7 +9,7 @@
 //! a malformed module is skipped (`units_failed`) while reading continues.
 //! What is not read is said in `DebugInfo::problems`.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 
@@ -983,7 +983,14 @@ struct Conv<'a> {
     field_bytes_left: Cell<u64>,
     field_bytes_budget: u64,
     field_bytes_cut: Cell<bool>,
+    /// While [`Conv::members_and_names`] reads a type: its other names, None
+    /// once one was not read.
+    others: RefCell<Option<Vec<OtherName<'a>>>>,
 }
+
+/// A name of a class that is no data member: of a static member, a member
+/// function or a type, and that type.
+type OtherName<'a> = (&'a [u8], Option<u32>);
 
 impl<'a> Conv<'a> {
     fn rec(&self, idx: u32) -> Option<(u16, &'a [u8])> {
@@ -1268,6 +1275,7 @@ impl<'a> Conv<'a> {
                         "{owner}: field list continuation loop or chain too long"
                     ));
                 }
+                self.others.take();
                 break;
             }
             let Some((LF_FIELDLIST, body)) = self.rec(list) else {
@@ -1276,12 +1284,14 @@ impl<'a> Conv<'a> {
                         "{owner}: field list 0x{list:x} is missing or not an LF_FIELDLIST"
                     ));
                 }
+                self.others.take();
                 break;
             };
             let left = self.field_bytes_left.get();
             if body.len() as u64 > left {
                 // Reported once, at the end of the read.
                 self.field_bytes_cut.set(true);
+                self.others.take();
                 break;
             }
             self.field_bytes_left.set(left - body.len() as u64);
@@ -1299,7 +1309,10 @@ impl<'a> Conv<'a> {
                     cut = true;
                     break;
                 }
-                let Some(kind) = c.u16() else { break };
+                let Some(kind) = c.u16() else {
+                    self.others.take();
+                    break;
+                };
                 let ok = self.member(kind, &mut c, &mut out, &mut next);
                 if ok.is_none() {
                     if let Some(i) = info.as_deref_mut() {
@@ -1307,6 +1320,7 @@ impl<'a> Conv<'a> {
                             "{owner}: field list member 0x{kind:04x} is malformed or not read; the rest of the list is skipped"
                         ));
                     }
+                    self.others.take();
                     break;
                 }
             }
@@ -1315,6 +1329,67 @@ impl<'a> Conv<'a> {
             }
         }
         (out, cut)
+    }
+
+    /// [`Conv::members`], and the other names of the type; None where not
+    /// all are read.
+    #[allow(clippy::type_complexity)]
+    fn members_and_names(
+        &self,
+        field: u32,
+        info: Option<&mut DebugInfo>,
+        owner: &str,
+    ) -> (Vec<Member<'a>>, bool, Option<Vec<OtherName<'a>>>) {
+        self.others.replace(Some(Vec::new()));
+        let (members, cut) = self.members(field, info, owner);
+        (members, cut, self.others.take().filter(|_| !cut))
+    }
+
+    fn other(&self, name: &'a [u8], ty: Option<u32>) {
+        if let Some(others) = self.others.borrow_mut().as_mut() {
+            others.push((name, ty));
+        }
+    }
+
+    /// `others` with the enumerators of the enums among them, which are
+    /// names of the class too where the enum is no `enum class`: the PDB
+    /// does not say.
+    fn with_enumerators(&self, others: Vec<OtherName<'a>>) -> Option<Vec<&'a [u8]>> {
+        let mut out = Vec::with_capacity(others.len());
+        for (name, ty) in others {
+            out.push(name);
+            let Some(ty) = ty else { continue };
+            let ty = self.fwd_def.get(&ty).copied().unwrap_or(ty);
+            let Some(u) = self.rec(ty).and_then(|(leaf, body)| parse_udt(leaf, body)) else {
+                continue;
+            };
+            if u.kind != DefKind::Enum {
+                continue;
+            }
+            if u.fwd() || u.field == 0 {
+                return None;
+            }
+            let (members, _, whole) = self.members_and_names(u.field, None, "");
+            whole?;
+            out.extend(members.into_iter().filter_map(|member| match member {
+                Member::Enumerate { name, .. } => Some(name),
+                _ => None,
+            }));
+        }
+        Some(out)
+    }
+
+    /// What the members of a type say of its virtual functions and other
+    /// names, to compare two definitions of one type.
+    fn prints(&self, field: u32) -> (u64, u64) {
+        let (members, _, others) = self.members_and_names(field, None, "");
+        let mut hasher = std::hash::DefaultHasher::new();
+        let names = others.map(|others| {
+            let names = others.into_iter().map(|(name, _)| name);
+            names.collect::<Vec<_>>()
+        });
+        names.hash(&mut hasher);
+        (virtual_print(&members), hasher.finish())
     }
 
     /// The virtual functions of a list of overloads (`LF_METHODLIST`) that
@@ -1379,11 +1454,13 @@ impl<'a> Conv<'a> {
                 c.skip(2)?;
                 *next = Some(c.u32()?);
             }
-            LF_STMEMBER | LF_NESTTYPEEX | LF_MEMBERMODIFY => {
-                c.skip(6)?;
-                c.cstr();
+            LF_STMEMBER | LF_NESTTYPEEX | LF_NESTTYPE => {
+                c.skip(2)?;
+                let ty = c.u32()?;
+                let name = c.cstr();
+                self.other(name, (kind != LF_STMEMBER).then_some(ty));
             }
-            LF_NESTTYPE | LF_FRIENDFCN => {
+            LF_MEMBERMODIFY | LF_FRIENDFCN => {
                 c.skip(6)?;
                 c.cstr();
             }
@@ -1391,6 +1468,7 @@ impl<'a> Conv<'a> {
                 let _count = c.u16()?;
                 let list = c.u32()?;
                 let name = c.cstr();
+                self.other(name, None);
                 self.overloads(list, name, out);
             }
             LF_ONEMETHOD => {
@@ -1398,6 +1476,7 @@ impl<'a> Conv<'a> {
                 let ty = c.u32()?;
                 let offset = introduces(attr).then(|| c.u32());
                 let name = c.cstr();
+                self.other(name, None);
                 if let Some(offset) = offset
                     && in_first_table(attr, name)
                 {
@@ -2675,6 +2754,7 @@ fn read_bounded(
             names_cut: HashSet::new(),
             total_left: max_type_nodes,
             total_cut: false,
+            others: RefCell::new(None),
             field_bytes_left: Cell::new(field_bytes_budget),
             field_bytes_budget,
             field_bytes_cut: Cell::new(false),
@@ -2978,10 +3058,11 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
     };
     let mut anon_by_fp: HashMap<(DefKind, u64), String> = HashMap::new();
     let mut by_name: HashMap<(DefKind, String), Vec<(u64, String)>> = HashMap::new();
-    // What each type says of its virtual functions, and the types whose
-    // definitions differ in that alone.
-    let mut virtuals: HashMap<String, u64> = HashMap::new();
+    // What each type says of its virtual functions and of its other names,
+    // and the types whose definitions differ in that alone.
+    let mut virtuals: HashMap<String, (u64, u64)> = HashMap::new();
     let mut mixed: HashSet<String> = HashSet::new();
+    let mut mixed_names: HashSet<String> = HashSet::new();
     let mut emit: Vec<(u32, String, bool)> = Vec::new();
     let mut renamed = 0usize;
     let mut examples: Vec<String> = Vec::new();
@@ -3009,10 +3090,14 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
         let entries = by_name.entry((u.kind, base_name.clone())).or_default();
         if let Some((_, existing)) = entries.iter().find(|(f, _)| *f == print) {
             ctx.conv.names.insert(idx, (u.kind, existing.clone()));
-            if let Some(known) = virtuals.get(existing)
-                && *known != virtual_print(&ctx.conv.members(u.field, None, "").0)
-            {
-                mixed.insert(existing.clone());
+            if let Some((functions, names)) = virtuals.get(existing) {
+                let print = ctx.conv.prints(u.field);
+                if *functions != print.0 {
+                    mixed.insert(existing.clone());
+                }
+                if *names != print.1 {
+                    mixed_names.insert(existing.clone());
+                }
             }
             continue;
         }
@@ -3029,8 +3114,7 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
             b
         };
         if u.field != 0 && u.kind != DefKind::Enum {
-            let print = virtual_print(&ctx.conv.members(u.field, None, "").0);
-            virtuals.insert(final_name.clone(), print);
+            virtuals.insert(final_name.clone(), ctx.conv.prints(u.field));
         }
         entries.push((print, final_name.clone()));
         ctx.conv.names.insert(idx, (u.kind, final_name.clone()));
@@ -3072,6 +3156,8 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
     // Pass 3: definitions. The field-list scan budget starts again, so
     // lists read for fingerprints do not take members from definitions.
     ctx.conv.field_bytes_left.set(ctx.conv.field_bytes_budget);
+    let mut data_names: HashSet<&[u8]> = HashSet::new();
+    let mut other_names: Vec<(usize, Vec<OtherName>)> = Vec::new();
     for (idx, name, anonymous) in emit {
         if !ctx.room() {
             return;
@@ -3087,10 +3173,11 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
         };
         let mut td = TypeDef::new(u.kind, name.clone());
         td.anonymous = anonymous;
-        let (members, cut) = if u.field != 0 {
-            ctx.conv.members(u.field, Some(&mut ctx.info), &name)
+        let (members, cut, others) = if u.field != 0 {
+            let conv = &ctx.conv;
+            conv.members_and_names(u.field, Some(&mut ctx.info), &name)
         } else {
-            (Vec::new(), false)
+            (Vec::new(), false, Some(Vec::new()))
         };
         td.members_cut = cut;
         if cut {
@@ -3123,6 +3210,7 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
             for m in members {
                 match m {
                     Member::Data { ty, offset, name } => {
+                        data_names.insert(name);
                         let fname = name_of(name, &mut ctx.conv.names_cut);
                         let (ty, bits) = match ctx.conv.rec(ty) {
                             Some((LF_BITFIELD, b)) if ty >= 0x1000 => {
@@ -3169,8 +3257,25 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
                     Member::Table => td.virtual_table = true,
                 }
             }
+            if let Some(others) = others.filter(|_| !mixed_names.contains(&name)) {
+                other_names.push((ctx.info.types.len(), others));
+            }
         }
         ctx.info.types.push(td);
+    }
+    // Those that may hide a data member. Read last: the enumerators are not
+    // to use up what the definitions may read.
+    for (at, others) in other_names {
+        let Some(mut names) = ctx.conv.with_enumerators(others) else {
+            continue;
+        };
+        names.retain(|name| data_names.contains(name));
+        names.sort_unstable();
+        names.dedup();
+        let names = (names.into_iter())
+            .map(|name| name_of(name, &mut ctx.conv.names_cut))
+            .collect();
+        ctx.info.types[at].other_names = Some(names);
     }
     // Declarations with no definition anywhere.
     for (kind, name) in decls {

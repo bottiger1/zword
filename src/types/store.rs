@@ -736,6 +736,9 @@ pub fn def_to_json(
     if matches!(def.kind, DefKind::Struct | DefKind::Union) {
         value.insert("member_functions".into(), json!(def.member_functions));
     }
+    if let Some(names) = &def.other_names {
+        value.insert("other_names".into(), json!(names));
+    }
     if def.virtual_table {
         value.insert("virtual_table".into(), json!(true));
     }
@@ -961,6 +964,12 @@ pub fn def_from_json(kind: DefKind, name: &str, value: &Value) -> Result<TypeDef
             },
         });
     }
+    def.other_names = (value["other_names"].as_array()).and_then(|names| {
+        names
+            .iter()
+            .map(|name| name.as_str().map(str::to_owned))
+            .collect()
+    });
     def.virtual_table = value["virtual_table"] == true;
     let rows = |key: &str| value[key].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let types = rows("virtual_types")

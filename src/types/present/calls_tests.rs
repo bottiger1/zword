@@ -468,11 +468,31 @@ fn a_byte_needs_no_conversion_to_a_byte() {
 /// read another member, or none.
 #[test]
 fn a_member_of_a_base_has_its_own_name() {
-    let set = set_with(
+    let mut set = set_with(
         "struct left { int id; int tag; int far; }; struct right { int tag; int near; }; \
          struct both { struct left __base_0; struct right __base_1; int id; };",
         "int f(struct both *p)",
     );
+    let known = |set: &mut AnnotationSet, class: &str, names: &[&str]| {
+        let mut entry = set.get(store::STRUCT, class).unwrap().clone();
+        entry.value["other_names"] = serde_json::json!(names);
+        set.insert_for_tests(store::STRUCT, class, entry);
+    };
+    let far = [
+        "uint64_t sub_1000(uint64_t rdi) {",
+        "    return *(uint32_t*)(rdi + 8);",
+        "}",
+    ];
+    // Until all three are known to have no other `far`, one of them may.
+    known(&mut set, "left", &[]);
+    known(&mut set, "right", &[]);
+    assert!(shown_lines(&set, &far)[1].contains("p->__base_0.far"));
+    for class in ["left", "both"] {
+        known(&mut set, "both", &[]);
+        known(&mut set, class, &["far"]);
+        assert!(shown_lines(&set, &far)[1].contains("p->__base_0.far"));
+        known(&mut set, class, &["other"]);
+    }
     for (offset, wanted) in [
         ("", "p->__base_0.id"),
         (" + 4", "p->__base_0.tag"),

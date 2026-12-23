@@ -393,7 +393,7 @@ With debug information loaded, `(**(uint64_t*)(*(uint64_t*)v5 + 0x10))(v5)` read
 
 ### Members of base classes (`src/types/present/bases.rs`)
 
-The loaded types have a base class as a member `__base_0`, `__base_1`. The text leaves such a step out, `p->id` for `p->__base_0.__base_0.id`, where the class and all its bases together have exactly one member of the name. Where two have it, `p->__base_0.tag` says which is meant.
+The loaded types have a base class as a member `__base_0`, `__base_1`. The text leaves such a step out, `p->id` for `p->__base_0.__base_0.id`, where the class and all its bases together have exactly one member of the name. Where two have it, `p->__base_0.tag` says which is meant. The step stays too where one of the classes calls something else so: a static member, a function, a nested type, an enumerator, or itself. A PDB lists these. g++ leaves static members and enumerations that the code does not use out of the DWARF, so with DWARF, declared types, and types loaded by an earlier version the step always stays.
 
 ### Values of one byte (`src/types/present/bytes.rs`)
 

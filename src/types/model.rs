@@ -318,6 +318,12 @@ pub struct TypeDef {
     /// The debug information declares a member function in the type
     /// (with or without a linkage name or an address).
     pub member_functions: bool,
+    /// The names of static members, member functions, nested types and
+    /// enumerators the type declares, those a data member of any type has:
+    /// one hides that of a base. None where the debug information may leave
+    /// some out: g++ writes no static member and no enumeration that the
+    /// code does not use.
+    pub other_names: Option<Vec<String>>,
     /// The virtual functions whose place in the table at the start of the
     /// type the debug information states: those the type declares, not
     /// those of its bases. Empty where two readings of the type differ.
@@ -369,6 +375,7 @@ impl TypeDef {
             member_linkage: None,
             member_addresses: Vec::new(),
             member_functions: false,
+            other_names: None,
             virtuals: Vec::new(),
             virtual_table: false,
             pass_by_reference: None,
