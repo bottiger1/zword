@@ -1287,7 +1287,7 @@ fn list_cost(arms: &Printed, lines_of: &Lines, list: &[Node], depth: usize) -> u
             } => {
                 let mut joined = Joined::one(*block, *cond, then_, else_);
                 index = arms.absorb_following(&mut joined, list, index);
-                let (then_, else_) = if joined.then_.iter().any(|node| cost_of(node) > 0) {
+                let (then_, else_) = if joined.then_.iter().any(counts) {
                     (joined.then_, joined.else_)
                 } else {
                     (joined.else_, joined.then_)
@@ -1369,7 +1369,7 @@ pub(crate) fn nesting(nodes: &[Node]) -> usize {
 
 /// Whether an `if` is all a list prints.
 pub(super) fn lone_if(list: &[Node]) -> bool {
-    let mut shown = list.iter().filter(|node| cost_of(node) > 0);
+    let mut shown = list.iter().filter(|node| counts(node));
     matches!((shown.next(), shown.next()), (Some(Node::If { .. }), None))
 }
 
@@ -2060,9 +2060,19 @@ pub(crate) fn cost(nodes: &[Node]) -> u32 {
     nodes.iter().map(cost_of).sum()
 }
 
+/// Whether [`cost_of`] is not 0.
+fn counts(node: &Node) -> bool {
+    !matches!(
+        node,
+        Node::Label(_) | Node::Stmt(Stmt::MemJoin { .. } | Stmt::HiddenSave { .. })
+    )
+}
+
 fn cost_of(node: &Node) -> u32 {
+    if !counts(node) {
+        return 0;
+    }
     match node {
-        Node::Label(_) | Node::Stmt(Stmt::MemJoin { .. } | Stmt::HiddenSave { .. }) => 0,
         Node::If { then_, else_, .. } => {
             match (cost(then_), cost(else_)) {
                 // `if (c) statement;`
