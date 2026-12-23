@@ -4573,7 +4573,8 @@ impl Image {
     /// itself, or for the routines a compiler calls by a contract of their
     /// own, which keeps the argument registers: the stack probe, and the
     /// hooks a profiler gets at a function's start and end
-    /// (`gcc -pg` and `-mfentry`, `cl /Gh` and `/GH`).
+    /// (`gcc -pg` and `-mfentry`, `cl /Gh` and `/GH`), and the check of the
+    /// stack cookie.
     pub(crate) fn calls_foreign_import(&self, address: u64) -> bool {
         let own_contract = |name: &str| {
             crate::decompile::callee_reads::is_stack_probe(name)
@@ -4587,6 +4588,7 @@ impl Image {
                         | "_penter"
                         | "_pexit"
                         | "_guard_check_icall"
+                        | "__security_check_cookie"
                 )
         };
         let foreign = |slot: u64| match self.info.format.as_str() {

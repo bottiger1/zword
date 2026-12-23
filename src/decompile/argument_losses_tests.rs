@@ -12,6 +12,7 @@ const SYSV: CallConvention = CallConvention::SysvAmd64;
 fn losses(effects: Vec<Effect>, tail_jumps: &[u64]) -> OwnLosses {
     losses_of_code(
         &function(vec![block(0x100, &[], effects)]),
+        &(0..u64::MAX),
         SYSV,
         tail_jumps,
     )
@@ -81,4 +82,21 @@ fn a_write_of_less_than_the_register_is_not_counted() {
         zero_extend_upper: false,
     };
     assert_eq!(losses(vec![low, ret()], &[]).lost, 0);
+}
+
+/// What stands behind the function's end is another function's: a path that
+/// cannot go on may run into it.
+#[test]
+fn code_behind_the_stated_end_is_not_the_functions() {
+    let effects = vec![write("rsi", constant(1)), call(SYSV, None), ret()];
+    let ir = function(vec![
+        block(0x100, &[0x200], vec![write("rdi", constant(1))]),
+        block(0x200, &[], effects),
+    ]);
+    let within = |end: u64| {
+        let own = losses_of_code(&ir, &(0x100..end), SYSV, &[]);
+        (own.lost, own.calls)
+    };
+    assert_eq!(within(0x200), (0b1, vec![]));
+    assert_eq!(within(0x300), (0b11, vec![0x9000]));
 }

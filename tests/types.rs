@@ -956,6 +956,19 @@ fn an_extra_argument_goes_after_a_call_that_loses_its_register() {
     assert_extra_arguments("callee_clobbers", ["clobbers.so", "clobbers.dll"], &rows);
 }
 
+/// `tests/fixtures/callee_ends` (see its README): the code behind a path that
+/// cannot be reached is the next function's, and the registers it uses are
+/// not lost over a call of the function before it.
+#[test]
+fn an_extra_argument_stays_over_a_call_that_cannot_run_past_its_end() {
+    let rows: [CalleeRow; 3] = [
+        ("over_end", [(0x126c, 0x12b3), (0x1318, 0x1370)], true),
+        ("over_stop", [(0x1283, 0x12c5), (0x1338, 0x1388)], true),
+        ("after_loss", [(0x129a, 0x12d7), (0x12a4, 0x1358)], false),
+    ];
+    assert_extra_arguments("callee_ends", ["ends.so", "ends.dll"], &rows);
+}
+
 /// A function's name, its address and that of its caller in the ELF and in
 /// the PE image, and whether something may take the second argument.
 type CalleeRow = (&'static str, [(u64, u64); 2], bool);

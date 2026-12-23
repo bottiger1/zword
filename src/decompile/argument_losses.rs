@@ -11,7 +11,14 @@
 //! that is lost by this count holds nothing the caller relies on after the
 //! call.
 //!
-//! What is not certain is not counted: a call through a register that holds
+//! Code counts only where the file says that it is the function's own
+//! ([`stated_extent`]). A path need not stop at a function's end: a compiler
+//! puts nothing after one that cannot go on (`__builtin_unreachable()`, a call
+//! that does not return), and what is read there is padding or the next
+//! function. No instruction shows by itself that it stands before the end.
+//!
+//! What is not certain is not counted: a function whose extent no table
+//! states, a cold part that stands elsewhere, a call through a register that holds
 //! the address of a known function (GCC's large code model), a call through
 //! a slot of the linker's that is no import's (a TLS descriptor's resolver
 //! keeps every register but RAX), a jump through a pointer, an import a compiler calls by a contract of its own
@@ -19,15 +26,18 @@
 //! a function saves and restores (a profiler's hook written in assembly).
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
-use crate::analysis::Limits;
+use crate::analysis::{FunctionGraph, Limits};
 use crate::callee_effects::pointer_slot;
 use crate::image::Image;
 use crate::ir::{
     BinaryOp, CallConvention, ControlTarget, Effect, FunctionIr, Location, Value,
     lift_function_for_schema,
 };
+
+use crate::libid::is_msvc_x64_cookie_check;
 
 use super::calls::argument_registers;
 use super::hir::{Function, Op, Target, ValueId};
@@ -97,15 +107,81 @@ fn own_losses(image: &Image, entry: u64, convention: CallConvention) -> Arc<OwnL
     found
 }
 
+/// The code of the function at `entry` as an unwind table or a sized symbol
+/// of the file states it, whichever is the shorter.
+fn stated_extent(image: &Image, entry: u64) -> Option<Range<u64>> {
+    [
+        image.unwind_facts().ranges.get(&entry).copied(),
+        image
+            .pe_x64_unwind_owner_extent(entry)
+            .map(|extent| extent.end),
+        image.function_extents().get(&entry).copied().flatten(),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .filter(|&end| end > entry)
+    .map(|end| entry..end)
+}
+
+/// `extent` up to the first jump table in it: MSVC puts a function's tables
+/// behind its code, where a path that cannot go on runs into them. `None`
+/// where a jump to an address in a register has no known table.
+fn before_tables(image: &Image, graph: &FunctionGraph, extent: Range<u64>) -> Option<Range<u64>> {
+    let mut end = extent.end;
+    if image.info.format == "pe" {
+        for instruction in graph.blocks.iter().flat_map(|block| &block.instructions) {
+            match &instruction.jump_table {
+                Some(table) => {
+                    let map = table.index_remap.as_ref().map(|map| map.address);
+                    let tables = [Some(table.table_address), map];
+                    for at in tables
+                        .into_iter()
+                        .flatten()
+                        .filter(|at| extent.contains(at))
+                    {
+                        end = end.min(at);
+                    }
+                }
+                None if instruction.flow == "indirect_branch"
+                    && instruction.text.starts_with("jmp r") =>
+                {
+                    return None;
+                }
+                None => {}
+            }
+        }
+    }
+    Some(extent.start..end)
+}
+
+/// MSVC's `__security_check_cookie`: its callers rely on every register but
+/// RCX, though it ends in a function that calls other modules.
+fn checks_cookie(image: &Image, entry: u64) -> bool {
+    const BODY_BYTES: usize = 48;
+    image.info.format == "pe"
+        && image.read_code(entry, BODY_BYTES).is_ok_and(|bytes| {
+            // `cmp rcx, [rip + cookie]`: whether that is the cookie the load
+            // configuration names does not matter for what the code keeps.
+            let compared = bytes
+                .get(3..7)
+                .and_then(|bytes| bytes.try_into().ok())
+                .map(i32::from_le_bytes)
+                .and_then(|offset| (entry + 7).checked_add_signed(offset.into()));
+            is_msvc_x64_cookie_check(entry, &bytes, compared)
+        })
+}
+
 fn read_losses(image: &Image, entry: u64, convention: CallConvention) -> Option<OwnLosses> {
-    if !image.is_executable_address(entry) {
+    if !image.is_executable_address(entry) || checks_cookie(image, entry) {
         return None;
     }
     let profile = super::profile::profile(super::profile::NATIVE_HIR_PROFILE)?;
     let graph = crate::analysis::analyze_function(image, entry, LIMITS).ok()?;
+    let extent = before_tables(image, &graph, stated_extent(image, entry)?)?;
     let ir = lift_function_for_schema(&graph, profile.ir_schema);
     let tail_jumps = super::pipeline::GraphSideInfo::tail_jumps_of(&graph);
-    let mut own = losses_of_code(&ir, convention, &tail_jumps);
+    let mut own = losses_of_code(&ir, &extent, convention, &tail_jumps);
     let dispatch = image.pe_guard_dispatch_slot().map(|slot| slot.0);
     let foreign = |slot| Some(slot) == dispatch || image.calls_foreign_import(slot);
     let mut elsewhere = false;
@@ -114,6 +190,7 @@ fn read_losses(image: &Image, entry: u64, convention: CallConvention) -> Option<
         .blocks
         .iter()
         .flat_map(|block| &block.instructions)
+        .filter(|instruction| extent.contains(&instruction.address))
         .flat_map(|instruction| &instruction.effects)
     {
         match effect {
@@ -127,14 +204,20 @@ fn read_losses(image: &Image, entry: u64, convention: CallConvention) -> Option<
             _ => {}
         }
     }
-    if elsewhere || in_register && calls_computed_pointer(&ir) {
+    if elsewhere || in_register && calls_computed_pointer(&ir, &extent) {
         own.lost = ALL;
     }
     Some(own)
 }
 
-/// What the instructions of `ir` write, restore and call directly.
-fn losses_of_code(ir: &FunctionIr, convention: CallConvention, tail_jumps: &[u64]) -> OwnLosses {
+/// What the instructions of `ir` in `extent` write and call directly, and
+/// what all of them restore.
+fn losses_of_code(
+    ir: &FunctionIr,
+    extent: &Range<u64>,
+    convention: CallConvention,
+    tail_jumps: &[u64],
+) -> OwnLosses {
     let registers = argument_registers(convention);
     let bit = |root: &str| {
         registers
@@ -152,6 +235,7 @@ fn losses_of_code(ir: &FunctionIr, convention: CallConvention, tail_jumps: &[u64
         let mut last = 0;
         let mut returns = false;
         for instruction in &block.instructions {
+            let owned = extent.contains(&instruction.address);
             for effect in &instruction.effects {
                 match effect {
                     Effect::Write {
@@ -169,7 +253,9 @@ fn losses_of_code(ir: &FunctionIr, convention: CallConvention, tail_jumps: &[u64
                         if slice.bits < 32 {
                             continue;
                         }
-                        own.lost |= bit(&slice.root);
+                        if owned {
+                            own.lost |= bit(&slice.root);
+                        }
                         let copied = matches!(value, Value::Read { location } if match location.as_ref() {
                             Location::Register { .. } => true,
                             Location::Memory { address, .. } => address
@@ -185,14 +271,16 @@ fn losses_of_code(ir: &FunctionIr, convention: CallConvention, tail_jumps: &[u64
                     }
                     Effect::AbiCall { target, .. } => {
                         last = 0;
-                        if let ControlTarget::Direct { address } = target {
+                        if let ControlTarget::Direct { address } = target
+                            && owned
+                        {
                             calls.insert(*address);
                         }
                     }
                     Effect::Branch {
                         target: ControlTarget::Direct { address },
                         ..
-                    } if tail_jumps.contains(&instruction.address) => {
+                    } if owned && tail_jumps.contains(&instruction.address) => {
                         calls.insert(*address);
                     }
                     Effect::Return { .. } => returns = true,
@@ -210,18 +298,29 @@ fn losses_of_code(ir: &FunctionIr, convention: CallConvention, tail_jumps: &[u64
     own
 }
 
-/// Whether the function calls through a pointer it was given or loads from
-/// a place that is itself no constant.
-fn calls_computed_pointer(ir: &FunctionIr) -> bool {
+/// Whether the function calls, in `extent`, through a pointer it was given or
+/// loads from a place that is itself no constant.
+fn calls_computed_pointer(ir: &FunctionIr, extent: &Range<u64>) -> bool {
     let options = BuildOptions {
         work_budget: WORK_BUDGET,
         call_results: true,
         ..BuildOptions::default()
     };
+    let owned = |function: &Function, origin| {
+        let instructions = function.origins.members(origin);
+        !instructions.is_empty()
+            && instructions.iter().all(|&index| {
+                function
+                    .insns
+                    .get(index as usize)
+                    .is_some_and(|instruction| extent.contains(&instruction.address))
+            })
+    };
     ssa_build::build(ir, &options).is_ok_and(|build| {
         build.function.values.iter().any(|value| {
             matches!(&value.op, Op::Call(site)
-                if matches!(site.target, Target::Indirect { value }
+                if owned(&build.function, value.origin)
+                    && matches!(site.target, Target::Indirect { value }
                     if computed_pointer(&build.function, value, 8)))
         })
     })
