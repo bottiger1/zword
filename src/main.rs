@@ -4016,7 +4016,7 @@ fn run(command: Command) -> Result<()> {
                 print_sweep_export(
                     &receipt.prepare,
                     &receipt.sweep,
-                    Some(receipt.artifact.rows),
+                    Some(sweep::ExportedRows::stored(receipt.artifact.rows)),
                     receipt.prepare_us / 1_000,
                     receipt.sweep_us / 1_000,
                     (receipt.assemble_us + receipt.publish_us) / 1_000,
@@ -4029,7 +4029,7 @@ fn run(command: Command) -> Result<()> {
                 print_sweep_export(
                     &receipt.prepare,
                     &receipt.sweep,
-                    Some(receipt.artifact.rows),
+                    Some(sweep::ExportedRows::stored(receipt.artifact.rows)),
                     receipt.prepare_us / 1_000,
                     receipt.sweep_us / 1_000,
                     (receipt.assemble_us + receipt.publish_us) / 1_000,
@@ -4072,7 +4072,7 @@ fn run(command: Command) -> Result<()> {
                     None => None,
                 };
                 Some(match from_fresh {
-                    Some(rows) => rows,
+                    Some(rows) => sweep::ExportedRows::stored(rows),
                     None => sweep::export_pseudocode_as(
                         &store,
                         &binary_id,
@@ -5325,7 +5325,7 @@ fn replay_finalized_export(
 fn print_sweep_export(
     prepared: &sweep::SweepProgress,
     report: &sweep::SweepRunReport,
-    exported: Option<usize>,
+    exported: Option<sweep::ExportedRows>,
     prepare_ms: u128,
     sweep_ms: u128,
     export_ms: u128,
@@ -5339,7 +5339,10 @@ fn print_sweep_export(
             "prepared_pending": prepared.pending,
             "prepare": prepared,
             "sweep": report,
-            "exported": exported,
+            "exported": exported.map(|exported| exported.rows),
+            // The rows show the types; the counts of `sweep` and `prepare`
+            // are of the stored texts, which hold none.
+            "partial_under_types": exported.map(|exported| exported.partial_under_types),
             "prepare_ms": prepare_ms,
             "sweep_ms": sweep_ms,
             "export_ms": export_ms,
