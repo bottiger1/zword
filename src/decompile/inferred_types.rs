@@ -509,6 +509,9 @@ pub fn infer(
     }
     if casts && pointers {
         pass.pointer_slots(&mut inferred);
+        if arrays {
+            pass.pointee_globals(&mut inferred);
+        }
     }
     inferred
 }

@@ -5089,6 +5089,65 @@ fn a_spilled_number_is_a_number_of_the_frame() {
     }
 }
 
+/// The same fixture: a global read as the address of numbers points to them.
+/// An integer read through it, and the pointer as an integer, are converted;
+/// one that is also written, or read at no whole element, stays an integer.
+/// The other compiler keeps the pointer in a register over the calls.
+#[test]
+fn a_global_that_points_to_numbers_is_declared_so() {
+    let rows = fixture_rows("float_slots", "slots.so");
+    for (address, lines) in [
+        (
+            "0x1130",
+            vec!["extern float *g_4028;", "* g_4028[5];", "* g_4028[3];"],
+        ),
+        (
+            "0x1180",
+            vec![
+                "extern float *g_4020;",
+                "* g_4020[5];",
+                "= *(uint32_t*)(g_4020 + 2 /* 8 bytes */) >> 3;",
+                "* g_4020[3];",
+            ],
+        ),
+        (
+            "0x1200",
+            vec![
+                "extern float *g_4028;",
+                "* g_4028[3];",
+                "uint64_t v1 = (uint64_t)g_4028;",
+            ],
+        ),
+        // Two of three are integers.
+        (
+            "0x1270",
+            vec![
+                "extern uint32_t *g_4018;",
+                "= g_4018[2] >> 3;",
+                "*(float*)(g_4018 + 5 /* 0x14 bytes */);",
+                "= g_4018[4] >> 5;",
+            ],
+        ),
+        (
+            "0x12e0",
+            vec!["extern uint64_t g_4010;", "*(float*)(g_4010 + 0x14)"],
+        ),
+        (
+            "0x1340",
+            vec![
+                "extern uint64_t g_4008;",
+                "*(float*)(g_4008 + 6)",
+                "*(float*)(g_4008 + 9)",
+            ],
+        ),
+    ] {
+        let text = complete_row(&rows, "slots.so", address);
+        for line in lines {
+            assert!(text.contains(line), "{address}: {line:?} in {text}");
+        }
+    }
+}
+
 /// `tests/fixtures/float_moves` (see its README): a pointer whose fields are
 /// also copied several at a time, read by the byte or passed by address is one
 /// to a structure. The fields are what most accesses are; the others print

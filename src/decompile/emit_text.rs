@@ -2299,6 +2299,19 @@ impl Printer<'_> {
             && self.inferred()
             && self.bits(id) >= bits
         {
+            // A named slot or global declared a pointer, which C gives no
+            // integer without a cast.
+            if operation
+                && bits == 64
+                && self.named_slot_load(id).is_some_and(|decl| {
+                    use super::inferred_types::Decl;
+                    matches!(decl, Decl::Pointer(..) | Decl::Struct(_) | Decl::String)
+                })
+            {
+                self.cast(line, id, "uint64_t");
+                self.operation(line, id, UNARY);
+                return;
+            }
             if self.exact_casts && self.sign_extended(line, id, bits, operation) {
                 return;
             }
