@@ -29,7 +29,7 @@ use super::{
     clip_to,
     features::{Features, RefKind, Reference},
     matcher::{Resolver, Target, name_hash},
-    shifts::{hex, immediate_bits, instructions, is_stack, signed_immediate},
+    shifts::{self, hex, immediate_bits, instructions, is_stack, signed_immediate},
     weak::whole,
 };
 use crate::{
@@ -48,6 +48,12 @@ const MAX_CONTENTS: u64 = 256 * 1024;
 const MAX_PARTS: usize = 64;
 const UNNAMED_CALL: &str = "a call of a function without a name";
 const UNREAD_CODE: &str = "code that could not be read";
+const UNREAD_JUMP: &str = "a jump to code that is no function";
+const UNREAD_PARTS: &str = "more parts than are read";
+const UNREAD_TEXT: &str = "a text that could not be read";
+const UNREAD_CONTENTS: &str = "the contents of named data";
+const UNNAMED_DATA: &str = "data without a name";
+const UNNAMED_POINTER: &str = "a pointer without a name";
 /// Instructions after a comparison in which its use is looked for.
 const FLAG_WINDOW: usize = 8;
 /// Instructions passed over to the next call or branch.
@@ -120,6 +126,11 @@ type Fact = (Kind, String, u64);
 #[derive(Debug, Default)]
 pub(super) struct Facts {
     counts: BTreeMap<Fact, usize>,
+    /// The named data whose contents were read: by name, where it lies and a
+    /// key of what it holds.
+    objects: BTreeMap<String, BTreeSet<(u64, u64, u64)>>,
+    /// The names in [`Kind::Data`] that are those of functions of the build.
+    functions: BTreeSet<String>,
     unread: BTreeSet<&'static str>,
 }
 
@@ -149,6 +160,9 @@ pub(super) struct Build<'a> {
     resolver: Resolver<'a>,
     /// Where the image has its named data.
     places: HashMap<&'a str, u64>,
+    /// What [`Self::uses`] calls the functions without a name that have a
+    /// pair.
+    pub nameless: HashMap<u32, String>,
     contents: RefCell<HashMap<u64, Option<u64>>>,
 }
 
@@ -191,6 +205,7 @@ impl<'a> Build<'a> {
             data,
             places,
             resolver: Resolver::new(features, index, other.0, other.1),
+            nameless: HashMap::new(),
             contents: RefCell::default(),
         }
     }
@@ -201,6 +216,16 @@ impl<'a> Build<'a> {
     }
 
     pub fn facts(&self, ordinal: u32) -> Facts {
+        self.read(ordinal, true)
+    }
+
+    /// The facts that need no look at the instructions: calls, texts, named
+    /// data, constants loaded from read-only data.
+    pub fn uses(&self, ordinal: u32) -> Facts {
+        self.read(ordinal, false)
+    }
+
+    fn read(&self, ordinal: u32, operands: bool) -> Facts {
         let mut facts = Facts::default();
         let own = self.name(ordinal);
         let mut code = vec![ordinal];
@@ -208,18 +233,20 @@ impl<'a> Build<'a> {
         while let Some(&part) = code.get(at) {
             at += 1;
             let function = &self.features.functions[part as usize];
-            let Some(listing) = instructions(&self.image, self.features, part, 64) else {
-                facts.unread.insert(UNREAD_CODE);
-                continue;
-            };
-            if listing
-                .last()
-                .is_none_or(|last| last.next_ip() < function.end)
-            {
-                facts.unread.insert(UNREAD_CODE);
+            if operands {
+                let Some(listing) = instructions(&self.image, self.features, part, 64) else {
+                    facts.unread.insert(UNREAD_CODE);
+                    continue;
+                };
+                if listing
+                    .last()
+                    .is_none_or(|last| last.next_ip() < function.end)
+                {
+                    facts.unread.insert(UNREAD_CODE);
+                }
+                self.operands(&listing, &mut facts);
+                self.order(&listing, own, &mut facts);
             }
-            self.operands(&listing, &mut facts);
-            self.order(&listing, own, &mut facts);
             for reference in self.features.references_of(function) {
                 let target =
                     self.resolver
@@ -238,14 +265,23 @@ impl<'a> Build<'a> {
                                 if code.len() < MAX_PARTS {
                                     code.push(callee);
                                 } else {
-                                    facts.unread.insert("more parts than are read");
+                                    facts.unread.insert(UNREAD_PARTS);
                                 }
                             }
                             continue;
                         }
                         match name {
-                            Some(name) => facts.add(kind, callee_label(name), 0),
+                            Some(name) => {
+                                let label = callee_label(name);
+                                if kind == Kind::Data {
+                                    facts.functions.insert(label.clone());
+                                }
+                                facts.add(kind, label, 0);
+                            }
                             None if callee == ordinal => facts.add(kind, "itself", 0),
+                            None if !operands && self.nameless.contains_key(&callee) => {
+                                facts.add(kind, self.nameless[&callee].as_str(), 0);
+                            }
                             None => _ = facts.unread.insert(UNNAMED_CALL),
                         }
                     }
@@ -277,7 +313,7 @@ impl<'a> Build<'a> {
                                 _ => false,
                             };
                         if !inside {
-                            facts.unread.insert("a jump to code that is no function");
+                            facts.unread.insert(UNREAD_JUMP);
                         }
                     }
                     Target::Other => self.data(reference, &mut facts),
@@ -298,7 +334,7 @@ impl<'a> Build<'a> {
                 let label = clip_to(&text, MAX_TEXT);
                 facts.add(Kind::Text, label, name_hash(&text));
             }
-            None => _ = facts.unread.insert("a text that could not be read"),
+            None => _ = facts.unread.insert(UNREAD_TEXT),
         }
     }
 
@@ -325,9 +361,16 @@ impl<'a> Build<'a> {
             if let Some(object) = self.data.object_at(address)
                 && self.data.in_this_file(object.start)
             {
-                match self.contents(object) {
-                    Some(contents) => facts.add(Kind::Contents, name, contents),
-                    None => _ = facts.unread.insert("the contents of named data"),
+                match self.contents(object.clone()) {
+                    Some(contents) => {
+                        facts.add(Kind::Contents, name, contents);
+                        facts.objects.entry(name.to_owned()).or_default().insert((
+                            object.start,
+                            object.end,
+                            contents,
+                        ));
+                    }
+                    None => _ = facts.unread.insert(UNREAD_CONTENTS),
                 }
             }
             return;
@@ -337,7 +380,7 @@ impl<'a> Build<'a> {
             && (1..=64).contains(&width)
         {
             if self.holds_pointer(address, width) {
-                facts.unread.insert("a pointer without a name");
+                facts.unread.insert(UNNAMED_POINTER);
                 return;
             }
             let value = self.image.read_mapped_bytes(address, width as usize);
@@ -348,7 +391,7 @@ impl<'a> Build<'a> {
             facts.add(Kind::Constant, constant(&bytes.bytes), 0);
             return;
         }
-        facts.unread.insert("data without a name");
+        facts.unread.insert(UNNAMED_DATA);
     }
 
     /// Whether the loader writes an address in the bytes, or they cannot be
@@ -540,7 +583,8 @@ impl<'a> Build<'a> {
                 if matches!(
                     one.flow_control(),
                     FlowControl::IndirectCall | FlowControl::IndirectBranch
-                ) {
+                ) || shifts::loads_callee(code, at)
+                {
                     facts.add(Kind::Slot, hex(displacement), 0);
                 } else if displacement != 0 && one.mnemonic() != Mnemonic::Nop {
                     facts.add(Kind::Member, hex(displacement), 0);
@@ -714,6 +758,128 @@ fn constant(bytes: &[u8]) -> String {
         Some(number) => format!("{number} (0x{raw})"),
         None => format!("0x{raw}"),
     }
+}
+
+/// One more or one less of something a function calls, says or uses, as an
+/// answer prints it. The key tells two of one print apart.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) struct Edit {
+    pub text: String,
+    key: u64,
+}
+
+/// The calls, texts and names of data that one function has more often than
+/// the other; `None` where a call or a text of either is not known, or a
+/// name that one of them lacks may be that of data which has no name in its
+/// build. Other data without a name is not among them.
+pub(super) fn edits(old: &Facts, new: &Facts) -> Option<Vec<Edit>> {
+    let unread = |facts: &Facts| {
+        [UNNAMED_CALL, UNREAD_JUMP, UNREAD_PARTS, UNREAD_TEXT]
+            .iter()
+            .any(|what| facts.unread.contains(what))
+    };
+    if unread(old) || unread(new) {
+        return None;
+    }
+    let mut out = Vec::new();
+    // Data without a name that `more` has beyond what `less` has: a number
+    // read from it, or what [`Build::data`] could not say.
+    let nameless = |more: &Facts, less: &Facts| {
+        let count = |facts: &Facts, fact: &Fact| facts.counts.get(fact).copied().unwrap_or(0);
+        more.unread.contains(UNNAMED_DATA)
+            || more.unread.contains(UNNAMED_POINTER)
+            || (more.counts.iter())
+                .any(|(fact, held)| fact.0 == Kind::Constant && *held > count(less, fact))
+    };
+    let hidden = [nameless(old, new), nameless(new, old)];
+    let named = |fact: &&Fact| matches!(fact.0, Kind::Call | Kind::Text | Kind::Data);
+    let all: BTreeSet<&Fact> = old.counts.keys().chain(new.counts.keys()).collect();
+    for fact in all.into_iter().filter(named) {
+        let count = |facts: &Facts| facts.counts.get(fact).copied().unwrap_or(0);
+        let sign = match count(new).cmp(&count(old)) {
+            std::cmp::Ordering::Equal => continue,
+            std::cmp::Ordering::Less => '-',
+            std::cmp::Ordering::Greater => '+',
+        };
+        let is_function = [old, new]
+            .iter()
+            .any(|facts| facts.functions.contains(&fact.1));
+        if fact.0 == Kind::Data && !is_function && hidden[usize::from(sign == '-')] {
+            return None;
+        }
+        out.push(Edit {
+            text: format!("{sign}{} {}", fact.0.name(), fact.1),
+            key: fact.2,
+        });
+    }
+    out.sort();
+    Some(out)
+}
+
+/// Whether the symbol is that of a table of virtual functions, or of such
+/// tables: the compiler lays them out, and what they hold changes with each
+/// virtual function of the class.
+fn is_virtual_table(name: &str) -> bool {
+    ["_ZTV", "_ZTC", "_ZTT", "??_7", "??_8"]
+        .iter()
+        .any(|start| name.starts_with(start))
+}
+
+/// The named data both functions use that holds something else in the new
+/// build's file.
+#[derive(Debug, Default)]
+pub(super) struct ChangedData {
+    /// By name; virtual tables are not among them.
+    pub rows: Vec<Value>,
+    /// Whether either function uses data that was not compared.
+    pub unread: bool,
+}
+
+/// `sides` are the old and the new build. Data the program can write is told
+/// apart: only the two files are compared.
+pub(super) fn changed_data(old: &Facts, new: &Facts, sides: [&Build<'_>; 2]) -> ChangedData {
+    let mut out = ChangedData {
+        unread: [old, new].iter().any(|facts| {
+            [
+                UNREAD_CODE,
+                UNREAD_PARTS,
+                UNREAD_CONTENTS,
+                UNNAMED_DATA,
+                UNNAMED_POINTER,
+            ]
+            .iter()
+            .any(|what| facts.unread.contains(what))
+        }),
+        ..ChangedData::default()
+    };
+    for (name, olds) in &old.objects {
+        let Some(news) = new.objects.get(name) else {
+            continue;
+        };
+        let (Some(left), Some(right)) = (olds.first(), news.first()) else {
+            continue;
+        };
+        if is_virtual_table(name) || olds == news {
+            continue;
+        }
+        // A name of several objects says not which is which.
+        if olds.len() != 1 || news.len() != 1 {
+            out.unread = true;
+            continue;
+        }
+        if left.2 == right.2 {
+            continue;
+        }
+        let place = |side: &(u64, u64, u64)| json!({ "address": hex(side.0 as i64), "size": side.1 - side.0 });
+        let writable = sides[0].data.writable(left.0) || sides[1].data.writable(right.0);
+        out.rows.push(json!({
+            "name": name,
+            "status": if writable { "changed_in_file" } else { "changed" },
+            "old": place(left),
+            "new": place(right),
+        }));
+    }
+    out
 }
 
 /// What a change is to the third build.

@@ -34,10 +34,16 @@ pub(crate) struct DiffRequest {
     /// pseudocode line diff. shifts: what the operand changes of the
     /// changed pairs have in common, one row per shift (a member offset,
     /// call slot, stack offset or immediate moved by the same amount) with
-    /// how many pairs it explains. A part of a function's own code (a
+    /// how many pairs it explains. edits: the changed pairs that lost and
+    /// gained the same calls, texts and names, one row per such set: often
+    /// one change of a function that is compiled into all of them. A part of
+    /// a function's own code (a
     /// .cold or .part. piece, or a PE chained unwind fragment) has no row
     /// of its own: its owner's row lists what differs in it, beside
-    /// cold_part. A value read from read-only memory that holds no pointer
+    /// cold_part, and names the parts that differ in changed_parts. A
+    /// changed row whose every differing operand is the slot of a virtual
+    /// call says in explained_by which added virtual functions move those
+    /// slots (likely, not proven). A value read from read-only memory that holds no pointer
     /// compares as a constant, not as data.
     pub view: Option<String>,
     /// For view pair: a function name, or an address with 0x anywhere in
@@ -99,6 +105,12 @@ pub(crate) struct DiffRequest {
     /// false.
     #[serde(default)]
     pub except_already_there: bool,
+    /// For view changed: only the pairs that use named data (a table, a list of
+    /// fields) which holds something else in the new build's file. The rows
+    /// name it in changed_data; view pair compares it row by row. Defaults to
+    /// false.
+    #[serde(default)]
+    pub changed_data: bool,
     /// Leave out changed pairs whose only kind of change is
     /// runtime_binding: the code and data are the same but for how names of
     /// the C++ runtime (operator delete, __cxa_guard_acquire, the classes
@@ -193,6 +205,7 @@ impl DiffRequest {
             except_changed_in: self.except_changed_in.clone(),
             except_same_change: self.except_same_change,
             except_already_there: self.except_already_there,
+            changed_data: self.changed_data,
             except_runtime_binding: self.except_runtime_binding,
             show_runtime: self.show_runtime,
             except_names: self.except_names.clone(),
@@ -222,6 +235,7 @@ impl DiffRequest {
                 "except_changed_in": self.except_changed_in,
                 "except_same_change": self.except_same_change,
                 "except_already_there": self.except_already_there,
+                "changed_data": self.changed_data,
                 "except_runtime_binding": self.except_runtime_binding,
                 "show_runtime": self.show_runtime,
                 "except_names": self.except_names,

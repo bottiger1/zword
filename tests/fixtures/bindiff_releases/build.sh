@@ -27,3 +27,10 @@ if command -v cl > /dev/null; then
         rm -f kinds.obj kinds_$level.lib kinds_$level.exp
     done
 fi
+# gcc splits functions that nothing can replace alone.
+for level in 1 2; do
+    $CXX -O2 $link -DLEVEL=$level slots.cpp -o slots_$level.so
+    $CXX -O2 $link -DLEVEL=$level fields.cpp -o fields_$level.so
+    $CXX -O2 $link -fno-semantic-interposition -DLEVEL=$level edits.cpp -o edits_$level.so
+    strip -s edits_$level.so -o edits_${level}_stripped.so
+done

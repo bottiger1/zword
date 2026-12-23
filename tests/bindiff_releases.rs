@@ -365,3 +365,228 @@ fn a_new_export_that_a_nameless_function_hides_is_listed() {
     let summary = zword(&store, &["diff", &old, &new]);
     assert_eq!(summary["weak_matches"], 1, "{summary}");
 }
+
+/// The rows of `args`, by the name of the new build's function.
+fn rows_of(store: &Path, builds: [&str; 2], args: &[&str]) -> (Value, BTreeMap<String, Value>) {
+    let [old, new] = builds.map(fixture);
+    let reply = zword(store, &[&["diff", &old, &new], args].concat());
+    let rows = rows(&reply, "new")
+        .into_iter()
+        .map(|(name, row)| (name, row.clone()))
+        .collect();
+    (reply, rows)
+}
+
+#[test]
+fn a_moved_virtual_slot_names_the_function_that_was_added() {
+    let scratch = Scratch::new("bindiff-releases-slots");
+    let store = scratch.0.join("store");
+    let builds = ["slots_1.so", "slots_2.so"];
+    let (reply, rows) = rows_of(&store, builds, &["--view", "changed"]);
+    let slots = |name: &str| -> Vec<(String, String)> {
+        rows[name]["explained_by"]["slots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|slot| {
+                let side = |side: &str| slot[side].as_str().unwrap_or_default().to_owned();
+                (side("old"), side("new"))
+            })
+            .collect()
+    };
+    let moved = |old: &str, new: &str| (old.to_owned(), new.to_owned());
+    // Shape: sides at 0, then corners in the new build, area and color.
+    let (area, color) = (moved("0x8", "0x10"), moved("0x10", "0x18"));
+    for (name, expected) in [
+        ("area_of", vec![area.clone()]),
+        ("color_of", vec![color.clone()]),
+        ("area_and_color", vec![area.clone(), color]),
+        ("area_told", vec![area]),
+    ] {
+        assert_eq!(slots(name), expected, "{name}: {}", rows[name]);
+        let explained = &rows[name]["explained_by"];
+        assert_eq!(explained["kind"], "virtual_slots_moved");
+        assert_eq!(explained["status"], "likely");
+        assert_eq!(explained["added"].as_array().map(Vec::len), Some(1));
+        let added = &explained["added"][0];
+        assert_eq!(added["classes"], 2, "{added}");
+        assert_eq!(added["functions"][0]["name"], "_ZN5Shape7cornersEi");
+        assert_eq!(added["functions"][0]["slot"], "0x8");
+        let rest = texts(&explained["all_but"]);
+        assert_eq!(
+            rest,
+            if name == "area_told" {
+                vec!["strings"]
+            } else {
+                vec![]
+            }
+        );
+    }
+    // The number, the function, the structure changed: nothing is explained.
+    for name in ["area_scaled", "picked", "called_back", "first_of"] {
+        assert!(rows[name]["explained_by"].is_null(), "{}", rows[name]);
+    }
+    // Here another function is called, in a class that has none added. The
+    // code is the same as if it had: so it is never more than likely.
+    for row in rows.values().map(|row| &row["explained_by"]) {
+        if !row.is_null() {
+            assert_eq!(row["status"], "likely");
+            assert_eq!(row["unproven"], "the class of the object that is called");
+        }
+    }
+    assert!(rows.contains_key("moved_by_hand"));
+    let note = reply["explained_by_note"].as_str().unwrap_or_default();
+    assert!(note.contains("not proven"), "{note}");
+
+    let (_, shifts) = rows_of(&store, builds, &["--view", "shifts"]);
+    assert_eq!(shifts.len(), 1);
+    let [old, new] = builds.map(fixture);
+    let shifts = zword(&store, &["diff", &old, &new, "--view", "shifts"]);
+    let added = |row: &Value| row["added_virtual_functions"][0]["functions"][0]["name"].clone();
+    for row in shifts["rows"].as_array().expect("rows") {
+        let is_slot = row["kind"] == "call_slot";
+        assert_eq!(added(row) == "_ZN5Shape7cornersEi", is_slot, "{row}");
+    }
+}
+
+/// The groups of the edits view: the edits, and the new names of the pairs.
+fn edit_groups(reply: &Value) -> Vec<(Vec<String>, Vec<String>)> {
+    reply["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| {
+            let edits = texts(&row["edits"]).into_iter().map(str::to_owned);
+            let mut names: Vec<String> = row["functions"]
+                .as_array()
+                .expect("functions")
+                .iter()
+                .map(|pair| pair["new"]["name"].as_str().unwrap_or("?").to_owned())
+                .collect();
+            names.sort();
+            assert_eq!(row["pairs"], names.len());
+            (edits.collect(), names)
+        })
+        .collect()
+}
+
+#[test]
+fn pairs_with_the_same_edit_are_one_row() {
+    let scratch = Scratch::new("bindiff-releases-edits");
+    let store = scratch.0.join("store");
+    let edits = |builds: [&str; 2]| {
+        let [old, new] = builds.map(fixture);
+        zword(&store, &["diff", &old, &new, "--view", "edits"])
+    };
+    let owned = |texts: &[&str]| -> Vec<String> { texts.iter().map(|&text| text.into()).collect() };
+    let reply = edits(["edits_1.so", "edits_2.so"]);
+    // find_below also reads `limit`, which the two releases reach in two
+    // ways: that is no edit.
+    let scope = (
+        owned(&["-call trace", "-call trace_done", "-text find"]),
+        owned(&[
+            "_Z4findILi5EEii",
+            "_Z4findILi6EEii",
+            "_Z4findILi7EEii",
+            "find_below",
+        ]),
+    );
+    let other = (
+        owned(&["+call leap", "-call step"]),
+        owned(&["climb", "walk"]),
+    );
+    assert_eq!(edit_groups(&reply), [scope.clone(), other]);
+    // told has another text, and no other pair has that edit.
+    assert_eq!(reply["pairs_alone_in_their_edit"], 1);
+    assert_eq!(reply["pairs_not_read"], 0);
+    assert_eq!(
+        reply["common_edits"][0],
+        json!({ "edit": "-call trace", "pairs": 4 })
+    );
+    let total: u64 = ["pairs_alone_in_their_edit", "pairs_without_edit"]
+        .iter()
+        .map(|key| reply[*key].as_u64().expect("a count"))
+        .sum();
+    assert_eq!(reply["changed_pairs"].as_u64(), Some(total + 6));
+
+    // Without their names the two functions go by their pairs. `limit` has a
+    // name in release 1 alone: that find_below and limit_of no longer use it
+    // is not said.
+    let reply = edits(["edits_1_stripped.so", "edits_2_stripped.so"]);
+    let groups = edit_groups(&reply);
+    let mut scope = scope;
+    scope.1.pop();
+    assert_eq!(groups[0], scope);
+    assert_eq!(reply["pairs_not_read"], 2);
+    assert!(!reply.to_string().contains("uses limit"), "{reply}");
+    let (said, names) = &groups[1];
+    assert_eq!(names, &["climb", "walk"]);
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].starts_with("+call a function without a name (pair "));
+    assert!(said[1].starts_with("-call a function without a name (pair "));
+}
+
+#[test]
+fn a_change_in_a_split_off_part_names_the_part() {
+    let scratch = Scratch::new("bindiff-releases-parts");
+    let store = scratch.0.join("store");
+    let (_, rows) = rows_of(&store, ["edits_1.so", "edits_2.so"], &["--view", "changed"]);
+    let row = &rows["split"];
+    assert!(texts(&row["changes"]).contains(&"cold_part"), "{row}");
+    let parts = row["changed_parts"].as_array().expect("changed parts");
+    assert_eq!(parts.len(), 1, "{row}");
+    assert_eq!(parts[0]["new"]["name"], "split.part.0");
+    assert!(!texts(&parts[0]["changes"]).is_empty());
+    // The short half: test the pointer, return zero or go to the part.
+    assert_eq!(row["own_code"], "same_instructions");
+    // A function that changed itself has no such row.
+    assert!(rows["told"]["changed_parts"].is_null());
+    assert!(rows["scaled"]["own_code"].is_null());
+}
+
+#[test]
+fn functions_whose_table_holds_something_else_are_a_list() {
+    let scratch = Scratch::new("bindiff-releases-fields");
+    let store = scratch.0.join("store");
+    let builds = ["fields_1.so", "fields_2.so"];
+    let list = |of: &str| format!("_Z4listI4{of}EP3MapPT_");
+    let (_, all) = rows_of(&store, builds, &["--view", "changed"]);
+    let args = ["--view", "changed", "--changed-data"];
+    let (reply, rows) = rows_of(&store, builds, &args);
+    // Lamp has another text in its code, and the same table.
+    assert!(all.contains_key(&list("Lamp")));
+    let mut expected = ["Bird", "Door", "Fish", "Frog", "Wall"].map(list);
+    expected.sort();
+    assert_eq!(rows.keys().cloned().collect::<Vec<_>>(), expected);
+    assert_eq!(reply["filters"]["changed_data"], true);
+    assert_eq!(reply["filters"]["total_before_filters"], all.len());
+    let data = &rows[&list("Door")]["changed_data"];
+    assert_eq!(data.as_array().map(Vec::len), Some(1), "{data}");
+    assert_eq!(data[0]["name"], "_ZZ4listI4DoorEP3MapPT_E6fields");
+    // Three rows of 32 bytes, then four, which the program may change.
+    assert_eq!(
+        (&data[0]["old"]["size"], &data[0]["new"]["size"]),
+        (&json!(96), &json!(128))
+    );
+    assert_eq!(data[0]["status"], "changed_in_file");
+
+    // One row says nothing of its length; the same variable of the other
+    // instances does, but not where the row is of another type.
+    let [old, new] = builds.map(fixture);
+    let table = |of: &str| {
+        let args = ["--view", "pair", "--function", &list(of)];
+        let reply = zword(&store, &[&["diff", &old, &new], &args[..]].concat());
+        let tables = reply["tables"]["compared"].as_array().cloned();
+        let named = |table: &Value| table["name"].as_str().is_some_and(|n| n.contains("fields"));
+        tables.into_iter().flatten().find(named).expect("a table")
+    };
+    let bird = table("Bird");
+    assert_eq!(bird["record_size"], 32, "{bird}");
+    assert_eq!(bird["layout"], "likely");
+    assert_eq!(texts(&bird["changed"]), ["row \"wings\": +0x8 1 -> 2"]);
+    for of in ["Fish", "Frog"] {
+        let table = table(of);
+        assert_eq!(table["layout"], "uncertain", "{table}");
+        assert!(table["record_size"].is_null());
+    }
+}
