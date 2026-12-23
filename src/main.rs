@@ -2335,6 +2335,15 @@ enum Command {
         #[arg(long, default_value_t = zword::classes::tools::DEFAULT_SLOT_LIMIT)]
         slot_limit: usize,
     },
+    /// Write every vtable with all its slots: one line per slot, tab
+    /// separated, after a header line. All tables, no paging. One call from a
+    /// path; without --budget-ms the preparation may take up to 10 minutes.
+    Vtables {
+        #[command(flatten)]
+        target: OneCallTarget,
+        #[command(flatten)]
+        args: zword::classes::export::VtablesArgs,
+    },
     /// Build library signature sets from static libraries or object files
     /// (or --system: the libraries installed here) into the store.
     LibsigBuild(zword::libsig::cli::BuildArgs),
@@ -4894,6 +4903,19 @@ fn run(command: Command) -> Result<()> {
             target.run(|session| {
                 zword::classes::tools::read_class(session, &class, slot_offset, slot_limit, detail)
             })?
+        }
+        Command::Vtables { mut target, args } => {
+            args.check()?;
+            // One command writes the whole list: it prepares to the end.
+            target
+                .budget_ms
+                .get_or_insert(zword::onecall::MAX_BUDGET_MS);
+            let to_file = args.out.is_some();
+            target.run_with(
+                None,
+                |session| zword::classes::export::vtables(session, &args),
+                |_| to_file,
+            )?
         }
         Command::LibsigBuild(args) => {
             println!(
