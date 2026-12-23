@@ -206,3 +206,106 @@ fn a_volatile_object_written_back_shows_the_store() {
         );
     }
 }
+
+/// How often the text reads memory: `*p`, `p[1]`, `p->field_4`, not what a
+/// line stores to nor an address (`&p->field_0`).
+fn memory_reads(text: &str) -> usize {
+    let mut reads = 0;
+    for line in text.lines() {
+        let line = line.split("//").next().unwrap();
+        let value = match line.rsplit_once(" = ") {
+            Some((_, value)) if stores(line) > 0 => value,
+            _ => line,
+        };
+        let mut rest = value;
+        while let Some(at) = rest.find(['&', '*', '[', '-']) {
+            let (mark, behind) = (rest.as_bytes()[at], &rest[at + 1..]);
+            rest = behind;
+            match mark {
+                b'&' => {
+                    rest = behind.trim_start_matches(|c: char| {
+                        c.is_ascii_alphanumeric() || "_*->[].".contains(c)
+                    });
+                }
+                b'*' if behind.starts_with(|c: char| c.is_ascii_alphabetic() || c == '(') => {
+                    reads += 1;
+                }
+                b'[' => reads += 1,
+                b'-' if behind.starts_with(">field_") => reads += 1,
+                _ => {}
+            }
+        }
+    }
+    reads
+}
+
+#[test]
+fn the_reads_of_a_line_are_counted() {
+    for (line, reads) in [
+        ("    uint32_t v1 = *rdi;", 1),
+        ("    uint32_t v1 = *(uint32_t*)rsi;", 1),
+        ("    rdi->field_4 = v5;", 0),
+        ("    rdi->field_4 = rdi->field_0;", 1),
+        (
+            "    v2 = __atomic_fetch_add(&*rdi, v1, __ATOMIC_SEQ_CST);",
+            0,
+        ),
+        (
+            "    v2 = __atomic_fetch_add(&rdi->field_0, rdi->field_0, 5);",
+            1,
+        ),
+        (
+            "    v2 = _InterlockedExchange((long volatile *)&*rcx, v1);",
+            0,
+        ),
+        ("    return v1 * 3 + rdi[1] - v2;", 1),
+    ] {
+        assert_eq!(memory_reads(line), reads, "{line}");
+    }
+}
+
+/// The machine code reads the memory once in front of the operation, which
+/// may change it, also through the other pointer: the text reads it there
+/// and never behind. Where the code reads again, so does the text: the
+/// source asks for it, or GCC loads a plain object twice. `behind`: such
+/// loads of the GCC and the MSVC images.
+#[test]
+fn a_load_in_front_of_an_atomic_operation_is_not_repeated_behind_it() {
+    let store = fixtures::Scratch::new("atomic_reread");
+    for (name, builtins, behind) in [
+        ("sum_stored", ADD, [0, 0]),
+        ("sum_decides", ADD, [0, 0]),
+        ("sum_returned", ADD, [0, 0]),
+        ("swap_next", SWAP, [0, 0]),
+        ("cas_seen", CAS, [0, 0]),
+        ("inc_beside", ADD, [0, 0]),
+        ("other_sum", ADD, [0, 0]),
+        ("other_beside", SWAP, [0, 0]),
+        ("other_plain", ADD, [1, 0]),
+        ("read_again", ADD, [1, 1]),
+        ("other_again", ADD, [1, 1]),
+    ] {
+        for image in [
+            "reread_O1.so",
+            "reread_O2.so",
+            "reread_O1.dll",
+            "reread_O2.dll",
+        ] {
+            for view in [&[][..], &["--readable"]] {
+                let path = format!("atomic_kept/{image}");
+                let answer = exports::decompile(&store.0, &path, name, view);
+                let text = code(&answer);
+                let place = format!("{image} {name} {view:?}:\n{text}");
+                let microsoft = usize::from(image.ends_with(".dll"));
+                let builtin = builtins[microsoft];
+                let (before, after) = text.split_once(builtin).expect(&place);
+                assert!(!after.contains(builtin), "{place}");
+                assert_eq!(answer["status"], "complete", "{place}");
+                let (arguments, after) = after.split_once(';').expect(&place);
+                assert_eq!(memory_reads(before), 1, "before, {place}");
+                assert_eq!(memory_reads(arguments), 0, "arguments, {place}");
+                assert_eq!(memory_reads(after), behind[microsoft], "behind, {place}");
+            }
+        }
+    }
+}
