@@ -13706,8 +13706,8 @@ fn an_excerpt_has_the_status_of_the_text_with_its_types() {
     let scratch = fixtures::Scratch::new("onecall-excerpt-status");
     let import_root = scratch.0.join("inputs");
     std::fs::create_dir_all(&import_root).unwrap();
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/kept_result/kept.so");
-    let path = import_root.join("kept.so");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/kept_result/deep.so");
+    let path = import_root.join("deep.so");
     std::fs::copy(source, &path).unwrap();
     let store = scratch.0.join("store");
     let loaded = Command::new(env!("CARGO_BIN_EXE_zword"))
@@ -13723,7 +13723,7 @@ fn an_excerpt_has_the_status_of_the_text_with_its_types() {
         let found = text_payload(&server.call(
             "find_string",
             json!({
-                "path": "kept.so", "text": "the pool is counted", "annotations": types,
+                "path": "deep.so", "text": "the pool is counted", "annotations": types,
                 "decompile_rows": 1, "decompile_bytes": 200,
             }),
         ));

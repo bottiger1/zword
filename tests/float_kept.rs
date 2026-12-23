@@ -89,3 +89,29 @@ fn a_result_tested_after_another_call_is_the_first_call_s() {
     has(&pe, "uint32_tv1=sub_");
     has(&pe, "if((int32_t)v1<=0)returnrcx[3];returnxmm1;}");
 }
+
+/// `clear(unit); return SLOT();`: the address is taken after the call and is
+/// the result, on every path or on one of them.
+#[test]
+fn the_address_of_the_return_address_is_a_result() {
+    let store = fixtures::Scratch::new("float_kept_slot");
+    for (image, unit, other) in [("kept.dll", "rcx", "rdx"), ("kept.so", "rdi", "rsi")] {
+        let slot = text(&store.0, image, "slot");
+        has(&slot, "uint64_tslot(");
+        has(&slot, &format!("({unit});returnrsp;}}"));
+        has(
+            &text(&store.0, image, "slot_or"),
+            &format!("({unit});if(*{unit}!=0)return{other};returnrsp;}}"),
+        );
+    }
+}
+
+/// `settle` returns nothing: RAX holds the RSP its prologue copied there to
+/// save registers, and the callee leaves it alone.
+#[test]
+fn what_a_prologue_leaves_in_rax_is_no_result() {
+    let store = fixtures::Scratch::new("float_kept_settle");
+    let pe = text(&store.0, "kept.dll", "settle");
+    has(&pe, "voidsettle(");
+    assert!(!pe.contains("return") && !pe.contains("rsp"), "{pe}");
+}

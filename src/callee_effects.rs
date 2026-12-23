@@ -38,7 +38,8 @@ use crate::analysis::{AnalysisStatus, Limits};
 use crate::decompile::hir::{Op, Terminator, VarId};
 use crate::decompile::ssa_build::{self, BuildOptions};
 use crate::ir::{
-    CallConvention, ControlTarget, Effect, FunctionIr, LiftStatus, Location, RegisterSlice, Value,
+    CallConvention, ControlTarget, Effect, FunctionIr, InstructionIr, LiftStatus, Location,
+    RegisterSlice, Value,
 };
 use crate::ssa::Variable;
 
@@ -997,6 +998,114 @@ pub(crate) fn rax_read_after(ir: &FunctionIr, keeping: &[u64]) -> std::collectio
             if live && !live_in[position] {
                 live_in[position] = true;
                 changed = true;
+            }
+        }
+    }
+    found
+}
+
+/// Whether a return of `ir` finds the stack pointer the function was
+/// entered with in RAX only because a Microsoft x64 prologue copied it
+/// there (`mov rax, rsp`, the base of the register saves that follow) and
+/// the callees of every call since leave RAX alone: no result.
+/// Not where some path to a return makes RAX from RSP otherwise
+/// (`touch(); return _AddressOfReturnAddress();`): that address is one.
+pub(crate) fn prologue_copy_returned(ir: &FunctionIr) -> bool {
+    let rax = Variable::Register { root: "rax".into() };
+    let rsp = Variable::Register { root: "rsp".into() };
+    let access = |instruction: &InstructionIr| {
+        let (mut reads, mut writes) = (Vec::new(), Vec::new());
+        for effect in &instruction.effects {
+            let (read, written) = crate::ssa::effect_variables(effect, ir.schema_version)?;
+            reads.extend(read);
+            writes.extend(written);
+        }
+        Some((reads, writes))
+    };
+    let Some(entry) = ir.blocks.iter().position(|block| block.start == ir.entry) else {
+        return false;
+    };
+    // The copy: before anything moves RSP, and read before the first call.
+    let mut copy = None;
+    for (index, instruction) in ir.blocks[entry].instructions.iter().enumerate() {
+        let Some((reads, writes)) = access(instruction) else {
+            return false;
+        };
+        if copy.is_some() {
+            if reads.contains(&rax) {
+                break;
+            }
+            if writes.contains(&rax) {
+                return false;
+            }
+        } else if let [
+            Effect::Write {
+                destination: Location::Register { slice },
+                value: Value::Read { location },
+                ..
+            },
+        ] = instruction.effects.as_slice()
+            && matches!(&**location, Location::Register { slice } if slice.root == "rsp" && slice.bits == 64)
+            && slice.root == "rax"
+            && slice.bits == 64
+        {
+            copy = Some(index);
+        } else if writes.contains(&rsp) {
+            return false;
+        }
+        if index + 1 == ir.blocks[entry].instructions.len() {
+            return false;
+        }
+    }
+    let Some(copy) = copy else {
+        return false;
+    };
+    let mut work: Vec<(usize, usize, bool)> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| {
+            block.instructions.last().is_some_and(|last| {
+                (last.effects.iter()).any(|effect| matches!(effect, Effect::Return { .. }))
+            })
+        })
+        .map(|(at, block)| (at, block.instructions.len() - 1, false))
+        .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut found = false;
+    'paths: while let Some((at, before, mut called)) = work.pop() {
+        for (index, instruction) in ir.blocks[at].instructions[..before]
+            .iter()
+            .enumerate()
+            .rev()
+        {
+            if (instruction.effects.iter())
+                .any(|effect| matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. }))
+            {
+                if kept_call(&instruction.effects).is_some()
+                    && kept_registers(&instruction.effects).contains(&"rax")
+                {
+                    called = true;
+                    continue;
+                }
+                continue 'paths;
+            }
+            let Some((reads, writes)) = access(instruction) else {
+                return false;
+            };
+            if writes.contains(&rax) {
+                if (at, index) == (entry, copy) {
+                    found |= called;
+                } else if reads.contains(&rsp) {
+                    return false;
+                }
+                continue 'paths;
+            }
+        }
+        let start = ir.blocks[at].start;
+        for (from, block) in ir.blocks.iter().enumerate() {
+            if block.successors.contains(&start) && seen.insert((from, called)) {
+                work.push((from, block.instructions.len(), called));
             }
         }
     }

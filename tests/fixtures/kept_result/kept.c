@@ -2,7 +2,9 @@
  * when it compiles its callers (GCC's -fipa-ra, MSVC's link-time code
  * generation). `kept` keeps its result and `reset`, `plain` and `says` keep
  * `p` in RAX over the call. `done` returns nothing and reads nothing back: what
- * RAX holds after its call is no value of the program. */
+ * RAX holds after its call is no value of the program.
+ * With DEEP, `note` calls a chain of functions that leave RAX alone too: the
+ * compiler sees through it, zword looks two calls deep. */
 #ifdef _MSC_VER
 #define NOINLINE __declspec(noinline)
 #define EXPORT __declspec(dllexport)
@@ -20,9 +22,30 @@ struct pool {
 volatile int total;
 const char *volatile said;
 
+#ifdef DEEP
+static NOINLINE void inner3(int n) {
+    total = n;
+}
+
+static NOINLINE void inner2(int n) {
+    inner3(n);
+    total = 2;
+}
+
+static NOINLINE void inner1(int n) {
+    inner2(n);
+    total = 1;
+}
+
+static NOINLINE void note(int n) {
+    inner1(n);
+    total = 0;
+}
+#else
 static NOINLINE void note(int n) {
     total = n;
 }
+#endif
 
 EXPORT int kept(struct pool *p) {
     int index = p->index;
