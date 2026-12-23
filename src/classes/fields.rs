@@ -4128,7 +4128,7 @@ fn rewrite(
 /// Leave out the structures of the function (defined before its
 /// declaration at `declaration`) that no expression names any more: the
 /// number of lines left out.
-fn hide_unused_structures(
+pub(crate) fn hide_unused_structures(
     texts: &mut [String],
     declaration: usize,
     changed: &mut BTreeSet<usize>,

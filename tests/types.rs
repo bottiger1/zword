@@ -1582,6 +1582,11 @@ fn typed_text_is_the_source_again() {
             assert!(!text.contains(never), "{name}: `{never}` in\n{text}");
         }
     }
+    // A structure of the function nothing in the text names is left out.
+    for id in [&msvc, &gcc] {
+        let place_end = text(id, "place_end");
+        assert!(!place_end.contains("struct s_"), "{place_end}");
+    }
     for id in [&msvc, &gcc] {
         // Both names are 3.
         let set_mode = text(id, "set_mode");

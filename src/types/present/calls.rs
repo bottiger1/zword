@@ -527,7 +527,10 @@ impl Context<'_> {
                     .vars
                     .get(&edit.was)
                     .is_some_and(|var| self.scalar(&var.ty) == Some(size));
-            return member || parameter;
+            // A read of the number as a member of the type.
+            let field =
+                edit.kind == "field" && self.printed_kind(line, code, at, end) == Kind::Float(size);
+            return member || parameter || field;
         }
         let opens = if size == 4 {
             ["__float_from_bits(", "_mm_cvtss_f32((__m128)(", "*(float*)"]
@@ -555,7 +558,17 @@ impl Context<'_> {
         {
             return self.printed_kind(line, code, at + from, at + to) == Kind::Float(size);
         }
-        within.is_empty() && self.printed_kind(line, code, at, end) == Kind::Float(size)
+        // A member stands for the number or integer the text reads there, a
+        // converted pointer or integer parameter for what its register held.
+        let same = |edit: &&LineEdit| {
+            edit.kind == "field"
+                || edit.kind == "parameter"
+                    && self
+                        .vars
+                        .get(&edit.was)
+                        .is_some_and(|var| self.scalar(&var.ty).is_none())
+        };
+        within.iter().all(same) && self.printed_kind(line, code, at, end) == Kind::Float(size)
     }
 
     /// Whether identical code folding merged the function at `callee` with

@@ -300,6 +300,7 @@ pub fn finish_view(
     } else {
         shape(answer)
     };
+    leave_out_structures(&mut shaped);
     if let Some(named) = named {
         named.apply(session, &mut shaped);
     }
@@ -324,6 +325,27 @@ pub fn finish_view(
         );
     }
     shaped
+}
+
+/// Leave out of a whole text under loaded types the structures of the
+/// function whose every use the types name otherwise
+/// (`crate::classes::fields::HIDDEN_LINE`).
+fn leave_out_structures(shaped: &mut Value) {
+    if !shaped["types"].is_object() || !crate::decompile::guesses::is_whole(shaped) {
+        return;
+    }
+    let Some(text) = shaped["pseudocode"].as_str() else {
+        return;
+    };
+    if !text.starts_with("struct s_") {
+        return;
+    }
+    let lines: Vec<&str> = text.split_terminator('\n').collect();
+    let count = crate::decompile::emit_text::type_definition_lines(&lines);
+    let mut lines: Vec<String> = lines.into_iter().map(str::to_owned).collect();
+    if crate::classes::fields::hide_unused_structures(&mut lines, count, &mut BTreeSet::new()) > 0 {
+        shaped["pseudocode"] = json!(lines.join("\n") + "\n");
+    }
 }
 
 /// Make the continuation of a decompile answer ask for the verbose text

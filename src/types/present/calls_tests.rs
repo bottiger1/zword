@@ -169,6 +169,31 @@ fn an_argument_in_its_float_s_place_needs_no_note() {
     );
 }
 
+/// The number stays one where the address it is loaded from, or a value it is
+/// computed from, reads as the prototype of the function shown has it.
+#[test]
+fn a_number_computed_from_a_typed_parameter_needs_no_note() {
+    let shown = shown(
+        Abi::WIN64,
+        &[
+            ("0x5000", "void top(int *p, long long i)"),
+            ("0x6000", "void scale(int a, float f)"),
+        ],
+        &Code(&[(0x6000, 2, true)], false),
+        &[
+            "void sub_5000(uint64_t rcx, uint64_t rdx) {",
+            "    sub_6000(1, /*float*/ *(float*)(rcx + rdx * 4 + 0x10));",
+            "    sub_6000(1, /*float*/ (float)(int32_t)rdx * 2.0f);",
+            "    sub_6000(1, /*float*/ *(uint32_t*)(rcx + rdx * 4 + 0x10));",
+            "}",
+        ],
+    );
+    assert!(!shown[1].contains("/*float*/"), "{shown:?}");
+    assert!(shown[1].contains("scale(1, *(float*)("), "{shown:?}");
+    assert_eq!(shown[2], "    scale(1, (float)(int32_t)i * 2.0f);");
+    assert!(shown[3].contains("scale(1, *(float*)("), "{shown:?}");
+}
+
 /// Arguments past the prototype that code nobody read may take stay in the
 /// default text; the readable view shows the prototype's list and names the
 /// registers in a marked comment. A callee that reads them itself keeps
