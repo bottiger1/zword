@@ -993,6 +993,7 @@ impl Pass<'_> {
             let constant_id = if self.constant(a).is_some() { a } else { b };
             if u128::from(base) < MIN_GLOBAL
                 || calls.constants.get(constant_id).is_some()
+                || !super::address_constants::may_be_address(function, constant_id)
                 || inferred.named_at.contains_key(&id)
             {
                 continue;
@@ -2479,6 +2480,7 @@ impl Pass<'_> {
                 if let Op::Const(constant) = function.value(address).op
                     && self.tree.var(address).is_none()
                     && calls.constants.get(address).is_none()
+                    && super::address_constants::may_be_address(function, address)
                 {
                     let constant = constant.get();
                     if constant >= MIN_GLOBAL && constant <= u128::from(u64::MAX) {

@@ -728,6 +728,9 @@ impl Printer<'_> {
                     value.origin,
                     value.basis,
                 );
+                if let Some(note) = self.calls.constants.note(id) {
+                    line.text.push_str(note);
+                }
             }
             Low::Zext(v) => {
                 if self.casts() {

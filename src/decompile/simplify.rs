@@ -29,6 +29,7 @@ use std::sync::OnceLock;
 use crate::ir::{BinaryOp, FlagRule};
 use crate::ssa::Variable;
 
+use super::address_constants::AddressModel;
 use super::dce;
 use super::hir::{
     Class, CondCode, Flag, FloatPred, Function, IntrinsicDef, IntrinsicId, Issue, IssueKind,
@@ -228,12 +229,15 @@ pub struct Cx<'a> {
     spilled: Vec<Candidates>,
     /// Operand lists of intrinsic keys, numbered in the order first seen.
     arg_lists: HashMap<Box<[Operand]>, u32>,
-    constants: HashMap<(u128, u16), ValueId>,
+    constants: HashMap<(u128, u16, u8), ValueId>,
     by_kind: &'static RuleBuckets,
     /// The value being rewritten, and what the rule in progress consumed
     /// and created.
     current: ValueId,
     consumed: Vec<ValueId>,
+    /// The lanes of the constant the rule at work folds to that are
+    /// addresses (`Value::address`).
+    folds_address: u8,
     created: Vec<ValueId>,
     records: &'a mut Records,
     stats: &'a mut Stats,
@@ -377,6 +381,7 @@ impl<'a> Cx<'a> {
             by_kind: rule_buckets(options.conditions, options.aarch64_signed_add),
             current: 0,
             consumed: Vec::new(),
+            folds_address: 0,
             created: Vec::new(),
             records,
             stats,
@@ -507,9 +512,32 @@ impl<'a> Cx<'a> {
                 left == right
                     && self.function.values[a as usize].bits
                         == self.function.values[b as usize].bits
+                    && self.address(a) == self.address(b)
             }
             _ => false,
         }
+    }
+
+    /// The lanes of a constant that move with the image, which no number
+    /// equal to it does.
+    fn address(&self, id: ValueId) -> u8 {
+        if self.function.address_model == AddressModel::Relocated {
+            self.function.values[id as usize].address
+        } else {
+            0
+        }
+    }
+
+    /// The lanes of a constant proven to be addresses (`Value::address`).
+    pub fn address_lanes(&mut self, id: ValueId) -> u8 {
+        let id = self.find(id);
+        self.function.values[id as usize].address
+    }
+
+    /// The lanes of the constant the rule at work rewrites its value to
+    /// that are addresses.
+    pub fn folds_address(&mut self, address: u8) {
+        self.folds_address = address;
     }
 
     /// Whether two values are equal wherever both are computed: one value,
@@ -633,11 +661,19 @@ impl<'a> Cx<'a> {
                 basis: Basis::Derived,
                 uses: 0,
                 tainted: false,
+                address: 0,
                 rule: None,
             },
             NONE,
         )?;
         self.created.push(id);
+        Some(id)
+    }
+
+    /// As `make_const`, for a constant whose lanes `address` are addresses.
+    pub fn make_address(&mut self, constant: u128, bits: u16, address: u8) -> Option<ValueId> {
+        let id = self.make_const(constant, bits)?;
+        self.function.values[id as usize].address = address;
         Some(id)
     }
 
@@ -671,6 +707,7 @@ impl<'a> Cx<'a> {
                 basis: Basis::Derived,
                 uses: 0,
                 tainted: false,
+                address: 0,
                 rule: None,
             },
             block,
@@ -768,7 +805,11 @@ impl<'a> Cx<'a> {
         match self.constant(id) {
             Some(constant) => {
                 let bits = self.function.values[id as usize].bits;
-                *self.constants.entry((constant, bits)).or_insert(id)
+                let address = self.address(id);
+                *self
+                    .constants
+                    .entry((constant, bits, address))
+                    .or_insert(id)
             }
             None => id,
         }
@@ -1041,6 +1082,11 @@ impl<'a> Cx<'a> {
         }
         self.created.clear();
         let value = &mut self.function.values[v as usize];
+        value.address = if matches!(op, Op::Const(_)) {
+            self.folds_address
+        } else {
+            0
+        };
         value.op = op;
         value.origin = origin;
         value.basis = basis;
@@ -1131,6 +1177,7 @@ impl<'a> Cx<'a> {
                 self.current = v;
                 self.consumed.clear();
                 self.created.clear();
+                self.folds_address = 0;
                 match (rule.apply)(self, v) {
                     None => self.adopt_created(v, rule.id),
                     Some(Action::Forward(target)) => {

@@ -50,6 +50,7 @@ pub(crate) fn resolve(function: &mut Function) -> usize {
                     basis: value.basis,
                     uses: 0,
                     tainted: false,
+                    address: 0,
                     rule: None,
                 });
                 added.push(new);

@@ -4362,6 +4362,7 @@ pub(crate) fn native(
     match built {
         Ok(build) => {
             let mut function = build.function;
+            super::address_constants::mark(&mut function, &ir, callees);
             // Read before any pass removes a store into the return address.
             // A part of another function, or a landing pad's routine, starts
             // in that function's frame: its entry stack pointer does not

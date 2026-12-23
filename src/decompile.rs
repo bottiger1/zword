@@ -16,6 +16,9 @@ use crate::ssa::{
     Variable,
 };
 pub mod abi;
+pub mod address_constants;
+#[cfg(test)]
+mod address_constants_tests;
 #[cfg(test)]
 mod array_types_tests;
 pub mod ast;

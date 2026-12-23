@@ -12,6 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::address_constants::AddressModel;
 use super::dom;
 use super::eval::mips_divide;
 use super::hir::{
@@ -95,9 +96,19 @@ impl Solver<'_> {
         match &value.op {
             Op::Phi { inputs, .. } => {
                 let mut result = Lattice::Unseen;
+                let mut address = None;
                 for &(from, input) in inputs.iter() {
                     if self.edges.contains(&(from, block)) {
                         result = meet(result, self.of(input));
+                        // An address and a number that are equal here are
+                        // not where the image is loaded elsewhere.
+                        let value = self.function.value(input);
+                        if self.function.address_model == AddressModel::Relocated
+                            && matches!(value.op, Op::Const(_))
+                            && *address.get_or_insert(value.address) != value.address
+                        {
+                            result = Lattice::Varies;
+                        }
                     }
                 }
                 result
@@ -434,7 +445,9 @@ pub fn run(function: &mut Function, budget: &mut Budget) -> Result<Outcome, Limi
                 origin = function.origins.union(origin, operand.origin);
                 basis = basis.weakest(operand.basis);
             }
+            let address = super::address_constants::folded(function, id);
             let value = &mut function.values[id as usize];
+            value.address = address;
             value.op = Op::constant(constant);
             value.origin = origin;
             value.basis = basis;
