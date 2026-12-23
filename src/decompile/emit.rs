@@ -415,6 +415,43 @@ fn kept_atomic_olds(function: &Function, uses: &[u32]) -> HashSet<ValueId> {
     kept
 }
 
+/// The loads an x86 atomic operation's operands are computed from, where
+/// something reads a value the operation computes from its old value
+/// (`kept_atomic_olds`): that value prints behind the operation and names
+/// the operands again, `v1 == (*p ^ a)`. The memory may hold something else
+/// by then, so each load has a variable set before the operation. `folds`
+/// tells the values printed inside their one reader; any other has a
+/// variable of its own, which keeps what it was computed from.
+fn atomic_operand_loads(
+    function: &Function,
+    olds: &HashSet<ValueId>,
+    folds: impl Fn(ValueId) -> bool,
+) -> HashSet<ValueId> {
+    let mut loads = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut pending = Vec::new();
+    for form in &function.atomics {
+        if form.old.is_none_or(|old| !olds.contains(&old)) {
+            continue;
+        }
+        pending.extend(form.operand.into_iter().chain(form.expected));
+        while let Some(id) = pending.pop() {
+            if form.chain.contains(&id) || !seen.insert(id) {
+                continue;
+            }
+            match &function.value(id).op {
+                Op::Load { .. } => {
+                    loads.insert(id);
+                }
+                Op::Phi { .. } | Op::Call(_) => {}
+                _ if !folds(id) => {}
+                op => op.for_each_operand(|operand| pending.push(operand)),
+            }
+        }
+    }
+    loads
+}
+
 pub(super) struct RenderedMipsDivision {
     pub left: ValueId,
     pub right: ValueId,
@@ -4364,6 +4401,10 @@ fn plan(
 
     let mask_sources = move_mask_sources(function);
     let atomic_olds = kept_atomic_olds(function, &uses);
+    let atomic_loads = atomic_operand_loads(function, &atomic_olds, |id| {
+        let slot = id as usize;
+        uses[slot] == 1 && use_block[slot] == positions.block[slot]
+    });
     let mut kind = vec![Kind::Skip; count];
     let mut var_of = vec![NONE; count];
     let mut vars: Vec<VarInfo> = Vec::new();
@@ -4398,7 +4439,7 @@ fn plan(
                 Op::CallResult { .. } | Op::Result { .. } => Kind::Bound,
                 _ if is_trivial(function, id) => Kind::Trivial,
                 _ if mask_sources[slot] => Kind::Var,
-                _ if atomic_olds.contains(&id) => Kind::Var,
+                _ if atomic_olds.contains(&id) || atomic_loads.contains(&id) => Kind::Var,
                 _ if uses[slot] == 1 && use_block[slot] == positions.block[slot] => Kind::Fold,
                 _ => Kind::Var,
             };
@@ -4489,6 +4530,7 @@ fn plan(
         &mut kind,
         &mut var_of,
         &vars,
+        &atomic_loads,
         aliasing,
         budget,
     )?;
