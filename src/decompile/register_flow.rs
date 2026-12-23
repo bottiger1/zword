@@ -407,11 +407,11 @@ pub fn writes(ir: &FunctionIr, counts: impl Fn(u64) -> bool) -> Writes {
 /// an import and a `limit` of bodies reached leave no answer (0).
 ///
 /// Bit [`UNTOUCHED_SHIFT`] `+ N` stands for XMM register N that none of them
-/// reads either. It is no argument of the function, except in a register a
-/// result comes back in: a body that does nothing returns what it received
-/// there. System V has no bit for those. Under Microsoft x64 XMM0 has one,
-/// and says that much only of a function that takes RCX: the first argument
-/// is in one of the two.
+/// reads either. It is no argument of the function, but for a register a
+/// result comes back in ([`result_vectors`]): a body that does nothing
+/// returns what it received there. Under Microsoft x64 the bit of XMM0 says
+/// that much of a function that takes RCX: the first argument is in one of
+/// the two.
 pub fn left_alone(
     entry: u64,
     convention: CallConvention,
@@ -420,10 +420,7 @@ pub fn left_alone(
     limit: usize,
 ) -> Registers {
     let mut kept = volatile(convention);
-    let mut reads = match convention {
-        CallConvention::MicrosoftX64 => 0,
-        _ => 0b11 << VECTOR_SHIFT,
-    };
+    let mut reads = 0;
     let mut seen = BTreeSet::new();
     let mut work = vec![entry];
     while let Some(address) = work.pop() {
@@ -444,6 +441,15 @@ pub fn left_alone(
         work.extend(&writes.callees);
     }
     kept | (kept & !reads) >> VECTOR_SHIFT << UNTOUCHED_SHIFT
+}
+
+/// The XMM registers a result comes back in under `convention`, bit N for
+/// XMM N.
+pub fn result_vectors(convention: CallConvention) -> u32 {
+    match convention {
+        CallConvention::SysvAmd64 => 0b11,
+        _ => 0b1,
+    }
 }
 
 /// The names of `registers`, for the call effects that keep them.
@@ -887,6 +893,123 @@ fn assigned(source: &InstructionIr) -> Registers {
         .fold(0, |mask, register| mask | 1 << register)
 }
 
+/// Who takes what an integer argument register holds after a call: the bit's
+/// number among [`argument_registers`], and the function called next with the
+/// register in place, `None` for an instruction that reads it.
+pub type Taker = (u8, Option<u64>);
+
+/// For each direct call of `ir`, by address, the [`Taker`]s of the registers
+/// after it, as if the call left them alone. A further call ends the search.
+/// Empty when an instruction does not decode; a lower bound.
+pub fn next_takers(ir: &FunctionIr, convention: CallConvention) -> BTreeMap<u64, Vec<Taker>> {
+    const MAX_TAKERS: usize = 16;
+    let mut found = BTreeMap::new();
+    let bits: Vec<Option<usize>> = argument_registers(convention)
+        .iter()
+        .map(|name| number(name))
+        .collect();
+    let arguments = |mask: Registers| {
+        bits.iter()
+            .enumerate()
+            .filter(|(_, number)| number.is_some_and(|number| mask & (1 << number) != 0))
+            .fold(0u8, |all, (bit, _)| all | 1 << bit)
+    };
+    let inside = places(ir);
+    /// What an instruction takes, and by whom; what is there for one before.
+    struct Use {
+        address: u64,
+        reads: u8,
+        to: Option<u64>,
+        passes: u8,
+        call: bool,
+    }
+    let mut factory = InstructionInfoFactory::new();
+    let mut code: Vec<Vec<Use>> = Vec::with_capacity(ir.blocks.len());
+    for block in &ir.blocks {
+        let mut uses = Vec::new();
+        for source in &block.instructions {
+            let Some(step) = step(source, &mut factory) else {
+                return found;
+            };
+            let to = match &step.call {
+                Some((Callee::Direct(address), _)) => Some(*address),
+                Some(_) => None,
+                None => leaves(&step, &block.successors, &inside).flatten(),
+            };
+            let call = step.call.is_some();
+            let written = arguments(step.writes | assigned(source));
+            let reads = if call { 0 } else { arguments(step.reads) };
+            if call || to.is_some() || written | reads != 0 {
+                uses.push(Use {
+                    address: source.address,
+                    reads,
+                    to,
+                    passes: if call { 0 } else { !written },
+                    call,
+                });
+            }
+        }
+        code.push(uses);
+    }
+    let every = arguments(Registers::MAX);
+    let before = |state: &mut BTreeSet<Taker>, one: &Use| {
+        state.retain(|(bit, _)| one.passes & (1 << bit) != 0);
+        let mut add = |mask: u8, to: Option<u64>| {
+            for bit in 0..8 {
+                if mask & (1 << bit) != 0 && state.len() < MAX_TAKERS {
+                    state.insert((bit, to));
+                }
+            }
+        };
+        add(one.reads, None);
+        if one.to.is_some() {
+            add(every, one.to);
+        }
+    };
+    let mut starts: Vec<BTreeSet<Taker>> = vec![BTreeSet::new(); ir.blocks.len()];
+    let after_block = |starts: &[BTreeSet<Taker>], index: usize| {
+        let mut state = BTreeSet::new();
+        for next in ir.blocks[index]
+            .successors
+            .iter()
+            .filter_map(|next| inside.get(next))
+        {
+            for taker in &starts[*next] {
+                if state.len() < MAX_TAKERS {
+                    state.insert(*taker);
+                }
+            }
+        }
+        state
+    };
+    // Each pass is a lower bound of its own: a loop deeper than these is one
+    // whose takers are not all found.
+    for _ in 0..4 {
+        let mut changed = false;
+        for index in (0..ir.blocks.len()).rev() {
+            let mut state = after_block(&starts, index);
+            for one in code[index].iter().rev() {
+                before(&mut state, one);
+            }
+            changed |= state != starts[index];
+            starts[index] = state;
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (index, uses) in code.iter().enumerate() {
+        let mut state = after_block(&starts, index);
+        for one in uses.iter().rev() {
+            if one.call && one.to.is_some() && !state.is_empty() {
+                found.insert(one.address, state.iter().copied().collect());
+            }
+            before(&mut state, one);
+        }
+    }
+    found
+}
+
 /// What earlier calls did to the argument registers at one call or jump out,
 /// in the layout of [`ArgumentUses::destroyed`](super::callee_reads::ArgumentUses).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -896,17 +1019,34 @@ pub struct AfterCalls {
     pub lost: u32,
     /// On some way here a call follows the register's last write.
     pub over: u32,
+    /// The callee here leaves the register alone, and on some way on from
+    /// here an instruction, or a function known to take the register, reads
+    /// it before anything writes it: the function keeps a value of its own
+    /// there over the call.
+    pub needed: u32,
+}
+
+/// What a call of a function does with the registers of [`AfterCalls`], in
+/// its layout.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AtCall {
+    /// It destroys them.
+    pub destroys: u32,
+    /// It is proven to leave them as they are.
+    pub keeps: u32,
+    /// It is known to read them, as arguments.
+    pub takes: u32,
 }
 
 /// The [`AfterCalls`] of each call of `ir`, and of each jump that ends a
-/// block, by address; empty when an instruction does not decode. `destroys`
-/// gives the registers a call of the function at an address destroys, in the
-/// same layout; what is called through a pointer destroys all of them, unless
-/// `keeps` says that the function behind the slot at an address leaves them.
+/// block, by address; empty when an instruction does not decode. `callee`
+/// tells of the function at an address; what is called through a pointer
+/// destroys all registers, unless `keeps` says that the function behind the
+/// slot at an address leaves them.
 pub fn after_calls(
     ir: &FunctionIr,
     convention: CallConvention,
-    mut destroys: impl FnMut(u64) -> u32,
+    mut callee: impl FnMut(u64) -> AtCall,
     keeps: impl Fn(u64) -> bool,
 ) -> BTreeMap<u64, AfterCalls> {
     let mut found = BTreeMap::new();
@@ -930,6 +1070,7 @@ pub fn after_calls(
             .fold(0, |all, (_, bit)| all | 1 << bit)
     };
     let all = arguments(Registers::MAX);
+    let inside = places(ir);
     /// What an instruction does: a call with the registers it destroys and
     /// those it hands back, or the registers written.
     enum Does {
@@ -938,32 +1079,70 @@ pub fn after_calls(
     }
     let mut factory = InstructionInfoFactory::new();
     let mut code: Vec<Vec<(u64, Does)>> = Vec::with_capacity(ir.blocks.len());
+    // For each of them the registers it reads and those it leaves alone.
+    let mut uses: Vec<Vec<(u32, u32)>> = Vec::with_capacity(ir.blocks.len());
     for block in &ir.blocks {
+        let mut used = Vec::with_capacity(block.instructions.len());
         let mut steps = Vec::with_capacity(block.instructions.len());
         for source in &block.instructions {
             let Some(step) = step(source, &mut factory) else {
                 return found;
             };
             let does = match &step.call {
-                Some((callee, _)) => {
-                    let destroyed = match callee {
-                        Callee::Direct(address) => destroys(*address),
-                        Callee::Slot(slot) if keeps(*slot) => 0,
-                        Callee::Slot(_) | Callee::Unseen => all,
+                Some((target, _)) => {
+                    let told = match target {
+                        Callee::Direct(address) => callee(*address),
+                        Callee::Slot(slot) if keeps(*slot) => AtCall::default(),
+                        Callee::Slot(_) | Callee::Unseen => AtCall {
+                            destroys: all,
+                            ..AtCall::default()
+                        },
                     };
+                    used.push((told.takes & all, told.keeps & all));
                     let back = arguments(handed_back(source));
-                    Does::Call(destroyed & all & !back, all)
+                    Does::Call(told.destroys & all & !back, all)
                 }
-                None => Does::Write(arguments(step.writes | assigned(source))),
+                None => {
+                    let written = arguments(step.writes | assigned(source));
+                    let taken = match leaves(&step, &block.successors, &inside) {
+                        Some(Some(address)) => callee(address).takes,
+                        _ => 0,
+                    };
+                    used.push((arguments(step.reads) | taken & all, all & !written));
+                    Does::Write(written)
+                }
             };
             steps.push((source.address, does));
         }
         code.push(steps);
+        uses.push(used);
     }
-    let inside = places(ir);
     let Some(&entry) = inside.get(&ir.entry) else {
         return found;
     };
+    // The registers read before they are written, from the start of each block.
+    let mut live = vec![0u32; ir.blocks.len()];
+    let after_block = |live: &[u32], index: usize| {
+        ir.blocks[index]
+            .successors
+            .iter()
+            .filter_map(|next| inside.get(next))
+            .fold(0, |all, &next| all | live[next])
+    };
+    let mut settled = false;
+    while !settled {
+        settled = true;
+        for index in (0..ir.blocks.len()).rev() {
+            let start = uses[index]
+                .iter()
+                .rev()
+                .fold(after_block(&live, index), |after, (reads, kept)| {
+                    reads | after & kept
+                });
+            settled &= start == live[index];
+            live[index] = start;
+        }
+    }
     let mut states: Vec<Option<AfterCalls>> = vec![None; ir.blocks.len()];
     states[entry] = Some(AfterCalls::default());
     let mut work = vec![entry];
@@ -991,6 +1170,7 @@ pub fn after_calls(
             let joined = states[next].map_or(state, |known| AfterCalls {
                 lost: known.lost & state.lost,
                 over: known.over | state.over,
+                needed: 0,
             });
             if states[next] != Some(joined) {
                 states[next] = Some(joined);
@@ -1003,9 +1183,24 @@ pub fn after_calls(
         let Some(mut state) = states[index] else {
             continue;
         };
+        let mut after = after_block(&live, index);
+        let mut needed: Vec<u32> = uses[index]
+            .iter()
+            .rev()
+            .map(|(reads, kept)| {
+                let over = after & kept;
+                after = reads | over;
+                over
+            })
+            .collect();
+        needed.reverse();
         for (position, (address, does)) in steps.iter().enumerate() {
             if matches!(does, Does::Call(..)) || position + 1 == steps.len() {
-                found.insert(*address, state);
+                let needed = match does {
+                    Does::Call(..) => needed[position],
+                    Does::Write(_) => 0,
+                };
+                found.insert(*address, AfterCalls { needed, ..state });
             }
             apply(&mut state, does);
         }

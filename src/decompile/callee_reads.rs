@@ -201,6 +201,11 @@ pub struct Listing {
     end: Option<(u8, Vec<u64>)>,
     /// Another call may come before.
     after: bool,
+    /// The positions of `set` an XMM register holds.
+    numbers: u8,
+    /// Who may take the registers after the call
+    /// (`register_flow::next_takers`).
+    later: Vec<super::register_flow::Taker>,
 }
 
 impl Listing {
@@ -210,16 +215,34 @@ impl Listing {
     /// allow or the position a call before leaves unknown (`alone` tells
     /// whether a function leaves a position as it finds it). A position in
     /// `numbers` shows its XMM register (Microsoft x64), and what the integer
-    /// one still holds goes unnamed.
+    /// one still holds goes unnamed. `kept` tells whether the callee is proven
+    /// not to read a position, and whether what is there is for something
+    /// after the call: such a value ends the list (`calls::kept_for_later`).
     fn named(
         &self,
         reads: u32,
         numbers: u32,
         most: Option<u8>,
         mut alone: impl FnMut(u64, u8) -> bool,
+        mut kept: impl FnMut(u8) -> (bool, bool),
     ) -> u32 {
         let set = u32::from(self.set) | u32::from(self.spare) & reads;
-        let whole = (u32::BITS - set.leading_zeros()).min(most.map_or(8, u32::from));
+        let mut whole = (u32::BITS - set.leading_zeros()).min(most.map_or(8, u32::from));
+        if !self.later.is_empty() {
+            let all = whole;
+            for index in (1..all).rev() {
+                let mine = set & (1 << index) != 0;
+                let (unread, later) = kept(index as u8);
+                if !unread
+                    || self.numbers & (1 << index) != 0
+                    || mine && !later
+                    || !mine && whole == all
+                {
+                    break;
+                }
+                whole = index;
+            }
+        }
         let mut last = whole;
         if let Some((end, callees)) = &self.end
             && last > u32::from(*end)
@@ -1314,7 +1337,11 @@ fn unknown_causes(function: &Function, var: usize, value: ValueId) -> (Vec<u32>,
 /// register (or away and back: a call before leaves no register in place) or
 /// joined with one the function wrote, and the register in its own place
 /// below one the function set for the call.
-fn listed_registers(function: &Function, convention: CallConvention) -> (u32, Vec<Listing>) {
+fn listed_registers(
+    function: &Function,
+    convention: CallConvention,
+    later: &dyn Fn(u64) -> Vec<super::register_flow::Taker>,
+) -> (u32, Vec<Listing>) {
     let mut place_of: HashMap<usize, u32> = HashMap::new();
     let numbers: &[&str] = match convention {
         CallConvention::MicrosoftX64 => &super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS,
@@ -1385,9 +1412,10 @@ fn listed_registers(function: &Function, convention: CallConvention) -> (u32, Ve
     let mut call = |callee: Option<u64>,
                     values: &[(usize, ValueId, bool)],
                     end: Option<(u8, Vec<u64>)>,
-                    after: bool| {
+                    after: bool,
+                    at: Option<u64>| {
         let mut held = [0u32; 8];
-        let (mut set, mut needed) = (0u8, 0u8);
+        let (mut set, mut needed, mut numbered) = (0u8, 0u8, 0u8);
         for &(var, value, spare) in values {
             let Some(&index) = place_of.get(&var) else {
                 continue;
@@ -1404,7 +1432,12 @@ fn listed_registers(function: &Function, convention: CallConvention) -> (u32, Ve
                     if matches!(unknown_causes(function, var, value), (causes, false)
                         if !causes.is_empty()) => {}
                 _ if spare => needed |= 1 << (index & 7),
-                _ => set |= 1 << (index & 7),
+                _ => {
+                    set |= 1 << (index & 7);
+                    if !bit_of.contains_key(&var) {
+                        numbered |= 1 << (index & 7);
+                    }
+                }
             }
         }
         if !after {
@@ -1412,7 +1445,15 @@ fn listed_registers(function: &Function, convention: CallConvention) -> (u32, Ve
                 *held |= unnamed & (1 << index);
             }
         }
+        let later = match at {
+            Some(at) if callee.is_some() && set & !numbered & !1 != 0 && held != [0; 8] => {
+                later(at)
+            }
+            _ => Vec::new(),
+        };
         let listing = Listing {
+            numbers: numbered,
+            later,
             callee,
             held: held.map(|bits| bits as u8),
             set,
@@ -1421,7 +1462,7 @@ fn listed_registers(function: &Function, convention: CallConvention) -> (u32, Ve
             after,
         };
         if callee.is_none() && listing.end.as_ref().is_none_or(|(_, by)| by.is_empty()) {
-            listed |= listing.named(0, 0, None, |_, _| true);
+            listed |= listing.named(0, 0, None, |_, _| true, |_| (false, false));
         } else if held != [0; 8] && set | needed != 0 && !listings.contains(&listing) {
             listings.push(listing);
         }
@@ -1462,13 +1503,19 @@ fn listed_registers(function: &Function, convention: CallConvention) -> (u32, Ve
     for (block, mut after) in function.blocks.iter().zip(behind) {
         for &id in &block.body {
             if let Op::Call(site) = &function.value(id).op {
-                call(callee(site), &of_site(site), end_of(site), after);
+                let at = function
+                    .origins
+                    .members(function.value(id).origin)
+                    .first()
+                    .and_then(|&at| function.insns.get(at as usize))
+                    .map(|insn| insn.address);
+                call(callee(site), &of_site(site), end_of(site), after, at);
                 after = true;
             }
         }
         match &block.term {
             Terminator::TailCall { site, .. } => {
-                call(callee(site), &of_site(site), end_of(site), after)
+                call(callee(site), &of_site(site), end_of(site), after, None)
             }
             // The cases of a switch are blocks of this function: what stays
             // in its own register is named only where one of them does.
@@ -1498,7 +1545,7 @@ fn listed_registers(function: &Function, convention: CallConvention) -> (u32, Ve
                     .iter()
                     .map(|&(loc, value)| (usize::from(loc.var()), value, false))
                     .collect();
-                call(None, &values, None, after);
+                call(None, &values, None, after, None);
             }
             _ => {}
         }
@@ -3223,7 +3270,14 @@ fn analyze_within(
         reads.handed_on.open = true;
     }
     if abi.is_some() {
-        let (listed, listings) = listed_registers(&build.function, convention);
+        let takers = std::cell::OnceCell::new();
+        let (listed, listings) = listed_registers(&build.function, convention, &|at| {
+            takers
+                .get_or_init(|| super::register_flow::next_takers(&ir, convention))
+                .get(&at)
+                .cloned()
+                .unwrap_or_default()
+        });
         reads.listed |= if text_whole { listed } else { u32::MAX };
         reads.listings = Arc::new(listings);
     }
@@ -3954,7 +4008,7 @@ impl StoredReads {
         let lists = |body: Option<&BodyReads>| {
             let mut listed = body.map_or(u32::MAX, |reads| reads.listed);
             for listing in body.iter().flat_map(|body| body.listings.iter()) {
-                let whole = listing.named(u32::MAX, 0, None, |_, _| true);
+                let whole = listing.named(u32::MAX, 0, None, |_, _| true, |_| (false, false));
                 if whole & registers & !listed != 0 || whole >> 16 & !(listed >> 16) != 0 {
                     let reads = listing
                         .callee
@@ -3964,16 +4018,56 @@ impl StoredReads {
                         CallConvention::MicrosoftX64 => reads >> FLOAT_READS_SHIFT & 0xf,
                         _ => 0,
                     };
+                    // What the callee neither reads nor writes. What its
+                    // symbols say it takes stands in the list all the same.
+                    let mut free = None;
+                    let most_of = listing.callee.and_then(&most);
+                    let mut free_of = |callee: u64| {
+                        *free.get_or_insert_with(|| {
+                            if most_of.is_some() {
+                                return (0, 0);
+                            }
+                            let uses = self.followed_uses(callee, convention, &import);
+                            let unread = uses.unread | u32::from(uses.high_result) << 2;
+                            let left =
+                                self.left_alone(callee, convention, |at| import(at).is_some());
+                            let left = argument_registers(convention)
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, name)| {
+                                    super::register_flow::number(name)
+                                        .is_some_and(|number| left & (1 << number) != 0)
+                                })
+                                .fold(0, |all, (index, _)| all | 1 << index);
+                            (unread, unread & left)
+                        })
+                    };
                     // Compiled code reads only the register its parameter of
                     // a position is passed in.
                     listed |= listing.named(
                         reads | numbers,
                         numbers & !reads,
-                        listing.callee.and_then(&most),
+                        most_of,
                         |callee, register| {
                             self.left_alone(callee, convention, |callee| import(callee).is_some())
                                 & (1 << register)
                                 != 0
+                        },
+                        |index| {
+                            let Some(callee) = listing.callee else {
+                                return (false, false);
+                            };
+                            let (unread, free) = free_of(callee);
+                            let later = free & (1 << index) != 0
+                                && listing.later.iter().any(|&(bit, to)| {
+                                    bit == index
+                                        && to.is_none_or(|to| {
+                                            self.argument_reads(to, convention).unwrap_or(0)
+                                                & (1 << index)
+                                                != 0
+                                        })
+                                });
+                            (unread & (1 << index) != 0, later)
                         },
                     );
                 }
