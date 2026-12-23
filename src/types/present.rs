@@ -398,6 +398,11 @@ struct Context<'a> {
     /// The frame slots the text also reaches by their address
     /// ([`Self::plan_slots`]): their name would stand beside it.
     aliased_slots: HashSet<i64>,
+    /// The names shown for the parameters whose own name the text gives
+    /// something else ([`Self::plan_names`]), by register.
+    parameter_names: HashMap<String, String>,
+    /// The same for the frame slots, by offset.
+    slot_names: HashMap<i64, String>,
     /// By line, the `v1 = ` before a call that returns nothing, where
     /// nothing reads the variable ([`Self::plan_void_results`]).
     void_calls: HashMap<usize, (usize, usize)>,
@@ -1185,6 +1190,8 @@ fn apply_under(
         unread_lines: unread.clone(),
         unnamed_params: unnamed.clone(),
         aliased_slots: HashSet::new(),
+        parameter_names: HashMap::new(),
+        slot_names: HashMap::new(),
         void_calls: HashMap::new(),
         result_vars: HashMap::new(),
         bools: std::cell::RefCell::new(Vec::new()),
@@ -1251,6 +1258,7 @@ fn apply_under(
             .map(|(register, _)| register)
             .collect();
     }
+    context.plan_names(if function.is_empty() { lines } else { function });
     context.stated = context
         .vars
         .iter()
@@ -3156,9 +3164,10 @@ impl Context<'_> {
         if self.display(ident) != ident {
             return None;
         }
-        let var = self.slots.get(&slot_offset(ident)?)?;
+        let offset = slot_offset(ident)?;
+        let var = self.slots.get(&offset)?;
         (self.size_of(&var.ty) == Some(size) && !self.names_a_parameter(var))
-            .then(|| var.name.clone())
+            .then(|| self.shown_slot(offset, var))
             .flatten()
     }
 
@@ -3170,13 +3179,30 @@ impl Context<'_> {
         var.name.as_deref().is_some_and(|name| {
             self.typed_params
                 .iter()
-                .any(|register| self.display(register) == name)
+                .any(|register| self.stated_name(register) == name)
         })
+    }
+
+    /// The name shown for the frame slot `var` at `offset`.
+    fn shown_slot(&self, offset: i64, var: &Var) -> Option<String> {
+        self.slot_names
+            .get(&offset)
+            .cloned()
+            .or_else(|| var.name.clone())
     }
 
     /// The name shown for an identifier: an annotated variable name, else
     /// a typed variable's name, else the identifier.
     fn display(&self, ident: &str) -> String {
+        match self.parameter_names.get(ident) {
+            Some(name) => name.clone(),
+            None => self.stated_name(ident),
+        }
+    }
+
+    /// [`Self::display`] before [`Self::plan_names`]: the name the types or
+    /// an annotation give.
+    fn stated_name(&self, ident: &str) -> String {
         if self.variable_names
             && let Some(name) = self
                 .set
@@ -3377,6 +3403,11 @@ impl Context<'_> {
                     .is_some_and(|var| var.name.as_deref() == Some(param.as_str()))
             {
                 *param = self.display(register);
+            }
+        }
+        for (register, index) in self.parameter_registers(sig) {
+            if let Some(name) = self.parameter_names.get(register) {
+                shown_sig.params[index].0.clone_from(name);
             }
         }
         for (_, ty) in &sig.params {
@@ -5019,6 +5050,7 @@ impl Context<'_> {
                                 .vars
                                 .values()
                                 .any(|var| var.name.as_ref() == Some(name))
+                            && !self.parameter_names.values().any(|shown| shown == name)
                             && !text.match_indices(name.as_str()).any(|(at, _)| {
                                 let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
                                 let bytes = text.as_bytes();
@@ -6899,12 +6931,13 @@ impl Context<'_> {
         let (size, read) = *self.named_widths.get(name)?;
         let (shown, ty, kind) = match kind {
             TokenKind::Local => {
-                let var = self.slots.get(&slot_offset(name)?)?.clone();
+                let offset = slot_offset(name)?;
+                let var = self.slots.get(&offset)?.clone();
                 if self.size_of(&var.ty) != Some(size) || self.names_a_parameter(&var) {
                     return None;
                 }
                 self.note_type(&var.ty);
-                (var.name?, var.ty, "local")
+                (self.shown_slot(offset, &var)?, var.ty, "local")
             }
             TokenKind::Global if !taken => {
                 if self.globals.is_empty() {
@@ -9052,12 +9085,11 @@ impl Context<'_> {
             if !sign
                 && code[term.0..term.1].trim() == self.stack_pointer
                 && all.len() == 1
-                && let Some(slot) = self
-                    .slots
-                    .get(&(operand::number(code[next..to].trim()).unwrap_or(0) as i64))
-                    .cloned()
+                && let offset = operand::number(code[next..to].trim()).unwrap_or(0) as i64
+                && let Some(slot) = self.slots.get(&offset).cloned()
             {
-                return self.local_address(&slot.name.clone().unwrap_or_default(), &slot.ty);
+                let name = self.shown_slot(offset, &slot).unwrap_or_default();
+                return self.local_address(&name, &slot.ty);
             }
             let found = self.addresses(line, code, term, origins, within);
             cyclic |= found.cyclic;
@@ -10653,7 +10685,7 @@ impl Context<'_> {
                     }
                     self.note_type(&var.ty);
                     return Some(Shown {
-                        text: var.name.clone()?,
+                        text: self.shown_slot(offset, &var)?,
                         ty: Some(var.ty),
                         rewritten: true,
                         kind: "local",

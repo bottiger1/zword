@@ -1322,6 +1322,8 @@ impl Context<'_> {
                 })
             })
             .chain(self.vars.values().filter_map(|var| var.name.clone()))
+            .chain(self.parameter_names.values().cloned())
+            .chain(self.slot_names.values().cloned())
             .collect()
     }
 
