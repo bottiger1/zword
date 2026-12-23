@@ -63,6 +63,9 @@ pub enum AddressName {
     CfString(Vec<u8>),
     /// An address of a mapped section that is not executable.
     Data,
+    /// An address of a code section where a compiler starts functions (a
+    /// multiple of 16), in an image whose loader moves it.
+    Code,
 }
 
 /// The image facts the layer reads, made once per image.
@@ -75,6 +78,9 @@ pub struct AddressBook {
     landings: Vec<u64>,
     /// Constant `CFString`s by address.
     cf_strings: HashMap<u64, Vec<u8>>,
+    /// `[start, end)` of the sections that hold code, ascending, of an
+    /// image the loader moves.
+    pub(crate) code: Vec<(u64, u64)>,
     /// Whether every executable byte was scanned for landings.
     pub landings_complete: bool,
 }
@@ -126,11 +132,16 @@ impl AddressBook {
         if self.landings.binary_search(&address).is_ok() {
             return Some(AddressName::Landing);
         }
-        let index = self
-            .data
-            .partition_point(|&(start, _)| start <= address)
-            .checked_sub(1)?;
-        (address < self.data[index].1).then_some(AddressName::Data)
+        let within = |ranges: &[(u64, u64)]| {
+            ranges
+                .partition_point(|&(start, _)| start <= address)
+                .checked_sub(1)
+                .is_some_and(|index| address < ranges[index].1)
+        };
+        if within(&self.data) {
+            return Some(AddressName::Data);
+        }
+        (address.is_multiple_of(16) && within(&self.code)).then_some(AddressName::Code)
     }
 
     fn scan_landings(&mut self, image: &crate::image::Image) -> bool {
@@ -269,10 +280,8 @@ pub(crate) fn resolve(
             return None;
         }
         let read_elsewhere = uses.argument || uses.value || uses.compare || uses.offset;
-        if uses.address && !(moves && read_elsewhere) {
-            if !uses.argument
-                && !uses.value
-                && !uses.compare
+        if uses.address {
+            if (moves || !read_elsewhere)
                 && callees.address_name(address) == Some(AddressName::Data)
             {
                 places.borrow_mut().insert(
@@ -285,7 +294,9 @@ pub(crate) fn resolve(
                     },
                 );
             }
-            return None;
+            if !(moves && read_elsewhere) {
+                return None;
+            }
         }
         shown(
             function,
@@ -304,7 +315,7 @@ pub(crate) fn resolve(
             passed_as_string(function, callees, table, callee_types, id)
         });
     constants.set_places(places.take());
-    constants.from_header(function);
+    constants.add_moved(function, callees);
     constants
 }
 
@@ -407,7 +418,9 @@ fn shown(
                 comment: format!(" /* {address:#x}, import thunk */"),
             })
         }
-        AddressName::Landing => Some(Shown {
+        // Only the code's own address of it: a computation may end anywhere.
+        AddressName::Code if uses.offset || !super::address_constants::moves(function, id) => None,
+        AddressName::Landing | AddressName::Code => Some(Shown {
             text: cast(format!("sub_{address:x}")),
             shape: Shape::Name,
             address,

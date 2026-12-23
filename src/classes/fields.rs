@@ -1145,13 +1145,23 @@ fn speculated_lines(
 }
 
 /// The function an address in a slot test names: a constant (`0x1234`), a
-/// function's label (`sub_1234`), or a GOT slot (`g_1234`) whose function
-/// `got` gives.
+/// function's label (`sub_1234`), an address an image the loader moves is
+/// printed with (`((uint64_t)&__ehdr_start + 0x1234) /* 0x1234 */`), or a GOT
+/// slot (`g_1234`) whose function `got` gives.
 fn guarded_function(text: &str, got: &dyn Fn(u64) -> Option<u64>) -> Option<u64> {
     let hex = |digits: &str| {
         (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
             .then(|| u64::from_str_radix(digits, 16).ok())
             .flatten()
+    };
+    let text = match text.split_once(" /* ") {
+        Some((name, "inferred function start */")) => {
+            name.strip_prefix("(uint64_t)").unwrap_or(name)
+        }
+        Some((name, address)) if name.starts_with("((uint64_t)&__") => {
+            address.strip_suffix(" */")?
+        }
+        _ => text,
     };
     if let Some(digits) = text
         .strip_prefix("0x")

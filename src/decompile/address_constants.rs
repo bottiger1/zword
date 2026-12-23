@@ -172,9 +172,7 @@ pub(crate) fn inserted(into: u8, lo: u8, field: u8, field_bits: u16, bits: u16) 
                 (field, 0) => field >> ((start - lo) / 64) & 1,
                 _ => return None,
             }
-        } else if field != 0 {
-            return None;
-        } else if kept == 1 && end > start + PAGE_OFFSET.count_ones() as u16 {
+        } else if field != 0 || kept == 1 && end > start + PAGE_OFFSET.count_ones() as u16 {
             return None;
         } else {
             kept

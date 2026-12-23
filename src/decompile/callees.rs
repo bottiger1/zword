@@ -720,6 +720,8 @@ pub(crate) struct LoaderWrites {
     relocations: crate::data_refs::Loader,
     /// Sorted by start; `None` when they are not known in full.
     ranges: Option<Vec<std::ops::Range<u64>>>,
+    /// The sections that hold code, `[start, end)`, ascending.
+    code: Vec<(u64, u64)>,
 }
 
 impl std::fmt::Debug for LoaderWrites {
@@ -1432,6 +1434,11 @@ impl CalleeNames {
             _ => Default::default(),
         };
         names.address_book = super::names::AddressBook::build(image, &cf_strings, &data_sections);
+        if let Some(writes) = names.loader_writes.as_mut()
+            && names.address_model.moves()
+        {
+            names.address_book.code = std::mem::take(&mut writes.code);
+        }
         names.forwarded_entry = names
             .entry_signature
             .filter(|(_, row)| *row == super::library_types::DRIVER_ENTRY_ROW)
@@ -3145,7 +3152,21 @@ fn loader_writes(image: &Image, tables: CalleeTables<'_>) -> Option<LoaderWrites
     };
     let ranges = image.loader_writes();
     let relocations = crate::data_refs::relocations(image, Some(&mut source));
+    let mut code: Vec<(u64, u64)> = match crate::nav_format::parse(&mut source) {
+        Ok(Some(layout)) => layout
+            .sections
+            .iter()
+            .filter(|section| section.loaded && section.executable)
+            .filter_map(|section| {
+                let start = section.address?;
+                Some((start, start.checked_add(section.file_size)?))
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    code.sort_unstable();
     Some(LoaderWrites {
+        code,
         relocations,
         ranges,
     })

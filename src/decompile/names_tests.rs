@@ -493,6 +493,7 @@ fn the_address_book_answers_data_landings_and_cf_strings() {
     let mut book = AddressBook {
         data: vec![(0x5000, 0x6000), (0x8000, 0x8100)],
         landings: vec![0x1100, 0x1200],
+        code: vec![(0x1000, 0x1f00)],
         ..AddressBook::default()
     };
     book.cf_strings.insert(0x8010, b"key".to_vec());
@@ -502,6 +503,9 @@ fn the_address_book_answers_data_landings_and_cf_strings() {
     assert_eq!(book.lookup(0x4fff), None);
     assert_eq!(book.lookup(0x1100), Some(AddressName::Landing));
     assert_eq!(book.lookup(0x1104), None);
+    // Code where a compiler starts functions, of an image the loader moves.
+    assert_eq!(book.lookup(0x1110), Some(AddressName::Code));
+    assert_eq!(book.lookup(0x1f00), None);
     assert_eq!(
         book.lookup(0x8010),
         Some(AddressName::CfString(b"key".to_vec()))
