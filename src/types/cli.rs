@@ -77,7 +77,7 @@ pub struct ListArgs {
     /// One definition, signature or global by name.
     #[arg(long)]
     pub name: Option<String>,
-    /// struct, union, enum, typedef, signature, variable, global or
+    /// struct, union, enum, typedef, signature, variable, global, public_function or
     /// debug_file.
     #[arg(long)]
     pub kind: Option<String>,

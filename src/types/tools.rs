@@ -350,7 +350,7 @@ impl Resolver for Local<'_> {
 pub struct Listing {
     /// One definition by name (any kind unless `kind`).
     pub name: Option<String>,
-    /// struct, union, enum, typedef, signature, variable, global,
+    /// struct, union, enum, typedef, signature, variable, global, public_function,
     /// debug_file.
     pub kind: Option<String>,
     /// Case-insensitive substring of names.
