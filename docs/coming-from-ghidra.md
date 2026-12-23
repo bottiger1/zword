@@ -61,6 +61,8 @@ analyzeHeadless <project-dir> <project-name> -process preview -noanalysis \
 
 The generated script checks the program digest, accounts for an image-base difference, and applies supported names, comments, function starts, and prototypes as user-defined project data. Review its reported applied and failed counts. Annotations originally imported from Ghidra also appear in this export; use the project and file you intend to update. A signature with a calling-convention spelling that Ghidra rejects remains listed as a failure rather than silently disappearing.
 
+`zword vtables ./preview --out vtables.tsv` writes every C++ vtable with all its slots, one line per slot, for a script or a spreadsheet ([columns](cli-reference.md#export-every-vtable)).
+
 ## Not carried over
 
 - Ghidra and IDA project databases are not read; export a supported exchange file first.
