@@ -265,3 +265,33 @@ fn a_changed_register_is_no_save() {
     assert!(!only(&[change, save, RET]));
     assert!(!only(&[save, change, save, RET]));
 }
+
+/// `alloca`: what the function does below the frame of known size does not
+/// hide that frame, which the frame pointer still places.
+#[test]
+fn a_computed_allocation_leaves_the_frame_above_it_known() {
+    // push rbp; sub rsp, 0x40; lea rbp, [rsp+0x20]; mov [rbp+8], rcx; call;
+    // sub rsp, rax; mov [rsp+0x20], rcx; lea rcx, [rbp+8]; call;
+    // lea rsp, [rbp+0x20]; pop rbp; ret
+    let code: &[&[u8]] = &[
+        &[0x55],
+        &[0x48, 0x83, 0xec, 0x40],
+        &[0x48, 0x8d, 0x6c, 0x24, 0x20],
+        &[0x48, 0x89, 0x4d, 0x08],
+        CALL,
+        &[0x48, 0x2b, 0xe0],
+        &[0x48, 0x89, 0x4c, 0x24, 0x20],
+        &[0x48, 0x8d, 0x4d, 0x08],
+        CALL,
+        &[0x48, 0x8d, 0x65, 0x20],
+        &[0x5d],
+        RET,
+    ];
+    let graph = graph(code);
+    let facts = stack_facts(&graph).expect("facts");
+    assert_eq!(facts.lowest, -0x48);
+    assert_eq!(facts.variable.into_iter().collect::<Vec<_>>(), [-0x48]);
+    assert_eq!(facts.addresses.into_iter().collect::<Vec<_>>(), [-0x20]);
+    // Who asks for the lowest stack pointer alone is told there is none.
+    assert_eq!(lowest_stack_pointer(&graph), None);
+}

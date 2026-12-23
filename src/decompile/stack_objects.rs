@@ -338,6 +338,28 @@ fn occurrences(index: usize, line: &str, out: &mut Vec<Occurrence>) {
     }
 }
 
+/// `line` with a space for each byte of its `/* */` comments.
+fn without_comments(line: &str) -> String {
+    let mut text = String::with_capacity(line.len());
+    let mut at = 0;
+    for range in code_ranges(line) {
+        // Strings are no code either, and stay.
+        if line[at..range.start].starts_with("/*") {
+            text.extend(std::iter::repeat_n(' ', range.start - at));
+        } else {
+            text.push_str(&line[at..range.start]);
+        }
+        text.push_str(&line[range.clone()]);
+        at = range.end;
+    }
+    if line[at..].starts_with("/*") && line[at..].ends_with("*/") {
+        text.extend(std::iter::repeat_n(' ', line.len() - at));
+    } else {
+        text.push_str(&line[at..]);
+    }
+    text
+}
+
 /// The function's own routine: the lines after its declaration up to its
 /// closing brace.
 fn routine(lines: &[String], declaration: usize) -> std::ops::Range<usize> {
@@ -514,11 +536,38 @@ pub fn apply(
     facts: &StackFacts,
     private_slots: &[i64],
 ) -> usize {
-    let body = routine(lines, declaration);
+    let stored = lines;
+    let body = routine(stored, declaration);
+    // The text as the rules here read it: without the comments between the
+    // tokens (`f(/*?*/ rsp - 0x88)`), every other byte where it was.
+    let blank: Vec<String> = stored
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            if body.contains(&index) && line.contains("rsp") && line.contains("/*") {
+                without_comments(line)
+            } else {
+                line.clone()
+            }
+        })
+        .collect();
+    let lines = &blank;
     let mut all = Vec::new();
     for index in body.clone() {
         occurrences(index, &lines[index], &mut all);
     }
+    // Where a computed allocation starts, which the text keeps as it is:
+    // the bytes below are no part of the frame declared. An address there
+    // that is a whole call argument is the lowest object's.
+    all.retain(|occurrence| {
+        !(matches!(
+            occurrence.kind,
+            Kind::Address {
+                argument: false,
+                ..
+            }
+        ) && facts.variable.contains(&occurrence.offset))
+    });
     // The bytes at and above the entry stack pointer are the caller's or in
     // its frame (the return address, home and argument slots). An access
     // running across it, a use of the register that
@@ -631,7 +680,7 @@ pub fn apply(
         (edits, guessed)
     };
     write(
-        lines,
+        stored,
         declaration,
         [caller, frame].into_iter().flatten().collect(),
     );

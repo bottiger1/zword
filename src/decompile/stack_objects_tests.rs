@@ -358,3 +358,50 @@ fn an_index_that_reaches_the_home_space_is_not_in_the_frame() {
     assert_eq!(text, source);
     assert_eq!(guesses.total(), 0);
 }
+
+/// A comment beside an address is no part of the expression it stands in: a
+/// marked argument is still a whole argument.
+#[test]
+fn a_comment_beside_an_argument_changes_nothing() {
+    let source = "uint64_t f(uint64_t rcx) {\n\
+         \x20   uint32_t v = *(uint32_t*)(rsp + 8);\n\
+         \x20   fill(rcx, /*?*/ rsp - 0x18 /* r8=v? */);\n\
+         \x20   return *(uint32_t*)(rsp - 0x18) + v;\n\
+         }";
+    let (text, _) = framed(source, Some(-0x38));
+    assert!(
+        text.contains("fill(rcx, /*?*/ &frame.obj_18 /* r8=v? */);"),
+        "{text}"
+    );
+    assert!(text.contains("return frame.obj_18.f_0 + v;"), "{text}");
+}
+
+/// The address a computed allocation is taken off stays as it is, and the
+/// objects of the frame above it are named.
+#[test]
+fn a_computed_allocation_is_no_part_of_the_frame() {
+    let mut lines: Vec<String> = "uint64_t f(uint64_t rcx) {\n\
+         \x20   fill(rsp - 0x20);\n\
+         \x20   uint64_t v = rsp - 0x48 - (rcx & 0xfffffffffffffff0) + 0x20;\n\
+         \x20   use(v, rsp - 0x20);\n\
+         \x20   return *(uint64_t*)(rsp - 0x20);\n\
+         }"
+    .lines()
+    .map(str::to_owned)
+    .collect();
+    let facts = super::stack_floor::StackFacts {
+        lowest: -0x48,
+        variable: [-0x48].into(),
+        ..Default::default()
+    };
+    super::stack_objects::apply(&mut lines, 0, &facts, &[]);
+    let text = lines.join("\n");
+    for line in [
+        "    fill(&frame.obj_20);",
+        "    uint64_t v = rsp - 0x48 - (rcx & 0xfffffffffffffff0) + 0x20;",
+        "    use(v, &frame.obj_20);",
+        "    return frame.obj_20.f_0;",
+    ] {
+        assert!(text.contains(line), "{line}\n{text}");
+    }
+}

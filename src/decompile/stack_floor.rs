@@ -90,6 +90,10 @@ pub struct StackFacts {
     /// pointer, that the prototypes of its callees give
     /// (`super::stack_types`).
     pub typed: std::collections::BTreeMap<i64, super::stack_types::ObjectType>,
+    /// Where the stack pointer is when the function allocates a number of
+    /// bytes it computes (`alloca`): the bottom of the part of the frame
+    /// whose size is known, below which the text names no byte.
+    pub variable: BTreeSet<i64>,
     /// The slots it may have stored in when it jumps out of its graph: they
     /// are the arguments of a tail call then, which the target reads. The
     /// home space is the target's own.
@@ -206,7 +210,9 @@ pub fn lowest_stack_pointer(graph: &FunctionGraph) -> Option<i64> {
 }
 
 /// [`StackFacts`] of the function: `None` where [`lowest_stack_pointer`] is.
-/// Exception handlers and landing pads are not walked.
+/// Exception handlers and landing pads are not walked. A function that
+/// allocates a computed number of bytes has facts of the part of its frame
+/// above them ([`StackFacts::variable`]).
 pub fn stack_facts(graph: &FunctionGraph) -> Option<StackFacts> {
     let mut facts = StackFacts {
         entry: graph.entry,
@@ -277,7 +283,19 @@ fn walk(graph: &FunctionGraph, mut facts: Option<&mut StackFacts>) -> Option<i64
                 follow_memory(&mut state, &instruction, facts, &mut info);
             }
             let before = state;
-            state = step(state, &instruction, &decoded, &probes, &mut info)?;
+            state = match state.rsp() {
+                Some(rsp) if facts.is_some() && allocates_variable(&instruction) => {
+                    let known = step(state, &instruction, &decoded, &probes, &mut info);
+                    if known.is_none()
+                        && let Some(facts) = facts.as_deref_mut()
+                    {
+                        facts.variable.insert(rsp);
+                        state.set(Register::RSP, None);
+                    }
+                    known.unwrap_or(state)
+                }
+                _ => step(state, &instruction, &decoded, &probes, &mut info)?,
+            };
             if let Some(facts) = facts.as_deref_mut() {
                 for (at, (old, new)) in before.registers.iter().zip(state.registers).enumerate() {
                     let base = [Register::RSP, Register::RBP, Register::R11]
@@ -291,7 +309,7 @@ fn walk(graph: &FunctionGraph, mut facts: Option<&mut StackFacts>) -> Option<i64
                     }
                 }
             }
-            lowest = lowest.min(state.rsp()?);
+            lowest = lowest.min(state.rsp().unwrap_or(lowest));
             decoded.push(instruction);
         }
         let targets = successors.get(&start).copied().unwrap_or(&[]);
@@ -330,7 +348,14 @@ fn walk(graph: &FunctionGraph, mut facts: Option<&mut StackFacts>) -> Option<i64
                     entry_states.insert(next, state);
                     pending.push(next);
                 }
-                Some(known) if known.rsp() != state.rsp() => return None,
+                // Unknown only below a computed allocation (`step`).
+                Some(known)
+                    if known.rsp().is_some()
+                        && state.rsp().is_some()
+                        && known.rsp() != state.rsp() =>
+                {
+                    return None;
+                }
                 Some(known) => {
                     let met = known.meet(&state);
                     if met != *known {
@@ -492,15 +517,17 @@ fn step(
     probes: &BTreeSet<u64>,
     info: &mut InstructionInfoFactory,
 ) -> Option<State> {
-    let rsp = state.rsp()?;
+    // Unknown after a computed allocation, until a register that kept a
+    // frame address gives it back.
+    let rsp = state.rsp();
     let mut next = state;
     match instruction.code() {
         Code::Push_r64 | Code::Pushq_imm8 | Code::Pushq_imm32 | Code::Push_rm64 | Code::Pushfq => {
-            next.set(Register::RSP, Some(rsp - 8));
+            next.set(Register::RSP, rsp.map(|rsp| rsp - 8));
             return Some(next);
         }
         Code::Pop_r64 | Code::Pop_rm64 | Code::Popfq => {
-            next.set(Register::RSP, Some(rsp + 8));
+            next.set(Register::RSP, rsp.map(|rsp| rsp + 8));
             if instruction.op0_kind() == OpKind::Register {
                 if instruction.op0_register() == Register::RSP {
                     return None;
@@ -579,6 +606,20 @@ fn step(
         }
     };
     for register in written {
+        if register == Register::RSP
+            && rsp.is_none()
+            && matches!(
+                instruction.code(),
+                Code::Sub_rm64_r64
+                    | Code::Sub_r64_rm64
+                    | Code::Sub_rm64_imm8
+                    | Code::Sub_rm64_imm32
+                    | Code::Add_rm64_imm8
+                    | Code::Add_rm64_imm32
+            )
+        {
+            continue;
+        }
         if register == Register::RSP {
             let target = explicit.filter(|&target| target == Register::RSP)?;
             let known = value(target).or_else(|| {
@@ -589,7 +630,7 @@ fn step(
                         instruction.op1_kind() == OpKind::Register
                             && instruction.op1_register() == Register::RAX
                     })
-                    .and_then(|()| Some(rsp - probed_size(before, probes)?))
+                    .and_then(|()| Some(rsp? - probed_size(before, probes)?))
             })?;
             next.set(Register::RSP, Some(known));
         } else if slot(register).is_some() {
@@ -597,6 +638,14 @@ fn step(
         }
     }
     Some(next)
+}
+
+/// `sub rsp, r64`.
+fn allocates_variable(instruction: &Instruction) -> bool {
+    matches!(instruction.code(), Code::Sub_rm64_r64 | Code::Sub_r64_rm64)
+        && instruction.op0_kind() == OpKind::Register
+        && instruction.op0_register() == Register::RSP
+        && instruction.op1_kind() == OpKind::Register
 }
 
 /// The constant `mov eax, N` (or `mov rax, N`) right before a direct call
