@@ -226,7 +226,7 @@ fn a_library_function_takes_what_its_declaration_says() {
         (
             "numbers_gcc.so",
             "below_root",
-            &["v2 = rsi[1];", "sqrtf(/*float*/ __float_bits(v2))"],
+            &["v2 = rsi[1];", "sqrtf(/*float*/ v2)"],
         ),
         (
             "numbers_o0.so",
@@ -236,12 +236,12 @@ fn a_library_function_takes_what_its_declaration_says() {
         (
             "numbers.dll",
             "below_root",
-            &["v1 = rdx[1];", "sqrtf(/*float*/ __float_bits(v1))"],
+            &["v1 = rdx[1];", "sqrtf(/*float*/ v1)"],
         ),
         (
             "numbers_od.dll",
             "below_root",
-            &["sqrtf(/*float*/ *(uint32_t*)(rdx + 4))"],
+            &["sqrtf(/*float*/ *(float*)(rdx + 4))"],
         ),
     ];
     for (file, function, wanted) in calls {
@@ -258,7 +258,7 @@ fn a_library_function_takes_what_its_declaration_says() {
         (
             "numbers.dll",
             "scaled",
-            "ldexp(/*double*/ __double_bits((double)xmm0), rdx)",
+            "ldexp(/*double*/ (double)xmm0, rdx)",
         ),
         ("numbers.dll", "turn", "atan2(/*xmm0*/ xmm0, /*xmm1*/ xmm1)"),
         (
@@ -304,9 +304,9 @@ fn a_number_does_not_vouch_for_the_integers_before_it() {
 /// function's address.
 #[test]
 fn a_number_read_before_a_call_through_a_pointer_may_be_its_argument() {
-    let list = "/*?*/ /*float*/ __float_bits(v1), ";
+    let list = "/*?*/ /*float*/ v1, ";
     Fixture::of("passed_arguments", "numbers_gcc.so").check("asked", &[list], &[list]);
-    let list = "(*v3)(rdi, rsi, /*?*/ v3, /*float*/ *(uint32_t*)&local_c, ";
+    let list = "(*v3)(rdi, rsi, /*?*/ v3, /*float*/ local_c, ";
     Fixture::of("passed_arguments", "numbers_o0.so").check("asked", &[list], &[list]);
 }
 
@@ -314,7 +314,7 @@ fn a_number_read_before_a_call_through_a_pointer_may_be_its_argument() {
 /// are still in RDI and RSI, and the callee's code uses neither.
 #[test]
 fn pointers_beside_a_number_are_marked_where_the_callee_ignores_them() {
-    let list = "halved(/*?*/ v4, /*?*/ v3, /*float*/ __float_bits(v5))";
+    let list = "halved(/*?*/ v4, /*?*/ v3, /*float*/ v5)";
     Fixture::of("passed_arguments", "numbers_gcc.so").check("kept_beside", &[list], &[]);
     let readable =
         Fixture::of("passed_arguments", "numbers_gcc.so").text("kept_beside", &["--readable"]);

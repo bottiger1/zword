@@ -250,7 +250,7 @@ fn a_structure_of_two_floats_is_shown_whole() {
     }
     let text = fixture.text("calls_single", &[]);
     assert!(
-        text.contains(" single(rdi, /*float*/ __float_bits("),
+        text.contains(" single(rdi, /*float*/ xmm0 + 151.5f"),
         "{text}"
     );
 }
