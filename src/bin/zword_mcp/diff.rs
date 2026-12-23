@@ -92,10 +92,10 @@ pub(crate) struct DiffRequest {
     pub except_same_change: bool,
     /// With except_same_change: leave out the changed pairs whose change that
     /// other diff's other build has already (in_third_build says
-    /// already_there): every function called by name, text, constant, limit
-    /// and piece of named data that differs here is as here in that build, and
-    /// its function has no other difference in what is read. What is only
-    /// partly there, new or not known stays. Defaults to
+    /// already_there): the diff of that build and the new one, which must be
+    /// in the store, proves that the function has the same code in both, with
+    /// its parts and exception handlers. What is only partly there, new, not
+    /// known or not proven stays. Defaults to
     /// false.
     #[serde(default)]
     pub except_already_there: bool,

@@ -324,7 +324,7 @@ impl Differs {
 /// The third build of a request with `except_same_change`: the one that
 /// other diff compares the shared build with.
 struct Third {
-    binary_id: String,
+    header: SideHeader,
     /// The side of this diff the two share.
     shared: Which,
     /// The third build's function by the shared build's.
@@ -347,13 +347,156 @@ fn counterparts(other: &Diff, side: Which) -> HashMap<u32, u32> {
         .collect()
 }
 
+/// Which functions of the third build are proven to have the code of the
+/// build with the changes: what the diff of these two, if it was run, says.
+struct Proof<'a> {
+    diff: Option<Diff>,
+    /// The side of that diff the third build is.
+    third: Which,
+    /// The pair of each function of the third build, parts too.
+    pairs: HashMap<u32, usize>,
+    third_index: &'a FunctionIndex,
+    features: [&'a Features; 2],
+}
+
+impl<'a> Proof<'a> {
+    fn new(
+        root: &std::path::Path,
+        third: (&SideHeader, &'a FunctionIndex, &'a Features),
+        changed: (&SideHeader, &'a Features),
+    ) -> Result<Self> {
+        let mut found = None;
+        for side in [Which::Old, Which::New] {
+            for use_names in [true, false] {
+                let id = match side {
+                    Which::Old => result::diff_id(third.0, changed.0, use_names),
+                    Which::New => result::diff_id(changed.0, third.0, use_names),
+                };
+                if found.is_none() {
+                    found = result::load(root, &id)?.map(|diff| (diff, side));
+                }
+            }
+        }
+        let (diff, side) = match found {
+            Some((diff, side)) => (Some(diff), side),
+            None => (None, Which::Old),
+        };
+        let pairs = diff.iter().flat_map(|diff| diff.pairs.iter().enumerate());
+        let pairs = pairs
+            .map(|(at, pair)| match side {
+                Which::Old => (pair.old, at),
+                Which::New => (pair.new, at),
+            })
+            .collect();
+        Ok(Self {
+            diff,
+            third: side,
+            pairs,
+            third_index: third.1,
+            features: [third.2, changed.1],
+        })
+    }
+
+    /// Whether the third build's function is proven to be `changed`: that
+    /// pair, and those of the parts split off it and of the handlers its
+    /// exception table names, are identical on no assumption. `Err` says
+    /// what is missing.
+    fn holds(&self, third: u32, changed: u32) -> Result<(), String> {
+        const MAX_PIECES: usize = 256;
+        let Some(diff) = &self.diff else {
+            return Err(
+                "the third build was not compared with the build that has the change: run the diff of the two, then this one again".to_owned(),
+            );
+        };
+        let unproven = |why: &str, piece: usize| {
+            let of = if piece == 0 {
+                "in the diff of the third build and the build with the change, the function"
+            } else {
+                "in the diff of the third build and the build with the change, a part or an exception handler of the function"
+            };
+            Err(format!("{of} {why}"))
+        };
+        let mut pieces = vec![(third, changed)];
+        let mut at = 0;
+        while let Some(&(one, other)) = pieces.get(at) {
+            let pair = self.pairs.get(&one).map(|pair| &diff.pairs[*pair]);
+            let theirs = |pair: &Pair| match self.third {
+                Which::Old => pair.new,
+                Which::New => pair.old,
+            };
+            let Some(pair) = pair.filter(|pair| theirs(pair) == other) else {
+                return unproven("is not paired with it", at);
+            };
+            if pair.same_code {
+                let kinds = unproven::names(pair.unproven).join(", ");
+                return unproven(
+                    &format!("has the same instructions, and not proven the same: {kinds}"),
+                    at,
+                );
+            }
+            if !pair.identical {
+                let kinds = change::names(pair.changes).join(", ");
+                return unproven(&format!("differs: {kinds}"), at);
+            }
+            if pair.enters_changed {
+                return unproven("may enter code of another function that differs", at);
+            }
+            if pair.assumes != 0 {
+                let on = matcher::assumptions(pair.assumes).join(", ");
+                return unproven(&format!("is the same on an assumption only: {on}"), at);
+            }
+            let ordinals = [one, other];
+            let tables = [0, 1].map(|side| self.features[side].exceptions_of(ordinals[side]));
+            let named = [0, 1].map(|side| self.features[side].exception_targets_of(ordinals[side]));
+            let compared =
+                |features: &&Features| features.header.coverage.exception_tables_compared;
+            if tables.iter().any(|table| table.unread)
+                || !self.features.iter().all(compared)
+                || named[0].len() != named[1].len()
+            {
+                return unproven("has an exception table that was not compared", at);
+            }
+            let mut more: Vec<(u32, u32)> = named[0]
+                .iter()
+                .copied()
+                .zip(named[1].iter().copied())
+                .collect();
+            let function = &self.features[0].functions[one as usize];
+            for reference in self.features[0].references_of(function) {
+                let part = self
+                    .third_index
+                    .at_entry(reference.target)
+                    .map(|function| function.ordinal as u32)
+                    .and_then(|ordinal| Some((ordinal, &diff.pairs[*self.pairs.get(&ordinal)?])))
+                    .filter(|(_, pair)| pair.part);
+                more.extend(part.map(|(ordinal, pair)| (ordinal, theirs(pair))));
+            }
+            for piece in more {
+                if !pieces.contains(&piece) {
+                    pieces.push(piece);
+                }
+            }
+            if pieces.len() > MAX_PIECES {
+                return unproven("has more pieces than are followed", at);
+            }
+            at += 1;
+        }
+        Ok(())
+    }
+}
+
 /// One build of this diff: its session, index and features.
 type Here<'a, 's> = (&'a Session<'s>, &'a Arc<FunctionIndex>, &'a Features);
 
 impl Third {
     /// The three builds as [`facts`] reads them; `None` where one of the
     /// images cannot be read for it.
-    fn there<'a>(&'a self, old: Here<'a, '_>, new: Here<'a, '_>) -> Result<Option<There<'a>>> {
+    fn there<'a>(
+        &'a self,
+        diff: &Diff,
+        old: Here<'a, '_>,
+        new: Here<'a, '_>,
+    ) -> Result<Option<There<'a>>> {
         let (shared, changed) = match self.shared {
             Which::Old => (old, new),
             Which::New => (new, old),
@@ -366,11 +509,11 @@ impl Third {
             let other = (&self.features, &*self.index);
             Ok(data.map(|data| facts::Build::new(side.1, side.2, image.clone(), data, other)))
         };
-        let Ok(snapshot) = crate::store::open_snapshot(old.0.root, &self.binary_id) else {
+        let Ok(snapshot) = crate::store::open_snapshot(old.0.root, &self.header.binary_id) else {
             return Ok(None);
         };
         let Ok(crate::lookup::OpenedImage::Image(image)) =
-            crate::lookup::open_image_in_store(old.0.root, &self.binary_id)
+            crate::lookup::open_image_in_store(old.0.root, &self.header.binary_id)
         else {
             return Ok(None);
         };
@@ -381,6 +524,15 @@ impl Third {
         };
         let other = (changed.2, &**changed.1);
         let third = facts::Build::new(&self.index, &self.features, image, data, other);
+        let header = match self.shared {
+            Which::Old => &diff.header.new,
+            Which::New => &diff.header.old,
+        };
+        let proof = Proof::new(
+            old.0.root,
+            (&self.header, &self.index, &self.features),
+            (header, changed.2),
+        )?;
         let (Some(base), Some(changed)) = (own(shared)?, own(changed)?) else {
             return Ok(None);
         };
@@ -390,6 +542,7 @@ impl Third {
             base,
             changed,
             third,
+            proof,
             told: Default::default(),
         }))
     }
@@ -402,6 +555,7 @@ struct There<'a> {
     base: facts::Build<'a>,
     changed: facts::Build<'a>,
     third: facts::Build<'a>,
+    proof: Proof<'a>,
     /// What was told, by the shared build's function.
     told: std::cell::RefCell<HashMap<u32, (facts::Status, Value)>>,
 }
@@ -421,7 +575,9 @@ impl There<'_> {
         };
         let told = match self.counterpart.get(&shared) {
             None => not_known("the function has no counterpart in the third build"),
-            Some(_) if weak => not_known("the two builds' functions have other names"),
+            Some(_) if weak => {
+                not_known("the names do not say that the two builds' functions are one")
+            }
             Some(third) => {
                 if self.base.name(shared) != self.third.name(*third) {
                     not_known("its counterpart in the third build has another name")
@@ -430,6 +586,7 @@ impl There<'_> {
                         &self.base.facts(shared),
                         &self.changed.facts(changed),
                         &self.third.facts(*third),
+                        &self.proof.holds(*third, changed),
                     );
                     told["function"] = function_ref(self.third.index, *third, false);
                     (status, told)
@@ -544,6 +701,22 @@ fn image_of(session: &Session<'_>) -> Result<std::result::Result<Arc<Image>, Val
         Ok((_, image)) => Ok(image.clone()),
         Err(message) => Err(unsupported(message.clone())),
     })
+}
+
+/// The addresses of the functions the image exports; none where that is not
+/// read.
+fn exported_functions(session: &Session<'_>) -> HashSet<u64> {
+    const MAX_EXPORTS: usize = 1 << 20;
+    let Ok(Ok(image)) = image_of(session) else {
+        return HashSet::new();
+    };
+    let read = match image.info.format.as_str() {
+        "elf" => image.elf_exported_functions(MAX_EXPORTS),
+        "pe" => image.pe_export_addresses(MAX_EXPORTS),
+        _ => return HashSet::new(),
+    };
+    read.map(|(addresses, _)| addresses.into_iter().collect())
+        .unwrap_or_default()
 }
 
 /// The features of one build: stored, or built within the deadline.
@@ -859,7 +1032,7 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
             let differs = differs.same_change(&diff, &other, &here, &there);
             if matches!(request.view, View::Changed | View::Pair) || request.except_already_there {
                 third = Some(Third {
-                    binary_id: theirs.binary_id.clone(),
+                    header: theirs.clone(),
                     shared,
                     counterpart: counterparts(&other, other_side),
                     index: Arc::new(index),
@@ -874,6 +1047,7 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
     }
     let there = match &third {
         Some(third) => third.there(
+            &diff,
             (old, &old_index, &old_features),
             (new, &new_index, &new_features),
         )?,
@@ -891,6 +1065,7 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
         names_left_out: Default::default(),
         names_kept: Default::default(),
         weak: Default::default(),
+        sessions: [old, new],
         bodies: [
             &old_features.header.runtime_bodies,
             &new_features.header.runtime_bodies,
@@ -1111,6 +1286,7 @@ struct Context<'a> {
     names_kept: std::cell::RefCell<std::collections::BTreeSet<(Which, u32)>>,
     /// The pairs that no name supports (see [`weak`]), by index.
     weak: std::cell::OnceCell<HashSet<u32>>,
+    sessions: [&'a Session<'a>; 2],
     /// Of the old, then the new build (see [`runtime::known_bodies`]).
     bodies: [&'a [u64]; 2],
 }
@@ -1520,14 +1696,39 @@ impl Context<'_> {
             if !self.request.use_names {
                 return HashSet::new();
             }
-            (0..self.diff.pairs.len() as u32)
-                .filter(|at| {
-                    let pair = &self.diff.pairs[*at as usize];
-                    !pair.part
-                        && pair.basis != basis::NAME
-                        && weak::is_weak(pair, self.old_index, self.new_index)
-                })
-                .collect()
+            let pairs = |takes: fn(&Pair, &FunctionIndex, &FunctionIndex) -> bool| {
+                let pairs = self.diff.pairs.iter().enumerate();
+                pairs
+                    .filter(|(_, pair)| {
+                        !pair.part
+                            && pair.basis != basis::NAME
+                            && takes(pair, self.old_index, self.new_index)
+                    })
+                    .map(|(at, _)| at as u32)
+                    .collect::<HashSet<u32>>()
+            };
+            let mut found = pairs(weak::is_weak);
+            let once = pairs(weak::is_named_once);
+            if !once.is_empty() {
+                let exported = self.sessions.map(exported_functions);
+                let sides = [self.old_index, self.new_index];
+                let names = sides.map(|index| {
+                    (0..index.name_count())
+                        .map(|ordinal| index.name(ordinal))
+                        .filter(|name| name.inferred_from.is_none())
+                        .map(|name| name.name)
+                        .collect::<HashSet<&str>>()
+                });
+                found.extend(once.into_iter().filter(|at| {
+                    weak::is_export_of_one(
+                        &self.diff.pairs[*at as usize],
+                        sides,
+                        [&exported[0], &exported[1]],
+                        [&names[0], &names[1]],
+                    )
+                }));
+            }
+            found
         })
     }
 
@@ -1609,14 +1810,14 @@ impl Context<'_> {
         reply["weak_matches"] = json!(weak);
         if weak != 0 {
             reply["weak_matches_note"] = json!(
-                "A row with weak_match is also a row of the other views: it is paired by code or structure alone with a function of another name, shown there. It may be a renamed function, or this one may be new (or gone) and the pair wrong; compare the two before you rely on the pair."
+                "A row with weak_match is also a row of the other views: it is paired by code or structure alone with a function of another name, or that has none although this one is exported, shown there. It may be a renamed function, or this one may be new (or gone) and the pair wrong; compare the two before you rely on the pair."
             );
         }
         reply["runtime_and_thunks"] = json!({
             "runtime_functions": library,
             "import_thunks": thunks,
             "listed": self.request.show_runtime,
-            "note": "Functions of the C++ runtime and the standard library (every part of whose name is the library's, or which lie among its own) and import thunks. Where listed is false they are only counted here and total leaves them out: pass show_runtime to list them.",
+            "note": "Functions of the C++ runtime and the standard library (those a program cannot define itself: members of the library's classes, reserved names, or code that lies among the runtime's own) and import thunks. Where listed is false they are only counted here and total leaves them out: pass show_runtime to list them.",
         });
         let grouped = self
             .diff

@@ -765,8 +765,15 @@ fn listed(facts: &[(&Fact, bool)]) -> Value {
 }
 
 /// Whether the third build has what `changed` has and `base` has not, and
-/// lacks what only `base` has.
-pub(super) fn compare(base: &Facts, changed: &Facts, third: &Facts) -> (Status, Value) {
+/// lacks what only `base` has. Facts are a selection of what a function
+/// does, so they never prove it: `proof` says whether the third build's
+/// function is proven to have the code of the changed one, or why not.
+pub(super) fn compare(
+    base: &Facts,
+    changed: &Facts,
+    third: &Facts,
+    proof: &Result<(), String>,
+) -> (Status, Value) {
     let (mut there, mut new) = (Vec::new(), Vec::new());
     let mut apart = Vec::new();
     let all: BTreeSet<&Fact> = base
@@ -814,7 +821,14 @@ pub(super) fn compare(base: &Facts, changed: &Facts, third: &Facts) -> (Status, 
     }
     // What was not read may be what a list says is not there.
     let hidden = unread.contains(UNNAMED_CALL) || unread.contains(UNREAD_CODE);
-    let status = if there.is_empty() && new.is_empty() {
+    // The proof is of the code, of what it calls by the pairs of the two
+    // builds, and of read-only data.
+    let proven =
+        proof.is_ok() && apart.is_empty() && unread.iter().all(|what| *what == UNNAMED_CALL);
+    let status = if proven {
+        value.as_object_mut().map(|value| value.remove("not_read"));
+        Status::AlreadyThere
+    } else if there.is_empty() && new.is_empty() {
         value["why"] = json!("nothing of the kinds compared differs between the two builds");
         Status::NotKnown
     } else if hidden {
@@ -832,8 +846,13 @@ pub(super) fn compare(base: &Facts, changed: &Facts, third: &Facts) -> (Status, 
         value["still_differs"] = listed(&apart);
         Status::NotKnown
     } else {
-        Status::AlreadyThere
+        Status::Partly
     };
+    if let Err(why) = proof
+        && status != Status::New
+    {
+        value["unproven"] = json!(why);
+    }
     value["status"] = json!(status.name());
     if !there.is_empty() {
         value["already_there"] = listed(&there);
