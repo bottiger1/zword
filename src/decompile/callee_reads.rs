@@ -208,8 +208,16 @@ impl Listing {
     /// the last one set, one of a value also needed elsewhere only where the
     /// callee reads it (`reads`), and none past the `most` its symbols
     /// allow or the position a call before leaves unknown (`alone` tells
-    /// whether a function leaves a position as it finds it).
-    fn named(&self, reads: u32, most: Option<u8>, mut alone: impl FnMut(u64, u8) -> bool) -> u32 {
+    /// whether a function leaves a position as it finds it). A position in
+    /// `numbers` shows its XMM register (Microsoft x64), and what the integer
+    /// one still holds goes unnamed.
+    fn named(
+        &self,
+        reads: u32,
+        numbers: u32,
+        most: Option<u8>,
+        mut alone: impl FnMut(u64, u8) -> bool,
+    ) -> u32 {
         let set = u32::from(self.set) | u32::from(self.spare) & reads;
         let whole = (u32::BITS - set.leading_zeros()).min(most.map_or(8, u32::from));
         let mut last = whole;
@@ -228,7 +236,7 @@ impl Listing {
                 // What a call before may leave alone (`LateUses`) is looked
                 // at on its own.
                 all | below
-                    | if index < last as usize {
+                    | if index < last as usize && numbers & (1 << index) == 0 {
                         u32::from(bits)
                     } else {
                         0
@@ -1413,7 +1421,7 @@ fn listed_registers(function: &Function, convention: CallConvention) -> (u32, Ve
             after,
         };
         if callee.is_none() && listing.end.as_ref().is_none_or(|(_, by)| by.is_empty()) {
-            listed |= listing.named(0, None, |_, _| true);
+            listed |= listing.named(0, 0, None, |_, _| true);
         } else if held != [0; 8] && set | needed != 0 && !listings.contains(&listing) {
             listings.push(listing);
         }
@@ -3946,18 +3954,21 @@ impl StoredReads {
         let lists = |body: Option<&BodyReads>| {
             let mut listed = body.map_or(u32::MAX, |reads| reads.listed);
             for listing in body.iter().flat_map(|body| body.listings.iter()) {
-                let whole = listing.named(u32::MAX, None, |_, _| true);
+                let whole = listing.named(u32::MAX, 0, None, |_, _| true);
                 if whole & registers & !listed != 0 || whole >> 16 & !(listed >> 16) != 0 {
                     let reads = listing
                         .callee
                         .and_then(|callee| self.argument_reads(callee, convention))
                         .unwrap_or(0);
                     let numbers = match convention {
-                        CallConvention::MicrosoftX64 => reads >> FLOAT_READS_SHIFT,
+                        CallConvention::MicrosoftX64 => reads >> FLOAT_READS_SHIFT & 0xf,
                         _ => 0,
                     };
+                    // Compiled code reads only the register its parameter of
+                    // a position is passed in.
                     listed |= listing.named(
                         reads | numbers,
+                        numbers & !reads,
                         listing.callee.and_then(&most),
                         |callee, register| {
                             self.left_alone(callee, convention, |callee| import(callee).is_some())
