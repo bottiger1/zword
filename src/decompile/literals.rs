@@ -690,6 +690,18 @@ fn classify(function: &Function, users: &HashMap<ValueId, Vec<User>>, id: ValueI
             uses.other = true;
         }
     };
+    // The function a call through a pointer reaches: `(*sub_1000)(1)`.
+    let called = |uses: &mut Uses, direct: bool| match (moves, direct) {
+        (true, true) => uses.argument = true,
+        (true, false) => uses.value = true,
+        (false, _) => uses.other = true,
+    };
+    // The object an access reaches. After a phi or select the constant itself
+    // is given to a variable.
+    let accessed = |uses: &mut Uses, direct: bool| {
+        uses.address = true;
+        uses.value |= moves && !direct;
+    };
     // (value, widened to 64 bits, read straight from the constant)
     let mut stack = vec![(id, !narrow, true)];
     let mut visited = HashSet::new();
@@ -721,7 +733,7 @@ fn classify(function: &Function, users: &HashMap<ValueId, Vec<User>>, id: ValueI
                         Op::Call(site) => {
                             if matches!(site.target, Target::Indirect { value } if value == current)
                             {
-                                uses.other = true;
+                                called(&mut uses, direct);
                             } else if direct {
                                 uses.argument = true;
                             } else {
@@ -730,13 +742,15 @@ fn classify(function: &Function, users: &HashMap<ValueId, Vec<User>>, id: ValueI
                         }
                         Op::Store { addr, v, .. } => {
                             if *addr == current {
-                                uses.address = true;
+                                accessed(&mut uses, direct);
                             }
                             if *v == current {
                                 uses.value = true;
                             }
                         }
-                        Op::Load { addr, .. } if *addr == current => uses.address = true,
+                        Op::Load { addr, .. } if *addr == current => {
+                            accessed(&mut uses, direct);
+                        }
                         Op::Cmp {
                             pred: Pred::Eq | Pred::Ne,
                             ..
@@ -781,7 +795,7 @@ fn classify(function: &Function, users: &HashMap<ValueId, Vec<User>>, id: ValueI
                         Terminator::TailCall { site, values } => {
                             if matches!(site.target, Target::Indirect { value } if value == current)
                             {
-                                uses.other = true;
+                                called(&mut uses, direct);
                             }
                             if site.args.iter().any(|arg| arg.value == current) {
                                 if direct {

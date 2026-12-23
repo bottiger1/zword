@@ -175,6 +175,34 @@ fn a_function_that_returns_nothing_keeps_its_last_read() {
     }
 }
 
+/// A pointer that is one known function or object names it where a call or a
+/// store goes through it, also by way of a variable: its number at link time
+/// is not its address where the image is loaded.
+#[test]
+fn a_known_pointer_is_named_where_the_code_goes_through_it() {
+    let store = fixtures::Scratch::new("known_pointer");
+    for (image, function, named) in [
+        ("pointer.so", "known", "(*mixed"),
+        ("pointer.so", "held", "(uint64_t)mixed"),
+        ("pointer.dll", "held", "(uint64_t)sub_"),
+        ("chosen.so", "chosen", "(uint64_t)sub_"),
+        ("chosen.so", "placed", "&g_"),
+        ("chosen.dll", "placed", "&g_"),
+    ] {
+        let text = text(&store.0, &format!("moved_addresses/{image}"), function);
+        assert!(text.contains(named), "{image} {function}:\n{text}");
+        // An address of these images has four digits, or nine.
+        let bare = text.lines().any(|line| {
+            line.split_once(" = 0x")
+                .is_some_and(|(_, number)| number.trim_end_matches(';').len() >= 4)
+        });
+        assert!(
+            !bare && !text.contains("(*0x"),
+            "{image} {function}:\n{text}"
+        );
+    }
+}
+
 /// A read whose value the code uses is made once, for that use, and one of
 /// the function's own frame has no reader but the function.
 #[test]
