@@ -678,7 +678,10 @@ enum Kind {
 /// `bounds` is what is known of each value, or is empty. An array one of
 /// whose indices the code itself says to be outside of it is none of those,
 /// and the others it says so of are not named where one is left that all the
-/// values lie in.
+/// values lie in. Of one the values are not known to lie in, `a[i]` is only
+/// taken where no other array has such a member: `b[i - 8]` is the same
+/// address. An array that ends before the constant is none of them, as only
+/// values below 0 would index it.
 #[allow(clippy::too_many_arguments)]
 pub fn scaled_member_at(
     pointee: &Ty,
@@ -731,6 +734,12 @@ pub fn scaled_member_at(
             touched.delta >= 0 && reach.length.is_none_or(|length| at < length)
         })
     });
+    let all = found;
+    // Where a loop starts or ends may be said of another one: it takes the
+    // name from an array, and does not say that another is not meant.
+    let found: Vec<&Reached> = (all.iter())
+        .filter(|reach| !reach.outside(bounds))
+        .collect();
     let fits = |reach: &Reached| {
         !touched.is_empty()
             && touched.iter().all(|touched| {
@@ -743,19 +752,43 @@ pub fn scaled_member_at(
     // which is no index of `b` and may be one of another array: a whole
     // number of its elements, or the bytes of one.
     let (alone, diagonal) = (scaled.arrays == 1, scaled.diagonal);
+    let kind = |reach: &Reached| reach.kind(within, touched, abi, resolver);
+    // `a[i]` and `b[i - 8]` are one address. Which it is, only the values of
+    // `i` say, where both have such a member.
+    let meant = |reach: &Reached| {
+        reach.contains(bounds)
+            || !all.iter().any(|other| {
+                other.natural
+                    && other.ty.is_some()
+                    && !other.overlaps(reach)
+                    && !other.beyond(bounds)
+                    && (touched.is_empty() || fits(other))
+                    && matches!(
+                        (kind(other), kind(reach)),
+                        (Kind::Same, _) | (Kind::Unsure, Kind::Unsure)
+                    )
+            })
+    };
     // Members of one union lie in one place: any of them, one the values
     // index as they are before the others.
     let one = |list: &[&Reached]| {
         let first = list.iter().find(|reach| reach.natural).or(list.first())?;
-        list.iter()
-            .all(|other| other.overlaps(first))
+        (list.iter().all(|other| other.overlaps(first)) && meant(first))
             .then(|| Some((first.path.clone(), first.ty.clone()?)))
             .flatten()
     };
-    found.retain(|reach| !reach.outside(bounds));
-    let kind = |reach: &Reached| reach.kind(within, touched, abi, resolver);
+    let known: Vec<&Reached> = found
+        .iter()
+        .copied()
+        .filter(|reach| reach.ty.is_some() && reach.contains(bounds) && reach.natural)
+        .filter(|reach| touched.is_empty() || fits(reach))
+        .collect();
+    if !known.is_empty() && !diagonal {
+        return one(&known);
+    }
     let start: Vec<&Reached> = found
         .iter()
+        .copied()
         .filter(|reach| reach.begins() && reach.ty.is_some())
         .filter(|reach| kind(reach) != Kind::Other)
         .collect();
@@ -767,18 +800,10 @@ pub fn scaled_member_at(
             || !others.any(|reach| fits(reach) && kind(reach) == Kind::Same);
         return if sure { one(&start) } else { None };
     }
-    let known: Vec<&Reached> = found
-        .iter()
-        .filter(|reach| reach.ty.is_some() && reach.contains(bounds) && reach.natural)
-        .filter(|reach| touched.is_empty() || fits(reach))
-        .collect();
-    if !known.is_empty() && !diagonal {
-        return one(&known);
-    }
-    let mut left: Vec<&Reached> = found.iter().filter(|reach| fits(reach)).collect();
+    let mut left: Vec<&Reached> = found.iter().copied().filter(|reach| fits(reach)).collect();
     let fitting = !left.is_empty();
     if !fitting {
-        left = found.iter().collect();
+        left = found.clone();
     }
     if diagonal || !alone && !left.iter().any(|reach| reach.natural) {
         return None;
@@ -872,6 +897,15 @@ impl Reached {
                     index.is_some_and(|at| at < 0 || count.is_some_and(|count| at >= count))
                 })
             })
+    }
+
+    /// Whether no value an index may have is that of an element.
+    fn beyond(&self, bounds: &[Bounds]) -> bool {
+        self.at_end(bounds, |bounds| bounds.most)
+            .any(|(index, _)| index.is_some_and(|at| at < 0))
+            || self.at_end(bounds, |bounds| bounds.least).any(
+                |(index, count)| matches!((index, count), (Some(at), Some(count)) if at >= count),
+            )
     }
 
     /// Whether every value the indices may have is that of an element.
@@ -1556,9 +1590,49 @@ mod tests {
     fn an_index_two_arrays_may_have_is_of_neither() {
         let text = "struct s { int a[64]; int b[64]; };";
         let at = |offset| scaled(text, offset, &[4], read(4, false));
-        assert_eq!(at(0).as_deref(), Some("[0].a[1*i+0]"));
-        assert_eq!(at(4).as_deref(), Some("[0].a[1*i+1]"));
+        // `a[i]` or `b[i - 64]`, and so on.
+        for offset in [0, 4] {
+            assert_eq!(at(offset), None, "{offset}");
+        }
+        // `a[i + 64]` has no index from 0 on.
         assert_eq!(at(256).as_deref(), Some("[0].b[1*i+0]"));
+        let within = |offset, least, most| {
+            let abi = Abi::SYSV_X86_64;
+            let types = lay(text, abi);
+            // A loop ends at 63, which need not be the one at hand.
+            let bounds = [Bounds {
+                least,
+                most,
+                from: least,
+                to: most.or(Some(63)),
+            }];
+            let of = Ty::Named {
+                kind: DefKind::Struct,
+                name: "s".into(),
+            };
+            scaled_member_at(
+                &of,
+                offset,
+                &[4],
+                Some(4),
+                &[],
+                &bounds,
+                &abi,
+                &Defs(&types),
+            )
+            .and_then(|(path, _)| match path[1] {
+                ScaledStep::Field(ref name) => Some(name.clone()),
+                _ => None,
+            })
+        };
+        assert_eq!(within(0, Some(0), Some(63)).as_deref(), Some("a"));
+        assert_eq!(within(0, Some(64), Some(127)).as_deref(), Some("b"));
+        assert_eq!(within(0, None, Some(63)).as_deref(), Some("a"));
+        assert_eq!(within(0, Some(0), None), None);
+        // Nothing else holds such a member.
+        let text = "struct s { int a[64]; long b[64]; char c[8]; int n; };";
+        let alone = scaled(text, 0, &[4], read(4, false));
+        assert_eq!(alone.as_deref(), Some("[0].a[1*i+0]"));
         // `a[i + 63]` or `b[i - 1]`, `a[i + 62]` or `b[i - 2]`.
         assert_eq!(at(252), None);
         assert_eq!(at(248), None);
@@ -1604,6 +1678,8 @@ mod tests {
             })
         };
         assert_eq!(scaled(text, 0, &[8], through(64)), None);
+        assert_eq!(scaled(text, 0, &[8], through(0)), None);
+        let text = "struct s { long a[8]; double c[8]; };";
         assert_eq!(
             scaled(text, 0, &[8], through(0)).as_deref(),
             Some("[0].a[1*i+0]")

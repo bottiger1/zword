@@ -3045,7 +3045,8 @@ fn an_index_outside_an_array_does_not_name_it() {
             &[
                 ("high_guarded", "h->high[", &["low"]),
                 ("low_guarded", "h->low[", &["high"]),
-                ("low_any", "h->low[", &["high"]),
+                // `high[i - 8]` is the same address.
+                ("low_any", "return ", &["low", "high"]),
                 ("high_loop", "h->high[", &["low"]),
                 ("spot_y", "return ", &["rows", "last", "spots"]),
                 ("last_c", "return ", &["rows", "spots", "last"]),
@@ -3073,6 +3074,29 @@ fn a_table_that_may_be_written_since_names_nothing() {
                 ("in_loop", "[1])(", &["__vftable", "scale"]),
                 ("as_argument", "(shape, v2)", &["__vftable", "scale"]),
                 ("plain_call", "shape->__vftable->scale(", &[]),
+            ],
+        );
+    }
+}
+
+/// `typed_hooks`: an index that is not proven to lie in the array names
+/// none where another one has such members.
+#[test]
+fn an_index_of_no_proven_array_names_none() {
+    let scratch = fixtures::Scratch::new("types-hooks-arrays");
+    let [msvc, gcc] = both_images(&scratch.0, "hooks");
+    for (image, text) in [("msvc", &msvc), ("gcc", &gcc)] {
+        names_hold(
+            image,
+            text,
+            &[
+                ("by_switch", "look(", &["low"]),
+                ("by_mask", "look(", &["low"]),
+                ("by_byte", "look(", &["low"]),
+                ("by_memory", "look(", &["low"]),
+                ("by_nothing", "return ", &["low", "high"]),
+                ("by_low_mask", "h->low[", &["high"]),
+                ("alone", "a->low[", &["high"]),
             ],
         );
     }
