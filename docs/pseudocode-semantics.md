@@ -367,6 +367,14 @@ A line that holds more than the store, or whose slot another line names, stays. 
 
 ### Elements at a computed index (`src/types/linear.rs`, `src/types/present/sums.rs`)
 
+Globals, static locals and functions the debug information names take that name: `g_140005000` reads `origin.y`, `lines[2].style` or `head->value`, `&g_140005000` reads `&origin` or `&lines[3].ends[1]`, and `sub_140001000` passed as a value reads `on_tick`. Each object is declared once with its type, `extern struct Line lines[8];`.
+
+- An access that is not one member at its exact offset and width keeps `g_140005000`; the declaration of that placeholder stays beside the object's.
+- A global or function only a public symbol names has no type: the text takes the name and keeps the type it had.
+- Where one text has two objects of one name, or the name is a variable's or a function's there, each is shown with its address: `count@140005000`.
+- Where the debug information gives one address several names (folded functions, merged constants), the header says so: `on_tick is one of the 2 names the debug information gives 0x140001000`. Where it gives one address several types, the global has none.
+- A function name too long to keep whole shows the template arguments that fit, `...` for the rest and a hash of the whole: `fill<Map<...>>::get@0123456789abcdef`.
+
 With loaded types, an address the code computes from a typed pointer, a constant and scaled values reads as the element it reaches: `t->entries[i].serial`, `m->rows[i - 1][j].x`. The pointer is a parameter, a global of the set, a member, or a variable given once. The address is right whichever array it is written with. Which one the source meant is read from the constant, the values the code allows, and what is done with the bytes:
 
 - The constant alone does not say which array is meant, since `a[i - 1]` starts in the member before `a`. An array that starts at the constant and is indexed by each value as it is, is taken where `i` is proven to lie in it, or where no other array could be meant: `t->a[i]` and `t->b[i - 8]` are one address, so where `b` has a member of that size and kind too, the text keeps the address. (An array that ends before the constant is not counted: only values below 0 would index it.) The array is not taken either where its member is of another kind than the bytes are used as (an `int` that is added as a `float`). Otherwise all arrays the values may index are compared, by the sizes of what is read and whether it is computed with as a floating-point number, and where two are left the text keeps the address.

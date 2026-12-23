@@ -1436,6 +1436,8 @@ struct Frame {
     direct: bool,
     def: Option<usize>,
     top: bool,
+    /// Inside a function, with code of its own or not.
+    routine: bool,
     /// The last of [`RawDef::virtuals`] of this type is the parent.
     method: Option<usize>,
 }
@@ -1972,6 +1974,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
             direct: false,
             def: None,
             top: true,
+            routine: false,
             method: None,
         };
         let mut first = true;
@@ -2121,6 +2124,8 @@ impl<'a, 'l> Ctx<'a, 'l> {
             direct: false,
             def: None,
             top: false,
+            routine: tg == tag::SUBPROGRAM
+                || matches!(tg, tag::LEXICAL_BLOCK | tag::INLINED_SUBROUTINE) && parent.routine,
             method: None,
         };
         match tg {
@@ -2460,6 +2465,27 @@ impl<'a, 'l> Ctx<'a, 'l> {
                         origin,
                         loc,
                     };
+                    // A static local is a variable at a fixed address as any
+                    // global is; its name is not of the function's scope.
+                    if tg == tag::VARIABLE
+                        && let Location::Static { address } = v.loc
+                        && !tombstone(u, false, address)
+                    {
+                        self.globals.push(RawGlobal {
+                            name: v.name.clone(),
+                            linkage: self
+                                .rd
+                                .name(u, attrs, at::LINKAGE_NAME)
+                                .or_else(|| self.rd.name(u, attrs, at::MIPS_LINKAGE_NAME)),
+                            chain: origin.or_else(|| {
+                                ref_of(attrs, at::SPECIFICATION)
+                                    .and_then(|r| self.rd.resolve_ref(r))
+                            }),
+                            ty: v.ty,
+                            address,
+                            external: false,
+                        });
+                    }
                     let max = self.limits.max_variables_per_function;
                     let f = &mut self.funcs[fi];
                     if f.params.len() + f.locals.len() >= max {
@@ -2486,7 +2512,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     if let Some(q) = &q {
                         self.note_scope(d, u, q);
                     }
-                    if !parent.top || has_flag(attrs, at::DECLARATION) {
+                    if !(parent.top || parent.routine) || has_flag(attrs, at::DECLARATION) {
                         return frame;
                     }
                     let address = match location(&self.rd, u, attrs, &FrameBase::Unknown) {
@@ -2505,7 +2531,8 @@ impl<'a, 'l> Ctx<'a, 'l> {
                         .name(u, attrs, at::LINKAGE_NAME)
                         .or_else(|| self.rd.name(u, attrs, at::MIPS_LINKAGE_NAME));
                     self.globals.push(RawGlobal {
-                        name: q,
+                        // A static local's name is not of the function's scope.
+                        name: if parent.routine { own } else { q },
                         linkage,
                         chain,
                         ty: ref_of(attrs, at::TYPE),
@@ -3206,6 +3233,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 linkage_name,
                 address: g.address,
                 ty,
+                publics: 0,
             });
             out_globals_hits.push(self.decl_hits.split_off(mark));
         }

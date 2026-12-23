@@ -96,6 +96,7 @@ mod bases;
 mod bytes;
 mod calls;
 pub(crate) use calls::BEYOND;
+mod globals;
 mod own;
 mod references;
 mod stack;
@@ -288,6 +289,8 @@ pub struct Applied {
     declares: bool,
     /// The header shows the prototype; the return type of it.
     prototype: (bool, bool),
+    /// What the `extern` lines of the whole function read as.
+    externs: HashMap<String, String>,
 }
 
 /// A callee, the positions of the extra arguments, and whether all of its
@@ -447,6 +450,11 @@ struct Context<'a> {
     touched: HashMap<String, (Vec<layout::Touched>, bool)>,
     /// A line is read for the names in it alone ([`Context::plan_sums`]).
     planning: bool,
+    /// The globals shown with their address, by where they start
+    /// ([`Context::plan_global_names`]).
+    apart: HashMap<u64, String>,
+    /// The functions whose address is named as a value.
+    function_values: std::cell::RefCell<BTreeSet<u64>>,
     /// The callees whose prototype's enum result named a constant.
     result_enums: std::cell::RefCell<BTreeSet<u64>>,
     /// The type the text declares each name with ([`spellings`]).
@@ -1002,7 +1010,11 @@ fn named_widths<'l>(
         };
         let declaration = declaration.strip_prefix("extern ").unwrap_or(declaration);
         let integer = Read::Integer { signed: false };
-        let (bytes, read, names): (u64, Read, Vec<&str>) = match declaration.split_once(' ') {
+        let pointer = declaration
+            .split_once(" *")
+            .is_some_and(|(_, name)| name.starts_with("g_"));
+        let scalar = declaration.split_once(' ').filter(|_| !pointer);
+        let (bytes, read, names): (u64, Read, Vec<&str>) = match scalar {
             Some(("uint8_t", names)) => (1, integer, names.split(", ").collect()),
             Some(("uint16_t", names)) => (2, integer, names.split(", ").collect()),
             Some(("uint32_t", names)) => (4, integer, names.split(", ").collect()),
@@ -1059,6 +1071,7 @@ pub(crate) fn apply(
     let shown_with = |lines: &[SourceLine],
                       header: Header,
                       prototype: Option<(bool, bool)>,
+                      externs: &HashMap<String, String>,
                       unread: &(BTreeSet<usize>, BTreeSet<String>)| {
         apply_under(
             set,
@@ -1072,11 +1085,28 @@ pub(crate) fn apply(
             held,
             header,
             prototype,
+            externs,
             unread,
         )
     };
     let shown = |lines: &[SourceLine], header: Header, prototype: Option<(bool, bool)>| {
-        shown_with(lines, header, prototype, &Default::default())
+        shown_with(
+            lines,
+            header,
+            prototype,
+            &Default::default(),
+            &Default::default(),
+        )
+    };
+    // A page of the function under what the whole of it gave.
+    let page = |header: Header, whole: &Applied| {
+        shown_with(
+            lines,
+            header,
+            Some(whole.prototype),
+            &whole.externs,
+            &Default::default(),
+        )
     };
     // Every page shows the header, or none does.
     let paged = !function.is_empty() && function.len() != lines.len();
@@ -1102,7 +1132,13 @@ pub(crate) fn apply(
         };
         let unnamed = calls::unnamed_params(lines, &whole.edits, &unread, entry);
         if !(unread.is_empty() && unnamed.is_empty())
-            && let Some(again) = shown_with(lines, Header::Prototype, None, &(unread, unnamed))
+            && let Some(again) = shown_with(
+                lines,
+                Header::Prototype,
+                None,
+                &Default::default(),
+                &(unread, unnamed),
+            )
             && again.declares
             && again.prototype.0
         {
@@ -1111,11 +1147,11 @@ pub(crate) fn apply(
     }
     match (whole.declares, paged) {
         (true, false) => Some(whole),
-        (true, true) => shown(lines, Header::Prototype, Some(whole.prototype)),
+        (true, true) => page(Header::Prototype, &whole),
         (false, false) => shown(lines, Header::Stored, None),
         (false, true) => {
             let whole = shown(function, Header::Stored, None)?;
-            shown(lines, Header::Stored, Some(whole.prototype))
+            page(Header::Stored, &whole)
         }
     }
 }
@@ -1144,6 +1180,7 @@ fn apply_under(
     held: Option<&str>,
     kept: Header,
     prototype: Option<(bool, bool)>,
+    externs: &HashMap<String, String>,
     (unread, unnamed): &(BTreeSet<usize>, BTreeSet<String>),
 ) -> Option<Applied> {
     if !has_types(set) {
@@ -1229,6 +1266,8 @@ fn apply_under(
         held: HashMap::new(),
         touched: HashMap::new(),
         planning: false,
+        apart: HashMap::new(),
+        function_values: Default::default(),
         result_enums: std::cell::RefCell::new(BTreeSet::new()),
         spellings: spellings(
             if function.is_empty() { lines } else { function }
@@ -1304,6 +1343,7 @@ fn apply_under(
     let body = Arc::new(flow::Body::read(function, entry, pointer_size));
     context.decls = body.decls.clone();
     context.global_names = global_names(function.iter().chain(lines));
+    context.plan_global_names(if function.is_empty() { lines } else { function });
     context.structs = body.structs.clone();
     context.tables = body.tables();
     let whole = if function.is_empty() { lines } else { function };
@@ -1709,6 +1749,7 @@ fn apply_under(
         ));
     }
     clauses.extend(context.register_clause(&edits));
+    clauses.extend(context.merged_names(lines, &edits));
     for callee in context.unseen_folds.borrow().iter() {
         clauses.push(format!(
             "the callee at 0x{callee:x} is the function its PDB names \
@@ -1768,6 +1809,29 @@ fn apply_under(
         for (index, line) in lines.iter().enumerate() {
             if Some(index) != header_line {
                 referred &= context.references(line, &mut edits[index], &names, result);
+            }
+        }
+    }
+    // The globals the text now names, declared with their types.
+    let externs = if function.is_empty() || function.len() == lines.len() {
+        context
+            .extern_lines(lines, &edits)
+            .into_iter()
+            .map(|(index, shown)| (lines[index].text.clone(), shown))
+            .collect()
+    } else {
+        externs.clone()
+    };
+    if !externs.is_empty() {
+        for (line, edits) in lines.iter().zip(&mut edits) {
+            if let Some(shown) = externs.get(&line.text) {
+                *edits = vec![LineEdit {
+                    start: 0,
+                    end: line.text.len(),
+                    text: shown.clone(),
+                    kind: "declaration",
+                    was: line.text.clone(),
+                }];
             }
         }
     }
@@ -1870,6 +1934,7 @@ fn apply_under(
         unproven,
         declares,
         prototype,
+        externs,
     })
 }
 
@@ -3314,9 +3379,10 @@ impl Context<'_> {
                 .collect::<HashMap<u64, String>>()
         });
         // Replaces a call-site token: one identifier, never other code.
-        names
-            .get(&address)
-            .map(|name| crate::ident::display(name).into_owned())
+        match names.get(&address) {
+            Some(name) => Some(crate::ident::display(name).into_owned()),
+            None => globals::public_function(self.set, address),
+        }
     }
 
     fn note_type(&mut self, ty: &Ty) {
@@ -3561,6 +3627,25 @@ impl Context<'_> {
             // A field of an inferred structure through a typed pointer.
             if matches!(token.kind, TokenKind::Param | TokenKind::Local)
                 && let Some(edit) = self.inferred_field(text, &tokens, index)
+            {
+                covered = edit.end;
+                edits.push(edit);
+                continue;
+            }
+            if let (TokenKind::Global, Some(EntityRef::Address { address })) =
+                (token.kind, token.entity)
+                && !self.retyped.contains_key(original)
+                && let Some(edit) = {
+                    // `(uint64_t)&g_5000` is one token.
+                    let cast = match original.starts_with('(') {
+                        true => original.find(')').map_or(0, |close| close + 1),
+                        false => 0,
+                    };
+                    let (at, name) = (start + cast, &original[cast..]);
+                    self.function_value(name, at, address)
+                        .or_else(|| self.global_address(text, name, at, address))
+                        .or_else(|| self.global_element(text, name, at, address))
+                }
             {
                 covered = edit.end;
                 edits.push(edit);
@@ -7016,6 +7101,16 @@ impl Context<'_> {
                     return None;
                 }
                 let address = u64::from_str_radix(name.strip_prefix("g_")?, 16).ok()?;
+                if let Some(label) = self.untyped_global(address) {
+                    // By its own name, as the text declares it.
+                    return Some(LineEdit {
+                        start,
+                        end: start + original.len(),
+                        text: label,
+                        kind: "global",
+                        was: original.to_owned(),
+                    });
+                }
                 let (shown, ty) = self.global(address, size)?;
                 (shown, ty, "global")
             }
@@ -7026,7 +7121,22 @@ impl Context<'_> {
         let text = if taken {
             format!("&{shown}")
         } else {
-            let spelled = declared_spelling(size, read);
+            // A pointer steps by the element the text declares it with.
+            let pointer = (self.spellings.get(name))
+                .filter(|spelled| kind == "global" && spelled.ends_with('*'));
+            let (read, spelled) = match (read, pointer) {
+                (Read::Pointer { .. }, Some(spelled)) => {
+                    let element = spelled.trim_end_matches('*').trim_end();
+                    let step = match element.trim_start_matches("const ") {
+                        "void" => Some(1),
+                        // Of a structure the text lays out itself: no other
+                        // pointer reads through it alike.
+                        element => Some(fields::spelling_bytes(element).unwrap_or(0)),
+                    };
+                    (Read::Pointer { step }, spelled.clone())
+                }
+                _ => (read, declared_spelling(size, read)),
+            };
             self.exact(
                 line_text,
                 start,
@@ -10674,10 +10784,7 @@ impl Context<'_> {
         }
         let global = global.clone();
         let name = self
-            .set
-            .global_name(start)
-            .map(str::to_owned)
-            .or(global.name.clone())
+            .global_label(start)
             .unwrap_or_else(|| format!("g_{start:x}"));
         self.note_type(&global.ty);
         if offset == 0 && size == global.size {
@@ -10754,12 +10861,7 @@ impl Context<'_> {
             size,
             reference: false,
         };
-        let name = self
-            .set
-            .global_name(address)
-            .map(str::to_owned)
-            .or_else(|| global.name.clone())?;
-        Some((name, pointer))
+        Some((self.global_label(address)?, pointer))
     }
 
     fn eval(&mut self, node: &Node, depth: usize) -> Option<Shown> {
@@ -11577,9 +11679,9 @@ mod tests {
         assert_eq!(
             out,
             [
-                "    extern uint64_t g_conns[0].next;",
+                "    extern struct conn g_conns[4];",
                 "    v1 = (uint64_t)g_conns[0].next + n;",
-                "    extern uint32_t g_speed;",
+                "    extern float g_speed;",
                 "    *(uint32_t*)&g_speed = v2;",
             ]
         );

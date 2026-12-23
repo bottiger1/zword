@@ -10,13 +10,13 @@
 //! What is not read is said in `DebugInfo::problems`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 
 use crate::types::model::{
     DebugIdentity, DebugInfo, DebugLimits, DefKind, Encoding, Field, Function, Global, Location,
-    MAX_MEMBER_ADDRESSES, MAX_MEMBERS, MAX_TYPE_DEPTH, MAX_VIRTUALS, Signature, Ty, TypeDef,
-    Variable, Virtual, debug_name,
+    MAX_MEMBER_ADDRESSES, MAX_MEMBERS, MAX_TYPE_DEPTH, MAX_VIRTUALS, PublicFunction, Signature, Ty,
+    TypeDef, Variable, Virtual, debug_name,
 };
 
 /// Where the PE puts its sections: PDB symbols give section:offset;
@@ -195,6 +195,8 @@ const S_BPREL32: u16 = 0x110b;
 const S_LDATA32: u16 = 0x110c;
 const S_GDATA32: u16 = 0x110d;
 const S_PUB32: u16 = 0x110e;
+/// The flags of an `S_PUB32` that names code or a function.
+const PUBLIC_CODE: u32 = 3;
 const S_LPROC32: u16 = 0x110f;
 const S_GPROC32: u16 = 0x1110;
 const S_REGREL32: u16 = 0x1111;
@@ -365,6 +367,57 @@ fn name_of(raw: &[u8], cut: &mut HashSet<u64>) -> String {
     }
     name
 }
+
+/// A function's name that passes [`MAX_DEBUG_NAME_BYTES`] with as many
+/// levels of its template arguments as fit, `...` for the others, and `@`
+/// with the hash [`debug_name`] marks a cut name with, so two long names
+/// stay two: `Pool<Map<...>>::get@16 digits`. None for a name that fits, or
+/// has no such form.
+fn shorter_name(raw: &[u8]) -> Option<String> {
+    let (_, hash) = debug_name(raw);
+    let hash = hash?;
+    let name = std::str::from_utf8(raw).ok()?;
+    let mut best = None;
+    for levels in 0..16_usize {
+        let mut out = String::new();
+        let mut depth = 0_usize;
+        for (at, c) in name.char_indices() {
+            // `operator<` and `->` open and close no arguments.
+            let sign = name[..at].ends_with("operator")
+                || name[..at].ends_with("operator<")
+                || name[..at].ends_with('-');
+            match c {
+                '<' if !sign => {
+                    if depth == levels {
+                        out.push_str("<...");
+                    } else if depth < levels {
+                        out.push('<');
+                    }
+                    depth += 1;
+                }
+                '>' if !sign => {
+                    depth = depth.checked_sub(1)?;
+                    if depth <= levels {
+                        out.push('>');
+                    }
+                }
+                _ if depth <= levels => out.push(c),
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        if out.len() + 17 > SHORT_NAME_BYTES {
+            break;
+        }
+        best = Some(out);
+    }
+    best.map(|name| format!("{name}@{hash:016x}"))
+}
+
+/// The bytes of a name [`shorter_name`] makes.
+const SHORT_NAME_BYTES: usize = 160;
 
 // ---------------------------------------------------------------------------
 // MSF container
@@ -1867,7 +1920,10 @@ impl<'a> Ctx<'a> {
     }
 
     fn items(&self) -> usize {
-        self.info.types.len() + self.info.functions.len() + self.info.globals.len()
+        self.info.types.len()
+            + self.info.functions.len()
+            + self.info.globals.len()
+            + self.info.public_functions.len()
     }
 
     fn room(&mut self) -> bool {
@@ -1894,11 +1950,18 @@ impl<'a> Ctx<'a> {
             linkage_name: None,
             address,
             ty,
+            publics: 0,
         });
     }
 
     fn name(&mut self, raw: &[u8]) -> String {
         name_of(raw, &mut self.conv.names_cut)
+    }
+
+    /// The name of a function: a long one without its innermost template
+    /// arguments ([`shorter_name`]) rather than cut where the bound falls.
+    fn function_name(&mut self, raw: &[u8]) -> String {
+        shorter_name(raw).unwrap_or_else(|| self.name(raw))
     }
 
     /// The TPI index of a procedure record's type (through the IPI for an
@@ -2362,7 +2425,7 @@ impl<'a> Ctx<'a> {
                         push_scope(&mut stack, &mut next_scope, Scope::Other);
                         continue;
                     };
-                    let name = self.name(raw);
+                    let name = self.function_name(raw);
                     let Some(low) = self.address(seg, off) else {
                         self.bad_address(seg);
                         stack.pop();
@@ -2525,25 +2588,24 @@ impl<'a> Ctx<'a> {
                     };
                     let name = self.name(raw);
                     let ty = self.conv.top(ty);
-                    if cur.is_some() {
-                        if !in_inline {
-                            let var = Variable {
-                                name,
-                                ty,
-                                location: Location::Static { address },
-                            };
-                            self.push_var(
-                                &mut cur,
-                                VarRec {
-                                    var,
-                                    param: None,
-                                    entry: None,
-                                    scope: u32::MAX,
-                                },
-                            );
-                        }
-                    } else {
-                        self.add_global(name, address, ty);
+                    // A function's static local (also of a function inlined
+                    // here) is a variable at a fixed address as any global.
+                    self.add_global(name.clone(), address, ty.clone());
+                    if cur.is_some() && !in_inline {
+                        let var = Variable {
+                            name,
+                            ty,
+                            location: Location::Static { address },
+                        };
+                        self.push_var(
+                            &mut cur,
+                            VarRec {
+                                var,
+                                param: None,
+                                entry: None,
+                                scope: u32::MAX,
+                            },
+                        );
                     }
                 }
                 _ => {}
@@ -2582,6 +2644,14 @@ pub fn identity(bytes: &[u8]) -> Result<DebugIdentity, String> {
         pdb_guid: Some(is.guid),
         pdb_age: Some(age),
     })
+}
+
+/// Adds a public symbol to those at its `address`: the first name by its
+/// bytes, however the file orders its records, and how many there are.
+fn note_public<'n>(at: &mut BTreeMap<u64, (&'n [u8], usize)>, address: u64, name: &'n [u8]) {
+    let held = at.entry(address).or_insert((name, 0));
+    held.0 = held.0.min(name);
+    held.1 += 1;
 }
 
 /// Read a PDB. When `layout` is None, the PDB's own section header stream
@@ -2910,7 +2980,8 @@ fn read_bounded(
     for (i, g) in ctx.info.globals.iter().enumerate() {
         global_at.entry(g.address).or_insert(i);
     }
-    let mut untyped = Vec::new();
+    let mut untyped: BTreeMap<u64, (&[u8], usize)> = BTreeMap::new();
+    let mut unrecorded: BTreeMap<u64, (&[u8], usize)> = BTreeMap::new();
     let mut names_at: HashMap<u64, usize> = HashMap::new();
     for (raw, flags, off, seg) in publics {
         let Some(address) = ctx.address(seg, off) else {
@@ -2926,25 +2997,63 @@ fn read_bounded(
                 f.linkage_name = Some(name);
             }
         } else if let Some(&i) = global_at.get(&address) {
-            if let Some(g) = ctx.info.globals.get_mut(i)
-                && g.linkage_name.is_none()
-                && g.name != name
-            {
-                g.linkage_name = Some(name);
+            if let Some(g) = ctx.info.globals.get_mut(i) {
+                g.publics += 1;
+                if g.linkage_name.is_none() && g.name != name {
+                    g.linkage_name = Some(name);
+                }
             }
-        } else if flags & 3 == 0 {
-            untyped.push((name, address));
+        } else if flags & PUBLIC_CODE == 0 {
+            // A string literal's symbol is its text's hash: no name.
+            if !raw.starts_with(b"??_C@") {
+                note_public(&mut untyped, address, raw);
+            }
+        } else {
+            note_public(&mut unrecorded, address, raw);
         }
     }
     for function in &mut ctx.info.functions {
         function.publics = Some(names_at.get(&function.low).copied().unwrap_or(0));
     }
-    for (name, address) in untyped {
-        let ty = Ty::Unknown {
-            reason: "public symbol without type".into(),
-            size: None,
-        };
-        ctx.add_global(name, address, ty);
+    // Decoded whole: the shown names are cut after a bound.
+    let raw = (untyped.values().chain(unrecorded.values()))
+        .map(|(raw, _)| String::from_utf8_lossy(raw).into_owned())
+        .collect();
+    let mut decoded = crate::demangle_display::msvc_names(raw).into_iter();
+    let mut names_of = |ctx: &mut Ctx, raw: &[u8]| {
+        let linkage = ctx.name(raw);
+        match decoded.next().flatten() {
+            Some(name) => (ctx.function_name(name.as_bytes()), Some(linkage)),
+            None => (linkage, None),
+        }
+    };
+    for (address, (raw, publics)) in untyped {
+        let (name, linkage_name) = names_of(&mut ctx, raw);
+        if !ctx.room() {
+            break;
+        }
+        ctx.info.globals.push(Global {
+            name,
+            linkage_name,
+            address,
+            ty: Ty::Unknown {
+                reason: "public symbol without type".into(),
+                size: None,
+            },
+            publics,
+        });
+    }
+    for (address, (raw, names)) in unrecorded {
+        let (name, linkage) = names_of(&mut ctx, raw);
+        if !ctx.room() {
+            break;
+        }
+        ctx.info.public_functions.push(PublicFunction {
+            linkage_name: linkage.unwrap_or_else(|| name.clone()),
+            name,
+            address,
+            names,
+        });
     }
 
     if ctx.bad_addresses > 0 {
@@ -3486,6 +3595,26 @@ fn push_scope(stack: &mut Vec<(Scope, u32)>, next: &mut u32, s: Scope) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_function_names_keep_what_the_function_is() {
+        let args = |last: &str| format!("Map<{},std::pair<int,{last}>>", "Key,".repeat(200));
+        let name = |last: &str| format!("fill<{}>::get<int>", args(last));
+        let a = shorter_name(name("A").as_bytes()).unwrap();
+        let b = shorter_name(name("B").as_bytes()).unwrap();
+        assert!(a.starts_with("fill<Map<...>>::get<int>@"), "{a}");
+        assert!(a.len() <= SHORT_NAME_BYTES, "{a}");
+        // Names that differ only in what is left out stay two.
+        assert_ne!(a, b);
+        assert_eq!(a.rsplit_once('@').unwrap().0, b.rsplit_once('@').unwrap().0);
+        // One that fits is left alone; brackets that do not pair have no
+        // shorter form.
+        assert_eq!(shorter_name(b"fill<int>"), None);
+        assert_eq!(
+            shorter_name(format!("fill<{}", "a".repeat(5000)).as_bytes()),
+            None
+        );
+    }
 
     macro_rules! fixture {
         ($name:literal) => {
