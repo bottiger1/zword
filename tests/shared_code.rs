@@ -61,6 +61,17 @@ fn a_shared_tail_prints_once() {
     }
 }
 
+/// The end of `common` behind its two `probe`s stands once in the source. A
+/// layout that copies it so that a later pass may join the copies stays only
+/// where the finished text is cheaper to read; no pass joins these.
+#[test]
+fn a_copied_tail_that_no_pass_joins_does_not_stay() {
+    let store = fixtures::Scratch::new("shared_joined");
+    let text = text(&store.0, "shared.so", "common");
+    assert_eq!(text.matches("return v1 + rsi;").count(), 1, "{text}");
+    assert!(!text.contains("goto"), "{text}");
+}
+
 /// `g1 = b` runs only after the first test fails, and before `probe`.
 #[test]
 fn a_store_between_two_tests_stays_between_them() {
