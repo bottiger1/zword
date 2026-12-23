@@ -5852,6 +5852,71 @@ fn leftovers(
     )
 }
 
+/// The last integer arguments of a System V call past the least the callee's
+/// symbols ask for, in the places of a `this` or a hidden result pointer the
+/// symbols leave open: where nothing but the register's old content speaks
+/// for one (what the function received, or a value an instruction read before
+/// the call) and the callee's code is not known to read it, it is only
+/// possible ([`Confidence::Low`]). It is no argument where all of the
+/// callee's code is known, does not read it and does not list it: the
+/// callee's header has no such parameter either. The first argument stays,
+/// marked: `if (p) p->empty();` reads the object before it passes it.
+fn settle_open_places(
+    function: &Function,
+    site: &CallSite,
+    prototype: Option<Prototype>,
+    args: &mut Vec<RecoveredArg>,
+    callees: &dyn CalleeSource,
+) {
+    let Some(convention @ CallConvention::SysvAmd64) = site.convention else {
+        return;
+    };
+    let told = told_arguments(function, site, prototype, callees);
+    let (least, most) = match prototype.map(Prototype::open_bounds) {
+        Some(Some(bounds)) => bounds,
+        Some(None) => return,
+        None => match told.most {
+            Some(most) => (usize::from(told.least), usize::from(most)),
+            None => return,
+        },
+    };
+    let integers = args.iter().take_while(|arg| arg.float.is_none()).count();
+    if integers <= least || integers > most.min(argument_registers(convention).len()) {
+        return;
+    }
+    let (reads, uses) = match reads_address(function, site, convention) {
+        Some(address) => (
+            callees.argument_reads(address, convention).unwrap_or(0),
+            callees.argument_uses(address, convention),
+        ),
+        None => Default::default(),
+    };
+    let read = reads | uses.used | uses.late;
+    let ignored = uses.unread & !uses.listed & !read;
+    for index in (least..integers).rev() {
+        let ArgPlace::Register(var) = args[index].place else {
+            return;
+        };
+        let bit = 1 << index;
+        let old = site
+            .args
+            .iter()
+            .find(|raw| raw.loc == ArgLoc::Register(var))
+            .is_some_and(|raw| raw.spare || held(function, raw) != Held::Set);
+        if !old || read & bit != 0 {
+            return;
+        }
+        if ignored & bit == 0 && index == 0 {
+            return;
+        }
+        if ignored & bit != 0 && index > 0 {
+            args.remove(index);
+        } else {
+            args[index].confidence = Confidence::Low;
+        }
+    }
+}
+
 /// Mark as doubtful ([`Confidence::Low`]) the arguments of a System V call
 /// that hold what this function found in a register its own symbols say it
 /// does not receive: its caller left it there. An argument the symbols of
@@ -6872,6 +6937,9 @@ fn describe(
     let named = prototype
         .filter(|prototype| prototype.only_named())
         .map(|prototype| usize::from(prototype.parameters));
+    if explicit_call_arguments && !hide_arguments && arity == Source::Heuristic {
+        settle_open_places(function, site, prototype, &mut args, callees);
+    }
     let (unread, bases) =
         if explicit_call_arguments && !hide_arguments && (prototype.is_none() || named.is_some()) {
             // System V passes numbers in registers of their own, listed last:
