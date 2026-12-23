@@ -631,6 +631,20 @@ impl Printer<'_> {
                     (Low::Trunc(v), ty)
                 }
             }
+            // Nothing reads the bits above a field written at bit 0: the
+            // register's other bits go, where they are no load of their own.
+            Op::Insert { lo: 0, into, v }
+                if self.bits(v) >= m
+                    && function.value(v).class == Class::Int
+                    && (self.tree.var(into).is_some() || function.value(into).op.is_leaf()) =>
+            {
+                let (_, ty) = self.low(v, m, false);
+                if ty == CTy::Other {
+                    plain
+                } else {
+                    (Low::Trunc(v), ty)
+                }
+            }
             Op::Bin(op, a, b) if self.infix_binary(id) => {
                 let bits = value.bits;
                 match op {
