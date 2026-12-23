@@ -12,8 +12,9 @@ use crate::function_index::{FunctionIndex, NameKind, evidence};
 use crate::image::SlotLookup;
 
 use super::features::{
-    Features, Hash, INSIDE, Limits, Place, RefKind, Reference, TLS_UNKNOWN, entire_object, flag,
-    indirect_slot, indirect_target, is_thread_local, near_object, sequence_hash,
+    FOLLOWED, Features, Hash, INSIDE, Limits, Place, RefKind, Reference, TLS_UNKNOWN,
+    entire_object, flag, indirect_slot, indirect_target, is_thread_local, near_object,
+    sequence_hash,
 };
 
 /// Lowest structural score a match needs.
@@ -87,6 +88,10 @@ pub(crate) mod unproven {
     /// not read, or one that says the same of the calls and not of the
     /// instructions between them.
     pub const EXCEPTIONS: u8 = 8;
+    /// Both name the same read-only text up to its NUL, and nothing says
+    /// that the object the text is in ends there (a literal may hold a NUL
+    /// and go on). All else of the data is proven.
+    pub const TEXT_END: u8 = 16;
 
     pub fn names(bits: u8) -> Vec<&'static str> {
         [
@@ -94,6 +99,7 @@ pub(crate) mod unproven {
             (DATA, "data"),
             (EXTENT, "part_extent"),
             (EXCEPTIONS, "exception_table"),
+            (TEXT_END, "text_end"),
         ]
         .iter()
         .filter(|(bit, _)| bits & bit != 0)
@@ -320,6 +326,12 @@ struct Rebound<'a> {
 pub(crate) struct Resolver<'a> {
     pub features: &'a Features,
     pub index: &'a FunctionIndex,
+    /// Per place of the features, whether a running program may write it, or
+    /// what a pointer in it leads to.
+    leads_to_writable: Vec<bool>,
+    /// The texts all the same in both builds up to the next object (see
+    /// [`Self::is_closed_text`]).
+    closed_texts: HashSet<u64>,
     /// Import names by slot address.
     pub imports_at: HashMap<u64, &'a str>,
     /// The library the import table names for an import slot.
@@ -638,11 +650,115 @@ impl Named {
     const UNKNOWN: u32 = u32::MAX;
 }
 
+/// Per place, whether it is writable or a pointer in it leads to one that is.
+fn places_that_lead_to_writable(features: &Features) -> Vec<bool> {
+    // A descriptor of MSVC's lies in writable data for what the runtime keeps
+    // in it; it is the class' name, whole though no symbol sizes it.
+    let is_type_descriptor = |place: &Place| {
+        place.whole && place.width == 0 && place.pointer_count == 1 && !place.sized && !place.text
+    };
+    let mut found: Vec<bool> = features
+        .places
+        .iter()
+        .map(|place| place.writable && !is_type_descriptor(place))
+        .collect();
+    let mut open: Vec<u32> = Vec::new();
+    // Who holds a pointer to each place that is not writable itself.
+    let mut holders: Vec<(u32, u32)> = Vec::new();
+    for (at, place) in features.places.iter().enumerate() {
+        if place.writable {
+            continue;
+        }
+        for pointer in features.pointers_of(place) {
+            if let Some(pointee) = features.pointed_index(*pointer) {
+                if found[pointee] {
+                    if !found[at] {
+                        found[at] = true;
+                        open.push(at as u32);
+                    }
+                } else {
+                    holders.push((pointee as u32, at as u32));
+                }
+            }
+        }
+    }
+    holders.sort_unstable();
+    holders.dedup();
+    while let Some(at) = open.pop() {
+        let first = holders.partition_point(|row| row.0 < at);
+        for (_, holder) in holders[first..].iter().take_while(|row| row.0 == at) {
+            if !std::mem::replace(&mut found[*holder as usize], true) {
+                open.push(*holder);
+            }
+        }
+    }
+    found
+}
+
+/// By the key of each read-only text a pointer of the source leads to, what
+/// the image holds from it up to the next object (see `Place::open`): zero
+/// where two copies of the text are followed by something else, and where
+/// another copy is whole. (A copy of which that is not known is unproven
+/// itself.)
+fn texts_followed(features: &Features) -> HashMap<u64, u64> {
+    let mut texts = HashMap::new();
+    for place in &features.places {
+        let follows = match place {
+            place if !place.text || place.writable => continue,
+            place if place.whole => 0,
+            place if place.view == FOLLOWED && place.open != 0 => place.open,
+            _ => continue,
+        };
+        texts
+            .entry(place.content)
+            .and_modify(|known| {
+                if *known != follows {
+                    *known = 0;
+                }
+            })
+            .or_insert(follows);
+    }
+    for (_, text) in &features.strings {
+        if let Some(follows) = texts.get_mut(text) {
+            *follows = 0;
+        }
+    }
+    texts
+}
+
 /// Furthest a reference may lie past a data name and still be read as an
 /// offset into it, or past a mapped place to be placed by it.
 const MAX_DATA_SPAN: u64 = 64 * 1024;
 
 impl<'a> Resolver<'a> {
+    /// Whether a reference is to data that may be written, or leads to some
+    /// (see [`WRITABLE`]).
+    fn reaches_writable(&self, reference: &Reference) -> bool {
+        reference.kind == RefKind::Data
+            && self
+                .features
+                .place_index(reference.target, reference.access())
+                .is_some_and(|at| self.leads_to_writable[at])
+    }
+
+    /// Whether all that a reference to text leaves unproven is where the
+    /// object that holds it ends (see [`unproven::TEXT_END`]).
+    fn is_open_text(&self, reference: &Reference) -> bool {
+        reference.kind == RefKind::Data
+            && !reference.through
+            && !self.own_unproven(reference.kind, reference.target)
+            && self
+                .features
+                .place_at(reference.target, reference.access())
+                .is_some_and(|place| place.text && !place.short && !place.writable && !place.whole)
+    }
+
+    /// Whether text whose end no object's extent shows is all the same in
+    /// both builds, wherever it ends: everything up to the next object is.
+    fn is_closed_text(&self, place: &Place) -> bool {
+        place.view == FOLLOWED && place.open != 0 && self.closed_texts.contains(&place.content)
+    }
+
     /// `other` and `other_index` are the build this one is compared
     /// with: see [`Self::import_hash`] and [`Self::data_name_key`].
     pub fn new(
@@ -785,7 +901,14 @@ impl<'a> Resolver<'a> {
         shared_names(&data_names, &mut shared_data_names);
         shared_names(&data_name_rows(other, other_index), &mut shared_data_names);
         let limits = Limits::get();
+        let (closed, other_closed) = (texts_followed(features), texts_followed(other));
+        let closed_texts = closed
+            .into_iter()
+            .filter(|(text, follows)| *follows != 0 && other_closed.get(text) == Some(follows))
+            .map(|(text, _)| text)
+            .collect();
         let mut resolver = Self {
+            closed_texts,
             features,
             index,
             imports_at,
@@ -801,6 +924,7 @@ impl<'a> Resolver<'a> {
             irelative,
             runs: resolver_runs(features),
             leads_to_indirect: HashSet::new(),
+            leads_to_writable: Vec::new(),
             unread: Cell::new(limits.graphs),
             limited: Cell::new(false),
             limits,
@@ -811,6 +935,7 @@ impl<'a> Resolver<'a> {
             object_ends: HashMap::new(),
             rebound: None,
         };
+        resolver.leads_to_writable = places_that_lead_to_writable(features);
         resolver.leads_to_indirect = resolver.places_that_lead_to_indirect();
         resolver
     }
@@ -2136,6 +2261,16 @@ impl Verdict {
 /// The qualifiers that carry an assumption.
 pub(crate) const ASSUMPTIONS: u8 = ASSUMED | TERMINATED;
 
+/// Set in `Pair::assumes`, and in no key: the code refers to data a running
+/// program may write, or to data that leads there. Both builds have the same
+/// object there with the same initial content (its bytes, and what its
+/// pointers name). What it holds when the code runs is what the code that
+/// writes it stored, and where that differs, it has a row of its own.
+pub(crate) const WRITABLE: u8 = 1;
+
+/// What a row says of [`WRITABLE`] data.
+pub(crate) const WRITABLE_STATE: &str = "same_object_same_initial_content";
+
 /// The tag bits that qualify a key rather than say what it names.
 pub(crate) const QUALIFIERS: u8 = UNPROVEN | ASSUMPTIONS | CUT;
 
@@ -2778,7 +2913,8 @@ impl KeyContext<'_, '_> {
             // `Place::whole`): equal content is not proven to correspond.
             // Text, keyed as a string is (see `Place::text`).
             PlaceKind::ReadOnly(place) if place.text => {
-                let unproven = if place.whole { 0 } else { UNPROVEN };
+                let whole = place.whole || self.resolver.is_closed_text(place);
+                let unproven = if whole { 0 } else { UNPROVEN };
                 return PlaceHead::Key(4 | TERMINATED | unproven, place.content);
             }
             PlaceKind::ReadOnly(place) => {
@@ -7470,30 +7606,35 @@ fn classify(
     if pair.identical {
         // The same code, but a reference names what the mapping does not
         // place: the references are not proven to correspond.
-        let unproven_kinds =
-            |side: &Side<'_>, function: &super::features::Function, keys: &[(u8, u64)]| {
-                side.features
-                    .references_of(function)
-                    .iter()
-                    .zip(keys)
-                    .filter(|(_, key)| key.0 & UNPROVEN != 0)
-                    .fold(0, |bits, (reference, _)| {
-                        bits | if reference.kind.is_transfer() {
-                            unproven::CALLS
-                        } else {
-                            unproven::DATA
-                        }
-                    })
+        let rows = old.features.references_of(of).iter().zip(&old_keys);
+        let rows = rows.zip(new.features.references_of(nf).iter().zip(&new_keys));
+        let mut bits = unread;
+        let mut writable = false;
+        for ((left, left_key), (right, right_key)) in rows {
+            writable |= old.resolver.reaches_writable(left) || new.resolver.reaches_writable(right);
+            if (left_key.0 | right_key.0) & UNPROVEN == 0 {
+                continue;
+            }
+            // The other text may be whole.
+            let is_text = left_key.0 & right_key.0 & !QUALIFIERS == 4
+                && (old.resolver.is_open_text(left) || new.resolver.is_open_text(right));
+            bits |= if left.kind.is_transfer() || right.kind.is_transfer() {
+                unproven::CALLS
+            } else if is_text {
+                unproven::TEXT_END
+            } else {
+                unproven::DATA
             };
-        let mut bits =
-            unread | unproven_kinds(old, of, &old_keys) | unproven_kinds(new, nf, &new_keys);
+        }
         if old.resolver.holds_far_address(of) || new.resolver.holds_far_address(nf) {
             bits |= unproven::DATA;
         }
         pair.assumes = old_keys
             .iter()
             .chain(&new_keys)
-            .fold(0, |bits, key| bits | key.0 & ASSUMPTIONS);
+            .fold(if writable { WRITABLE } else { 0 }, |bits, key| {
+                bits | key.0 & ASSUMPTIONS
+            });
         if bits != 0 {
             pair.identical = false;
             pair.same_code = true;

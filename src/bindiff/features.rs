@@ -32,7 +32,7 @@ use crate::{
     store::object_directory,
 };
 
-pub(crate) const FEATURES_PROFILE: &str = crate::with_fork_revision!("diff-features-v11");
+pub(crate) const FEATURES_PROFILE: &str = crate::with_fork_revision!("diff-features-v12");
 const MAGIC: &[u8; 8] = b"ZWDFEA01";
 const PARTIAL_MAGIC: &[u8; 8] = b"ZWDFPT01";
 const FILE_NAME: &str = "diff-features-v1.zwi";
@@ -78,12 +78,21 @@ const MAX_PIECES: usize = 1_000_000;
 /// The view of an address inside an object of known extent that a pointer in
 /// data names (a virtual table's functions, the middle of a table read by
 /// signed index): the offset into the object, and a pointer to the whole of
-/// it, as code may read either side of the address. A reference in code has
-/// no such place.
+/// it, as code may read either side of the address. A reference in code to
+/// read-only data has such a place where the address is a pointer of the
+/// source (see [`super::source_pointers`]); another may be the address of the
+/// object before the one the code reads.
 pub(crate) const INSIDE: u16 = u16::MAX;
 /// The view of the start of such an object where the place there is not all
 /// it holds, or is keyed by where it lies (see [`entire_target`]).
 const ENTIRE: u16 = u16::MAX - 1;
+/// The view a pointer of the source has of read-only data of no known extent
+/// that lies in no object of one (a literal, a constant the compiler made):
+/// the object starts nowhere past the address and ends before the next object
+/// the image bounds, so what the image holds from the address up to there
+/// covers all a reader may read of it (see [`Place::open`]). One for data
+/// that points there and for the code of [`super::source_pointers`].
+pub(crate) const FOLLOWED: u16 = u16::MAX - 2;
 
 /// How far the data that only data points to is read and compared. What lies
 /// past a limit is unproven for every reader.
@@ -314,6 +323,9 @@ pub(crate) struct Reference {
 /// Views of one place: the most a stored reference row holds, in the bits
 /// from [`VIEW_SHIFT`] up to the indexed mark.
 const MAX_VIEW: u16 = 0x3fff;
+/// The highest view of a switch's. Those above are [`INSIDE`] and
+/// [`FOLLOWED`], less the bits a row has no room for.
+const MAX_SWITCH_VIEW: u16 = MAX_VIEW - 0xf;
 const VIEW_SHIFT: u32 = 17;
 /// The bit of that word that says the reference is through a slot.
 const THROUGH: u32 = 1 << 16;
@@ -344,7 +356,10 @@ impl Reference {
             instruction: u32_at(row, 8),
             kind: RefKind::from_u32(packed & KIND_MASK)?,
             width: (packed >> 8) as u8,
-            view: (packed >> VIEW_SHIFT) as u16 & MAX_VIEW,
+            view: match (packed >> VIEW_SHIFT) as u16 & MAX_VIEW {
+                view if view > MAX_SWITCH_VIEW => view | !MAX_VIEW,
+                view => view,
+            },
             indexed: packed >> 31 != 0,
             through: packed & THROUGH != 0,
             conditional: packed & CONDITIONAL != 0,
@@ -992,13 +1007,24 @@ fn may_hold_address(
     if let Some(overlaps) = layout.relocation_overlaps(address, end) {
         return overlaps;
     }
+    // Every slot that overlaps the data, read at once where all are mapped.
+    let (first, last) = (address.saturating_sub(7), end.saturating_add(7));
+    let all = mapped_bytes(image, first, last);
+    let all = (all.len() as u64 == last - first).then_some(all);
     [4u64, 8].into_iter().any(|width| {
         let mut slot = address.saturating_sub(width - 1);
         while slot < end {
-            let bytes = mapped_bytes(image, slot, slot.saturating_add(width));
+            let read;
+            let bytes = if let Some(all) = &all {
+                let at = (slot - first) as usize;
+                &all[at..all.len().min(at + width as usize)]
+            } else {
+                read = mapped_bytes(image, slot, slot.saturating_add(width));
+                &read
+            };
             if bytes.len() as u64 == width {
                 let mut word = [0u8; 8];
-                word[..width as usize].copy_from_slice(&bytes);
+                word[..width as usize].copy_from_slice(bytes);
                 if layout.address_in_field(u64::from_le_bytes(word), Some(slot)) {
                     return true;
                 }
@@ -2613,7 +2639,10 @@ pub(crate) struct Place {
     /// For a writable place that is not whole, the bytes to the next
     /// place: they are no length of the object's, so they are left out of
     /// `content`, and two places whose open extents differ are not proven
-    /// to hold the same (see `KeyContext::place`). Zero otherwise.
+    /// to hold the same (see `KeyContext::place`). For a place of the view
+    /// [`FOLLOWED`], a hash of what the image holds from the address up to
+    /// the next object it bounds, or zero where no such data is compared by
+    /// its bytes (only text not whole is). Zero otherwise.
     pub open: u64,
     /// The place reads as text up to its NUL: whole on the assumption
     /// that code reads text only up to its terminator, where zeros fill
@@ -2621,6 +2650,8 @@ pub(crate) struct Place {
     /// text's key, as a string's is, whole or not: text one build proves
     /// whole and the other does not compares equal, and unproven.
     pub text: bool,
+    /// Such text of 1 to 3 characters, which may as well be a small number.
+    pub short: bool,
     /// The start of the object of known extent the address lies in, or the
     /// address itself where none does.
     pub object: u64,
@@ -2750,7 +2781,9 @@ impl Features {
         if let Some(origin) = entire_object(address) {
             return self.place_index(origin, (0, ENTIRE));
         }
-        self.place_index(address, (0, INSIDE)).or_else(|| {
+        let seen = self.place_index(address, (0, INSIDE));
+        let seen = seen.or_else(|| self.place_index(address, (0, FOLLOWED)));
+        seen.or_else(|| {
             let at = self.place_index(address, (0, 0))?;
             // Code takes the address, and the object around it was not read.
             let cut = self.header.places_cut && self.places[at].object != address;
@@ -2998,6 +3031,7 @@ fn open(loaded: nav_file::Loaded, binary_id: &str, function_index_id: &str) -> R
             whole: u32_at(row, 24) & 4 != 0,
             sized: u32_at(row, 24) & 8 != 0,
             text: u32_at(row, 24) & 16 != 0,
+            short: u32_at(row, 24) & 32 != 0,
             width: u32_at(row, 28) as u8,
             view: (u32_at(row, 28) >> 16) as u16,
             open: u64_at(row, 32),
@@ -3902,6 +3936,27 @@ fn object_bounds(image: &Image, index: &FunctionIndex) -> Vec<u64> {
     bounds
 }
 
+/// Furthest the next object may lie behind text whose end is not known for
+/// what lies between to be compared.
+const MAX_FOLLOWED_BYTES: u64 = 1 << 16;
+
+/// Per byte of `bytes`, a hash of it and all behind it but the zeros that
+/// end them, which a linker may have put there; never zero.
+fn trailing_hashes(bytes: &[u8]) -> Vec<u64> {
+    let mut hashes = vec![0; bytes.len()];
+    let mut hash = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut zeros = true;
+    for (at, byte) in bytes.iter().enumerate().rev() {
+        zeros &= *byte == 0;
+        if !zeros {
+            hash = (hash.rotate_left(23) ^ u64::from(*byte)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+            hash ^= hash >> 32;
+        }
+        hashes[at] = hash.max(1);
+    }
+    hashes
+}
+
 /// The first of `bounds` (sorted) after `address`.
 fn next_after(bounds: &[u64], address: u64) -> Option<u64> {
     bounds
@@ -4525,7 +4580,7 @@ fn place_rows(
     let mut view_of = |table: u64, view: TableView| -> Option<u16> {
         let known = views.entry(table).or_default();
         let at = known.iter().position(|other| *other == view).or_else(|| {
-            (known.len() < usize::from(MAX_VIEW)).then(|| {
+            (known.len() < usize::from(MAX_SWITCH_VIEW)).then(|| {
                 known.push(view);
                 known.len() - 1
             })
@@ -4938,6 +4993,90 @@ fn place_rows(
             }
         }
     }
+    // The object a pointer of the source leads into, whatever its address
+    // alone may be. Of the addresses at which an object ends nothing says
+    // which of the two the pointer belongs to.
+    let ends: std::collections::HashSet<u64> = objects.iter().map(|object| object.1).collect();
+    let unbounded = |target: u64| {
+        !is_thread_local(target)
+            && read_only.end_of(target).is_some()
+            && !image.is_executable_address(target)
+            && !strings.get(&target).is_some_and(Option::is_some)
+            && object_end(target).is_none()
+            && !ends.contains(&target)
+    };
+    let source_view = |target: u64| match object_around(target) {
+        Some(_) => INSIDE,
+        None => FOLLOWED,
+    };
+    if matches!(decoder.isa, Isa::X86 { bits: 64 }) {
+        for row in tables.functions.as_chunks::<FUNC_BYTES>().0 {
+            let (start, count) = (u32_at(row, 24) as usize, u32_at(row, 28) as usize);
+            let Some(rows) = references.get_mut(start..start + count) else {
+                continue;
+            };
+            let mut wanted: Vec<usize> = (0..rows.len())
+                .filter(|at| {
+                    let reference = &rows[*at];
+                    reference.kind == RefKind::Data
+                        && reference.access() == (0, 0)
+                        && !(reference.indexed || reference.through)
+                        && unbounded(reference.target)
+                })
+                .collect();
+            if wanted.is_empty() {
+                continue;
+            }
+            let (function_start, function_end) = (u64_at(row, 0), u64_at(row, 8));
+            let bytes = mapped_bytes(image, function_start, function_end);
+            if bytes.len() as u64 != function_end.saturating_sub(function_start) {
+                continue;
+            }
+            let windows = image.info.format == "pe";
+            let Some(code) = super::source_pointers::Code::new(function_start, &bytes, windows)
+            else {
+                continue;
+            };
+            let mut of_the_source = Vec::new();
+            // By target, and those of one in the order of the code.
+            wanted.sort_by_key(|at| rows[*at].target);
+            let is_wanted = |target: u64| {
+                wanted
+                    .binary_search_by_key(&target, |at| rows[*at].target)
+                    .is_ok()
+            };
+            let takes = code.takes(is_wanted);
+            // The other references of the function to these.
+            let mut others: Vec<u64> = rows
+                .iter()
+                .filter(|reference| {
+                    reference.kind != RefKind::Data
+                        || reference.access() != (0, 0)
+                        || reference.indexed
+                        || reference.through
+                })
+                .map(|reference| reference.target)
+                .filter(|target| is_wanted(*target))
+                .collect();
+            others.sort_unstable();
+            for same in wanted.chunk_by(|left, right| rows[*left].target == rows[*right].target) {
+                let target = rows[same[0]].target;
+                let first = takes.partition_point(|take| take.0 < target);
+                let takes = takes[first..].iter().take_while(|take| take.0 == target);
+                if takes.clone().count() == same.len() && others.binary_search(&target).is_err() {
+                    let proven = same.iter().zip(takes);
+                    of_the_source.extend(
+                        proven
+                            .filter(|(_, take)| code.is_of_the_source(take.1))
+                            .map(|(at, _)| *at),
+                    );
+                }
+            }
+            for at in of_the_source {
+                rows[at].view = source_view(rows[at].target);
+            }
+        }
+    }
     // The views join the stored rows; the pieces' references, in no
     // function's extent, have none.
     for (row, reference) in tables
@@ -5132,6 +5271,17 @@ fn place_rows(
     let mut runtime = RuntimeRows::new(image, index);
     // The bytes read of places only data points to.
     let bytes_read = std::cell::Cell::new(0u64);
+    // Text of 1 to 3 characters a pointer of the source leads to, where the
+    // image names its tables: no number of one lies apart from them.
+    let short_text = |target: u64, view: u16| {
+        if view != FOLLOWED || objects.is_empty() {
+            return None;
+        }
+        let text = short_string_at(image, target)?;
+        let (length, relro) = (text.len() as u64 + 1, image.elf_relro_range());
+        (!may_hold_address(image, &decoder.layout, relro.as_ref(), target, length))
+            .then(|| (text_key(&text), false))
+    };
     // One place: its bytes up to the next place, or the access width,
     // with each pointer left out and recorded. An address taken or indexed
     // at the start of an object of known extent: that whole object, past
@@ -5189,10 +5339,11 @@ fn place_rows(
                     (text_key(&text), whole)
                 })
                 .or_else(|| {
-                    (!pointed && width == 0)
+                    (!pointed && width == 0 && view != INSIDE)
                         .then(|| unproven_texts.get(&target).map(|key| (*key, false)))
                         .flatten()
                 })
+                .or_else(|| short_text(target, view))
                 .filter(|(_, whole)| *whole || !writable);
             let mut content = None;
             let mut whole = true;
@@ -5309,12 +5460,18 @@ fn place_rows(
                         .then(|| proven.or_else(|| object_end(target)))
                         .flatten(),
                 };
-                let next = object.unwrap_or_else(|| {
-                    starts
-                        .get(starts.partition_point(|start| *start <= target))
-                        .copied()
-                        .unwrap_or(u64::MAX)
-                });
+                // An instruction that reads a width reads all of it, whatever
+                // other code reads part of it.
+                let next = if width != 0 && !writable {
+                    u64::MAX
+                } else {
+                    object.unwrap_or_else(|| {
+                        starts
+                            .get(starts.partition_point(|start| *start <= target))
+                            .copied()
+                            .unwrap_or(u64::MAX)
+                    })
+                };
                 let end = read_only
                     .end_of(target)
                     .or_else(|| data_end(target))
@@ -5453,7 +5610,8 @@ fn place_rows(
                 | u32::from(writable) << 1
                 | u32::from(whole) << 2
                 | u32::from(sized) << 3
-                | u32::from(is_text) << 4;
+                | u32::from(is_text) << 4
+                | u32::from(is_text && string_at(image, target).is_none()) << 5;
             row.extend_from_slice(&flags.to_le_bytes());
             row.extend_from_slice(&(u32::from(width) | u32::from(view) << 16).to_le_bytes());
             row.extend_from_slice(&open.to_le_bytes());
@@ -5496,6 +5654,8 @@ fn place_rows(
                 && object_around(pointee).is_some_and(|object| object.0 >> 48 == 0)
             {
                 (pointee, 0, INSIDE)
+            } else if unbounded(pointee) && object_around(pointee).is_none() {
+                (pointee, 0, FOLLOWED)
             } else {
                 (pointee, 0, 0)
             };
@@ -5521,6 +5681,64 @@ fn place_rows(
         far.set(true);
     }
     rows.sort_unstable_by_key(|row| row.0);
+    // What follows the places of no known extent (see `FOLLOWED`).
+    let mut followed: Vec<(u64, usize)> = (0..rows.len())
+        // Text that nothing of its own bounds, and that starts behind a NUL or a
+        // segment: one that starts in the middle of a string may be a pointer
+        // into it, whose reader may look back.
+        .filter(|at| {
+            let ((address, _, view), row) = &rows[*at];
+            let flags = u32_at(row, 24);
+            *view == FOLLOWED
+                && flags & 1 << 4 != 0
+                && flags & 1 << 2 == 0
+                && mapped_bytes(image, address.saturating_sub(1), *address)
+                    .first()
+                    .is_none_or(|before| *before == 0)
+        })
+        .map(|at| (rows[at].0.0, at))
+        .collect();
+    followed.sort_unstable();
+    let relro = image.elf_relro_range();
+    let object_bound = |address: u64| {
+        let next = next_after(&text_ends, address).unwrap_or(u64::MAX);
+        next.min(section_end(address)?)
+            .min(read_only.end_of(address)?)
+            .checked_sub(1)
+    };
+    for gap in followed.chunk_by(|left, right| object_bound(left.0) == object_bound(right.0)) {
+        let Some(last) = object_bound(gap[0].0) else {
+            continue;
+        };
+        if last - gap[0].0 >= MAX_FOLLOWED_BYTES {
+            continue;
+        }
+        let bytes = mapped_bytes(image, gap[0].0, last + 1);
+        if bytes.len() as u64 != last + 1 - gap[0].0 {
+            continue;
+        }
+        let hashes = trailing_hashes(&bytes);
+        // Of data that holds an address the bytes say nothing.
+        let mut end = last + 1;
+        for (address, at) in gap.iter().rev() {
+            let holds_address = (address & !7..end)
+                .step_by(8)
+                .any(|slot| named.contains_key(&slot))
+                || may_hold_address(
+                    image,
+                    &decoder.layout,
+                    relro.as_ref(),
+                    *address,
+                    end - address,
+                );
+            if holds_address {
+                break;
+            }
+            end = *address;
+            let hash = hashes[(address - gap[0].0) as usize];
+            rows[*at].1[32..40].copy_from_slice(&hash.to_le_bytes());
+        }
+    }
     let places = rows.into_iter().flat_map(|row| row.1).collect();
     let mut targets: Vec<(u64, u8)> = targets
         .into_iter()
@@ -5711,8 +5929,10 @@ mod tests {
             (0, false, true),
             (0, true, false),
             (1, false, false),
-            (MAX_VIEW, true, false),
-            (MAX_VIEW, true, true),
+            (MAX_SWITCH_VIEW, true, false),
+            (MAX_SWITCH_VIEW, true, true),
+            (INSIDE, false, false),
+            (FOLLOWED, false, false),
         ] {
             let reference = Reference {
                 target: 0x40_2000,
