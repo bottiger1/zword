@@ -786,6 +786,12 @@ trait Sink {
     fn peek(&mut self, var: VarId) -> Result<Option<Val>, Stop>;
     fn emit(&mut self, op: Op, bits: u16, class: Class, basis: Basis) -> Result<Val, Stop>;
     fn constant(&mut self, value: u128, bits: u16) -> Result<Val, Stop>;
+    /// The address an instruction states in full, as a RIP-relative operand
+    /// does: `Value::address` tells it from its other constants of the same
+    /// number.
+    fn absolute(&mut self, address: u128, bits: u16) -> Result<Val, Stop> {
+        self.constant(address, bits)
+    }
     fn write(&mut self, var: VarId, value: Val) -> Result<(), Stop>;
     /// Stage `target = source` for two variables of one type. An unknown
     /// that nothing has needed stays uncreated.
@@ -1278,7 +1284,7 @@ impl<S: Sink> Lower<'_, S> {
         let offset = match address.absolute {
             Some(absolute) => self
                 .sink
-                .constant(u128::from(absolute) & mask(bits), bits)?,
+                .absolute(u128::from(absolute) & mask(bits), bits)?,
             None => {
                 let mut sum = None;
                 if let Some(base) = &address.base {
@@ -5913,6 +5919,12 @@ impl Sink for Builder<'_> {
             bits,
             class: Class::Int,
         })
+    }
+
+    fn absolute(&mut self, address: u128, bits: u16) -> Result<Val, Stop> {
+        let value = Sink::constant(self, address, bits)?;
+        self.function.values[value.id as usize].address = 1;
+        Ok(value)
     }
 
     fn write(&mut self, var: VarId, value: Val) -> Result<(), Stop> {

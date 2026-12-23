@@ -1,5 +1,5 @@
 //! What the text claims of a constant that equals an address of the image,
-//! on `tests/fixtures/number_or_address`, and of a read whose value the code
+//! on `tests/fixtures/number_or_address` and `number_beside_address`, and of a read whose value the code
 //! does not use, on `tests/fixtures/unread_loads`.
 
 #[path = "common/named_exports.rs"]
@@ -30,6 +30,40 @@ fn a_number_equal_to_an_address_stays_a_number() {
                 !text.contains("table") && !text.contains("g_"),
                 "{image} {function} names an address:\n{text}"
             );
+        }
+    }
+}
+
+/// The address of an instruction's memory operand says nothing of its other
+/// numbers: the sixteen bits a `movzx` keeps are 0xffff also where the operand
+/// lies just below that address, and a comparison is with the number of the
+/// source, though it is the operand's own address or lies in the object.
+#[test]
+fn a_number_beside_the_address_of_its_instruction_stays_a_number() {
+    let store = fixtures::Scratch::new("number_beside");
+    for (image, level) in [("beside.so", 0xe000), ("beside.dll", 0x13000)] {
+        let show = |function| {
+            text(
+                &store.0,
+                &format!("number_beside_address/{image}"),
+                function,
+            )
+        };
+        // Each reads one element of `cells`, all sixteen bits of it.
+        for function in ["widened", "joined", "added", "above", "same", "kept"] {
+            let text = show(function);
+            assert!(
+                !text.contains("(uint32_t)&") && !text.contains("0xffff"),
+                "{image} {function}:\n{text}"
+            );
+        }
+        for (function, wanted) in [
+            ("level_at", format!(" == {:#x};", level + 0x10)),
+            ("level_past", format!(" > {:#x};", level + 0x14)),
+            ("level_bits", format!(" & {:#x}) != 0;", level + 0x14)),
+        ] {
+            let text = show(function);
+            assert!(text.contains(&wanted), "{image} {function}:\n{text}");
         }
     }
 }

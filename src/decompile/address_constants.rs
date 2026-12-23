@@ -25,7 +25,7 @@
 
 use std::collections::HashSet;
 
-use iced_x86::{Code, Decoder, DecoderOptions, Mnemonic, OpKind};
+use iced_x86::{Code, Decoder, DecoderOptions, OpKind};
 
 use super::calls::CalleeSource;
 use super::hir::{Function, Op, Pred, ValueId};
@@ -221,17 +221,24 @@ pub(crate) fn needs_use(function: &Function, id: ValueId) -> bool {
 }
 
 /// Mark the constants of a function as construction left it, one
-/// instruction each, that are addresses.
+/// instruction each, that are addresses. Construction marks the ones an
+/// instruction states as an address in full (`Sink::absolute`): of those, a
+/// RIP-relative operand's stay. A mask, an extension's `0xffff` or a shift
+/// count of the same instruction is another constant, whatever it equals.
 pub(crate) fn mark(function: &mut Function, ir: &FunctionIr, callees: &dyn CalleeSource) {
     function.address_model = callees.address_model();
     if function.address_model == AddressModel::Unexamined {
+        for value in &mut function.values {
+            value.address = 0;
+        }
         return;
     }
     // Constants of an instruction that also holds the same number as an
     // immediate: the address is the one memory is reached through.
     let mut twins = Vec::new();
     for id in 0..function.values.len() {
-        let value = &function.values[id];
+        let value = &mut function.values[id];
+        let absolute = std::mem::take(&mut value.address) != 0;
         let Op::Const(constant) = value.op else {
             continue;
         };
@@ -255,6 +262,7 @@ pub(crate) fn mark(function: &mut Function, ir: &FunctionIr, callees: &dyn Calle
         let evidence = evidence(
             instruction.address,
             instruction.bytes.as_str(),
+            absolute,
             constant,
             bits,
             function.address_model,
@@ -294,10 +302,12 @@ enum Evidence {
     Either,
 }
 
-/// What the instruction says of a constant it was lifted to.
+/// What the instruction says of a constant it was lifted to, `absolute` where
+/// that is the address of its memory operand.
 fn evidence(
     ip: u64,
     hex: &str,
+    absolute: bool,
     constant: u128,
     bits: u16,
     model: AddressModel,
@@ -314,9 +324,14 @@ fn evidence(
     };
     let mut decoder = Decoder::with_ip(64, &buffer[..size], ip, DecoderOptions::NONE);
     let instruction = decoder.decode();
-    // Zero is the address of an ELF header only where the instruction does
-    // nothing but compute it: any other holds zeros of its own.
-    if instruction.is_invalid() || constant == 0 && instruction.mnemonic() != Mnemonic::Lea {
+    if instruction.is_invalid() {
+        return Evidence::None;
+    }
+    if absolute && instruction.is_ip_rel_memory_operand() {
+        return Evidence::Address;
+    }
+    // Any instruction holds zeros of its own.
+    if constant == 0 {
         return Evidence::None;
     }
     let mask = super::rules::low_mask(bits);
@@ -344,12 +359,7 @@ fn evidence(
             plain = true;
         }
     }
-    // The parts of a wide access lie past the operand's address.
-    const WIDEST: u128 = 64;
-    if instruction.is_ip_rel_memory_operand() {
-        let target = u128::from(instruction.ip_rel_memory_address()) & mask;
-        proven |= (target..target + WIDEST).contains(&constant);
-    } else if fields.has_displacement()
+    if fields.has_displacement()
         && u128::from(instruction.memory_displacement64()) & mask == constant
         && callees.address_field(ip + fields.displacement_offset() as u64)
     {
