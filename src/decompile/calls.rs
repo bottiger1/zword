@@ -1892,7 +1892,10 @@ fn unfollowed_callee(site: &CallSite, callees: &dyn CalleeSource) -> bool {
 /// other register is not reported read only withholds the answer, it
 /// never gives one. Where it is known to read neither, the one its own text
 /// hands on ([`ArgumentUses::listed`](super::callee_reads::ArgumentUses)) is
-/// its parameter there. Zero for any other call.
+/// its parameter there, unless the registers at the call say otherwise
+/// ([`number_put_there`]): the text hands on the integer register also where
+/// it cannot tell which of the two the next function takes. Zero for any
+/// other call.
 fn positional_reads(function: &Function, site: &CallSite, callees: &dyn CalleeSource) -> u32 {
     let Target::Direct { address } = site.target else {
         return 0;
@@ -1920,7 +1923,34 @@ fn positional_reads(function: &Function, site: &CallSite, callees: &dyn CalleeSo
     let listed = callees
         .argument_uses(address, CallConvention::MicrosoftX64)
         .listed;
-    reads | listed & open | (listed >> 8 & open) << shift
+    let numbers = (0..4)
+        .filter(|&index| listed & open & (1 << index) != 0)
+        .filter(|&index| number_put_there(function, site, index))
+        .fold(0, |mask, index| mask | 1 << index);
+    reads | listed & open & !numbers | (listed >> 8 & open) << shift
+}
+
+/// Whether the function put a number in the XMM argument register of
+/// position `index` for this Microsoft x64 call and nothing in the integer
+/// register: no instruction reads the one after it was written, and the
+/// other holds what the function received or a value of other work.
+fn number_put_there(function: &Function, site: &CallSite, index: usize) -> bool {
+    let argument = |root: &str| {
+        let var = register(function, root)?;
+        site.args
+            .iter()
+            .find(|arg| arg.loc == ArgLoc::Register(var))
+    };
+    let number = super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS
+        .get(index)
+        .and_then(|root| argument(root));
+    let integer = argument_registers(CallConvention::MicrosoftX64)
+        .get(index)
+        .and_then(|root| argument(root));
+    number.is_some_and(|arg| !arg.spare && float_held(function, arg) == Held::Set)
+        && integer.is_none_or(|arg| {
+            held(function, arg) != Held::Set || arg.spare || leftover(function, arg.value, false)
+        })
 }
 
 /// Whether the callee of `site` takes XMM register `var` as an argument,
