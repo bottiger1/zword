@@ -227,6 +227,7 @@ mod at {
     pub const DECLARATION: u16 = 0x3c;
     pub const ENCODING: u16 = 0x3e;
     pub const EXTERNAL: u16 = 0x3f;
+    pub const PROTOTYPED: u16 = 0x27;
     pub const FRAME_BASE: u16 = 0x40;
     pub const SPECIFICATION: u16 = 0x47;
     pub const TYPE: u16 = 0x49;
@@ -1525,6 +1526,8 @@ struct Ctx<'a, 'l> {
     seen_globals: HashMap<(u64, String), ()>,
     /// The basename of the current compile unit's `DW_AT_name`.
     unit_file: Option<String>,
+    /// The current unit states a type somewhere, or was not read whole.
+    unit_typed: bool,
     /// Entries at address 0 per symbol at 0 (its index in
     /// [`Sections::at_zero`]), also the copies `seen_funcs` and
     /// `seen_globals` leave out.
@@ -1640,6 +1643,7 @@ pub fn read(
         seen_funcs: HashMap::new(),
         seen_globals: HashMap::new(),
         unit_file: None,
+        unit_typed: false,
         zero_claims: HashMap::new(),
         zero_pick: HashMap::new(),
         items_full: false,
@@ -1940,7 +1944,9 @@ impl<'a, 'l> Ctx<'a, 'l> {
         self.saved_prefixes.clear();
         self.out.units += 1;
         self.unit_file = None;
+        self.unit_typed = false;
         if let Err(e) = self.walk(&u) {
+            self.unit_typed = true;
             self.out.units_failed += 1;
             self.unit_problem(u.sect, u.off, &format!("{e}; the DIEs before it were kept"));
         }
@@ -1974,6 +1980,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                         max_unit_items(&self.limits)
                     ),
                 );
+                self.unit_typed = true;
                 return Ok(());
             }
             self.records += 1;
@@ -1986,6 +1993,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     ));
                 }
                 self.stop = true;
+                self.unit_typed = true;
                 return Ok(());
             }
             let here = pos;
@@ -2023,6 +2031,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     );
                 }
             }
+            self.unit_typed |= states_type(tg, &attrs);
             let frame = self.die(u, d, tg, &attrs, parent);
             if children {
                 if stack.len() >= MAX_NESTING {
@@ -3034,6 +3043,11 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 .or_else(|| linkage.clone())
                 .unwrap_or_else(|| format!("__anon_func_{:x}", f.low));
             let ret_ref = f.ret.or(ci.ty);
+            // What another unit says of the function may hold its types.
+            let untyped = !self.unit_typed
+                && f.chain.is_none_or(|at| {
+                    at.sect == u.sect && (u.off..u.end as u64).contains(&at.off)
+                });
             let ret = match ret_ref {
                 None => None,
                 Some(_) => Some(self.ty_opt(ret_ref, 0)),
@@ -3085,6 +3099,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 locals,
                 external: f.external || ci.external,
                 clone: f.clone,
+                untyped,
                 params_unpaired: false,
                 param_records: None,
                 publics: None,
@@ -3676,6 +3691,18 @@ fn subrange_count(a: &[Attr]) -> Option<u64> {
     } else {
         u64::try_from(n).ok()
     }
+}
+
+/// Whether an entry shows that its unit describes types: it is one, or it
+/// has one, or it says that a function has a prototype. GCC's `-g1` writes
+/// functions by name and place alone, and an absent type there is not
+/// `void`; what options produced a unit does not tell (`-g1 -gdwarf-5` has
+/// every type).
+fn states_type(tag: u16, attrs: &[Attr<'_>]) -> bool {
+    def_kind(tag).is_some()
+        || tag == tag::BASE_TYPE
+        || find(attrs, at::TYPE).is_some()
+        || find(attrs, at::PROTOTYPED).is_some()
 }
 
 /// Place a bitfield given its absolute bit offset (LSB-relative within

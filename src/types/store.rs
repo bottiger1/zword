@@ -927,8 +927,13 @@ pub fn signature_to_json(name: Option<&str>, signature: &Signature, source: &str
     value
 }
 
+/// The signature a [`SIGNATURE`] entry states.
 pub fn signature_from_json(value: &Value) -> Result<Signature, String> {
     let value = &*unpack(value);
+    // A function's name and place from debug information without types.
+    if value["untyped"] == true {
+        return Err("the debug information holds no types there".to_owned());
+    }
     let ret = ty_from_json(&value["return"])?;
     let mut params = Vec::new();
     for param in value["params"].as_array().map(Vec::as_slice).unwrap_or(&[]) {

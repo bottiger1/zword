@@ -824,6 +824,9 @@ fn convert_bounded(
         {
             value["clone"] = json!(true);
         }
+        if function.untyped {
+            value["untyped"] = json!(true);
+        }
         if function.params_unpaired {
             value["params_unpaired"] = json!(true);
         }
@@ -1512,6 +1515,7 @@ mod section_budget_tests {
             locals: Vec::new(),
             external: true,
             clone: false,
+            untyped: false,
             params_unpaired: false,
             param_records: None,
             publics: None,
@@ -2038,6 +2042,7 @@ mod fold_tests {
             locals: Vec::new(),
             external: true,
             clone: false,
+            untyped: false,
             params_unpaired: false,
             param_records: None,
             publics,
@@ -2091,6 +2096,7 @@ mod fold_tests {
             locals: Vec::new(),
             external: true,
             clone: false,
+            untyped: false,
             params_unpaired: false,
             param_records: None,
             publics: None,
@@ -2158,6 +2164,7 @@ mod fold_tests {
             locals: Vec::new(),
             external: true,
             clone: false,
+            untyped: false,
             params_unpaired: false,
             param_records: Some(2),
             publics: None,
