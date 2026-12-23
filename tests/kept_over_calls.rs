@@ -327,3 +327,26 @@ fn a_scratch_register_before_a_kept_one_is_no_parameter() {
         assert!(text.contains("xmm0 read as the caller left it"), "{text}");
     }
 }
+
+/// `fade` takes two arguments and no number; one of its paths leaves XMM0
+/// as it came in. The result of `scale` still there, which the caller has
+/// read, is no proven argument of `fade`.
+#[test]
+fn a_result_left_in_a_number_register_is_no_proven_argument() {
+    for image in ["guessed-o2.so", "guessed-o3.so"] {
+        for fixture in [Fixture::of(image), Fixture::typed(image)] {
+            for view in [&["--no-pdb"][..], &["--no-types", "--readable"]] {
+                for function in ["stored", "compared"] {
+                    let text = fixture.view(function, view);
+                    let passed = arguments(&text, "fade");
+                    assert_eq!(passed.len(), 2, "{image} {view:?}: {text}");
+                    assert_eq!(
+                        parameters(&text, function).len(),
+                        2,
+                        "{image} {view:?}: {text}"
+                    );
+                }
+            }
+        }
+    }
+}

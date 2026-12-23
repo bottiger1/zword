@@ -4533,6 +4533,30 @@ fn entry_on_every_path(function: &Function, var: VarId, value: ValueId) -> bool 
     true
 }
 
+/// Whether the register of `arg` holds its entry value on some path, and
+/// something else on another.
+fn entry_on_some_path(function: &Function, arg: &Arg) -> bool {
+    let ArgLoc::Register(var) = arg.loc;
+    let mut seen = vec![arg.value];
+    let mut at = 0;
+    let mut entry = false;
+    while let Some(&id) = seen.get(at) {
+        at += 1;
+        match &function.value(id).op {
+            Op::LiveIn(same) if *same == var => entry = true,
+            Op::Phi { inputs, .. } if seen.len() <= 64 => {
+                for &(_, input) in inputs {
+                    if !seen.contains(&input) {
+                        seen.push(input);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    entry && !entry_on_every_path(function, var, arg.value)
+}
+
 /// Classify the value of an argument register, looking through joins: one
 /// path that leaves the register unknown makes the whole value unknown,
 /// and otherwise one path that sets it makes it set. A register still
@@ -5250,6 +5274,10 @@ fn sysv_float_arguments(
     if entries.iter().all(Option::is_none) {
         return Vec::new();
     }
+    // The header of the callee names a register without an instruction that
+    // computes with it: what an earlier call or read left there stays a guess,
+    // and what this function may have received there makes no parameter of it.
+    let guessed = *named & !reads;
     let reads = reads | *named;
     let count = entries
         .iter()
@@ -5258,6 +5286,8 @@ fn sysv_float_arguments(
             entry.is_some_and(|(arg, ..)| {
                 (!arg.spare || unfollowed) && float_held(function, arg) == Held::Set
             }) || reads & (1 << index) != 0
+                && !(guessed & (1 << index) != 0
+                    && entry.is_some_and(|(arg, ..)| entry_on_some_path(function, arg)))
         })
         .map(|(index, _)| index + 1)
         .max()
@@ -5295,7 +5325,9 @@ fn sysv_float_arguments(
             place: ArgPlace::Register(var),
             value,
             float: Some(lane),
-            confidence: if arg.spare && reads & (1 << index) == 0 {
+            confidence: if arg.spare && reads & !guessed & (1 << index) == 0
+                || guessed & (1 << index) != 0 && float_held(function, arg) != Held::Set
+            {
                 Confidence::Low
             } else {
                 Confidence::Medium
