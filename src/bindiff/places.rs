@@ -17,7 +17,7 @@ use iced_x86::{
 
 use super::{
     facts::Build,
-    features::Reference,
+    features::{INSIDE, Reference},
     shifts::{instructions, place_of},
     weak::whole,
 };
@@ -184,6 +184,19 @@ impl<'a> Build<'a> {
             }
         }
         out
+    }
+
+    /// Whether the address that the function at `ordinal` takes lies inside an
+    /// object and may be a number made of another one's: `names - 8`, for a
+    /// list counted from one. Only what is read or written there says that it
+    /// is not, or a constructor or destructor that stores its class's table
+    /// ([`INSIDE`], see [`super::class_tables`]).
+    pub fn is_unsure(&self, ordinal: u32, reference: &Reference) -> bool {
+        reference.view != INSIDE
+            && self
+                .start_of(reference.target)
+                .is_some_and(|start| start != reference.target)
+            && self.taken(ordinal, reference) != Taken::Used
     }
 
     /// What the function at `ordinal` does with the address `reference`

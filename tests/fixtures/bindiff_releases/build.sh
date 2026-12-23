@@ -53,6 +53,7 @@ done
 # Data that lies side by side, and functions that gold folds into one.
 for level in 1 2; do
     $CXX -O2 $link -DLEVEL=$level exchange.cpp -o exchange_$level.so
+    $CXX -O2 $link -DLEVEL=$level inside.cpp -o inside_$level.so
     $CXX -O2 $link -DLEVEL=$level texts.cpp -o texts_$level.so
     $CXX -O2 $link -DLEVEL=$level named_texts.cpp -o named_texts_$level.so
     $CXX -O2 $link -DLEVEL=$level constants.cpp -o constants_$level.so

@@ -29,7 +29,7 @@ use super::{
     clip_to,
     contents::{self, Contents},
     features::{Features, RefKind, Reference},
-    matcher::{Resolver, Target, change, name_hash},
+    matcher::{Pair, Resolver, Target, change, name_hash, unproven},
     places::{Holders, Names, Taken},
     shifts::{self, hex, immediate_bits, instructions, is_stack, signed_immediate},
     texts::{self, Texts},
@@ -1017,6 +1017,9 @@ const OTHER_TEXT: &str = "a text without a name that is another, or that one of 
 const OTHER_CONSTANT: &str =
     "a constant without a name that is another, or that one of the two lacks";
 const OTHER_SWITCH: &str = "the table of a switch, which holds something else";
+const UNSURE_DATA: &str =
+    "an address inside an object, which may be counted from another one that lies near";
+const UNPROVEN_DATA: &str = "data that is not proven to be the same";
 const UNKNOWN_DATA: &str =
     "data that the diff takes for changed, though none that was compared here is";
 
@@ -1031,12 +1034,12 @@ pub(super) struct ChangedData {
 }
 
 /// Data the program can write is told apart: only the two files are
-/// compared. `changes`: the kinds of change ([`change`]) of the pair.
+/// compared.
 pub(super) fn changed_data<'a>(
     left: Side<'_, 'a>,
     right: Side<'_, 'a>,
     contents: &Contents<'_, 'a>,
-    changes: u16,
+    pair: &Pair,
 ) -> ChangedData {
     let mut out = ChangedData::default();
     for facts in [left.facts, right.facts] {
@@ -1077,6 +1080,10 @@ pub(super) fn changed_data<'a>(
             .takes
             .iter()
             .filter(|(fact, _)| fact.0 == Kind::Data);
+        let unsure = |one: &Use| side.build.is_unsure(one.function, &one.reference);
+        if named.clone().any(|(_, uses)| uses.iter().any(unsure)) {
+            out.unread.insert(UNSURE_DATA);
+        }
         let lost = |one: &Use| side.build.start_of(one.reference.target).is_none();
         if named.any(|(_, uses)| uses.iter().any(lost)) {
             out.unread.insert(contents::NO_SIZE);
@@ -1170,9 +1177,12 @@ pub(super) fn changed_data<'a>(
             out.unread.insert(contents::OPEN_TEXT);
         }
     }
-    let differs = changes & (change::DATA | change::STRINGS) != 0;
-    if differs && out.rows.is_empty() && out.unread.is_empty() {
-        out.unread.insert(UNKNOWN_DATA);
+    if out.rows.is_empty() && out.unread.is_empty() {
+        if pair.changes & (change::DATA | change::STRINGS) != 0 {
+            out.unread.insert(UNKNOWN_DATA);
+        } else if pair.unproven & (unproven::DATA | unproven::TEXT_END) != 0 {
+            out.unread.insert(UNPROVEN_DATA);
+        }
     }
     out
 }

@@ -455,7 +455,7 @@ impl<'a> Proof<'a> {
                 );
             }
             if !pair.identical {
-                let kinds = change::names(pair.changes).join(", ");
+                let kinds = pair.kinds().join(", ");
                 return unproven(&format!("differs: {kinds}"), at);
             }
             if pair.enters_changed {
@@ -1887,7 +1887,7 @@ impl<'a> Context<'a> {
                         json!({
                             "old": function_ref(self.old_index, part.old, false),
                             "new": function_ref(self.new_index, part.new, false),
-                            "changes": change::names(part.changes),
+                            "changes": part.kinds(),
                         })
                     })
                     .collect();
@@ -2167,7 +2167,7 @@ impl<'a> Context<'a> {
             side(old, &left),
             side(new, &right),
             &contents,
-            pair.changes,
+            pair,
         ))
     }
 
