@@ -308,7 +308,8 @@ enum Kind {
     },
     Operator(&'static OpInfo),
     Conversion(N),
-    Ctor(u8, N),
+    /// The variant, the class, and whether it is an inheriting one (`CI2`).
+    Ctor(u8, N, bool),
     Dtor(u8, N),
     Lambda(N, u32),
     Unnamed(u32),
@@ -348,7 +349,7 @@ impl Kind {
             | Kind::Imaginary(a)
             | Kind::Vendor(a)
             | Kind::Conversion(a)
-            | Kind::Ctor(_, a)
+            | Kind::Ctor(_, a, _)
             | Kind::Dtor(_, a)
             | Kind::Lambda(a, _)
             | Kind::PackExpansion(a)
@@ -1363,7 +1364,7 @@ impl<'a> Parser<'a> {
                     self.ty()?;
                 }
                 let name = self.last_name.clone()?;
-                self.mk(Kind::Ctor(kind, name))
+                self.mk(Kind::Ctor(kind, name, inheriting))
             }
             b'D' => {
                 let kind = match self.peek_at(1) {
@@ -2122,7 +2123,7 @@ impl Printer {
                 self.append("operator ");
                 self.conversion(t);
             }
-            Kind::Ctor(_, n) => self.comp(n),
+            Kind::Ctor(_, n, _) => self.comp(n),
             Kind::Dtor(_, n) => {
                 self.append("~");
                 self.comp(n);
@@ -2265,7 +2266,7 @@ impl Printer {
             | Kind::Builtin(_)
             | Kind::Unnamed(_)
             | Kind::DefaultArg(..) => None,
-            Kind::Ctor(_, n) | Kind::Dtor(_, n) => self.find_pack(n),
+            Kind::Ctor(_, n, _) | Kind::Dtor(_, n) => self.find_pack(n),
             k => {
                 let mut kids = Vec::new();
                 k.for_each_child(&mut |c| kids.push(c.clone()));
@@ -2849,7 +2850,7 @@ fn describe_name(
         (qualified, scope, last_component(&n))
     };
     let structor = match &last.kind {
-        Kind::Ctor(k, _) => Some(Structor::Constructor(*k)),
+        Kind::Ctor(k, ..) => Some(Structor::Constructor(*k)),
         Kind::Dtor(k, _) => Some(Structor::Destructor(*k)),
         _ => None,
     };
@@ -3011,6 +3012,12 @@ pub struct CallShape {
     /// the complete-object, base-object and deleting variants with both
     /// arguments set (`xor edx, edx; mov esi, 2; jmp D4`).
     pub in_charge: bool,
+    /// The base-object variant of an inheriting constructor (CI2). Where the
+    /// inherited constructor is one of a virtual base (or of a base of one),
+    /// only the most derived object calls it, and this variant is passed
+    /// `this` and the VTT but none of the declared parameters. The symbol
+    /// does not say whether there is such a base.
+    pub inherits: bool,
 }
 
 /// How a parameter or result type is passed.
@@ -3158,8 +3165,9 @@ pub fn itanium_parameter_shape(mangled: &str) -> Option<CallShape> {
     let scope = prefix_of(&entity);
     let last = last_component(&entity);
     let (mut this, mut hidden_result, mut vtt, mut in_charge) = (None, None, Some(false), false);
+    let inherits = matches!(last.kind, Kind::Ctor(2, _, true));
     match &last.kind {
-        Kind::Ctor(kind, _) | Kind::Dtor(kind, _) => {
+        Kind::Ctor(kind, ..) | Kind::Dtor(kind, _) => {
             this = Some(true);
             hidden_result = Some(false);
             match kind {
@@ -3227,6 +3235,7 @@ pub fn itanium_parameter_shape(mangled: &str) -> Option<CallShape> {
         hidden_result,
         vtt,
         in_charge,
+        inherits,
     })
 }
 
