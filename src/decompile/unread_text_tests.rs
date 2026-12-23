@@ -62,16 +62,45 @@ fn what_the_function_reads_or_stores_stays() {
             .unwrap(),
         "    uint64_t v1 = sub_1000();\n    g_5000 = v1;\n    return /*~ v1 */;"
     );
-    // A global named only by the value that goes keeps its stores, and a
-    // store through a variable is no assignment of it.
+    // A load no reader is left for was made for its effect, or is the
+    // result after all: it stays, and the return names it.
     assert_eq!(
         body(
             "    extern uint64_t g_5000;\n    g_5000 = 1;\n    uint64_t v1 = g_5000;\n    \
              return /*?*/ v1;"
         )
         .unwrap(),
-        "    extern uint64_t g_5000;\n    g_5000 = 1;"
+        "    extern uint64_t g_5000;\n    g_5000 = 1;\n    uint64_t v1 = g_5000;\n    \
+         return /*~ v1 */;"
     );
+    // The address of one is no load.
+    assert_eq!(
+        body(
+            "    uint64_t v1 = (uint64_t)&g_5000 + 8;\n    if (rcx == 0) v1 = (uint64_t)sub_1000;\n    \
+             return /*?*/ v1;"
+        )
+        .unwrap(),
+        ""
+    );
+    // Nor are a vtable's, a cast number and a place of the frame; a field
+    // of a global is, and so is a pointer's target after a cast.
+    for (value, stays) in [
+        ("(uint64_t)&Shape<Point<2>>::vftable", false),
+        ("(void *)0x100000000", false),
+        ("frame.obj_c0.f_10 + local_18", false),
+        ("(uint128_t)g_5000", false),
+        ("(r13 & 0xffffffffffffff00) | (rsp - 8)", false),
+        ("r16 + 1", true),
+        ("(uint64_t)&g_5000[rcx]", true),
+        ("*(uint32_t *)rcx", true),
+        ("frame.obj_c0.f_10[rcx]", true),
+        ("g_5000.f_8", true),
+    ] {
+        let line = format!("    uint64_t v1 = {value};");
+        let left = body(&format!("{line}\n    return /*?*/ v1;")).unwrap();
+        assert_eq!(left.contains(&line), stays, "{left}");
+    }
+    // A store through a variable is no assignment of it.
     assert_eq!(
         body("    uint64_t *v1 = sub_1000();\n    *v1 = 3;\n    return /*?*/ v1;").unwrap(),
         "    uint64_t *v1 = sub_1000();\n    *v1 = 3;\n    return /*~ v1 */;"
@@ -82,10 +111,21 @@ fn what_the_function_reads_or_stores_stays() {
             .unwrap(),
         "    if (sub_1000() != 0) {\n    }"
     );
+    // The arm left is taken where the condition was false.
+    for (condition, left) in [("!(rcx > 5)", "rcx > 5"), ("rcx > 5", "!(rcx > 5)")] {
+        assert_eq!(
+            body(&format!(
+                "    uint64_t v1;\n    if ({condition}) {{\n        v1 = 2;\n    }} else {{\n        \
+                 v1 = 3;\n        sub_1000();\n    }}\n    return /*?*/ v1;"
+            ))
+            .unwrap(),
+            format!("    if ({left}) {{\n        sub_1000();\n    }}")
+        );
+    }
     // The variables of a value that goes go with it; one also read stays.
     assert_eq!(
         body(
-            "    uint64_t v1, v4;\n    v1 = rcx[2];\n    v4 = rcx[3];\n    \
+            "    uint64_t v1, v4;\n    v1 = 2;\n    v4 = rcx[3];\n    \
              uint64_t v2 = v1 + v4;\n    sub_1000(v4);\n    return /*?*/ v2;"
         )
         .unwrap(),
@@ -198,7 +238,7 @@ fn the_bits_above_a_byte_go_where_only_the_byte_is_read() {
         v2 = 3;
         v1 = (v2 & 0xffffffffffffff00) | 1;
     } else {
-        v1 = (rcx[3] & 0xffffffffffffff00) | (rcx[2] == 0);
+        v1 = (v4 & 0xffffffffffffff00) | (rcx[2] == 0);
     }
     if ((uint8_t)v1 != 0) sub_1000();
     return 0;";
@@ -216,11 +256,15 @@ fn the_bits_above_a_byte_go_where_only_the_byte_is_read() {
     // One wide reader, and nothing changes.
     let wide = text.replace("return 0;", "return v1;");
     assert_eq!(left(&wide), wide);
+    // Nor where the bits above come from memory: the load has an effect.
+    let loaded = text.replace("v4 &", "rcx[3] &");
+    assert!(left(&loaded).contains("v1 = (rcx[3] & 0xffffffffffffff00) | (rcx[2] == 0);"));
     // An element of an array is no low byte of its address.
     let element = text.replace("(uint8_t)v1 ", "(uint8_t)v1[2] ");
     assert_eq!(left(&element), element);
 }
 
+/// The test is made on memory: it stays, with nothing left to do.
 #[test]
 fn a_variable_only_the_left_out_bits_name_goes() {
     assert_eq!(
@@ -233,7 +277,9 @@ fn a_variable_only_the_left_out_bits_name_goes() {
     sub_1000(rcx, 1 /*~ low byte; upper bits of v5 kept */) /* arguments inferred */;
     sub_2000(v6);"
         ),
-        "    sub_1000(rcx, 1 /*~ low byte */) /* arguments inferred */;
+        "    if (rcx[1] != 0) {
+    }
+    sub_1000(rcx, 1 /*~ low byte */) /* arguments inferred */;
     sub_2000(v6);"
     );
 }

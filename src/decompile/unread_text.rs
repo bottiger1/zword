@@ -28,7 +28,7 @@ pub(super) fn drop_results(lines: &mut Vec<String>, at: usize) -> bool {
     let Some(returned) = plain_returns(&mut body) else {
         return false;
     };
-    drop_unread(&mut body, returned);
+    drop_unread(&mut body, returned, &parameters(&lines[at]));
     if body.last().is_some_and(|line| line.trim() == "return;")
         && !body
             .iter()
@@ -141,10 +141,11 @@ pub(super) fn drop_unread_values(lines: &mut Vec<String>) {
         return;
     };
     let mut body = lines[at + 1..at + 1 + end].to_vec();
+    let own = parameters(&lines[at]);
     let mut changed = false;
     // Narrowing one value can take the last wide reader of another.
     for _ in 0..4 {
-        let narrowed = byte_only(&body);
+        let narrowed = byte_only(&body, &own);
         if narrowed.is_empty() {
             break;
         }
@@ -153,10 +154,10 @@ pub(super) fn drop_unread_values(lines: &mut Vec<String>) {
             body[at] = line;
         }
     }
-    let unread = never_read(&body);
+    let unread = never_read(&body, &own);
     if !unread.is_empty() {
         changed = true;
-        drop_unread(&mut body, unread);
+        drop_unread(&mut body, unread, &own);
     }
     if changed {
         lines.splice(at + 1..at + 1 + end, body);
@@ -191,9 +192,10 @@ pub(crate) fn unread_assignments(lines: &[String]) -> std::collections::BTreeSet
         return out;
     };
     let mut body = lines[at + 1..at + 1 + end].to_vec();
+    let own = parameters(&lines[at]);
     loop {
         let before = out.len();
-        for name in never_read(&body) {
+        for name in never_read(&body, &own) {
             for (index, line) in body.iter_mut().enumerate() {
                 if mentions(line, &name)
                     && let Use::Assigned {
@@ -217,7 +219,7 @@ pub(crate) fn unread_assignments(lines: &[String]) -> std::collections::BTreeSet
 /// target a jump table gives for the `switch` on the next line: the table's
 /// entry for the selector is read to jump there, and by nothing else where
 /// the variable is not read.
-fn jump_target(body: &[String], at: usize, value: &str) -> bool {
+fn jump_target(body: &[String], at: usize, value: &str, own: &[String]) -> bool {
     let Some(selector) = body
         .get(at + 1)
         .and_then(|next| next.trim().strip_prefix("switch ("))
@@ -255,8 +257,8 @@ fn jump_target(body: &[String], at: usize, value: &str) -> bool {
     let rest = format!("{}0{}", &value[..from], &value[close + 1..]);
     let index = variables(&value[open + 1..close]);
     let selected = variables(selector);
-    !loads(&rest)
-        && !loads(&value[open + 1..close])
+    !loads(&rest, own)
+        && !loads(&value[open + 1..close], own)
         && index
             .iter()
             .filter(|word| numbered(word))
@@ -280,7 +282,7 @@ fn words(line: &str) -> impl Iterator<Item = (usize, &str)> {
 
 /// The assignments of a merged low byte to a variable every reader takes
 /// only the low byte of, by line, narrowed.
-fn byte_only(body: &[String]) -> Vec<(usize, String)> {
+fn byte_only(body: &[String], own: &[String]) -> Vec<(usize, String)> {
     let mut merged: Vec<(usize, String, String)> = Vec::new();
     for (at, line) in body.iter().enumerate() {
         if !line.contains(" & 0xffffffffffffff00) | ") {
@@ -296,6 +298,7 @@ fn byte_only(body: &[String]) -> Vec<(usize, String)> {
             && let Use::Assigned { value, .. } = use_of(line, name)
             && let Some((upper, low)) = byte_merge(&value)
             && pure(upper)
+            && !loads(upper, own)
         {
             let narrowed = line.replace(&format!(" = {value};"), &format!(" = {low};"));
             merged.push((at, name.to_owned(), narrowed));
@@ -366,7 +369,7 @@ pub(super) fn held_as_byte(body: &[String], name: &str) -> Option<bool> {
 
 /// The variables of `body` that are only declared, assigned values that do
 /// nothing else, and named in notes.
-fn never_read(body: &[String]) -> Vec<String> {
+fn never_read(body: &[String], own: &[String]) -> Vec<String> {
     // How often each is named, and how often where a declaration, an
     // assignment or a note would name it. `use_of` decides on those named
     // nowhere else.
@@ -400,7 +403,7 @@ fn never_read(body: &[String]) -> Vec<String> {
                 // A call is made without its result; a helper's (`_mm_`,
                 // `__`) says what the register holds.
                 Use::Assigned { value, .. } => {
-                    (pure(&value) && (!loads(&value) || jump_target(body, at, &value)))
+                    (pure(&value) && (!loads(&value, own) || jump_target(body, at, &value, own)))
                         || (single_call(uncast(&value)) && !uncast(&value).starts_with('_'))
                 }
             })
@@ -409,8 +412,9 @@ fn never_read(body: &[String]) -> Vec<String> {
 }
 
 /// Whether `value` may read memory, the 128-bit copy of a global aside: a
-/// dereference, or a name that is no variable of the printer's.
-fn loads(value: &str) -> bool {
+/// dereference, or a name that is neither a variable of the printer's nor one
+/// of the parameters `own`.
+fn loads(value: &str, own: &[String]) -> bool {
     let value = without_notes(value);
     let global = value
         .strip_prefix("*(uint128_t*)&")
@@ -418,17 +422,17 @@ fn loads(value: &str) -> bool {
     if global.is_some_and(|name| name.starts_with("g_") && identifier(name)) {
         return false;
     }
-    value.contains(['[', '&'])
+    let value = without_addresses(uncast(&value));
+    value.contains('[')
         || value.contains("->")
-        || dereferences(&value)
+        || unary(&value, '*')
         || variables(&value).iter().any(|word| {
             !(numbered(word)
                 // What the function received in a register.
-                || matches!(
-                    word.as_str(),
-                    "rcx" | "rdx" | "r8" | "r9" | "rdi" | "rsi"
-                )
+                || register(word)
+                || own.contains(word)
                 || word.starts_with("unknown_")
+                || word.starts_with("local_")
                 || word.starts_with("_mm_")
                 || word.ends_with("_t")
                 || matches!(
@@ -438,12 +442,108 @@ fn loads(value: &str) -> bool {
         })
 }
 
-/// Whether a `*` of `value` may be a dereference: one not between two
-/// operands with a space on each side.
-fn dereferences(value: &str) -> bool {
-    value
-        .match_indices('*')
-        .any(|(at, _)| !(value[..at].ends_with(' ') && value[at + 1..].starts_with(' ')))
+/// Whether `word` is a whole x86-64 register, as the text names what one
+/// holds where the function starts.
+fn register(word: &str) -> bool {
+    let number = |digits: &str, below: u8| {
+        (!digits.starts_with('0') || digits == "0")
+            && digits.parse::<u8>().is_ok_and(|number| number < below)
+    };
+    matches!(
+        word,
+        "rax" | "rbx" | "rcx" | "rdx" | "rsi" | "rdi" | "rbp" | "rsp" | "r8" | "r9"
+    ) || word
+        .strip_prefix("r1")
+        .is_some_and(|digits| number(digits, 6))
+        || word
+            .strip_prefix("xmm")
+            .is_some_and(|digits| number(digits, 16))
+}
+
+/// `value` with `0` for each address of a global, `&g_5000` or
+/// `&Shape<int>::vftable`, and of a function, `sub_1000`, and for each place
+/// of the function's own frame, `frame.obj_10.f_8`: reading it does nothing
+/// another could see.
+fn without_addresses(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = 0;
+    for (at, word) in words(value) {
+        if at < rest {
+            continue;
+        }
+        let framed = word == "frame";
+        // `a & b` has a space after the operator.
+        let start = if value[..at].ends_with('&') && !value[..at].ends_with("&&") {
+            at - 1
+        } else if word.starts_with("sub_") || framed {
+            at
+        } else {
+            continue;
+        };
+        let mut end = name_end(value, at);
+        while framed && value[end..].starts_with('.') {
+            end = name_end(value, end + 1);
+        }
+        let after = &value[end..];
+        if !after.starts_with(['[', '.', '(']) && !after.starts_with("->") {
+            out.push_str(&value[rest..start]);
+            out.push('0');
+            rest = end;
+        }
+    }
+    out.push_str(&value[rest..]);
+    out
+}
+
+/// Where the name that starts at `at` of `text` ends, with its scopes and
+/// their template arguments: `Shape<int>::vftable`.
+fn name_end(text: &str, at: usize) -> usize {
+    let ident = |from: usize| {
+        text[from..]
+            .bytes()
+            .position(|byte| !ident_byte(byte))
+            .map_or(text.len(), |length| from + length)
+    };
+    let mut end = ident(at);
+    loop {
+        let mut next = end;
+        if text[next..].starts_with('<') {
+            let mut depth = 0usize;
+            let close = text[next..].bytes().position(|byte| {
+                match byte {
+                    b'<' => depth += 1,
+                    b'>' => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            });
+            let Some(close) = close else {
+                return end;
+            };
+            next += close + 1;
+        }
+        if !text[next..].starts_with("::") {
+            return end;
+        }
+        end = ident(next + 2);
+    }
+}
+
+/// The words of the parameter list of the declaration `header`.
+fn parameters(header: &str) -> Vec<String> {
+    let header = without_notes(header);
+    let list = header.split_once('(').map_or("", |(_, list)| list);
+    words(list).map(|(_, word)| word.to_owned()).collect()
+}
+
+/// Whether an `operator` of `value` may stand before its one operand, as a
+/// dereference does: one not between two operands with a space on each side,
+/// nor the end of a cast's type, `(void *)`.
+fn unary(value: &str, operator: char) -> bool {
+    value.match_indices(operator).any(|(at, _)| {
+        let after = &value[at + 1..];
+        !(value[..at].ends_with(' ') && after.starts_with(' ')) && !after.starts_with(')')
+    })
 }
 
 /// How a line names a variable.
@@ -466,8 +566,10 @@ enum Use {
 }
 
 /// Remove the variables of `work` that no line of `body` reads, and then
-/// those only their values read.
-fn drop_unread(body: &mut Vec<String>, mut work: Vec<String>) {
+/// those only their values read. One that is given a value from memory stays
+/// whole: with no reader, the load was made for its effect (a volatile read),
+/// or the function returns it after all.
+fn drop_unread(body: &mut Vec<String>, mut work: Vec<String>, own: &[String]) {
     let mut done: Vec<String> = Vec::new();
     while let Some(name) = work.pop() {
         if done.contains(&name) {
@@ -485,14 +587,15 @@ fn drop_unread(body: &mut Vec<String>, mut work: Vec<String>) {
             .iter()
             .any(|(_, used)| matches!(used, Use::Declared | Use::Assigned { declares: true, .. }));
         let goes = local
-            && uses.iter().all(|(_, used)| match used {
+            && uses.iter().all(|(at, used)| match used {
                 Use::Read => false,
                 Use::Declared | Use::Noted => true,
                 Use::Assigned {
                     condition, value, ..
                 } => {
-                    let value = uncast(value);
-                    (pure(value) || single_call(value))
+                    let only = uncast(value);
+                    ((pure(only) && (!loads(value, own) || jump_target(body, *at, value, own)))
+                        || single_call(only))
                         && (condition.is_empty() || guard(condition))
                 }
             });
@@ -516,8 +619,8 @@ fn drop_unread(body: &mut Vec<String>, mut work: Vec<String>) {
                 } => {
                     let value = uncast(&value);
                     if pure(value) {
-                        if condition.is_empty() || pure(&condition["if ".len()..]) {
-                            remove_statement(body, at);
+                        if condition.is_empty() || idle(&condition["if ".len()..], own) {
+                            remove_statement(body, at, own);
                         } else {
                             body[at] = format!("{indent}{condition} {{");
                             body.insert(at + 1, format!("{indent}}}"));
@@ -534,8 +637,14 @@ fn drop_unread(body: &mut Vec<String>, mut work: Vec<String>) {
     }
 }
 
+/// Whether testing `condition` does nothing: it calls nothing and reads no
+/// memory.
+fn idle(condition: &str, own: &[String]) -> bool {
+    pure(condition) && !loads(condition, own)
+}
+
 /// Remove the statement `body[at]`, and the arm it was alone in.
-fn remove_statement(body: &mut Vec<String>, at: usize) {
+fn remove_statement(body: &mut Vec<String>, at: usize, own: &[String]) {
     body.remove(at);
     let Some(open) = at.checked_sub(1) else {
         return;
@@ -560,9 +669,9 @@ fn remove_statement(body: &mut Vec<String>, at: usize) {
         if tail == "} else {" {
             body[open] = format!("{indent}if ({}) {{", negated(condition));
             body.remove(at);
-        } else if tail == "}" && pure(condition) {
+        } else if tail == "}" && idle(condition, own) {
             body.remove(at);
-            remove_statement(body, open);
+            remove_statement(body, open, own);
         }
     }
 }
@@ -571,6 +680,9 @@ fn remove_statement(body: &mut Vec<String>, at: usize) {
 /// holds for floating-point operands and NaNs too.
 fn negated(condition: &str) -> String {
     let ranges = code_ranges(condition);
+    if condition.starts_with("!(") && closing(condition, 1, &ranges) == Some(condition.len() - 1) {
+        return condition[2..condition.len() - 1].to_owned();
+    }
     let mut depth = 0usize;
     let mut found = None;
     for (at, byte) in condition.bytes().enumerate() {
@@ -751,6 +863,7 @@ fn uncast(text: &str) -> &str {
         let inner = &text[1..close];
         let ty = inner.trim_end_matches([' ', '*']);
         let known = ty.starts_with("struct ")
+            || (ty == "void" && inner.ends_with('*'))
             || matches!(ty, "float" | "double" | "__m128" | "__m128d" | "__m128i")
             || ((ty.starts_with("int") || ty.starts_with("uint")) && ty.ends_with("_t"));
         if !known

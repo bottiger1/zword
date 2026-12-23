@@ -151,6 +151,30 @@ fn a_read_nothing_uses_stays_in_the_text() {
     }
 }
 
+/// The readable view declares a function `void` whose value no caller reads:
+/// the reads that leave it in EAX on the two ways are still made.
+#[test]
+fn a_function_that_returns_nothing_keeps_its_last_read() {
+    let store = fixtures::Scratch::new("quiet_loads");
+    for image in ["quiet.so", "quiet.dll"] {
+        let image = format!("unread_loads/{image}");
+        let calling = text(&store.0, &image, "calls_settle");
+        let at = calling.find("sub_").unwrap() + 4;
+        let digits = calling[at..].find('(').unwrap();
+        let address = format!("0x{}", &calling[at..at + digits]);
+        let shown = exports::body(&exports::decompile(
+            &store.0,
+            &image,
+            &address,
+            &["--no-pdb", "--readable"],
+        ));
+        assert!(shown.contains("->field_4 = 5;"), "{image}:\n{shown}");
+        for read in ["->field_c;", "->field_0;"] {
+            assert!(shown.contains(read), "{image}:\n{shown}");
+        }
+    }
+}
+
 /// A read whose value the code uses is made once, for that use, and one of
 /// the function's own frame has no reader but the function.
 #[test]
