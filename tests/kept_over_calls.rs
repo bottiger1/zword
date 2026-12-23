@@ -54,8 +54,13 @@ impl Drop for Fixture {
 
 /// What the call of `callee` lists, without comments and conversions.
 fn arguments(text: &str, callee: &str) -> Vec<String> {
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.starts_with("//"))
+        .collect();
+    let body = lines.join("\n");
     let mut code = String::new();
-    let mut rest = text;
+    let mut rest = body.as_str();
     while let Some((before, after)) = rest.split_once("/*") {
         code.push_str(before);
         rest = after.split_once("*/").unwrap().1;
@@ -85,8 +90,7 @@ fn holding(text: &str, value: &str) -> String {
     text.lines()
         .find_map(|line| {
             let (left, right) = line.split_once(" = ")?;
-            (right == format!("{value};"))
-                .then(|| left.rsplit(' ').next().unwrap().to_owned())
+            (right == format!("{value};")).then(|| left.rsplit(' ').next().unwrap().to_owned())
         })
         .unwrap_or_else(|| panic!("nothing holds {value}: {text}"))
 }
@@ -145,7 +149,11 @@ fn a_parameter_left_in_its_register_is_half_of_a_result() {
     let kept = Fixture::of("kept.so");
     for (name, parameters, second) in [
         ("kept_low", "(uint128_t xmm0) {", "__double_bits(-0.0"),
-        ("kept_first", "(uint128_t xmm0, double xmm1) {", "__double_bits(xmm1 + xmm1)"),
+        (
+            "kept_first",
+            "(uint128_t xmm0, double xmm1) {",
+            "__double_bits(xmm1 + xmm1)",
+        ),
     ] {
         let text = kept.text(name);
         complete(&text);

@@ -13303,8 +13303,15 @@ mod tests {
         // no enumerator, no conversion, no result enum.
         for flag in ["clone", "folded_params_differ"] {
             let shown = run(&[("0x6300", flag), ("0x6500", flag)], None);
+            // A copy is not the function it was made of.
+            let name = if flag == "clone" {
+                "set_copy_6300"
+            } else {
+                "set"
+            };
             assert_eq!(
-                shown[4], "    set(1, v2, 2, 3, 4, 5);",
+                shown[4],
+                format!("    {name}(1, v2, 2, 3, 4, 5);"),
                 "{flag}: {shown:#?}"
             );
             assert_eq!(shown[6], "    if (v1 == 4) return 1;", "{flag}: {shown:#?}");
@@ -13357,7 +13364,7 @@ mod tests {
         assert_eq!(
             shown,
             [
-                "uint64_t one(uint64_t rcx, uint64_t rdx) {",
+                "uint64_t one_copy_6000(uint64_t rcx, uint64_t rdx) {",
                 "    return rcx + rdx;",
                 "}"
             ],
