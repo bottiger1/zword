@@ -42,17 +42,23 @@ impl Context<'_> {
         let Ty::Pointer { to, .. } = self.strip(pointer) else {
             return None;
         };
+        // The class and its bases may all declare it. Where they give the
+        // entry different names, one of them is of another table.
+        let mut named: Option<Virtual> = None;
         for class in self.table_at_start(&to, &mut { MAX_CLASSES })? {
             let mut here = class
                 .virtuals
                 .into_iter()
                 .filter(|function| function.offset == offset);
-            let Some(function) = here.next() else {
-                continue;
-            };
-            return (here.next().is_none() && !function.name.starts_with('~')).then_some(function);
+            let (function, more) = (here.next(), here.next());
+            match (&named, function) {
+                _ if more.is_some() => return None,
+                (Some(known), Some(function)) if known.name != function.name => return None,
+                (None, function) => named = function,
+                _ => {}
+            }
         }
-        None
+        named.filter(|function| !function.name.starts_with('~'))
     }
 
     /// Names the virtual functions `text` calls.

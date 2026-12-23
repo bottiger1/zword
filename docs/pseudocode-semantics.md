@@ -386,7 +386,7 @@ Where debug information, a PDB or a declaration gives a direct callee's prototyp
 With debug information loaded, `(**(uint64_t*)(*(uint64_t*)v5 + 0x10))(v5)` reads `v5->__vftable->name(v5)`. A PDB gives the place of a virtual function in the class that brings it, DWARF in every class that declares it. `__vftable` is the pointer to the table at the start of the object: no member of that name exists in the source, which writes `v5->name()`. The code that runs is that of the object's own class, which may override the function named.
 
 - The variable has a class of the loaded types, or a pointer to one, and the class begins with a table: its own, or its first base's.
-- The function is the one the class gives for the entry, or the first of its bases (from the class down along its first bases) that gives one. More than one function for the entry gives no name.
+- The function is the one the class gives for the entry, or the first of its bases (from the class down along its first bases) that gives one. More than one function for the entry gives no name, and neither do different names in the class and its bases. The destructors that the compiler adds to a PDB have a place in the table of a base that need not be the first, and are left out.
 - A table read into a variable first, `(*v2[9])(v1, v3)`, names the function only where the first argument is the object the table was read from.
 - The function's prototype types the arguments and the result, as a direct call's does.
 - A destructor has no name here: the compiler passes it an argument, or gives it a second entry, that its prototype does not have.

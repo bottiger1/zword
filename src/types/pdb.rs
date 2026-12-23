@@ -1335,7 +1335,9 @@ impl<'a> Conv<'a> {
         {
             if introduces(attr) {
                 let Some(offset) = c.u32() else { return };
-                out.push(Member::Virtual { ty, offset, name });
+                if in_first_table(attr, name) {
+                    out.push(Member::Virtual { ty, offset, name });
+                }
             }
         }
     }
@@ -1396,7 +1398,9 @@ impl<'a> Conv<'a> {
                 let ty = c.u32()?;
                 let offset = introduces(attr).then(|| c.u32());
                 let name = c.cstr();
-                if let Some(offset) = offset {
+                if let Some(offset) = offset
+                    && in_first_table(attr, name)
+                {
                     out.push(Member::Virtual {
                         ty,
                         offset: offset?,
@@ -1420,6 +1424,17 @@ impl<'a> Conv<'a> {
 /// base, which gives its place in the table.
 fn introduces(attr: u16) -> bool {
     matches!((attr >> 2) & 7, 4 | 6)
+}
+
+/// Whether the place of a function that [`introduces`] one is in the table
+/// at the start of the type: MSVC appends what a class declares anew to that
+/// one. What the compiler made itself (`compgenx`, `pseudo`) is not: it
+/// calls `__vecDelDtor` new in every class with a virtual destructor, and
+/// gives its place in the table of the base that brings the destructor.
+fn in_first_table(attr: u16, name: &[u8]) -> bool {
+    const PSEUDO: u16 = 1 << 5;
+    const COMPILER_MADE: u16 = 1 << 8;
+    attr & (PSEUDO | COMPILER_MADE) == 0 && name != b"__vecDelDtor"
 }
 
 /// What the members of a type say of its virtual functions, to compare two

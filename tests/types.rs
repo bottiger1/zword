@@ -2928,3 +2928,43 @@ fn a_virtual_call_names_the_function_of_the_table() {
     let length = msvc("next_length");
     assert!(!length.contains("struct Shape *v1"), "{length}");
 }
+
+/// The text of each function of `typed_names` has what is held against it
+/// first and nothing of the rest, comments left out.
+fn names_hold(image: &str, text: &TextOf, cases: &[(&str, &str, &[&str])]) {
+    for (name, holds, never) in cases {
+        let text = text(name);
+        let body = text.split_once("{\n").map_or("", |(_, body)| body);
+        assert!(
+            body.contains(holds),
+            "{image} {name}: no `{holds}` in\n{text}"
+        );
+        for never in *never {
+            assert!(
+                !body.contains(never),
+                "{image} {name}: `{never}` in\n{text}"
+            );
+        }
+    }
+}
+
+/// `typed_names`: a function has the name of the entry in the table that is
+/// read. The PDB gives the destructor that the compiler adds for a second
+/// base a place too, which is one of the second table.
+#[test]
+fn an_entry_of_another_table_names_no_function() {
+    let scratch = fixtures::Scratch::new("types-names-tables");
+    let [msvc, gcc] = both_images(&scratch.0, "names");
+    for (image, text) in [("msvc", &msvc), ("gcc", &gcc)] {
+        names_hold(
+            image,
+            text,
+            &[
+                ("implicit_second", "a->__vftable->second(a, 3)", &[]),
+                ("declared_second", "a->__vftable->second(a, 3)", &[]),
+                ("later_first", "a->__vftable->first(a, 3)", &[]),
+                ("later_later", "a->__vftable->later(a, 3)", &[]),
+            ],
+        );
+    }
+}
