@@ -42,6 +42,88 @@ pub fn is_plain(name: &str) -> bool {
     depth == 0
 }
 
+/// The end of the quoted scope that opens with the backtick at `at`, as
+/// MSVC names what has no name of its own: `` `anonymous namespace' ``,
+/// `` `2' ``, `` `dynamic initializer for 'x'' ``. A quote after a space
+/// opens a name inside it. None where it does not close, or holds anything
+/// that could be read as other than a name.
+fn quoted_scope(bytes: &[u8], at: usize) -> Option<usize> {
+    let mut open = 0_usize;
+    let mut angles = 0_usize;
+    for (offset, &byte) in bytes[at..].iter().enumerate() {
+        let here = at + offset;
+        match byte {
+            b'`' => open += 1,
+            b'\'' if bytes[here - 1] == b' ' => open += 1,
+            b'\'' => {
+                if bytes[here - 1] == b'`' {
+                    return None;
+                }
+                open -= 1;
+                if open == 0 {
+                    return (angles == 0).then_some(here + 1);
+                }
+            }
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'$' | b'@' | b'.' | b':' | b'~' => {}
+            b' ' if bytes[here - 1] != b' ' => {}
+            // `anonymous-namespace'
+            b'-' if bytes[here - 1].is_ascii_lowercase() => {}
+            b'<' => angles += 1,
+            b'>' if angles > 0 => angles -= 1,
+            b',' | b'*' | b'&' if angles > 0 => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether `name` is a C++ name as a compiler's symbols spell it: what
+/// [`is_plain`] takes, and quoted scopes ([`quoted_scope`]) at the start,
+/// after `::` or inside template arguments, and in template arguments
+/// also balanced parentheses and square brackets (a function's or array's
+/// type, `(E)3`) and a negative number.
+fn is_decorated(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes[0].is_ascii_digit() {
+        return false;
+    }
+    let mut open: Vec<u8> = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'$' | b'@' | b'.' | b':' => {}
+            b'<' => open.push(b'>'),
+            b'(' if !open.is_empty() => open.push(b')'),
+            b'[' if !open.is_empty() => open.push(b']'),
+            b'>' | b')' | b']' => {
+                if open.pop() != Some(byte) {
+                    return false;
+                }
+            }
+            b',' | b'*' | b'&' | b' ' if !open.is_empty() => {}
+            b'-' if !open.is_empty()
+                && matches!(bytes[at - 1], b'<' | b',' | b')' | b' ')
+                && bytes.get(at + 1).is_some_and(u8::is_ascii_digit) => {}
+            b'~' if at == 0 || bytes[..at].ends_with(b"::") => {}
+            b'`' if at == 0 || !open.is_empty() || bytes[..at].ends_with(b"::") => {
+                let Some(end) = quoted_scope(bytes, at) else {
+                    return false;
+                };
+                // What follows a scope is a part of the name or its end.
+                if open.is_empty() && end < bytes.len() && !bytes[end..].starts_with(b"::") {
+                    return false;
+                }
+                at = end;
+                continue;
+            }
+            _ => return false,
+        }
+        at += 1;
+    }
+    open.is_empty()
+}
+
 /// The operators a C++ operator function names (`operator new[]`,
 /// `operator==`, `operator()`), as MSVC and the Itanium demangler spell
 /// them.
@@ -61,13 +143,21 @@ pub fn is_operator(name: &str) -> bool {
         Some(at) => (&name[..at], &name[at + 2..]),
         None => ("", name),
     };
-    if !scope.is_empty() && !is_plain(scope) {
+    if !scope.is_empty() && !is_decorated(scope) {
         return false;
     }
     let Some(rest) = last.strip_prefix("operator") else {
         return false;
     };
-    if OPERATORS.contains(&rest.strip_prefix(' ').unwrap_or(rest)) {
+    let spelled = rest.strip_prefix(' ').unwrap_or(rest);
+    if OPERATORS.contains(&spelled) {
+        return true;
+    }
+    // Of a template: `operator()<int>`.
+    if let Some(at) = spelled.find('<')
+        && OPERATORS.contains(&&spelled[..at])
+        && is_decorated(&spelled[at..])
+    {
         return true;
     }
     let Some(ty) = rest.strip_prefix(' ') else {
@@ -88,20 +178,48 @@ fn kept(c: char) -> bool {
     c.is_ascii_alphanumeric() || "_$@.:".contains(c)
 }
 
+/// A name the debug-file reader cut (`…` and the hash of the whole name at
+/// its end, [`crate::types::model::debug_name`]) inside template arguments:
+/// what stands before them, `<...>` and `@` with the hash. None for another
+/// name, or where what stands before is no plain name.
+fn cut_name(name: &str) -> Option<String> {
+    let (start, hash) = name.rsplit_once('…')?;
+    if hash.len() != 16 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut open = Vec::new();
+    for (at, byte) in start.bytes().enumerate() {
+        match byte {
+            b'<' => open.push(at),
+            b'>' => {
+                open.pop()?;
+            }
+            _ => {}
+        }
+    }
+    let shown = &start[..*open.first()?];
+    is_decorated(shown).then(|| format!("{shown}<...>@{hash}"))
+}
+
 /// The text of `name` to print as code: the name itself when
-/// [`is_plain`] or a C++ operator function's name ([`is_operator`]),
+/// [`is_plain`], a C++ name as a compiler's symbols spell it
+/// ([`is_decorated`]) or an operator function's name ([`is_operator`]),
 /// else the name with every character other than ASCII letters, digits
 /// and `_ $ @ . :` written as `\u{HEX}` (a leading digit too). The result
 /// is never empty, holds printable ASCII only, and has no space, quote,
 /// comment mark or operator outside a template list, except the operator
 /// (and the spaces) of an operator function's name, which C++ reads as
-/// that one name.
+/// that one name, and what stands between the quotes of a scope the
+/// compiler named.
 pub fn display(name: &str) -> Cow<'_, str> {
-    if is_plain(name) || is_operator(name) {
+    if is_plain(name) || is_decorated(name) || is_operator(name) {
         return Cow::Borrowed(name);
     }
     if name.is_empty() {
         return Cow::Borrowed("\\u{}");
+    }
+    if let Some(shown) = cut_name(name) {
+        return Cow::Owned(shown);
     }
     let mut out = String::with_capacity(name.len() + 8);
     for (at, c) in name.chars().enumerate() {
@@ -219,6 +337,28 @@ mod tests {
         ] {
             assert!(is_operator(name), "{name}");
             assert_eq!(display(name), name, "{name}");
+        }
+        // Names the compiler makes, and the arguments of templates.
+        for name in [
+            "`anonymous namespace'::Slot::reset",
+            "ns::`anonymous-namespace'::count",
+            "`dynamic initializer for 'g_pool''",
+            "`fill<Node>'::`2'::`dynamic atexit destructor for 'names''",
+            "Pool::`scalar deleting destructor'",
+            "sort<int (*)(int,int),char [4]>",
+            "Grid<(Kind)3,-1>::cell",
+            "Map<`anonymous namespace'::Key>::find",
+            "Pool::operator()<int>",
+            "`anonymous namespace'::operator==",
+        ] {
+            assert_eq!(display(name), name, "{name}");
+        }
+        // A quote or bracket that stands for something else is escaped.
+        for name in [
+            "`a", "a'", "`a'b", "x`a'", "`a = b'", "`a'; //'", "`a;b'", "`'", "f(1)", "f<(a>)",
+            "f<a[>]", "f<a-1>", "f<a;b>", "`a  b'", "`f(x)'", "f<\"a\">",
+        ] {
+            assert!(!display(name).contains(['`', '\'', '(', '[']), "{name}");
         }
         // Anything else around `operator` is escaped as before.
         for (name, shown) in [
