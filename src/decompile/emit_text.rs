@@ -1574,7 +1574,15 @@ impl Printer<'_> {
         self.function.value(id).bits
     }
 
+    /// The number a constant is, for text computed from it: an address of an
+    /// image the loader moves is none (`constant_address`).
     fn constant(&self, id: ValueId) -> Option<u128> {
+        (!super::address_constants::moves(self.function, id)).then_some(())?;
+        self.constant_address(id)
+    }
+
+    /// A constant, or the address one is in the image as linked.
+    fn constant_address(&self, id: ValueId) -> Option<u128> {
         match self.function.value(id).op {
             Op::Const(constant) => Some(constant & mask(self.bits(id))),
             _ => None,
@@ -1968,7 +1976,7 @@ impl Printer<'_> {
             self.cite(line, addr);
             let value = self.function.value(load);
             self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
-            if let Some(address) = self.constant(addr) {
+            if let Some(address) = self.constant_address(addr) {
                 line.text.push_str(&format!(" /* {address:#x} */"));
             }
             return;
@@ -3506,7 +3514,7 @@ impl Printer<'_> {
             self.cite(line, address);
             let text = vector::vector_constant(constant, domain);
             self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
-            if let Some(address) = self.constant(address) {
+            if let Some(address) = self.constant_address(address) {
                 let _ = write!(line.text, " /* {address:#x} */");
             }
             return;
@@ -6639,7 +6647,11 @@ impl Printer<'_> {
             return self.tree.var(a).is_some() && self.tree.var(a) == self.tree.var(b);
         }
         match (&x.op, &y.op) {
-            (Op::Const(p), Op::Const(q)) => p.get() & mask(x.bits) == q.get() & mask(y.bits),
+            (Op::Const(p), Op::Const(q)) => {
+                p.get() & mask(x.bits) == q.get() & mask(y.bits)
+                    && super::address_constants::moves(self.function, a)
+                        == super::address_constants::moves(self.function, b)
+            }
             (Op::LiveIn(p), Op::LiveIn(q)) => p == q,
             _ => false,
         }

@@ -134,3 +134,47 @@ fn a_read_the_code_uses_gets_no_statement() {
         }
     }
 }
+
+/// Where the loader moves the image, a number made from an address of it is
+/// known only if it is the address and a distance, a place in a page or the
+/// distance of two of them. Every other computation stays one on the symbol.
+#[test]
+fn a_computation_on_a_moved_address_is_no_number() {
+    let store = fixtures::Scratch::new("moved_addresses");
+    for (image, bytes, words) in [
+        ("moved.so", "(uint64_t)&bytes", "(uint64_t)&words"),
+        (
+            "moved.dll",
+            "(uint64_t)&g_180003010",
+            "(uint64_t)&g_180027010",
+        ),
+    ] {
+        for (function, symbol, rest) in [
+            ("aligned", "(uint64_t)&", " & 0xffffffffffff0000"),
+            ("tagged_high", bytes, " | 0x8000000000000000"),
+            ("high_half", bytes, " >> 0x20"),
+            ("page_number", bytes, " >> 0xc"),
+            ("shifted", bytes, " << 4"),
+            ("inverted", bytes, " ^ 0xffffffffffffffff"),
+            ("hashed", words, " * 3"),
+            ("above", bytes, "0x100000000"),
+        ] {
+            let text = text(&store.0, &format!("moved_addresses/{image}"), function);
+            assert!(
+                text.contains(symbol) && text.contains(rest),
+                "{image} {function}:\n{text}"
+            );
+        }
+        let show = |function| text(&store.0, &format!("moved_addresses/{image}"), function);
+        assert!(show("distance").contains("return 0x800;"));
+        // A constant distance from the symbol, which its page keeps.
+        for (function, elf, pe) in [
+            ("aligned_in_page", "&bytes + 0x30)", "&g_180003040;"),
+            ("tagged_low", "&bytes + 0x1)", "&g_180003011;"),
+        ] {
+            let text = show(function);
+            let shown = if image == "moved.so" { elf } else { pe };
+            assert!(text.contains(shown), "{image} {function}:\n{text}");
+        }
+    }
+}

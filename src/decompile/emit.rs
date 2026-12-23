@@ -6559,7 +6559,12 @@ impl Builder<'_> {
         let (x, y) = (self.function.value(a), self.function.value(b));
         match (&x.op, &y.op) {
             (Op::Const(p), Op::Const(q)) => {
-                x.bits == y.bits && kind(a) == Kind::Leaf && kind(b) == Kind::Leaf && p == q
+                x.bits == y.bits
+                    && kind(a) == Kind::Leaf
+                    && kind(b) == Kind::Leaf
+                    && p == q
+                    && super::address_constants::moves(self.function, a)
+                        == super::address_constants::moves(self.function, b)
             }
             _ => false,
         }

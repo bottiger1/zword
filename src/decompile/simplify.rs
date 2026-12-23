@@ -457,7 +457,18 @@ impl<'a> Cx<'a> {
     }
 
     /// The value of an integer constant, within its width.
+    /// The constant a value is, for a rule to compute with. An address of an
+    /// image the loader moves is none: what is computed from it depends on
+    /// where the image is (`known`).
     pub fn constant(&mut self, id: ValueId) -> Option<u128> {
+        let id = self.find(id);
+        (self.address(id) == 0).then_some(())?;
+        self.known(id)
+    }
+
+    /// The constant a value is in the image as linked, an address of it too
+    /// (`address_lanes`).
+    pub fn known(&mut self, id: ValueId) -> Option<u128> {
         let id = self.find(id);
         let value = &self.function.values[id as usize];
         match value.op {
@@ -507,7 +518,7 @@ impl<'a> Cx<'a> {
         if a == b {
             return true;
         }
-        match (self.constant(a), self.constant(b)) {
+        match (self.known(a), self.known(b)) {
             (Some(left), Some(right)) => {
                 left == right
                     && self.function.values[a as usize].bits
@@ -521,11 +532,17 @@ impl<'a> Cx<'a> {
     /// The lanes of a constant that move with the image, which no number
     /// equal to it does.
     fn address(&self, id: ValueId) -> u8 {
-        if self.function.address_model == AddressModel::Relocated {
+        if self.function.address_model.moves() {
             self.function.values[id as usize].address
         } else {
             0
         }
+    }
+
+    /// The lanes of a constant folded from ones that hold an address, `None`
+    /// where the image as loaded holds another (`foldable`).
+    pub fn foldable(&self, lanes: Option<u8>) -> Option<u8> {
+        super::address_constants::foldable(self.function.address_model, lanes)
     }
 
     /// The lanes of a constant proven to be addresses (`Value::address`).
@@ -804,7 +821,7 @@ impl<'a> Cx<'a> {
 
     fn canonical(&mut self, id: ValueId) -> Operand {
         let id = self.find(id);
-        match self.constant(id) {
+        match self.known(id) {
             Some(constant) => {
                 let bits = self.function.values[id as usize].bits;
                 let address = self.address(id);

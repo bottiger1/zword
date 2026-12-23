@@ -48,7 +48,7 @@ use crate::{
 };
 
 use super::abi::{AbiId, AssignStatus, Place};
-use super::address_constants::AddressModel;
+use super::address_constants::{AddressModel, ELF_HEADER, Header};
 use super::calls::{self, Callee, CalleeSource, ObjcArcRegister, Prototype};
 use super::darwin_stack_check;
 use super::protos::{self, Family};
@@ -3164,7 +3164,29 @@ fn address_model(image: &Image, tables: bool, writes: Option<&LoaderWrites>) -> 
     match writes.map(|writes| (writes.relocations.model, writes.relocations.movable)) {
         Some(("elf_fixed_address" | "elf_static", _)) => AddressModel::Fixed { elf: true },
         Some(("pe_fixed_address", false)) => AddressModel::Fixed { elf: false },
-        _ => AddressModel::Relocated,
+        _ => AddressModel::Relocated {
+            header: if image.info.format == "elf" {
+                let headers = |segment: &&crate::image::Segment| {
+                    segment.file_offset == 0 && segment.file_size > 0
+                };
+                image
+                    .info
+                    .segments
+                    .iter()
+                    .find(headers)
+                    .map(|segment| Header {
+                        name: ELF_HEADER,
+                        address: segment.address,
+                    })
+            } else {
+                writes
+                    .and_then(|writes| writes.relocations.image_base)
+                    .map(|address| Header {
+                        name: "__ImageBase",
+                        address,
+                    })
+            },
+        },
     }
 }
 

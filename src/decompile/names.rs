@@ -263,10 +263,13 @@ pub(crate) fn resolve(
     let places = std::cell::RefCell::new(HashMap::new());
     let hook = |id: ValueId, address: u64, bits: u16, uses: Uses, reserved: &HashSet<String>| {
         let proven = function.value(id).address & 1 == 1 || computed(function, ir, id, address);
-        if uses.other || uses.offset || !proven {
+        // No reader may take the number of an address the loader moves.
+        let moves = super::address_constants::moves(function, id);
+        if uses.other || uses.offset && !moves || !proven {
             return None;
         }
-        if uses.address {
+        let read_elsewhere = uses.argument || uses.value || uses.compare || uses.offset;
+        if uses.address && !(moves && read_elsewhere) {
             if !uses.argument
                 && !uses.value
                 && !uses.compare
@@ -301,6 +304,7 @@ pub(crate) fn resolve(
             passed_as_string(function, callees, table, callee_types, id)
         });
     constants.set_places(places.take());
+    constants.from_header(function);
     constants
 }
 
@@ -368,7 +372,7 @@ fn shown(
     uses: Uses,
     reserved: &HashSet<String>,
 ) -> Option<Shown> {
-    let as_value = uses.value || uses.compare;
+    let as_value = uses.value || uses.compare || uses.offset;
     let cast = |text: String| {
         if as_value {
             format!("(uint{bits}_t){text}")
@@ -389,7 +393,8 @@ fn shown(
     }
     match callees.address_name(address)? {
         AddressName::ImportThunk(name) => {
-            if !super::literals::identifier(&name)
+            if super::address_constants::stub_is_another(function, id)
+                || !super::literals::identifier(&name)
                 || super::literals::generated_name(&name)
                 || reserved.contains(&name)
             {

@@ -1065,7 +1065,23 @@ impl Printer<'_> {
             self.token(line, &name, TokenKind::Intrinsic, value.origin, value.basis);
             line.text.push_str("()");
         } else {
-            let text = vector_constant(constant.get(), want);
+            // Addresses of an image the loader moves: by name.
+            let text = if crate::decompile::address_constants::moves(self.function, id) {
+                let halves = self
+                    .calls
+                    .constants
+                    .get(id)
+                    .and_then(|shown| shown.text.strip_prefix("__u128"));
+                let Some(halves) = halves else {
+                    return false;
+                };
+                match want {
+                    Domain::Si => format!("_mm_set_epi64x{halves}"),
+                    _ => format!("_mm_castsi128_{}(_mm_set_epi64x{halves})", want.suffix()),
+                }
+            } else {
+                vector_constant(constant.get(), want)
+            };
             self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
         }
         true
