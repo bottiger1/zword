@@ -2372,7 +2372,33 @@ fn an_exported_row_has_the_status_decompile_gives_the_function() {
     // inlined `note` into `kept`. `done` keeps nothing.
     // Its address, and whether its text with the types is partial.
     type Function = (u64, bool);
-    let images: [(&str, &str, &[Function]); 2] = [
+    let images: [(&str, &str, &[Function]); 4] = [
+        // -g1: every function is `void name(void)`. `kept` says that its
+        // return type is unknown.
+        (
+            "lines.so",
+            "",
+            &[
+                (0x1010, false),
+                (0x1030, true),
+                (0x1050, true),
+                (0x1070, false),
+                (0x1090, true),
+            ],
+        ),
+        // `after_note` and `after_pair` call functions with old-style
+        // definitions, `void (void)` in the PDB, `after_typed` one with a
+        // prototype. All keep `p`; `done` keeps nothing.
+        (
+            "old.dll",
+            "old.pdb",
+            &[
+                (0x1_8000_1050, true),
+                (0x1_8000_1070, true),
+                (0x1_8000_1090, true),
+                (0x1_8000_10b0, false),
+            ],
+        ),
         (
             "kept.so",
             "",

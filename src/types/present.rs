@@ -5334,10 +5334,7 @@ impl Context<'_> {
                 continue;
             };
             let float = self.float_result(&signature).is_some();
-            if signature.ret.is_some() && !float
-                || self.is_library_copy(address, &signature)
-                || self.is_untyped_assembly(address, &signature)
-            {
+            if signature.ret.is_some() && !float || self.is_library_copy(address, &signature) {
                 continue;
             }
             let Some(code) = operand::code(&line.text) else {
@@ -5384,18 +5381,6 @@ impl Context<'_> {
                 .map(str::to_owned)
                 .or_else(|| self.function_name(address))
                 .is_some_and(|name| ["memcpy", "memmove", "memset"].contains(&name.as_str()))
-    }
-
-    /// Whether `address` is a routine that a PDB says no more of than
-    /// `void name(void)` while its code reads parameters: that is how a PDB
-    /// writes a routine in assembly. No compiler knows which registers it
-    /// leaves alone, so what a caller finds in RAX after it is its result.
-    fn is_untyped_assembly(&self, address: u64, signature: &Signature) -> bool {
-        signature.ret.is_none()
-            && signature.params.is_empty()
-            && self
-                .callee_reads(address, 0..0, false)
-                .is_some_and(|reads| reads.count > 0)
     }
 
     /// Whether `at..end` of the line is a call of a function, whose own
@@ -13886,11 +13871,12 @@ mod tests {
         }
     }
 
-    /// A PDB writes a routine in assembly as `void name(void)`. One whose code
-    /// reads parameters is no function without them: what it leaves in RAX
-    /// is its result. One that reads none may be what it says.
+    /// A PDB writes a routine in assembly as `void name(void)`, and also a C
+    /// function with an old-style definition (`static void note(n) int n; {
+    /// ... }`), whose callers know what it leaves alone. That its code reads
+    /// parameters does not tell them apart.
     #[test]
-    fn an_assembly_routine_that_reads_parameters_may_give_a_value() {
+    fn parameters_read_under_an_empty_prototype_show_no_result() {
         let texts = [
             "uint64_t sub_1000(uint64_t rdi) {",
             "    uint64_t v1 = sub_2700(rdi, 3) /* arguments inferred */;",
@@ -13901,11 +13887,11 @@ mod tests {
             .iter()
             .map(|text| crate::types::flow::tests::stored(text, None))
             .collect();
-        for (prototype, read, expected) in [
-            ("void compare(void)", Some(2), None),
-            ("void compare(void)", Some(0), Some(VOID_RESULT)),
-            ("void compare(void)", None, Some(VOID_RESULT)),
-            ("void compare(int a)", Some(2), Some(VOID_RESULT)),
+        for (prototype, read) in [
+            ("void compare(void)", Some(2)),
+            ("void compare(void)", Some(0)),
+            ("void compare(void)", None),
+            ("void compare(int a)", Some(2)),
         ] {
             let functions: Vec<_> = read
                 .map(|count| (0x2700, count, true))
@@ -13917,7 +13903,7 @@ mod tests {
                 &lines,
                 Some(&code),
             );
-            assert_eq!(applied.unproven, expected, "{prototype} {read:?}");
+            assert_eq!(applied.unproven, Some(VOID_RESULT), "{prototype} {read:?}");
         }
     }
 
