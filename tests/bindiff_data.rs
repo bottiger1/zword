@@ -36,6 +36,9 @@ const EDITS: [&str; 23] = [
     "coldi", "vslot",
 ];
 
+/// What a pair rests on that refers to an object of a known size.
+const OBJECT_ASSUMPTION: &str = "an address at an object's start is that object's, and objects are read within their symbol size";
+
 /// The functions an edit changes.
 fn changed_by(edit: &str) -> Vec<String> {
     match edit {
@@ -625,13 +628,22 @@ fn text_before_a_virtual_table_only_data_takes_is_text() {
     // tv_name's text is followed by zeros and then the virtual table of a
     // class whose one object the compiler initializes as a constant, so
     // only that object takes the table's address. Data before them grows.
-    let identical = rows_by_name(
+    // It is the same text up to its end, which the table proves. Nothing
+    // proves that an object starts with it, and what lies before it differs.
+    let same_code = zword(
         &store,
-        &fixture("text_vt_base.dll"),
-        &fixture("text_vt_shift.dll"),
-        "identical",
+        &[
+            "diff",
+            &fixture("text_vt_base.dll"),
+            &fixture("text_vt_shift.dll"),
+            "--view",
+            "same_code",
+            "--name-contains",
+            "tv_name",
+        ],
     );
-    assert!(identical.contains_key("tv_name"), "{identical:?}");
+    let row = &same_code["rows"][0];
+    assert_eq!(row["unproven"], json!(["text_end"]), "{same_code}");
 }
 
 #[test]
@@ -2268,7 +2280,7 @@ fn a_symbol_s_size_bounds_no_object_of_a_linker_set_and_is_a_stated_assumption()
                     let weight = row(table).unwrap_or_else(|| panic!("{answer}"));
                     assert_eq!(
                         weight["assumes"],
-                        serde_json::json!(["objects are read within their symbol size"]),
+                        serde_json::json!([OBJECT_ASSUMPTION]),
                         "{set} {compiler}: {weight}"
                     );
                 }
@@ -2284,10 +2296,7 @@ fn a_symbol_s_size_bounds_no_object_of_a_linker_set_and_is_a_stated_assumption()
                         .count()
                 };
                 let summary = zword(&store, &["diff", &one, &two, "--view", "summary"]);
-                for assumption in [
-                    "objects are read within their symbol size",
-                    "text is read up to its terminator",
-                ] {
+                for assumption in [OBJECT_ASSUMPTION, "text is read up to its terminator"] {
                     let expected = resting(assumption);
                     assert_eq!(
                         summary["assumed_counts"][assumption]["identical"]
@@ -2303,8 +2312,7 @@ fn a_symbol_s_size_bounds_no_object_of_a_linker_set_and_is_a_stated_assumption()
                 }
                 if suffix == "_n" {
                     assert!(
-                        summary["assumed_counts"]["objects are read within their symbol size"]
-                            ["identical"]
+                        summary["assumed_counts"][OBJECT_ASSUMPTION]["identical"]
                             .as_u64()
                             .is_some_and(|count| count >= 1),
                         "{set} {compiler}: {summary}"
@@ -2346,10 +2354,7 @@ fn the_assumption_counts_tally_rows_and_leave_out_parts_folded_into_them() {
             let rows = answer["rows"]
                 .as_array()
                 .unwrap_or_else(|| panic!("{answer}"));
-            for assumption in [
-                "objects are read within their symbol size",
-                "text is read up to its terminator",
-            ] {
+            for assumption in [OBJECT_ASSUMPTION, "text is read up to its terminator"] {
                 let resting = rows
                     .iter()
                     .filter(|row| {
@@ -4311,7 +4316,7 @@ fn a_residue_leaves_out_only_the_changes_made_the_same_way() {
     assert_eq!(reply["filters"]["except_same_change"], true, "{reply}");
     assert_eq!(
         reply["filters"]["assumes"],
-        serde_json::json!(["objects are read within their symbol size"]),
+        serde_json::json!([OBJECT_ASSUMPTION]),
         "{reply}"
     );
 }
@@ -5608,10 +5613,7 @@ fn a_part_one_build_folds_passes_its_stated_assumption_to_its_owner() {
         .unwrap_or_else(|| panic!("{answer}"));
     assert_eq!(
         owner["assumes"],
-        serde_json::json!([
-            "objects are read within their symbol size",
-            "text is read up to its terminator"
-        ]),
+        serde_json::json!([OBJECT_ASSUMPTION, "text is read up to its terminator"]),
         "{owner}"
     );
 }
@@ -7130,7 +7132,11 @@ fn the_pair_view_shows_a_runtime_binding_as_one_and_as_no_other_difference() {
             }
             assert!(code["bindings"]["total"].as_u64() > Some(0), "{code}");
             let lines = changed_lines(&view);
-            assert!(lines.is_empty(), "{old} {new} {function}: {lines:?}");
+            // What a function of the image takes and returns is read from its
+            // code, for one of another library it is not. No line says that a
+            // place differs.
+            let known = |line: &String| !line.contains("differs");
+            assert!(lines.iter().all(known), "{old} {new} {function}: {lines:?}");
             // The binding is a difference all the same.
             assert_eq!(view["pseudocode_diff"]["equal"], false, "{view}");
         }
@@ -7171,9 +7177,13 @@ fn a_call_bound_by_name_and_one_bound_directly_are_a_kind_of_their_own() {
             "{answer}"
         );
         assert_eq!(answer["counts"]["symbol_binding"], 4, "{answer}");
-        // Read-only data and numbers the two links leave alone.
-        for function in ["_Z5readsP4Pair", "_Z5stopsv", "_Z12stops_editedv"] {
-            assert!(!changed.contains_key(function), "{function}: {changed:?}");
+        // Read-only data the two links leave alone.
+        assert!(!changed.contains_key("_Z5readsP4Pair"), "{changed:?}");
+        // The code names an address inside the library, and what the two
+        // builds have there differs: a row, though no source writes to it.
+        for function in ["_Z5stopsv", "_Z12stops_editedv"] {
+            let kinds = changed.get(function).map(|row| row.0.as_str());
+            assert_eq!(kinds, Some("constants"), "{function}: {changed:?}");
         }
     }
     for (old, new) in [("name", "direct_edit"), ("direct_edit", "name")] {
@@ -7190,9 +7200,8 @@ fn a_call_bound_by_name_and_one_bound_directly_are_a_kind_of_their_own() {
             let kinds = &changed[function].0;
             assert!(!kinds.contains("symbol_binding"), "{function}: {kinds}");
         }
-        assert!(!changed.contains_key("_Z5stopsv"), "{changed:?}");
         // Those come first.
-        let answer = builds.answer(old, new, &["--view", "changed", "--limit", "256"]);
+        let answer = builds.answer(old, new, &["--view", "changed"]);
         let rows = answer["rows"].as_array().unwrap();
         let of_kind = |row: &Value| row["symbol_binding"].is_array();
         let first = rows.iter().position(of_kind).unwrap();
@@ -7569,9 +7578,11 @@ fn pointer_rows(builds: &RuntimeBuilds, edit: &str, suffix: &str) -> HashMap<Str
     found
 }
 
-/// A pointer of the source to a virtual table, into a table, and to text
-/// names its object, wherever it lies. What the object holds is compared to
-/// its end, on either side of the pointer.
+/// A pointer of the source to text between the same neighbours names its
+/// object, wherever it lies. What the object holds is compared to its end, on
+/// either side of the pointer. One into a table, also a virtual one in an
+/// object made in place, does not: see
+/// `an_address_that_may_be_of_another_object_proves_nothing`.
 #[test]
 fn a_pointer_the_source_stores_compares_the_object_it_leads_into() {
     let builds = RuntimeBuilds::new("bindiff-data-pointers");
@@ -7581,27 +7592,41 @@ fn a_pointer_the_source_stores_compares_the_object_it_leads_into() {
         // table names the same functions.
         ("moved", &[][..]),
         ("body", &["_ZN6Square4areaEv"]),
-        ("grown_class", &["make_square"]),
-        ("entry", &["set_step"]),
-        ("grown_table", &["set_step"]),
+        ("grown_class", &[]),
+        ("entry", &[]),
+        ("grown_table", &[]),
         ("text", &["set_text"]),
     ] {
         let rows = pointer_rows(&builds, edit, ".so");
-        for function in [
-            "make_square",
-            "set_step",
-            "set_text",
-            "set_pair",
-            "_ZN6Square4areaEv",
-        ] {
+        for function in ["set_text", "_ZN6Square4areaEv"] {
             let row = &rows[function];
-            // The text after another's is the same as what follows that.
             let class = match differ.contains(&function) {
                 true => "changed",
                 false => "identical",
             };
             assert_eq!(row["class"], class, "{edit} {function}: {row}");
             assert!(row["writable_data"].is_null(), "{row}");
+        }
+        // Of a text next to one that changed nothing says that it is no part
+        // of the same object.
+        let row = &rows["set_pair"];
+        if edit == "text" {
+            assert_eq!(row["class"], "same_code", "{edit}: {row}");
+            assert_eq!(row["unproven"], json!(["text_end"]), "{edit}: {row}");
+        } else {
+            assert_eq!(row["class"], "identical", "{edit}: {row}");
+        }
+        // The third row of a table: the address may as well be counted from
+        // the start of the object behind it.
+        for function in ["set_step", "make_square"] {
+            let row = &rows[function];
+            // A table with one function more is another in any case.
+            if (edit, function) == ("grown_class", "make_square") {
+                assert_eq!(row["class"], "changed", "{row}");
+                continue;
+            }
+            assert_eq!(row["class"], "same_code", "{edit}: {row}");
+            assert_eq!(row["unproven"], json!(["data"]), "{edit}: {row}");
         }
     }
     // The slot of an override that is gone holds another function, which has
@@ -7617,6 +7642,152 @@ fn a_pointer_the_source_stores_compares_the_object_it_leads_into() {
     for function in ["set_pair", "set_text"] {
         assert_eq!(rows[function]["class"], "same_code", "{rows:?}");
         assert_eq!(rows[function]["unproven"], serde_json::json!(["text_end"]));
+    }
+}
+
+/// The rows of a view of two builds of neighbours.cc, by the old name.
+fn neighbour_rows(
+    builds: &RuntimeBuilds,
+    old: &str,
+    new: &str,
+    view: &[&str],
+) -> HashMap<String, Value> {
+    let image = |name: &str| {
+        let path = builds.scratch.0.join(name);
+        if !path.exists() {
+            let packed = std::fs::File::open(fixture(&format!("neighbours_{name}.gz")));
+            let mut bytes = flate2::read::GzDecoder::new(packed.unwrap());
+            std::io::copy(&mut bytes, &mut std::fs::File::create(&path).unwrap()).unwrap();
+        }
+        path.to_string_lossy().into_owned()
+    };
+    let (old, new) = (image(old), image(new));
+    let mut args = vec!["diff", &old, &new, "--limit", "256", "--view"];
+    args.extend_from_slice(view);
+    let answer = zword(&builds.scratch.0.join("store"), &args);
+    let rows = answer["rows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{answer}"));
+    rows.iter()
+        .filter_map(|row| Some((row["old"]["name"].as_str()?.to_owned(), row.clone())))
+        .collect()
+}
+
+/// `names - 8` is the address of a class's virtual table where that lies
+/// before `names`: a number the source may store, which leads to another
+/// object. Only a constructor or destructor that stores it where its own
+/// object has the pointer to a table says that it is one.
+#[test]
+fn the_address_of_a_virtual_table_is_proven_by_where_a_constructor_stores_it() {
+    let builds = RuntimeBuilds::of("bindiff-data-neighbours-tables", "neighbours_");
+    let any = [
+        "set",
+        // The constructors of a class without virtual functions, and of one
+        // that keeps the number behind its own pointer.
+        "_ZN5PlainC1Ev",
+        "_ZN6KeeperC1Ev",
+        // The first bytes of an object it does not know the class of.
+        "copy_table",
+    ];
+    let proven = [
+        "_ZN4LeftD1Ev",
+        "_ZN5RightD0Ev",
+        // Two tables, the second counted from the first.
+        "_ZN4BothC1Ev",
+        "_ZN4BothD1Ev",
+        "_ZThn16_N4BothD1Ev",
+        "_ZThn16_N4BothD0Ev",
+    ];
+    let rows = |old, new, view: &[&str]| neighbour_rows(&builds, old, new, view);
+    let identical = rows("8.so", "8_edit.so", &["identical"]);
+    let same = rows("8.so", "8_edit.so", &["same_code"]);
+    for name in any {
+        assert_eq!(same[name]["unproven"], json!(["data"]), "{name}");
+    }
+    for name in proven {
+        assert!(identical.contains_key(name), "{name}: {:?}", same.get(name));
+    }
+    // The same where the names of the runtime are bound in another way.
+    let changed = rows("8_import.so", "8_own_edit.so", &["changed"]);
+    let same = rows("8_import.so", "8_own_edit.so", &["same_code"]);
+    let left = ["changed", "--except-runtime-binding"];
+    let left = rows("8_import.so", "8_own_edit.so", &left);
+    for name in any {
+        let row = left.get(name).or(same.get(name)).expect(name);
+        assert_eq!(row["unproven"], json!(["data"]), "{row}");
+    }
+    for name in proven {
+        let kinds = &changed[name]["changes"];
+        assert_eq!(*kinds, json!(["runtime_binding"]), "{name}");
+        assert!(!left.contains_key(name), "{name}");
+    }
+}
+
+/// Where an object has the pointer to its virtual table, a program may write
+/// what it likes while there is no object: in the `operator delete` a deleting
+/// destructor ends with, and before a constructor of a base runs. The number
+/// is the address of a table of another class (9), of the class (10, and with
+/// the destructor's code in it, 11) or of the base (12), or
+/// of the class before another of its constructors makes the object (13), or where the class has a
+/// virtual base (14).
+#[test]
+fn what_a_program_writes_where_an_object_was_or_will_be_is_no_virtual_table() {
+    let builds = RuntimeBuilds::of("bindiff-data-neighbours-storage", "neighbours_");
+    for (case, function) in [
+        (9, "_ZN6MarkedD0Ev"),
+        (10, "_ZN6MarkedD0Ev"),
+        (11, "_ZN6MarkedD0Ev"),
+        (12, "_ZN6MarkedC1Ev"),
+        (13, "_ZN6MarkedC1Ev"),
+        (14, "_ZN6MarkedC2Ev"),
+    ] {
+        let (old, new) = (format!("{case}.so"), format!("{case}_edit.so"));
+        let rows = |view| neighbour_rows(&builds, &old, &new, &[view]);
+        let same = rows("same_code");
+        let row = same
+            .get(function)
+            .unwrap_or_else(|| panic!("{case}: {same:?}"));
+        assert_eq!(row["unproven"], json!(["data"]), "{case}: {row}");
+        // The destructor writes nothing but the table.
+        if case < 12 {
+            assert!(rows("identical").contains_key("_ZN6MarkedD1Ev"), "{case}");
+        }
+    }
+}
+
+/// An address strictly inside an object, or a text whose start nothing shows,
+/// says not what the code reads through it: what differs may lie before it, or
+/// in the object the source counts from. No such pair is identical, and no
+/// filter takes it for a binding alone.
+#[test]
+fn an_address_that_may_be_of_another_object_proves_nothing() {
+    let builds = RuntimeBuilds::of("bindiff-data-neighbours", "neighbours_");
+    for (old, new) in [
+        ("1.so", "1_edit.so"),
+        ("2.so", "2_edit.so"),
+        ("3.so", "3_edit.so"),
+        ("4.so", "4_edit.so"),
+        ("5.so", "5_edit.so"),
+        ("6.so", "6_edit.so"),
+        ("7.so", "7_edit.so"),
+        ("8.so", "8_edit.so"),
+        ("5_import.so", "5_own_edit.so"),
+        ("6_import.so", "6_own_edit.so"),
+        ("8_import.so", "8_own_edit.so"),
+        ("1.dll", "1_edit.dll"),
+        ("2.dll", "2_edit.dll"),
+        ("3.dll", "3_edit.dll"),
+    ] {
+        let row = |view: &[&str]| neighbour_rows(&builds, old, new, view).remove("set");
+        assert_eq!(row(&["identical"]), None, "{old} {new}");
+        if old.contains("import") {
+            let listed = row(&["changed", "--except-runtime-binding"]);
+            let listed = listed.unwrap_or_else(|| panic!("{old} {new}"));
+            assert_eq!(listed["unproven"], json!(["data"]), "{listed}");
+        } else {
+            let listed = row(&["same_code"]).unwrap_or_else(|| panic!("{old} {new}"));
+            assert!(listed["unproven"].is_array(), "{listed}");
+        }
     }
 }
 

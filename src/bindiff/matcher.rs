@@ -90,8 +90,9 @@ pub(crate) mod unproven {
     /// instructions between them.
     pub const EXCEPTIONS: u8 = 8;
     /// Both name the same read-only text up to its NUL, and nothing says
-    /// that the object the text is in ends there (a literal may hold a NUL
-    /// and go on). All else of the data is proven.
+    /// that the object the text is in starts there and ends there (a literal
+    /// may hold a NUL and go on, a record may hold a number before its
+    /// text). All else of the data is proven.
     pub const TEXT_END: u8 = 16;
 
     pub fn names(bits: u8) -> Vec<&'static str> {
@@ -399,7 +400,7 @@ pub(crate) struct Resolver<'a> {
     /// Per place of the features, whether a running program may write it, or
     /// what a pointer in it leads to.
     leads_to_writable: Vec<bool>,
-    /// The texts all the same in both builds up to the next object (see
+    /// The texts all the same in both builds between two bounds (see
     /// [`Self::is_closed_text`]).
     closed_texts: HashSet<u64>,
     /// Import names by slot address.
@@ -766,8 +767,8 @@ fn places_that_lead_to_writable(features: &Features) -> Vec<bool> {
 }
 
 /// By the key of each read-only text a pointer of the source leads to, what
-/// the image holds from it up to the next object (see `Place::open`): zero
-/// where two copies of the text are followed by something else, and where
+/// the image holds around it (see `Place::open`): zero
+/// where two copies of the text lie in something else, and where
 /// another copy is whole. (A copy of which that is not known is unproven
 /// itself.)
 fn texts_followed(features: &Features) -> HashMap<u64, u64> {
@@ -823,8 +824,9 @@ impl<'a> Resolver<'a> {
                 .is_some_and(|place| place.text && !place.short && !place.writable && !place.whole)
     }
 
-    /// Whether text whose end no object's extent shows is all the same in
-    /// both builds, wherever it ends: everything up to the next object is.
+    /// Whether text whose bounds no object's extent shows is all the same in
+    /// both builds, whatever object it is in: everything from the bound
+    /// before it to the next is.
     fn is_closed_text(&self, place: &Place) -> bool {
         place.view == FOLLOWED && place.open != 0 && self.closed_texts.contains(&place.content)
     }
@@ -2348,7 +2350,7 @@ pub(crate) const WRITABLE_STATE: &str = "same_object_same_initial_content";
 pub(crate) const QUALIFIERS: u8 = UNPROVEN | ASSUMPTIONS | CUT;
 
 /// The assumption a pair rests on when a key carries [`ASSUMED`].
-pub(crate) const SYMBOL_SIZE_ASSUMPTION: &str = "objects are read within their symbol size";
+pub(crate) const SYMBOL_SIZE_ASSUMPTION: &str = "an address at an object's start is that object's, and objects are read within their symbol size";
 
 /// The assumption a pair rests on when a key carries [`TERMINATED`].
 pub(crate) const TERMINATOR_ASSUMPTION: &str = "text is read up to its terminator";
@@ -2988,7 +2990,8 @@ impl KeyContext<'_, '_> {
             PlaceKind::ReadOnly(place) if place.text => {
                 let whole = place.whole || self.resolver.is_closed_text(place);
                 let unproven = if whole { 0 } else { UNPROVEN };
-                return PlaceHead::Key(4 | TERMINATED | unproven, place.content);
+                let start = if whole && !place.whole { ASSUMED } else { 0 };
+                return PlaceHead::Key(4 | TERMINATED | start | unproven, place.content);
             }
             PlaceKind::ReadOnly(place) => {
                 let tag = if self.resolver.features.pointers_of(place).is_empty() {
