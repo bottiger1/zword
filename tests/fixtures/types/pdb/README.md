@@ -102,3 +102,20 @@ link /nologo /DLL /DEBUG /OPT:REF /OPT:ICF /NODEFAULTLIB /ENTRY:icf_entry icf.ob
 from 0 to 11) to one address: the DLL exports 24 names at 12 addresses,
 and the PDB lists all 24 functions. The PDB's build records name the
 compiler and include directories of the build host's Wine prefix.
+
+## MSVC: `globals_O2.dll`, `globals_Od.dll` and their PDBs
+
+Built from `../globals.cpp` (`/Zi`) and `../globals_bare.cpp` (no debug
+information, so only its public symbols are in the PDB) with the same tools,
+in a directory named `/zword/fixtures/globals`, for `o` in `Od` and `O2`:
+
+```sh
+cl /nologo /c /$o /GS- globals_bare.cpp /Fobare_$o.obj
+cl /nologo /c /$o /Zi /GS- globals.cpp /Foglobals_$o.obj /Fdvc_$o.pdb
+link /nologo /DLL /DEBUG /OPT:REF /OPT:ICF /NODEFAULTLIB /ENTRY:entry globals_$o.obj bare_$o.obj /OUT:globals_$o.dll /PDB:globals_$o.pdb
+```
+
+Globals of a struct, an array of structs, a pointer, an enum, bit-fields and
+a union, one in a namespace, static locals of one name in two functions,
+`fold_one` and `fold_two` (one address at `/O2`), and an access that spans
+two members (`move_both`).
