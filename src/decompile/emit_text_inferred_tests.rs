@@ -1246,13 +1246,14 @@ fn a_constant_printed_for_a_variable_costs_no_cast_where_c_is_wide_enough() {
     let text = chosen(&[0xb8, 0xff, 0xff, 0xff, 0xff], &[&[0x31, 0xd0]]);
     assert!(text.contains("(0xffffffff ^ rcx->field_4)"), "{text}");
     // mov rdx, [rcx + 4]; add rax, rdx: a 64-bit operand makes the sum one
-    // of 64 bits.
+    // of 64 bits. The 32-bit load before it is a read nothing uses.
     let text = chosen(
         &[0xb8, 0xff, 0xff, 0xff, 0xff],
         &[&[0x48, 0x8b, 0x51, 0x04], &[0x48, 0x01, 0xd0]],
     );
     assert!(
-        text.contains("return 0xffffffff + *(uint64_t*)(rcx + 1 /* 4 bytes */);"),
+        text.contains("return v1 + *(uint64_t*)(rcx + 1 /* 4 bytes */);")
+            && text.contains(" = rcx[1];"),
         "{text}"
     );
 }

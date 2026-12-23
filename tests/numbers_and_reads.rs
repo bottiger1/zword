@@ -1,5 +1,6 @@
 //! What the text claims of a constant that equals an address of the image,
-//! on `tests/fixtures/number_or_address`.
+//! on `tests/fixtures/number_or_address`, and of a read whose value the code
+//! does not use, on `tests/fixtures/unread_loads`.
 
 #[path = "common/named_exports.rs"]
 mod exports;
@@ -77,5 +78,59 @@ fn a_fixed_image_names_an_unproven_address_in_a_comment() {
     for function in ["added", "passed", "chosen"] {
         let text = text(&store.0, "number_or_address/fixed.dll", function);
         assert!(text.contains("0x415678") && !text.contains("g_"), "{text}");
+    }
+}
+
+/// A compiler keeps a load nothing reads only for its effect: the text makes
+/// it as often as the source does, in the loop, on the arm, twice in a row.
+#[test]
+fn a_read_nothing_uses_stays_in_the_text() {
+    let store = fixtures::Scratch::new("unread_loads");
+    for image in ["dev.so", "dev.dll"] {
+        let show = |function| text(&store.0, &format!("unread_loads/{image}"), function);
+
+        // g++ unrolls the loop once and steps over an odd count.
+        let drain = show("drain");
+        let reads = if image == "dev.so" { 3 } else { 1 };
+        assert_eq!(drain.matches("->field_c;").count(), reads, "{drain}");
+        let body = &drain[drain.find("do {").unwrap()..drain.rfind("while (").unwrap()];
+        assert_eq!(body.matches("->field_c;").count(), reads, "{drain}");
+
+        let acknowledge = show("acknowledge");
+        let arm = acknowledge.find("->field_8 > 3").unwrap();
+        let read = acknowledge.find("->field_c;").unwrap();
+        let end = acknowledge.find("->field_4 = 1;").unwrap();
+        assert!(arm < read && read < end, "{acknowledge}");
+
+        let twice = show("twice");
+        let reads = twice.matches("->field_0;").count();
+        assert_eq!(reads, 2, "{twice}");
+
+        let narrow = show("narrow");
+        assert!(
+            narrow.contains("uint8_t v1 = ") && narrow.contains("uint16_t v2 = "),
+            "{narrow}"
+        );
+
+        let global = show("global");
+        assert!(global.contains("uint32_t v1 = "), "{global}");
+    }
+}
+
+/// A read whose value the code uses is made once, for that use, and one of
+/// the function's own frame has no reader but the function.
+#[test]
+fn a_read_the_code_uses_gets_no_statement() {
+    let store = fixtures::Scratch::new("read_loads");
+    for image in ["dev.so", "dev.dll"] {
+        for function in ["wait", "sum", "local"] {
+            let text = text(&store.0, &format!("unread_loads/{image}"), function);
+            let unread = text
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("uint32_t v"))
+                .filter_map(|line| line.split_once(" = "))
+                .find(|(number, _)| text.matches(&format!("v{number}")).count() == 1);
+            assert_eq!(unread, None, "{image} {function}:\n{text}");
+        }
     }
 }

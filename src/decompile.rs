@@ -131,6 +131,7 @@ mod tail_inversion;
 pub mod tailcall;
 pub mod tokens;
 pub(crate) mod try_regions;
+mod unread_loads;
 mod vector_lanes;
 mod wide_stores;
 pub mod x86_atomic;
