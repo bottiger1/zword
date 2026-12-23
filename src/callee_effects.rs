@@ -69,15 +69,28 @@ pub(crate) const SUMMARY_LIMITS: Limits = Limits {
 /// Distinct callees summarized per function, in address order.
 pub(crate) const MAX_SUMMARIZED_CALLEES: usize = 64;
 
-/// The registers a summary is computed for: the general-purpose registers
-/// the platform convention does not preserve, except the integer result
-/// register (the call's result), and on AArch64 the intra-procedure-call
-/// registers x16 and x17 (a linker veneer may change them), the platform
-/// register x18 and the link register.
+/// The registers a summary is computed for: those the platform convention
+/// does not preserve, except on AArch64 the integer result register (the
+/// call's result), the intra-procedure-call registers x16 and x17 (a linker
+/// veneer may change them), the platform register x18 and the link register.
+///
+/// On x86-64 RAX is one: a callee that leaves it alone returns nothing in
+/// it, and a compiler that knows keeps an earlier value there
+/// (`r = f(); g(); return r;`). So are the XMM registers, whole: a scalar
+/// write that leaves the upper lanes is a write. XMM0 is among them for the
+/// callers of a summarized callee's callers alone: what a call leaves in it
+/// for the analyzed function is asked of `CalleeSource::float_results`.
 fn candidates(architecture: &str, format: &str) -> &'static [&'static str] {
     match (format, architecture) {
-        ("pe", "x86_64") => &["rcx", "rdx", "r8", "r9", "r10", "r11"],
-        ("elf" | "macho", "x86_64") => &["rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"],
+        ("pe", "x86_64") => &[
+            "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4",
+            "xmm5",
+        ],
+        ("elf" | "macho", "x86_64") => &[
+            "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2",
+            "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12",
+            "xmm13", "xmm14", "xmm15",
+        ],
         ("elf" | "macho" | "pe", "aarch64") => &[
             "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
             "x14", "x15",
@@ -90,6 +103,7 @@ fn candidates(architecture: &str, format: &str) -> &'static [&'static str] {
 /// [`candidates`]: its whole-register and narrower names.
 pub(crate) fn text_names(root: &str) -> Vec<String> {
     match root {
+        "rax" => ["rax", "eax", "ax", "al", "ah"].map(str::to_owned).to_vec(),
         "rcx" => ["rcx", "ecx", "cx", "cl", "ch"].map(str::to_owned).to_vec(),
         "rdx" => ["rdx", "edx", "dx", "dl", "dh"].map(str::to_owned).to_vec(),
         "rsi" => ["rsi", "esi", "si", "sil"].map(str::to_owned).to_vec(),
@@ -756,7 +770,7 @@ pub(crate) fn warnings(prefix: &str, summaries: &BTreeMap<u64, Vec<String>>) -> 
     {
         let part = format!("0x{target:x} {}", registers.join(" "));
         if prefix.len() + part.len() > MAX_SUMMARY_WARNING_BYTES {
-            // No register list is this long (at most 15 names); skip it
+            // No register list is this long (at most 25 names); skip it
             // rather than store a warning the store refuses.
             continue;
         }
@@ -921,6 +935,72 @@ pub(crate) fn keep_across_calls(ir: &mut FunctionIr, kept: &[(u64, Vec<String>)]
         }
     }
     changed
+}
+
+/// The callees of `keeping`, functions that leave RAX alone, after a call of
+/// which an instruction of `ir` other than a return may read RAX before
+/// something writes it: the value it had before the call, whatever the
+/// function returns. A callee of `keeping` in between hands it on.
+pub(crate) fn rax_read_after(ir: &FunctionIr, keeping: &[u64]) -> std::collections::BTreeSet<u64> {
+    let rax = Variable::Register { root: "rax".into() };
+    let mut found = std::collections::BTreeSet::new();
+    if keeping.is_empty() {
+        return found;
+    }
+    let index: BTreeMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    let mut live_in = vec![false; ir.blocks.len()];
+    let mut changed = true;
+    // Each round but the last sets a flag.
+    while changed {
+        changed = false;
+        for (position, block) in ir.blocks.iter().enumerate().rev() {
+            let mut live = block
+                .successors
+                .iter()
+                .filter_map(|start| index.get(start))
+                .any(|&next| live_in[next]);
+            for instruction in block.instructions.iter().rev() {
+                let mut called = false;
+                for effect in &instruction.effects {
+                    if let Effect::AbiCall { target, .. } | Effect::Call { target } = effect {
+                        called = true;
+                        match target {
+                            ControlTarget::Direct { address } if keeping.contains(address) => {
+                                if live {
+                                    found.insert(*address);
+                                }
+                            }
+                            _ => live = false,
+                        }
+                    }
+                }
+                let (mut reads, mut writes) = (false, false);
+                for effect in &instruction.effects {
+                    if matches!(effect, Effect::Return { .. }) || called && keeps(effect) {
+                        continue;
+                    }
+                    let Some((read, written)) =
+                        crate::ssa::effect_variables(effect, ir.schema_version)
+                    else {
+                        continue;
+                    };
+                    reads |= read.contains(&rax);
+                    writes |= !called && written.contains(&rax);
+                }
+                live = live && !writes || reads;
+            }
+            if live && !live_in[position] {
+                live_in[position] = true;
+                changed = true;
+            }
+        }
+    }
+    found
 }
 
 #[cfg(test)]

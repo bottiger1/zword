@@ -4002,6 +4002,43 @@ fn keep_floats_across_calls(
     }
 }
 
+/// Leave RAX out of what the callees of `kept` hand back where nothing but
+/// a return may read it after the call and the callee is not known to leave
+/// XMM0 alone too: the callee may return a floating-point number there, and
+/// what RAX still holds is then no result of the function
+/// (`int n = count(); return scale(n);`).
+fn leave_out_unread_rax(
+    ir: &FunctionIr,
+    callees: &dyn CalleeSource,
+    kept: &mut [(u64, Vec<String>)],
+) {
+    let keeping: Vec<u64> = kept
+        .iter()
+        .filter(|(_, registers)| registers.iter().any(|root| root == "rax"))
+        .map(|&(callee, _)| callee)
+        .collect();
+    let read = crate::callee_effects::rax_read_after(ir, &keeping);
+    let convention = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .flat_map(|instruction| &instruction.effects)
+        .find_map(|effect| match effect {
+            Effect::AbiCall { convention, .. } => Some(*convention),
+            _ => None,
+        });
+    for (callee, registers) in kept {
+        if keeping.contains(callee)
+            && !read.contains(callee)
+            && !convention
+                .and_then(|convention| callees.float_results(*callee, convention))
+                .is_some_and(|results| results.kept & !results.written & 1 != 0)
+        {
+            registers.retain(|root| root != "rax");
+        }
+    }
+}
+
 /// The calls and jumps of `ir` through a constant memory slot (`call
 /// [rip+X]`, a PLT entry's `jmp [rip+X]`), by instruction address, with
 /// the slot's address. `CalleeSource::argument_reads` answers for a slot
@@ -4166,6 +4203,7 @@ pub(crate) fn native(
         calls::assume_go_register_abi(&mut ir, side.as_ref());
         if let Some(side) = side.as_mut() {
             keep_floats_across_calls(&ir, callees, &mut side.kept_across_calls);
+            leave_out_unread_rax(&ir, callees, &mut side.kept_across_calls);
             crate::callee_effects::keep_across_calls(&mut ir, &side.kept_across_calls);
             xmm0_kept = side
                 .kept_across_calls

@@ -2004,6 +2004,15 @@ pub fn stack_probe_targets(graph: &FunctionGraph) -> BTreeSet<u64> {
         .collect()
 }
 
+/// The XMM registers a direct callee may hand back or leave a value of its
+/// own in beside its result, which XMM0 is
+/// (`decompile::pipeline::keep_floats_across_calls` asks the callee about
+/// that one).
+const VECTOR_ROOTS: [&str; 15] = [
+    "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11",
+    "xmm12", "xmm13", "xmm14", "xmm15",
+];
+
 /// Record which registers outside the image convention's preserved set
 /// each direct callee hands back unchanged (see [`crate::callee_effects`]),
 /// for the registers this function's own instructions name. The summary is
@@ -2066,6 +2075,9 @@ fn annotate_callee_preserves(
             .collect();
             let named = words()
                 .filter_map(|word| {
+                    if word.starts_with("xmm") {
+                        return VECTOR_ROOTS.iter().find(|root| **root == word).copied();
+                    }
                     candidates
                         .iter()
                         .find(|(_, names)| names.iter().any(|name| name == word))
