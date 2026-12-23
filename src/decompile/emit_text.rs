@@ -2047,6 +2047,20 @@ impl Printer<'_> {
         }
     }
 
+    /// Whether [`Self::float_operand`] prints the lane of `id` as the number
+    /// read-only data holds, not as its bits.
+    fn read_only_number(&self, id: ValueId, lane: FloatLane) -> bool {
+        self.floats
+            && lane != FloatLane::Register
+            && self.tree.var(id).is_none()
+            && self
+                .read_only_lane(id, lane.bits())
+                .and_then(|load| self.function.read_only.get(&load))
+                .is_some_and(|&constant| {
+                    float::exact_float_literal(constant, lane.bits()).is_some()
+                })
+    }
+
     /// The load of `bits` a floating-point value is: `id` itself, or the
     /// load an unsigned extension of `id` widens (a scalar load clears the
     /// register's other bits).
@@ -6523,7 +6537,28 @@ impl Printer<'_> {
                             }
                             Some(lane) => {
                                 self.float_label(line, lane, name, origin, None);
+                                // The member holds the bits, of a number
+                                // read-only data gives too.
+                                let number = self.read_only_number(value, lane);
+                                if number {
+                                    let scalar = if lane == FloatLane::Float {
+                                        "__float_bits"
+                                    } else {
+                                        "__double_bits"
+                                    };
+                                    self.token(
+                                        line,
+                                        scalar,
+                                        TokenKind::Intrinsic,
+                                        origin,
+                                        Basis::Derived,
+                                    );
+                                    line.text.push('(');
+                                }
                                 self.float_operand(line, value, lane, TOP);
+                                if number {
+                                    line.text.push(')');
+                                }
                             }
                             None => self.operand(line, value, TOP),
                         }
