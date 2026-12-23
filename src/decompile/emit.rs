@@ -8020,9 +8020,8 @@ fn build_inner(
     if shortens.1
         && unshared.contains(&true)
         && let Some(copying) = again(&[])
-        && shortened
-            .as_ref()
-            .is_none_or(|tree| ranked(function, calls, &copying) < ranked(function, calls, tree))
+        && ranked(function, calls, &copying)
+            < ranked(function, calls, shortened.as_ref().unwrap_or(&plain))
     {
         shortened = Some(copying);
     }
