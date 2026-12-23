@@ -389,6 +389,21 @@ impl Data {
                 .is_ok()
     }
 
+    /// The first place in `range` where a name or a data symbol starts.
+    pub fn first_start(&self, range: Range<u64>) -> Option<u64> {
+        let name = self.names.range(range.start..).next().map(|name| name.0);
+        let object = self.objects[self
+            .objects
+            .partition_point(|object| object.0 < range.start)..]
+            .first()
+            .map(|object| &object.0);
+        name.into_iter()
+            .chain(object)
+            .min()
+            .copied()
+            .filter(|start| *start < range.end)
+    }
+
     /// The slots of the global offset table that hold an address in `range`.
     fn slots_to(&self, range: &Range<u64>) -> Vec<u64> {
         self.defined

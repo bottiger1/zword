@@ -390,7 +390,7 @@ impl Reader {
             .region_end(address)
             .unwrap_or(address)
             .min(address.saturating_add(most));
-        let named = (address + 1..end).find(|at| self.data.starts(*at));
+        let named = self.data.first_start(address + 1..end);
         let referred = self
             .refs
             .references_to(address + 1, end, 0, 64)
