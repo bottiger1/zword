@@ -49,7 +49,7 @@ use crate::ssa::Variable;
 
 use super::argument_losses;
 use super::calls::{
-    MAX_STACK_ARGUMENTS, PartKind, PartOwner, argument_registers, incoming_stack_base,
+    Held, MAX_STACK_ARGUMENTS, PartKind, PartOwner, argument_registers, incoming_stack_base,
     stack_argument_slot_bytes, stack_pointer,
 };
 use super::hir::{ArgLoc, Function, Op, RetLoc, Target, Terminator, ValueId};
@@ -162,12 +162,79 @@ pub struct BodyReads {
     /// reads above its low 32 bits other than in moving it to such a place
     /// again (`read_pairs`).
     pub pairs: u8,
+    /// The calls of functions by address that hand on what this one
+    /// received: how much of that their lists show depends on the callee.
+    pub listings: Arc<Vec<Listing>>,
+    /// The integer argument registers the prologue of a variadic function
+    /// saves for `va_arg` (System V: with AL read at entry; Microsoft x64:
+    /// `variadic_registers`): the variable arguments of a call may lie in
+    /// any of them, up to the last.
+    pub variadic_saves: u32,
+    /// The graph holds all the code the function's text shows
+    /// ([`leaves_no_code_out`]).
+    pub every_path: bool,
+    /// The function has no hidden result pointer ([`no_result_pointer`]).
+    pub no_result_pointer: bool,
     /// System V and Microsoft x64: what may read the registers, an upper
     /// bound beside the lower one above; `None` when the body does not
     /// give one.
     pub uses: Option<RegisterUses>,
     /// System V and Microsoft x64: the registers the code found writes.
     pub writes: Option<Arc<Writes>>,
+}
+
+/// What a call's argument list may name of the registers the function
+/// received ([`BodyReads::listings`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing {
+    /// `None` for a call through a pointer.
+    pub callee: Option<u64>,
+    /// The registers received that each position holds, as a mask.
+    held: [u8; 8],
+    /// The positions the function set for the call, and those whose value it
+    /// needed for something else too.
+    set: u8,
+    spare: u8,
+    /// The first position a call before leaves unknown, which ends the
+    /// list, with the functions called there by address; none where
+    /// something else may leave it unknown.
+    end: Option<(u8, Vec<u64>)>,
+    /// Another call may come before.
+    after: bool,
+}
+
+impl Listing {
+    /// What the list names, as [`BodyReads::listed`]: the positions up to
+    /// the last one set, one of a value also needed elsewhere only where the
+    /// callee reads it (`reads`), and none past the `most` its symbols
+    /// allow or the position a call before leaves unknown (`alone` tells
+    /// whether a function leaves a position as it finds it).
+    fn named(&self, reads: u32, most: Option<u8>, mut alone: impl FnMut(u64, u8) -> bool) -> u32 {
+        let set = u32::from(self.set) | u32::from(self.spare) & reads;
+        let whole = (u32::BITS - set.leading_zeros()).min(most.map_or(8, u32::from));
+        let mut last = whole;
+        if let Some((end, callees)) = &self.end
+            && last > u32::from(*end)
+            && (callees.is_empty() || !callees.iter().all(|&callee| alone(callee, *end)))
+        {
+            last = u32::from(*end);
+        }
+        self.held
+            .iter()
+            .enumerate()
+            .take(whole as usize)
+            .fold(0, |all, (index, &bits)| {
+                let below = u32::from(self.after && bits == 0) << (16 + index);
+                // What a call before may leave alone (`LateUses`) is looked
+                // at on its own.
+                all | below
+                    | if index < last as usize {
+                        u32::from(bits)
+                    } else {
+                        0
+                    }
+            })
+    }
 }
 
 /// Where a call or a jump out of a body goes.
@@ -564,6 +631,9 @@ pub fn body_reads(
     } else {
         Vec::new()
     };
+    // Without floating-point variable arguments GCC saves no XMM register
+    // and AL goes unread: `va_start` itself shows the save area.
+    let started = va_start_saves(function, convention, &stored);
     if !variadic {
         let (saves, handed) = register_saves(function, convention, &stored, &bit_of);
         result.stack_handed = handed;
@@ -571,6 +641,7 @@ pub fn body_reads(
         for &(store, value) in &stored {
             if !save_area.contains(&store)
                 && !saves.contains(&store)
+                && !started.iter().any(|&(save, _)| save == store)
                 && !spills.stores.contains(&store)
             {
                 mark(value, &mut used, &mut work);
@@ -582,7 +653,21 @@ pub fn body_reads(
             .iter()
             .filter_map(|root| registers.iter().position(|name| name == root))
             .fold(0, |mask, bit| mask | 1 << bit);
+        result.variadic_saves = started
+            .iter()
+            .fold(result.variadic_registers, |mask, &(_, bit)| mask | 1 << bit);
+    } else {
+        result.variadic_saves = stored
+            .iter()
+            .filter_map(|&(_, value)| match function.value(value).op {
+                Op::LiveIn(var) => registers
+                    .iter()
+                    .position(|name| var_of(name) == Some(usize::from(var))),
+                _ => None,
+            })
+            .fold(0, |mask, bit| mask | 1 << bit);
     }
+    result.no_result_pointer = no_result_pointer(function, convention);
     // A return hands RAX back to the caller: an argument register's entry
     // value returned there (`mov rax, rdi; ret`) is read, as the result
     // depends on it. Other observed registers at a return are not.
@@ -1190,13 +1275,38 @@ fn entry_flow(function: &Function, bit_of: &HashMap<usize, u32>) -> Vec<u32> {
     }
 }
 
+/// The instructions that leave `value` unknown on some path, looking through
+/// joins, and whether the function sets it on another: it is neither unknown
+/// there nor what `var` held at entry.
+fn unknown_causes(function: &Function, var: usize, value: ValueId) -> (Vec<u32>, bool) {
+    let mut seen = vec![value];
+    let (mut causes, mut set) = (Vec::new(), false);
+    let mut at = 0;
+    while let Some(&id) = seen.get(at) {
+        at += 1;
+        match &function.value(id).op {
+            Op::Unknown { cause, .. } => causes.push(*cause),
+            Op::LiveIn(same) if usize::from(*same) == var => {}
+            Op::Phi { inputs, .. } if seen.len() < 64 => {
+                for &(_, input) in inputs {
+                    if !seen.contains(&input) {
+                        seen.push(input);
+                    }
+                }
+            }
+            _ => set = true,
+        }
+    }
+    (causes, set)
+}
+
 /// The integer argument registers of `convention` whose entry value the
 /// argument lists of the text of `function` name, and so its header, whether
 /// or not the function called there takes them: the value moved to another
 /// register (or away and back: a call before leaves no register in place) or
 /// joined with one the function wrote, and the register in its own place
 /// below one the function set for the call.
-fn listed_registers(function: &Function, convention: CallConvention) -> u32 {
+fn listed_registers(function: &Function, convention: CallConvention) -> (u32, Vec<Listing>) {
     let mut place_of: HashMap<usize, u32> = HashMap::new();
     let numbers: &[&str] = match convention {
         CallConvention::MicrosoftX64 => &super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS,
@@ -1228,10 +1338,49 @@ fn listed_registers(function: &Function, convention: CallConvention) -> u32 {
     let unnamed = (0..integers.len() as u32)
         .filter(|index| !bit_of.values().any(|bit| *bit == 1 << index))
         .fold(0, |bits, index| bits | 1 << index);
-    let mut call = |values: &[(usize, ValueId)], after: bool| {
+    let mut listings: Vec<Listing> = Vec::new();
+    // Where each unknown a call leaves comes from.
+    let called: HashMap<u32, u64> = function
+        .values
+        .iter()
+        .filter_map(|value| match &value.op {
+            Op::Call(site) => Some((
+                *function.origins.members(value.origin).first()?,
+                super::calls::reads_address(function, site, convention)?,
+            )),
+            _ => None,
+        })
+        .collect();
+    let end_of = |site: &super::hir::CallSite| {
+        let unknown = |root: &str| {
+            site.args.iter().find(|arg| {
+                let ArgLoc::Register(var) = arg.loc;
+                matches!(&function.vars[usize::from(var)].variable, Variable::Register { root: name }
+                    if name == root)
+                    && super::calls::held(function, arg) == Held::Unknown
+            })
+        };
+        integers.iter().enumerate().find_map(|(index, root)| {
+            let arg = unknown(root)?;
+            if let Some(number) = numbers.get(index) {
+                unknown(number)?;
+            }
+            let ArgLoc::Register(var) = arg.loc;
+            let callees = unknown_causes(function, usize::from(var), arg.value)
+                .0
+                .iter()
+                .map(|cause| called.get(cause).copied())
+                .collect::<Option<Vec<u64>>>();
+            Some((index as u8, callees.unwrap_or_default()))
+        })
+    };
+    let mut call = |callee: Option<u64>,
+                    values: &[(usize, ValueId, bool)],
+                    end: Option<(u8, Vec<u64>)>,
+                    after: bool| {
         let mut held = [0u32; 8];
-        let mut last = 0;
-        for &(var, value) in values {
+        let (mut set, mut needed) = (0u8, 0u8);
+        for &(var, value, spare) in values {
             let Some(&index) = place_of.get(&var) else {
                 continue;
             };
@@ -1243,28 +1392,43 @@ fn listed_registers(function: &Function, convention: CallConvention) -> u32 {
                 Op::LiveIn(same) if usize::from(same) == var && !after => {}
                 // What a call before left there.
                 Op::Unknown { .. } | Op::CallResult { .. } => {}
-                _ => last = last.max(index as usize + 1),
+                Op::Phi { .. }
+                    if matches!(unknown_causes(function, var, value), (causes, false)
+                        if !causes.is_empty()) => {}
+                _ if spare => needed |= 1 << (index & 7),
+                _ => set |= 1 << (index & 7),
             }
         }
-        if after {
-            listed |= (0..last.min(8))
-                .filter(|&index| held[index] == 0)
-                .fold(0, |bits, index| bits | 1 << (16 + index));
-        }
-        listed |= held.iter().take(last).fold(0, |all, bits| all | bits);
         if !after {
-            listed |= unnamed & ((1 << last) - 1);
+            for (index, held) in held.iter_mut().enumerate() {
+                *held |= unnamed & (1 << index);
+            }
+        }
+        let listing = Listing {
+            callee,
+            held: held.map(|bits| bits as u8),
+            set,
+            spare: needed,
+            end,
+            after,
+        };
+        if callee.is_none() && listing.end.as_ref().is_none_or(|(_, by)| by.is_empty()) {
+            listed |= listing.named(0, None, |_, _| true);
+        } else if held != [0; 8] && set | needed != 0 && !listings.contains(&listing) {
+            listings.push(listing);
         }
     };
-    let of_site = |site: &super::hir::CallSite| -> Vec<(usize, ValueId)> {
+    let of_site = |site: &super::hir::CallSite| -> Vec<(usize, ValueId, bool)> {
         site.args
             .iter()
             .map(|arg| {
                 let ArgLoc::Register(var) = arg.loc;
-                (usize::from(var), arg.value)
+                (usize::from(var), arg.value, arg.spare)
             })
             .collect()
     };
+    let callee =
+        |site: &super::hir::CallSite| super::calls::reads_address(function, site, convention);
     let calls = |block: &super::hir::Block| {
         block
             .body
@@ -1290,12 +1454,14 @@ fn listed_registers(function: &Function, convention: CallConvention) -> u32 {
     for (block, mut after) in function.blocks.iter().zip(behind) {
         for &id in &block.body {
             if let Op::Call(site) = &function.value(id).op {
-                call(&of_site(site), after);
+                call(callee(site), &of_site(site), end_of(site), after);
                 after = true;
             }
         }
         match &block.term {
-            Terminator::TailCall { site, .. } => call(&of_site(site), after),
+            Terminator::TailCall { site, .. } => {
+                call(callee(site), &of_site(site), end_of(site), after)
+            }
             // The cases of a switch are blocks of this function: what stays
             // in its own register is named only where one of them does.
             Terminator::IndirectJump {
@@ -1320,16 +1486,16 @@ fn listed_registers(function: &Function, convention: CallConvention) -> u32 {
                 }
             }
             Terminator::IndirectJump { values, .. } | Terminator::Unrecovered { values, .. } => {
-                let values: Vec<(usize, ValueId)> = values
+                let values: Vec<(usize, ValueId, bool)> = values
                     .iter()
-                    .map(|&(loc, value)| (usize::from(loc.var()), value))
+                    .map(|&(loc, value)| (usize::from(loc.var()), value, false))
                     .collect();
-                call(&values, after);
+                call(None, &values, None, after);
             }
             _ => {}
         }
     }
-    listed | moved
+    (listed | moved, listings)
 }
 
 /// The XMM0 to XMM7 whose entry value a join takes that something reads
@@ -2119,6 +2285,203 @@ fn variadic_home_spills(
     (spills, unless)
 }
 
+/// Whether a return of the function shows that it takes no hidden pointer
+/// to a result in memory: one that has it returns that pointer, its first
+/// argument, in RAX (System V x86-64 ABI, 3.2.3), so one that returns
+/// anything else on some path does not have it.
+fn no_result_pointer(function: &Function, convention: CallConvention) -> bool {
+    if convention != CallConvention::SysvAmd64 {
+        return false;
+    }
+    let var = |root: &str| {
+        function
+            .vars
+            .iter()
+            .position(
+                |var| matches!(&var.variable, Variable::Register { root: name } if name == root),
+            )
+            .map(|var| var as super::hir::VarId)
+    };
+    let (rax, rdi, rsp) = (var("rax"), var("rdi"), var("rsp"));
+    let mut other = OtherPointer {
+        function,
+        rdi,
+        rsp,
+        open: Vec::new(),
+        steps: MAX_RESULT_STEPS,
+    };
+    function.blocks.iter().any(|block| match &block.term {
+        Terminator::Return { values, .. } => values
+            .iter()
+            .any(|&(loc, value)| Some(loc.var()) == rax && other.proven(value)),
+        // What a pointer's function returns, handed another pointer.
+        Terminator::TailCall { site, .. } if matches!(site.target, Target::Indirect { .. }) => {
+            other.handed(site)
+        }
+        _ => false,
+    })
+}
+
+/// Values [`OtherPointer`] looks at for one function.
+const MAX_RESULT_STEPS: usize = 512;
+
+/// Tells values that are not the function's entry RDI apart from those
+/// that may be.
+struct OtherPointer<'a> {
+    function: &'a Function,
+    rdi: Option<super::hir::VarId>,
+    rsp: Option<super::hir::VarId>,
+    /// The joins being looked through.
+    open: Vec<ValueId>,
+    steps: usize,
+}
+
+impl OtherPointer<'_> {
+    /// Whether the call finds something else than the entry RDI in RDI: what
+    /// it returns is then no pointer this function got there.
+    fn handed(&mut self, site: &super::hir::CallSite) -> bool {
+        site.args
+            .iter()
+            .find(|arg| {
+                let ArgLoc::Register(var) = arg.loc;
+                Some(var) == self.rdi
+            })
+            .is_some_and(|arg| self.proven(arg.value))
+    }
+
+    /// Whether `id` is not the entry RDI, on one path at least where paths
+    /// meet: it holds fewer bits than a pointer, or comes from somewhere
+    /// the compiler keeps no copy of a parameter (not the stack).
+    fn proven(&mut self, id: ValueId) -> bool {
+        let Some(steps) = self.steps.checked_sub(1) else {
+            return false;
+        };
+        self.steps = steps;
+        let function = self.function;
+        let value = function.value(id);
+        if value.bits < 64 {
+            return !matches!(value.op, Op::Unknown { .. });
+        }
+        match &value.op {
+            Op::Const(_) => true,
+            Op::LiveIn(var) => Some(*var) != self.rdi && Some(*var) != self.rsp,
+            Op::Ext { v, .. } => self.proven(*v),
+            Op::Insert { v, .. } => function.value(*v).bits < 64 && self.proven(*v),
+            Op::Bin(_, a, b) => self.proven(*a) && self.proven(*b),
+            Op::Load { addr, .. } => self.off_stack(*addr),
+            Op::CallResult {
+                call,
+                loc: RetLoc::Integer(_),
+            } => match &function.value(*call).op {
+                Op::Call(site) => self.handed(site),
+                _ => false,
+            },
+            Op::Select { t, f, .. } => self.proven(*t) || self.proven(*f),
+            Op::Phi { inputs, .. } => {
+                if self.open.contains(&id) {
+                    return false;
+                }
+                self.open.push(id);
+                let found = inputs.iter().any(|&(_, input)| self.proven(input));
+                self.open.pop();
+                found
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the address `id` is none of the function's own frame.
+    fn off_stack(&mut self, id: ValueId) -> bool {
+        let Some(steps) = self.steps.checked_sub(1) else {
+            return false;
+        };
+        self.steps = steps;
+        match &self.function.value(id).op {
+            Op::Const(_) | Op::Load { .. } | Op::CallResult { .. } => true,
+            Op::LiveIn(var) => Some(*var) != self.rsp,
+            Op::Ext { v, .. } => self.off_stack(*v),
+            Op::Bin(_, a, b) => self.off_stack(*a) && self.off_stack(*b),
+            _ => false,
+        }
+    }
+}
+
+/// The stores among `stored` (store, stored value) that save the argument
+/// registers of a System V variadic function for `va_arg`, each with its
+/// register's position. `va_start` fills a `va_list` in the function's own
+/// frame (System V x86-64 ABI, 3.5.7): `gp_offset`, 8 times the number of
+/// named parameters, `overflow_arg_area`, an address among the stack
+/// arguments, 8 bytes on, and `reg_save_area` after it, where register
+/// `i` lies at `8 * i`. All of them, and every register from the first
+/// unnamed one, or none.
+fn va_start_saves(
+    function: &Function,
+    convention: CallConvention,
+    stored: &[(ValueId, ValueId)],
+) -> Vec<(ValueId, usize)> {
+    if convention != CallConvention::SysvAmd64 || stored.is_empty() {
+        return Vec::new();
+    }
+    let var = |root: &str| {
+        function.vars.iter().position(
+            |var| matches!(&var.variable, Variable::Register { root: name } if name == root),
+        )
+    };
+    let (Some(sp), Some(incoming)) = (var("rsp"), incoming_stack_base(convention)) else {
+        return Vec::new();
+    };
+    let offsets = entry_offsets(function, sp);
+    let offset_of = |id: ValueId| offsets.get(id as usize).copied().flatten();
+    let slots: Vec<(i64, ValueId, ValueId)> = stored
+        .iter()
+        .filter_map(|&(store, value)| match function.value(store).op {
+            Op::Store { addr, .. } => Some((offset_of(addr)?, store, value)),
+            _ => None,
+        })
+        .collect();
+    // The stores at `offset` below the entry stack pointer.
+    let at = |offset: i64| {
+        slots
+            .iter()
+            .filter(move |slot| slot.0 == offset && offset < 0)
+            .map(|&(_, store, value)| (store, value))
+    };
+    let registers = argument_registers(convention);
+    for &(list, _, value) in &slots {
+        let value = function.value(value);
+        let Op::Const(constant) = &value.op else {
+            continue;
+        };
+        let Some(named) = u64::try_from(constant.get())
+            .ok()
+            .filter(|bytes| value.bits == 32 && bytes % 8 == 0 && bytes / 8 < 6)
+            .map(|bytes| (bytes / 8) as usize)
+        else {
+            continue;
+        };
+        if !at(list + 8).any(|(_, area)| offset_of(area).is_some_and(|area| area >= incoming)) {
+            continue;
+        }
+        for area in at(list + 16).filter_map(|(_, area)| offset_of(area)) {
+            let saves: Vec<(ValueId, usize)> = (named..registers.len())
+                .filter_map(|index| {
+                    let root = var(registers[index])?;
+                    at(area + 8 * index as i64)
+                        .find(|&(_, value)| {
+                            matches!(function.value(value).op,
+                                Op::LiveIn(var) if usize::from(var) == root)
+                        })
+                        .map(|(store, _)| (store, index))
+                })
+                .collect();
+            if saves.len() == registers.len() - named {
+                return saves;
+            }
+        }
+    }
+    Vec::new()
+}
+
 /// The stores among `stored` that save an argument register's entry value
 /// below the entry stack pointer only to restore it: every load of the
 /// slot (one at least) is used nowhere, or only as that same register's
@@ -2682,6 +3045,11 @@ fn analyze_within(
                 .warnings
                 .iter()
                 .all(|warning| says_every_path(warning)));
+    let text_whole = graph_whole
+        || graph
+            .warnings
+            .iter()
+            .all(|warning| leaves_no_code_out(warning));
     let handler_gap = graph
         .warnings
         .iter()
@@ -2847,8 +3215,11 @@ fn analyze_within(
         reads.handed_on.open = true;
     }
     if abi.is_some() {
-        reads.listed |= listed_registers(&build.function, convention);
+        let (listed, listings) = listed_registers(&build.function, convention);
+        reads.listed |= if text_whole { listed } else { u32::MAX };
+        reads.listings = Arc::new(listings);
     }
+    reads.every_path = text_whole;
     reads.results = paths;
     // The upper bound needs every path and what every instruction of the
     // body reads: a call through a pointer stops neither. What a landing
@@ -3044,6 +3415,24 @@ fn says_every_path(warning: &str) -> bool {
     .any(|prefix| warning.starts_with(prefix))
 }
 
+/// Whether a warning of the control-flow graph names no code the text of the
+/// function shows beyond the graph: [`says_every_path`], or an exception
+/// path or a trap that both leave out the same way.
+fn leaves_no_code_out(warning: &str) -> bool {
+    says_every_path(warning)
+        || [
+            "callee writes: ",
+            "interrupt or exception at 0x",
+            "Windows language handler provenance: ",
+            "Windows exception callback at 0x",
+        ]
+        .iter()
+        .any(|prefix| warning.starts_with(prefix))
+        || warning
+            .strip_prefix("landing pad: ")
+            .is_some_and(leaves_no_code_out)
+}
+
 /// Whether `ir` starts (after an `endbr64`) with a call into a
 /// speculation trap whose callee is no return thunk (`pops`, the callees
 /// that return to the caller's caller): a retpoline.
@@ -3235,17 +3624,12 @@ impl StoredReads {
         // end the walk: it is read again within the larger ones, and what
         // those do not reach either may take any of them.
         let found = match analyze_whole(image, entry, convention, false) {
-            Some((_, false)) if image.capture_failure().is_none() => {
+            Some((reads, false)) if !reads.every_path && image.capture_failure().is_none() => {
                 analyze_whole(image, entry, convention, true)
             }
             found => found,
         };
-        let found = found.map(|(mut reads, whole)| {
-            if !whole {
-                reads.listed = u32::MAX;
-            }
-            reads
-        });
+        let found = found.map(|(reads, _)| reads);
         if image.capture_failure().is_some() {
             // `found` may be "no answer" only because a read of the verified
             // capture failed. It is not remembered, and the sweep records
@@ -3510,6 +3894,7 @@ impl StoredReads {
         convention: CallConvention,
         import: impl Fn(u64) -> Option<Import>,
         declared: impl Fn(u64) -> Option<u32>,
+        most: impl Fn(u64) -> Option<u8>,
     ) -> ArgumentUses {
         let registers = (1 << argument_registers(convention).len()) - 1;
         let found = self.followed_uses(entry, convention, &import);
@@ -3525,7 +3910,34 @@ impl StoredReads {
             })
         };
         let body = self.body(entry, convention);
-        let mut listed = body.as_ref().map_or(u32::MAX, |reads| reads.listed);
+        // What the text of a body names in its argument lists.
+        let lists = |body: Option<&BodyReads>| {
+            let mut listed = body.map_or(u32::MAX, |reads| reads.listed);
+            for listing in body.iter().flat_map(|body| body.listings.iter()) {
+                let whole = listing.named(u32::MAX, None, |_, _| true);
+                if whole & registers & !listed != 0 || whole >> 16 & !(listed >> 16) != 0 {
+                    let reads = listing
+                        .callee
+                        .and_then(|callee| self.argument_reads(callee, convention))
+                        .unwrap_or(0);
+                    let numbers = match convention {
+                        CallConvention::MicrosoftX64 => reads >> FLOAT_READS_SHIFT,
+                        _ => 0,
+                    };
+                    listed |= listing.named(
+                        reads | numbers,
+                        listing.callee.and_then(&most),
+                        |callee, register| {
+                            self.left_alone(callee, convention, |callee| import(callee).is_some())
+                                & (1 << register)
+                                != 0
+                        },
+                    );
+                }
+            }
+            listed
+        };
+        let mut listed = lists(body.as_ref());
         // What the body hands on after calls that leave it alone stands in
         // the argument list there, unless that callee is proven to use
         // neither this position nor a later one.
@@ -3545,6 +3957,11 @@ impl StoredReads {
                     // The text of a call into another module lists what is
                     // declared, and what the body set there.
                     Late::Through(slot, to) => stands(declared(slot), to),
+                    Late::Passed(callee, to)
+                        if most(callee).is_some_and(|most| to >= 1 << most.min(8)) =>
+                    {
+                        false
+                    }
                     Late::Passed(callee, to) => {
                         if let Some(parameters) = declared(callee) {
                             return stands(Some(parameters), to);
@@ -3700,6 +4117,19 @@ impl StoredReads {
             }
         }
         found
+    }
+
+    /// The integer argument registers the variadic function at `entry`
+    /// saves for `va_arg` ([`BodyReads::variadic_saves`]); 0 for any other,
+    /// `None` when its body is not known.
+    pub fn variadic_saves(&self, entry: u64, convention: CallConvention) -> Option<u32> {
+        self.body(entry, convention).map(|body| body.variadic_saves)
+    }
+
+    /// [`BodyReads::no_result_pointer`] of the function at `entry`.
+    pub fn returns_no_pointer(&self, entry: u64, convention: CallConvention) -> bool {
+        self.body(entry, convention)
+            .is_some_and(|body| body.no_result_pointer)
     }
 
     /// Whether the function at `entry`, or a function it jumps to in tail

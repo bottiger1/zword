@@ -657,6 +657,70 @@ fn a_base_object_structor_count_leaves_room_for_a_vtt() {
     assert_eq!(row("_ZNSoD2Ev"), Some((1, calls::ITANIUM_ONE_MORE_ROW)));
 }
 
+/// Counted by hand from the Itanium C++ ABI's mangling: a free function's
+/// symbol leaves only a hidden result pointer open, a class scope a `this`
+/// too, a base-object structor a VTT.
+#[test]
+fn the_symbols_of_a_defined_function_bound_its_arguments() {
+    let bounds = |names: &[&str], twins: &[&str]| {
+        let twins = twins.iter().map(|&twin| twin.into()).collect();
+        symbol_bounds(names.iter().map(|&name| (0x1000, name)), &twins)
+            .get(&0x1000)
+            .map(|told| (told.least, told.most, told.hidden))
+    };
+    // f(int, char const*); zoo::Animal::feed(int);
+    // zoo::Animal::size() const; f(int, ...).
+    assert_eq!(bounds(&["_Z1fiPKc"], &[]), Some((2, Some(3), true)));
+    assert_eq!(
+        bounds(&["_ZN3zoo6Animal4feedEi"], &[]),
+        Some((1, Some(3), true))
+    );
+    assert_eq!(
+        bounds(&["_ZNK3zoo6Animal4sizeEv"], &[]),
+        Some((1, Some(2), true))
+    );
+    assert_eq!(bounds(&["_Z1fiz"], &[]), Some((1, None, true)));
+    // void f<int>(int): the template's symbol carries the result.
+    assert_eq!(bounds(&["_Z1fIiEvi"], &[]), Some((1, Some(1), false)));
+    // Several names at one start: what all of them allow, any order.
+    let shared = ["_Z1fIiEvi", "_Z1fiPKc"];
+    assert_eq!(bounds(&shared, &[]), Some((1, Some(3), false)));
+    assert_eq!(
+        bounds(&[shared[1], shared[0]], &[]),
+        Some((1, Some(3), false))
+    );
+    assert_eq!(bounds(&["_Z1fi", "_Z1giz"], &[]), Some((1, None, true)));
+    // A name that gives no count: C, a pack, a clone whose parameters the
+    // compiler may have changed.
+    for other in ["plain", "_Z1fIJidEEvDpT_", "_Z1fi.isra.0"] {
+        assert_eq!(bounds(&[other], &[]), None, "{other}");
+        assert_eq!(bounds(&["_Z1fi", other], &[]), None, "{other}");
+        assert_eq!(bounds(&[other, "_Z1fi"], &[]), None, "{other}");
+    }
+    // Numbers have registers of their own; a class or an enumeration by
+    // value takes at most two registers of each kind, or stack slots.
+    let numbers = |names: &[&str]| {
+        symbol_bounds(names.iter().map(|&name| (0x1000, name)), &HashSet::new())
+            .get(&0x1000)
+            .map(|told| (told.floats, told.floats_most, told.by_value))
+    };
+    assert_eq!(bounds(&["_Z1fdif"], &[]), Some((1, Some(2), true)));
+    assert_eq!(numbers(&["_Z1fdif"]), Some((2, Some(2), false)));
+    assert_eq!(numbers(&["_Z1fi"]), Some((0, Some(0), false)));
+    assert_eq!(numbers(&["_Z1fdz"]), Some((1, None, false)));
+    assert_eq!(numbers(&["_Z1fdif", "_Z1fi"]), Some((0, Some(2), false)));
+    assert_eq!(bounds(&["_Z1f6Animalid"], &[]), Some((1, Some(4), true)));
+    assert_eq!(numbers(&["_Z1f6Animalid"]), Some((1, Some(3), true)));
+    // The ninth lies on the stack.
+    assert_eq!(numbers(&["_Z1fddddddddd"]), Some((8, Some(8), true)));
+    let structors = ["_ZN3zoo6AnimalC1El", "_ZN3zoo6AnimalC2El"];
+    assert_eq!(bounds(&structors, &[]), Some((2, Some(3), false)));
+    assert_eq!(
+        bounds(&structors, &structors[1..]),
+        Some((2, Some(2), false))
+    );
+}
+
 #[test]
 fn structor_twins_differ_only_in_the_structor_kind() {
     assert!(structor_twin("_ZN3zoo6AnimalC1El", "_ZN3zoo6AnimalC2El"));

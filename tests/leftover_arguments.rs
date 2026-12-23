@@ -114,8 +114,8 @@ fn a_register_the_callee_does_not_use_is_named_and_kept() {
         // RDX is also the second result register, so nothing proves that
         // `ignores` leaves it unread, and nothing that it reads it: the
         // product tested before is doubtful. 0x4e is set for its call.
-        &["ignores(rsi, rdi, /*?*/ v1)", "ignores(rdi, rsi, 0x4e)"],
-        &["ignores(rsi, rdi, /*?*/ v1)", "ignores(rdi, rsi, 0x4e)"],
+        &["ignores(rsi, rdi /* rdx=v1? */)", "ignores(rdi, rsi, 0x4e)"],
+        &["ignores(rsi, rdi /* rdx=v1? */)", "ignores(rdi, rsi, 0x4e)"],
     );
     gcc.check(
         "forwards",
@@ -176,11 +176,8 @@ fn an_address_left_by_a_dispatch_is_no_argument_of_a_virtual_call_as_a_guess() {
     // `s->area(k)` after a switch.
     msvc.check(
         "switch_then_virtual",
-        &[
-            "(rcx, rdx, /*?*/ (uint64_t)&__ImageBase /* 0x180000000 */)",
-            "listed arguments that may only be left over from reading a table by its base address: 0x180000000",
-        ],
-        &["(rcx, rdx /*~ left over: r8 (uint64_t)&__ImageBase */)"],
+        &["(rcx /* rdx, r8=0x180000000? */)"],
+        &["(rcx /* rdx, r8=0x180000000? */)"],
     );
     // `s->with(a, b, weights)`: the table is an argument.
     msvc.check("passes_table", &[", &g_180003140)"], &[", &g_180003140)"]);
@@ -188,18 +185,21 @@ fn an_address_left_by_a_dispatch_is_no_argument_of_a_virtual_call_as_a_guess() {
     let default = gcc.text("plain_virtual", &[]);
     let call = default
         .lines()
-        .find_map(|line| line.split_once("(*v1)(rdi, rsi, "))
+        .find_map(|line| line.split_once("(*v1)(rdi /* rsi, rdx="))
         .unwrap_or_else(|| panic!("{default}"))
         .1;
-    let likely = &call[..call.find(')').unwrap()];
+    let likely = &call[..call.find("? */)").unwrap()];
     let likely = likely
-        .strip_prefix("/*?*/ ")
+        .strip_prefix("0x")
         .unwrap_or_else(|| panic!("{default}"));
-    assert!(default.contains(&format!("v1 == {likely}")), "{default}");
+    assert!(
+        default.contains(&format!("v1 == sub_{likely})")),
+        "{default}"
+    );
     gcc.check(
         "plain_virtual",
         &[],
-        &[&format!("(*v1)(rdi, rsi /*~ left over: rdx {likely} */)")],
+        &[&format!("(*v1)(rdi /* rsi, rdx=0x{likely}? */)")],
     );
     let table = gcc.text("passes_table", &["--readable"]);
     assert!(table.contains("(*v1)(rdi, rsi, rdx, "), "{table}");

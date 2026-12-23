@@ -586,7 +586,8 @@ fn handed_results(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, u8> {
 /// the register that held the value at entry and the one it is handed in.
 /// With them the argument registers (bit N of XMM N) whose entry value one of
 /// these calls finds in an argument register on some paths only: the text
-/// names a variable both paths assign.
+/// names a variable both paths assign, and none where a call on one of them
+/// leaves the register unknown.
 pub(crate) fn entries_handed_on(
     ir: &FunctionIr,
     abi: Abi,
@@ -627,9 +628,10 @@ pub(crate) fn entries_handed_on(
     }
     // Per XMM register: the entry values some path leaves in it.
     let some: [u8; 16] = entry.map(|held| held.map_or(0, |register| 1 << register));
-    let mut held_in: Vec<Option<(Held, [u8; 16])>> = vec![None; ir.blocks.len()];
+    // And the XMM registers a call left unknown on some path.
+    let mut held_in: Vec<Option<(Held, [u8; 16], u16)>> = vec![None; ir.blocks.len()];
     if let Some(first) = held_in.first_mut() {
-        *first = Some((entry, some));
+        *first = Some((entry, some, 0));
     }
     let mut found = BTreeSet::new();
     let mut joined = 0;
@@ -638,7 +640,7 @@ pub(crate) fn entries_handed_on(
         let report = settled;
         let mut changed = false;
         for (position, block) in ir.blocks.iter().enumerate() {
-            let Some((mut held, mut some)) = held_in[position] else {
+            let Some((mut held, mut some, mut lost)) = held_in[position] else {
                 continue;
             };
             for instruction in &block.instructions {
@@ -668,28 +670,31 @@ pub(crate) fn entries_handed_on(
                         (0..abi.arguments()).filter_map(|to| Some((target, held[to]?, to as u8))),
                     );
                     joined |= (0..abi.arguments())
-                        .filter(|&to| held[to].is_none())
+                        .filter(|&to| held[to].is_none() && lost & (1 << to) == 0)
                         .fold(0, |all, to| all | some[to]);
                 }
                 match step {
                     Step::Plain { writes, .. } => {
-                        let moved =
-                            copy(instruction).map(|(from, to)| (to, held[from], some[from]));
+                        let moved = copy(instruction)
+                            .map(|(from, to)| (to, held[from], some[from], lost >> from & 1));
                         for register in 0..16 {
                             if writes & (1 << register) != 0 {
                                 (held[register], some[register]) = (None, 0);
                             }
                         }
-                        if let Some((to, value, values)) = moved
+                        lost &= !writes;
+                        if let Some((to, value, values, gone)) = moved
                             && writes == 1 << to
                         {
                             (held[to], some[to]) = (value, values);
+                            lost |= gone << to;
                         }
                     }
                     Step::Call { kept, .. } => {
                         for register in 0..16 {
                             if abi.volatile() & !kept & (1 << register) != 0 {
                                 (held[register], some[register]) = (None, 0);
+                                lost |= 1 << register;
                             }
                         }
                     }
@@ -702,8 +707,8 @@ pub(crate) fn entries_handed_on(
                 .filter_map(|start| index.get(start).copied())
             {
                 let merged = match held_in[next] {
-                    None => (held, some),
-                    Some((mut known, mut any)) => {
+                    None => (held, some, lost),
+                    Some((mut known, mut any, gone)) => {
                         for (known, here) in known.iter_mut().zip(&held) {
                             if known != here {
                                 *known = None;
@@ -712,7 +717,7 @@ pub(crate) fn entries_handed_on(
                         for (any, here) in any.iter_mut().zip(&some) {
                             *any |= here;
                         }
-                        (known, any)
+                        (known, any, gone | lost)
                     }
                 };
                 if held_in[next] != Some(merged) {
@@ -2215,7 +2220,9 @@ pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTa
     };
     // What the callee is proven not to look at is no argument of the call.
     let untouched = masked(|call| call.float_untouched);
-    if shown.is_empty() && untouched.is_empty() {
+    // Nor one past the numbers its symbols say it takes.
+    let past = masked(|call| call.float_past);
+    if shown.is_empty() && untouched.is_empty() && past.is_empty() {
         return;
     }
     // A place the text shows needs nothing more. A register an
@@ -2238,7 +2245,8 @@ pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTa
             _ if untouched.contains(&(entry.site, entry.register)) => false,
             _ => {
                 withheld.contains(&(entry.site, entry.register))
-                    || (shown.shown(entry.site) & (1 << entry.register) == 0
+                    || (!past.contains(&(entry.site, entry.register))
+                        && shown.shown(entry.site) & (1 << entry.register) == 0
                         && !(entry.read && !still.contains(&(entry.site, entry.register))))
             }
         })

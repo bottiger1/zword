@@ -4023,6 +4023,106 @@ impl Printer<'_> {
         }
     }
 
+    /// Whether the header has every parameter the function's own symbols
+    /// say it may take: no call hides another one.
+    fn lists_own_parameters(&self) -> bool {
+        let Some(own) = self.calls.own_arguments else {
+            return false;
+        };
+        let (Some(most), Some(numbers), false) = (own.most, own.floats_most, own.by_value) else {
+            return false;
+        };
+        let count = |integer: bool| {
+            let registers = argument_registers(crate::ir::CallConvention::SysvAmd64);
+            self.summary
+                .params
+                .iter()
+                .filter(|param| match param.place {
+                    ParamPlace::Register(_) => registers.contains(&param.name.as_str()) == integer,
+                    ParamPlace::Stack { .. } => integer,
+                })
+                .count()
+        };
+        count(true) >= usize::from(most) && count(false) >= usize::from(numbers)
+    }
+
+    /// The positions of `call`'s arguments that are only possible
+    /// (`RecoveredCall::possible`) and stand in a note after the list
+    /// ([`Printer::possible_arguments`]): from the last one back, those the
+    /// note can say with a name or a number. A value printed nowhere else
+    /// (an expression, a call in the variable's place) keeps its place.
+    fn noted_arguments(&self, call: &RecoveredCall, integer_args: usize) -> Vec<usize> {
+        let args = call.displayed_arguments();
+        let mut noted = Vec::new();
+        if args.len() != call.args.len() {
+            return noted;
+        }
+        for (end, count) in [integer_args, args.len()].into_iter().zip(call.possible) {
+            let simple = |&index: &usize| {
+                let id = args[index].value;
+                match self.tree.var(id) {
+                    Some(var) => {
+                        !self.folded.iter().any(|&(folded, ..)| folded == var)
+                            && self.substitute.is_none_or(|returned| returned.var() != var)
+                    }
+                    None => matches!(self.function.value(id).op, Op::LiveIn(_) | Op::Const(_)),
+                }
+            };
+            noted.extend(
+                (end.saturating_sub(count.into())..end)
+                    .rev()
+                    .take_while(simple),
+            );
+        }
+        noted.sort_unstable();
+        noted
+    }
+
+    /// The note `/* rsi, rdx=v4? */` after a call's arguments: the
+    /// registers that may pass more of them, each with what it holds unless
+    /// that is what the function received in it.
+    fn possible_arguments(
+        &mut self,
+        line: &mut Line,
+        args: &[super::calls::RecoveredArg],
+        noted: &[usize],
+        listed: bool,
+    ) {
+        if noted.is_empty() {
+            return;
+        }
+        line.text.push_str(if listed { " /* " } else { "/* " });
+        for (position, &index) in noted.iter().enumerate() {
+            if position > 0 {
+                line.text.push_str(", ");
+            }
+            self.stats.low_confidence_arguments += 1;
+            let ArgPlace::Register(register) = args[index].place else {
+                continue;
+            };
+            line.text.push_str(&self.function.var_name(register));
+            let id = args[index].value;
+            let value = self.function.value(id);
+            if let Some(var) = self.tree.var(id) {
+                line.text.push('=');
+                self.var_read(line, var, id);
+                continue;
+            }
+            match value.op {
+                Op::Const(constant) => {
+                    line.text.push('=');
+                    line.text.push_str(&literal(constant & mask(value.bits)));
+                }
+                Op::LiveIn(var) if var != register => {
+                    line.text.push('=');
+                    self.leaf(line, id);
+                }
+                _ => {}
+            }
+        }
+        line.text.push_str("? */");
+    }
+
     /// A call with `further` results, each written as `&register=var`
     /// after the arguments.
     fn call_with(
@@ -4146,14 +4246,24 @@ impl Printer<'_> {
                 || call.incomplete_arguments
                 || call.stale_stack
                 || matches!(call.arity, Source::Unknown | Source::AbiDefault)
-                || (call.arity == Source::Heuristic && integer_args == 0));
+                || (call.arity == Source::Heuristic && integer_args == 0 && !call.takes_nothing));
+        let noted = self.noted_arguments(call, integer_args);
+        let shown = |index: usize| !noted.contains(&index);
+        let mut listed = false;
         for (index, arg) in args.iter().enumerate() {
-            if index > 0 {
+            if (index == integer_args && unknown_arguments || shown(index))
+                && std::mem::replace(&mut listed, true)
+            {
                 line.text.push_str(", ");
             }
             if unknown_arguments && index == integer_args {
                 self.unknown_arguments(line, call, site_origin);
-                line.text.push_str(", ");
+                if shown(index) {
+                    line.text.push_str(", ");
+                }
+            }
+            if !shown(index) {
+                continue;
             }
             // A Microsoft x64 position that may pass its XMM register
             // instead of the integer one the list holds: which one the
@@ -4279,11 +4389,13 @@ impl Printer<'_> {
             }
         }
         if unknown_arguments && integer_args == args.len() {
-            if !args.is_empty() {
+            if listed {
                 line.text.push_str(", ");
             }
             self.unknown_arguments(line, call, site_origin);
+            listed = true;
         }
+        self.possible_arguments(line, args, &noted, listed);
         let has_arguments = !args.is_empty() || unknown_arguments;
         // The return register is no argument of the convention: it is
         // shown under its name, after the arguments.
@@ -7816,9 +7928,10 @@ impl Printer<'_> {
         // not known that hands on what this function received past the
         // arguments it shows (`?` after them).
         if self.explicit_call_arguments
+            && !self.lists_own_parameters()
             && self.calls.calls.iter().any(|call| {
                 call.arity == Source::Heuristic
-                    && (call.args.is_empty()
+                    && (call.args.is_empty() && !call.takes_nothing
                         || call.incomplete_arguments
                         || call.undecided_positions != 0)
                     && !call.hide_arguments
@@ -7826,6 +7939,12 @@ impl Printer<'_> {
         {
             parts.push(
                 "a call shown with `(?)` may take arguments this function received; its parameters list only the registers its own code reads"
+                    .to_owned(),
+            );
+        }
+        if self.calls.calls.iter().any(|call| call.handed_on != 0) {
+            parts.push(
+                "a call of a variadic function lists as `/*?*/` the registers this function received that it may pass; the parameters list only the registers its own code reads"
                     .to_owned(),
             );
         }

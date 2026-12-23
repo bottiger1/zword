@@ -12,7 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ir::CallConvention;
+use crate::ir::{BinaryOp, CallConvention};
 use crate::ssa::Variable;
 
 use super::calls::{
@@ -105,6 +105,15 @@ fn register(function: &Function, root: &str) -> Option<VarId> {
 /// what a call left in it, for the sake of a later call that shows no such
 /// argument, does not read the register.
 fn real_uses(function: &Function, calls: &CallTable) -> Vec<bool> {
+    uses(function, calls, |_| None)
+}
+
+/// [`real_uses`], but not of the operand `kept` names for a value.
+fn uses(
+    function: &Function,
+    calls: &CallTable,
+    kept: impl Fn(ValueId) -> Option<ValueId>,
+) -> Vec<bool> {
     let mut used = vec![false; function.values.len()];
     let mut work: Vec<ValueId> = Vec::new();
     let mark = |id: ValueId, used: &mut Vec<bool>, work: &mut Vec<ValueId>| {
@@ -134,6 +143,7 @@ fn real_uses(function: &Function, calls: &CallTable) -> Vec<bool> {
         }
     }
     while let Some(id) = work.pop() {
+        let kept = kept(id);
         match &function.value(id).op {
             Op::Phi { inputs, .. } => {
                 for &(_, input) in inputs.iter() {
@@ -145,13 +155,72 @@ fn real_uses(function: &Function, calls: &CallTable) -> Vec<bool> {
             }
             _ => {
                 printed_operands(function, calls, id, &mut operands);
-                for &operand in &operands {
+                for &operand in operands.iter().filter(|&&operand| Some(operand) != kept) {
                     mark(operand, &mut used, &mut work);
                 }
             }
         }
     }
     used
+}
+
+/// `calls` without the arguments of `RecoveredCall::handed_on`, and
+/// without what the function received among those of
+/// `RecoveredCall::possible`.
+fn without_handed_on(function: &Function, calls: &CallTable) -> CallTable {
+    let mut calls = calls.clone();
+    for call in &mut calls.calls {
+        let numbers = call
+            .args
+            .iter()
+            .rev()
+            .take_while(|_| call.convention == Some(CallConvention::SysvAmd64))
+            .take_while(|arg| arg.float.is_some())
+            .count();
+        let integers = call.args.len() - numbers;
+        let [possible, last] = call.possible.map(usize::from);
+        let handed_on: Vec<usize> = call
+            .args
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, arg)| arg.float.is_none())
+            .map(|(index, _)| index)
+            .take(call.handed_on)
+            .collect();
+        let mut index = 0;
+        call.args.retain(|arg| {
+            let at = index;
+            index += 1;
+            let possible =
+                (integers - possible..integers).contains(&at) || at + last >= integers + numbers;
+            !handed_on.contains(&at)
+                && (!possible || !matches!(function.value(arg.value).op, Op::LiveIn(_)))
+        });
+    }
+    calls
+}
+
+/// [`real_uses`] without those a value left over in a register has too: a
+/// call that is handed it unchanged or through a join, and a write of the
+/// register's low byte or word (`mov r8b, 1`), which keeps the bits above.
+/// Microsoft x64 leaves nothing in a position's other register, so what the
+/// function computes with otherwise is a parameter.
+fn computed_uses(function: &Function, calls: &CallTable) -> Vec<bool> {
+    let mut calls = calls.clone();
+    for call in &mut calls.calls {
+        call.args
+            .retain(|arg| !matches!(function.value(arg.value).op, Op::LiveIn(_) | Op::Phi { .. }));
+    }
+    uses(function, &calls, |id| match function.value(id).op {
+        Op::Insert { lo: 0, into, .. } => Some(into),
+        Op::Bin(BinaryOp::And, a, b) => [(a, b), (b, a)].into_iter().find_map(|(kept, mask)| {
+            matches!(function.value(mask).op, Op::Const(mask)
+                if matches!(mask.get() as u64, 0xffff_ffff_ffff_ff00 | 0xffff_ffff_ffff_0000))
+            .then_some(kept)
+        }),
+        _ => None,
+    })
 }
 
 /// Summarise a simplified function under the convention of its image.
@@ -166,7 +235,17 @@ pub fn summarize(
     convention: Option<CallConvention>,
     float_parameters: bool,
 ) -> FunctionSummary {
-    let mut used = real_uses(function, calls);
+    // Registers only handed on to a variadic callee, which may take none of
+    // them, are no evidence of a parameter.
+    let kept = calls
+        .calls
+        .iter()
+        .any(|call| call.handed_on != 0 || call.possible != [0, 0])
+        .then(|| without_handed_on(function, calls));
+    // What the text names, the arguments only possible included: no evidence
+    // of a parameter, but it says which register of a position is meant.
+    let named = kept.as_ref().map(|_| real_uses(function, calls));
+    let mut used = real_uses(function, kept.as_ref().unwrap_or(calls));
     let live_in = |var: VarId| {
         function
             .values
@@ -209,8 +288,29 @@ pub fn summarize(
             .iter()
             .rposition(|entry| entry.is_some_and(|(_, used)| used))
             .map_or(0, |last| last + 1);
+        // Where the body reads both registers of a position, only one of them
+        // passed the parameter.
+        let computed = (float_parameters
+            && convention == CallConvention::MicrosoftX64
+            && super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS
+                .iter()
+                .zip(&read)
+                .any(|(root, integer)| {
+                    integer.is_some_and(|(_, used)| used)
+                        && register(function, root)
+                            .and_then(live_in)
+                            .is_some_and(|value| used[value])
+                }))
+        .then(|| computed_uses(function, calls));
+        let computed = |var: VarId| {
+            computed
+                .as_ref()
+                .zip(live_in(var))
+                .is_some_and(|(computed, value)| computed[value])
+        };
         // The XMM register of each position whose entry value the body
-        // reads while it does not read the integer register's.
+        // reads while it does not read the integer register's, or reads that
+        // one only as what the caller left there.
         let floats: Vec<Option<VarId>> =
             if float_parameters && convention == CallConvention::MicrosoftX64 {
                 super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS
@@ -218,11 +318,13 @@ pub fn summarize(
                     .enumerate()
                     .map(|(index, root)| {
                         let var = register(function, root)?;
-                        let integer = read
-                            .get(index)
-                            .copied()
-                            .flatten()
-                            .is_some_and(|(_, used)| used);
+                        let integer =
+                            read.get(index)
+                                .copied()
+                                .flatten()
+                                .is_some_and(|(integer, used)| {
+                                    used && (computed(integer) || !computed(var))
+                                });
                         (!integer && live_in(var).is_some_and(|value| used[value])).then_some(var)
                     })
                     .collect()
@@ -241,6 +343,26 @@ pub fn summarize(
                     place: ParamPlace::Register(var),
                     name: function.var_name(var),
                     confidence: Confidence::Medium,
+                });
+                continue;
+            }
+            // Neither register of the position is read and a later one is:
+            // the text may still name the XMM register, and only that.
+            if float_parameters
+                && convention == CallConvention::MicrosoftX64
+                && let Some(named) = &named
+                && !read[index].is_some_and(|(var, used)| {
+                    used || live_in(var).is_some_and(|value| named[value])
+                })
+                && let Some(var) = super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS
+                    .get(index)
+                    .and_then(|root| register(function, root))
+                && live_in(var).is_some_and(|value| named[value])
+            {
+                params.push(Param {
+                    place: ParamPlace::Register(var),
+                    name: function.var_name(var),
+                    confidence: Confidence::Low,
                 });
                 continue;
             }
@@ -436,6 +558,47 @@ pub fn summarize(
         call_count,
         tail_call_count,
     }
+}
+
+/// List the integer parameters a System V x86-64 function's own symbols
+/// say it takes (`CalleeSource::declared_arguments`) where its body uses
+/// fewer: a caller passes them all the same.
+pub fn declare_parameters(summary: &mut FunctionSummary, function: &Function, least: usize) {
+    if summary.convention != Some(CallConvention::SysvAmd64) {
+        return;
+    }
+    let registers = argument_registers(CallConvention::SysvAmd64);
+    let number = |param: &Param| match param.place {
+        ParamPlace::Register(_) => !registers.contains(&param.name.as_str()),
+        ParamPlace::Stack { .. } => false,
+    };
+    // The integer parameters lead, then the stack's; numbers come last.
+    let listed = summary
+        .params
+        .iter()
+        .take_while(|param| !number(param))
+        .count();
+    let Some(base) = incoming_stack_base(CallConvention::SysvAmd64) else {
+        return;
+    };
+    let word = super::calls::stack_argument_slot_bytes(CallConvention::SysvAmd64);
+    let missing = (listed..least.min(registers.len() + MAX_STACK_PARAMETERS)).map(|index| {
+        let Some(root) = registers.get(index) else {
+            let offset = (base + word * (index - registers.len()) as i64) as u32;
+            return Param {
+                place: ParamPlace::Stack { offset },
+                name: format!("stack_{offset:x}"),
+                confidence: Confidence::Low,
+            };
+        };
+        Param {
+            place: ParamPlace::Register(register(function, root).unwrap_or(VarId::MAX)),
+            name: (*root).to_owned(),
+            confidence: Confidence::Low,
+        }
+    });
+    let missing: Vec<Param> = missing.collect();
+    summary.params.splice(listed..listed, missing);
 }
 
 /// Whether the value reaching the return register at a return is one the
