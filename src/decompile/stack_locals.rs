@@ -96,7 +96,8 @@ fn same(left: &str, right: &str) -> bool {
     left == right || canonical(left).is_some_and(|left| Some(left) == canonical(right))
 }
 
-/// The one type of `accesses`, or the unsigned integer of their width.
+/// The one type of `accesses`, or the number most of them read or write, or
+/// the unsigned integer of their width.
 fn agreed(accesses: &[&(i64, String, i64)]) -> Option<String> {
     let (_, first, bytes) = accesses.first()?;
     if accesses
@@ -105,22 +106,39 @@ fn agreed(accesses: &[&(i64, String, i64)]) -> Option<String> {
     {
         return Some(first.clone());
     }
+    // The others name its bits, `*(uint32_t*)&x`.
+    for number in ["float", "double"] {
+        let own = accesses.iter().filter(|access| access.1 == number).count();
+        if own * 2 > accesses.len() {
+            return Some(number.to_owned());
+        }
+    }
     unsigned(*bytes).map(str::to_owned)
 }
 
 /// The numbers the bytes `[low, high)` hold, with their size: all but the
-/// `accesses` of more than one are `float`s or `double`s at multiples of
-/// their size, and those are at least half of them.
+/// `accesses` of more than one are of the size of a `float` or a `double`,
+/// at multiples of it, and most of these read or write it. They are at least
+/// as many as the wider ones.
 fn numbers(accesses: &[(i64, String, i64)], low: i64, high: i64) -> Option<(&'static str, i64)> {
     [("float", 4), ("double", 8)]
         .into_iter()
         .find(|&(number, lane)| {
-            let wide = accesses.iter().filter(|access| access.2 > lane).count();
+            let count = |wanted: &dyn Fn(&str, i64) -> bool| {
+                let wanted = accesses
+                    .iter()
+                    .filter(|(_, own, bytes)| wanted(own, *bytes));
+                wanted.count()
+            };
+            let wide = count(&|_, bytes| bytes > lane);
+            let own = count(&|spelling, _| spelling == number);
+            let other = accesses.len() - wide - own;
             wide > 0
-                && wide * 2 <= accesses.len()
+                && own >= wide
+                && own > other
                 && (high - low) % lane == 0
-                && accesses.iter().all(|(offset, spelling, bytes)| {
-                    *bytes > lane || spelling == number && (offset - low) % lane == 0
+                && accesses.iter().all(|(offset, _, bytes)| {
+                    *bytes > lane || *bytes == lane && (offset - low) % lane == 0
                 })
         })
 }
@@ -263,6 +281,33 @@ impl Storage {
             (false, true) => format!("(uint8_t*){name} + {}", hex(at)),
             (false, false) => format!("((uint64_t){name} + {})", hex(at)),
         }
+    }
+}
+
+/// The type the access at `span` of `line` has as a part of `storage`: a
+/// zero stored to a number of its size is that number, the same bits.
+pub(super) fn stored_as<'a>(
+    storage: &'a Storage,
+    spelling: &'a str,
+    line: &str,
+    span: &Range<usize>,
+) -> &'a str {
+    let element = storage.bytes / storage.elements.unwrap_or(1);
+    let number = matches!(storage.spelling.as_str(), "float" | "double");
+    // `x = 0;`, also as a part of `x = y = 0;`.
+    let (before, after) = (line[..span.start].trim(), &line[span.end..]);
+    // Eight bytes of zeros in a chain may be those of a pointer, which
+    // assigns to no number.
+    let zero = (after == " = 0;" || element == 4 && after.starts_with(" = "))
+        && after.ends_with(" = 0;")
+        && !after.contains(['?', ','])
+        && (before.is_empty() || before.ends_with(" ="));
+    let fits = integral(spelling)
+        && spelling_bytes(spelling).and_then(|bytes| i64::try_from(bytes).ok()) == Some(element);
+    if number && zero && fits {
+        &storage.spelling
+    } else {
+        spelling
     }
 }
 
@@ -477,7 +522,12 @@ pub(super) fn frame(lines: &[String], below: &[&Occurrence], facts: &StackFacts)
             variable.access(
                 &name,
                 occurrence.offset,
-                spelling,
+                stored_as(
+                    variable,
+                    spelling,
+                    &lines[occurrence.line],
+                    &occurrence.span,
+                ),
                 is_stored(lines, occurrence),
             ),
         ));
@@ -778,7 +828,12 @@ pub(super) fn caller(
                 Kind::Access { spelling, .. } => variable.access(
                     path,
                     occurrence.offset,
-                    spelling,
+                    stored_as(
+                        variable,
+                        spelling,
+                        &lines[occurrence.line],
+                        &occurrence.span,
+                    ),
                     is_stored(lines, occurrence),
                 ),
                 Kind::Address { argument, .. } => {

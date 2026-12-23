@@ -7517,16 +7517,28 @@ impl Printer<'_> {
         };
         let mark = self.lane_mark();
         let mut lane = None;
+        // The places given a zero of 32 bits, with the type of each.
+        let mut zeros = Vec::new();
         for node in run {
             if let Some((value, addr, v)) = stores(self, node) {
-                lane = lane.or(self.lane_store(value, addr, v).1);
+                let own = self.lane_store(value, addr, v).1;
+                if self.bits(v) == 32 && self.constant(v) == Some(0) {
+                    zeros.push(own);
+                }
+                lane = lane.or(own);
             }
         }
+        // Zero is the same bits as either: `x = n = 0`, a number and an
+        // integer each stored as its own type.
+        let mixed = zeros.len() == run.len() && zeros.contains(&None) && lane.is_some();
+        if mixed {
+            lane = None;
+        }
         self.lane_stores_joined(mark);
-        for node in run {
+        for (index, node) in run.iter().enumerate() {
             if let Some((value, addr, v)) = stores(self, node) {
                 let value = &value;
-                self.deref_float = lane;
+                self.deref_float = if mixed { zeros[index] } else { lane };
                 self.deref_vector = vector(self, v);
                 self.dereference(&mut line, *value, self.bits(v), addr);
                 self.deref_vector = None;

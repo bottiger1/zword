@@ -323,3 +323,51 @@ fn slots_of_a_part_keep_their_addresses() {
         },
     );
 }
+
+/// Bits stored as an integer into a slot that most accesses read as a number
+/// stay an integer's: only a zero is the same bits as either.
+#[test]
+fn a_number_is_given_an_integer_zero_and_no_other() {
+    let body = |value: &str| {
+        format!(
+            "uint64_t f(uint64_t rcx) {{\n\
+             \x20   *(uint32_t*)(rsp - 0x10) = {value};\n\
+             \x20   *(uint32_t*)(rsp - 0x20) = *(uint32_t*)(rsp - 0x10) = {value};\n\
+             \x20   *(float*)rcx = *(float*)(rsp - 0x10) + *(float*)(rsp - 0x10) + *(float*)(rsp - 0x10);\n\
+             \x20   return *(uint32_t*)(rsp - 0x20);\n\
+             }}"
+        )
+    };
+    let text = readable(&body("0"), &windows(&[], &[]));
+    assert!(text.contains("    float local_10;\n"), "{text}");
+    assert!(text.contains("\n    local_10 = 0;\n"), "{text}");
+    assert!(text.contains("\n    local_20 = local_10 = 0;\n"), "{text}");
+    for value in ["1", "0x3f800000", "v1", "rcx == 0", "rcx != 0"] {
+        let text = readable(&body(value), &windows(&[], &[]));
+        assert!(
+            text.contains(&format!("\n    *(uint32_t*)&local_10 = {value};\n")),
+            "{text}"
+        );
+        assert!(!text.contains(" local_10 = "), "{text}");
+    }
+}
+
+/// Eight bytes of zeros assigned on to a number may have been a pointer's.
+#[test]
+fn a_zero_of_a_chain_of_eight_bytes_is_converted() {
+    let text = readable(
+        "uint64_t f(uint64_t rcx) {\n\
+         \x20   *(uint64_t*)(rsp - 0x10) = 0;\n\
+         \x20   *(uint64_t*)(rsp - 0x10) = *(uint64_t*)(rsp - 0x20) = 0;\n\
+         \x20   *(double*)rcx = *(double*)(rsp - 0x10) + *(double*)(rsp - 0x10) + *(double*)(rsp - 0x10);\n\
+         \x20   return *(uint64_t*)(rsp - 0x20);\n\
+         }",
+        &windows(&[], &[]),
+    );
+    assert!(text.contains("    double local_10;\n"), "{text}");
+    assert!(text.contains("\n    local_10 = 0;\n"), "{text}");
+    assert!(
+        text.contains("\n    *(uint64_t*)&local_10 = local_20 = 0;\n"),
+        "{text}"
+    );
+}

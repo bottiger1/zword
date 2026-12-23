@@ -4788,6 +4788,13 @@ pub(crate) fn native(
                     super::dce::run(&mut function, &records);
                     super::literals::read_only_loads(&mut function, callees);
                 }
+                // Lanes of frame slots written back as they were, and scalars
+                // stored as registers of zeros above them.
+                if simplify.is_some() && super::frame_lanes::run(&mut function) {
+                    let records = simplify::records_of(&function);
+                    super::dce::run(&mut function, &records);
+                    super::literals::read_only_loads(&mut function, callees);
+                }
                 // Loop steps where the loop tests them, so that a join and
                 // its step can share a variable.
                 if profile.has_readable_declarations() {

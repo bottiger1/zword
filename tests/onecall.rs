@@ -5044,6 +5044,51 @@ fn a_pointer_to_mostly_floats_is_declared_as_one() {
     }
 }
 
+/// `tests/fixtures/float_slots` (see its README): the frame bytes a number is
+/// spilled to with zeros above it are its lanes where the function reads them
+/// by lanes only, numbers or integers as most of its accesses are. A slot read
+/// whole stays one of 16 bytes.
+#[test]
+fn a_spilled_number_is_a_number_of_the_frame() {
+    for (file, [p, out], [spilled, whole, counted]) in [
+        (
+            "slots.dll",
+            ["rcx", "rdx"],
+            ["0x1800012c0", "0x180001350", "0x180001090"],
+        ),
+        ("slots.so", ["rdi", "rsi"], ["0x1020", "0x1060", "0x10b0"]),
+    ] {
+        let rows = fixture_rows("float_slots", file);
+        let text = complete_row(&rows, file, spilled);
+        for line in [
+            "    float local_18, local_14;",
+            &format!("    local_18 = *{p};"),
+            "    local_14 = local_10 = local_c = 0;",
+            "return local_18 * local_18 + local_14;",
+        ] {
+            assert!(text.contains(line), "{file}: {line:?} in {text}");
+        }
+        assert!(!text.contains("uint128_t"), "{file}: {text}");
+        let text = complete_row(&rows, file, whole);
+        for line in [
+            &format!("*(uint128_t*)(rsp - 0x18) = (uint128_t)*{p};"),
+            &format!("*(uint128_t*){out} = *(uint128_t*)(rsp - 0x18);"),
+        ] {
+            assert!(text.contains(line.as_str()), "{file}: {line:?} in {text}");
+        }
+        // Two reads as an integer and one as a number.
+        let text = complete_row(&rows, file, counted);
+        for line in [
+            &format!("    local_18 = *{p};"),
+            "*(float*)&local_18 > 1.0f",
+            "local_18 / 3",
+        ] {
+            assert!(text.contains(line), "{file}: {line:?} in {text}");
+        }
+        assert!(!text.contains("    float "), "{file}: {text}");
+    }
+}
+
 /// `tests/fixtures/float_moves` (see its README): a pointer whose fields are
 /// also copied several at a time, read by the byte or passed by address is one
 /// to a structure. The fields are what most accesses are; the others print

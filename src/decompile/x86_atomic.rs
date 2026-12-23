@@ -184,6 +184,15 @@ pub fn mark(function: &mut Function) {
     }
 }
 
+/// Whether an instruction that updates memory as one step made `id`.
+pub(super) fn made(function: &Function, id: ValueId) -> bool {
+    let origin = function.value(id).origin;
+    function.origins.members(origin).iter().any(|&insn| {
+        let insn = function.insns.get(insn as usize);
+        insn.is_some_and(|insn| insn.atomic)
+    })
+}
+
 /// The block's body with the load of `old`, the values the store computes
 /// from it, and the store together, and those values in order; None where that is not possible: the
 /// store is not after the load, another effect stands between them, or a

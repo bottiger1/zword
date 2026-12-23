@@ -59,6 +59,7 @@ pub(crate) mod entry_merge;
 pub mod eval;
 mod exit_jumps;
 pub mod float_branches;
+mod frame_lanes;
 pub mod go_recovery;
 pub mod guesses;
 #[cfg(test)]

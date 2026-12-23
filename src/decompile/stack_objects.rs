@@ -918,7 +918,7 @@ fn structure_of(
                 Some((path, storage)) => storage.access(
                     &path,
                     offset,
-                    spelling,
+                    stack_locals::stored_as(storage, spelling, line, &occurrence.span),
                     stack_locals::needs_place(line, &occurrence.span),
                 ),
                 _ if relative(offset) == 0 => format!("*({spelling}*)&frame"),
