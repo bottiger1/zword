@@ -7244,17 +7244,73 @@ fn a_changed_handler_beside_a_runtime_binding_is_not_left_out() {
     }
 }
 
+/// A load that throws, for code built for that, has a handler too.
 #[test]
-fn an_exception_table_that_is_not_read_is_unproven() {
-    let builds = RuntimeBuilds::of("bindiff-data-handlers-unread", "");
-    let whole = builds.image("handlers");
-    let mut bytes = std::fs::read(&whole).unwrap();
+fn a_changed_handler_of_no_call_is_not_left_out() {
+    let builds = RuntimeBuilds::of("bindiff-data-noncall", "");
+    for (old, new) in [
+        ("noncall", "noncall_own_edit"),
+        ("noncall_own_edit", "noncall"),
+    ] {
+        let changed = builds.changed(old, new, &["--except-runtime-binding"]);
+        for function in ["loads", "calls"] {
+            let kinds = &changed[function].0;
+            for kind in ["exception_table", "call_targets"] {
+                assert!(kinds.contains(kind), "{old} {new} {function}: {kinds}");
+            }
+        }
+        assert!(!changed.contains_key("same"), "{old} {new}: {changed:?}");
+        let changed = builds.changed(old, new, &[]);
+        assert_eq!(changed["same"].0, "runtime_binding", "{old} {new}");
+    }
+}
+
+/// What is not proven the same beside a runtime binding is said, and the row
+/// is not left out.
+#[test]
+fn a_runtime_binding_with_a_table_that_is_not_read_is_listed() {
+    let builds = RuntimeBuilds::of("bindiff-data-handlers-unread-own", "");
+    let unread = builds.scratch.0.join("unread.so");
+    let bytes = without_read_tables(&builds.image("handlers"));
+    std::fs::write(&unread, bytes).unwrap();
+    let (unread, own) = (unread.to_string_lossy(), builds.image("handlers_own"));
+    for (old, new) in [(&*unread, &*own), (&*own, &*unread)] {
+        let store = builds.scratch.0.join("store");
+        let answer = zword(
+            &store,
+            &[
+                "diff",
+                old,
+                new,
+                "--view",
+                "changed",
+                "--except-runtime-binding",
+                "--limit",
+                "256",
+            ],
+        );
+        let rows = answer["rows"].as_array().unwrap();
+        for function in ["takes", "swapped", "kept"] {
+            let row = rows.iter().find(|row| row["old"]["name"] == function);
+            let row = row.unwrap_or_else(|| panic!("{function}: {answer}"));
+            let kinds = row["changes"].as_array().unwrap();
+            assert!(kinds.contains(&Value::from("call_targets")), "{row}");
+            assert!(!kinds.contains(&Value::from("runtime_binding")), "{row}");
+            assert_eq!(row["unproven"], serde_json::json!(["exception_table"]));
+        }
+        assert!(answer["counts"]["runtime_binding_unproven"].as_u64() >= Some(3));
+    }
+}
+
+/// The image with every row of its exception tables that has types, read
+/// through pointers, spoilt.
+fn without_read_tables(path: &str) -> Vec<u8> {
+    let mut bytes = std::fs::read(path).unwrap();
     let range = {
         let file = object::File::parse(&*bytes).unwrap();
         let section = file.section_by_name(".gcc_except_table").unwrap();
         section.file_range().unwrap()
     };
-    // The rows of every table that has types, read through pointers.
     let table = &mut bytes[range.0 as usize..(range.0 + range.1) as usize];
     let mut patched = 0;
     for at in 0..table.len() - 3 {
@@ -7264,6 +7320,14 @@ fn an_exception_table_that_is_not_read_is_unproven() {
         }
     }
     assert!(patched > 3, "{patched}");
+    bytes
+}
+
+#[test]
+fn an_exception_table_that_is_not_read_is_unproven() {
+    let builds = RuntimeBuilds::of("bindiff-data-handlers-unread", "");
+    let whole = builds.image("handlers");
+    let bytes = without_read_tables(&whole);
     let unread = builds.scratch.0.join("unread.so");
     std::fs::write(&unread, &bytes).unwrap();
     let unread = unread.to_string_lossy();

@@ -554,7 +554,13 @@ pub(super) fn compare(old: &Features, new: &Features, pair: &Pair) -> (u16, u8) 
     if one.calls != other.calls {
         (change::EXCEPTION_TABLE, 0)
     } else if one.instructions != other.instructions {
-        (0, unproven::EXCEPTIONS)
+        // A handler that only other instructions than calls go to is there
+        // because the code was compiled for them to throw.
+        let changed = one.handlers != other.handlers;
+        (
+            u16::from(changed) * change::EXCEPTION_TABLE,
+            u8::from(!changed) * unproven::EXCEPTIONS,
+        )
     } else {
         (0, 0)
     }

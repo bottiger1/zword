@@ -1325,7 +1325,7 @@ impl Context<'_> {
         if binding {
             row["runtime_binding"] = json!(change::runtime_reasons(pair.changes));
         }
-        if pair.same_code || binding && pair.unproven != 0 {
+        if pair.same_code || pair.unproven != 0 {
             row["unproven"] = json!(unproven::names(pair.unproven));
         }
         if pair.assumes != 0 && (pair.identical || pair.same_code || binding) {

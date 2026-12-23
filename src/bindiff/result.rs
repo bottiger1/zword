@@ -15,7 +15,7 @@ use crate::{
 
 use super::matcher::{self, MAX_GROUP_MEMBERS, Outcome, Pair};
 
-pub(crate) const DIFF_PROFILE: &str = crate::with_fork_revision!("diff-v8");
+pub(crate) const DIFF_PROFILE: &str = crate::with_fork_revision!("diff-v9");
 const MAGIC: &[u8; 8] = b"ZWDIFF01";
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const PAIR_BYTES: usize = 20;
@@ -61,8 +61,8 @@ pub(crate) struct Counts {
     pub runtime_binding: usize,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub runtime_binding_by_reason: std::collections::BTreeMap<String, usize>,
-    /// Of `runtime_binding`, the pairs that have references not proven to
-    /// correspond, as those of `same_code` have.
+    /// The changed pairs that are not of `runtime_binding` only because
+    /// something else about them is not proven the same, as of `same_code`.
     #[serde(default)]
     pub runtime_binding_unproven: usize,
     /// Pairs of parts of paired functions' code, shown in their owners'
@@ -169,7 +169,7 @@ pub(crate) fn counts(outcome: &Outcome) -> Counts {
     for pair in outcome.pairs.iter().filter(|pair| !pair.part) {
         counts.runtime_binding += usize::from(pair.is_runtime_binding());
         counts.runtime_binding_unproven +=
-            usize::from(pair.is_runtime_binding() && pair.unproven != 0);
+            usize::from(!pair.identical && !pair.same_code && pair.unproven != 0);
         for reason in matcher::change::runtime_reasons(pair.changes) {
             let of_reason = &mut counts.runtime_binding_by_reason;
             *of_reason.entry(reason.to_owned()).or_default() += 1;

@@ -943,6 +943,11 @@ for e in '' _edit; do
   g++ $H ${e:+-DEDIT} -Wl,--exclude-libs,ALL -o handlers_own$e.so handlers.cc $X
 done
 gzip -9nf handlers*.so
+# noncall.cc, by g++ 13: the same two ways.
+N='-O2 -fPIC -shared -fvisibility=hidden -fnon-call-exceptions -Wl,-Bsymbolic'
+g++ $N -o noncall.so noncall.cc
+g++ $N -DEDIT -Wl,--exclude-libs,ALL -o noncall_own_edit.so noncall.cc $X
+gzip -9nf noncall*.so
 # Where cl is:
 #   for e in '' _edit; do for h in '' _fh3; do
 #     cl /nologo /O2 /EHsc /MD /LD ${h:+/d2FH4-} ${e:+/DEDIT} /Brepro /Tp handlers.cc /Fe:handlers$h$e.dll /link /Brepro

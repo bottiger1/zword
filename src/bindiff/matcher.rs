@@ -180,9 +180,9 @@ pub(crate) struct Pair {
     /// The same code, but some reference names something the mapping of
     /// the builds does not place (see [`UNPROVEN`]).
     pub same_code: bool,
-    /// For a `same_code` pair, and one that differs in a runtime binding
-    /// alone ([`change::RUNTIME`]): which references are unproven (see
-    /// [`unproven`]).
+    /// For a `same_code` pair: which references are unproven (see
+    /// [`unproven`]). For a changed one: the same, where it would be the
+    /// same code but for a runtime binding ([`change::RUNTIME`]).
     pub unproven: u8,
     pub changes: u16,
     /// Candidate sources of a structural match.
@@ -5610,10 +5610,10 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
 /// imports and the other defines is itself, whoever defines it, and a slot
 /// bound by the name of what the image defines holds its address, as one
 /// bound directly does. Only names whose definition is proven to be the
-/// runtime's take part (see [`super::runtime`]). A pair that is then the
-/// same, or the same code with references unproven, differs in no more than
-/// that. Any other stays as it was found, with all its kinds. Each of the
-/// two alone then says which the pair needs.
+/// runtime's take part (see [`super::runtime`]). A pair that is then proven
+/// identical differs in no more than that. Any other stays as it was found,
+/// with all its kinds: one that is then only the same code says what is
+/// unproven of it. Each of the two alone then says which the pair needs.
 #[allow(clippy::too_many_arguments)]
 fn runtime_bindings(
     (old, new): (&Side<'_>, &Side<'_>),
@@ -5632,7 +5632,6 @@ fn runtime_bindings(
     if definitions.iter().all(HashMap::is_empty) {
         return;
     }
-    let same = |pair: &Pair| pair.identical || pair.same_code;
     let differ: Vec<usize> = (0..pairs.len())
         .filter(|at| {
             let pair = &pairs[*at];
@@ -5640,7 +5639,7 @@ fn runtime_bindings(
                 &old.features.functions[pair.old as usize],
                 &new.features.functions[pair.new as usize],
             );
-            !same(pair)
+            !(pair.identical || pair.same_code)
                 && old.features.strict_of(of) == new.features.strict_of(nf)
                 && old.features.constants_of(of) == new.features.constants_of(nf)
         })
@@ -5812,8 +5811,13 @@ fn runtime_bindings(
     let both = compare(true, true, &differ, pairs);
     let alone = |found: &[Pair]| -> Vec<usize> {
         let differ = differ.iter().copied();
-        differ.filter(|at| same(&found[*at])).collect()
+        differ.filter(|at| found[*at].identical).collect()
     };
+    for at in &differ {
+        if both[*at].same_code {
+            pairs[*at].unproven = both[*at].unproven;
+        }
+    }
     let only = alone(&both);
     if only.is_empty() {
         return;
@@ -5822,14 +5826,13 @@ fn runtime_bindings(
     let by_name = compare(false, true, &only, pairs);
     for at in only {
         let pair = &mut pairs[at];
-        pair.changes = if same(&import[at]) {
+        pair.changes = if import[at].identical {
             change::RUNTIME_IMPORT
-        } else if same(&by_name[at]) {
+        } else if by_name[at].identical {
             change::RUNTIME_BY_NAME
         } else {
             change::RUNTIME
         };
-        pair.unproven = both[at].unproven;
         pair.assumes = both[at].assumes;
         pair.enters_changed = false;
         pair.similarity = pair.similarity.min(999);
