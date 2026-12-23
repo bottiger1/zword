@@ -451,17 +451,22 @@ pub fn infer(
     // which then skips them. `structs` is the function's entry address,
     // which names them.
     if let Some(entry) = structs {
-        let typed = pass.structs(&nodes, entry, false, &mut inferred);
-        for &(owner, index) in &typed {
-            let decl = Decl::Struct(index as u16);
-            match owner {
-                Owner::Var(var) => vars[var as usize] = Some(decl),
-                Owner::Param(register) => {
-                    inferred.params.insert(register, decl);
+        for search in [Search::Plain, Search::Mixed] {
+            if search == Search::Mixed && !casts {
+                continue;
+            }
+            let typed = pass.structs(&nodes, entry, search, &mut inferred);
+            for &(owner, index) in &typed {
+                let decl = Decl::Struct(index as u16);
+                match owner {
+                    Owner::Var(var) => vars[var as usize] = Some(decl),
+                    Owner::Param(register) => {
+                        inferred.params.insert(register, decl);
+                    }
                 }
             }
+            nodes.retain(|(owner, _)| !typed.iter().any(|(typed, _)| typed == owner));
         }
-        nodes.retain(|(owner, _)| !typed.iter().any(|(typed, _)| typed == owner));
     }
     for (owner, bits, group) in pass.pointers(calls, &nodes, &mut inferred) {
         match owner {
@@ -477,7 +482,7 @@ pub fn infer(
             Owner::Var(var) => vars[*var as usize].is_none(),
             Owner::Param(register) => !inferred.params.contains_key(register),
         });
-        for (owner, index) in pass.structs(&nodes, entry, true, &mut inferred) {
+        for (owner, index) in pass.structs(&nodes, entry, Search::Rest, &mut inferred) {
             let decl = Decl::Struct(index as u16);
             match owner {
                 Owner::Var(var) => vars[var as usize] = Some(decl),
@@ -510,6 +515,7 @@ pub fn infer(
 
 #[path = "struct_types.rs"]
 mod structs;
+use structs::Search;
 
 #[path = "propagated_types.rs"]
 mod propagated;

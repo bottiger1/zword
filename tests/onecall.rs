@@ -4900,6 +4900,39 @@ fn a_structure_keeps_its_fields_beside_wider_and_narrower_accesses() {
     }
 }
 
+/// `tests/fixtures/float_moves`: every access of `pick` moves four bytes, so
+/// a pointer to elements of four bytes would fit, but some elements are
+/// floats and some integers: they are fields, also of a pointer that is a
+/// step of another by a variable.
+#[test]
+fn a_stepped_pointer_to_floats_and_integers_points_to_a_structure() {
+    // `p` is `v1` in both. cl keeps `a` an integer pointer: its one float
+    // costs as much as the cast that steps it.
+    for (file, address) in [("moves.dll", "0x1800010a0"), ("moves.so", "0x1170")] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/float_moves")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-float-pick-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        let text = complete_row(&rows, file, address);
+        for line in [
+            "    uint32_t field_0;\n",
+            "    float field_10;\n    float field_14;\n    float field_18;\n",
+            "    float field_30;\n    uint32_t field_34;\n",
+            // p->at.x = v * p->k; p->at.y = v + p->at.z; p->n = p->kind;
+            "    v1->field_10 = ",
+            " + v1->field_18;\n",
+            "    v1->field_34 = v",
+        ] {
+            assert!(text.contains(line), "{file}: {line:?} in {text}");
+        }
+        assert!(!text.contains("*(float*)(v1"), "{file}: {text}");
+    }
+}
+
 /// `tests/fixtures/float_moves`: a function whose result is the low lane of
 /// XMM0 is declared to return the `float` or `double` and returns the
 /// number, and a call is handed the number, not the bits of one. The zero

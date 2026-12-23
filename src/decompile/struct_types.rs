@@ -179,6 +179,20 @@ fn debug(entry: u64, names: &[String], reason: &str) {
     }
 }
 
+/// Which groups a search for structures takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Search {
+    /// Pointers no other pointer steps to.
+    Plain,
+    /// Also steps of another pointer and pointers stepped by a variable
+    /// (cast-types layer), where some accesses of one width move a scalar
+    /// `float` and others do not: a pointer to an element of that width
+    /// would need a cast for each of the former.
+    Mixed,
+    /// Those of any accesses, among what the pointer rule leaves.
+    Rest,
+}
+
 /// A group whose accesses lay out as a structure.
 struct Candidate {
     root: usize,
@@ -189,6 +203,25 @@ struct Candidate {
 }
 
 impl Pass<'_> {
+    /// Whether the fields of a group are of one width, some of them scalar
+    /// `float`s and some not, with more accesses of the former than casts
+    /// the structure costs.
+    fn mixed(&self, group: &Evidence, fields: &[StructField]) -> bool {
+        let floats = |field: &StructField| {
+            group
+                .accesses
+                .iter()
+                .filter(|access| {
+                    access.offset == field.offset as i64 && self.moves_lane(access.access)
+                })
+                .count()
+        };
+        let counts: Vec<usize> = fields.iter().map(floats).collect();
+        fields.iter().all(|field| field.bits == fields[0].bits)
+            && counts.contains(&0)
+            && counts.iter().sum::<usize>() > group.costs
+    }
+
     /// Whether the join `phi` is printed nowhere: no variable holds it and
     /// nothing the text prints reads it, or only further such joins.
     fn unprinted_join(&self, phi: ValueId, depth: usize) -> bool {
@@ -474,10 +507,11 @@ impl Pass<'_> {
         &self,
         nodes: &[(Owner, Vec<ValueId>)],
         entry: u64,
-        late: bool,
+        search: Search,
         inferred: &mut Inferred,
     ) -> Vec<(Owner, usize)> {
         let function = self.function;
+        let late = search != Search::Plain;
         let mut node_of: HashMap<ValueId, usize> = HashMap::new();
         for (index, (_, values)) in nodes.iter().enumerate() {
             for &value in values {
@@ -543,6 +577,7 @@ impl Pass<'_> {
                 None => Self::layout(&group.accesses, self.casts),
             };
             match laid {
+                Ok(fields) if search == Search::Mixed && !self.mixed(&group, &fields) => {}
                 Ok(fields) => {
                     let steps = group.passed.iter().filter(|step| {
                         !fields
