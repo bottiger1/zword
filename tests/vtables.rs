@@ -272,6 +272,20 @@ fn full_export(scratch: &Path, path: &Path, more: &[&str]) -> (Vec<Row>, Vec<Str
     (rows(&text), comments, serde_json::from_str(&reply).unwrap())
 }
 
+/// The last line that says what is left out, and whether the line on what
+/// cannot be seen ends the output.
+fn last_partial(comments: &[String]) -> (&str, bool) {
+    let partial = comments
+        .iter()
+        .rfind(|line| line.starts_with("# partial:"))
+        .map_or("", String::as_str);
+    let note = comments.last().is_some_and(|line| {
+        line.starts_with("# note: no symbol states the size of these tables")
+            && line.contains("cannot be seen or counted")
+    });
+    (partial, note)
+}
+
 fn read_back<'r>(rows: impl IntoIterator<Item = &'r Row>) -> Vec<(String, String)> {
     rows.into_iter()
         .map(|row| (row.kind.clone(), row.name.clone()))
@@ -401,7 +415,8 @@ fn a_class_with_a_long_type_name_is_listed() {
     let slots = table(&all, &class, "0");
     assert_eq!(slots.len(), 2, "{all:?}");
     assert!(slots.iter().all(|row| row.kind == "code"));
-    assert_eq!((&reply["status"], comments.len()), (&"complete".into(), 0));
+    assert_eq!((&reply["status"], comments.len()), (&"complete".into(), 1));
+    assert!(last_partial(&comments).1, "{comments:?}");
 }
 
 /// `arrays.cpp`: the one table is stored at the start of a new object. The
@@ -423,7 +438,8 @@ fn an_array_of_functions_is_no_vtable() {
         }
         assert_eq!(reply["status"], "partial", "{file}");
         assert_eq!(reply["left_out"], arrays, "{file}");
-        let last = comments.last().unwrap();
+        let (last, note) = last_partial(&comments);
+        assert!(note, "{comments:?}");
         assert!(last.contains("--inferred"), "{last}");
         assert!(last.contains(&format!(" {arrays} ")), "{last}");
         assert!(
@@ -495,7 +511,8 @@ fn tables_without_rtti_beside_others_are_counted() {
         let (all, comments, reply) = full_export(&scratch.0, &path, &[]);
         assert_eq!(reply["status"], "partial", "{file}");
         assert_eq!(reply["left_out"], 2, "{file}");
-        assert!(comments.last().unwrap().contains("--inferred"));
+        let (last, note) = last_partial(&comments);
+        assert!(last.contains("--inferred") && note, "{comments:?}");
         assert_eq!(table(&all, "Typed", "0").len(), 2, "{file}");
         let (more, _, _) = full_export(&scratch.0, &path, &["--inferred"]);
         let mut sizes: BTreeMap<u64, usize> = BTreeMap::new();
@@ -507,6 +524,44 @@ fn tables_without_rtti_beside_others_are_counted() {
         sizes.sort_unstable();
         assert_eq!(sizes, [1, 2], "{file}");
     }
+}
+
+/// `next.cpp`: a table ends where one begins whose address only data holds.
+/// In a section that the program can write such tables are counted.
+#[test]
+fn a_table_ends_where_data_points_to_the_next() {
+    let scratch = fixtures::Scratch::new("vtables-next");
+    for (file, slots) in [("next.dll", 2), ("merged.dll", 1)] {
+        let path = exported(file);
+        let (all, comments, reply) = full_export(&scratch.0, &path, &[]);
+        let typed = table(&all, "Typed", "0");
+        assert_eq!(typed.len(), 2, "{file}");
+        assert_eq!(reply["status"], "partial", "{file}");
+        assert!(last_partial(&comments).1, "{file}: {comments:?}");
+        assert!(reply["not_seen"].is_string());
+        let (more, _, _) = full_export(&scratch.0, &path, &["--inferred"]);
+        let mut next: BTreeMap<u64, usize> = BTreeMap::new();
+        for row in more.iter().filter(|row| row.source == "pointer_store") {
+            *next.entry(row.table).or_default() += 1;
+        }
+        assert_eq!(reply["left_out"], next.len(), "{file}");
+        let after = typed[0].table + 16;
+        assert_eq!(next.get(&after), Some(&slots), "{file}: {next:x?}");
+    }
+}
+
+/// `inside.cpp`: the size a symbol states is certain, whatever points into
+/// the table.
+#[test]
+fn a_pointer_into_a_sized_table_does_not_end_it() {
+    let scratch = fixtures::Scratch::new("vtables-inside");
+    let (all, comments, reply) = full_export(&scratch.0, &exported("inside.so"), &[]);
+    assert_eq!(
+        read_back(table(&all, "Typed", "0")),
+        expected(&[("code", "Typed::here()"), ("code", "Typed::there()")])
+    );
+    assert_eq!(reply["status"], "complete");
+    assert!(comments.is_empty() && reply["not_seen"].is_null());
 }
 
 /// `stream.cpp`: tables that hold only zeros are listed or counted. The

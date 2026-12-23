@@ -419,17 +419,10 @@ pub(super) fn read(
         .chain(foreign.iter().map(|&(word, _, _)| word - 8))
         .collect();
     starts.sort_unstable();
-    let mut sections: Vec<(u64, u64)> = image
-        .named_data_section_ranges()
-        .into_iter()
-        .map(|(_, start, end)| (start, end))
-        .collect();
-    sections.sort_unstable();
     let reader = Reader {
         data,
         groups,
         starts,
-        sections,
         inside_typeinfo: &inside_typeinfo,
     };
     for (word, class, offset_to_top) in headers {
@@ -626,8 +619,6 @@ struct Reader<'a> {
     /// Where the header of each table (its offset to the top) lies,
     /// ascending.
     starts: Vec<u64>,
-    /// The sections of the image's data, ascending.
-    sections: Vec<(u64, u64)>,
     inside_typeinfo: &'a dyn Fn(u64) -> bool,
 }
 
@@ -673,12 +664,6 @@ impl Reader<'_> {
             .starts
             .get(self.starts.partition_point(|&start| start < table))
             .copied();
-        let section = self.sections.partition_point(|&(start, _)| start <= table);
-        let section_end = section
-            .checked_sub(1)
-            .map(|at| self.sections[at].1)
-            .filter(|&end| table < end)
-            .unwrap_or(u64::MAX);
         let stop = next.unwrap_or(u64::MAX).min(group_end.unwrap_or(u64::MAX));
         let at_next = next == Some(stop);
         let slot_at = |at: u64| {
@@ -693,11 +678,6 @@ impl Reader<'_> {
             let at = table + 8 * slots.len() as u64;
             if at >= stop {
                 return (slots, if at_next { "next_table" } else { "symbol_end" });
-            }
-            // The next section is other data (the lists of functions the
-            // loader calls).
-            if at >= section_end {
-                return (slots, "non_code_word");
             }
             if let Some(target) = slot_at(at) {
                 if slots.len() == MAX_SLOTS {
