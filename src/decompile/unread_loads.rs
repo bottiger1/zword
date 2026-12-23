@@ -44,6 +44,12 @@ pub(super) fn mark(function: &mut Function) {
         return;
     }
     let read = read_values(function);
+    let unread = |(slot, value): (usize, &Value)| {
+        matches!(value.op, Op::Load { .. }) && value.class != Class::Mem && !read[slot]
+    };
+    if !function.values.iter().enumerate().any(unread) {
+        return;
+    }
     let computed_with = computed_with(function);
     let frame = frame_addresses(function);
     let handed_on = handed_on_vectors(function);
