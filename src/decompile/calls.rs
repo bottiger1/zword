@@ -1843,6 +1843,20 @@ fn untouched_floats(function: &Function, site: &CallSite, callees: &dyn CalleeSo
     })
 }
 
+/// Whether the function put the value of the XMM register `arg` there and no
+/// instruction of it reads that value, whole or by its low lane.
+fn read_by_nothing(function: &Function, arg: &Arg) -> bool {
+    float_held(function, arg) == Held::Set
+        && !read_by_an_instruction(function, arg.value)
+        && match &function.value(arg.value).op {
+            Op::Ext { v, .. } | Op::Insert { lo: 0, v, .. } => {
+                !read_by_another(function, *v, arg.value)
+            }
+            Op::Phi { .. } => false,
+            _ => true,
+        }
+}
+
 /// How many vector registers a System V call says in AL that its variable
 /// arguments use; `None` where the function sets no such number.
 fn vector_count(function: &Function, site: &CallSite) -> Option<u8> {
@@ -4886,7 +4900,17 @@ fn sysv_float_arguments(
                 }
             })
             .collect();
-    end_before_untouched(&mut entries, 0, untouched_floats(function, site, callees));
+    // What nothing in the function reads it does not keep over the call: it
+    // was loaded for the call, whatever the callee does with it.
+    let loaded = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            entry.is_some_and(|(arg, ..)| !arg.spare && read_by_nothing(function, arg))
+        })
+        .fold(0, |mask, (index, _)| mask | 1 << index);
+    let untouched = untouched_floats(function, site, callees) & !loaded;
+    end_before_untouched(&mut entries, 0, untouched);
     if entries.iter().all(Option::is_none) {
         return Vec::new();
     }

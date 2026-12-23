@@ -176,6 +176,18 @@ fn a_number_handed_on_to_a_variadic_function_is_marked() {
     assert!(line.contains("2.5") && !line.contains(", ?"), "{line}");
 }
 
+/// The code loads three numbers for the call. The callee ignores them and
+/// leaves XMM2 alone, but nothing else reads what was loaded there.
+#[test]
+fn every_number_loaded_for_a_call_is_shown() {
+    let text = Fixture::of("numbers_gcc.so").text("three_loaded");
+    let call = text.lines().find(|line| line.contains("ignores"));
+    let call = call.unwrap_or_else(|| panic!("{text}"));
+    let places = ["10.0", "53.0", "47.0"].map(|number| call.find(number));
+    assert!(places.iter().all(Option::is_some), "{call}");
+    assert!(places.is_sorted(), "{call}");
+}
+
 /// `ignores(short, double, u64, short, double)` does not read its `double`
 /// in XMM1, and passes a `float` in XMM1 itself: RDX is a parameter of
 /// neither function, and no call of `ignores` has it.
