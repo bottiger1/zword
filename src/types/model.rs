@@ -460,6 +460,23 @@ pub struct Global {
     pub linkage_name: Option<String>,
     pub address: u64,
     pub ty: Ty,
+    /// The names the public symbols give at the address (a PDB only): the
+    /// linker leaves one place to identical read-only data, and each of
+    /// its names. 0 where there are none.
+    pub publics: usize,
+}
+
+/// A function the debug information has no record of beside its public
+/// symbol: a name and an address, and no prototype.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicFunction {
+    /// The qualified name `linkage_name` decodes to, or it as it is.
+    pub name: String,
+    /// The first of the symbols at the address, by the name's bytes.
+    pub linkage_name: String,
+    pub address: u64,
+    /// The symbols there: more than one where the linker merged functions.
+    pub names: usize,
 }
 
 /// Facts that tie a debug file to an image.
@@ -489,6 +506,8 @@ pub struct DebugInfo {
     pub types: Vec<TypeDef>,
     pub functions: Vec<Function>,
     pub globals: Vec<Global>,
+    /// The functions only the public symbols name.
+    pub public_functions: Vec<PublicFunction>,
     /// Compilation units (DWARF) or modules (PDB) read, and how many could
     /// not be read.
     pub units: usize,
