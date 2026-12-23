@@ -178,3 +178,12 @@ fn a_computation_on_a_moved_address_is_no_number() {
         }
     }
 }
+
+/// The number of vector registers a call passes is read from AL, which a
+/// load just before the call may have written: that makes it no argument.
+#[test]
+fn a_read_before_a_call_stays_in_the_text() {
+    let store = fixtures::Scratch::new("read_before_call");
+    let text = text(&store.0, "moved_addresses/moved.so", "read_then_call");
+    assert!(text.contains(" = *(uint32_t*)"), "{text}");
+}
