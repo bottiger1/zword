@@ -54,6 +54,7 @@ const UNREAD_CODE: &str = "code that could not be read";
 const UNREAD_JUMP: &str = "a jump to code that is no function";
 const UNREAD_PARTS: &str = "more parts than are read";
 const UNREAD_TEXT: &str = "a text that could not be read";
+const UNREAD_CONSTANT: &str = "a constant that could not be read";
 const UNREAD_CONTENTS: &str = "the contents of named data";
 const UNNAMED_DATA: &str = "data without a name";
 const UNNAMED_POINTER: &str = "a pointer without a name";
@@ -136,6 +137,11 @@ pub(super) struct Facts {
     callees: BTreeMap<Fact, BTreeSet<u32>>,
     /// Data of other modules is used.
     outside: bool,
+    /// What the tables of its switches hold.
+    switches: BTreeSet<u64>,
+    /// Data without a name is read at a place that the code computes: a
+    /// [`Kind::Constant`] has the first of its values only.
+    indexed: bool,
     /// The names in [`Kind::Data`] that are those of functions of the build.
     functions: BTreeSet<String>,
     unread: BTreeSet<&'static str>,
@@ -419,7 +425,8 @@ impl<'a> Build<'a> {
     fn data(&self, function: u32, reference: &Reference, contents: bool, facts: &mut Facts) {
         let (address, width) = (reference.target, u64::from(reference.width));
         let place = self.features.place_at(address, reference.access());
-        if place.is_some_and(|place| place.jump_table) {
+        if let Some(place) = place.filter(|place| place.jump_table) {
+            facts.switches.insert(place.content);
             return;
         }
         if place.is_some_and(|place| place.text && !place.writable) {
@@ -458,9 +465,10 @@ impl<'a> Build<'a> {
             }
             let value = self.image.read_mapped_bytes(address, width as usize);
             let Ok(bytes) = value else {
-                facts.unread.insert("a constant that could not be read");
+                facts.unread.insert(UNREAD_CONSTANT);
                 return;
             };
+            facts.indexed |= reference.indexed;
             facts.add(Kind::Constant, constant(&bytes.bytes), 0);
             return;
         }
@@ -1006,6 +1014,9 @@ pub(super) fn is_virtual_table(name: &str) -> bool {
 
 const ONE_SIDE: &str = "data that only one of the two functions uses";
 const OTHER_TEXT: &str = "a text without a name that is another, or that one of the two lacks";
+const OTHER_CONSTANT: &str =
+    "a constant without a name that is another, or that one of the two lacks";
+const OTHER_SWITCH: &str = "the table of a switch, which holds something else";
 const UNKNOWN_DATA: &str =
     "data that the diff takes for changed, though none that was compared here is";
 
@@ -1032,7 +1043,9 @@ pub(super) fn changed_data<'a>(
         for what in [
             UNREAD_CODE,
             UNREAD_PARTS,
+            UNREAD_JUMP,
             UNREAD_TEXT,
+            UNREAD_CONSTANT,
             UNNAMED_DATA,
             UNNAMED_POINTER,
         ] {
@@ -1042,6 +1055,31 @@ pub(super) fn changed_data<'a>(
         }
         if facts.outside {
             out.unread.insert(contents::OUTSIDE);
+        }
+        if facts.indexed {
+            out.unread.insert(UNNAMED_DATA);
+        }
+    }
+    let constants = |facts: &Facts| -> BTreeSet<String> {
+        let all = facts.counts.keys().filter(|fact| fact.0 == Kind::Constant);
+        all.map(|fact| fact.1.clone()).collect()
+    };
+    if constants(left.facts) != constants(right.facts) {
+        out.unread.insert(OTHER_CONSTANT);
+    }
+    if left.facts.switches != right.facts.switches {
+        out.unread.insert(OTHER_SWITCH);
+    }
+    // Named by a symbol that has no object to compare.
+    for side in [left, right] {
+        let mut named = side
+            .facts
+            .takes
+            .iter()
+            .filter(|(fact, _)| fact.0 == Kind::Data);
+        let lost = |one: &Use| side.build.start_of(one.reference.target).is_none();
+        if named.any(|(_, uses)| uses.iter().any(lost)) {
+            out.unread.insert(contents::NO_SIZE);
         }
     }
     let name = |side: Side<'_, 'a>, start: u64| {

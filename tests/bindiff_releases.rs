@@ -839,6 +839,55 @@ fn a_text_with_a_name_is_data() {
 }
 
 #[test]
+fn a_constant_without_a_name_that_changed_is_counted() {
+    let scratch = Scratch::new("bindiff-releases-constants");
+    let store = scratch.0.join("store");
+    let args = ["--view", "changed", "--changed-data"];
+    let why = |builds: [&str; 2], function: &str| -> Vec<String> {
+        let args = [&args[..], &["--name-contains", function]].concat();
+        let (reply, rows) = rows_of(&store, builds, &args);
+        let (pairs, reasons) = not_compared(&reply);
+        let rest = reply["filters"]["pairs_without_changed_data"].as_u64();
+        let total = rows.len() as u64 + pairs + rest.expect("a count");
+        assert_eq!(total, 1, "{builds:?} {function}: {reply}");
+        let row = (!rows.is_empty()).then_some("a row");
+        reasons.into_iter().chain(row).map(str::to_owned).collect()
+    };
+    let constant = "a constant without a name that is another, or that one of the two lacks";
+    let switch = "the table of a switch, which holds something else";
+    let gcc = ["constants_1.so", "constants_2.so"];
+    for (function, expected) in [
+        ("scale_float", &[constant][..]),
+        ("scale_double", &[constant]),
+        ("scale_vector", &[constant]),
+        ("one_more", &[constant]),
+        ("reordered", &[switch]),
+        ("of_thread", &["data without a name"]),
+        ("from_list", &["a row"]),
+        // The number in the instruction changed, and no data.
+        ("same_float", &[]),
+        ("same_switch", &[]),
+        ("no_data", &[]),
+    ] {
+        assert_eq!(why(gcc, function), expected, "{function}");
+    }
+    // Without its symbol the list has no known end.
+    let stripped = ["constants_stripped_1.so", "constants_stripped_2.so"];
+    assert_eq!(why(stripped, "from_list"), ["data without a name"]);
+    assert_eq!(why(stripped, "scale_float"), [constant]);
+    let msvc = ["constants_1.dll", "constants_2.dll"];
+    for function in ["scale_float", "scale_double", "scale_vector", "one_more"] {
+        assert_eq!(why(msvc, function), [constant], "{function}");
+    }
+    for function in ["same_float", "no_data"] {
+        assert_eq!(why(msvc, function), [""; 0], "{function}");
+    }
+    for function in ["from_list", "of_thread", "reordered"] {
+        assert_ne!(why(msvc, function), [""; 0], "{function}");
+    }
+}
+
+#[test]
 fn another_instance_gives_no_record_size_that_the_table_speaks_against() {
     let scratch = Scratch::new("bindiff-releases-sizes");
     let store = scratch.0.join("store");
