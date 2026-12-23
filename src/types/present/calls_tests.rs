@@ -174,7 +174,7 @@ fn an_argument_in_its_float_s_place_needs_no_note() {
 /// registers in a marked comment. A callee that reads them itself keeps
 /// them in both.
 #[test]
-fn registers_past_the_prototype_are_a_marked_guess() {
+fn registers_past_the_prototype_go_only_with_proof() {
     let prototypes = &[
         ("0x6000", "uint64_t one(uint64_t a)"),
         ("0x6100", "uint64_t two(uint64_t a)"),
@@ -185,13 +185,10 @@ fn registers_past_the_prototype_are_a_marked_guess() {
         "    return sub_6100(rcx, rdx);",
         "}",
     ];
-    for (readable, first) in [
-        (false, "    one(rcx, rdx, 5);"),
-        (true, "    one(rcx /*~ also rdx, r8 */);"),
-    ] {
+    for readable in [false, true] {
         let code = Code(&[(0x6000, 1, false), (0x6100, 2, true)], readable);
         let shown = shown(Abi::WIN64, prototypes, &code, &texts);
-        assert_eq!(shown[1], first);
+        assert_eq!(shown[1], "    one(rcx, rdx, 5);");
         assert_eq!(shown[2], "    return two(rcx, rdx);");
     }
     // Code that was not read at all may read them itself.
@@ -207,7 +204,7 @@ fn a_register_read_for_nothing_is_no_parameter() {
         ("0x5000", "void top(uint64_t a)"),
         ("0x6000", "uint64_t one(uint64_t a)"),
     ];
-    let code = Code(&[(0x6000, 1, false)], true);
+    let code = Code(&[(0x6000, 1, true)], true);
     let texts = |last: &'static str| {
         [
             "uint64_t sub_5000(uint64_t rcx, uint64_t rdx) {",
@@ -218,8 +215,16 @@ fn a_register_read_for_nothing_is_no_parameter() {
         ]
     };
     let dropped = shown(Abi::WIN64, prototypes, &code, &texts("    return;"));
-    assert_eq!(dropped[0], "void top(uint64_t a) {");
-    assert_eq!(dropped[2], "    one(a /*~ also rdx */);");
+    assert!(
+        dropped[0].starts_with("void top(uint64_t a) {"),
+        "{dropped:?}"
+    );
+    assert_eq!(dropped[2], "    one(a);");
+    // Where the callee's code may go on to read RDX, it is one.
+    let code = Code(&[(0x6000, 1, false)], true);
+    let kept = shown(Abi::WIN64, prototypes, &code, &texts("    return;"));
+    assert!(kept[0].contains("rdx"), "{kept:?}");
+    assert_eq!(kept[2], "    one(a, v1);");
     let read = shown(Abi::WIN64, prototypes, &code, &texts("    g_10 = v1;"));
     assert!(read[0].contains("rdx"), "{read:?}");
 }
