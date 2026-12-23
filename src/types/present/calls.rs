@@ -1,0 +1,932 @@
+//! Calls under a known prototype: what a parameter's type makes of the
+//! argument printed for it, the registers past the parameters, and the
+//! results of functions that return nothing.
+
+use super::*;
+use crate::decompile::guesses;
+
+/// Starts the comment of the readable view that names the registers a call
+/// may pass past its prototype's parameters: ` /*~ also rdx, r8 */`.
+pub(crate) const BEYOND: &str = " /*~ also ";
+
+/// How a call's argument stands for the one byte a parameter reads.
+#[derive(Debug, PartialEq, Eq)]
+struct LowByte {
+    /// Where the byte's value starts in the argument: what stands before is
+    /// the note of the bits written, or the bits above.
+    from: usize,
+    /// The byte is this number.
+    literal: Option<u64>,
+}
+
+/// The part of `argument` that gives its low byte: past `/*low 8*/ `, and
+/// `low` of `(upper & 0xffffffffffffff00) | low` where `low` is one byte.
+fn low_byte(argument: &str) -> LowByte {
+    let mut from = 0;
+    if let Some(rest) = argument.strip_prefix("/*low 8*/ ") {
+        from = argument.len() - rest.len();
+    }
+    let value = &argument[from..];
+    if let Some((upper, low)) = guesses::byte_merge(value)
+        && pure_argument(upper)
+        && (low.starts_with("(uint8_t)") && whole_cast(low)
+            || is_identifier(low)
+            || literal_value(low).is_some_and(|value| value <= 0xff))
+    {
+        from = argument.len() - low.len();
+    }
+    LowByte {
+        from,
+        literal: literal_value(&argument[from..]).map(|value| value & 0xff),
+    }
+}
+
+/// Whether the cast `text` starts with converts all of it: `(uint8_t)x`,
+/// `(uint8_t)(a + b)`, not `(uint8_t)a + b`.
+fn whole_cast(text: &str) -> bool {
+    let Some((_, value)) = text.split_once(')') else {
+        return false;
+    };
+    is_identifier(value)
+        || value.starts_with('(')
+            && operand::enclosing(text, text.len() - 1, text.len() - 1)
+                == Ok(Some((text.len() - value.len(), text.len() - 1)))
+}
+
+/// `Y` of `__float_bits(Y)`, where that call is the whole of `text`: its
+/// range.
+fn bits_of(text: &str, size: u64) -> Option<(usize, usize)> {
+    let open = if size == 4 {
+        "__float_bits("
+    } else {
+        "__double_bits("
+    };
+    let inner = text.strip_prefix(open)?.strip_suffix(')')?;
+    let mut depth = 0usize;
+    for byte in inner.bytes() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+    }
+    (depth == 0).then_some((open.len(), text.len() - 1))
+}
+
+/// The length of the variable or member `text` starts with: `v1`,
+/// `s->list[2].mode`.
+fn place_length(text: &str) -> usize {
+    let word = |text: &str| {
+        text.bytes()
+            .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            .count()
+    };
+    let mut at = word(text);
+    if at == 0 {
+        return 0;
+    }
+    loop {
+        let rest = &text[at..];
+        if let Some(member) = rest
+            .strip_prefix("->")
+            .map(word)
+            .filter(|&length| length > 0)
+        {
+            at += 2 + member;
+        } else if let Some(member) = rest.strip_prefix('.').map(word).filter(|&n| n > 0) {
+            at += 1 + member;
+        } else if rest.starts_with('[')
+            && let Ok(Some((_, close))) = operand::enclosing(rest, 1, 1)
+        {
+            at += close + 1;
+        } else {
+            return at;
+        }
+    }
+}
+
+/// Whether every `case` of the text shown is a number from 0 up as an
+/// `int`.
+pub(super) fn plain_labels(lines: &[SourceLine], edits: &[Vec<LineEdit>]) -> bool {
+    lines.iter().zip(edits).all(|(line, edits)| {
+        if !line.text.trim_start().starts_with("case ") {
+            return true;
+        }
+        let text = edited_line(line, edits);
+        operand::code(&text).is_some_and(|code| {
+            code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|word| word.starts_with(|c: char| c.is_ascii_digit()))
+                .all(|word| literal_value(word).is_some_and(|value| value <= i32::MAX as u64))
+        })
+    })
+}
+
+/// The variables of the text `lines` shows that nothing in it reads, with
+/// the lines that only give them a value.
+pub(super) fn unread_lines(lines: &[SourceLine], edits: &[Vec<LineEdit>]) -> BTreeSet<usize> {
+    let texts: Vec<String> = lines
+        .iter()
+        .zip(edits)
+        .map(|(line, edits)| edited_line(line, edits))
+        .collect();
+    crate::decompile::unread_text::unread_assignments(&texts)
+}
+
+/// The parameters of the stored header of the function at `entry` that no
+/// other line of the text `lines` shows names in its code, `unread` aside.
+pub(super) fn unnamed_params(
+    lines: &[SourceLine],
+    edits: &[Vec<LineEdit>],
+    unread: &BTreeSet<usize>,
+    entry: u64,
+) -> BTreeSet<String> {
+    let Some(header) = lines.iter().position(|line| own_header(line, entry)) else {
+        return BTreeSet::new();
+    };
+    let mut names: BTreeSet<String> = lines[header]
+        .tokens
+        .iter()
+        .filter(|token| token.kind == TokenKind::Param)
+        .filter_map(|token| {
+            let at = token.start as usize;
+            lines[header].text.get(at..at + usize::from(token.len))
+        })
+        .map(str::to_owned)
+        .collect();
+    for (index, (line, edits)) in lines.iter().zip(edits).enumerate() {
+        if index == header || line.text.starts_with("//") || unread.contains(&index) {
+            continue;
+        }
+        let text = edited_line(line, edits);
+        let code = operand::code(&text).unwrap_or(text);
+        for name in names_of(&code) {
+            names.remove(name);
+        }
+    }
+    names
+}
+
+/// `return f(x);` of a function declared `void`: the call alone, and a
+/// `return;` after it but where the function ends.
+pub(super) fn void_return(line: &SourceLine, last: bool, edits: &mut Vec<LineEdit>) {
+    if line.text.starts_with("//") || !line.text.trim_start().starts_with("return ") {
+        return;
+    }
+    edits.sort_by_key(|edit| (edit.start, edit.end));
+    let text = references::shown(line, edits);
+    let Some(code) = operand::code(&text.text) else {
+        return;
+    };
+    let from = code.len() - code.trim_start().len();
+    let Some(value) = code[from..].strip_prefix("return ") else {
+        return;
+    };
+    let value = value.trim_start();
+    let start = code.len() - value.len();
+    let Some(open) = value.find('(') else {
+        return;
+    };
+    // A function by name; `__float_bits(x)`, `_mm_add_ps(a, b)` are values.
+    let callee = &value[..open];
+    let called = !callee.starts_with('_')
+        && callee.starts_with(|c: char| c.is_ascii_alphabetic())
+        && callee
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'~'));
+    let closed = matches!(
+        operand::enclosing(value, open + 1, open + 1),
+        Ok(Some((_, close))) if value[close + 1..].trim() == ";"
+    );
+    if !called || !closed {
+        return;
+    }
+    text.remove(line, edits, from, start);
+    if !last {
+        let end = line.text.trim_end().len();
+        edits.push(LineEdit {
+            start: end,
+            end,
+            text: " return;".to_owned(),
+            kind: "return",
+            was: String::new(),
+        });
+    }
+    edits.sort_by_key(|edit| (edit.start, edit.end));
+}
+
+/// Where `code` names the stack pointer, `rsp - 0x28` as a whole, and the
+/// offset from it.
+pub(super) fn stack_addresses(code: &str, stack_pointer: &str) -> Vec<(usize, usize, i64)> {
+    let word = |b: Option<u8>| b.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_');
+    code.match_indices(stack_pointer)
+        .filter_map(|(from, name)| {
+            let end = from + name.len();
+            if word(code[..from].bytes().next_back()) || word(code[end..].bytes().next()) {
+                return None;
+            }
+            let rest = &code[end..];
+            let (sign, digits) = match rest.strip_prefix(" - ") {
+                Some(digits) => (-1, digits),
+                None => (1, rest.strip_prefix(" + ").unwrap_or("")),
+            };
+            let length = digits.bytes().take_while(|&b| word(Some(b))).count();
+            let value = literal_value(&digits[..length])
+                .filter(|_| {
+                    // `rsp - 0x28 * v1` is no such offset.
+                    !digits[length..].starts_with(" *") && !digits[length..].starts_with(" <<")
+                })
+                .and_then(|value| i64::try_from(value).ok());
+            Some(match value {
+                Some(value) => (from, end + 3 + length, sign * value),
+                None => (from, end, 0),
+            })
+        })
+        .collect()
+}
+
+impl Context<'_> {
+    /// Finds the frame slots with a name whose bytes the text also reaches
+    /// otherwise: by the address, which a call or an index takes, or by an
+    /// access of another size. `count = 1; f(rsp - 0x20);` does not say that
+    /// `f` sees `count`.
+    pub(super) fn plan_slots(&mut self, function: &[SourceLine]) {
+        self.aliased_slots.clear();
+        if self.slots.is_empty() {
+            return;
+        }
+        let named: Vec<(i64, i64, bool)> = self
+            .slots
+            .iter()
+            .filter_map(|(&offset, var)| {
+                let size = i64::try_from(self.size_of(&var.ty)?).ok()?;
+                Some((offset, size, self.floating(&var.ty)))
+            })
+            .collect();
+        for line in function {
+            if line.text.starts_with("//") || !line.text.contains(self.stack_pointer) {
+                continue;
+            }
+            let Some(code) = operand::code(&line.text) else {
+                continue;
+            };
+            for (from, to, offset) in stack_addresses(&code, self.stack_pointer) {
+                let access = code[..from]
+                    .strip_suffix("*)(")
+                    .filter(|_| code[to..].starts_with(')'))
+                    .and_then(|before| before.rsplit_once("*("))
+                    .and_then(|(_, ty)| match ty {
+                        "float" => Some((4, true)),
+                        "double" => Some((8, true)),
+                        _ => {
+                            let bits = ty.trim_start_matches('u').strip_prefix("int")?;
+                            let bits: i64 = bits.strip_suffix("_t")?.parse().ok()?;
+                            Some((bits / 8, false))
+                        }
+                    });
+                let end = offset.saturating_add(access.map_or(1, |(size, _)| size));
+                for &(start, size, float) in &named {
+                    if offset < start.saturating_add(size)
+                        && start < end
+                        && !(offset == start && access == Some((size, float)))
+                    {
+                        self.aliased_slots.insert(start);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The `float` or `double` size of a parameter.
+    pub(super) fn scalar(&self, ty: &Ty) -> Option<u64> {
+        match self.strip(ty) {
+            Ty::Base {
+                encoding: Encoding::Float,
+                size: size @ (4 | 8),
+                ..
+            } => Some(u64::from(size)),
+            _ => None,
+        }
+    }
+
+    /// The edits that show the argument at `from..to` of `text` for a `bool`
+    /// parameter as the byte the callee reads: `true` for `1`, what is
+    /// written of the byte alone (`(v4 & ~0xff) | 1`), a value of one byte as
+    /// it is, any other through `(uint8_t)`. `cut` takes the changes that
+    /// leave a part of the argument out.
+    pub(super) fn bool_argument(
+        &self,
+        text: &str,
+        (from, to): (usize, usize),
+        out: &mut Vec<LineEdit>,
+        cut: &mut Vec<LineEdit>,
+    ) {
+        let argument = &text[from..to];
+        let low = low_byte(argument);
+        let edit = |start: usize, end: usize, new: &str| LineEdit {
+            start,
+            end,
+            text: new.to_owned(),
+            kind: "argument",
+            was: text[start..end].to_owned(),
+        };
+        if let Some(value @ (0 | 1)) = low.literal {
+            cut.push(edit(from, to, if value == 1 { "true" } else { "false" }));
+            return;
+        }
+        let start = from + low.from;
+        let value = &text[start..to];
+        if low.from > 0 {
+            cut.push(edit(from, start, ""));
+        }
+        let byte = value.starts_with("(uint8_t)") && whole_cast(value)
+            || is_identifier(value) && self.integer_widths.get(value) == Some(&1);
+        if byte {
+            return;
+        }
+        if is_identifier(value) {
+            out.push(edit(start, start, "(uint8_t)"));
+        } else {
+            out.push(edit(start, start, "(uint8_t)("));
+            out.push(edit(to, to, ")"));
+        }
+    }
+
+    /// The edits that show the argument at `from..to` of `text`, which a
+    /// stack slot passes, as the `float` or `double` of `size` bytes its
+    /// parameter is: the text has the slot's bits, which C would convert as
+    /// the integer they are.
+    pub(super) fn stack_number(
+        &self,
+        text: &str,
+        (mut from, to): (usize, usize),
+        size: u64,
+        out: &mut Vec<LineEdit>,
+    ) {
+        let edit = |start: usize, end: usize, new: String| LineEdit {
+            start,
+            end,
+            text: new,
+            kind: "argument",
+            was: text[start..end].to_owned(),
+        };
+        let mut narrow = false;
+        if let Some(rest) = text[from..to].strip_prefix("/*low ") {
+            let Some((bits, rest)) = rest.split_once("*/ ") else {
+                return;
+            };
+            if bits != "32" || size != 4 {
+                return;
+            }
+            narrow = true;
+            let start = to - rest.len();
+            out.push(edit(from, start, String::new()));
+            from = start;
+        } else if text[from..to].starts_with("/*") {
+            return;
+        }
+        let value = &text[from..to];
+        if let Some(bits) = literal_value(value)
+            && let Some(number) = own::float_literal(bits, size)
+        {
+            out.push(edit(from, to, number));
+        } else if let Some((start, end)) = bits_of(value, size) {
+            out.push(edit(from, from + start, String::new()));
+            out.push(edit(from + end, to, String::new()));
+        } else {
+            let word = size == 8
+                || narrow
+                || is_identifier(value) && self.integer_widths.get(value) == Some(&4);
+            let scalar = if size == 4 { "float" } else { "double" };
+            let (open, close) = if word {
+                (format!("__{scalar}_from_bits("), ")")
+            } else {
+                (format!("__{scalar}_from_bits((uint32_t)("), "))")
+            };
+            out.push(edit(from, from, open));
+            out.push(edit(to, to, close.to_owned()));
+        }
+    }
+
+    /// Drops the notes `/*float*/ ` and `/*double*/ ` of the arguments of
+    /// `line` whose place in the call says it: the callee's prototype has a
+    /// parameter of the very type there, and what is printed is a number of
+    /// it. Under System V, whose text lists the floating-point arguments
+    /// last, only where the prototype does too.
+    pub(super) fn placed_floats(&self, line: &SourceLine, edits: &mut Vec<LineEdit>) {
+        let text = line.text.as_str();
+        if !text.contains("/*float*/ ") && !text.contains("/*double*/ ") {
+            return;
+        }
+        let Some(code) = operand::code(text) else {
+            return;
+        };
+        for token in &line.tokens {
+            let Some(address) = called(token) else {
+                continue;
+            };
+            let after = token.start as usize + usize::from(token.len);
+            let Some(signature) = self.callee_signature(address) else {
+                continue;
+            };
+            let Some(spans) = call_arguments(text, after) else {
+                continue;
+            };
+            if signature.variadic
+                || spans.len() != signature.params.len()
+                || self.hidden_return(&signature) != Ok(None)
+                || self.folded(address)
+            {
+                continue;
+            }
+            let sizes: Vec<Option<u64>> = signature
+                .params
+                .iter()
+                .map(|(_, ty)| self.scalar(ty))
+                .collect();
+            let noted = |&(from, to): &(usize, usize)| match text[from..to].trim_start() {
+                argument if argument.starts_with("/*float*/ ") => Some(4),
+                argument if argument.starts_with("/*double*/ ") => Some(8),
+                _ => None,
+            };
+            // Every argument of its parameter's class, or the text places
+            // them otherwise than the prototype.
+            let registers = if self.abi.name == "win64" {
+                4
+            } else {
+                usize::MAX
+            };
+            let agrees = spans
+                .iter()
+                .zip(&sizes)
+                .enumerate()
+                .all(|(index, (span, size))| {
+                    noted(span) == *size || index >= registers && noted(span).is_none()
+                });
+            let last = self.abi.name == "win64"
+                || sizes
+                    .iter()
+                    .skip_while(|size| size.is_none())
+                    .all(Option::is_some);
+            if !agrees || !last {
+                continue;
+            }
+            for (&(from, to), size) in spans.iter().zip(&sizes) {
+                let (Some(size), Some(_)) = (size, noted(&(from, to))) else {
+                    continue;
+                };
+                let start = from + text[from..to].len() - text[from..to].trim_start().len();
+                let note = if *size == 4 {
+                    "/*float*/ "
+                } else {
+                    "/*double*/ "
+                };
+                let at = start + note.len();
+                let end = from + text[from..to].trim_end().len();
+                if self.shown_number(line, &code, (at, end), *size, edits) {
+                    own::replace(edits, text, start, at, String::new(), "argument");
+                }
+            }
+        }
+    }
+
+    /// Whether `at..end` of `line` is a number of `size` bytes as `edits`
+    /// show it.
+    fn shown_number(
+        &self,
+        line: &SourceLine,
+        code: &str,
+        (at, end): (usize, usize),
+        size: u64,
+        edits: &[LineEdit],
+    ) -> bool {
+        let end = at + code[at..end].trim_end().len();
+        let within: Vec<&LineEdit> = edits
+            .iter()
+            .filter(|edit| at <= edit.start && edit.end <= end)
+            .collect();
+        // One edit straddles the argument.
+        if edits
+            .iter()
+            .any(|edit| edit.start < at && at < edit.end || edit.start < end && end < edit.end)
+        {
+            return false;
+        }
+        if let [edit] = within[..]
+            && (edit.start, edit.end) == (at, end)
+        {
+            let member = edit.kind == "argument"
+                && self.float_member(code, &edit.was, at, size).as_ref() == Some(&edit.text);
+            let parameter = edit.kind == "parameter"
+                && self
+                    .vars
+                    .get(&edit.was)
+                    .is_some_and(|var| self.scalar(&var.ty) == Some(size));
+            return member || parameter;
+        }
+        let opens = if size == 4 {
+            ["__float_from_bits(", "_mm_cvtss_f32((__m128)(", "*(float*)"]
+        } else {
+            [
+                "__double_from_bits(",
+                "_mm_cvtsd_f64((__m128d)(",
+                "*(double*)",
+            ]
+        };
+        if within
+            .iter()
+            .any(|edit| edit.start == at && opens.contains(&edit.text.as_str()))
+        {
+            return true;
+        }
+        // The bits taken of a number, and only that taken away.
+        let value = &code[at..end];
+        if let Some((from, to)) = bits_of(value, size)
+            && within.len() == 2
+            && within[0].text.is_empty()
+            && within[1].text.is_empty()
+            && (within[0].start, within[0].end) == (at, at + from)
+            && (within[1].start, within[1].end) == (at + to, end)
+        {
+            return self.printed_kind(line, code, at + from, at + to) == Kind::Float(size);
+        }
+        within.is_empty() && self.printed_kind(line, code, at, end) == Kind::Float(size)
+    }
+
+    /// Whether identical code folding merged the function at `callee` with
+    /// one that passes its values otherwise.
+    pub(super) fn folded(&self, callee: u64) -> bool {
+        self.set
+            .get(store::SIGNATURE, &annotations::address_key(callee))
+            .is_some_and(|entry| store::unpack(&entry.value)["folded_passing_differs"] == true)
+    }
+
+    /// Shows what a function that returns `bool` leaves in AL as `true` or
+    /// `false` where the value at `at..semi` of `text` gives that byte as a
+    /// number: `return (v1 & 0xffffffffffffff00) | 0;` is `return false;`.
+    pub(super) fn bool_byte(
+        &self,
+        text: &str,
+        (at, semi): (usize, usize),
+        edits: &mut Vec<LineEdit>,
+    ) -> bool {
+        let value = &text[at..semi];
+        let value = value
+            .strip_prefix("(uint8_t)")
+            .filter(|_| whole_cast(value))
+            .map_or(value, |inner| {
+                inner
+                    .strip_prefix('(')
+                    .and_then(|inner| inner.strip_suffix(')'))
+                    .unwrap_or(inner)
+            });
+        let Some(byte @ (0 | 1)) = low_byte(value).literal else {
+            return false;
+        };
+        let new = if byte == 1 { "true" } else { "false" };
+        own::replace(edits, text, at, semi, new.to_owned(), "return")
+    }
+
+    /// Leaves out the integer conversion of a value of an enum where C has
+    /// the enum itself: `switch ((uint32_t)mode)`, `(uint32_t)s->mode ==
+    /// ON`, an argument of a parameter and the value of a variable of that
+    /// enum. `labels`: no `case` of the text is negative as an `int`.
+    pub(super) fn enum_conversions(
+        &self,
+        line: &SourceLine,
+        labels: bool,
+        edits: &mut Vec<LineEdit>,
+    ) {
+        if line.text.starts_with("//") {
+            return;
+        }
+        edits.sort_by_key(|edit| (edit.start, edit.end));
+        let text = references::shown(line, edits);
+        if !text.text.contains("(uint32_t)") {
+            return;
+        }
+        let Some(code) = operand::code(&text.text) else {
+            return;
+        };
+        const CAST: &str = "(uint32_t)";
+        let mut cut = Vec::new();
+        for (at, _) in code.match_indices(CAST) {
+            let from = at + CAST.len();
+            let to = from + place_length(&code[from..]);
+            if to == from || code[to..].starts_with('(') {
+                continue;
+            }
+            let Some(values) = self
+                .place(&code[from..to])
+                .and_then(|ty| self.enum_of_type(&ty))
+                .filter(|values| values.size == 4)
+            else {
+                continue;
+            };
+            let (before, after) = (&code[..at], &code[to..]);
+            let same = |ty: &Ty| self.canonical(ty, 0) == self.canonical(&values.ty, 0);
+            let alone = before.ends_with(['(', ' '])
+                && !before
+                    .trim_end()
+                    .ends_with(['+', '-', '*', '/', '%', '<', '>', '=', '!', '~', '^'])
+                || ["= ", "&& ", "|| "].iter().any(|end| {
+                    before.ends_with(end) && !before.ends_with("== ") && !before.ends_with("!= ")
+                });
+            let compared = ["== ", "!= "].iter().any(|operator| {
+                after
+                    .strip_prefix(' ')
+                    .and_then(|after| after.strip_prefix(operator))
+                    .is_some_and(|other| {
+                        let length = place_length(other);
+                        let (other, rest) = other.split_at(length);
+                        let closed = [")", ";", " &&", " ||", " ?"]
+                            .iter()
+                            .any(|end| rest.starts_with(end));
+                        closed
+                            && (values
+                                .enumerators
+                                .iter()
+                                .any(|(name, value)| name == other && *value >= 0)
+                                || literal_value(other)
+                                    .is_some_and(|value| value <= i32::MAX as u64))
+                    })
+            });
+            let switched = labels && before.trim_start() == "switch (" && after.trim_end() == ") {";
+            let given = after.starts_with(';')
+                && before
+                    .trim_start()
+                    .strip_suffix(" = ")
+                    .is_some_and(|place| {
+                        let place = place.rsplit(' ').next().unwrap_or(place);
+                        self.place(place).is_some_and(|ty| same(&ty))
+                    });
+            let passed = after.starts_with([',', ')'])
+                && line.tokens.iter().any(|token| {
+                    let Some(signature) = called(token)
+                        .filter(|&callee| !self.folded(callee))
+                        .and_then(|callee| self.callee_signature(callee))
+                    else {
+                        return false;
+                    };
+                    let after = token.start as usize + usize::from(token.len);
+                    let Some(open) = text.place(after, line) else {
+                        return false;
+                    };
+                    call_arguments(&code, open).is_some_and(|spans| {
+                        signature.params.iter().enumerate().any(|(index, (_, ty))| {
+                            self.printed_position(&signature, index)
+                                .and_then(|position| spans.get(position))
+                                .is_some_and(|&(start, end)| {
+                                    let argument = &code[start..end];
+                                    let lead = argument.len() - argument.trim_start().len();
+                                    (start + lead, start + argument.trim_end().len()) == (at, to)
+                                        && same(ty)
+                                })
+                        })
+                    })
+                });
+            if switched || given || passed || alone && compared {
+                cut.push((at, from));
+            }
+        }
+        for (from, to) in cut.into_iter().rev() {
+            text.remove(line, edits, from, to);
+        }
+        edits.sort_by_key(|edit| (edit.start, edit.end));
+    }
+
+    /// The registers of the arguments `positions`, as the comment of the
+    /// readable view names them; None where one is on the stack.
+    pub(super) fn beyond(&self, positions: std::ops::Range<usize>) -> Option<String> {
+        let registers = store::argument_registers(&self.abi);
+        let count = if self.abi.name == "win64" { 4 } else { 6 };
+        let names: Vec<&str> = positions
+            .map(|position| {
+                registers
+                    .get(position)
+                    .copied()
+                    .filter(|_| position < count)
+            })
+            .collect::<Option<_>>()?;
+        (!names.is_empty()).then(|| format!("{BEYOND}{} */", names.join(", ")))
+    }
+
+    /// The lines of `function` that give a variable what a function
+    /// returning nothing left in RAX, where nothing reads the variable
+    /// before it gets another value: the call stands alone.
+    pub(super) fn plan_void_results(&mut self, function: &[SourceLine], void: bool) {
+        self.void_calls.clear();
+        let mut codes: Vec<Option<String>> = Vec::new();
+        for (index, line) in function.iter().enumerate() {
+            let calls = line.tokens.iter().any(|token| {
+                let start = token.start as usize;
+                called(token).is_some_and(|address| {
+                    line.text[..start].contains(" = ")
+                        && self.callee_signature(address).is_some_and(|signature| {
+                            matches!(signature.ret, None | Some(Ty::Void))
+                                && !self.is_library_copy(address, &signature)
+                        })
+                })
+            });
+            if !calls {
+                continue;
+            }
+            if codes.is_empty() {
+                codes = function
+                    .iter()
+                    .map(|line| operand::code(&line.text))
+                    .collect();
+            }
+            if let Some(range) = self.unread_result(function, &codes, index, void) {
+                self.void_calls.insert(index, range);
+            }
+        }
+    }
+
+    /// The range of `v = ` before the call that is the whole value of line
+    /// `index`, where nothing reads that value of `v`.
+    fn unread_result(
+        &self,
+        function: &[SourceLine],
+        codes: &[Option<String>],
+        index: usize,
+        void: bool,
+    ) -> Option<(usize, usize)> {
+        let code = codes[index].as_deref()?;
+        let steps = own::moves(code);
+        let [step] = steps.as_slice() else {
+            return None;
+        };
+        let name = &code[step.place.0..step.place.1];
+        // `f(x) /* arguments inferred */`
+        let end = step.value.0 + code[step.value.0..step.value.1].trim_end().len();
+        if !own::is_value(name) || !self.is_call(&function[index], code, step.value.0, end) {
+            return None;
+        }
+        let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let innermost = |order: &Order, line: usize| {
+            order
+                .blocks
+                .iter()
+                .copied()
+                .filter(|&(open, close)| open <= line && line < close)
+                .max_by_key(|&(open, _)| open)
+        };
+        let named = |code: &str| -> Vec<(usize, usize)> {
+            code.match_indices(name)
+                .map(|(at, _)| (at, at + name.len()))
+                .filter(|&(at, end)| {
+                    let bytes = code.as_bytes();
+                    !(at > 0 && word(bytes[at - 1])) && !bytes.get(end).is_some_and(|&b| word(b))
+                })
+                .collect()
+        };
+        // The call is given what the variable held.
+        if named(code).len() != 1 {
+            return None;
+        }
+        // How a line names it: not at all or without reading it, as the
+        // place of a value, or any other way.
+        let mut others = false;
+        let mut reads: Vec<usize> = Vec::new();
+        let mut writes: Vec<usize> = Vec::new();
+        for (at, code) in codes.iter().enumerate() {
+            let code = code.as_deref()?;
+            let places = named(code);
+            if places.is_empty() || at == index {
+                continue;
+            }
+            // The value a `void` function's text still returns: `return;`.
+            if void
+                && return_keyword(code).is_some_and(|keyword| {
+                    code[keyword + "return".len()..]
+                        .trim()
+                        .trim_end_matches(';')
+                        == name
+                })
+            {
+                continue;
+            }
+            others = true;
+            let step = own::moves(code)
+                .into_iter()
+                .find(|step| places.contains(&step.place));
+            if step.is_some() && places.len() == 1 {
+                // `v = x;`, not under a condition on its line.
+                if code.trim_start().starts_with(&format!("{name} = ")) {
+                    writes.push(at);
+                }
+            } else if !own::declares(code, name) {
+                reads.push(at);
+            }
+        }
+        if step.declares {
+            // The declaration goes with it.
+            if others {
+                return None;
+            }
+        } else if !reads.is_empty() {
+            let order = Order::new(codes);
+            if order.jumps {
+                return None;
+            }
+            // The next value every way from here comes to: in a block around
+            // the call, with nothing between that leaves the block for a
+            // place behind it.
+            let next = writes.iter().copied().find(|&write| {
+                write > index
+                    && innermost(&order, write)
+                        .is_none_or(|(open, close)| (open..close).contains(&index))
+                    && !codes[index..write].iter().any(|code| {
+                        code.as_deref().is_none_or(|code| {
+                            ["break", "continue", "switch ("]
+                                .iter()
+                                .any(|jump| code.contains(jump))
+                                || code.trim_start().starts_with("case ")
+                                || code.trim_start().starts_with("default:")
+                        })
+                    })
+            });
+            let read =
+                reads.iter().any(|&read| match next {
+                    Some(next) => {
+                        (index..=next).contains(&read)
+                            || order.blocks.iter().zip(&order.loops).any(
+                                |(&(open, close), &looped)| {
+                                    looped
+                                        && (open..=close).contains(&index)
+                                        && (open..=close).contains(&read)
+                                        && !(open..=close).contains(&next)
+                                },
+                            )
+                    }
+                    None => order.reaches(codes, index, read),
+                });
+            if read {
+                return None;
+            }
+        }
+        let start = code.len() - code.trim_start().len();
+        // `if (c) v = f();` keeps its condition.
+        let from = if step.declares { start } else { step.place.0 };
+        Some((from, step.value.0))
+    }
+
+    /// The edit that leaves out the variable [`Self::plan_void_results`]
+    /// found unread on line `index` of the function.
+    pub(super) fn void_call(&self, line: &SourceLine, index: usize, edits: &mut Vec<LineEdit>) {
+        if let Some(&(from, to)) = self.void_calls.get(&index) {
+            own::replace(edits, &line.text, from, to, String::new(), "return");
+        }
+    }
+
+    /// `return (uint64_t)(uint32_t)(c ? RED : BLUE);` of a function that
+    /// returns the enum: C gives the conditional the enum's value without
+    /// the conversions, all of which hold an `int`'s values from 0 up.
+    pub(super) fn enum_return(
+        &self,
+        line: &SourceLine,
+        returned: Option<&EnumValues>,
+        edits: &mut Vec<LineEdit>,
+    ) {
+        let (Some(values), Some(code)) = (returned, operand::code(&line.text)) else {
+            return;
+        };
+        if !edits.iter().any(|edit| edit.kind == "enumerator") {
+            return;
+        }
+        let Some(keyword) = return_keyword(&code) else {
+            return;
+        };
+        let Some(semi) = code.trim_end().strip_suffix(';').map(str::len) else {
+            return;
+        };
+        let from = semi.min(keyword + "return ".len());
+        let (start, end) = own::uncast(&code, from, semi);
+        if start == from {
+            return;
+        }
+        let (literals, whole) = own::literals(&code, start, end);
+        let named = whole
+            && !literals.is_empty()
+            && literals.iter().all(|&(from, to, _)| {
+                literal_value(&code[from..to]).is_some_and(|value| value <= i32::MAX as u64)
+                    && edits.iter().any(|edit| {
+                        (edit.start, edit.end) == (from, to)
+                            && values
+                                .enumerators
+                                .iter()
+                                .any(|(name, _)| crate::ident::display(name) == edit.text)
+                    })
+            });
+        if named {
+            own::replace(edits, &line.text, from, start, String::new(), "enumerator");
+            if end < semi {
+                own::replace(edits, &line.text, end, semi, String::new(), "enumerator");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "calls_tests.rs"]
+mod tests;

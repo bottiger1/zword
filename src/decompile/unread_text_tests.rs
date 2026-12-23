@@ -1,6 +1,6 @@
 //! Tests of the bodies of functions declared `void /*~*/`.
 
-use super::unread_text::{drop_results, drop_unread_values};
+use super::unread_text::{drop_results, drop_unread_values, unread_assignments};
 
 fn body(text: &str) -> Option<String> {
     let mut lines: Vec<String> = std::iter::once("void /*~*/ f() {")
@@ -236,4 +236,34 @@ fn a_variable_only_the_left_out_bits_name_goes() {
         "    sub_1000(rcx, 1 /*~ low byte */) /* arguments inferred */;
     sub_2000(v6);"
     );
+}
+
+/// The table entry a `switch` jumps by is read for the jump: with the
+/// variable read by nothing it goes, a load that stands anywhere else does
+/// not.
+#[test]
+fn the_entry_of_a_jump_table_is_read_for_the_jump() {
+    let text = |next: &str| -> Vec<String> {
+        [
+            "uint64_t f(uint64_t rcx) {",
+            "    uint32_t v1 = (uint32_t)rcx;",
+            "    uint64_t v2 = (uint64_t)g_18019554c[(uint64_t)(int32_t)v1] + 0x180000000;",
+            next,
+            "    case 1:",
+            "        return 7;",
+            "    }",
+            "    return 3;",
+            "}",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    };
+    let lines = |next: &str| {
+        unread_assignments(&text(next))
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(lines("    switch (v1) {"), [2]);
+    assert_eq!(lines("    switch ((uint32_t)rcx) {"), [0; 0]);
+    assert_eq!(lines("    if (v1 == 1) {"), [0; 0]);
 }

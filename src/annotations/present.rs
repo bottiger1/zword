@@ -271,6 +271,7 @@ pub fn finish_view(
 ) -> Value {
     session.annotations_shown.set(view.annotations);
     session.types_shown.set(view.annotations && view.types);
+    session.readable_shown.set(view.readable);
     let mut page = QuietPage::of(&answer);
     let stack = view
         .readable

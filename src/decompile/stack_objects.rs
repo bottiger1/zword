@@ -36,6 +36,10 @@
 //! each member sits at its frame offset, and the frame is aligned as the
 //! entry stack pointer is (8 below a multiple of 16).
 //!
+//! An object whose type a callee's prototype gives (`super::stack_types`)
+//! is a member of that type instead, `struct Point obj_28`, and its bytes
+//! are its own members.
+//!
 //! Spellings: an access of a member's type at its offset is the member
 //! (`frame.obj_28.f_8`, `frame.slot_18`); any other access is a cast of the
 //! member (`(uint8_t)frame.slot_18`, `*(float*)&frame.slot_18`); a whole
@@ -736,6 +740,25 @@ fn structure_of(
             _ => None,
         })
         .collect();
+    // The objects a loaded type names; what overlaps one is no part of the
+    // others.
+    let named = super::stack_types::placed(&facts.typed, low, top, private_slots);
+    let named_at = |offset: i64| {
+        named
+            .range(..=offset)
+            .next_back()
+            .filter(|&(&start, object)| offset < start + object.bytes)
+            .map(|(&start, object)| (start, object))
+    };
+    let clear = |offset: i64, bytes: i64| {
+        named
+            .iter()
+            .all(|(&start, object)| offset + bytes <= start || offset >= start + object.bytes)
+    };
+    let typed: Vec<(i64, String, i64)> = typed
+        .into_iter()
+        .filter(|(offset, _, bytes)| clear(*offset, *bytes))
+        .collect();
     let mut accesses: Vec<(i64, i64)> = typed.iter().map(|access| (access.0, access.2)).collect();
     accesses.sort_unstable();
     let bases: BTreeSet<i64> = found
@@ -745,8 +768,10 @@ fn structure_of(
             _ => false,
         })
         .map(|occurrence| occurrence.offset)
+        .filter(|&offset| clear(offset, 1))
         .collect();
-    let objects = objects(&bases, &accesses, private_slots, top);
+    let ends: Vec<i64> = private_slots.iter().chain(named.keys()).copied().collect();
+    let objects = objects(&bases, &accesses, &ends, top);
     let object_of = |offset: i64| {
         objects
             .iter()
@@ -798,6 +823,13 @@ fn structure_of(
             .extend(structure(&name, end - start, &inner_fields));
         fields.push((start, format!("struct {name} {name}"), end - start));
     }
+    for (&offset, object) in &named {
+        fields.push((
+            offset,
+            format!("{} obj_{}", object.spelled, offset_name(offset)),
+            object.bytes,
+        ));
+    }
     for (&offset, member) in &slots {
         fields.push((
             offset,
@@ -808,7 +840,9 @@ fn structure_of(
     fields.sort_by_key(|field| field.0);
     let taken = objects
         .iter()
-        .map(|&(start, _)| format!("obj_{}", offset_name(start)))
+        .map(|&(start, _)| start)
+        .chain(named.keys().copied())
+        .map(|start| format!("obj_{}", offset_name(start)))
         .chain(
             slots
                 .keys()
@@ -850,17 +884,42 @@ fn structure_of(
     for occurrence in found {
         let offset = occurrence.offset;
         let line = &lines[occurrence.line];
+        let object = named_at(offset).map(|(start, object)| {
+            (
+                format!("frame.obj_{}", offset_name(start)),
+                offset - start,
+                object,
+            )
+        });
         let text = match &occurrence.kind {
+            Kind::Access { spelling, bytes }
+                if let Some((path, at, object)) = &object
+                    && at + bytes.unwrap_or(1) <= object.bytes =>
+            {
+                object.access(
+                    path,
+                    *at,
+                    (spelling, *bytes),
+                    (&line[..occurrence.span.start], &line[occurrence.span.end..]),
+                    stack_locals::needs_place(line, &occurrence.span),
+                )
+            }
+            Kind::Address {
+                argument,
+                base,
+                reach,
+            } if let Some((path, at, object)) = &object
+                && (*base || *reach == offset) =>
+            {
+                object.address(path, *at, *argument)
+            }
             Kind::Access { spelling, bytes } => match bytes.and_then(|bytes| member(offset, bytes))
             {
                 Some((path, storage)) => storage.access(
                     &path,
                     offset,
                     spelling,
-                    stack_locals::stored(
-                        &line[..occurrence.span.start],
-                        &line[occurrence.span.end..],
-                    ),
+                    stack_locals::needs_place(line, &occurrence.span),
                 ),
                 _ if relative(offset) == 0 => format!("*({spelling}*)&frame"),
                 _ => format!(
