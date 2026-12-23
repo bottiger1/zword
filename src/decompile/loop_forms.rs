@@ -233,6 +233,11 @@ impl Facts<'_> {
                 else {
                     return false;
                 };
+                if super::address_constants::moves(function, guard)
+                    || super::address_constants::moves(function, inner)
+                {
+                    return false;
+                }
                 let small = small.get() & ((1u128 << narrow) - 1);
                 let mask = if wide >= 128 {
                     u128::MAX
@@ -336,7 +341,9 @@ impl Facts<'_> {
 
     fn equal_constants(&self, a: ValueId, b: ValueId) -> bool {
         let (a, b) = (self.function.value(a), self.function.value(b));
-        matches!((&a.op, &b.op), (Op::Const(x), Op::Const(y)) if x == y) && a.bits == b.bits
+        matches!((&a.op, &b.op), (Op::Const(x), Op::Const(y)) if x == y)
+            && a.bits == b.bits
+            && a.address == b.address
     }
 
     /// Whether a value printed in place reads no memory (a constant,

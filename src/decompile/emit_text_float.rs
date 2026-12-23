@@ -105,10 +105,7 @@ pub(super) fn lane_form(function: &Function, id: ValueId) -> Option<LaneForm> {
     match value.op {
         Op::Select { c, t, f } => Some(LaneForm::Choice(c, t, f)),
         Op::Bin(op @ (BinaryOp::Xor | BinaryOp::And), a, b) => {
-            let known = |id: ValueId| match function.value(id).op {
-                Op::Const(constant) => Some(constant.get()),
-                _ => None,
-            };
+            let known = |id: ValueId| crate::decompile::address_constants::number(function, id);
             let (operand, mask) = match known(b) {
                 Some(mask) => (a, mask),
                 None => (b, known(a)?),

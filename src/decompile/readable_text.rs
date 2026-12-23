@@ -155,10 +155,7 @@ pub fn sign_extension(
     } else {
         u128::from(u32::MAX)
     };
-    let constant = |id: ValueId| match function.value(id).op {
-        Op::Const(constant) => Some(constant.get() & mask),
-        _ => None,
-    };
+    let constant = |id: ValueId| super::address_constants::number(function, id).map(|c| c & mask);
     match value.op {
         Op::Ext { signed: true, v } => {
             let from = function.value(v).bits;

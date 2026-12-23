@@ -115,10 +115,7 @@ fn admitted(function: &Function, guard: BlockId, dispatch: BlockId) -> Option<(V
     let Op::Cmp { pred, a, b } = function.values.get(*cond as usize)?.op else {
         return None;
     };
-    let constant = |id: ValueId| match function.values.get(id as usize)?.op {
-        Op::Const(constant) => Some(constant),
-        _ => None,
-    };
+    let constant = |id: ValueId| super::address_constants::number(function, id);
     // `x pred c`, with the constant on the right.
     let (x, c, pred) = match (constant(a), constant(b)) {
         (None, Some(c)) => (a, c, pred),
@@ -449,7 +446,7 @@ fn same_expression(function: &Function, a: ValueId, b: ValueId, nodes: &mut usiz
         return false;
     }
     match (&left.op, &right.op) {
-        (Op::Const(x), Op::Const(y)) => x == y,
+        (Op::Const(x), Op::Const(y)) => x == y && left.address == right.address,
         (Op::LiveIn(x), Op::LiveIn(y)) => x == y,
         (Op::Bin(op, x1, y1), Op::Bin(other, x2, y2)) => {
             op == other
@@ -605,12 +602,9 @@ fn upper_zero(
     }
     let slot = known.len();
     known.push((id, bits, None));
-    let constant = |id: ValueId| match function.value(id).op {
-        Op::Const(constant) => Some(constant.get()),
-        _ => None,
-    };
+    let constant = |id: ValueId| super::address_constants::number(function, id);
     let answer = match &value.op {
-        Op::Const(constant) => constant.get() < (1u128 << bits),
+        Op::Const(_) => constant(id).is_some_and(|constant| constant < (1u128 << bits)),
         Op::Ext { signed: false, v } => function.value(*v).bits <= bits,
         Op::Bin(BinaryOp::ShiftRight, x, by) => constant(*by)
             .and_then(|by| u16::try_from(by).ok())

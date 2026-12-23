@@ -91,10 +91,7 @@ pub fn run(function: &mut Function, convention: Option<CallConvention>) -> bool 
             }
         }
     }
-    let constant = |id: ValueId| match function.values[id as usize].op {
-        Op::Const(value) => Some(value.get()),
-        _ => None,
-    };
+    let constant = |id: ValueId| super::address_constants::number(function, id);
     // A mask that clears a low field of 8 or 16 bits and keeps the rest.
     let clears_low_field = |mask: u128, bits: u16| {
         let all = if bits >= 128 {

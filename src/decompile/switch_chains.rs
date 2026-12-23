@@ -97,10 +97,7 @@ fn equality(function: &Function, cond: ValueId) -> Option<(ValueId, u64, bool)> 
         Pred::Ne => false,
         _ => return None,
     };
-    let constant = |id: ValueId| match function.values.get(id as usize)?.op {
-        Op::Const(constant) => Some(constant.get()),
-        _ => None,
-    };
+    let constant = |id: ValueId| super::address_constants::number(function, id);
     let (x, c) = match (constant(a), constant(b)) {
         (None, Some(c)) => (a, c),
         (Some(c), None) => (b, c),

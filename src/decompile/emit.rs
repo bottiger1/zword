@@ -1452,8 +1452,9 @@ pub(crate) fn upper_lanes(function: &Function, value: ValueId, width: u16) -> Up
         match &value.op {
             // A constant, as a load of one: lanes above a scalar's that are
             // not zero are a vector's (`_mm_setr_ps(1.5f, 2.5f, 3.5f, x)`).
-            Op::Const(constant) => {
-                if width >= 128 || constant.get() >> width == 0 {
+            Op::Const(_) => {
+                let constant = super::address_constants::number(function, id);
+                if width >= 128 || constant.is_some_and(|constant| constant >> width == 0) {
                     UpperLanes::Zero
                 } else {
                     UpperLanes::Packed
@@ -1624,7 +1625,7 @@ pub(crate) fn upper_lanes(function: &Function, value: ValueId, width: u16) -> Up
     fn constant_bits(function: &Function, id: ValueId) -> Option<u128> {
         let value = function.value(id);
         let bits = match value.op {
-            Op::Const(constant) => constant.get(),
+            Op::Const(_) => super::address_constants::number(function, id)?,
             Op::Load { .. } => *function.read_only.get(&id)?,
             _ => return None,
         };
@@ -1764,10 +1765,7 @@ fn side_by_side(function: &Function, mut id: ValueId) -> UpperLanes {
 /// without the shifts, masks, extensions and extractions that move or cut
 /// it out.
 fn lane_source(function: &Function, mut id: ValueId) -> (ValueId, i128) {
-    let constant = |id: ValueId| match function.value(id).op {
-        Op::Const(c) => Some(c.get()),
-        _ => None,
-    };
+    let constant = |id: ValueId| super::address_constants::number(function, id);
     let mut from: i128 = 0;
     for _ in 0..16 {
         id = match function.value(id).op {
@@ -1820,7 +1818,11 @@ fn other_lane_above(function: &Function, id: ValueId, width: u16, below: i128) -
             // A constant at the bottom is a mask (`orps` of a sign bit);
             // one put higher up places its bits there.
             Op::Const(constant) => {
-                if at > 0 && at < 128 && (constant.get() << (at as u32)) >> width.min(127) != 0 {
+                if at > 0
+                    && at < 128
+                    && (super::address_constants::moves(function, id)
+                        || (constant.get() << (at as u32)) >> width.min(127) != 0)
+                {
                     return true;
                 }
             }

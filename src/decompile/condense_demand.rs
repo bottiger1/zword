@@ -130,10 +130,7 @@ pub(crate) fn demands(
     let all: Vec<ValueId> = (0..count as ValueId).collect();
     let mut demand = vec![0u128; count];
     let bits = |id: ValueId| function.values[id as usize].bits;
-    let constant = |id: ValueId| match function.values[id as usize].op {
-        Op::Const(value) => Some(value.get()),
-        _ => None,
-    };
+    let constant = |id: ValueId| super::address_constants::number(function, id);
     let add = |demand: &mut Vec<u128>, id: ValueId, wanted: u128| -> bool {
         let wanted = wanted & mask(bits(id));
         let slot = &mut demand[id as usize];

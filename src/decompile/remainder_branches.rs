@@ -41,11 +41,9 @@ fn with_constant(
     let Op::Bin(found, a, b) = value.op else {
         return None;
     };
-    let Op::Const(constant) = function.value(b).op else {
-        return None;
-    };
+    let constant = super::address_constants::number(function, b)?;
     (found == op && value.bits == bits && function.value(a).bits == bits)
-        .then(|| (a, constant.get() & low_mask(bits)))
+        .then(|| (a, constant & low_mask(bits)))
 }
 
 /// Whether `id` is `of - 1` at the width of `of`, computed there or, as an

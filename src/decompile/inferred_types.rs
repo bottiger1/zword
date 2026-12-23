@@ -843,7 +843,8 @@ impl Pass<'_> {
         memo.insert(id, None);
         let one = |x: ValueId| matches!(self.function.value(x).op, Op::Const(c) if c.get() == 1);
         let result = match &value.op {
-            Op::Const(constant) => constant.get() <= 1,
+            Op::Const(_) => super::address_constants::number(self.function, id)
+                .is_some_and(|constant| constant <= 1),
             Op::Cmp { .. } => true,
             Op::Ext { signed: false, v } | Op::Extract { lo: 0, v } => {
                 self.zero_or_one(*v, steps, memo)
@@ -871,12 +872,8 @@ impl Pass<'_> {
 
     /// A constant printed as a literal, as a signed number of bytes.
     fn constant(&self, id: ValueId) -> Option<i64> {
-        match self.function.value(id).op {
-            Op::Const(constant) if self.tree.var(id).is_none() => {
-                Some(constant.get() as u64 as i64)
-            }
-            _ => None,
-        }
+        let constant = super::address_constants::number(self.function, id)?;
+        (self.tree.var(id).is_none()).then_some(constant as u64 as i64)
     }
 
     /// How `reader` steps from `pointer`: a constant number of bytes, or
