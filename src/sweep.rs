@@ -61,7 +61,8 @@ pub use complete::{
     run_sweep_to_completion_with_snapshot,
 };
 pub use export::{
-    ExportText, ReadLayers, StagedPseudocodeExport, export_pseudocode, export_pseudocode_as,
+    ExportText, ExportedRows, ReadLayers, StagedPseudocodeExport, export_pseudocode,
+    export_pseudocode_as,
 };
 
 pub const MAX_SWEEP_SLICE_CANDIDATES: usize = sweep_results::MAX_BATCH_ROWS;
