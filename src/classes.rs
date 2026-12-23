@@ -31,6 +31,7 @@ use std::{
 };
 
 use crate::{
+    data_refs::{Filter, Loader},
     function_index::{FunctionIndex, NameKind},
     image::Image,
     quick_refs::{QuickRefs, RefKind},
@@ -62,6 +63,9 @@ pub const MAX_SLOTS: usize = 1024;
 pub const MAX_BASES: usize = 64;
 /// Longest type name string read.
 pub const MAX_NAME_BYTES: usize = 1024;
+/// Why a class whose name is longer than [`MAX_NAME_BYTES`] is left out.
+const LONG_NAME: &str =
+    "a class whose type name is longer than 1024 bytes, and its tables, were left out";
 /// Relocations of an ELF image read.
 const MAX_RELOCATIONS: usize = 4_000_000;
 /// Vtable slots listed per function in [`ClassModel::slot_functions`]: a
@@ -187,7 +191,7 @@ pub struct Vtable {
     pub slots: Vec<SlotTarget>,
     /// Why the slots end: `non_code_word`, `next_table`, `slot_bound`,
     /// `unreadable`, or other data they ran into ([`end_tables`]):
-    /// `section_end`, `next_symbol`, `referenced`.
+    /// `section_end`, `symbol_end`, `next_symbol`, `referenced`.
     pub end: &'static str,
     pub source: Source,
     /// Functions that write the address point (from the reference index).
@@ -430,11 +434,14 @@ pub(crate) struct Data {
     fixups: Option<Arc<crate::macho_fixups::FixupTable>>,
     /// Executable ranges, ascending and merged.
     code: Vec<(u64, u64)>,
+    /// The image's relocations, where they say which words are addresses:
+    /// an image the loader may move, whose relocations are read in full.
+    loader: Option<Loader>,
     pub complete: bool,
 }
 
 impl Data {
-    fn read(image: &Image) -> Self {
+    fn read(image: &Image, loader: Option<Loader>) -> Self {
         let mut code: Vec<(u64, u64)> = image
             .info
             .segments
@@ -462,6 +469,11 @@ impl Data {
             defined: HashMap::new(),
             fixups: None,
             code: merged,
+            loader: loader.filter(|loader| {
+                image.info.architecture == "x86_64"
+                    && loader.filter == Filter::Required
+                    && matches!(loader.model, "elf_dynamic" | "pe_base_relocations")
+            }),
             complete: true,
         };
         let mut read = 0usize;
@@ -601,7 +613,9 @@ impl Data {
                 .is_some_and(|table| table.at(address).is_some())
     }
 
-    /// The pointer the slot holds once loaded, when it is not a bind.
+    /// The pointer the slot holds once loaded, when it is not a bind. A
+    /// number that equals an address is none where the loader would have to
+    /// change an address there and does not.
     pub(crate) fn pointer(&self, address: u64) -> Option<u64> {
         if let Some(&addend) = self.relative.get(&address) {
             return Some(addend);
@@ -620,7 +634,13 @@ impl Data {
                 _ => None,
             };
         }
-        self.raw64(address)
+        let raw = self.raw64(address)?;
+        let placed = raw == 0
+            || self
+                .loader
+                .as_ref()
+                .is_none_or(|loader| loader.loaded(address, raw).relocation.is_some());
+        placed.then_some(raw)
     }
 
     pub(crate) fn is_code(&self, address: u64) -> bool {
@@ -655,6 +675,17 @@ impl Data {
         let read = image.read_mapped_prefix(address, MAX_NAME_BYTES).ok()?;
         let end = read.bytes.iter().position(|&byte| byte == 0)?;
         String::from_utf8(read.bytes[..end].to_vec()).ok()
+    }
+
+    /// Whether the text at `address` is longer than the names read
+    /// ([`MAX_NAME_BYTES`]).
+    fn name_too_long(&self, image: &Image, address: u64) -> bool {
+        match self.bytes(address, MAX_NAME_BYTES) {
+            Some(bytes) => !bytes.contains(&0),
+            None => image
+                .read_mapped_prefix(address, MAX_NAME_BYTES)
+                .is_ok_and(|read| read.bytes.len() == MAX_NAME_BYTES && !read.bytes.contains(&0)),
+        }
     }
 
     /// Every 8-byte aligned word address of the data, with its block.
@@ -896,8 +927,14 @@ impl Symbols {
 
 /// Build the model of `image`. `index` gives symbol and import names;
 /// `refs`, when given, gives the code that stores vtable addresses
-/// (constructors, destructors, vtables without RTTI).
-pub fn build(image: &Image, index: &FunctionIndex, refs: Option<&QuickRefs>) -> ClassModel {
+/// (constructors, destructors, vtables without RTTI); `loader`, the image's
+/// relocations, tells addresses in the data from numbers equal to one.
+pub fn build(
+    image: &Image,
+    index: &FunctionIndex,
+    refs: Option<&QuickRefs>,
+    loader: Option<Loader>,
+) -> ClassModel {
     let mut model = ClassModel::empty(image);
     let supported = matches!(
         (image.info.format.as_str(), image.info.architecture.as_str()),
@@ -913,7 +950,7 @@ pub fn build(image: &Image, index: &FunctionIndex, refs: Option<&QuickRefs>) -> 
     }
     let macho = image.info.format == "macho";
     let symbols = Symbols::read(index, macho);
-    let mut data = Data::read(image);
+    let mut data = Data::read(image, loader);
     if !data.complete {
         model.reason(format!(
             "data read up to {MAX_DATA_BYTES} bytes or the relocation tables were cut"
@@ -1000,7 +1037,8 @@ fn section_end(image: &Image, address: u64) -> u64 {
 }
 
 /// End each vtable before other data that its slots ran into: at the end
-/// of its section (`section_end`), at the first address past its address
+/// of its section (`section_end`), at the end of the sized ELF symbol of
+/// its vtable group (`symbol_end`), at the first address past its address
 /// point that a symbol or export names (`next_symbol`), and at the first
 /// one a relocation or, with the reference index, code takes the address
 /// of or writes (`referenced`). A slot past that is no slot of the table.
@@ -1070,8 +1108,15 @@ fn end_tables(
             }
         }
     }
-    for table in &mut model.vtables {
+    let groups = extents(image, model);
+    for (table, extent) in model.vtables.iter_mut().zip(groups) {
         let mut cut = (section_end(image, table.address), "section_end");
+        // Words after the end its own symbol states are other data.
+        if let Some(end) = extent.group_end
+            && end < cut.0
+        {
+            cut = (end, "symbol_end");
+        }
         if let Some((&at, &why)) = starts.range(table.address.saturating_add(1)..).next()
             && at < cut.0
         {
@@ -1449,42 +1494,9 @@ fn entered_elsewhere(
     // nothing of the words before it. Slots past those known, or past the
     // section the table starts in, may be other data holding the
     // function: it is held by no proven table.
-    let mut objects: Vec<(u64, u64)> = match image.elf_vtable_extents(MAX_OBJECTS) {
-        Ok((objects, false)) => objects
-            .into_iter()
-            .map(|(start, size, _)| (start, size))
-            .collect(),
-        _ => Vec::new(),
-    };
-    objects.sort_unstable();
-    let object_end = |address: u64| {
-        let after = objects.partition_point(|&(start, _)| start <= address);
-        objects[..after]
-            .iter()
-            .rev()
-            .take(MAX_COVERING)
-            .map(|&(start, size)| start.saturating_add(size))
-            .filter(|&end| end > address)
-            .max()
-    };
-    let known: Vec<usize> = model
-        .vtables
-        .iter()
-        .map(|table| {
-            let read = table.slots.len();
-            let in_section = usize::try_from(
-                section_end(image, table.address).saturating_sub(table.address) / 8,
-            )
-            .unwrap_or(usize::MAX);
-            let count = if let Some(end) = object_end(table.address) {
-                usize::try_from(end.saturating_sub(table.address) / 8).unwrap_or(usize::MAX)
-            } else if table.source == Source::MsvcRtti {
-                1
-            } else {
-                0
-            };
-            count.min(read).min(in_section)
-        })
+    let known: Vec<usize> = extents(image, model)
+        .into_iter()
+        .map(|extent| extent.known)
         .collect();
     // Slots inside the table's section but past its known extent; the
     // rest of the slots read lie in another section, which no object
@@ -1526,6 +1538,59 @@ fn entered_elsewhere(
     unknown.retain(|function, _| !found.contains(function));
     found.extend(unknown.keys().copied());
     Some((found, unknown))
+}
+
+/// What the image states of where a vtable's slots lie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Extent {
+    /// The slots, from the first, that are slots of the table for certain.
+    pub known: usize,
+    /// The end of the ELF vtable group (`_ZTV`, `_ZTC`) that covers it.
+    pub group_end: Option<u64>,
+}
+
+/// The [`Extent`] of each vtable of the model.
+pub(crate) fn extents(image: &Image, model: &ClassModel) -> Vec<Extent> {
+    let mut objects: Vec<(u64, u64)> = match image.elf_vtable_extents(MAX_OBJECTS) {
+        Ok((objects, false)) => objects
+            .into_iter()
+            .map(|(start, size, _)| (start, size))
+            .collect(),
+        _ => Vec::new(),
+    };
+    objects.sort_unstable();
+    let object_end = |address: u64| {
+        let after = objects.partition_point(|&(start, _)| start <= address);
+        objects[..after]
+            .iter()
+            .rev()
+            .take(MAX_COVERING)
+            .map(|&(start, size)| start.saturating_add(size))
+            .filter(|&end| end > address)
+            .max()
+    };
+    model
+        .vtables
+        .iter()
+        .map(|table| {
+            let in_section = usize::try_from(
+                section_end(image, table.address).saturating_sub(table.address) / 8,
+            )
+            .unwrap_or(usize::MAX);
+            let group_end = object_end(table.address);
+            let count = if let Some(end) = group_end {
+                usize::try_from(end.saturating_sub(table.address) / 8).unwrap_or(usize::MAX)
+            } else if table.source == Source::MsvcRtti {
+                1
+            } else {
+                0
+            };
+            Extent {
+                known: count.min(table.slots.len()).min(in_section),
+                group_end,
+            }
+        })
+        .collect()
 }
 
 /// The length of the padding instruction at the start of `bytes`: `int3`,
@@ -1616,16 +1681,17 @@ fn stores(
         }
         // A table without RTTI: at least two code pointers, not preceded
         // by a locator or typeinfo word of a table already known.
-        if row.target % 8 != 0
-            || model.vtables.len() >= MAX_VTABLES
-            || !stored_after(image, row.source, row.size)
-        {
+        if row.target % 8 != 0 || !stored_after(image, row.source, row.size) {
             continue;
         }
         tried.insert(row.target);
         let mut slots = Vec::new();
         let mut end = "non_code_word";
-        for slot in 0..MAX_SLOTS as u64 {
+        for slot in 0..=MAX_SLOTS as u64 {
+            if slot == MAX_SLOTS as u64 {
+                end = "slot_bound";
+                break;
+            }
             let at = row.target + 8 * slot;
             if slot > 0 && (model.by_address.contains_key(&at) || referenced.contains(&at)) {
                 end = "next_table";
@@ -1642,6 +1708,10 @@ fn stores(
         // Part of a table group RTTI already explains (its header words).
         let span = row.target..row.target + 8 * slots.len() as u64 + 32;
         if model.by_address.range(span).next().is_some() {
+            continue;
+        }
+        if model.vtables.len() >= MAX_VTABLES {
+            model.reason(format!("more than {MAX_VTABLES} vtables"));
             continue;
         }
         let table = model.vtables.len();
@@ -1778,6 +1848,7 @@ pub fn model_for(
     image: &Image,
     index: &FunctionIndex,
     refs: Option<&QuickRefs>,
+    loader: Option<Loader>,
 ) -> Arc<ClassModel> {
     let key = (
         binary_id.to_owned(),
@@ -1798,7 +1869,7 @@ pub fn model_for(
             return model.clone();
         }
     }
-    let model = Arc::new(build(image, index, refs));
+    let model = Arc::new(build(image, index, refs, loader));
     let mut cache = cache().lock().unwrap_or_else(|error| error.into_inner());
     if cache.len() >= MAX_CACHED_MODELS {
         cache.remove(0);
