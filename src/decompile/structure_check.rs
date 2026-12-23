@@ -166,19 +166,25 @@ fn negation_of(plain: &str, negated: &str, integer: bool) -> bool {
     // `!` binds tighter than every binary operator, so it may stand
     // unbracketed only before a condition with none outside brackets: the
     // printer spaces every binary operator.
-    let mut depth = 0i32;
-    let unary = plain.chars().all(|c| {
-        match c {
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth -= 1,
-            ' ' if depth == 0 => return false,
-            _ => {}
-        }
-        true
-    });
+    let unary = |text: &str| {
+        let mut depth = 0i32;
+        text.chars().all(|c| {
+            match c {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth -= 1,
+                ' ' if depth == 0 => return false,
+                _ => {}
+            }
+            true
+        })
+    };
     if let Some(rest) = negated.strip_prefix('!')
-        && ((rest == plain && unary) || rest == format!("({plain})"))
+        && ((rest == plain && unary(plain)) || rest == format!("({plain})"))
     {
+        return true;
+    }
+    // The other way round: `!islessgreater(a, b)`, `islessgreater(a, b)`.
+    if unary(negated) && plain.strip_prefix('!') == Some(negated) {
         return true;
     }
     // The negation of a condition printed under `!`: the condition alone,
