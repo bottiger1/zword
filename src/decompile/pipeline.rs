@@ -4714,6 +4714,7 @@ pub(crate) fn native(
                 // needed; most of those values are gone, and nothing from
                 // here on adds one.
                 function.values.shrink_to_fit();
+                let after_calls = std::cell::OnceCell::new();
                 let mut table = calls::recover_with_objc_arc(
                     &function,
                     callees,
@@ -4723,6 +4724,28 @@ pub(crate) fn native(
                     profile.carries_registers_through_loads(),
                     profile.dispatches_guard_targets(),
                     &sites.since_written,
+                    &|at| {
+                        after_calls
+                            .get_or_init(|| {
+                                let Some(convention) =
+                                    calls::function_convention(&ir, side.as_ref())
+                                else {
+                                    return BTreeMap::new();
+                                };
+                                super::register_flow::after_calls(
+                                    &ir,
+                                    convention,
+                                    |callee| callees.argument_uses(callee, convention).destroyed,
+                                    |slot| {
+                                        callees.slot_name(slot).is_some_and(|name| {
+                                            super::callees::keeps_registers(&name)
+                                        })
+                                    },
+                                )
+                            })
+                            .get(&at)
+                            .copied()
+                    },
                 );
                 // Under Microsoft x64, whatever the profile renders of XMM
                 // values: where XMM0 may hold a result the text does not

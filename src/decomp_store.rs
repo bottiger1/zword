@@ -3421,7 +3421,8 @@ mod callee_log {
         register_hand_ons: BTreeMap<u64, u32>,
         /// `CalleeSource::argument_uses` answers that say anything, by
         /// address: the unread registers, the used ones shifted left by 8,
-        /// the destroyed ones by 16 and the ones read late by 32. Encoded after the register
+        /// the destroyed ones by 16, the ones read late by 32, the ones the
+        /// callee names by 40 and those read as a pair by 56. Encoded after the register
         /// hand-ons, which are then written even when empty.
         argument_uses: BTreeMap<u64, u64>,
         /// `CalleeSource::left_alone` answers that are not 0, by address.
@@ -4592,10 +4593,12 @@ mod callee_log {
             ArgumentUses {
                 unread: (masks & 0x7f) as u32,
                 used: (masks >> 8 & 0xff) as u32,
-                late: (masks >> 32 & 0xff) as u32,
+                late: (masks >> 32 & 0x7f) as u32,
+                high_result: masks >> 39 & 1 != 0,
                 listed: (masks >> 40 & 0xffff) as u32,
                 destroyed: (masks >> 16 & 0xffff) as u32,
                 unfollowed: masks & 0x80 != 0,
+                pairs: (masks >> 56) as u8,
             }
         }
 
@@ -5048,8 +5051,10 @@ mod callee_log {
                 | (answer.used & 0xff) << 8
                 | (answer.destroyed & 0xffff) << 16;
             let masks = u64::from(masks)
-                | u64::from(answer.late & 0xff) << 32
-                | u64::from(answer.listed & 0xffff) << 40;
+                | u64::from(answer.late & 0x7f) << 32
+                | u64::from(answer.listed & 0xffff) << 40
+                | u64::from(answer.pairs) << 56
+                | u64::from(answer.high_result) << 39;
             if masks != 0 {
                 self.log
                     .borrow_mut()
@@ -5620,6 +5625,8 @@ mod callee_log_tests {
                     listed: (used >> 1 & 0b1) * 0x401,
                     destroyed,
                     unfollowed: address == 0x9008,
+                    pairs: u8::from(address == 0x9008) << 7,
+                    high_result: address == 0x6000,
                 }
             }
             fn handed_unknown(&self, address: u64, _: crate::ir::CallConvention) -> u32 {

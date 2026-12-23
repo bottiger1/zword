@@ -158,6 +158,10 @@ pub struct BodyReads {
     /// `16 + N` for a register of that mask that stands below one the body
     /// set at a call after another call: named there if it was kept.
     pub listed: u32,
+    /// System V: XMM N (bit N of the first eight) whose entry value the body
+    /// reads above its low 32 bits other than in moving it to such a place
+    /// again (`read_pairs`).
+    pub pairs: u8,
     /// System V and Microsoft x64: what may read the registers, an upper
     /// bound beside the lower one above; `None` when the body does not
     /// give one.
@@ -218,6 +222,9 @@ pub struct RegisterUses {
     pub passed: Vec<(u64, u32, u32, bool)>,
     /// What may read them after a call that may have left them alone.
     pub late: Arc<LateUses>,
+    /// System V: RDX is in `used` for this alone: it may stand there at a
+    /// return, where the high half of a result may be.
+    pub high_result: bool,
 }
 
 /// What a function leaves in the floating-point result registers where it
@@ -667,6 +674,9 @@ pub fn body_reads(
     };
     result.direct |= u32::from(floats) << FLOAT_READS_SHIFT;
     result.listed = listed_numbers(function, &used) << 8;
+    if convention == CallConvention::SysvAmd64 {
+        result.pairs = read_pairs(function, &used, &save_area);
+    }
     for index in 0..4u8 {
         if floats & (1 << index) == 0 {
             continue;
@@ -995,6 +1005,7 @@ pub fn register_uses(
         }
     };
     let mut used = 0u32;
+    let mut high_result = false;
     // What a call and a jump through a pointer receive.
     let (mut placed, mut left) = (0u32, 0u32);
     // What a call or a jump to `target` receives: the registers in
@@ -1134,15 +1145,16 @@ pub fn register_uses(
                 }
                 match rdx {
                     None => {}
-                    Some(None) if untouched => placed |= 1 << 2,
+                    Some(None) if untouched => high_result = true,
                     Some(None) => {}
                     // Named: the return does not say what it holds there.
-                    Some(Some(_)) => placed |= 1 << 2,
+                    Some(Some(_)) => high_result = true,
                 }
             }
         }
     }
-    uses.used = used | placed | left;
+    uses.high_result = high_result && (used | placed | left) & (1 << 2) == 0;
+    uses.used = used | placed | left | u32::from(high_result) << 2;
     uses.read = used;
     uses.left = left;
     uses.passed.sort_unstable();
@@ -1431,6 +1443,83 @@ fn float_reads(function: &Function, used: &[bool], ignored: &[ValueId]) -> u8 {
         }
     }
     mask
+}
+
+/// The XMM0 to XMM7 whose entry value `function` reads above the low 32
+/// bits as a number of its own or as an integer (`movq rax, xmm0`, or
+/// `shufps xmm0, xmm0, 0x55` before a scalar operation): the second `float`
+/// of a structure of two, which one register passes. An upper lane that a
+/// vector operation takes along to an upper lane (`unpcklps xmm0, xmm0`) is
+/// no evidence, nor is what a packed operation computes there.
+fn read_pairs(function: &Function, used: &[bool], ignored: &[ValueId]) -> u8 {
+    let mut found = 0;
+    // The entry value itself, through joins.
+    let mut whole: HashMap<ValueId, u8> = HashMap::new();
+    for (id, value) in function.values.iter().enumerate() {
+        if let Op::LiveIn(var) = value.op
+            && let Some(Variable::Register { root }) =
+                function.vars.get(usize::from(var)).map(|var| &var.variable)
+            && let Some(index) = (0..8u8).find(|index| *root == format!("xmm{index}"))
+        {
+            whole.insert(id as ValueId, 1 << index);
+        }
+    }
+    if whole.is_empty() {
+        return 0;
+    }
+    for _ in 0..4 {
+        let known = whole.len();
+        for (id, value) in function.values.iter().enumerate() {
+            if let Op::Phi { inputs, .. } = &value.op {
+                let mask = inputs
+                    .iter()
+                    .filter_map(|(_, input)| whole.get(input))
+                    .fold(0, |all, mask| all | mask);
+                if mask != 0 {
+                    *whole.entry(id as ValueId).or_insert(0) |= mask;
+                }
+            }
+        }
+        if whole.len() == known {
+            break;
+        }
+    }
+    // Parts of it that reach above the low 32 bits.
+    let mut upper: HashMap<ValueId, u8> = HashMap::new();
+    for (id, value) in function.values.iter().enumerate() {
+        if let Op::Extract { lo, v } = value.op
+            && let Some(&mask) = whole.get(&v)
+            && u32::from(lo) + u32::from(value.bits) > 32
+            && value.bits <= 64
+            && used.get(id).copied().unwrap_or(false)
+        {
+            upper.insert(id as ValueId, mask);
+        }
+    }
+    for (id, value) in function.values.iter().enumerate() {
+        if ignored.contains(&(id as ValueId)) || !used.get(id).copied().unwrap_or(false) {
+            continue;
+        }
+        value.op.for_each_operand(|operand| {
+            let Some(&mask) = upper.get(&operand) else {
+                return;
+            };
+            let moved = match &value.op {
+                // `movq xmm1, xmm0`, and a lane put above the lowest one.
+                Op::Ext { .. } => value.bits == 128,
+                Op::Insert { lo, v, .. } => {
+                    *v != operand
+                        || *lo != 0
+                        || matches!(function.value(operand).op, Op::Extract { lo: 0, .. })
+                }
+                _ => false,
+            };
+            if !moved {
+                found |= mask;
+            }
+        });
+    }
+    found
 }
 
 /// Whether `function` opens with the register save area of a System V
@@ -3351,7 +3440,7 @@ impl StoredReads {
                     _ if !kept => {}
                     Late::Used => reads.direct |= from,
                     // Not among the facts of a proof.
-                    Late::Returned => {}
+                    Late::Returned | Late::Through(..) => {}
                     Late::Passed(callee, to) => reads.moved.push((callee, from, to)),
                 }
             }
@@ -3411,69 +3500,65 @@ impl StoredReads {
     }
 
     /// What is known of the integer argument registers of the function at
-    /// `entry`; see [`resolve_argument_uses`]. `import` as for
+    /// `entry`; see [`resolve_argument_uses`]. `declared` gives the most
+    /// parameters the declaration of another module's function has, zero for
+    /// one without a declaration. `import` as for
     /// [`resolve_float_results`].
     pub fn argument_uses(
         &self,
         entry: u64,
         convention: CallConvention,
         import: impl Fn(u64) -> Option<Import>,
+        declared: impl Fn(u64) -> Option<u32>,
     ) -> ArgumentUses {
         let registers = (1 << argument_registers(convention).len()) - 1;
-        // One query's callees, each looked at once.
-        let mut known: HashMap<u64, Registers> = HashMap::new();
+        let found = self.followed_uses(entry, convention, &import);
         let mut alone: HashMap<u64, Registers> = HashMap::new();
-        let mut written = |entry: u64| {
-            *known.entry(entry).or_insert_with(|| {
-                let mut budget = MAX_BODIES;
-                super::register_flow::written(
-                    entry,
-                    convention,
-                    &mut |address| {
-                        budget = budget.checked_sub(1)?;
-                        let writes = self.body(address, convention)?.writes?;
-                        Some(Writes::clone(&writes))
-                    },
-                    &import,
-                )
+        // Whether the text ends the list of a call of the function at an
+        // address before a register only an earlier call left there.
+        let mut ended: HashMap<(u64, u32), bool> = HashMap::new();
+        let mut ends = |callee: u64, to: u32| {
+            *ended.entry((callee, to)).or_insert_with(|| {
+                let uses = self.followed_uses(callee, convention, &import);
+                let unread = uses.unread | u32::from(uses.high_result && to == 1 << 1) << 2;
+                registers & !(to - 1) & !unread == 0
             })
         };
-        let uses = resolve_argument_uses(
-            entry,
-            |address| self.body(address, convention),
-            |address, register| written(address) & (1 << register) != 0,
-            |address, register| {
-                *alone.entry(address).or_insert_with(|| {
-                    self.left_alone(address, convention, |callee| import(callee).is_some())
-                }) & (1 << register)
-                    != 0
-            },
-        );
         let body = self.body(entry, convention);
         let mut listed = body.as_ref().map_or(u32::MAX, |reads| reads.listed);
         // What the body hands on after calls that leave it alone stands in
-        // the argument list there if that callee takes this position or a
-        // later one, or the body set a later one.
+        // the argument list there, unless that callee is proven to use
+        // neither this position nor a later one.
         let below = listed >> 16 & 0xff;
+        let stands = |declared: Option<u32>, to: u32| {
+            declared.is_none_or(|parameters| (1u32 << parameters.min(8)) > to || below & to != 0)
+        };
+        // Nothing is known of what a body not read whole hands on.
+        if body.as_ref().is_some_and(|reads| reads.uses.is_none()) {
+            listed |= registers;
+        }
         if let Some(late) = body.and_then(|reads| reads.uses).map(|uses| uses.late) {
             for &(from, what, way) in &late.facts {
-                let named = || match what {
+                let mut named = || match what {
                     Late::Used => true,
                     Late::Returned => false,
+                    // The text of a call into another module lists what is
+                    // declared, and what the body set there.
+                    Late::Through(slot, to) => stands(declared(slot), to),
                     Late::Passed(callee, to) => {
+                        if let Some(parameters) = declared(callee) {
+                            return stands(Some(parameters), to);
+                        }
                         let body = self.body(callee, convention);
                         let last = self.argument_reads(callee, convention).unwrap_or(0)
                             | body.as_ref().map_or(u32::MAX, |reads| reads.listed);
-                        (last & registers) >= to
-                            || below & to != 0
-                            || body
-                                .and_then(|reads| reads.uses)
-                                .is_none_or(|uses| uses.used & to != 0)
+                        (last & registers) >= to || !ends(callee, to)
                     }
                 };
                 let mut kept = |&(callee, register): &(u64, u8)| {
                     *alone.entry(callee).or_insert_with(|| {
                         self.left_alone(callee, convention, |callee| import(callee).is_some())
+                            & !self.overwritten(callee, convention, &import)
                     }) & (1 << register)
                         != 0
                 };
@@ -3491,13 +3576,130 @@ impl StoredReads {
             }
         }
         ArgumentUses {
+            listed: listed & (registers | 0xff00),
+            unfollowed: resolve_unfollowed(entry, |address| self.body(address, convention)),
+            pairs: self.pairs(entry, convention, MAX_DEPTH),
+            ..found
+        }
+    }
+
+    /// The parts of [`ArgumentUses`] that follow the registers through the
+    /// functions the one at `entry` calls: all but `listed`, `unfollowed`
+    /// and `pairs`.
+    fn followed_uses(
+        &self,
+        entry: u64,
+        convention: CallConvention,
+        import: &dyn Fn(u64) -> Option<Import>,
+    ) -> ArgumentUses {
+        let registers = (1 << argument_registers(convention).len()) - 1;
+        // One query's callees, each looked at once.
+        let mut known: HashMap<u64, Registers> = HashMap::new();
+        let mut alone: HashMap<u64, Registers> = HashMap::new();
+        let mut written = |entry: u64| {
+            *known
+                .entry(entry)
+                .or_insert_with(|| self.overwritten(entry, convention, import))
+        };
+        let uses = resolve_argument_uses(
+            entry,
+            |address| self.body(address, convention),
+            |address, register| written(address) & (1 << register) != 0,
+            |address, register| {
+                *alone.entry(address).or_insert_with(|| {
+                    self.left_alone(address, convention, |callee| import(callee).is_some())
+                }) & (1 << register)
+                    != 0
+            },
+        );
+        ArgumentUses {
             unread: uses.unread & registers,
             used: uses.used & registers,
             late: uses.late & registers,
             destroyed: destroyed_arguments(written(entry), convention),
-            unfollowed: resolve_unfollowed(entry, |address| self.body(address, convention)),
-            listed: listed & (registers | 0xff00),
+            high_result: convention == CallConvention::SysvAmd64
+                && uses.unread & (1 << 2) == 0
+                && self.left_alone(entry, convention, |callee| import(callee).is_some()) & (1 << 2)
+                    != 0
+                && self.returns_third(entry, convention, MAX_DEPTH),
+            ..ArgumentUses::default()
         }
+    }
+
+    /// The registers the function at `entry` does not hand back as it found
+    /// them. What a compiler counts as lost over the call is as good as
+    /// destroyed: nobody relies on it after.
+    fn overwritten(
+        &self,
+        entry: u64,
+        convention: CallConvention,
+        import: &dyn Fn(u64) -> Option<Import>,
+    ) -> Registers {
+        let mut budget = MAX_BODIES;
+        let lost = self.image().map_or(0, |image| {
+            argument_losses::over_call(image, entry, convention)
+        });
+        let lost = argument_registers(convention)
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| lost & (1 << index) != 0)
+            .filter_map(|(_, name)| super::register_flow::number(name))
+            .fold(0, |all, number| all | 1 << number);
+        lost | super::register_flow::written(
+            entry,
+            convention,
+            &mut |address| {
+                budget = budget.checked_sub(1)?;
+                let writes = self.body(address, convention)?.writes?;
+                Some(Writes::clone(&writes))
+            },
+            import,
+        )
+    }
+
+    /// Whether the function at `entry` only leaves RDX in place for its
+    /// caller ([`ArgumentUses::high_result`]), through `depth` functions
+    /// that receive it in its own place.
+    fn returns_third(&self, entry: u64, convention: CallConvention, depth: usize) -> bool {
+        const THIRD: u32 = 1 << 2;
+        let Some(uses) = self.body(entry, convention).and_then(|reads| reads.uses) else {
+            return false;
+        };
+        (uses.used & THIRD == 0 || uses.high_result)
+            && uses
+                .late
+                .facts
+                .iter()
+                .all(|&(from, what, _)| from & THIRD == 0 || what == Late::Returned)
+            && uses.passed.iter().all(|&(callee, from, to, _)| {
+                from & THIRD == 0
+                    || to == THIRD && depth > 0 && self.returns_third(callee, convention, depth - 1)
+            })
+    }
+
+    /// [`ArgumentUses::pairs`], through `depth` functions that hand a
+    /// register on.
+    fn pairs(&self, entry: u64, convention: CallConvention, depth: usize) -> u8 {
+        if convention != CallConvention::SysvAmd64 {
+            return 0;
+        }
+        let Some(reads) = self.body(entry, convention) else {
+            return 0;
+        };
+        let mut found = reads.pairs;
+        if depth == 0 {
+            return found;
+        }
+        for &(callee, from, to) in &reads.moved {
+            let numbers = |mask: u32| (mask >> FLOAT_READS_SHIFT) as u8;
+            if numbers(from) & !found != 0
+                && callee != entry
+                && numbers(to) & self.pairs(callee, convention, depth - 1) != 0
+            {
+                found |= numbers(from);
+            }
+        }
+        found
     }
 
     /// Whether the function at `entry`, or a function it jumps to in tail
@@ -3714,6 +3916,14 @@ pub struct ArgumentUses {
     /// ([`BodyReads::listed`]): whether or not anything takes it there, it
     /// is among the parameters of its header.
     pub listed: u32,
+    /// System V: the XMM registers the function, or one it hands them on to,
+    /// reads above their low 32 bits ([`BodyReads::pairs`]).
+    pub pairs: u8,
+    /// System V: RDX is not in `unread` only because it may still hold what
+    /// the caller left there when the function returns, where the high half
+    /// of a result may be: no code of the function takes it. A caller that
+    /// reads RDX afterwards reads its own value.
+    pub high_result: bool,
 }
 
 /// [`ArgumentUses::destroyed`] of the registers `written`.
@@ -3797,7 +4007,7 @@ pub fn resolve_argument_uses(
             }
             let sure = conditions(way).all(|(callee, register)| keeps(callee, register));
             match what {
-                Late::Used | Late::Returned => {
+                Late::Used | Late::Returned | Late::Through(..) => {
                     maybe |= from;
                     if sure {
                         kept |= from;
@@ -3860,6 +4070,8 @@ pub fn resolve_argument_uses(
         destroyed: 0,
         unfollowed: false,
         listed: 0,
+        pairs: 0,
+        high_result: false,
     }
 }
 

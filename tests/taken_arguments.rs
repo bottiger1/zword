@@ -170,3 +170,51 @@ fn a_list_shorter_than_the_callee_s_parameters_is_marked() {
         );
     }
 }
+
+/// `one(s)` takes one argument. The registers behind it hold what this
+/// function received or a value kept over the call, because `leaf` and `one`
+/// touch neither: they are no arguments, and make no parameters.
+#[test]
+fn a_register_an_earlier_call_left_alone_is_no_parameter() {
+    let header = "uint64_t calls_one(uint64_t rdi) {";
+    let fixture = Fixture::of("carried_gcc.so");
+    fixture.check("calls_one", &[header, " one(v1)"]);
+    let twice = "uint64_t calls_one_twice(uint64_t rdi) {";
+    fixture.check("calls_one_twice", &[twice, " one(v1)"]);
+    let fixture = Fixture::of("carried.dll");
+    fixture.check("calls_one", &["uint64_t calls_one(uint64_t rcx) {"]);
+    let twice = "uint64_t calls_one_twice(uint64_t rcx) {";
+    fixture.check("calls_one_twice", &[twice]);
+}
+
+/// `two(s, m)`: `m` stands in its register since the function's entry, over
+/// the call of `leaf`, and `two` reads it.
+#[test]
+fn a_register_an_earlier_call_left_alone_stays_where_the_callee_reads_it() {
+    let header = "uint64_t calls_two(uint64_t rdi, uint64_t rsi) {";
+    Fixture::of("carried_gcc.so").check("calls_two", &[header, " two(v1, rsi"]);
+    let header = "uint64_t calls_two(uint64_t rcx, uint64_t rdx) {";
+    Fixture::of("carried.dll").check("calls_two", &[header, "(v1, rdx)"]);
+}
+
+/// `early(Pair{y, y + 151.5f}, n)` passes both numbers in XMM0: the call
+/// shows the whole register, its second number shifted into place. A callee
+/// that takes one `float` is shown that.
+#[test]
+fn a_structure_of_two_floats_is_shown_whole() {
+    let fixture = Fixture::of("pair_gcc.so");
+    for (function, call) in [("calls_early", " early(rdi"), ("calls_late", " late(rdi")] {
+        let text = fixture.text(function, &[]);
+        let line = text.lines().find(|line| line.contains(call));
+        let line = line.unwrap_or_else(|| panic!("{function}: {text}"));
+        assert!(!text.contains("// partial"), "{text}");
+        assert!(line.contains("/*xmm0*/ "), "{line}");
+        assert!(line.contains("151.5f"), "{line}");
+        assert!(line.contains("<< 0x20"), "{line}");
+    }
+    let text = fixture.text("calls_single", &[]);
+    assert!(
+        text.contains(" single(rdi, /*float*/ __float_bits("),
+        "{text}"
+    );
+}

@@ -2321,6 +2321,24 @@ impl CalleeSource for CalleeNames {
     ) -> super::callee_reads::ArgumentUses {
         use super::callee_reads::{ArgumentUses, Import, destroyed_arguments};
         let import = |address: u64| self.import_kind(address, &keeps_registers);
+        let declared = |address: u64| {
+            if self.bound_functions.contains_key(&address) {
+                return None;
+            }
+            import(address)?;
+            let prototype = self
+                .prototype(&Callee::Slot(address))
+                .or_else(|| self.prototype(&Callee::Address(address)));
+            Some(prototype.map_or(0, |prototype| {
+                // A C++ symbol leaves up to two more open.
+                let open = match prototype.row {
+                    calls::ITANIUM_ONE_MORE_ROW => 1,
+                    calls::ITANIUM_TWO_MORE_ROW => 2,
+                    _ => 0,
+                };
+                u32::from(prototype.parameters) + open
+            }))
+        };
         match import(address) {
             // No compiler sees into it: it may do with a register what the
             // convention lets it.
@@ -2336,7 +2354,9 @@ impl CalleeSource for CalleeNames {
                     .get(&address)
                     .zip(self.reads.as_ref())
                     .map_or(0, |(&function, reads)| {
-                        reads.argument_uses(function, convention, import).listed
+                        reads
+                            .argument_uses(function, convention, import, declared)
+                            .listed
                     }),
                 ..ArgumentUses::default()
             },
@@ -2344,7 +2364,7 @@ impl CalleeSource for CalleeNames {
             None => self
                 .reads
                 .as_ref()
-                .map(|reads| reads.argument_uses(address, convention, import))
+                .map(|reads| reads.argument_uses(address, convention, import, declared))
                 .unwrap_or_default(),
         }
     }
