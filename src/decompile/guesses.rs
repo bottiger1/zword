@@ -180,10 +180,13 @@ pub enum Candidate {
     /// `float v = (*p)(..)` for a call through a pointer after which the
     /// function reads XMM0's low lane.
     FloatResult,
+    /// A call without the registers it hands on past the parameters its
+    /// callee's prototype lists: ` /*~ also r8, r9 */`.
+    PrototypeArguments,
 }
 
 impl Candidate {
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 21] = [
         Self::InferredReturn,
         Self::LikelyVoid,
         Self::ByteResult,
@@ -204,6 +207,7 @@ impl Candidate {
         Self::ByteArgument,
         Self::InferredThis,
         Self::FloatResult,
+        Self::PrototypeArguments,
     ];
 
     /// The key of the answer's `readable.candidates`.
@@ -229,6 +233,7 @@ impl Candidate {
             Self::ByteArgument => "byte_argument",
             Self::InferredThis => "inferred_this",
             Self::FloatResult => "float_result",
+            Self::PrototypeArguments => "prototype_arguments",
         }
     }
 
@@ -255,6 +260,7 @@ impl Candidate {
             Self::ByteArgument => "byte argument",
             Self::InferredThis => "inferred this class",
             Self::FloatResult => "float result",
+            Self::PrototypeArguments => "arguments past a prototype",
         }
     }
 
@@ -407,6 +413,14 @@ pub fn apply_framed_with(
         guesses.add(Candidate::TablePointer, table_pointers(lines, convention));
         guesses.add(Candidate::ByteArgument, byte_arguments(lines));
         guesses.add(Candidate::FloatResult, float_results(lines));
+        guesses.add(
+            Candidate::PrototypeArguments,
+            lines
+                .iter()
+                .filter(|line| !line.starts_with("//"))
+                .map(|line| line.matches(crate::types::present::BEYOND).count())
+                .sum(),
+        );
         super::unread_text::drop_unread_values(lines);
         super::unread_text::drop_last_return(lines);
         guesses.add(Candidate::NoIntegerArguments, no_integer_arguments(lines));

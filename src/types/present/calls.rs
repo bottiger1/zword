@@ -5,6 +5,10 @@
 use super::*;
 use crate::decompile::guesses;
 
+/// Starts the comment of the readable view that names the registers a call
+/// hands on past its prototype's parameters: ` /*~ also rdx, r8 */`.
+pub(crate) const BEYOND: &str = " /*~ also ";
+
 /// How a call's argument stands for the one byte a parameter reads.
 #[derive(Debug, PartialEq, Eq)]
 struct LowByte {
@@ -711,6 +715,55 @@ impl Context<'_> {
             text.remove(line, edits, from, to);
         }
         edits.sort_by_key(|edit| (edit.start, edit.end));
+    }
+
+    /// The comment that names the registers of the arguments the call of
+    /// `callee` in `line`, listed from `after` on, passes past the parameters
+    /// of its prototype `signature`, where the readable view leaves them out
+    /// as a guess: a PDB gives the only function at the address that
+    /// prototype, with a parameter and without `...`, and the function shown
+    /// wrote none of the registers for the call
+    /// (`crate::decompile::call_leftovers`), nor, where the list ends in `?`
+    /// (more the callee may take), any after them. None where one is on the
+    /// stack.
+    pub(super) fn beyond(
+        &self,
+        (callee, line): (u64, &SourceLine),
+        after: usize,
+        signature: &Signature,
+    ) -> Option<String> {
+        let spans = call_arguments(&line.text, after)?;
+        // Those after the list are named too: each may be the one meant.
+        let open = spans
+            .last()
+            .is_some_and(|&(from, to)| more(&line.text[from..to]));
+        let listed = spans.len() - usize::from(open);
+        let positions = signature.params.len()..if open { listed.max(4) } else { listed };
+        let neighbours = self
+            .neighbours
+            .filter(|neighbours| neighbours.readable() && self.abi.name == "win64")?;
+        if signature.params.is_empty() || signature.variadic || positions.end > 4 {
+            return None;
+        }
+        let entry = self
+            .set
+            .get(store::SIGNATURE, &annotations::address_key(callee))?;
+        let value = store::unpack(&entry.value);
+        if value["one_prototype"] != true || value["source"] != store::DEBUG_INFO {
+            return None;
+        }
+        let sites: Vec<u64> = line
+            .call_sites
+            .iter()
+            .filter(|site| !site.indirect)
+            .map(|site| site.source.address)
+            .collect();
+        if !neighbours.left_over(self.entry, &sites, callee, positions.clone()) {
+            return None;
+        }
+        let names = store::argument_registers(&self.abi);
+        let names = names.get(positions)?;
+        (!names.is_empty()).then(|| format!("{BEYOND}{} */", names.join(", ")))
     }
 
     /// Whether `signature` is one of a function that returns nothing. DWARF

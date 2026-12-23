@@ -2229,6 +2229,7 @@ impl<'a> Ctx<'a> {
                             clone: false,
                             params_unpaired: false,
                             param_records: None,
+                            publics: Some(0),
                         },
                         sig_known,
                         frame_flags: None,
@@ -2753,12 +2754,14 @@ fn read_bounded(
         global_at.entry(g.address).or_insert(i);
     }
     let mut untyped = Vec::new();
+    let mut names_at: HashMap<u64, usize> = HashMap::new();
     for (raw, flags, off, seg) in publics {
         let Some(address) = ctx.address(seg, off) else {
             continue;
         };
         let name = ctx.name(raw);
         if let Some(&i) = func_at.get(&address) {
+            *names_at.entry(address).or_default() += 1;
             if let Some(f) = ctx.info.functions.get_mut(i)
                 && f.linkage_name.is_none()
                 && f.name != name
@@ -2775,6 +2778,9 @@ fn read_bounded(
         } else if flags & 3 == 0 {
             untyped.push((name, address));
         }
+    }
+    for function in &mut ctx.info.functions {
+        function.publics = Some(names_at.get(&function.low).copied().unwrap_or(0));
     }
     for (name, address) in untyped {
         let ty = Ty::Unknown {
