@@ -31,6 +31,7 @@
 
 use super::*;
 use crate::decompile::hir::RetLoc;
+use crate::ssa::Variable;
 
 /// The group of a pointer another function's text declares: its spelling is
 /// not this printing's to choose.
@@ -66,6 +67,11 @@ pub(super) enum LanePlace {
     /// What the typed pointers of this group point to
     /// (`Inferred::pointer_group`), of this width.
     Pointee(u16, u16),
+    /// Bytes of the frame the text has no name for, at this offset from the
+    /// entry stack pointer and of this width (`*(float*)(rsp - 0x18)`).
+    /// They have no declaration of their own: the lane is how each access
+    /// of them is spelled.
+    Frame(i64, u16),
     /// Every field of a structure of this index: its pointers are declared
     /// `float *` and its fields print as elements. Never in the log; it
     /// follows from the fields ([`Printer::element_structures`]).
@@ -392,7 +398,12 @@ impl Printer<'_> {
         let Some((index, named)) = self.decls.named_access(address, bits) else {
             // An element of a typed pointer. The groups of one address are
             // those of one pointer.
-            let (width, group) = self.element_access(address, bits)?;
+            let Some((width, group)) = self.element_access(address, bits) else {
+                return self
+                    .frame_offset(address)
+                    .filter(|_| matches!(bits, 32 | 64))
+                    .map(|offset| LanePlace::Frame(offset, bits));
+            };
             return (group != NO_GROUP && matches!(width, 32 | 64))
                 .then(|| LanePlace::Pointee(self.decls.pointer_group(group), width));
         };
@@ -402,6 +413,16 @@ impl Printer<'_> {
             && !self.decls.named_decls.contains_key(&index)
             && !self.decls.named_pointers.contains(&id))
         .then_some(LanePlace::Named(index))
+    }
+
+    /// The offset from the entry stack pointer of a frame address.
+    fn frame_offset(&self, address: ValueId) -> Option<i64> {
+        let sp = crate::decompile::calls::stack_pointer(self.summary.convention?)?;
+        let sp =
+            self.function.vars.iter().position(
+                |var| matches!(&var.variable, Variable::Register { root } if root == sp),
+            )?;
+        crate::decompile::calls::entry_stack_offset(self.function, address, sp as _)
     }
 
     /// The width the text declares `place` with.
@@ -418,7 +439,7 @@ impl Printer<'_> {
             LanePlace::Named(index) => self.decls.named.get(index).map(|named| named.bits),
             LanePlace::Array(index) => self.decls.global_arrays.get(index).map(|&(_, bits)| bits),
             LanePlace::Stack(offset) => self.decls.stack_params.at(offset).map(|param| param.bits),
-            LanePlace::Pointee(_, bits) => Some(bits),
+            LanePlace::Pointee(_, bits) | LanePlace::Frame(_, bits) => Some(bits),
             LanePlace::Elements(_) => None,
         }
     }
@@ -706,6 +727,69 @@ impl Printer<'_> {
         }
     }
 
+    /// The lane a direct callee returns in the XMM0 `id`: the scalar its own
+    /// code leaves there, of which no caller reads more
+    /// (`Function::scalar_results`), and which this function stores with
+    /// MOVSS or MOVSD. The width alone is no proof: the low lane of a
+    /// returned `__m128i` is as wide, and compilers store it with MOVD or
+    /// MOVQ. A `float` result stored at once shows no other sign of its type.
+    fn returned_lane(&self, id: ValueId, stored: &[(ValueId, u16)]) -> Option<u16> {
+        let function = self.function;
+        let Op::CallResult {
+            call,
+            loc: RetLoc::Live(register),
+        } = function.value(id).op
+        else {
+            return None;
+        };
+        let Op::Call(site) = &function.value(call).op else {
+            return None;
+        };
+        let crate::decompile::hir::Target::Direct { address } = site.target else {
+            return None;
+        };
+        let &(_, bits) = stored.iter().find(|&&(from, _)| from == id)?;
+        (function.var_name(register) == "xmm0"
+            && function.scalar_results.contains(&(address, bits)))
+        .then_some(bits)
+    }
+
+    /// The registers whose low lane MOVSS or MOVSD stores, with its width.
+    fn scalar_stores(&self) -> Vec<(ValueId, u16)> {
+        let function = self.function;
+        if function.scalar_results.is_empty() {
+            return Vec::new();
+        }
+        let called = |id: ValueId| {
+            matches!(function.value(id).op, Op::CallResult { .. }) && self.bits(id) == 128
+        };
+        function
+            .values
+            .iter()
+            .filter_map(|value| {
+                let Op::Store { v, .. } = value.op else {
+                    return None;
+                };
+                let Op::Extract { lo: 0, v: from } = function.value(v).op else {
+                    return None;
+                };
+                let mnemonic = match self.bits(v) {
+                    32 => iced_x86::Mnemonic::Movss,
+                    64 => iced_x86::Mnemonic::Movsd,
+                    _ => return None,
+                };
+                let instructions = called(from)
+                    .then(|| self.instructions(value.origin))
+                    .flatten()?;
+                (!instructions.is_empty()
+                    && instructions
+                        .iter()
+                        .all(|instruction| instruction.mnemonic() == mnemonic))
+                .then(|| (from, self.bits(v)))
+            })
+            .collect()
+    }
+
     /// The lane types the reads of this printing call for, or `None` where
     /// they are the ones it was printed with.
     pub(super) fn lane_types(&self) -> Option<LaneVars> {
@@ -739,15 +823,21 @@ impl Printer<'_> {
                     // Most of what the text does with it is a lane's; the
                     // rest converts. Pointers point to lanes only where
                     // nothing of that width is read or written otherwise.
-                    let place = self.lanes.places[node - vars].0;
+                    // Bytes of the frame have no declaration that would
+                    // settle a tie: they stay integers.
+                    let (lanes, other) = (uses[node].lanes, uses[node].other);
                     return matches!(bits(node), 32 | 64)
-                        && uses[node].lanes >= uses[node].other
-                        && (uses[node].other == 0 || !matches!(place, LanePlace::Pointee(..)));
+                        && match self.lanes.places[node - vars].0 {
+                            LanePlace::Pointee(..) => other == 0,
+                            LanePlace::Frame(..) => other == 0 || lanes > other,
+                            _ => lanes >= other,
+                        };
                 }
                 lane[node].is_none() && eligible[node] && !refused[node] && uses[node].other == 0
             })
             .collect();
         // The lanes operations give.
+        let stored = self.scalar_stores();
         let mut given: Vec<Option<u16>> = vec![None; uses.len()];
         for id in 0..self.function.values.len() as ValueId {
             let Some(var) = self.tree.var(id) else {
@@ -759,7 +849,9 @@ impl Printer<'_> {
                     .iter()
                     .filter(|&&(_, input)| self.tree.var(input).is_none())
                     .find_map(|&(_, input)| self.given_lane(input)),
-                _ => self.given_lane(id),
+                _ => self
+                    .given_lane(id)
+                    .or_else(|| self.returned_lane(id, &stored)),
             };
             if let Some(bits) = lane {
                 given[var as usize] = Some(bits);

@@ -1196,6 +1196,51 @@ impl Printer<'_> {
                     line.text.push(')');
                 }
             }
+            // CVTSS2SI and CVTSD2SI round as MXCSR says, to nearest by
+            // default, which no C operator does: the intrinsic of the
+            // instruction on the lane, an `int` or `long long`. Its bits
+            // are read as those of a truncation are, above.
+            (X86FloatOp::ToSigned, &[a]) => {
+                use super::vector::Domain;
+                let (name, single, domain) = match (bits, integer_bits) {
+                    (32, Some(32)) => ("_mm_cvtss_si32", "_mm_set_ss", Domain::Ps),
+                    (32, Some(64)) => ("_mm_cvtss_si64", "_mm_set_ss", Domain::Ps),
+                    (64, Some(32)) => ("_mm_cvtsd_si32", "_mm_set_sd", Domain::Pd),
+                    (64, Some(64)) => ("_mm_cvtsd_si64", "_mm_set_sd", Domain::Pd),
+                    _ => return false,
+                };
+                let width = self.bits(id);
+                let own = self.bare_signed == Some(id) || width == 32 && self.read_as_own_bits(id);
+                let parens = !own && UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                if !own {
+                    self.cast(line, id, &format!("uint{width}_t"));
+                }
+                let token = |printer: &mut Self, line: &mut Line, name: &str| {
+                    printer.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
+                    line.text.push('(');
+                };
+                token(self, line, name);
+                match self.function.value(a).op {
+                    Op::Extract { lo: 0, v }
+                        if self.tree.var(a).is_none() && self.bits(v) == 128 =>
+                    {
+                        self.cite(line, a);
+                        self.vector_operand(line, v, domain, TOP);
+                    }
+                    _ => {
+                        token(self, line, single);
+                        self.lane_operand(line, a, bits, TOP);
+                        line.text.push(')');
+                    }
+                }
+                line.text.push(')');
+                if parens {
+                    line.text.push(')');
+                }
+            }
             // A packed operation: its intrinsic, on the registers' values.
             (op, args) if op.is_packed() && !op.is_packed_conversion() => {
                 let Some(name) = packed_intrinsic(op, bits) else {
