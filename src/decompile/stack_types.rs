@@ -25,7 +25,15 @@ pub struct ObjectType {
     pub scalars: BTreeMap<i64, Scalar>,
     /// The structures inside it: offset, spelling and name.
     pub parts: Vec<(i64, String, String)>,
+    /// Every use the text makes of the object's address gives it to a
+    /// parameter of this type or of one it starts with, or beside a size it
+    /// has: nothing is known to take more bytes than the type's.
+    pub settled: bool,
 }
+
+/// The bytes of an object's place that the alignment of the frame can leave
+/// free after it.
+const PADDING: i64 = 16;
 
 /// One scalar member.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,8 +88,13 @@ pub(super) fn placed(
 /// Gives the variables `struct s_1000_1 local_28;` the text declares for
 /// the bytes of a stack object the type `given` has for that object, where
 /// the text names it only whole and by members inside the type; and leaves
-/// out the inferred structure nothing names any more. Returns the objects of
-/// `given` left for the frame, and how many variables changed.
+/// out the inferred structure nothing names any more. The inferred structure
+/// has all the bytes up to what the code shows to be something else, and a
+/// callee may use any of them: where the type has fewer, and more than
+/// padding can explain or a use of the address says nothing of the type
+/// ([`ObjectType::settled`]), the structure stays, as the type and the bytes
+/// after it. Returns the objects of `given` left for the frame, and how many
+/// variables changed.
 pub(super) fn retype_locals(
     lines: &mut Vec<String>,
     given: &BTreeMap<i64, ObjectType>,
@@ -105,8 +118,24 @@ pub(super) fn retype_locals(
         }) else {
             continue;
         };
-        let Some(fields) = inferred_fields(lines, &tag) else {
+        let Some((fields, room)) = inferred_fields(lines, &tag) else {
             continue;
+        };
+        let after = room - object.bytes;
+        let whole = after == 0 || object.settled && (1..PADDING).contains(&after);
+        let used = lines
+            .iter()
+            .filter(|line| !line.starts_with("//"))
+            .map(|line| super::unread_text::places(line, &tag).len())
+            .sum::<usize>();
+        // The definition and this variable.
+        if after < 0 || !whole && used != 2 {
+            continue;
+        }
+        let path = if whole {
+            name.clone()
+        } else {
+            format!("{name}.obj")
         };
         let mut edited = Vec::new();
         let fits = lines.iter().enumerate().all(|(index, line)| {
@@ -119,6 +148,7 @@ pub(super) fn retype_locals(
                 let Some(member) = rest.strip_prefix('.') else {
                     // The whole object: its address, or a copy of it.
                     if before.ends_with('&') && !rest.starts_with(['[', '-']) {
+                        text.replace_range(place..place + name.len(), &path);
                         continue;
                     }
                     return false;
@@ -139,7 +169,7 @@ pub(super) fn retype_locals(
                 }
                 let stored = super::stack_locals::stored(before, &line[end..]);
                 let access = object.access(
-                    &name,
+                    &path,
                     *offset,
                     (spelling, Some(*bytes)),
                     (before, &line[end..]),
@@ -158,51 +188,77 @@ pub(super) fn retype_locals(
         for (index, text) in edited {
             lines[index] = text;
         }
-        lines[declared] = format!("    {} {name} /*~*/;", object.spelled);
+        let shown = if whole {
+            object.spelled.clone()
+        } else {
+            format!("struct {tag}")
+        };
+        lines[declared] = format!("    {shown} {name} /*~*/;");
         changed += 1;
-        let used = lines
-            .iter()
-            .filter(|line| !line.starts_with("//"))
-            .map(|line| super::unread_text::places(line, &tag).len())
-            .sum::<usize>();
-        if used == 1
+        if used == 2
             && let Some(first) = lines
                 .iter()
                 .position(|line| *line == format!("struct {tag} {{"))
             && let Some(length) = lines[first..].iter().position(|line| line.starts_with('}'))
         {
-            lines.drain(first..=first + length);
+            let kept = (!whole).then(|| {
+                let (at, after) = (super::stack_objects::hex(object.bytes), after);
+                [
+                    format!("struct {tag} {{"),
+                    format!("    {} obj;", object.spelled),
+                    format!(
+                        "    uint8_t pad_{}[{}];",
+                        at.trim_start_matches("0x"),
+                        super::stack_objects::hex(after)
+                    ),
+                    "};".to_owned(),
+                ]
+            });
+            lines.splice(first..=first + length, kept.into_iter().flatten());
         }
     }
     (left, changed)
 }
 
-/// The integer and floating-point members of the inferred structure `tag`
-/// the text defines, with their offsets, spelling and bytes.
-fn inferred_fields(lines: &[String], tag: &str) -> Option<HashMap<String, (i64, String, i64)>> {
+/// The integer and floating-point members of an inferred structure by their
+/// names, with their offsets, spelling and bytes.
+type Fields = HashMap<String, (i64, String, i64)>;
+
+/// The members of the inferred structure `tag` the text defines, and its
+/// size.
+fn inferred_fields(lines: &[String], tag: &str) -> Option<(Fields, i64)> {
     let first = lines
         .iter()
         .position(|line| *line == format!("struct {tag} {{"))?;
     let mut fields = HashMap::new();
+    let mut size = 0;
     for line in lines[first + 1..]
         .iter()
         .take_while(|line| !line.starts_with('}'))
     {
-        let Some((spelling, name)) = line.trim().strip_suffix(';')?.rsplit_once(' ') else {
+        let (spelling, name) = line.trim().strip_suffix(';')?.rsplit_once(' ')?;
+        let digits = |text: &str| i64::from_str_radix(text, 16).ok();
+        if let Some(padding) = name.strip_prefix("pad_") {
+            let (offset, count) = padding.strip_suffix(']')?.split_once('[')?;
+            let count = match count.strip_prefix("0x") {
+                Some(count) => digits(count)?,
+                None => count.parse().ok()?,
+            };
+            size = size.max(digits(offset)?.checked_add(count)?);
             continue;
-        };
-        let Some(offset) = name.strip_prefix("field_") else {
-            continue;
-        };
-        if let (Ok(offset), Some(bytes)) = (
-            i64::from_str_radix(offset, 16),
-            crate::classes::fields::spelling_bytes(spelling)
-                .and_then(|bytes| i64::try_from(bytes).ok()),
-        ) {
-            fields.insert(name.to_owned(), (offset, spelling.to_owned(), bytes));
         }
+        // `struct s_1000_2 *field_8`.
+        let pointer = name.strip_prefix('*');
+        let offset = digits(pointer.unwrap_or(name).strip_prefix("field_")?)?;
+        if pointer.is_some() {
+            size = size.max(offset.checked_add(8)?);
+            continue;
+        }
+        let bytes = i64::try_from(crate::classes::fields::spelling_bytes(spelling)?).ok()?;
+        size = size.max(offset.checked_add(bytes)?);
+        fields.insert(name.to_owned(), (offset, spelling.to_owned(), bytes));
     }
-    Some(fields)
+    Some((fields, size))
 }
 
 /// `struct T` of `const struct T`.

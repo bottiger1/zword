@@ -15,9 +15,11 @@ const MAX_ELEMENTS: u64 = 64;
 /// One call's word on the object at an address.
 struct Given {
     ty: Ty,
-    /// The callee is a constructor of the type: the object is one, not a
-    /// larger one that starts with it.
+    /// The callee is a constructor of the type: the object is one, or one
+    /// that starts with it.
     built: bool,
+    /// The argument after it is no size larger than the type.
+    sized: bool,
 }
 
 impl Context<'_> {
@@ -107,34 +109,66 @@ impl Context<'_> {
                                 class.rsplit("::").next() == Some(function)
                             })
                         });
-                    given
-                        .entry(offset)
-                        .or_default()
-                        .push(Given { ty: object, built });
+                    let beside = self
+                        .printed_position(&signature, index)
+                        .and_then(|position| spans.get(position + 1))
+                        .and_then(|&(from, to)| literal_value(line.text[from..to].trim()));
+                    let sized = beside.is_none_or(|size| {
+                        self.size_of(&object).is_some_and(|bytes| size <= bytes)
+                    });
+                    given.entry(offset).or_default().push(Given {
+                        ty: object,
+                        built,
+                        sized,
+                    });
                 }
             }
         }
         given
             .into_iter()
             .filter_map(|(offset, given)| {
-                let built = given.iter().any(|given| given.built);
-                let types: Vec<Option<ObjectType>> = given
+                let types = given
                     .iter()
-                    .filter(|given| given.built == built)
                     .map(|given| self.stack_object(&given.ty))
-                    .collect::<Vec<_>>();
-                let types: Vec<ObjectType> = types.into_iter().collect::<Option<_>>()?;
-                // The one that starts with each of the others.
-                let whole = types.iter().find(|whole| {
-                    types.iter().all(|other| {
-                        *other == **whole
-                            || whole
-                                .parts
-                                .iter()
-                                .any(|(at, spelled, _)| *at == 0 && *spelled == other.spelled)
+                    .collect::<Option<Vec<ObjectType>>>()?;
+                let starts = |whole: &ObjectType, other: &ObjectType| {
+                    whole == other
+                        || whole
+                            .parts
+                            .iter()
+                            .any(|(at, spelled, _)| *at == 0 && *spelled == other.spelled)
+                };
+                // The one that starts with each of the others, or with each
+                // whose constructor ran where the place is used again.
+                let of = |built: bool| {
+                    types.iter().find(|whole| {
+                        types
+                            .iter()
+                            .zip(&given)
+                            .all(|(other, given)| built && !given.built || starts(whole, other))
                     })
-                })?;
-                Some((offset, whole.clone()))
+                };
+                let constructed = given.iter().any(|given| given.built);
+                let whole = of(false).or_else(|| of(true).filter(|_| constructed))?;
+                let ran = types
+                    .iter()
+                    .zip(&given)
+                    .any(|(ty, given)| given.built && ty == whole);
+                // The constructor of a class ran for a base, and the table of
+                // the class went over the base's.
+                if ran && table_stored(function, offset) {
+                    return None;
+                }
+                let settled = given.iter().all(|given| given.sized)
+                    && types.iter().all(|other| starts(whole, other))
+                    && uses(function, offset) == given.len();
+                Some((
+                    offset,
+                    ObjectType {
+                        settled,
+                        ..whole.clone()
+                    },
+                ))
             })
             .collect()
     }
@@ -146,6 +180,7 @@ impl Context<'_> {
             bytes: i64::try_from(self.size_of(ty)?).ok()?,
             scalars: BTreeMap::new(),
             parts: Vec::new(),
+            settled: false,
         };
         self.object_members(ty, 0, "", 0, &mut out);
         Some(out)
@@ -242,6 +277,62 @@ impl Context<'_> {
             out.scalars.entry(at).or_insert(found);
         }
     }
+}
+
+/// The places of `text` that give the address `at` as `rsp - 0x28` or
+/// `&local_28`, where each ends, but for the ones that only access the bytes
+/// (`*(uint32_t*)(rsp - 0x28)`): those say themselves what they use.
+fn addresses(text: &str, at: i64) -> Vec<usize> {
+    let digits = format!("{:x}", at.unsigned_abs());
+    let mut ends = Vec::new();
+    for lead in ["rsp - 0x", "rsp - ", "&local_"] {
+        for (start, _) in text.match_indices(&format!("{lead}{digits}")) {
+            let end = start + lead.len() + digits.len();
+            let accessed = text[..start].ends_with("*)(") && text[end..].starts_with(')')
+                || lead == "&local_" && text[end..].starts_with('.');
+            let decimal = lead == "rsp - " && at.unsigned_abs() > 9;
+            if !decimal
+                && !accessed
+                && !text[end..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            {
+                ends.push(end);
+            }
+        }
+    }
+    ends
+}
+
+/// How many times the text of `function` uses the address `at`.
+fn uses(function: &[SourceLine], at: i64) -> usize {
+    let code = |line: &&SourceLine| !line.text.starts_with("//");
+    function
+        .iter()
+        .filter(code)
+        .map(|line| addresses(&line.text, at).len())
+        .sum()
+}
+
+/// Whether `function` stores the address of image data at `at`, as a
+/// constructor stores its class's table of virtual functions.
+fn table_stored(function: &[SourceLine], at: i64) -> bool {
+    let digits = at.unsigned_abs();
+    let places = [
+        format!("*(uint64_t*)(rsp - {digits:#x}) = "),
+        format!("*(uint64_t*)(rsp - {digits}) = "),
+        format!("local_{digits:x}.field_0 = "),
+        format!("local_{digits:x} = "),
+    ];
+    function.iter().any(|line| {
+        let text = line.text.trim_start();
+        places.iter().any(|place| {
+            text.strip_prefix(place.as_str()).is_some_and(|value| {
+                let value = value.strip_prefix("(uint64_t)").unwrap_or(value);
+                value.starts_with('&') && !value.starts_with("&local_")
+                    || literal_value(value.trim_end_matches(';'))
+                        .is_some_and(|value| value > 0xffff)
+            })
+        })
+    })
 }
 
 /// The offset of `rsp - 0x28` or of the variable `&local_28`, where that is

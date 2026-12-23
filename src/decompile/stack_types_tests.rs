@@ -17,15 +17,21 @@ fn hit() -> ObjectType {
             (8, scalar("what", "void *", 8)),
         ]),
         parts: Vec::new(),
+        settled: true,
     }
 }
 
 fn retyped(body: &[&str]) -> Vec<String> {
+    retyped_in(body, "    uint64_t field_8;", hit())
+}
+
+/// `rest`: what the inferred structure has after its first 8 bytes.
+fn retyped_in(body: &[&str], rest: &str, object: ObjectType) -> Vec<String> {
     let mut lines: Vec<String> = [
         "struct s_1000_1 {",
         "    uint32_t field_0;",
-        "    uint8_t pad_4[0xc];",
-        "    uint64_t field_10;",
+        "    uint8_t pad_4[4];",
+        rest,
         "};",
         "uint64_t f(uint64_t rdi) {",
         "    struct s_1000_1 local_28;",
@@ -35,7 +41,7 @@ fn retyped(body: &[&str]) -> Vec<String> {
     .chain(&["}"])
     .map(|line| (*line).to_owned())
     .collect();
-    retype_locals(&mut lines, &BTreeMap::from([(-0x28, hit())]));
+    retype_locals(&mut lines, &BTreeMap::from([(-0x28, object)]));
     lines
 }
 
@@ -61,15 +67,46 @@ fn a_local_is_the_object_its_callee_takes() {
     );
 }
 
+/// A callee may use every byte up to the next object: the type is the whole
+/// variable only where it has them all, or where padding explains the rest
+/// and every callee takes the type. Else the bytes after it stay.
+#[test]
+fn a_type_smaller_than_the_room_keeps_the_bytes_after_it() {
+    let body = ["    g(&local_28, 0x40);", "    local_28.field_0 = 3;"];
+    let padded = |settled| ObjectType { settled, ..hit() };
+    let plain = "    struct Hit local_28 /*~*/;".to_owned();
+    // 8 bytes after the type.
+    let lines = retyped_in(&body, "    uint8_t pad_8[0x10];", padded(true));
+    assert!(lines.contains(&plain), "{lines:?}");
+    for (rest, object, after) in [
+        ("    uint8_t pad_8[0x10];", padded(false), "8"),
+        ("    uint8_t pad_8[0x38];", padded(true), "0x30"),
+    ] {
+        let lines = retyped_in(&body, rest, object);
+        assert_eq!(
+            lines[..8],
+            [
+                "struct s_1000_1 {",
+                "    struct Hit obj;",
+                &format!("    uint8_t pad_10[{after}];"),
+                "};",
+                "uint64_t f(uint64_t rdi) {",
+                "    struct s_1000_1 local_28 /*~*/;",
+                "    g(&local_28.obj, 0x40);",
+                "    local_28.obj.state = 3;",
+            ]
+        );
+    }
+    // The next object starts inside the type.
+    let lines = retyped_in(&body, "    uint8_t pad_8[4];", padded(true));
+    assert!(lines.contains(&"    struct s_1000_1 local_28;".to_owned()));
+}
+
 /// Bytes past the type are of another object, and a copy of the whole is of
 /// the inferred structure: the variable stays.
 #[test]
 fn a_local_that_does_not_fit_keeps_its_declaration() {
-    for line in [
-        "    local_28.field_10 = 1;",
-        "    v1 = local_28;",
-        "    v1 = &local_28.field_0;",
-    ] {
+    for line in ["    v1 = local_28;", "    v1 = &local_28.field_0;"] {
         let lines = retyped(&["    g(&local_28);", line]);
         assert!(lines.contains(&"    struct s_1000_1 local_28;".to_owned()));
         assert!(lines.contains(&line.to_owned()), "{lines:?}");
