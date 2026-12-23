@@ -806,6 +806,14 @@ fn convert_bounded(
                 value["folded_params_differ"] = json!(true);
             }
         }
+        // Every function a PDB names there has the same prototype.
+        let functions = at.get(&function.low).map_or(1, Vec::len);
+        if function.publics.is_some_and(|publics| publics <= functions)
+            && value["folded_params_differ"] != true
+            && value["folded_passing_differs"] != true
+        {
+            value["one_prototype"] = json!(true);
+        }
         // A copy the compiler made of a source function: the prototype is
         // the source function's.
         if function.clone
@@ -1506,6 +1514,7 @@ mod section_budget_tests {
             clone: false,
             params_unpaired: false,
             param_records: None,
+            publics: None,
         };
         let global = |at: u64| Global {
             name: format!("g_{at:x}"),
@@ -2012,6 +2021,59 @@ mod fold_tests {
     use super::*;
     use crate::types::model::{Abi, Function, Signature, Ty};
 
+    /// The only prototype at an address is known where a PDB has a type
+    /// for every public symbol there; other debug files list no such names.
+    #[test]
+    fn a_public_symbol_without_a_type_may_be_another_prototype() {
+        let function = |publics| Function {
+            name: "f".into(),
+            linkage_name: None,
+            low: 0x1000,
+            high: Some(0x1010),
+            signature: Signature {
+                ret: Some(Ty::Void),
+                ..Default::default()
+            },
+            params: Vec::new(),
+            locals: Vec::new(),
+            external: true,
+            clone: false,
+            params_unpaired: false,
+            param_records: None,
+            publics,
+        };
+        for (publics, functions, one) in [
+            (Some(0), 1, true),
+            (Some(1), 1, true),
+            (Some(2), 1, false),
+            (Some(2), 2, true),
+            (None, 1, false),
+        ] {
+            let info = DebugInfo {
+                format: "pdb",
+                functions: vec![function(publics); functions],
+                ..Default::default()
+            };
+            let set = annotations::AnnotationSet::default();
+            let import = convert(
+                &info,
+                &Abi::WIN64,
+                &"c".repeat(16),
+                &set,
+                false,
+                false,
+                false,
+            );
+            let found = import.edits.iter().any(|edit| match edit {
+                Edit::Set { kind, value, .. } if kind == store::SIGNATURE => {
+                    store::unpack(value)["one_prototype"] == true
+                }
+                _ => false,
+            });
+            assert_eq!(found, one, "{publics:?} {functions}");
+        }
+    }
+
     /// A PDB's signatures do not each say that a fold is not seen: the
     /// file's record says it once (store::folds_unseen).
     #[test]
@@ -2031,6 +2093,7 @@ mod fold_tests {
             clone: false,
             params_unpaired: false,
             param_records: None,
+            publics: None,
         };
         let info = DebugInfo {
             format: "pdb",
@@ -2097,6 +2160,7 @@ mod fold_tests {
             clone: false,
             params_unpaired: false,
             param_records: Some(2),
+            publics: None,
         };
         let info = DebugInfo {
             format: "pdb",

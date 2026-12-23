@@ -2477,7 +2477,7 @@ fn same_bits(function: &Function, a: ValueId, b: ValueId) -> bool {
 /// Bounds of the graph of a callee whose own signature the callee-types
 /// layer reads: larger than a wrapper's, so most callees are read whole;
 /// a callee past them has no signature.
-const SIGNATURE_LIMITS: Limits = Limits {
+pub(crate) const SIGNATURE_LIMITS: Limits = Limits {
     max_instructions: 4096,
     max_blocks: 512,
 };
@@ -2587,7 +2587,7 @@ pub(crate) fn analyze_whole(
 /// known target and `__fastfail` (`int 29h`), which does not come back. The
 /// other warnings it may have are evidence, which a complete graph has too.
 /// Another trap may be one a debugger goes on from (`__debugbreak`).
-fn holds_all_code(graph: &crate::analysis::FunctionGraph) -> bool {
+pub(crate) fn holds_all_code(graph: &crate::analysis::FunctionGraph) -> bool {
     use crate::{analysis, callee_effects};
     if graph.status == analysis::AnalysisStatus::Complete {
         return true;

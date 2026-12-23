@@ -411,6 +411,10 @@ pub struct Function {
     /// paired by proof, or none (`params_unpaired`), name fewer or more
     /// than its parameters.
     pub param_records: Option<usize>,
+    /// How many public symbols a PDB has for code at `low`: more than its
+    /// functions there where identical code folding merged one without type
+    /// information. None in any other debug file.
+    pub publics: Option<usize>,
 }
 
 /// A global variable at a fixed address.

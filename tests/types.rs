@@ -2463,6 +2463,48 @@ fn a_number_in_a_two_register_result_is_its_bits() {
     }
 }
 
+/// `typed_past`: registers a `switch` computed with are still there for a
+/// callee declared to take one pointer. The readable view leaves them out and
+/// says which; a value set for the call alone stays, and so does all a call
+/// of a function folded with one of another prototype passes. The default
+/// text leaves out none.
+#[test]
+fn registers_left_over_from_other_work_are_no_arguments() {
+    let scratch = fixtures::Scratch::new("types-past");
+    let [dll, pdb] =
+        ["dll", "pdb"].map(|end| fixture(&format!("../typed_past/past.{end}"), &scratch.0));
+    let store = scratch.0.join("store");
+    let loaded = run(
+        &store,
+        &["types-load", dll.to_str().unwrap(), pdb.to_str().unwrap()],
+    );
+    let id = loaded["binary_id"].as_str().unwrap();
+    let text = |name: &str, view: &[&str]| {
+        let arguments = [&["decompile", id, name], view].concat();
+        run(&store, &arguments)["pseudocode"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let picked = text("picked", &["--readable"]);
+    assert!(
+        picked.contains("picked(struct Item *i, unsigned int k) {"),
+        "{picked}"
+    );
+    assert!(picked.contains("step(i /*~ also rdx, r8 */)"), "{picked}");
+    assert!(
+        picked.contains("(arguments past a prototype 1)"),
+        "{picked}"
+    );
+    let plain = text("picked", &[]);
+    assert!(!plain.contains("also rdx"), "{plain}");
+    assert!(plain.contains("step(i, "), "{plain}");
+    let forced = text("forced", &["--readable"]);
+    assert!(forced.contains("return step(i, 5) + 1;"), "{forced}");
+    let folded = text("folded", &["--readable"]);
+    assert!(!folded.contains("/*~ also"), "{folded}");
+}
+
 /// `typed_given`: `bare` and `bare_step` have no prototype of their own, but
 /// a call types their parameter: the header declares what the body reads.
 #[test]
