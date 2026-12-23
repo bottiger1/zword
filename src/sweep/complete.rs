@@ -291,13 +291,19 @@ struct Pool {
     containers: bool,
     fresh_export: AtomicBool,
     open_image: Box<dyn Fn() -> Result<Image> + Send + Sync>,
+    workers: Arc<Workers>,
+    /// Bytes of the staged packs in results the coordinator has not received.
+    inbox_staged: AtomicUsize,
+}
+
+/// The count of a pool's worker threads, apart from the [`Pool`], so that a
+/// worker can report its end after it gave up its share of the pool.
+struct Workers {
     /// Worker threads that are not abandoned.
     live: Mutex<usize>,
     exited: Condvar,
     /// Abandoned analyses that have not returned yet.
     abandoned_running: AtomicUsize,
-    /// Bytes of the staged packs in results the coordinator has not received.
-    inbox_staged: AtomicUsize,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -306,17 +312,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Settles a worker's accounting however its thread ends.
 struct WorkerExit {
-    pool: Arc<Pool>,
+    workers: Arc<Workers>,
     abandoned: bool,
 }
 
 impl Drop for WorkerExit {
     fn drop(&mut self) {
         if self.abandoned {
-            self.pool.abandoned_running.fetch_sub(1, Ordering::SeqCst);
+            self.workers
+                .abandoned_running
+                .fetch_sub(1, Ordering::SeqCst);
         } else {
-            *lock(&self.pool.live) -= 1;
-            self.pool.exited.notify_all();
+            *lock(&self.workers.live) -= 1;
+            self.workers.exited.notify_all();
         }
     }
 }
@@ -370,9 +378,13 @@ fn private_pack_pair(row: &SweepResult, packs: &StagedPacks) -> bool {
 
 fn worker(pool: Arc<Pool>, events: mpsc::Sender<Event>) {
     let mut exit = WorkerExit {
-        pool: Arc::clone(&pool),
+        workers: Arc::clone(&pool.workers),
         abandoned: false,
     };
+    // Dropped before `exit` reports the end: the pool holds the candidate
+    // context and with it the in-flight journals, and the last share of it
+    // removes them. A run that returned must have left none locked.
+    let pool = pool;
     let mut image: Option<Image> = None;
     loop {
         let job = {
@@ -469,11 +481,12 @@ impl Drop for PoolShutdown {
         drop(lock(&self.pool.queue));
         self.pool.ready.notify_all();
         let deadline = self.wait.map(|wait| Instant::now() + wait);
-        let mut live = lock(&self.pool.live);
+        let mut live = lock(&self.pool.workers.live);
         while *live > 0 {
             live = match deadline {
                 None => self
                     .pool
+                    .workers
                     .exited
                     .wait(live)
                     .unwrap_or_else(|error| error.into_inner()),
@@ -482,6 +495,7 @@ impl Drop for PoolShutdown {
                         break;
                     };
                     self.pool
+                        .workers
                         .exited
                         .wait_timeout(live, left)
                         .unwrap_or_else(|error| error.into_inner())
@@ -843,9 +857,11 @@ impl SweepRunner {
             containers: self.containers,
             fresh_export: AtomicBool::new(export.is_some()),
             open_image: Box::new(open_image),
-            live: Mutex::new(0),
-            exited: Condvar::new(),
-            abandoned_running: AtomicUsize::new(0),
+            workers: Arc::new(Workers {
+                live: Mutex::new(0),
+                exited: Condvar::new(),
+                abandoned_running: AtomicUsize::new(0),
+            }),
             inbox_staged: AtomicUsize::new(0),
         });
         let (events, inbox) = mpsc::channel();
@@ -858,12 +874,12 @@ impl SweepRunner {
         };
         let spawn = |pool: &Arc<Pool>| -> Result<()> {
             let (shared, sender) = (Arc::clone(pool), events.clone());
-            *lock(&pool.live) += 1;
+            *lock(&pool.workers.live) += 1;
             let spawned = thread::Builder::new()
                 .name("zword-sweep".to_owned())
                 .spawn(move || worker(shared, sender));
             if spawned.is_err() {
-                *lock(&pool.live) -= 1;
+                *lock(&pool.workers.live) -= 1;
             }
             spawned.map(drop).context("starting a sweep worker")
         };
@@ -1013,7 +1029,9 @@ impl SweepRunner {
                 for index in expired {
                     let job = &in_flight[&index];
                     // Count the abandonment before the worker can observe it.
-                    pool.abandoned_running.fetch_add(1, Ordering::SeqCst);
+                    pool.workers
+                        .abandoned_running
+                        .fetch_add(1, Ordering::SeqCst);
                     if job
                         .state
                         .phase
@@ -1021,12 +1039,14 @@ impl SweepRunner {
                         .is_err()
                     {
                         // The worker finished first; its result is in the inbox.
-                        pool.abandoned_running.fetch_sub(1, Ordering::SeqCst);
+                        pool.workers
+                            .abandoned_running
+                            .fetch_sub(1, Ordering::SeqCst);
                         continue;
                     }
                     // Stop the pipeline at its next stage boundary.
                     job.state.cancel.store(true, Ordering::SeqCst);
-                    *lock(&pool.live) -= 1;
+                    *lock(&pool.workers.live) -= 1;
                     if let Some(job) = in_flight.remove(&index) {
                         let row = SweepResult::failed(
                             self.addresses[index].0,
@@ -1038,13 +1058,13 @@ impl SweepRunner {
                 }
             }
             if pool_size != 0 && stop.is_none() {
-                while *lock(&pool.live) < pool_size
-                    && pool.abandoned_running.load(Ordering::SeqCst)
+                while *lock(&pool.workers.live) < pool_size
+                    && pool.workers.abandoned_running.load(Ordering::SeqCst)
                         < workers.max(MIN_ABANDONED_ANALYSES)
                 {
                     spawn(&pool)?;
                 }
-                if *lock(&pool.live) == 0 {
+                if *lock(&pool.workers.live) == 0 {
                     stop = Some(SweepStopReason::Stalled);
                     continue;
                 }
@@ -1367,7 +1387,7 @@ impl SweepRunner {
         }
         report.progress = finalize_progress(self.summary.clone(), &latest);
         report.progress.processed_this_call = Some(report.published);
-        report.abandoned_workers = pool.abandoned_running.load(Ordering::SeqCst);
+        report.abandoned_workers = pool.workers.abandoned_running.load(Ordering::SeqCst);
         report.elapsed_ms = started.elapsed().as_millis() as u64;
         on_progress(&SweepRunUpdate {
             progress: report.progress.clone(),
@@ -4193,9 +4213,11 @@ mod tests {
                 containers: runner.containers,
                 fresh_export: AtomicBool::new(false),
                 open_image: open,
-                live: Mutex::new(live),
-                exited: Condvar::new(),
-                abandoned_running: AtomicUsize::new(abandoned),
+                workers: Arc::new(Workers {
+                    live: Mutex::new(live),
+                    exited: Condvar::new(),
+                    abandoned_running: AtomicUsize::new(abandoned),
+                }),
                 inbox_staged: AtomicUsize::new(0),
             })
         };
@@ -4219,21 +4241,120 @@ mod tests {
         // An ordinary worker leaves the live count.
         let ordinary = pool(Box::new(|| bail!("snapshot unavailable")), 1, 0);
         assert_eq!(run(&ordinary, RUNNING), "snapshot unavailable");
-        assert_eq!(*lock(&ordinary.live), 0);
-        assert_eq!(ordinary.abandoned_running.load(Ordering::SeqCst), 0);
+        assert_eq!(*lock(&ordinary.workers.live), 0);
+        assert_eq!(ordinary.workers.abandoned_running.load(Ordering::SeqCst), 0);
         // The coordinator abandoned this job while the image was opening:
         // it already took the worker out of the live count and counted an
         // abandoned analysis, which is the count this worker must settle.
         let abandoned = pool(Box::new(|| bail!("snapshot unavailable")), 0, 1);
         assert_eq!(run(&abandoned, ABANDONED), "snapshot unavailable");
-        assert_eq!(*lock(&abandoned.live), 0);
-        assert_eq!(abandoned.abandoned_running.load(Ordering::SeqCst), 0);
+        assert_eq!(*lock(&abandoned.workers.live), 0);
+        assert_eq!(
+            abandoned.workers.abandoned_running.load(Ordering::SeqCst),
+            0
+        );
         // A panic while opening is reported the same way instead of
         // unwinding the worker with its job still claimed.
         let panicking = pool(Box::new(|| panic!("malformed header")), 1, 0);
         let error = run(&panicking, RUNNING);
         assert!(error.starts_with("panic: malformed header at "), "{error}");
-        assert_eq!(*lock(&panicking.live), 0);
+        assert_eq!(*lock(&panicking.workers.live), 0);
+    }
+
+    /// The run waits for the count of live workers and then returns: what a
+    /// worker shares, the locked journals among it, is gone by then.
+    #[test]
+    fn a_worker_reports_its_end_after_it_gave_up_the_pool() {
+        struct Gone(Arc<Workers>, Arc<AtomicUsize>);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                self.1.store(*lock(&self.0.live), Ordering::SeqCst);
+            }
+        }
+        let store = Store::new(1);
+        let runner = store.runner(None);
+        let workers = Arc::new(Workers {
+            live: Mutex::new(1),
+            exited: Condvar::new(),
+            abandoned_running: AtomicUsize::new(0),
+        });
+        let live_then = Arc::new(AtomicUsize::new(usize::MAX));
+        let gone = Gone(Arc::clone(&workers), Arc::clone(&live_then));
+        let pool = Arc::new(Pool {
+            queue: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+            shutdown: AtomicBool::new(true),
+            context: Arc::clone(&runner.context),
+            callee_names: SweepCalleeNames::default(),
+            containers: runner.containers,
+            fresh_export: AtomicBool::new(false),
+            open_image: Box::new(move || {
+                let _held = &gone;
+                bail!("not opened")
+            }),
+            workers: Arc::clone(&workers),
+            inbox_staged: AtomicUsize::new(0),
+        });
+        worker(pool, mpsc::channel().0);
+        assert_eq!(*lock(&workers.live), 0);
+        assert_eq!(live_then.load(Ordering::SeqCst), 1);
+    }
+
+    /// A child process has a copy of every open file from its start until it
+    /// runs its own program. The locks of a run that ended are free then too:
+    /// this one is stopped, so that the files of its claims stay.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_process_being_started_keeps_no_claim_of_an_ended_run() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt;
+        let store = Store::new(CLAIM_CHUNK + 2);
+        let (started, mut child_started) = UnixStream::pair().unwrap();
+        let (release, mut child_release) = UnixStream::pair().unwrap();
+        started
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        // So that a child that is never released ends by itself.
+        child_release
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        let mut child = std::process::Command::new("true");
+        // SAFETY: only reads and writes sockets between fork and exec.
+        unsafe {
+            child.pre_exec(move || {
+                child_started.write_all(&[1])?;
+                let _ = child_release.read(&mut [0]);
+                Ok(())
+            })
+        };
+        let once = Mutex::new(Some((child, started)));
+        let starting = Arc::new(Mutex::new(None));
+        let kept = Arc::clone(&starting);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancel);
+        // From the first analysis, while claims and a journal are held.
+        let runner = store.runner(Some(Arc::new(move |_| {
+            if let Some((mut child, mut started)) = lock(&once).take() {
+                *lock(&kept) = Some(thread::spawn(move || child.status()));
+                started.read_exact(&mut [0]).unwrap();
+                stop.store(true, Ordering::SeqCst);
+            }
+            None
+        })));
+        let options = SweepRunOptions {
+            workers: Some(2),
+            cancel: Some(cancel),
+            ..SweepRunOptions::default()
+        };
+        let report = store.complete(&runner, &options);
+        assert_eq!(report.stop_reason, SweepStopReason::Cancelled);
+        assert!(report.progress.pending > 0);
+        let child = lock(&starting).take().unwrap();
+        assert!(!child.is_finished());
+        store.assert_claims_released(&runner);
+        (&release).write_all(&[1]).unwrap();
+        assert!(child.join().unwrap().unwrap().success());
     }
 
     #[test]

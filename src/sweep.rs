@@ -1823,10 +1823,21 @@ impl CandidateContext {
 /// [`SweepRunner::claim_pending`].
 const CLAIM_CHUNK: usize = sweep_results::MAX_BATCH_ROWS;
 
+/// A lock file that gives its lock up when it is dropped. Closing the file
+/// alone does that only when no other process has a copy of it, and a child
+/// process has one from its start until it runs its own program.
+struct LockFile(File);
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// The lock on one claim chunk's file, shared by every claim this runner
 /// took under it in one claim call.
 struct ChunkLock {
-    file: File,
+    file: LockFile,
     chunk: usize,
     /// Held exclusively: this runner owns every unfinished candidate of the
     /// chunk and no per-candidate claim file is needed. Shared: each claimed
@@ -1846,7 +1857,7 @@ struct ChunkLock {
 /// when a transient attempt has to be recorded, because the attempt count
 /// lives in it.
 pub(crate) struct Claim {
-    file: Option<File>,
+    file: Option<LockFile>,
     chunk: Option<Arc<ChunkLock>>,
 }
 
@@ -2355,7 +2366,7 @@ impl SweepRunner {
                     // here, unless another claim of this runner holds some.
                     let covers = start == first && reservations.len() == unfinished;
                     let lock = Arc::new(ChunkLock {
-                        file,
+                        file: LockFile(file),
                         chunk,
                         exclusive: true,
                         unpublished: AtomicBool::new(!covers),
@@ -2384,7 +2395,7 @@ impl SweepRunner {
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
         let lock = Arc::new(ChunkLock {
-            file,
+            file: LockFile(file),
             chunk,
             exclusive: false,
             unpublished: AtomicBool::new(true),
@@ -2396,7 +2407,7 @@ impl SweepRunner {
             match io_stats::timed(Op::Lock, || file.try_lock()) {
                 Ok(()) => claims.push((
                     Claim {
-                        file: Some(file),
+                        file: Some(LockFile(file)),
                         chunk: Some(Arc::clone(&lock)),
                     },
                     reservation,
@@ -2416,14 +2427,14 @@ impl SweepRunner {
         if claim.file.is_none() {
             let path = self.directory.join("claims").join(format!("{index}.lock"));
             match open_lock(&path) {
-                Ok(file) => claim.file = Some(file),
+                Ok(file) => claim.file = Some(LockFile(file)),
                 Err(_) => return 1,
             }
         }
         claim
             .file
             .as_ref()
-            .map_or(1, sweep_results::record_transient_attempt)
+            .map_or(1, |file| sweep_results::record_transient_attempt(&file.0))
     }
 
     /// Release one held claim. The claim file of a published candidate is
@@ -2441,7 +2452,8 @@ impl SweepRunner {
     fn release_claim(&self, index: usize, mut claim: Claim, published: bool) {
         let chunk = claim.chunk.take();
         if let Some(file) = claim.file.take() {
-            let published = published && file.metadata().is_ok_and(|metadata| metadata.len() == 0);
+            let published =
+                published && file.0.metadata().is_ok_and(|metadata| metadata.len() == 0);
             let path = self.directory.join("claims").join(format!("{index}.lock"));
             remove_released(file, &path, published);
         }
@@ -3669,7 +3681,7 @@ fn result_statuses(
 }
 
 /// Close a released claim file and remove its name when `remove` is set.
-fn remove_released(file: File, path: &Path, remove: bool) {
+fn remove_released(file: LockFile, path: &Path, remove: bool) {
     // Windows cannot reopen a name whose deletion is pending on an open
     // handle, so the handle is closed first there.
     if cfg!(unix) && remove {
