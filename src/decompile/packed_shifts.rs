@@ -252,6 +252,8 @@ pub(crate) fn run(function: &mut Function) -> bool {
             basis,
             uses: 0,
             tainted: false,
+            address: 0,
+            for_effect: false,
             rule: None,
         });
         function.values[id as usize].op = Op::Intrinsic {
