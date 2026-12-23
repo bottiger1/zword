@@ -244,7 +244,7 @@ fn a_register_reloaded_from_the_stack_is_neither_kept_nor_written() {
     // mov ecx, 6; pop rcx; pop rbx; ret. RCX and RBX are restored from the
     // callee's frame: not an output of the callee (the caller's values come
     // back), and not proven kept either, as SSA does not follow the stack.
-    // RDX, RSI, RDI and R8-R11 are never named: kept.
+    // RAX, RDX, RSI, RDI, R8-R11 and the XMM registers are never named: kept.
     let mut code = vec![0xcc_u8; 0x30];
     code[..6].copy_from_slice(&[0xe8, 0x0b, 0, 0, 0, 0xc3]);
     code[0x10..0x1f].copy_from_slice(&[
@@ -254,10 +254,11 @@ fn a_register_reloaded_from_the_stack_is_neither_kept_nor_written() {
     let (summary, fingerprint) = summarize_uncached(&image, 0x1010);
     drop(image);
     let _ = std::fs::remove_file(path);
-    assert_eq!(
-        summary.kept,
-        ["rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"]
-    );
+    let mut kept: Vec<String> = ["rax", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"]
+        .map(str::to_owned)
+        .to_vec();
+    kept.extend((0..16).map(|index| format!("xmm{index}")));
+    assert_eq!(summary.kept, kept);
     assert!(
         !summary
             .written
@@ -290,6 +291,152 @@ fn a_register_the_callee_computes_is_still_written() {
         "{summary:?}"
     );
     assert!(!summary.kept.contains(&"rcx"), "{summary:?}");
+}
+
+/// What the graph of a caller at 0x1000 that names every register says of a
+/// callee at 0x1200 (`other` is at 0x1300): the registers each hands back, and
+/// those it leaves its own value in. The caller is `movaps xmm1, xmm2;
+/// movaps xmm3, xmm0; call 0x1200; ret`.
+fn evidence(callee: &[u8], other: &[u8]) -> (Vec<String>, Vec<String>) {
+    let mut code = vec![0xcc_u8; 0x400];
+    let caller = [
+        0x0f, 0x28, 0xca, 0x0f, 0x28, 0xd8, 0xe8, 0xf5, 0x01, 0, 0, 0xc3,
+    ];
+    code[..caller.len()].copy_from_slice(&caller);
+    code[0x200..0x200 + callee.len()].copy_from_slice(callee);
+    code[0x300..0x300 + other.len()].copy_from_slice(other);
+    let (path, image) = elf_image(&code);
+    let graph = crate::analysis::analyze_function_with_profile(
+        &image,
+        0x1000,
+        crate::analysis::Limits {
+            max_instructions: 64,
+            max_blocks: 8,
+        },
+        crate::analysis::AnalysisProfile::Current,
+        None,
+    )
+    .unwrap();
+    drop(image);
+    let _ = std::fs::remove_file(&path);
+    let of = |prefix: &str| {
+        graph
+            .warnings
+            .iter()
+            .flat_map(|warning| parse_warning(prefix, warning))
+            .filter(|(callee, _)| *callee == 0x1200)
+            .flat_map(|(_, registers)| registers)
+            .filter(|register| register != "flags")
+            .collect()
+    };
+    (
+        of(CALLEE_PRESERVES_WARNING_PREFIX),
+        of(CALLEE_WRITES_WARNING_PREFIX),
+    )
+}
+
+#[test]
+fn a_vector_register_is_kept_whole_or_not_at_all() {
+    let all = ["xmm1", "xmm2", "xmm3"];
+    let but_first = ["xmm2", "xmm3"];
+    let but_last = ["xmm1", "xmm2"];
+    let none: [&str; 0] = [];
+    let ret = [0xc3_u8];
+    for (what, callee, other, kept, written) in [
+        ("ret", &ret[..], &ret[..], &all[..], &none[..]),
+        // XMM0 is the result: neither list names it.
+        (
+            "xorps xmm0, xmm0",
+            &[0x0f, 0x57, 0xc0, 0xc3],
+            &ret,
+            &all,
+            &none,
+        ),
+        (
+            "movss xmm3, xmm0: the low lane alone",
+            &[0xf3, 0x0f, 0x10, 0xd8, 0xc3],
+            &ret,
+            &but_last,
+            &["xmm3"],
+        ),
+        (
+            "movlps xmm3, [rdi]: the low half",
+            &[0x0f, 0x12, 0x1f, 0xc3],
+            &ret,
+            &but_last,
+            &["xmm3"],
+        ),
+        (
+            "cvtsi2ss xmm3, edi: the low lane alone",
+            &[0xf3, 0x0f, 0x2a, 0xdf, 0xc3],
+            &ret,
+            &but_last,
+            &["xmm3"],
+        ),
+        ("vzeroupper", &[0xc5, 0xf8, 0x77, 0xc3], &ret, &none, &none),
+        // sub rsp, 24; movaps [rsp], xmm1; xorps xmm1, xmm1;
+        // movaps xmm1, [rsp]; add rsp, 24; ret
+        (
+            "saved to the frame and loaded again",
+            &[
+                0x48, 0x83, 0xec, 0x18, 0x0f, 0x29, 0x0c, 0x24, 0x0f, 0x57, 0xc9, 0x0f, 0x28, 0x0c,
+                0x24, 0x48, 0x83, 0xc4, 0x18, 0xc3,
+            ],
+            &ret,
+            &but_first,
+            &none,
+        ),
+        // test edi, edi; je +3; xorps xmm3, xmm3; ret: not kept, and what
+        // XMM3 holds after the call is the callee's doing, zero or not.
+        (
+            "written on one path",
+            &[0x85, 0xff, 0x74, 0x03, 0x0f, 0x57, 0xdb, 0xc3],
+            &ret,
+            &but_last,
+            &["xmm3"],
+        ),
+        // The jump goes to code that is read with the callee (nothing says
+        // a function starts there): xorps xmm1, xmm1; ret.
+        (
+            "a jump to 0x1300",
+            &[0xe9, 0xfb, 0, 0, 0],
+            &[0x0f, 0x57, 0xc9, 0xc3],
+            &but_first,
+            &["xmm1"],
+        ),
+        (
+            "a jump out of the image",
+            &[0xe9, 0, 0, 0, 0x10],
+            &ret,
+            &none,
+            &none,
+        ),
+        ("jmp rax", &[0xff, 0xe0], &ret, &none, &none),
+        (
+            "sub rsp, 8; call rax; add rsp, 8; ret",
+            &[
+                0x48, 0x83, 0xec, 0x08, 0xff, 0xd0, 0x48, 0x83, 0xc4, 0x08, 0xc3,
+            ],
+            &ret,
+            &none,
+            &none,
+        ),
+        // sub rsp, 8; call 0x1300; add rsp, 8; ret, whose callee is
+        // xorps xmm1, xmm1; ret.
+        (
+            "what the callee's callee writes",
+            &[
+                0x48, 0x83, 0xec, 0x08, 0xe8, 0xf7, 0, 0, 0, 0x48, 0x83, 0xc4, 0x08, 0xc3,
+            ],
+            &[0x0f, 0x57, 0xc9, 0xc3],
+            &but_first,
+            &none,
+        ),
+    ] {
+        let (kept_there, written_there) = evidence(callee, other);
+        assert_eq!(kept_there, kept, "{what}: kept");
+        assert_eq!(written_there, written, "{what}: written");
+    }
 }
 
 #[test]
