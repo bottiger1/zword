@@ -7091,6 +7091,121 @@ fn a_runtime_linked_in_or_imported_is_a_change_of_its_own_kind() {
     }
 }
 
+/// The pair view of one function of two builds.
+fn pair_view(builds: &RuntimeBuilds, old: &str, new: &str, function: &str) -> Value {
+    builds.answer(old, new, &["--view", "pair", "--function", function])
+}
+
+/// The changed lines of a pair view.
+fn changed_lines(view: &Value) -> Vec<String> {
+    view["pseudocode_diff"]["hunk_lines"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{view}"))
+        .iter()
+        .filter(|line| matches!(line["kind"].as_str(), Some("+" | "-" | "moved")))
+        .map(|line| line["text"].to_string())
+        .collect()
+}
+
+/// What the list proves to be the same but for a binding, the pair view
+/// lists as bound in another way, and as no difference of the data or calls.
+#[test]
+fn the_pair_view_shows_a_runtime_binding_as_one_and_as_no_other_difference() {
+    let builds = RuntimeBuilds::new("bindiff-data-runtime-pairs");
+    for (old, new) in [
+        ("import", "hidden"),
+        ("hidden", "import"),
+        ("own", "hidden"),
+    ] {
+        for function in NAMES_THE_RUNTIME {
+            let view = pair_view(&builds, old, new, function);
+            let code = &view["code"];
+            for list in ["calls", "data", "constants", "strings"] {
+                for side in ["added", "removed"] {
+                    assert_eq!(
+                        code[list][side]["total"], 0,
+                        "{old} {new} {function} {code}"
+                    );
+                }
+            }
+            assert!(code["bindings"]["total"].as_u64() > Some(0), "{code}");
+            let lines = changed_lines(&view);
+            assert!(lines.is_empty(), "{old} {new} {function}: {lines:?}");
+            // The binding is a difference all the same.
+            assert_eq!(view["pseudocode_diff"]["equal"], false, "{view}");
+        }
+        // Data that also leads to another change stays different.
+        let edited = format!("{new}_edit");
+        if new != "import" || old != "own" {
+            let view = pair_view(&builds, old, &edited, "_Z14the_edited_rowv");
+            for side in ["added", "removed"] {
+                assert_eq!(view["code"]["data"][side]["total"], 1, "{view}");
+            }
+            assert_eq!(view["code"]["bindings"]["total"], 0, "{view}");
+        }
+    }
+}
+
+/// A function of the program's own that one build calls by its name and the
+/// other by its address: another module may take its place in the first.
+#[test]
+fn a_call_bound_by_name_and_one_bound_directly_are_a_kind_of_their_own() {
+    let builds = RuntimeBuilds::of("bindiff-data-bound", "bound_");
+    let bound = "call_targets+symbol_binding";
+    for (old, new) in [("name", "direct"), ("direct", "name")] {
+        let changed = builds.changed(old, new, &["--except-runtime-binding"]);
+        for function in ["_Z5callsi", "_Z12calls_editedi", "_Z12edited_callsi"] {
+            let row = changed.get(function);
+            assert_eq!(
+                row.map(|row| row.0.as_str()),
+                Some(bound),
+                "{old} {new} {function}: {changed:?}"
+            );
+        }
+        let answer = builds.answer(old, new, &["--view", "changed"]);
+        let row = answer["rows"].as_array().unwrap();
+        let row = row.iter().find(|row| row["old"]["name"] == "_Z5callsi");
+        assert_eq!(
+            row.unwrap()["symbol_binding"],
+            serde_json::json!([BY_NAME]),
+            "{answer}"
+        );
+        assert_eq!(answer["counts"]["symbol_binding"], 4, "{answer}");
+        // Read-only data and numbers the two links leave alone.
+        for function in ["_Z5readsP4Pair", "_Z5stopsv", "_Z12stops_editedv"] {
+            assert!(!changed.contains_key(function), "{function}: {changed:?}");
+        }
+    }
+    for (old, new) in [("name", "direct_edit"), ("direct_edit", "name")] {
+        let changed = builds.changed(old, new, &[]);
+        // The callee changed, and says so itself.
+        assert_eq!(changed["_Z12calls_editedi"].0, bound, "{changed:?}");
+        for function in [
+            "_Z13edited_helperi",
+            "_Z12edited_callsi",
+            "_Z12other_calleei",
+            "_Z5readsP4Pair",
+            "_Z12stops_editedv",
+        ] {
+            let kinds = &changed[function].0;
+            assert!(!kinds.contains("symbol_binding"), "{function}: {kinds}");
+        }
+        assert!(!changed.contains_key("_Z5stopsv"), "{changed:?}");
+        // Those come first.
+        let answer = builds.answer(old, new, &["--view", "changed", "--limit", "256"]);
+        let rows = answer["rows"].as_array().unwrap();
+        let of_kind = |row: &Value| row["symbol_binding"].is_array();
+        let first = rows.iter().position(of_kind).unwrap();
+        assert!(rows[first..].iter().all(of_kind), "{answer}");
+    }
+    // The value behind the address.
+    let view = pair_view(&builds, "direct", "direct_edit", "_Z5readsP4Pair");
+    let lines = changed_lines(&view).join(" ");
+    for holds in ["differs, holds 0x6, 0x9 */", "differs, holds 0x1a, 0x8 */"] {
+        assert!(lines.contains(holds), "{view}");
+    }
+}
+
 #[test]
 fn an_operator_delete_of_the_program_is_no_runtime_binding() {
     let builds = RuntimeBuilds::new("bindiff-data-runtime-replaced");
@@ -7104,7 +7219,7 @@ fn an_operator_delete_of_the_program_is_no_runtime_binding() {
         for function in ["_Z7droppedPi", "_Z4bothiPi"] {
             assert_eq!(
                 changed.get(function).map(|row| row.0.as_str()),
-                Some("call_targets"),
+                Some("call_targets+symbol_binding"),
                 "{old} {new} {function}: {changed:?}"
             );
         }
@@ -7180,7 +7295,10 @@ fn an_import_from_another_library_is_no_runtime_binding() {
     // The link found operator delete in a library that has its own.
     for (old, new) in [("other", "hidden"), ("hidden", "other")] {
         let changed = builds.changed(old, new, &["--except-runtime-binding"]);
-        assert_eq!(changed["_Z7droppedPi"].0, "call_targets", "{old} {new}");
+        assert_eq!(
+            changed["_Z7droppedPi"].0, "call_targets+symbol_binding",
+            "{old} {new}"
+        );
         assert!(!changed.contains_key("_Z7guardedi"), "{old} {new}");
     }
 }
@@ -7285,7 +7403,8 @@ fn a_specialisation_for_a_type_of_the_program_is_no_runtime_binding() {
         ("special_between", "special_import"),
     ] {
         let changed = builds.changed(old, new, &["--except-runtime-binding"]);
-        assert_eq!(changed["_Z6hashedPK5Point"].0, "call_targets", "{old}");
+        let kinds = &changed["_Z6hashedPK5Point"].0;
+        assert_eq!(kinds, "call_targets+symbol_binding", "{old}");
     }
 }
 
@@ -7320,9 +7439,41 @@ fn a_runtime_binding_with_a_table_that_is_not_read_is_listed() {
             let kinds = row["changes"].as_array().unwrap();
             assert!(kinds.contains(&Value::from("call_targets")), "{row}");
             assert!(!kinds.contains(&Value::from("runtime_binding")), "{row}");
+            let kind = Value::from("runtime_binding_unproven");
+            assert!(kinds.contains(&kind), "{row}");
             assert_eq!(row["unproven"], serde_json::json!(["exception_table"]));
         }
         assert!(answer["counts"]["runtime_binding_unproven"].as_u64() >= Some(3));
+        // Behind what may be a change, and left out by an option of its own.
+        let first = |name: &str| rows.iter().position(|row| row["old"]["name"] == name);
+        let unproven = |row: &Value| {
+            let kinds = row["changes"].as_array().unwrap();
+            kinds.contains(&Value::from("runtime_binding_unproven"))
+        };
+        let last = rows.iter().rposition(|row| !unproven(row));
+        assert!(first("takes") > last, "{answer}");
+        let left = zword(
+            &store,
+            &[
+                "diff",
+                old,
+                new,
+                "--view",
+                "changed",
+                "--except-runtime-binding-unproven",
+                "--limit",
+                "256",
+            ],
+        );
+        assert_eq!(left["filters"]["except_runtime_binding_unproven"], true);
+        let left = left["rows"].as_array().unwrap();
+        assert!(!left.iter().any(unproven), "{left:?}");
+        // The proven ones have their own option.
+        assert!(
+            left.iter()
+                .any(|row| row["changes"] == serde_json::json!(["runtime_binding"])),
+            "{left:?}"
+        );
     }
 }
 

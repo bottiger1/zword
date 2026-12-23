@@ -809,6 +809,16 @@ fn observed(index: &FunctionIndex) -> HashMap<&str, Option<(u64, bool)>> {
     places
 }
 
+/// The functions a build's tables give a name that names no other address.
+pub(crate) fn functions(index: &FunctionIndex) -> impl Iterator<Item = (&str, u64)> {
+    let elf = index.header.format == "elf";
+    let observed = if elf { observed(index) } else { HashMap::new() };
+    observed.into_iter().filter_map(|(name, place)| {
+        let (address, is_function) = place?;
+        is_function.then_some((name, address))
+    })
+}
+
 /// More bytes than a linker leaves between two functions to align the
 /// second.
 const MAX_PADDING: u64 = 64;

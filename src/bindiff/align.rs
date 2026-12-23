@@ -46,6 +46,9 @@ pub(crate) enum Class {
     Variable,
     Label,
     Structure,
+    /// A value the decompiler does not know, by the register that holds it:
+    /// `unknown_r11_401080`.
+    Unknown(String),
     /// An offset below the stack pointer the code is entered with.
     Stack(u64),
     /// A place at an address, by what it holds: nothing else says that it
@@ -66,8 +69,9 @@ pub(crate) enum Class {
         key: u64,
         imported: Option<bool>,
     },
-    /// A place that differs between the builds: never equal.
-    Differs,
+    /// A place that differs between the builds: never equal. With what a
+    /// read-only one holds, where the code reads it as so many bytes.
+    Differs(Option<String>),
 }
 
 #[derive(Debug, Clone)]
@@ -355,8 +359,8 @@ fn known(entity: usize, class: &Class, reading: Reading<'_>) -> String {
         (Class::Stack(offset), Reading::New(mapping)) => {
             format!("{OPEN}k{}{CLOSE}", *offset as i64 + mapping.shift)
         }
-        (Class::Differs, Reading::Old) => format!("{OPEN}od{entity}{CLOSE}"),
-        (Class::Differs, Reading::New(_)) => format!("{OPEN}nd{entity}{CLOSE}"),
+        (Class::Differs(_), Reading::Old) => format!("{OPEN}od{entity}{CLOSE}"),
+        (Class::Differs(_), Reading::New(_)) => format!("{OPEN}nd{entity}{CLOSE}"),
         (_, Reading::Old) => format!("{OPEN}e{entity}{CLOSE}"),
         (_, Reading::New(mapping)) => match mapping.old[entity] {
             Some(old) => format!("{OPEN}e{old}{CLOSE}"),
@@ -372,10 +376,11 @@ fn kind_of(class: &Class) -> String {
         Class::Variable => "v".to_owned(),
         Class::Label => "l".to_owned(),
         Class::Structure => "t".to_owned(),
+        Class::Unknown(register) => format!("q{register}"),
         Class::Stack(_) => "k".to_owned(),
         Class::Place { key, .. } => format!("p{key}"),
         Class::Callee { key, .. } => format!("c{key}"),
-        Class::Differs => "d".to_owned(),
+        Class::Differs(_) => "d".to_owned(),
     };
     format!("{OPEN}{kind}{CLOSE}")
 }
@@ -386,6 +391,7 @@ fn compatible(old: &Class, new: &Class) -> bool {
         (Class::Variable, Class::Variable)
         | (Class::Label, Class::Label)
         | (Class::Structure, Class::Structure) => true,
+        (Class::Unknown(left), Class::Unknown(right)) => left == right,
         (
             Class::Place {
                 key: left,
@@ -1033,8 +1039,11 @@ fn names(old: &Text, new: &Text, mapping: &Mapping) -> (Vec<String>, Vec<String>
         if matches!(entity.class, Class::Stack(_)) {
             return name;
         }
-        if matches!(entity.class, Class::Differs) {
-            return format!("{name} /* differs */");
+        if let Class::Differs(holds) = &entity.class {
+            return match holds {
+                Some(holds) => format!("{name} /* differs, holds {holds} */"),
+                None => format!("{name} /* differs */"),
+            };
         }
         let callee = matches!(entity.class, Class::Callee { .. });
         if taken.contains(&name) && callee {
@@ -1090,7 +1099,7 @@ fn names(old: &Text, new: &Text, mapping: &Mapping) -> (Vec<String>, Vec<String>
                 }
             }
             (_, Some(old)) => old_names[old].clone(),
-            (Class::Differs, None) => free(entity, &mut taken),
+            (Class::Differs(_), None) => free(entity, &mut taken),
             (_, None) => free(
                 &Entity {
                     text: format!("{}_new", entity.text),
@@ -1137,10 +1146,12 @@ pub(crate) fn compare(old: &Text, new: &Text) -> Compared {
     let mut count = |o: usize, n: usize| {
         let mut other_name = false;
         let mut doubt = false;
+        let mut unnamed = has_unknown(&show_old(old_line(o)));
         for (piece, before) in new_parsed.rows[n].body.iter().zip(&old_parsed.rows[o].body) {
             let (Piece::Entity(entity), Piece::Entity(before)) = (piece, before) else {
                 continue;
             };
+            unnamed |= matches!(new.entities[*entity].class, Class::Unknown(_));
             other_name |= new.entities[*entity].text != old.entities[*before].text;
             let doubted = match (&new.entities[*entity].class, mapping.old[*entity]) {
                 (Class::Place { .. }, Some(_)) => true,
@@ -1161,7 +1172,7 @@ pub(crate) fn compare(old: &Text, new: &Text) -> Compared {
             equal += 1;
         }
         by_use += usize::from(doubt);
-        unknown += usize::from(has_unknown(&show_old(old_line(o))));
+        unknown += usize::from(unnamed);
     };
     for edit in &edits {
         if let Edit::Same(o, n) = edit {
@@ -1472,7 +1483,7 @@ mod tests {
                         other: Some(None),
                     },
                     ("g", Ok(place)) => Class::Shared(place as u32),
-                    ("x", Ok(_)) => Class::Differs,
+                    ("x", Ok(_)) => Class::Differs(None),
                     _ => {
                         marked.push_str(token);
                         continue;
@@ -1580,6 +1591,14 @@ mod tests {
             "void f(int a) {\n    *x1 = a;\n}",
         );
         assert_eq!((got.removed, got.added), (1, 1));
+    }
+
+    #[test]
+    fn values_nothing_gives_are_alike_only_in_one_register() {
+        let unknown = |register: &str| Class::Unknown(register.to_owned());
+        assert!(compatible(&unknown("r11"), &unknown("r11")));
+        assert!(!compatible(&unknown("r11"), &unknown("rax")));
+        assert!(!compatible(&unknown("r11"), &Class::Variable));
     }
 
     #[test]

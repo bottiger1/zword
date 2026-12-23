@@ -32,7 +32,7 @@ use crate::{
     store::object_directory,
 };
 
-pub(crate) const FEATURES_PROFILE: &str = crate::with_fork_revision!("diff-features-v12");
+pub(crate) const FEATURES_PROFILE: &str = crate::with_fork_revision!("diff-features-v13");
 const MAGIC: &[u8; 8] = b"ZWDFEA01";
 const PARTIAL_MAGIC: &[u8; 8] = b"ZWDFPT01";
 const FILE_NAME: &str = "diff-features-v1.zwi";
@@ -640,6 +640,10 @@ pub(crate) struct Layout {
     /// False when the image is mapped so low that small numbers would read
     /// as addresses. Immediates are then never taken as addresses.
     immediates_can_be_addresses: bool,
+    /// An x86-64 ELF image linked at zero, for any base (a shared object or
+    /// a position-independent executable): an operand with an address of
+    /// its own and no register, 32 bits wide, reaches none of its places.
+    absolutes_are_numbers: bool,
     /// The fields a PE image's base relocations patch, when it has them:
     /// an absolute address the code or data holds is always one of them,
     /// so a value in a field they leave alone is a number.
@@ -683,8 +687,11 @@ impl Layout {
             .first()
             .is_some_and(|first| first.0 >= LOWEST_ADDRESS);
         Self {
-            mapped,
             immediates_can_be_addresses,
+            absolutes_are_numbers: image.info.format == "elf"
+                && image.info.architecture == "x86_64"
+                && mapped.first().is_some_and(|first| first.0 == 0),
+            mapped,
             relocated: pe_relocated_fields(image),
             image_base: (image.info.format == "pe" && image.info.architecture == "x86_64")
                 .then(|| image.pe64_layout().map(|layout| layout.image_base))
@@ -1899,7 +1906,8 @@ fn decode_x86(
                     let target = if instruction.is_ip_rel_memory_operand() {
                         Some(instruction.ip_rel_memory_address())
                     } else if x86_absolute_memory(&instruction) {
-                        (layout.is_mapped(displacement)
+                        (!layout.absolutes_are_numbers
+                            && layout.is_mapped(displacement)
                             && layout.relocated.as_ref().is_none_or(|relocated| {
                                 field.is_some_and(|field| relocated.contains_key(&field))
                             }))
@@ -5991,6 +5999,7 @@ mod tests {
         Layout {
             mapped: vec![(0x40_0000, 0x80_0000)],
             immediates_can_be_addresses: true,
+            absolutes_are_numbers: false,
             relocated: None,
             image_base: None,
             copies: Vec::new(),

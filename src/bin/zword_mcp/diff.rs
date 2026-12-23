@@ -120,8 +120,11 @@ pub(crate) struct DiffRequest {
     /// Only ELF builds with symbols have such pairs: it takes proof that
     /// the definition is the runtime's, not one of the program's own. A
     /// pair of which anything else is not proven the same (the row's
-    /// unproven says what) keeps the kinds it has and is listed. The counts
-    /// say how many of both there are.
+    /// unproven says what) keeps the kinds it has, with
+    /// runtime_binding_unproven beside them, and is listed. Names that are
+    /// not proven to be the runtime's make the kind symbol_binding, which
+    /// is always listed. Pairs of these kinds come last in view changed.
+    /// The counts say how many of each there are.
     #[serde(default)]
     pub except_runtime_binding: bool,
     /// For view added and removed: list the functions of the C++ runtime
@@ -130,6 +133,12 @@ pub(crate) struct DiffRequest {
     /// stand out. Defaults to false.
     #[serde(default)]
     pub show_runtime: bool,
+    /// Leave out also the changed pairs of runtime_binding_unproven: the
+    /// code is the same but for how names of the C++ runtime are bound, and
+    /// something it refers to is not proven the same (the row's unproven
+    /// says what).
+    #[serde(default)]
+    pub except_runtime_binding_unproven: bool,
     /// Leave out rows whose name on either side is one of these (names a
     /// reply with names true listed, recorded from an earlier diff). A name
     /// several functions of a build carry leaves none of them out; the
@@ -209,6 +218,7 @@ impl DiffRequest {
             changed_data: self.changed_data,
             except_runtime_binding: self.except_runtime_binding,
             show_runtime: self.show_runtime,
+            except_runtime_binding_unproven: self.except_runtime_binding_unproven,
             except_names: self.except_names.clone(),
             except_names_notes: 0,
             names: self.names,
@@ -239,6 +249,7 @@ impl DiffRequest {
                 "changed_data": self.changed_data,
                 "except_runtime_binding": self.except_runtime_binding,
                 "show_runtime": self.show_runtime,
+                "except_runtime_binding_unproven": self.except_runtime_binding_unproven,
                 "except_names": self.except_names,
                 "names": self.names,
                 "demangle": self.demangle,
