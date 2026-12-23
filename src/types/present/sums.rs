@@ -244,7 +244,7 @@ impl Context<'_> {
             });
             ty = *of;
         }
-        Some((path, ty))
+        Some((self.without_bases_from(pointee, path), ty))
     }
 
     /// The pointer a term is, as it is shown, and what it points to.
@@ -711,7 +711,7 @@ impl Context<'_> {
 
     /// Whether what `start..end` shows can be shown anew: every edit in it
     /// is whole in it, and nothing later counts on one of them.
-    fn whole(&self, start: usize, end: usize, edits: &[LineEdit]) -> bool {
+    pub(super) fn whole(&self, start: usize, end: usize, edits: &[LineEdit]) -> bool {
         !edits.iter().any(|edit| {
             let inside = start <= edit.start && edit.end <= end;
             !inside && edit.start < end && start < edit.end

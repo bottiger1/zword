@@ -15,8 +15,8 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 
 use crate::types::model::{
     DebugIdentity, DebugInfo, DebugLimits, DefKind, Encoding, Field, Function, Global, Location,
-    MAX_MEMBER_ADDRESSES, MAX_MEMBERS, MAX_TYPE_DEPTH, Signature, Ty, TypeDef, Variable,
-    debug_name,
+    MAX_MEMBER_ADDRESSES, MAX_MEMBERS, MAX_TYPE_DEPTH, MAX_VIRTUALS, Signature, Ty, TypeDef,
+    Variable, Virtual, debug_name,
 };
 
 /// Where the PE puts its sections: PDB symbols give section:offset;
@@ -160,6 +160,7 @@ const LF_FRIENDFCN: u16 = 0x150c;
 const LF_MEMBER: u16 = 0x150d;
 const LF_STMEMBER: u16 = 0x150e;
 const LF_METHOD: u16 = 0x150f;
+const LF_METHODLIST: u16 = 0x1206;
 const LF_NESTTYPE: u16 = 0x1510;
 const LF_ONEMETHOD: u16 = 0x1511;
 const LF_NESTTYPEEX: u16 = 0x1512;
@@ -954,6 +955,14 @@ enum Member<'a> {
         value: i128,
         name: &'a [u8],
     },
+    /// A virtual function no base declares: its place in the table.
+    Virtual {
+        ty: u32,
+        offset: u32,
+        name: &'a [u8],
+    },
+    /// The table pointer the type itself brings.
+    Table,
 }
 
 /// Converts type indices to the model.
@@ -1308,6 +1317,29 @@ impl<'a> Conv<'a> {
         (out, cut)
     }
 
+    /// The virtual functions of a list of overloads (`LF_METHODLIST`) that
+    /// no base declares.
+    fn overloads(&self, list: u32, name: &'a [u8], out: &mut Vec<Member<'a>>) {
+        let Some((LF_METHODLIST, body)) = self.rec(list) else {
+            return;
+        };
+        let left = self.field_bytes_left.get();
+        if body.len() as u64 > left {
+            self.field_bytes_cut.set(true);
+            return;
+        }
+        self.field_bytes_left.set(left - body.len() as u64);
+        let mut c = Cur::new(body);
+        while out.len() < MAX_MEMBERS
+            && let (Some(attr), Some(_), Some(ty)) = (c.u16(), c.u16(), c.u32())
+        {
+            if introduces(attr) {
+                let Some(offset) = c.u32() else { return };
+                out.push(Member::Virtual { ty, offset, name });
+            }
+        }
+    }
+
     fn member(
         &self,
         kind: u16,
@@ -1354,24 +1386,54 @@ impl<'a> Conv<'a> {
                 c.cstr();
             }
             LF_METHOD => {
-                c.skip(6)?;
-                c.cstr();
+                let _count = c.u16()?;
+                let list = c.u32()?;
+                let name = c.cstr();
+                self.overloads(list, name, out);
             }
             LF_ONEMETHOD => {
                 let attr = c.u16()?;
-                c.skip(4)?;
-                let mprop = (attr >> 2) & 7;
-                if mprop == 4 || mprop == 6 {
-                    c.skip(4)?;
+                let ty = c.u32()?;
+                let offset = introduces(attr).then(|| c.u32());
+                let name = c.cstr();
+                if let Some(offset) = offset {
+                    out.push(Member::Virtual {
+                        ty,
+                        offset: offset?,
+                        name,
+                    });
                 }
-                c.cstr();
             }
-            LF_VFUNCTAB | LF_FRIENDCLS => c.skip(6)?,
+            LF_VFUNCTAB => {
+                c.skip(6)?;
+                out.push(Member::Table);
+            }
+            LF_FRIENDCLS => c.skip(6)?,
             LF_VFUNCOFF => c.skip(10)?,
             _ => return None,
         }
         Some(())
     }
+}
+
+/// Whether a member function's attributes say that it is virtual and in no
+/// base, which gives its place in the table.
+fn introduces(attr: u16) -> bool {
+    matches!((attr >> 2) & 7, 4 | 6)
+}
+
+/// What the members of a type say of its virtual functions, to compare two
+/// definitions of one type.
+fn virtual_print(members: &[Member]) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    for member in members {
+        match member {
+            Member::Virtual { ty, offset, name } => (ty, offset, name).hash(&mut hasher),
+            Member::Table => 1u8.hash(&mut hasher),
+            _ => {}
+        }
+    }
+    hasher.finish()
 }
 
 fn pointer_size(attr: u32) -> u32 {
@@ -2901,6 +2963,10 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
     };
     let mut anon_by_fp: HashMap<(DefKind, u64), String> = HashMap::new();
     let mut by_name: HashMap<(DefKind, String), Vec<(u64, String)>> = HashMap::new();
+    // What each type says of its virtual functions, and the types whose
+    // definitions differ in that alone.
+    let mut virtuals: HashMap<String, u64> = HashMap::new();
+    let mut mixed: HashSet<String> = HashSet::new();
     let mut emit: Vec<(u32, String, bool)> = Vec::new();
     let mut renamed = 0usize;
     let mut examples: Vec<String> = Vec::new();
@@ -2928,6 +2994,11 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
         let entries = by_name.entry((u.kind, base_name.clone())).or_default();
         if let Some((_, existing)) = entries.iter().find(|(f, _)| *f == print) {
             ctx.conv.names.insert(idx, (u.kind, existing.clone()));
+            if let Some(known) = virtuals.get(existing)
+                && *known != virtual_print(&ctx.conv.members(u.field, None, "").0)
+            {
+                mixed.insert(existing.clone());
+            }
             continue;
         }
         let final_name = if entries.is_empty() {
@@ -2942,6 +3013,10 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
             }
             b
         };
+        if u.field != 0 && u.kind != DefKind::Enum {
+            let print = virtual_print(&ctx.conv.members(u.field, None, "").0);
+            virtuals.insert(final_name.clone(), print);
+        }
         entries.push((print, final_name.clone()));
         ctx.conv.names.insert(idx, (u.kind, final_name.clone()));
         emit.push((idx, final_name, false));
@@ -3064,6 +3139,19 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
                         nbase += 1;
                     }
                     Member::Enumerate { .. } => {}
+                    Member::Virtual { .. } if mixed.contains(&name) => {}
+                    Member::Virtual { ty, offset, name } => {
+                        if td.virtuals.len() < MAX_VIRTUALS
+                            && let Ty::Function(signature) = ctx.conv.top(ty)
+                        {
+                            td.virtuals.push(Virtual {
+                                offset: offset.into(),
+                                name: name_of(name, &mut ctx.conv.names_cut),
+                                signature: *signature,
+                            });
+                        }
+                    }
+                    Member::Table => td.virtual_table = true,
                 }
             }
         }
@@ -3179,6 +3267,8 @@ impl Fingerprinter {
                         (1u8, offset, self.ty(conv, ty, depth + 1)).hash(&mut h)
                     }
                     Member::Enumerate { value, name } => (2u8, value, name).hash(&mut h),
+                    // Compared apart ([`virtual_print`]).
+                    Member::Virtual { .. } | Member::Table => {}
                 }
             }
         }

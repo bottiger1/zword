@@ -16,8 +16,8 @@
 
 use crate::types::model::{
     DebugInfo, DebugLimits, DefKind, Encoding, Field, Function, Global, Location,
-    MAX_MEMBER_ADDRESSES, MAX_MEMBERS, MAX_TYPE_DEPTH, Signature, Ty, TypeDef, Variable,
-    cut_debug_name, debug_name,
+    MAX_MEMBER_ADDRESSES, MAX_MEMBERS, MAX_TYPE_DEPTH, MAX_VIRTUALS, Signature, Ty, TypeDef,
+    Variable, Virtual, cut_debug_name, debug_name,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -224,6 +224,7 @@ mod at {
     pub const CALLING_CONVENTION: u16 = 0x36;
     pub const COUNT: u16 = 0x37;
     pub const DATA_MEMBER_LOCATION: u16 = 0x38;
+    pub const VTABLE_ELEM_LOCATION: u16 = 0x4d;
     pub const DECLARATION: u16 = 0x3c;
     pub const ENCODING: u16 = 0x3e;
     pub const EXTERNAL: u16 = 0x3f;
@@ -297,6 +298,7 @@ mod form {
 }
 
 mod op {
+    pub const CONSTU: u8 = 0x10;
     pub const ADDR: u8 = 0x03;
     pub const PLUS_UCONST: u8 = 0x23;
     pub const REG0: u8 = 0x50;
@@ -1403,6 +1405,16 @@ struct RawDef {
     member_functions: bool,
     /// `DW_AT_calling_convention`: by reference (true) or by value.
     pass_by_reference: Option<bool>,
+    virtuals: Vec<RawVirtual>,
+}
+
+/// A virtual function a type declares, with its place in the table.
+struct RawVirtual {
+    index: u64,
+    name: String,
+    ret: Option<RefOrSig>,
+    params: Vec<(String, Option<RefOrSig>)>,
+    variadic: bool,
 }
 
 struct RawGlobal {
@@ -1424,6 +1436,8 @@ struct Frame {
     direct: bool,
     def: Option<usize>,
     top: bool,
+    /// The last of [`RawDef::virtuals`] of this type is the parent.
+    method: Option<usize>,
 }
 
 fn kind_word(kind: DefKind) -> &'static str {
@@ -1958,6 +1972,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
             direct: false,
             def: None,
             top: true,
+            method: None,
         };
         let mut first = true;
         while pos < u.end {
@@ -2106,6 +2121,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
             direct: false,
             def: None,
             top: false,
+            method: None,
         };
         match tg {
             tag::COMPILE_UNIT | tag::PARTIAL_UNIT | tag::TYPE_UNIT => {
@@ -2198,6 +2214,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     member_linkage: None,
                     member_functions: false,
                     // DW_CC_pass_by_reference (4) or DW_CC_pass_by_value (5).
+                    virtuals: Vec::new(),
                     pass_by_reference: match find(attrs, at::CALLING_CONVENTION).and_then(const_u) {
                         Some(4) => Some(true),
                         Some(5) => Some(false),
@@ -2240,6 +2257,9 @@ impl<'a, 'l> Ctx<'a, 'l> {
                                     Ok(v) if r.at_end() => v,
                                     _ => 0,
                                 },
+                                // Where a virtual base lies is only in the
+                                // table of the object.
+                                _ if tg == tag::INHERITANCE => return frame,
                                 _ => 0,
                             }
                         }
@@ -2393,6 +2413,21 @@ impl<'a, 'l> Ctx<'a, 'l> {
                         // name spells the type as mangled.
                         if let Some(di) = parent.def {
                             self.member_decls.insert(d, di);
+                            let declared = &mut self.defs[di].virtuals;
+                            if let Some(index) = find(attrs, at::VTABLE_ELEM_LOCATION)
+                                .and_then(table_index)
+                                .filter(|_| declared.len() < MAX_VIRTUALS)
+                                && let Some(name) = &own
+                            {
+                                declared.push(RawVirtual {
+                                    index,
+                                    name: name.clone(),
+                                    ret: ref_of(attrs, at::TYPE),
+                                    params: Vec::new(),
+                                    variadic: false,
+                                });
+                                frame.method = Some(di);
+                            }
                             if self.defs[di].member_linkage.is_none() {
                                 self.defs[di].member_linkage = self
                                     .rd
@@ -2434,6 +2469,17 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     } else {
                         f.locals.push(v);
                     }
+                } else if let Some(method) = parent
+                    .method
+                    .and_then(|di| self.defs[di].virtuals.last_mut())
+                    .filter(|_| tg == tag::FORMAL_PARAMETER)
+                {
+                    // An artificial one without a name is `this`.
+                    let name = self.rd.name(u, attrs, at::NAME).unwrap_or_else(|| {
+                        let this = method.params.is_empty() && has_flag(attrs, at::ARTIFICIAL);
+                        if this { "this" } else { "" }.to_owned()
+                    });
+                    method.params.push((name, ref_of(attrs, at::TYPE)));
                 } else if tg == tag::VARIABLE {
                     let own = self.rd.name(u, attrs, at::NAME);
                     let q = own.as_ref().map(|n| self.qualified(n));
@@ -2471,6 +2517,11 @@ impl<'a, 'l> Ctx<'a, 'l> {
             tag::UNSPECIFIED_PARAMETERS => {
                 if let (Some(fi), true) = (parent.func, parent.direct) {
                     self.funcs[fi].variadic = true;
+                } else if let Some(method) = parent
+                    .method
+                    .and_then(|di| self.defs[di].virtuals.last_mut())
+                {
+                    method.variadic = true;
                 }
             }
             _ => {}
@@ -3012,6 +3063,29 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     bits,
                 });
             }
+            // The table pointer is a member of the class that brings it.
+            td.virtual_table = td
+                .fields
+                .iter()
+                .any(|field| field.offset == 0 && field.name.starts_with("_vptr"));
+            for function in rd.virtuals {
+                let ret = function.ret.map(|ret| self.ty_opt(Some(ret), 0));
+                let params = function
+                    .params
+                    .into_iter()
+                    .map(|(name, ty)| (name, self.ty_opt(ty, 0)))
+                    .collect();
+                td.virtuals.push(Virtual {
+                    offset: function.index.saturating_mul(u64::from(u.addr_size)),
+                    name: function.name,
+                    signature: Signature {
+                        ret,
+                        params,
+                        variadic: function.variadic,
+                        calling_convention: None,
+                    },
+                });
+            }
             resolved.push(td);
             resolved_hits.push(self.decl_hits.split_off(mark));
         }
@@ -3232,6 +3306,9 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 continue;
             }
             rename_def(&mut td, &stored);
+            for ty in virtual_types(&mut td.virtuals) {
+                resolve_declared(ty, &placed);
+            }
             for f in &mut td.fields {
                 resolve_declared(&mut f.ty, &placed);
             }
@@ -3267,6 +3344,9 @@ impl<'a, 'l> Ctx<'a, 'l> {
         for at in first_new..self.out.types.len() {
             let td = &mut self.out.types[at];
             rename_def(td, &stored);
+            for ty in virtual_types(&mut td.virtuals) {
+                unknown_names(ty, &unresolved);
+            }
             for f in &mut td.fields {
                 unknown_names(&mut f.ty, &unresolved);
             }
@@ -3495,6 +3575,9 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 continue;
             }
             let named = |kind: DefKind, name: &str| names.contains(&(kind, name.to_owned()));
+            for ty in virtual_types(&mut td.virtuals) {
+                unknown_named(ty, &named);
+            }
             for f in &mut td.fields {
                 unknown_named(&mut f.ty, &named);
             }
@@ -3583,7 +3666,11 @@ impl<'a, 'l> Ctx<'a, 'l> {
             return list.first().copied();
         }
         if let Some(&i) = list.iter().find(|&&i| same_def(&self.out.types[i], &td)) {
-            let kept = &mut self.out.types[i].member_addresses;
+            let known = &mut self.out.types[i];
+            if known.virtuals != td.virtuals {
+                known.virtuals.clear();
+            }
+            let kept = &mut known.member_addresses;
             for address in td.member_addresses {
                 if kept.len() < MAX_MEMBER_ADDRESSES && !kept.contains(&address) {
                     kept.push(address);
@@ -3723,7 +3810,35 @@ fn rename_ty(t: &mut Ty, map: &HashMap<String, String>) {
     }
 }
 
+/// The types the prototypes of `virtuals` name.
+fn virtual_types(virtuals: &mut [Virtual]) -> impl Iterator<Item = &mut Ty> {
+    virtuals.iter_mut().flat_map(|function| {
+        let signature = &mut function.signature;
+        signature
+            .ret
+            .iter_mut()
+            .chain(signature.params.iter_mut().map(|(_, ty)| ty))
+    })
+}
+
+/// The number of a `DW_AT_vtable_elem_location`: `DW_OP_constu n`.
+fn table_index(attr: &Attr) -> Option<u64> {
+    let Val::Block([op::CONSTU, number @ ..]) = attr.val else {
+        return None;
+    };
+    let last = number.iter().position(|byte| byte & 0x80 == 0)?;
+    (last < 8 && last + 1 == number.len()).then(|| {
+        number
+            .iter()
+            .rev()
+            .fold(0, |value, byte| (value << 7) | u64::from(byte & 0x7f))
+    })
+}
+
 fn rename_def(td: &mut TypeDef, map: &HashMap<String, String>) {
+    for ty in virtual_types(&mut td.virtuals) {
+        rename_ty(ty, map);
+    }
     for f in &mut td.fields {
         rename_ty(&mut f.ty, map);
     }
@@ -3789,6 +3904,12 @@ fn ty_any(t: &Ty, test: &dyn Fn(&Ty) -> bool) -> bool {
 /// Whether a field or the target of `td` names a type `test` holds.
 fn def_names(td: &TypeDef, test: &dyn Fn(&str) -> bool) -> bool {
     td.fields.iter().any(|f| ty_names(&f.ty, test))
+        || td.virtuals.iter().any(|function| {
+            let signature = &function.signature;
+            (signature.ret.iter())
+                .chain(signature.params.iter().map(|(_, ty)| ty))
+                .any(|ty| ty_names(ty, test))
+        })
         || td.target.as_ref().is_some_and(|t| ty_names(t, test))
 }
 

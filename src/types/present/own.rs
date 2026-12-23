@@ -1867,16 +1867,17 @@ impl Context<'_> {
     /// The outermost member of `ty` that starts at `offset`, where one does
     /// and no union leaves the choice open.
     fn starts_at(&self, ty: &Ty, offset: u64) -> Option<String> {
-        let mut path = String::new();
+        let start = ty.clone();
+        let mut path: Vec<PathStep> = Vec::new();
         let mut ty = ty.clone();
         let mut left = offset;
         for _ in 0..16 {
             if let Ty::Array { of, .. } = self.strip(&ty) {
                 let element = self.size_of(&of).filter(|size| *size > 0)?;
-                path.push_str(&format!("[{}]", left / element));
+                path.push(PathStep::Index(left / element));
                 left %= element;
                 if left == 0 {
-                    return Some(path);
+                    return Some(self.member_text(&start, path));
                 }
                 ty = *of;
                 continue;
@@ -1893,13 +1894,10 @@ impl Context<'_> {
             if holds.next().is_some() || field.bits.is_some() || field.name.is_empty() {
                 return None;
             }
-            if !path.is_empty() {
-                path.push('.');
-            }
-            path.push_str(&crate::ident::display(&field.name));
+            path.push(PathStep::Field(field.name.clone()));
             left -= field.offset;
             if left == 0 {
-                return Some(path);
+                return Some(self.member_text(&start, path));
             }
             ty = field.ty.clone();
         }

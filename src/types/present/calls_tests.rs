@@ -1,4 +1,4 @@
-use super::super::tests::flagged_texts;
+use super::super::tests::{flagged_texts, set_with, shown_lines};
 use super::*;
 
 /// Callees by address: how many parameters their code reads, and whether
@@ -317,4 +317,183 @@ fn a_call_that_returns_nothing_gives_no_value() {
         run(&["    uint64_t v2 = sub_6000(rcx);", "    return 1;"])[1],
         "    put(rcx);"
     );
+}
+
+/// The last line of a function with the prototype `prototype`, from a PDB
+/// or not, with the declarations `own` before it.
+fn last(prototype: &str, pdb: bool, own: &[&str], line: &str) -> String {
+    let mut texts = vec!["/*?*/ uint64_t sub_5000(uint64_t rcx, uint64_t rdx) {"];
+    texts.extend(own);
+    texts.extend([line, "}"]);
+    let flags: &[(&str, &str)] = if pdb {
+        &[("0x5000", "pdb_record_without_flag")]
+    } else {
+        &[]
+    };
+    let prototypes = [("0x5000", prototype), ("0x6000", "void nothing(int a)")];
+    let shown = flagged_texts(Abi::WIN64, &prototypes, flags, 0x5000, &[], &texts, None);
+    shown[texts.len() - 2].trim().to_owned()
+}
+
+/// `mov al, 1`, `setg al` write the byte a `bool` function returns; what
+/// stands above it in RAX is no part of the result.
+#[test]
+fn a_bool_function_returns_the_byte() {
+    let own = [
+        "    uint64_t v1 = rcx + rdx;",
+        "    bool v2;",
+        "    uint8_t v3 = (uint8_t)rcx;",
+    ];
+    for (given, wanted) in [
+        ("(v1 & 0xffffffffffffff00) | (v1 > 2)", "(v1 > 2)"),
+        (
+            "(v1 & 0xffffffffffffff00) | (v1 > 2 && v1 != 9)",
+            "(v1 > 2 && v1 != 9)",
+        ),
+        ("(v1 & 0xffffffffffffff00) | v2", "v2"),
+        ("(v1 & 0xffffffffffffff00) | (uint8_t)v1", "(uint8_t)v1"),
+        ("v3", "v3"),
+        ("v2", "v2"),
+        ("v1", "(uint8_t)v1"),
+        ("v1 + 1", "(uint8_t)(v1 + 1)"),
+        // `==` binds closer than `&`: the value is not 0 or 1 by its form.
+        (
+            "(v1 & 0xffffffffffffff00) | (v1 == 2 & v1)",
+            "(uint8_t)((v1 & 0xffffffffffffff00) | (v1 == 2 & v1))",
+        ),
+        (
+            "(v1 & 0xffffffffffffff00) | (v1 > 2 ? 4 : v1)",
+            "(uint8_t)((v1 & 0xffffffffffffff00) | (v1 > 2 ? 4 : v1))",
+        ),
+        // The call above the byte is made.
+        (
+            "(sub_7000() & 0xffffffffffffff00) | (v1 > 2)",
+            "(uint8_t)((sub_7000() & 0xffffffffffffff00) | (v1 > 2))",
+        ),
+    ] {
+        assert_eq!(
+            last(
+                "bool f(long long a, long long b)",
+                false,
+                &own,
+                &format!("    return {given};")
+            ),
+            format!("return {wanted};"),
+            "{given}"
+        );
+    }
+}
+
+/// The mark on a return says that the function may return nothing. A PDB's
+/// prototype says that it does; a prototype someone declared does not make
+/// the code return anything.
+#[test]
+fn a_pdb_prototype_settles_what_returns() {
+    let own = ["    uint64_t v1 = rcx + rdx;"];
+    for (prototype, pdb, given, wanted) in [
+        (
+            "bool f(long long a, long long b)",
+            true,
+            "0",
+            "return false;",
+        ),
+        ("int f(long long a, long long b)", true, "v1", "return v1;"),
+        (
+            "char *f(long long a, long long b)",
+            true,
+            "v1",
+            "return v1;",
+        ),
+        (
+            "bool f(long long a, long long b)",
+            false,
+            "0",
+            "return /*?*/ false;",
+        ),
+        // What a function that returns nothing left in RAX.
+        (
+            "int f(long long a, long long b)",
+            true,
+            "sub_6000(1)",
+            "return /*?*/ nothing(1);",
+        ),
+    ] {
+        assert_eq!(
+            last(prototype, pdb, &own, &format!("    return /*?*/ {given};")),
+            wanted,
+            "{prototype} {given}"
+        );
+    }
+}
+
+/// C gives a `bool` and a `uint8_t` as an `int` of the same value: the
+/// conversion to `uint8_t` says nothing. Any other type keeps it.
+#[test]
+fn a_byte_needs_no_conversion_to_a_byte() {
+    let own = [
+        "    bool v1, v2;",
+        "    uint8_t v3 = 1;",
+        "    int8_t v4 = 1;",
+        "    uint32_t v5 = 1;",
+        "    if (v5 == 1) { uint8_t v5 = 2; }",
+        "    uint64_t v6;",
+    ];
+    for (given, wanted) in [
+        (
+            "v6 = (uint8_t)v1 + (uint64_t)(uint8_t)v3;",
+            "v6 = v1 + (uint64_t)v3;",
+        ),
+        ("if ((uint8_t)v2 == 0) v6 = 1;", "if (v2 == 0) v6 = 1;"),
+        ("v6 = (uint8_t)on;", "v6 = on;"),
+        ("v6 = (uint8_t)v4;", "v6 = (uint8_t)v4;"),
+        ("v6 = (uint8_t)v5;", "v6 = (uint8_t)v5;"),
+        ("v6 = (uint8_t)(v1 + v3);", "v6 = (uint8_t)(v1 + v3);"),
+        ("v6 = (uint8_t)v6;", "v6 = (uint8_t)v6;"),
+    ] {
+        assert_eq!(
+            last(
+                "void f(bool on, long long b)",
+                false,
+                &own,
+                &format!("    {}", given.replace("on;", "rcx;"))
+            ),
+            wanted,
+            "{given}"
+        );
+    }
+}
+
+/// A run of bases goes where the class and its bases have one member of the
+/// name. `tag` is in both bases, `id` in the class and a base: C++ would
+/// read another member, or none.
+#[test]
+fn a_member_of_a_base_has_its_own_name() {
+    let set = set_with(
+        "struct left { int id; int tag; int far; }; struct right { int tag; int near; }; \
+         struct both { struct left __base_0; struct right __base_1; int id; };",
+        "int f(struct both *p)",
+    );
+    for (offset, wanted) in [
+        ("", "p->__base_0.id"),
+        (" + 4", "p->__base_0.tag"),
+        (" + 8", "p->far"),
+        (" + 0xc", "p->__base_1.tag"),
+        (" + 0x10", "p->near"),
+        (" + 0x14", "p->id"),
+    ] {
+        let place = if offset.is_empty() {
+            "*(uint32_t*)rdi".to_owned()
+        } else {
+            format!("*(uint32_t*)(rdi{offset})")
+        };
+        let shown = shown_lines(
+            &set,
+            &[
+                "uint64_t sub_1000(uint64_t rdi) {",
+                &format!("    return {place};"),
+                "}",
+            ],
+        );
+        assert!(shown[1].contains(wanted), "{offset}: {}", shown[1]);
+    }
 }

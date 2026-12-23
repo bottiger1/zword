@@ -1,0 +1,149 @@
+//! Calls of virtual functions, by the tables the classes declare.
+//!
+//! `(**(uint64_t*)(*(uint64_t*)v5 + 0x10))(v5)` calls what the third entry of
+//! the table points to that `*v5` begins with. Which function runs depends on
+//! the object, so the call reads `v5->__vftable->name(v5)`, by the member
+//! function that has the entry in the class `v5` points to.
+
+use super::{Context, LineEdit, fields, own};
+use crate::annotations::inferred_names::{group, identifiers};
+use crate::types::flow;
+use crate::types::model::{DefKind, Ty, TypeDef, Virtual};
+
+/// The most classes looked at for one table.
+const MAX_CLASSES: usize = 64;
+
+impl Context<'_> {
+    /// The classes at the start of `ty`, itself first, down to the one that
+    /// brings the table there, or None where the types show none.
+    fn table_at_start(&self, ty: &Ty, left: &mut usize) -> Option<Vec<TypeDef>> {
+        *left = left.checked_sub(1)?;
+        let def = self
+            .aggregate(ty)
+            .filter(|def| def.kind == DefKind::Struct)?;
+        if def.virtual_table {
+            return Some(vec![def]);
+        }
+        let mut classes = def
+            .fields
+            .iter()
+            .filter(|field| field.offset == 0 && field.name.starts_with("__base_"))
+            .find_map(|base| self.table_at_start(&base.ty, left))?;
+        classes.insert(0, def);
+        Some(classes)
+    }
+
+    /// The virtual function whose entry is at `offset` of the table an
+    /// object of `pointer` begins with, as the most derived class that
+    /// declares it does. A destructor has no prototype a call follows: the
+    /// compiler passes it what the source does not say.
+    pub(super) fn virtual_at(&self, pointer: &Ty, offset: i64) -> Option<Virtual> {
+        let offset = u64::try_from(offset).ok()?;
+        let Ty::Pointer { to, .. } = self.strip(pointer) else {
+            return None;
+        };
+        for class in self.table_at_start(&to, &mut { MAX_CLASSES })? {
+            let mut here = class
+                .virtuals
+                .into_iter()
+                .filter(|function| function.offset == offset);
+            let Some(function) = here.next() else {
+                continue;
+            };
+            return (here.next().is_none() && !function.name.starts_with('~')).then_some(function);
+        }
+        None
+    }
+
+    /// Names the virtual functions `text` calls.
+    pub(super) fn virtual_calls(&mut self, text: &str, edits: &mut Vec<LineEdit>) {
+        if self.planning {
+            return;
+        }
+        for (open, _) in text.match_indices("(*") {
+            if let Some((end, shown)) = self.virtual_call(text, open)
+                && self.whole(open, end, edits)
+            {
+                own::replace(edits, text, open, end, shown, "field");
+            }
+        }
+    }
+
+    /// Where the callee that opens at `open` ends, and how it reads.
+    fn virtual_call(&mut self, text: &str, open: usize) -> Option<(usize, String)> {
+        let (close, parts) = group(text, open, b',')?;
+        let [whole] = &parts[..] else {
+            return None;
+        };
+        if !text[close + 1..].starts_with('(') {
+            return None;
+        }
+        let loaded = whole.start + 1..whole.end;
+        let mut variables = identifiers(text)
+            .into_iter()
+            .filter(|name| loaded.contains(&name.start))
+            .filter(|name| {
+                let name = &text[name.clone()];
+                self.vars.contains_key(name) || self.tables.contains_key(name)
+            });
+        let (Some(base), None) = (variables.next(), variables.next()) else {
+            return None;
+        };
+        let name = &text[base.clone()];
+        let declared = match self.decls.get(name) {
+            Some(decl) => decl.declared.clone()?,
+            None => fields::Declared::Integer("uint64_t".into()),
+        };
+        let pointer_bytes = u64::from(self.abi.pointer_size);
+        let found = fields::occurrence(text, base.start, base.len(), &declared, &self.structs);
+        let fields::Use::Access {
+            access,
+            address: false,
+        } = found.shown
+        else {
+            return None;
+        };
+        if fields::spelling_bytes(&access.spelling) != Some(pointer_bytes)
+            || access.spelling.contains(['*', 'd'])
+        {
+            return None;
+        }
+        let mut offsets =
+            flow::loaded_through(text, &loaded, found.start..found.end, pointer_bytes)?;
+        offsets.insert(0, access.offset);
+        let offset = offsets.pop()?;
+        // Through a variable that holds the table, the object that is passed.
+        let mut name = name;
+        let held = match offsets.pop() {
+            Some(0) => None,
+            Some(_) => return None,
+            None => Some(self.tables.get(name)?.clone()),
+        };
+        if let Some(object) = &held {
+            let flow::Write::Copy(object) = object else {
+                return None;
+            };
+            let rest = &text[close + 2..];
+            let passed = rest.strip_prefix(object.as_str())?;
+            if !passed.starts_with([',', ')']) {
+                return None;
+            }
+            name = object;
+        }
+        // From the variable to the object, by the members loaded.
+        let mut ty = self.vars.get(name)?.ty.clone();
+        let mut object = self.typed_base(name, Some(&ty));
+        for offset in offsets {
+            let Ty::Pointer { to, .. } = self.strip(&ty) else {
+                return None;
+            };
+            let (member, path) = self.member_type(&to, offset, pointer_bytes)?;
+            let arrow = if path.starts_with('[') { "" } else { "->" };
+            object = format!("{object}{arrow}{path}");
+            ty = member;
+        }
+        let function = self.virtual_at(&ty, offset)?;
+        self.note_type(&ty);
+        Some((close + 1, format!("{object}->__vftable->{}", function.name)))
+    }
+}

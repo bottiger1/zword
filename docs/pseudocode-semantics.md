@@ -381,6 +381,26 @@ Where debug information, a PDB or a declaration gives a direct callee's prototyp
 - A parameter that is a reference (`T &`, `T &&`) is given the object, `f(*(int64_t*)(rsp - 0x10))`, never its address.
 - A frame slot has the name debug information gives it only where the function makes no address of it and reaches it by no other access: `count = 1; f(rsp - 0x20);` would not say that `f` sees `count`.
 
+### Virtual functions (`src/types/present/virtuals.rs`)
+
+With debug information loaded, `(**(uint64_t*)(*(uint64_t*)v5 + 0x10))(v5)` reads `v5->__vftable->name(v5)`. A PDB gives the place of a virtual function in the class that brings it, DWARF in every class that declares it. `__vftable` is the pointer to the table at the start of the object: no member of that name exists in the source, which writes `v5->name()`. The code that runs is that of the object's own class, which may override the function named.
+
+- The variable has a class of the loaded types, or a pointer to one, and the class begins with a table: its own, or its first base's.
+- The function is the one the class gives for the entry, or the first of its bases (from the class down along its first bases) that gives one. More than one function for the entry gives no name.
+- A table read into a variable first, `(*v2[9])(v1, v3)`, names the function only where the first argument is the object the table was read from.
+- The function's prototype types the arguments and the result, as a direct call's does.
+- A destructor has no name here: the compiler passes it an argument, or gives it a second entry, that its prototype does not have.
+
+### Members of base classes (`src/types/present/bases.rs`)
+
+The loaded types have a base class as a member `__base_0`, `__base_1`. The text leaves such a step out, `p->id` for `p->__base_0.__base_0.id`, where the class and all its bases together have exactly one member of the name. Where two have it, `p->__base_0.tag` says which is meant.
+
+### Values of one byte (`src/types/present/bytes.rs`)
+
+- A function whose prototype returns `bool` returns the byte in `al`: `return (v1 & 0xffffffffffffff00) | (v1 > 2);` is `return (v1 > 2);`. A comparison and a variable declared `bool` or `uint8_t` stand alone, any other value keeps `(uint8_t)`.
+- `(uint8_t)x` is `x` where the text declares `x` as `bool` or `uint8_t`: C gives both as an `int` of the same value.
+- `return /*?*/ v1;` says that the function may return nothing. Under a prototype from a PDB that returns an integer, an enum or a pointer the mark goes: MSVC computes the result also where no caller reads it. It stays under a prototype someone declared, and where the value is what a function that returns nothing left in `rax`.
+
 ## Floating-point arguments and results (Microsoft x64)
 
 Semantic profile 74 (sweep profile v115, PE32+ x64). The Microsoft x64 convention passes the argument of position N (0 to 3) in the Nth integer register (`rcx`, `rdx`, `r8`, `r9`) or in `xmm<N>`, and returns a floating-point result in `xmm0`. Values are bit patterns here as everywhere else in the text: an XMM register is a `uint128_t`, and a `float` or a `double` is the 32 or 64 low bits of one. Nothing converts numerically.

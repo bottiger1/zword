@@ -318,6 +318,13 @@ pub struct TypeDef {
     /// The debug information declares a member function in the type
     /// (with or without a linkage name or an address).
     pub member_functions: bool,
+    /// The virtual functions whose place in the table at the start of the
+    /// type the debug information states: those the type declares, not
+    /// those of its bases. Empty where two readings of the type differ.
+    pub virtuals: Vec<Virtual>,
+    /// The type has a table of virtual functions at its start that no base
+    /// brings.
+    pub virtual_table: bool,
     /// How the producer says the type is passed (DWARF
     /// `DW_AT_calling_convention` on the type): `Some(true)` by reference
     /// (not trivial for the purpose of calls), `Some(false)` by value.
@@ -326,6 +333,22 @@ pub struct TypeDef {
     /// enumerators: the rest are missing, not absent.
     pub members_cut: bool,
 }
+
+/// A virtual function a type declares.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Virtual {
+    /// The bytes from where the object's table pointer points to the entry
+    /// a call loads.
+    pub offset: u64,
+    /// The function's own name, without its class.
+    pub name: String,
+    /// Its prototype, `this` first. The parameters' names are not kept in
+    /// the store.
+    pub signature: Signature,
+}
+
+/// Virtual functions kept per type.
+pub const MAX_VIRTUALS: usize = 4096;
 
 /// Addresses of member function definitions kept per type.
 pub const MAX_MEMBER_ADDRESSES: usize = 64;
@@ -346,6 +369,8 @@ impl TypeDef {
             member_linkage: None,
             member_addresses: Vec::new(),
             member_functions: false,
+            virtuals: Vec::new(),
+            virtual_table: false,
             pass_by_reference: None,
             members_cut: false,
         }

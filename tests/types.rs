@@ -2870,3 +2870,61 @@ fn a_rounding_conversion_stays_between_the_calls_around_it() {
         }
     }
 }
+
+/// A call through the table an object begins with, by the classes' own
+/// declarations: which function of the class has the entry, and what the
+/// prototype says of what is passed and returned.
+#[test]
+fn a_virtual_call_names_the_function_of_the_table() {
+    let scratch = fixtures::Scratch::new("types-virtuals");
+    let [msvc, gcc] = both_images(&scratch.0, "virtuals");
+    for (image, text) in [("msvc", &msvc), ("gcc", &gcc)] {
+        for (name, holds) in [
+            ("call_area", "s->__vftable->area("),
+            ("call_move", "v1->__vftable->move(v1, &h->spot, 3)"),
+            ("call_next", "s->__vftable->next("),
+            ("call_set", "s->__vftable->set(s, 7)"),
+            // The result is a pointer to a class.
+            ("next_sum", "struct Shape *v1 = "),
+            ("next_sum", "v1->at.y"),
+            ("square_area", "s->__vftable->area(s, 2)"),
+            ("square_next", "s->__vftable->next("),
+            // The table of the base goes on in the class.
+            ("square_side", "s->__vftable->side(s, &h->spot)"),
+            ("square_move", "s->__vftable->move(s, &h->spot, 1)"),
+            // The first base has no table.
+            ("tagged_kind", "t->__vftable->kind(t, &h->spot)"),
+            ("both_both", "__vftable->both(v1, &h->spot"),
+            ("label_words", "l->__vftable->words(l, &h->spot)"),
+            ("far_reach", "f->__vftable->reach(f, &h->spot)"),
+            ("far_reach", "f->far"),
+            // The table is of the one, the object passed the other.
+            ("other_table", "s->__vftable->area(t, 2"),
+        ] {
+            let text = text(name);
+            assert!(
+                text.contains(holds),
+                "{image} {name}: no `{holds}` in\n{text}"
+            );
+        }
+        // A table of functions that is no class's, and a destructor, which
+        // the compiler passes more than the source says.
+        for name in ["table_call", "destroy"] {
+            let text = text(name);
+            assert!(!text.contains("__vftable"), "{image} {name}: {text}");
+        }
+    }
+    // The classes MSVC gives no place for an override: it calls it through
+    // the base that brings the function, the second one's table included.
+    let words = gcc("both_words");
+    assert!(
+        words.contains("v1->__vftable->words(v1, &h->spot"),
+        "{words}"
+    );
+    // An override's own result.
+    let length = gcc("next_length");
+    assert!(length.contains("struct Square *v1 = "), "{length}");
+    assert!(length.contains("v1->length"), "{length}");
+    let length = msvc("next_length");
+    assert!(!length.contains("struct Shape *v1"), "{length}");
+}

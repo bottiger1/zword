@@ -121,6 +121,25 @@ pub(crate) enum Write {
     Modified,
 }
 
+impl Write {
+    /// A pointer-wide load: the value it is through, and the bytes added.
+    fn loaded(self) -> Option<(Write, i64)> {
+        match self {
+            Write::Load { base, offset } => Some((Write::Copy(base), offset)),
+            Write::Through { base, mut offsets } => {
+                let last = offsets.pop()?;
+                let inner = match offsets[..] {
+                    [] => return None,
+                    [offset] => Write::Load { base, offset },
+                    _ => Write::Through { base, offsets },
+                };
+                Some((inner, last))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// One place a variable's value goes to whole.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Sink {
@@ -161,10 +180,37 @@ pub(crate) enum Kept {
     Used,
 }
 
-/// One direct call printed in the text.
+/// What a call printed in the text reaches.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Callee {
+    /// The function there.
+    At(u64),
+    /// What the entry at `offset` of a table points to: a virtual function,
+    /// where `table` is what an object begins with whose class has one
+    /// there.
+    Slot { table: Write, offset: i64 },
+}
+
+impl Callee {
+    pub(super) fn address(&self) -> Option<u64> {
+        match self {
+            Callee::At(address) => Some(*address),
+            Callee::Slot { .. } => None,
+        }
+    }
+
+    fn spelled(&self) -> String {
+        match self {
+            Callee::At(address) => format!("0x{address:x}"),
+            Callee::Slot { offset, .. } => format!("the virtual function at 0x{offset:x}"),
+        }
+    }
+}
+
+/// One call printed in the text, direct or of a virtual function.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Call {
-    pub callee: u64,
+    pub callee: Callee,
     /// Each argument that is one variable (with at most a cast to a
     /// pointer-wide type), in printed order.
     pub args: Vec<Option<String>>,
@@ -504,8 +550,9 @@ impl Body {
             self.words
                 .extend(names.split(", ").map(|name| name.trim().to_owned()));
         }
-        // Calls, by the start of their callee token.
+        // Calls, by the start of their callee.
         let mut calls: Vec<(usize, usize, usize)> = Vec::new();
+        let mut found: Vec<(Range<usize>, Callee)> = Vec::new();
         for index in 0..line.tokens.len() {
             let token = line.tokens[index];
             let range = line.span(index);
@@ -514,6 +561,12 @@ impl Body {
             else {
                 continue;
             };
+            found.push((range, Callee::At(address)));
+        }
+        for (open, _) in text.match_indices("(*") {
+            found.extend(self.slot(&line, open, pointer_bytes));
+        }
+        for (range, callee) in found {
             if !text[range.end..].starts_with('(') {
                 continue;
             }
@@ -542,7 +595,7 @@ impl Body {
                 && statement_start(text[..range.start].trim_end());
             calls.push((range.start, close, self.calls.len()));
             self.calls.push(Call {
-                callee: address,
+                callee,
                 args,
                 doubtful,
                 open,
@@ -560,8 +613,12 @@ impl Body {
             .filter(|site| !site.indirect)
             .map(|site| site.source.address)
             .collect();
-        if calls.len() == 1 && source.call_sites.len() == direct.len() && !direct.is_empty() {
-            self.calls[calls[0].2].sites = direct;
+        if let [(_, _, call)] = calls[..]
+            && self.calls[call].callee.address().is_some()
+            && source.call_sites.len() == direct.len()
+            && !direct.is_empty()
+        {
+            self.calls[call].sites = direct;
         }
         for &(_, _, call) in &calls {
             for (index, arg) in self.calls[call].args.clone().into_iter().enumerate() {
@@ -664,6 +721,55 @@ impl Body {
             };
             self.returns.push(returned);
         }
+    }
+
+    /// The object that begins with `table`: `v` where that is a load at `v`,
+    /// here or where the variable that holds it is written.
+    pub(super) fn object(&self, table: &Write) -> Option<Write> {
+        let table = match table {
+            Write::Copy(name) => {
+                let var = self.vars.get(name).filter(|var| !var.mixed)?;
+                match (var.param, var.kind, &var.writes[..]) {
+                    (None, Some(TokenKind::Local), [write]) => write,
+                    _ => return None,
+                }
+            }
+            table => table,
+        };
+        match table.clone().loaded()? {
+            (object, 0) => Some(object),
+            _ => None,
+        }
+    }
+
+    /// The variables that hold the table pointer of an object, with it.
+    pub(super) fn tables(&self) -> HashMap<String, Write> {
+        self.vars
+            .keys()
+            .filter_map(|name| {
+                let object = self.object(&Write::Copy(name.clone()))?;
+                Some((name.clone(), object))
+            })
+            .collect()
+    }
+
+    /// The callee `(**(uint64_t*)(*(uint64_t*)v + 8))` whose parenthesis
+    /// opens at `open`, and where it stands: what an entry of the table an
+    /// object begins with points to. `(*t[1])` where `t` holds the table.
+    fn slot(
+        &self,
+        line: &Line<'_>,
+        open: usize,
+        pointer_bytes: u64,
+    ) -> Option<(Range<usize>, Callee)> {
+        let (close, parts) = group(line.text, open, b',')?;
+        let [whole] = &parts[..] else {
+            return None;
+        };
+        // The outermost `*` is the function's own.
+        let loaded = whole.start + 1..whole.end;
+        let (table, offset) = self.value(line, loaded, &[], pointer_bytes).loaded()?;
+        Some((open..close + 1, Callee::Slot { table, offset }))
     }
 
     /// The sink of a statement `<place> = v;` whose place is a global or
@@ -904,7 +1010,7 @@ impl linear::Names for Body {
 /// The offsets the pointer-wide loads around `inner` add, inner first, where
 /// `whole` is nothing else: `*(uint64_t*)(<inner> + 8)`. `inner` is an
 /// integer, so what is added is bytes.
-fn loaded_through(
+pub(super) fn loaded_through(
     text: &str,
     whole: &Range<usize>,
     inner: Range<usize>,
@@ -914,12 +1020,16 @@ fn loaded_through(
     let mut after = text.get(inner.end..whole.end)?;
     let mut offsets = Vec::new();
     while !before.is_empty() || !after.is_empty() {
-        let (outer, cast) = before.strip_suffix(")(")?.rsplit_once("*(")?;
+        // `*(uint64_t*)*p` as well as `*(uint64_t*)(*p + 8)`.
+        let group = before.ends_with(")(");
+        let (outer, cast) = before
+            .strip_suffix(if group { ")(" } else { ")" })?
+            .rsplit_once("*(")?;
         let pointee = cast.strip_suffix('*')?;
         if fields::spelling_bytes(pointee) != Some(pointer_bytes) || pointee == "double" {
             return None;
         }
-        let offset = match after.strip_prefix(" + ") {
+        let offset = match after.strip_prefix(" + ").filter(|_| group) {
             Some(rest) => {
                 let end = rest.find(')')?;
                 let number = &rest[..end];
@@ -931,7 +1041,9 @@ fn loaded_through(
             }
             None => 0,
         };
-        after = after.strip_prefix(')')?;
+        if group {
+            after = after.strip_prefix(')')?;
+        }
         before = outer;
         // What it loads is added to again only as an integer.
         if !before.is_empty() && pointee.contains('*') {
@@ -1012,6 +1124,22 @@ pub(crate) trait Facts {
     fn pointee_size(&self, pointer: &Ty) -> Option<u64>;
     /// The type the set states for the global at `address`.
     fn global(&self, address: u64) -> Option<Ty>;
+    /// Parameter `index` of the virtual function whose entry is at `offset`
+    /// of the table an object of `pointer` begins with, for a call printed
+    /// with `count` arguments.
+    fn virtual_param(
+        &self,
+        _pointer: &Ty,
+        _offset: i64,
+        _index: usize,
+        _count: Option<usize>,
+    ) -> Option<Ty> {
+        None
+    }
+    /// The result of that function.
+    fn virtual_return(&self, _pointer: &Ty, _offset: i64) -> Option<Ty> {
+        None
+    }
 }
 
 /// What [`solve`] finds for one function.
@@ -1063,32 +1191,79 @@ impl Solver<'_, '_> {
         found
     }
 
-    fn argument(&mut self, call: usize, index: usize) -> Option<Fact> {
+    fn argument(
+        &mut self,
+        call: usize,
+        index: usize,
+        found: &BTreeMap<String, Fact>,
+    ) -> Option<Fact> {
         if let Some(known) = self.callee_params.get(&(call, index)) {
             return known.clone();
         }
         let site = &self.body.calls[call];
         let count = (!site.open).then_some(site.args.len());
+        let callee = match &site.callee {
+            Callee::At(address) => *address,
+            // By what the object is found to be so far.
+            Callee::Slot { table, offset } => {
+                let object = self.body.object(table)?;
+                let Evaluated::Typed(object) = self.evaluate(&object, found) else {
+                    return None;
+                };
+                let ty = self
+                    .facts
+                    .virtual_param(&object.ty, *offset, index, count)
+                    .filter(|ty| self.facts.travels(ty))?;
+                return Some(Fact {
+                    ty,
+                    chain: object
+                        .then(format!(
+                            "passed as argument {} of {}",
+                            index + 1,
+                            site.callee.spelled()
+                        ))
+                        .chain,
+                });
+            }
+        };
         let found = self
             .facts
-            .callee_param(site.callee, index, count, !site.doubtful)
+            .callee_param(callee, index, count, !site.doubtful)
             .filter(|fact| self.facts.travels(&fact.ty))
             .map(|fact| {
                 fact.then(format!(
-                    "passed as argument {} of 0x{:x}",
+                    "passed as argument {} of {}",
                     index + 1,
-                    site.callee
+                    site.callee.spelled()
                 ))
             });
         self.callee_params.insert((call, index), found.clone());
         found
     }
 
-    fn result(&mut self, call: usize) -> Option<Fact> {
+    fn result(&mut self, call: usize, found: &BTreeMap<String, Fact>) -> Option<Fact> {
         if let Some(known) = self.callee_returns.get(&call) {
             return known.clone();
         }
-        let callee = self.body.calls[call].callee;
+        let callee = match &self.body.calls[call].callee {
+            Callee::At(address) => *address,
+            slot @ Callee::Slot { table, offset } => {
+                let object = self.body.object(table)?;
+                let Evaluated::Typed(object) = self.evaluate(&object, found) else {
+                    return None;
+                };
+                let ty = self
+                    .facts
+                    .virtual_return(&object.ty, *offset)
+                    .filter(|ty| self.facts.travels(ty))?;
+                return Some(Fact {
+                    ty,
+                    chain: object
+                        .then(format!("holds the result of {}", slot.spelled()))
+                        .chain,
+                });
+            }
+        };
         let found = self
             .facts
             .callee_return(callee)
@@ -1271,7 +1446,7 @@ impl Solver<'_, '_> {
                     chain: fact.then(step.to_owned()).chain,
                 })
             }
-            Write::Result(call) => match self.result(*call) {
+            Write::Result(call) => match self.result(*call, found) {
                 Some(fact) => Evaluated::Typed(fact),
                 None => Evaluated::Unknown,
             },
@@ -1372,7 +1547,7 @@ impl Solver<'_, '_> {
             let written = offered.len();
             for sink in &var.sinks {
                 let fact = match sink {
-                    Sink::Argument { call, index } => self.argument(*call, *index),
+                    Sink::Argument { call, index } => self.argument(*call, *index, found),
                     Sink::Returned => self
                         .own_return
                         .as_ref()
@@ -1661,6 +1836,11 @@ pub(crate) trait Stated {
     fn global(&self, _address: u64) -> Option<Ty> {
         None
     }
+    /// The prototype of the virtual function whose entry is at `offset` of
+    /// the table an object of `pointer` begins with.
+    fn virtual_function(&self, _pointer: &Ty, _offset: i64) -> Option<super::model::Signature> {
+        None
+    }
 }
 
 /// Solves functions together (see the module documentation).
@@ -1746,7 +1926,11 @@ impl<'w> Propagator<'w> {
         let mut counted = std::collections::BTreeSet::new();
         for &(site, caller) in &callers {
             let text = self.text(caller)?;
-            let to_entry = text.body.calls.iter().filter(|call| call.callee == entry);
+            let to_entry = text
+                .body
+                .calls
+                .iter()
+                .filter(|call| call.callee == Callee::At(entry));
             if text.body.calls.iter().any(|call| !call.sites.is_empty()) {
                 let mut printed = to_entry.filter(|call| call.sites.contains(&site));
                 let call = printed.next()?.clone();
@@ -1937,6 +2121,25 @@ impl Facts for Function<'_, '_> {
 
     fn global(&self, address: u64) -> Option<Ty> {
         self.propagator.stated.global(address)
+    }
+
+    fn virtual_param(
+        &self,
+        pointer: &Ty,
+        offset: i64,
+        index: usize,
+        count: Option<usize>,
+    ) -> Option<Ty> {
+        let signature = self.propagator.stated.virtual_function(pointer, offset)?;
+        let count = count.unwrap_or(signature.params.len());
+        self.propagator.stated.param(&signature, index, count)
+    }
+
+    fn virtual_return(&self, pointer: &Ty, offset: i64) -> Option<Ty> {
+        self.propagator
+            .stated
+            .virtual_function(pointer, offset)?
+            .ret
     }
 }
 

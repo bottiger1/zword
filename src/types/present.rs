@@ -92,11 +92,14 @@ use crate::{
     },
 };
 
+mod bases;
+mod bytes;
 mod calls;
 mod own;
 mod references;
 mod stack;
 mod sums;
+mod virtuals;
 
 /// One replacement of a byte range of a stored line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -370,6 +373,11 @@ struct Context<'a> {
     integer_vars: HashSet<String>,
     /// The bytes of each variable's integer declaration ([`integer_widths`]).
     integer_widths: HashMap<String, u64>,
+    /// The variables the text declares `bool` or `uint8_t`.
+    byte_vars: HashSet<String>,
+    /// The function has a prototype from a PDB, whose result the code
+    /// returns ([`Context::stated_result`]).
+    stated_result: bool,
     /// The XMM registers of `float` or `double` parameters the stored
     /// header does not declare (the text reads them as the caller left
     /// them), once the header shows the prototype; true where a read
@@ -397,6 +405,12 @@ struct Context<'a> {
     /// The frame slots the text also reaches by their address
     /// ([`Self::plan_slots`]): their name would stand beside it.
     aliased_slots: HashSet<i64>,
+    /// The objects whose table pointer a variable holds
+    /// ([`flow::Body::tables`]).
+    tables: HashMap<String, flow::Write>,
+    /// Whether a class and its bases have one member of a name
+    /// ([`Self::one_member`]).
+    one_member: std::cell::RefCell<HashMap<(String, String), bool>>,
     /// By line, the `v1 = ` before a call that returns nothing, where
     /// nothing reads the variable ([`Self::plan_void_results`]).
     void_calls: HashMap<usize, (usize, usize)>,
@@ -1191,6 +1205,8 @@ fn apply_under(
         unread_lines: unread.clone(),
         unnamed_params: unnamed.clone(),
         aliased_slots: HashSet::new(),
+        tables: HashMap::new(),
+        one_member: Default::default(),
         void_calls: HashMap::new(),
         result_vars: HashMap::new(),
         bools: std::cell::RefCell::new(Vec::new()),
@@ -1218,6 +1234,8 @@ fn apply_under(
         shared_bools: HashSet::new(),
         integer_vars: integer_vars(lines.iter().map(|line| line.text.as_str())),
         integer_widths: integer_widths(lines.iter().map(|line| line.text.as_str())),
+        byte_vars: bytes::byte_vars(lines.iter().map(|line| line.text.as_str())),
+        stated_result: false,
         caller_left_floats: HashMap::new(),
         forwarded_only: HashMap::new(),
         caller_left_reads: HashSet::new(),
@@ -1276,6 +1294,7 @@ fn apply_under(
     context.decls = body.decls.clone();
     context.global_names = global_names(function.iter().chain(lines));
     context.structs = body.structs.clone();
+    context.tables = body.tables();
     // A variable written once, with the result of a direct call.
     context.result_vars = body
         .vars
@@ -1285,7 +1304,7 @@ fn apply_under(
             [flow::Write::Result(call)] => body
                 .calls
                 .get(*call)
-                .map(|call| (name.clone(), call.callee)),
+                .and_then(|call| Some((name.clone(), call.callee.address()?))),
             _ => None,
         })
         .collect();
@@ -1467,6 +1486,11 @@ fn apply_under(
                 );
             }
             context.bool_return(&line.text, &mut line_edits);
+            if (header_done || return_shown)
+                && let Some((_, sig, _)) = &signature
+            {
+                context.proven_return(line, sig, &mut line_edits);
+            }
             context.own_types(line, &mut line_edits);
             context.carried_params(line, &mut line_edits);
             if header_done && let Some((_, sig, _)) = &signature {
@@ -1554,6 +1578,7 @@ fn apply_under(
     let labels = function.len() == lines.len() && calls::plain_labels(lines, &edits);
     for (line, edits) in lines.iter().zip(&mut edits) {
         context.enum_conversions(line, labels, edits);
+        context.byte_conversions(line, edits);
     }
     // A `float` or `double` parameter every read of which shows it is no
     // register the caller left: the `// assumes:` line no longer says so,
@@ -2156,7 +2181,7 @@ pub(crate) fn propagation_report(
             .body
             .calls
             .iter()
-            .map(|call| call.callee)
+            .filter_map(|call| call.callee.address())
             .chain(callers.into_iter().map(|(_, caller)| caller));
         for next in near {
             if seen.insert(next) {
@@ -2464,6 +2489,8 @@ impl Context<'_> {
         }
         let source = store::provenance(self.set, &entry.value).to_owned();
         let name = entry.value["name"].as_str().map(str::to_owned);
+        self.stated_result =
+            store::from_pdb(self.set, &value) && value["folded_return_differs"] != true;
         let folded =
             value["folded_return_differs"] == true || value["folded_passing_differs"] == true;
         let signature = match self.lowered(&signature) {
@@ -3722,6 +3749,7 @@ impl Context<'_> {
             edits.sort_by_key(|edit| (edit.start, edit.end));
         }
         self.computed_places(text, edits);
+        self.virtual_calls(text, edits);
         for change in cut {
             own::replace(
                 edits,
@@ -5178,8 +5206,12 @@ impl Context<'_> {
         if semi <= at {
             return;
         }
-        let expression = &text[at..semi];
         if self.bool_byte(text, (at, semi), edits) {
+            return;
+        }
+        let at = at + bytes::above_low_byte(text, (at, semi), edits);
+        let expression = &text[at..semi];
+        if self.is_byte(expression) {
             return;
         }
         if ["(uint8_t)", "(int8_t)", "(bool)", "(_Bool)"]
@@ -5199,8 +5231,12 @@ impl Context<'_> {
             kind: "return",
             was: String::new(),
         };
-        edits.push(insert(at, "(uint8_t)("));
-        edits.push(insert(semi, ")"));
+        if is_identifier(expression) {
+            edits.push(insert(at, "(uint8_t)"));
+        } else {
+            edits.push(insert(at, "(uint8_t)("));
+            edits.push(insert(semi, ")"));
+        }
         edits.sort_by_key(|edit| (edit.start, edit.end));
     }
 
@@ -9668,6 +9704,11 @@ impl flow::Stated for Context<'_> {
             .map(|(_, ty)| ty)
     }
 
+    fn virtual_function(&self, pointer: &Ty, offset: i64) -> Option<Signature> {
+        self.virtual_at(pointer, offset)
+            .map(|function| function.signature)
+    }
+
     fn begins(&self, outer: &Ty, inner: &Ty) -> bool {
         let (Ty::Pointer { to: outer, .. }, Ty::Pointer { to: inner, .. }) =
             (self.strip(outer), self.strip(inner))
@@ -10460,7 +10501,7 @@ impl Context<'_> {
         size: u64,
     ) -> Option<(Vec<layout::PathStep>, Ty)> {
         match layout::member_at_checked(def, offset, size, &self.abi, &self.resolvers) {
-            Ok(found) => found,
+            Ok(found) => found.map(|(path, ty)| (self.without_bases(def, path), ty)),
             Err(layout::MemberLookupCut) => {
                 self.member_lookups_cut += 1;
                 None
@@ -10819,6 +10860,8 @@ mod tests {
                 member_linkage: None,
                 member_addresses: Vec::new(),
                 member_functions: false,
+                virtuals: Vec::new(),
+                virtual_table: false,
                 pass_by_reference: None,
                 members_cut: false,
             };
@@ -10866,7 +10909,7 @@ mod tests {
         shown_lines(set, &[text]).remove(0)
     }
 
-    fn shown_lines(set: &AnnotationSet, texts: &[&str]) -> Vec<String> {
+    pub(super) fn shown_lines(set: &AnnotationSet, texts: &[&str]) -> Vec<String> {
         let lines: Vec<SourceLine> = texts.iter().map(|text| line(text)).collect();
         let applied = apply(
             set,
@@ -10897,15 +10940,17 @@ mod tests {
     /// `prototype` at 0x1000 with a parser's cursor: `cur` 0x0, `end` 0x8,
     /// `sc` 0x10, `flag` 0x11, `more` 0x12, `sh` 0x14, `idx` 0x18.
     fn scan_set(prototype: &str) -> AnnotationSet {
-        let abi = Abi::SYSV_X86_64;
-        let parsed = c::parse(
+        set_with(
             "struct scan { char *cur; char *end; signed char sc; _Bool flag; _Bool more; \
              short sh; int idx; };",
-            &abi,
-            &c::NoTypes,
-            ParseOptions::default(),
+            prototype,
         )
-        .unwrap();
+    }
+
+    /// `prototype` at 0x1000 with the types of `definitions`.
+    pub(super) fn set_with(definitions: &str, prototype: &str) -> AnnotationSet {
+        let abi = Abi::SYSV_X86_64;
+        let parsed = c::parse(definitions, &abi, &c::NoTypes, ParseOptions::default()).unwrap();
         let mut set = AnnotationSet::default();
         for def in &parsed.types {
             let value = store::def_to_json(def, store::DECLARED, &abi, &c::NoTypes, None);
@@ -13505,7 +13550,7 @@ mod tests {
         typed_texts_in(
             Abi::WIN64,
             prototypes,
-            &[(0x2400, via, &["    return q_b((uint8_t)b) + 7;", "}"])],
+            &[(0x2400, via, &["    return q_b(b) + 7;", "}"])],
             Some(&bound),
         );
         typed_texts_in(
@@ -13524,7 +13569,7 @@ mod tests {
                     "    return sub_2600(/*xmm0*/ xmm1, rcx) + 1;",
                     "}",
                 ],
-                &["    return q_fb(/*xmm0*/ f, (uint8_t)b) + 1;", "}"],
+                &["    return q_fb(/*xmm0*/ f, b) + 1;", "}"],
             )],
         );
         typed_texts(
@@ -13537,7 +13582,7 @@ mod tests {
                     "    return sub_2600(rdi, /*xmm0*/ xmm0) + 1;",
                     "}",
                 ],
-                &["    return q_fb((uint8_t)b, /*xmm0*/ f) + 1;", "}"],
+                &["    return q_fb(b, /*xmm0*/ f) + 1;", "}"],
             )],
         );
     }

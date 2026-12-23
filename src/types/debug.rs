@@ -92,7 +92,7 @@ fn admit_section(
 }
 /// Bytes of edits one import writes (the annotation revision bound is 64
 /// MiB; the rest is framing).
-const MAX_IMPORT_BYTES: usize = 56 * 1024 * 1024;
+const MAX_IMPORT_BYTES: usize = 60 * 1024 * 1024;
 
 #[cfg(test)]
 thread_local! {
@@ -520,6 +520,8 @@ impl Import {
             if let Some(object) = unpacked.as_object_mut() {
                 object.remove("decl");
                 object.remove("locals");
+                object.remove("virtuals");
+                object.remove("virtual_types");
             }
             value = store::pack(unpacked);
             size = measure(&value);
@@ -666,7 +668,8 @@ fn convert(
 }
 
 /// [`convert`], storing at most `bound` bytes; past it, what is left is
-/// counted per kind, not stored.
+/// counted per kind, not stored. The virtual functions of the types are the
+/// first to go.
 #[allow(clippy::too_many_arguments)]
 fn convert_bounded(
     info: &DebugInfo,
@@ -677,6 +680,40 @@ fn convert_bounded(
     forced: bool,
     types_only: bool,
     bound: usize,
+) -> Import {
+    let entries = |virtuals| {
+        convert_entries(
+            info, abi, debug_file, set, replace, forced, types_only, bound, virtuals,
+        )
+    };
+    let whole = entries(true);
+    let types = info.types.iter();
+    let with = types.filter(|def| !def.virtuals.is_empty()).count();
+    if !whole.truncated || with == 0 {
+        return whole;
+    }
+    let mut without = entries(false);
+    without.dropped_count += 1;
+    without.dropped.push(format!(
+        "the virtual functions of {with} types: the import would pass its size bound with them \
+         ({} bytes without)",
+        without.bytes
+    ));
+    without
+}
+
+/// [`convert_bounded`], with the `virtuals` of the types or without.
+#[allow(clippy::too_many_arguments)]
+fn convert_entries(
+    info: &DebugInfo,
+    abi: &Abi,
+    debug_file: &str,
+    set: &annotations::AnnotationSet,
+    replace: bool,
+    forced: bool,
+    types_only: bool,
+    bound: usize,
+    virtuals: bool,
 ) -> Import {
     let resolver = DebugResolver {
         defs: info
@@ -719,6 +756,10 @@ fn convert_bounded(
     // Every entry of a forced import says so, and its layouts are not
     // observed in a file of this binary.
     let mark = |value: &mut Value| {
+        if !virtuals && let Some(map) = value.as_object_mut() {
+            map.remove("virtuals");
+            map.remove("virtual_types");
+        }
         if forced {
             // Addresses in a file of another build say nothing of this one.
             if let Some(map) = value.as_object_mut() {

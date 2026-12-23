@@ -7,17 +7,17 @@ use crate::decompile::guesses;
 
 /// How a call's argument stands for the one byte a parameter reads.
 #[derive(Debug, PartialEq, Eq)]
-struct LowByte {
+pub(super) struct LowByte {
     /// Where the byte's value starts in the argument: what stands before is
     /// the note of the bits written, or the bits above.
-    from: usize,
+    pub(super) from: usize,
     /// The byte is this number.
     literal: Option<u64>,
 }
 
 /// The part of `argument` that gives its low byte: past `/*low 8*/ `, and
 /// `low` of `(upper & 0xffffffffffffff00) | low` where `low` is one byte.
-fn low_byte(argument: &str) -> LowByte {
+pub(super) fn low_byte(argument: &str) -> LowByte {
     let mut from = 0;
     if let Some(rest) = argument.strip_prefix("/*low 8*/ ") {
         from = argument.len() - rest.len();
@@ -27,6 +27,7 @@ fn low_byte(argument: &str) -> LowByte {
         && pure_argument(upper)
         && (low.starts_with("(uint8_t)") && whole_cast(low)
             || is_identifier(low)
+            || super::bytes::truth(low)
             || literal_value(low).is_some_and(|value| value <= 0xff))
     {
         from = argument.len() - low.len();
@@ -71,7 +72,7 @@ fn bits_of(text: &str, size: u64) -> Option<(usize, usize)> {
 
 /// The length of the variable or member `text` starts with: `v1`,
 /// `s->list[2].mode`.
-fn place_length(text: &str) -> usize {
+pub(super) fn place_length(text: &str) -> usize {
     let word = |text: &str| {
         text.bytes()
             .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
@@ -345,7 +346,8 @@ impl Context<'_> {
             cut.push(edit(from, start, ""));
         }
         let byte = value.starts_with("(uint8_t)") && whole_cast(value)
-            || is_identifier(value) && self.integer_widths.get(value) == Some(&1);
+            || is_identifier(value) && self.integer_widths.get(value) == Some(&1)
+            || self.is_byte(value);
         if byte {
             return;
         }

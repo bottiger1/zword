@@ -255,6 +255,16 @@ pub fn folds_unseen(set: &AnnotationSet, value: &Value) -> bool {
         })
 }
 
+/// Whether the signature `value` was read from a PDB.
+pub fn from_pdb(set: &AnnotationSet, value: &Value) -> bool {
+    let reference = value["debug_file"].as_str().unwrap_or_default();
+    value["source"] == DEBUG_INFO
+        && reference.len() == 16
+        && set
+            .prefixed(DEBUG_FILE, reference)
+            .any(|(key, file)| key.len() == 64 && file.value["format"] == "pdb")
+}
+
 /// For a lookup that found nothing: a line for each debug file whose import
 /// the set records as partial, so what was asked is not read as absent from
 /// the file. Where the import reached its size bound, the line gives the
@@ -471,6 +481,55 @@ fn encoding_of(name: &str) -> Encoding {
     }
 }
 
+/// [`ty_to_json`] in few bytes, for the prototypes of virtual functions: `*`
+/// before what a pointer of 8 bytes is to, `&` a reference, `!` for `const`.
+fn short_type(ty: &Ty) -> Value {
+    let (mark, inner) = match ty {
+        Ty::Pointer {
+            to,
+            size: 8,
+            reference,
+        } => (if *reference { '&' } else { '*' }, to),
+        Ty::Qualified {
+            ty,
+            is_const: true,
+            is_volatile: false,
+        } => ('!', ty),
+        _ => return ty_to_json(ty),
+    };
+    match short_type(inner) {
+        Value::String(inner) => json!(format!("{mark}{inner}")),
+        _ => ty_to_json(ty),
+    }
+}
+
+/// The type [`short_type`] wrote.
+fn long_type(value: &Value, depth: usize) -> Result<Ty, String> {
+    if depth > MAX_TYPE_DEPTH {
+        return Err("a type is nested too deeply".to_owned());
+    }
+    let inner = |text: &str| long_type(&json!(text), depth + 1).map(Box::new);
+    let pointer = |to, reference| Ty::Pointer {
+        to,
+        size: 8,
+        reference,
+    };
+    let text = value.as_str().unwrap_or("");
+    if let Some(text) = text.strip_prefix('*') {
+        Ok(pointer(inner(text)?, false))
+    } else if let Some(text) = text.strip_prefix('&') {
+        Ok(pointer(inner(text)?, true))
+    } else if let Some(text) = text.strip_prefix('!') {
+        Ok(Ty::Qualified {
+            ty: inner(text)?,
+            is_const: true,
+            is_volatile: false,
+        })
+    } else {
+        ty_from_json(value)
+    }
+}
+
 /// The structured JSON form of a type expression.
 pub fn ty_to_json(ty: &Ty) -> Value {
     ty_json(ty, 0)
@@ -677,6 +736,38 @@ pub fn def_to_json(
     if matches!(def.kind, DefKind::Struct | DefKind::Union) {
         value.insert("member_functions".into(), json!(def.member_functions));
     }
+    if def.virtual_table {
+        value.insert("virtual_table".into(), json!(true));
+    }
+    if !def.virtuals.is_empty() {
+        // Each type once: `[offset, name, result, [parameters], variadic]`
+        // give their places in the list.
+        let mut types: Vec<Value> = Vec::new();
+        let mut places: std::collections::HashMap<String, usize> = Default::default();
+        let mut place = |ty: &Ty| {
+            let value = short_type(ty);
+            *places.entry(value.to_string()).or_insert_with(|| {
+                types.push(value);
+                types.len() - 1
+            })
+        };
+        let virtuals: Vec<Value> = def
+            .virtuals
+            .iter()
+            .map(|function| {
+                let signature = &function.signature;
+                let ret = place(&signature.ret());
+                let params: Vec<usize> = signature.params.iter().map(|(_, ty)| place(ty)).collect();
+                if signature.variadic {
+                    json!([function.offset, function.name, ret, params, true])
+                } else {
+                    json!([function.offset, function.name, ret, params])
+                }
+            })
+            .collect();
+        value.insert("virtuals".into(), json!(virtuals));
+        value.insert("virtual_types".into(), json!(types));
+    }
     if let Some(by_reference) = def.pass_by_reference {
         value.insert("pass_by_reference".into(), json!(by_reference));
     }
@@ -868,6 +959,35 @@ pub fn def_from_json(kind: DefKind, name: &str, value: &Value) -> Result<TypeDef
                 (Some(bit), Some(width)) => Some((bit as u32, width as u32)),
                 _ => None,
             },
+        });
+    }
+    def.virtual_table = value["virtual_table"] == true;
+    let rows = |key: &str| value[key].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let types = rows("virtual_types")
+        .iter()
+        .map(|value| long_type(value, 0))
+        .collect::<Result<Vec<Ty>, String>>()?;
+    let at = |place: &Value| {
+        let place = place.as_u64().and_then(|place| usize::try_from(place).ok());
+        place
+            .and_then(|place| types.get(place).cloned())
+            .ok_or("a virtual function's type is not listed")
+    };
+    for row in rows("virtuals") {
+        let mut signature = Signature {
+            ret: Some(at(&row[2])?).filter(|ty| *ty != Ty::Void),
+            variadic: row[4] == true,
+            ..Signature::default()
+        };
+        for param in row[3].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+            signature.params.push((String::new(), at(param)?));
+        }
+        def.virtuals.push(crate::types::model::Virtual {
+            offset: row[0]
+                .as_u64()
+                .ok_or("a virtual function needs an offset")?,
+            name: member_name(row[1].as_str().unwrap_or(""))?,
+            signature,
         });
     }
     // Part of the enumerators only: they are read joined
