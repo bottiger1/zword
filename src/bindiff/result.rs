@@ -15,7 +15,7 @@ use crate::{
 
 use super::matcher::{self, MAX_GROUP_MEMBERS, Outcome, Pair};
 
-pub(crate) const DIFF_PROFILE: &str = crate::with_fork_revision!("diff-v9");
+pub(crate) const DIFF_PROFILE: &str = crate::with_fork_revision!("diff-v10");
 const MAGIC: &[u8; 8] = b"ZWDIFF01";
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const PAIR_BYTES: usize = 20;
@@ -197,7 +197,7 @@ pub(crate) fn write(root: &Path, id: &str, header: Header, outcome: Outcome) -> 
             // enter another function's changed code, and bit 7 for a part
             // pair.
             (if pair.same_code {
-                2 | pair.unproven << 2
+                2 | (pair.unproven & 0xf) << 2
             } else {
                 u8::from(pair.identical)
             }) | u8::from(pair.enters_changed) << 6
@@ -211,9 +211,15 @@ pub(crate) fn write(root: &Path, id: &str, header: Header, outcome: Outcome) -> 
         ]);
         rows.extend_from_slice(&pair.confidence.to_le_bytes());
         rows.extend_from_slice(&pair.similarity.to_le_bytes());
-        // The other kinds of change, and what is unproven of a changed pair.
+        // The other kinds of change, and what is unproven of a changed pair,
+        // or of same code past the four kinds above; bit 7 for a pair that
+        // refers to writable data.
         let changed = !pair.same_code && !pair.identical;
-        let unproven = if changed { pair.unproven } else { 0 };
+        let unproven = if changed {
+            pair.unproven
+        } else {
+            pair.unproven & !0xf
+        } | u8::from(pair.assumes & matcher::WRITABLE != 0) << 7;
         rows.extend_from_slice(&[(pair.changes >> 8) as u8, unproven, 0, 0]);
     }
     let ordinals =
@@ -307,7 +313,7 @@ fn open(loaded: &nav_file::Loaded, id: &str) -> Result<Opened> {
             basis: row[8],
             identical: row[9] & 3 == 1,
             same_code: row[9] & 3 == 2,
-            unproven: (row[9] >> 2) & 0xf | row[17],
+            unproven: (row[9] >> 2) & 0xf | row[17] & 0x7f,
             part: row[9] & 0x80 != 0,
             enters_changed: row[9] & 0x40 != 0,
             changes: u16_at(&[row[10], row[16]], 0),
@@ -318,6 +324,10 @@ fn open(loaded: &nav_file::Loaded, id: &str) -> Result<Opened> {
                 0
             } | if row[11] & 0x40 != 0 {
                 matcher::TERMINATED
+            } else {
+                0
+            } | if row[17] & 0x80 != 0 {
+                matcher::WRITABLE
             } else {
                 0
             },
