@@ -238,25 +238,20 @@ fn a_register_read_after_a_call_that_keeps_it_is_used() {
     );
 }
 
-/// Overloads print alike: what is proven of one says nothing of the other,
-/// and the clause tells which it means.
+/// Overloads print alike: what is proven of one says nothing of the other.
+/// The symbol of `take(u64)` leaves one place open, its code does not read
+/// it, and RSI is a leftover there: one argument. `take(u64, const u64 *)`
+/// loads through RSI.
 #[test]
-fn a_callee_is_named_by_its_address_where_another_has_its_name() {
+fn a_leftover_is_no_argument_of_the_overload_that_ignores_it() {
     let gcc = Fixture::of("kept_registers", "kept_gcc.so");
-    // `take(u64)` stores RDI alone; `take(u64, const u64 *)` loads through
-    // RSI. `nm` gives the address of the first.
-    let clause = format!("{UNREAD}take@0x");
     for flags in [&[][..], &["--readable"][..]] {
         let text = gcc.text("overloads", flags);
-        let after = text
-            .split_once(&clause)
-            .unwrap_or_else(|| panic!("{text}"))
-            .1;
-        assert!(after.starts_with("1180 rsi\n"), "{text}");
-        assert!(!text.contains("not read by the callee"), "{text}");
-        for field in ["field_18", "field_8"] {
-            assert!(text.contains(&format!("take(rdi->{field}, v1)")), "{text}");
+        for call in ["take(rdi->field_18, v1)", "take(rdi->field_8)"] {
+            assert!(text.contains(call), "{call}: {text}");
         }
+        assert!(!text.contains(UNREAD), "{text}");
+        assert!(!text.contains("not read by the callee"), "{text}");
     }
 }
 
