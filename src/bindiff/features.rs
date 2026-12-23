@@ -668,6 +668,20 @@ pub(crate) fn near_object(offset: i64, size: u64) -> bool {
 /// Below this a number is not taken for an address.
 const LOWEST_ADDRESS: u64 = 0x10000;
 
+/// What lies between two bounds: where its first byte that is not zero is,
+/// and a hash of its bytes. `None` where that says nothing.
+type Held = Option<(u64, u64)>;
+
+/// See [`Layout::absolutes_are_numbers`].
+pub(super) fn absolutes_are_numbers(image: &Image) -> bool {
+    let segments = image.info.segments.iter();
+    let lowest = segments
+        .filter(|segment| segment.memory_size != 0)
+        .map(|segment| segment.address)
+        .min();
+    image.info.format == "elf" && image.info.architecture == "x86_64" && lowest == Some(0)
+}
+
 impl Layout {
     pub fn new(image: &Image) -> Self {
         let mut mapped: Vec<(u64, u64)> = image
@@ -688,9 +702,7 @@ impl Layout {
             .is_some_and(|first| first.0 >= LOWEST_ADDRESS);
         Self {
             immediates_can_be_addresses,
-            absolutes_are_numbers: image.info.format == "elf"
-                && image.info.architecture == "x86_64"
-                && mapped.first().is_some_and(|first| first.0 == 0),
+            absolutes_are_numbers: absolutes_are_numbers(image),
             mapped,
             relocated: pe_relocated_fields(image),
             image_base: (image.info.format == "pe" && image.info.architecture == "x86_64")
@@ -1706,7 +1718,7 @@ impl StackFrame {
     }
 }
 
-fn x86_absolute_memory(instruction: &Instruction) -> bool {
+pub(super) fn x86_absolute_memory(instruction: &Instruction) -> bool {
     instruction.memory_base() == Register::None
         && instruction.memory_index() == Register::None
         && !matches!(instruction.segment_prefix(), Register::FS | Register::GS)
@@ -5139,7 +5151,7 @@ fn place_rows(
     // the first byte that is not zero is, and a hash from there on up to the
     // last. `None` where that is too much, or may hold an address, of which
     // the bytes say nothing.
-    let gaps: std::cell::RefCell<HashMap<(u64, u64), Option<(u64, u64)>>> = Default::default();
+    let gaps: std::cell::RefCell<HashMap<(u64, u64), Held>> = Default::default();
     // What the image holds around the text at `address`, for any object the
     // text may be in: nothing says that one starts there, as the bytes of a
     // number before it may read as the NUL of another text. So everything

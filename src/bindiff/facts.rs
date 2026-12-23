@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 
 use super::{
     clip_to,
-    features::{Features, RefKind, Reference},
+    features::{self, Features, RefKind, Reference},
     matcher::{Resolver, Target, name_hash},
     shifts::{hex, immediate_bits, instructions, is_stack, signed_immediate},
     weak::whole,
@@ -147,6 +147,9 @@ pub(super) struct Build<'a> {
     pub image: Arc<Image>,
     pub data: Data,
     resolver: Resolver<'a>,
+    /// Whether an operand's address with no register in it is a number, not
+    /// a place in the image.
+    absolutes_are_numbers: bool,
     /// Where the image has its named data.
     places: HashMap<&'a str, u64>,
     contents: RefCell<HashMap<u64, Option<u64>>>,
@@ -187,6 +190,7 @@ impl<'a> Build<'a> {
         Self {
             index,
             features,
+            absolutes_are_numbers: features::absolutes_are_numbers(&image),
             image,
             data,
             places,
@@ -534,6 +538,10 @@ impl<'a> Build<'a> {
                 }
                 let base = one.memory_base();
                 if one.is_ip_rel_memory_operand() || base == Register::None || is_stack(base) {
+                    // No reference stands for it, so it is told here.
+                    if let Some(number) = absolute_number(one, self.absolutes_are_numbers) {
+                        facts.add(Kind::Member, hex(number), 0);
+                    }
                     continue;
                 }
                 let displacement = one.memory_displacement64() as i64;
@@ -594,6 +602,13 @@ impl<'a> Build<'a> {
             }
         }
     }
+}
+
+/// The address in an operand with no register, where such an address is a
+/// number and not a place in the image.
+fn absolute_number(one: &Instruction, are_numbers: bool) -> Option<i64> {
+    (are_numbers && !one.is_ip_rel_memory_operand() && features::x86_absolute_memory(one))
+        .then(|| one.memory_displacement64() as i64)
 }
 
 /// The name of a source file that `text` is the path of.
@@ -861,4 +876,25 @@ pub(super) fn compare(
         value["new"] = listed(&new);
     }
     (status, value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_address_that_is_no_place_is_a_number() {
+        let read = |bytes: &[u8], are_numbers| {
+            let one = iced_x86::Decoder::with_ip(64, bytes, 0x1000, 0).decode();
+            absolute_number(&one, are_numbers)
+        };
+        // mov eax, [0x15e8]
+        let absolute = [0x8b, 0x04, 0x25, 0xe8, 0x15, 0, 0];
+        assert_eq!(read(&absolute, true), Some(0x15e8));
+        assert_eq!(read(&absolute, false), None);
+        // mov eax, fs:[0x28]; mov eax, [rip+0x15e8]; mov eax, [rdi+0x15e8]
+        assert_eq!(read(&[0x64, 0x8b, 0x04, 0x25, 0x28, 0, 0, 0], true), None);
+        assert_eq!(read(&[0x8b, 0x05, 0xe8, 0x15, 0, 0], true), None);
+        assert_eq!(read(&[0x8b, 0x87, 0xe8, 0x15, 0, 0], true), None);
+    }
 }
