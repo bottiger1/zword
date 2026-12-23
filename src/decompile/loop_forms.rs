@@ -27,6 +27,7 @@
 
 use std::collections::HashMap;
 
+use super::address_constants::AddressModel;
 use super::block_order::quiet;
 use super::dom::NONE;
 use super::emit::{Cond, Kind, Node, Stmt};
@@ -193,9 +194,13 @@ impl<'a> Facts<'a> {
             Op::Const(c) if !super::address_constants::moves(self.function, id) => {
                 Form::constant(c.get(), bits)
             }
-            Op::Const(c) if bits == 64 => Form::Address(c.get() as u64),
-            // A part of an address, or two of them.
-            Op::Const(_) => Form::Value(id, bits),
+            Op::Const(c) => match self.function.address_model {
+                AddressModel::Relocated {
+                    header: Some(header),
+                } if bits == 64 => Form::Address((c.get() as u64).wrapping_sub(header.address)),
+                // A part of an address, two of them, or an unknown header.
+                _ => Form::Value(id, bits),
+            },
             Op::LiveIn(_) | Op::Unknown { .. } => Form::Value(id, bits),
             Op::Bin(op, a, b) => Form::bin(op, bits, of(self, a, left)?, of(self, b, left)?),
             Op::Not(v) => Form::Not(Box::new(of(self, v, left)?)),

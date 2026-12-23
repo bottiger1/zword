@@ -14,8 +14,10 @@ use crate::ir::{BinaryOp, FlagRule};
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Form {
     Const(u128, u16),
-    /// An address of an image the loader moves, 64 bits wide: another number
-    /// wherever it is loaded, but all its addresses move alike.
+    /// An address of an image the loader moves, 64 bits wide, by its distance
+    /// from the image's header: another number wherever it is loaded, but all
+    /// addresses of the image move alike. An address less a number may lie
+    /// outside the image.
     Address(u64),
     /// A value as it is, and its width.
     Value(ValueId, u16),
@@ -208,6 +210,10 @@ fn holds(pred: Pred, a: u128, b: u128, bits: u16) -> bool {
     }
 }
 
+/// More than an image spans: code reaches all of it with a signed 32-bit
+/// displacement.
+const IMAGE_SPAN: u64 = 1 << 31;
+
 impl Relation {
     /// The condition `form`, or its opposite with `negate`.
     pub(super) fn of(form: Form, negate: bool) -> Self {
@@ -270,8 +276,13 @@ impl Relation {
             {
                 Self::Always
             }
-            // No address of an image wraps round.
-            (&Form::Address(x), &Form::Address(y)) if holds(pred, x.into(), y.into(), 64) => {
+            // Equal ones are equal wherever the image is loaded. Their order is
+            // that of their distances inside the image only: one before the
+            // header, or far past the end, may wrap round.
+            (&Form::Address(x), &Form::Address(y))
+                if (matches!(pred, Pred::Eq | Pred::Ne) || x.max(y) < IMAGE_SPAN)
+                    && holds(pred, x.into(), y.into(), 64) =>
+            {
                 Self::Always
             }
             (x, y)

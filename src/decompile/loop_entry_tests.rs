@@ -161,3 +161,21 @@ fn a_moved_address_compares_with_an_address_only() {
     let low = Form::extract(0, 32, back);
     assert!(!cmp(Pred::Eq, low, Form::constant(0x4000, 32)).always());
 }
+
+#[test]
+fn addresses_outside_the_image_have_no_order() {
+    let inside = Form::Address(0x4140);
+    for number in [0x10000, 0x2_0000_0000, 1 << 63] {
+        for op in [BinaryOp::Add, BinaryOp::Subtract] {
+            let outside = Form::bin(op, 64, inside.clone(), Form::constant(number, 64));
+            // 0x4140 + 0x10000 may lie in the image.
+            let known = op == BinaryOp::Add && number == 0x10000;
+            let ordered = PREDS[2..]
+                .iter()
+                .any(|&pred| cmp(pred, outside.clone(), inside.clone()).always());
+            assert_eq!(ordered, known, "{op:?} {number:#x}");
+            assert!(cmp(Pred::Ne, outside.clone(), inside.clone()).always());
+            assert!(!cmp(Pred::Eq, outside, inside.clone()).always());
+        }
+    }
+}
