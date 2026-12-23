@@ -14,6 +14,7 @@ CXX="${CXX:-g++}"
 for level in 0 1 2; do
     $CXX -O2 -shared -fPIC -Wl,--build-id=none -s -DLEVEL=$level kinds.cpp -o kinds_$level.so
     $CC -O2 -DLEVEL=$level $link -s proven.c -o proven_$level.so
+    $CC -O2 -DLEVEL=$level $link -s state.c -o state_$level.so
 done
 for level in 1 2; do
     $CXX -O2 -shared -fPIC -Wl,--build-id=none -DLEVEL=$level library.cpp -o library_$level.so
@@ -25,5 +26,8 @@ if command -v cl > /dev/null; then
         cl /nologo /O2 /EHsc /MD /LD /w /DLEVEL=$level /Tp kinds.cpp \
             /Fo:kinds.obj /Fe:kinds_$level.dll /link /Brepro
         rm -f kinds.obj kinds_$level.lib kinds_$level.exp
+        cl /nologo /O2 /MD /LD /w /DLEVEL=$level /Tc state.c \
+            /Fo:state.obj /Fe:state_$level.dll /link /Brepro
+        rm -f state.obj state_$level.lib state_$level.exp
     done
 fi

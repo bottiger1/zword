@@ -321,6 +321,39 @@ fn a_change_is_already_there_where_the_two_releases_have_the_same_code() {
     assert!(!fewer.contains_key("p_same") && fewer.contains_key("p_more"));
 }
 
+/// That a function writes to a variable is no assumption the proof rests on,
+/// where both releases have the same variable with the same first value: what
+/// else writes it is compared on its own. Another first value speaks against
+/// it, and so does an assumption of another kind in the same function. (No
+/// name says which variable it is, so none of these is said to be there.)
+#[test]
+fn writing_to_a_variable_is_no_assumption_of_the_proof() {
+    for (kind, same) in [
+        ("dll", "proven"),
+        // The size of the variable is one.
+        (
+            "so",
+            "is the same on an assumption only: an address at an object's start is that object's, and objects are read within their symbol size",
+        ),
+    ] {
+        let names = ["0", "1", "2"].map(|level| format!("state_{level}.{kind}"));
+        let builds = [&names[0], &names[1], &names[2]].map(String::as_str);
+        let scratch = Scratch::new(&format!("bindiff-releases-state-{kind}"));
+        let [all, fewer] = work_list(&scratch.0.join("store"), builds, true);
+        for (name, expected) in [
+            ("w_steady", same),
+            ("w_unset", same),
+            ("w_moved", "differs: data"),
+        ] {
+            let told = &all[name]["in_third_build"];
+            assert_ne!(told["status"], "already_there", "{kind} {name}: {told}");
+            assert!(fewer.contains_key(name), "{kind} {name}: {fewer:?}");
+            let unproven = told["unproven"].as_str().unwrap_or("proven");
+            assert!(unproven.ends_with(expected), "{kind} {name}: {told}");
+        }
+    }
+}
+
 #[test]
 fn a_function_of_the_programs_in_namespace_std_is_listed() {
     let scratch = Scratch::new("bindiff-releases-library");
