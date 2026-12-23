@@ -3512,6 +3512,9 @@ fn pops_to_caller(image: &Image, ir: &crate::ir::FunctionIr) -> BTreeSet<u64> {
     found
 }
 
+/// By function and convention; see [`StoredReads::argument_reads`].
+type KnownReads = HashMap<(u64, Discriminant<CallConvention>), Option<u32>>;
+
 /// The argument registers the functions of one stored binary read, opened
 /// lazily from the store and remembered for the process.
 pub struct StoredReads {
@@ -3520,6 +3523,9 @@ pub struct StoredReads {
     snapshot: Option<OwnedSnapshot>,
     image: OnceLock<Option<Box<Image>>>,
     bodies: Mutex<HashMap<(u64, Discriminant<CallConvention>), Option<BodyReads>>>,
+    /// Answers of [`Self::argument_reads`]: a call list asks for those of
+    /// every function its callee's text hands a register to.
+    argument_reads: Mutex<KnownReads>,
     /// Callee signatures (the callee-types layer), by entry and profile.
     signatures: Mutex<HashMap<(u64, ProfileId), Option<Arc<BodySignature>>>>,
     /// The image's caller index (the return-types layer), built on first
@@ -3551,6 +3557,7 @@ impl StoredReads {
             snapshot: None,
             image: OnceLock::new(),
             bodies: Mutex::new(HashMap::new()),
+            argument_reads: Mutex::new(HashMap::new()),
             signatures: Mutex::new(HashMap::new()),
             callers: Mutex::new(None),
             registrars: Default::default(),
@@ -3803,6 +3810,31 @@ impl StoredReads {
     /// where each of them is shown to leave it alone (GCC's `-fipa-ra`,
     /// MSVC's reckoning of a callee it has compiled).
     pub fn argument_reads(&self, entry: u64, convention: CallConvention) -> Option<u32> {
+        let key = (entry, std::mem::discriminant(&convention));
+        if let Some(&known) = self
+            .argument_reads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&key)
+        {
+            return known;
+        }
+        let found = self.resolve_argument_reads(entry, convention);
+        // As for a body: an answer after a failed read of the verified
+        // capture is not remembered.
+        if self.image()?.capture_failure().is_none() && !super::cancel::requested() {
+            let mut known = self
+                .argument_reads
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if known.len() < MAX_CACHED {
+                known.insert(key, found);
+            }
+        }
+        found
+    }
+
+    fn resolve_argument_reads(&self, entry: u64, convention: CallConvention) -> Option<u32> {
         let mut alone: HashMap<u64, Registers> = HashMap::new();
         resolve_reads(entry, |address| {
             let mut reads = self.body(address, convention)?;
