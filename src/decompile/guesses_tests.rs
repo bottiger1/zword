@@ -940,3 +940,49 @@ fn the_likely_target_a_call_s_pointer_was_compared_with_is_left_over() {
         assert!(text.contains(&format!("return {call};")), "{text}");
     }
 }
+
+#[test]
+fn a_byte_set_over_what_a_call_left_is_that_byte_as_a_guess() {
+    let body = |more: &str| {
+        format!(
+            "uint64_t f(uint64_t rcx) {{\n\
+             \x20   v5 = (unknown_rdx_1010 & 0xffffffffffffff00) | 1;\n\
+             {more}\
+             \x20   return sub_1000(rcx, v5) /* arguments inferred */;\n\
+             }}"
+        )
+    };
+    let (text, guesses) = readable(&body(""));
+    assert_eq!(guesses.count(Candidate::ByteArgument), 1, "{text}");
+    assert!(
+        text.contains("v5 = 1 /*~ low byte; upper bits of unknown_rdx_1010 kept */;"),
+        "{text}"
+    );
+    // Read for more than such a byte: a call's second result, say.
+    let (text, guesses) = readable(&body("    v6 = unknown_rdx_1010 >> 8;\n"));
+    assert_eq!(guesses.count(Candidate::ByteArgument), 0, "{text}");
+    // What a register that passes no argument holds is no such thing.
+    let (text, guesses) = readable(&body("").replace("unknown_rdx", "unknown_rbx"));
+    assert_eq!(guesses.count(Candidate::ByteArgument), 0, "{text}");
+}
+
+#[test]
+fn an_object_replaced_after_the_table_load_has_a_table_pointer_until_then() {
+    let text = |between: &str| {
+        readable(&format!(
+            "// assumes: microsoft_x64 at 1 call with inferred arguments\n\
+             uint64_t f(uint64_t *rcx) {{\n\
+             \x20   v2 = sub_1000(rcx);\n\
+             \x20   uint64_t *v1 = *(uint64_t **)v2;\n\
+             {between}\
+             \x20   v3 = (*v1[2])(v2, v1) /* arguments inferred */;\n\
+             \x20   v2 = v3;\n\
+             \x20   return v2;\n\
+             }}"
+        ))
+    };
+    let (shown, guesses) = text("");
+    assert_eq!(guesses.count(Candidate::TablePointer), 1, "{shown}");
+    let (shown, guesses) = text("    v2 = sub_3000(rcx);\n");
+    assert_eq!(guesses.count(Candidate::TablePointer), 0, "{shown}");
+}

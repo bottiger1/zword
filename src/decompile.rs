@@ -143,6 +143,7 @@ mod switch_chains;
 mod tail_inversion;
 pub(crate) mod tail_results;
 pub mod tailcall;
+mod text_flow;
 pub mod tokens;
 pub(crate) mod try_regions;
 mod unread_loads;

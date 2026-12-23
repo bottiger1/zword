@@ -364,3 +364,92 @@ fn a_jump_table_in_code_is_read_to_jump() {
     let object = selector.replace("(uint64_t)&__ImageBase + 0x1160", "v3 + 0x1160");
     assert_eq!(lines(&object), [0; 0]);
 }
+
+/// The whole text of `f` with parameters `list`, as [`left`] takes it.
+fn left_with(list: &str, text: &str) -> String {
+    let mut lines: Vec<String> = std::iter::once(format!("void f({list}) {{"))
+        .chain(text.lines().map(str::to_owned))
+        .chain(["}".to_owned()])
+        .collect();
+    drop_unread_values(&mut lines);
+    lines.join("\n")
+}
+
+#[test]
+fn a_copy_nothing_reads_goes_and_one_read_on_a_way_stays() {
+    // v2 is set on both arms and read on neither.
+    assert_eq!(
+        left_with(
+            "uint64_t rcx, uint64_t r8",
+            "    if (rcx == 0) {
+        v2 = r8;
+        sub_1000(1);
+    } else {
+        v2 = rcx;
+        sub_1000(2);
+    }
+    return;"
+        ),
+        "void f(uint64_t rcx) {
+    if (rcx == 0) {
+        sub_1000(1);
+    } else {
+        sub_1000(2);
+    }
+    return;
+}"
+    );
+    // The loop reads what its last round set; a variable whose address is
+    // taken may be read by the call.
+    for kept in [
+        "    while (rcx != 0) {
+        sub_1000(v2);
+        v2 = r8;
+    }",
+        "    v2 = r8;
+    sub_1000(&v2);",
+    ] {
+        assert_eq!(
+            left_with("uint64_t rcx, uint64_t r8", kept),
+            format!("void f(uint64_t rcx, uint64_t r8) {{\n{kept}\n}}")
+        );
+    }
+}
+
+#[test]
+fn a_note_names_the_register_where_only_it_names_the_value() {
+    // v3 and v4 hold values for nothing but the notes.
+    assert_eq!(
+        left_with(
+            "uint64_t rcx, uint64_t rdx, uint64_t r8",
+            "    if (rcx == 0) {
+        v3 = r8;
+    } else {
+        v3 = rdx >> 31;
+    }
+    sub_1000(rcx /*~ not read by the callee: rdx rcx, r8 v3 */);"
+        ),
+        "void f(uint64_t rcx, uint64_t rdx) {
+    if (rcx == 0) {
+    } else {
+    }
+    sub_1000(rcx /*~ not read by the callee: rdx rcx, r8 */);
+}"
+        .replace("    if (rcx == 0) {\n    } else {\n    }\n", "")
+        .replace(", uint64_t rdx", "")
+    );
+    // Another call takes it: the note still says what the register holds.
+    let kept = "    v3 = rcx * 2;
+    sub_1000(rcx /*~ not read by the callee: rdx v3 */);
+    sub_2000(v3);";
+    assert_eq!(
+        left_with("uint64_t rcx", kept),
+        format!("void f(uint64_t rcx) {{\n{kept}\n}}")
+    );
+    // What a parameter's own note names is still a value of the function's.
+    let kept = "    sub_1000(rcx /*~ not read by the callee: rdx */);";
+    assert_eq!(
+        left_with("uint64_t rcx, uint64_t rdx", kept),
+        format!("void f(uint64_t rcx, uint64_t rdx) {{\n{kept}\n}}")
+    );
+}

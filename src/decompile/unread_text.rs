@@ -8,7 +8,9 @@
 //! `v3 = v5;`). With no result, a variable only returns name is no part of
 //! the function: its declaration and assignments go, a call stays as a
 //! statement, and an arm left empty goes with them. A value that stays
-//! named elsewhere is kept at the return in a comment, `return /*~ v1 */;`.
+//! named elsewhere is kept at the return in a comment, `return /*~ v1 */;`,
+//! unless the values that reach the return reach no reader: those go, and the
+//! comment with them ([`drop_unreached`]).
 //! Nothing is changed where a line is not one of the forms read here.
 
 use std::collections::HashMap;
@@ -17,6 +19,10 @@ use super::guesses::{
     Returned, UNCLAIMED, byte_merge, closing, code_ranges, commentable, ident_byte,
     identifier_places, in_code, returns, without_notes,
 };
+use super::text_flow::{Flow, Step};
+
+/// Values followed to their readers in one body.
+const MAX_FOLLOWED: usize = 256;
 
 /// Make the function whose declaration is `lines[at]` return nothing:
 /// false, with nothing changed, where a return's value cannot go.
@@ -28,7 +34,9 @@ pub(super) fn drop_results(lines: &mut Vec<String>, at: usize) -> bool {
     let Some(returned) = plain_returns(&mut body) else {
         return false;
     };
-    drop_unread(&mut body, returned, &parameters(&lines[at]));
+    let own = parameters(&lines[at]);
+    drop_unread(&mut body, returned.clone(), &own);
+    drop_unreached(&mut body, returned, &own);
     if body.last().is_some_and(|line| line.trim() == "return;")
         && !body
             .iter()
@@ -112,6 +120,339 @@ fn plain_returns(body: &mut Vec<String>) -> Option<Vec<String>> {
     Some(variables)
 }
 
+/// Starts the note of the arguments a callee does not use
+/// (`guesses::leftover_arguments`): ` /*~ not read by the callee: r8 v5 */`.
+pub(super) const NOT_READ: &str = "/*~ not read by the callee: ";
+
+/// Name only the register, `r8`, in the notes of arguments a callee does not
+/// use where the variable `v5` it holds is given values for no other reader,
+/// `v5 = r8;` or `v5 = v2 >> 31;`, and take those values out: what the
+/// register happens to hold there is no part of the program.
+fn forget_noted(body: &mut Vec<String>, own: &[String]) -> bool {
+    let mut names: Vec<String> = Vec::new();
+    for line in body.iter() {
+        for (at, _) in line.match_indices(NOT_READ) {
+            let note = &line[at + NOT_READ.len()..];
+            let note = &note[..note.find(" */").unwrap_or(0)];
+            for name in note.split(", ").filter_map(noted_variable) {
+                if !names.iter().any(|known| known == name) {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+    }
+    let mut changed = false;
+    for name in names.into_iter().take(MAX_FOLLOWED) {
+        let mut left: Vec<String> = body
+            .iter()
+            .map(|line| {
+                if line.contains(NOT_READ) {
+                    without_argument(line, &name)
+                } else {
+                    line.clone()
+                }
+            })
+            .collect();
+        let before = left.len();
+        drop_unreached(&mut left, vec![name], own);
+        if left.len() != before {
+            *body = left;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// `line` with only the values, not the registers, in its [`NOT_READ`] notes.
+fn noted_values(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(at) = rest.find(NOT_READ) {
+        let (before, note) = rest.split_at(at + NOT_READ.len());
+        out.push_str(before);
+        let end = note.find(" */").unwrap_or(note.len());
+        let values: Vec<&str> = note[..end]
+            .split(", ")
+            .map(|item| item.split_once(' ').map_or("", |(_, value)| value))
+            .collect();
+        out.push_str(&values.join(", "));
+        rest = &note[end..];
+    }
+    out + rest
+}
+
+/// The variable an item `r8 v5` of a [`NOT_READ`] note names.
+fn noted_variable(item: &str) -> Option<&str> {
+    item.split_once(' ')
+        .map(|(_, value)| uncast(value))
+        .filter(|value| numbered(value))
+}
+
+/// `line` with its [`NOT_READ`] notes naming only the register of the items
+/// that hold the variable `name`.
+fn without_argument(line: &str, name: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(at) = rest.find(NOT_READ) {
+        let (before, note) = rest.split_at(at + NOT_READ.len());
+        out.push_str(before);
+        let end = note.find(" */").unwrap_or(note.len());
+        let items: Vec<&str> = note[..end]
+            .split(", ")
+            .map(|item| match noted_variable(item) {
+                Some(variable) if variable == name => item.split(' ').next().unwrap_or(item),
+                _ => item,
+            })
+            .collect();
+        out.push_str(&items.join(", "));
+        rest = &note[end..];
+    }
+    out + rest
+}
+
+/// The lines `v1 = r8;` and `v1 = v2;` of `body` whose value no line reads
+/// before another takes its place: what a register held on a way where only
+/// an argument the text no longer shows took it. `own` are the names of the
+/// function's parameters.
+fn unread_copies(body: &[String], own: &[String]) -> Vec<usize> {
+    let copied = |line: &str| -> Option<String> {
+        let (name, value) = line.trim().strip_suffix(';')?.split_once(" = ")?;
+        (numbered(name)
+            && identifier(value)
+            && (numbered(value) || register(value) || own.iter().any(|own| own == value)))
+        .then(|| name.to_owned())
+    };
+    let copies: Vec<(usize, String)> = body
+        .iter()
+        .enumerate()
+        .filter_map(|(at, line)| Some((at, copied(line)?)))
+        .collect();
+    if copies.is_empty() {
+        return Vec::new();
+    }
+    let Some(flow) = Flow::of(body) else {
+        return Vec::new();
+    };
+    let mut named: HashMap<&str, (Vec<usize>, Option<HashMap<usize, Line>>)> = copies
+        .iter()
+        .map(|(_, name)| (name.as_str(), Default::default()))
+        .collect();
+    for (at, line) in body.iter().enumerate() {
+        for (_, word) in words(line) {
+            if let Some((lines, _)) = named.get_mut(word)
+                && lines.last() != Some(&at)
+            {
+                lines.push(at);
+            }
+        }
+    }
+    for (name, (lines, uses)) in &mut named {
+        let taken = lines.iter().any(|&at| takes_address(&body[at], name));
+        *uses = (!taken).then(|| uses_on(body, name, lines));
+    }
+    copies
+        .iter()
+        .filter(|(at, name)| {
+            named[name.as_str()]
+                .1
+                .as_ref()
+                .is_some_and(|uses| unread_value(&flow, uses, *at))
+        })
+        .map(|&(at, _)| at)
+        .collect()
+}
+
+/// Whether the text takes the address of `name`: it may be read without its
+/// name then.
+fn address_taken(body: &[String], name: &str) -> bool {
+    body.iter().any(|line| takes_address(line, name))
+}
+
+fn takes_address(line: &str, name: &str) -> bool {
+    places(line, name).into_iter().any(|at| {
+        let before = &line[..at];
+        before.ends_with('&') && !before.ends_with("&&")
+    })
+}
+
+/// A line that names a variable: whether it reads it, and the value it
+/// gives it after that ([`Use::Assigned`]).
+struct Line {
+    reads: bool,
+    gives: Option<Given>,
+}
+
+struct Given {
+    condition: String,
+    value: String,
+    declares: bool,
+}
+
+/// Whether every line that reads the value line `at` gives a variable,
+/// before another value takes its place, is one `wanted` says yes to, and
+/// whether there is one; `uses` are the lines that name the variable.
+fn readers(
+    flow: &Flow,
+    uses: &HashMap<usize, Line>,
+    at: usize,
+    wanted: impl Fn(usize) -> bool,
+) -> (bool, bool) {
+    let (mut all, mut any) = (true, false);
+    flow.walk(at, |line| {
+        let Some(used) = uses.get(&line) else {
+            return Step::On;
+        };
+        if used.reads {
+            any = true;
+            all = wanted(line);
+            if !all {
+                return Step::End;
+            }
+        }
+        match &used.gives {
+            Some(given) if given.condition.is_empty() => Step::Stop,
+            _ => Step::On,
+        }
+    });
+    (all, any)
+}
+
+/// Whether nothing reads the value line `at` gives a variable.
+fn unread_value(flow: &Flow, uses: &HashMap<usize, Line>, at: usize) -> bool {
+    readers(flow, uses, at, |_| false).0
+}
+
+/// The value of the statement `v = f(v);`, which reads the variable `name`
+/// and gives it another value.
+fn own_step(line: &str, name: &str) -> Option<String> {
+    let value = line
+        .trim()
+        .strip_prefix(name)?
+        .strip_prefix(" = ")?
+        .strip_suffix(';')?;
+    (![b',', b';', b'=']
+        .iter()
+        .any(|&byte| top_level(value, byte))
+        && !value.contains(&format!("{name} = ")))
+    .then(|| value.to_owned())
+}
+
+/// The lines of `body` that name `name`, and how. The bits above a byte that
+/// a note names are read: the note says what they are.
+fn uses_of(body: &[String], name: &str) -> HashMap<usize, Line> {
+    let lines: Vec<usize> = (0..body.len())
+        .filter(|&at| mentions(&body[at], name))
+        .collect();
+    uses_on(body, name, &lines)
+}
+
+/// [`uses_of`] where `lines` are all that name `name`.
+fn uses_on(body: &[String], name: &str, lines: &[usize]) -> HashMap<usize, Line> {
+    let returned = format!("return /*~ {name} */;");
+    lines
+        .iter()
+        .map(|&at| {
+            let line = &body[at];
+            let (reads, gives) = match use_of(line, name) {
+                Use::Noted => (mentions(&line.replace(&returned, ""), name), None),
+                Use::Declared => (false, None),
+                Use::Read => (
+                    true,
+                    own_step(line, name).map(|value| Given {
+                        condition: String::new(),
+                        value,
+                        declares: false,
+                    }),
+                ),
+                Use::Assigned {
+                    condition,
+                    value,
+                    declares,
+                } => (
+                    false,
+                    Some(Given {
+                        condition,
+                        value,
+                        declares,
+                    }),
+                ),
+            };
+            (at, Line { reads, gives })
+        })
+        .collect()
+}
+
+/// Remove the values given to the variables of `work`, which a function
+/// declared `void` left in the result register, that no line reads before
+/// another value takes their place: `v2 = v4;` on the ways to a return, of a
+/// `v2` read elsewhere. A call stays as a statement. Where one of them comes
+/// from memory all stay, and the returns go on naming the variable
+/// ([`drop_unread`]).
+fn drop_unreached(body: &mut Vec<String>, mut work: Vec<String>, own: &[String]) {
+    let mut done: Vec<String> = Vec::new();
+    while let Some(name) = work.pop() {
+        if !numbered(&name) || done.contains(&name) || done.len() >= MAX_FOLLOWED {
+            continue;
+        }
+        done.push(name.clone());
+        let uses = uses_of(body, &name);
+        if uses.is_empty() || address_taken(body, &name) {
+            continue;
+        }
+        let Some(flow) = Flow::of(body) else {
+            return;
+        };
+        let mut unread: Vec<(usize, &Given)> = uses
+            .iter()
+            .filter_map(|(&at, used)| Some((at, used.gives.as_ref()?)))
+            .filter(|&(at, _)| unread_value(&flow, &uses, at))
+            .collect();
+        unread.sort_unstable_by_key(|&(at, _)| at);
+        let goes = unread.iter().all(|(_, given)| {
+            let only = uncast(&given.value);
+            (computes(only) && !loads(&given.value, own) || single_call(only))
+                && (given.condition.is_empty()
+                    || guard(&given.condition) && idle(&given.condition["if ".len()..], own))
+        });
+        if unread.is_empty() || !goes {
+            continue;
+        }
+        for &(at, given) in unread.iter().rev() {
+            let Given {
+                condition,
+                value,
+                declares,
+            } = given;
+            let line = body[at].clone();
+            let indent = &line[..line.len() - line.trim_start().len()];
+            let value = uncast(value);
+            let call = !computes(value);
+            work.extend(variables(value));
+            if *declares {
+                // The variable is given a value that is read further on.
+                let Some((declared, _)) = line.split_once(" = ") else {
+                    continue;
+                };
+                body[at] = format!("{declared};");
+                if call {
+                    body.insert(at + 1, format!("{indent}{value};"));
+                }
+            } else if call {
+                let space = if condition.is_empty() { "" } else { " " };
+                body[at] = format!("{indent}{condition}{space}{value};");
+            } else {
+                remove_statement(body, at, own);
+            }
+        }
+        for line in body.iter_mut() {
+            if mentions(line, &name) {
+                *line = line.replace(&format!("return /*~ {name} */;"), "return;");
+            }
+        }
+        drop_unread(body, vec![name], own);
+    }
+}
+
 /// `line` without the comments that name `name` as left out.
 fn without_noted(line: &str, name: &str) -> String {
     let mut line = line.replace(&format!("return /*~ {name} */;"), "return;");
@@ -127,7 +468,10 @@ fn without_noted(line: &str, name: &str) -> String {
 /// Leave out of the function `lines` what nothing in it reads. No guess:
 /// the text computes the same without it.
 /// - `v1 = (v2 & 0xffffffffffffff00) | x;`, `mov al, x`, where every reader
-///   of `v1` takes its low byte (`(uint8_t)v1`), is `v1 = x;`.
+///   of `v1` takes its low byte (`(uint8_t)v1`), is `v1 = x;`. So it is where
+///   every reader this value reaches does.
+/// - `v1 = r8;` goes where no line reads that value of `v1`
+///   ([`unread_copies`]).
 /// - A variable of the text's own (`v1`) that is only assigned, with values
 ///   that do nothing else, goes with its assignments. A load stays, since a
 ///   compiler keeps an unread load only for its effect (a volatile read),
@@ -154,14 +498,76 @@ pub(super) fn drop_unread_values(lines: &mut Vec<String>) {
             body[at] = line;
         }
     }
+    changed |= forget_noted(&mut body, &own);
+    for _ in 0..4 {
+        let copies = unread_copies(&body, &own);
+        if copies.is_empty() {
+            break;
+        }
+        changed = true;
+        for at in copies.into_iter().rev() {
+            remove_statement(&mut body, at, &own);
+        }
+    }
     let unread = never_read(&body, &own);
     if !unread.is_empty() {
         changed = true;
         drop_unread(&mut body, unread, &own);
     }
     if changed {
+        if let Some(header) = shorter_header(&lines[at], &lines[at + 1..at + 1 + end], &body) {
+            lines[at] = header;
+        }
         lines.splice(at + 1..at + 1 + end, body);
     }
+}
+
+/// The declaration `header` without its last parameters, those named by the
+/// register they come in, where the body `before` named one of them and the
+/// body `after` names none: the header lists what the code reads, and nothing
+/// but what is left out did.
+fn shorter_header(header: &str, before: &[String], after: &[String]) -> Option<String> {
+    let open = header.find('(')?;
+    let close = open + header[open..].find(')')?;
+    let mut parameters: Vec<&str> = header[open + 1..close].split(", ").collect();
+    // The register a [`NOT_READ`] note names is no value of the parameter.
+    let named = |body: &[String], name: &str| {
+        body.iter().any(|line| {
+            mentions(line, name)
+                && (!line.contains(NOT_READ) || mentions(&noted_values(line), name))
+        })
+    };
+    let mut dropped = false;
+    while let Some(name) = parameters
+        .last()
+        .and_then(|last| last.split([' ', '*']).last())
+        && register(name)
+        && !named(after, name)
+    {
+        dropped |= named(before, name);
+        parameters.pop();
+    }
+    let list = if parameters.is_empty() {
+        "void".to_owned()
+    } else {
+        parameters.join(", ")
+    };
+    dropped.then(|| format!("{}{list}{}", &header[..=open], &header[close..]))
+}
+
+/// The lines of the function `lines` whose value [`drop_unread_values`]
+/// narrows to the low byte.
+pub(crate) fn merged_bytes(lines: &[String]) -> Vec<usize> {
+    let Some(at) = super::guesses::declaration(lines) else {
+        return Vec::new();
+    };
+    let Some(end) = lines[at + 1..].iter().position(|line| line == "}") else {
+        return Vec::new();
+    };
+    byte_only(&lines[at + 1..at + 1 + end], &parameters(&lines[at]))
+        .into_iter()
+        .map(|(index, _)| at + 1 + index)
+        .collect()
 }
 
 /// Leaves out the `return;` a function declared `void` ends with.
@@ -208,6 +614,10 @@ pub(crate) fn unread_assignments(lines: &[String]) -> std::collections::BTreeSet
                     out.insert(at + 1 + index);
                 }
             }
+        }
+        for index in unread_copies(&body, &own) {
+            body[index].clear();
+            out.insert(at + 1 + index);
         }
         if out.len() == before {
             return out;
@@ -336,16 +746,38 @@ fn byte_only(body: &[String], own: &[String]) -> Vec<(usize, String)> {
             merged.push((at, name.to_owned(), narrowed));
         }
     }
+    if merged.is_empty() {
+        return Vec::new();
+    }
     let mut known: HashMap<String, bool> = HashMap::new();
-    merged.retain(|(_, name, _)| {
-        *known.entry(name.clone()).or_insert_with(|| {
+    let mut named: HashMap<String, Option<HashMap<usize, Line>>> = HashMap::new();
+    let mut flow: Option<Option<Flow>> = None;
+    merged.retain(|(at, name, _)| {
+        let all = *known.entry(name.clone()).or_insert_with(|| {
             let mut readers = body
                 .iter()
                 .filter(|line| mentions(line, name))
                 .filter(|line| matches!(use_of(line, name), Use::Read))
                 .peekable();
             readers.peek().is_some() && readers.all(|line| read_as_byte(line, name))
-        })
+        });
+        if all {
+            return true;
+        }
+        if named.len() >= MAX_FOLLOWED {
+            return false;
+        }
+        // The readers of this value alone.
+        let Some(uses) = named
+            .entry(name.clone())
+            .or_insert_with(|| (!address_taken(body, name)).then(|| uses_of(body, name)))
+        else {
+            return false;
+        };
+        let Some(flow) = flow.get_or_insert_with(|| Flow::of(body)) else {
+            return false;
+        };
+        readers(flow, uses, *at, |line| read_as_byte(&body[line], name)) == (true, true)
     });
     merged
         .into_iter()

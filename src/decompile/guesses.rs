@@ -904,12 +904,17 @@ fn leftover_arguments(
 }
 
 /// The tables the function loads from an object, `uint64_t *T =
-/// *(uint64_t **)E;`, as (T, E): each declared once and never assigned
-/// again.
-fn loaded_tables(lines: &[String]) -> Vec<(String, String)> {
+/// *(uint64_t **)E;`, each declared once and never assigned again, with the
+/// lines `E` still names that object on: all of them where it is not
+/// assigned again either, or else those after the load that run right after
+/// it, one by one, as far as nothing assigns it.
+fn loaded_tables(lines: &[String]) -> Vec<Table> {
     const LOAD: &str = " = *(uint64_t **)";
-    let mut out: Vec<(String, String)> = Vec::new();
-    for line in lines.iter().filter(|line| !line.starts_with("//")) {
+    let mut out: Vec<Table> = Vec::new();
+    for (at, line) in lines.iter().enumerate() {
+        if line.starts_with("//") {
+            continue;
+        }
         let Some(rest) = line.trim_start().strip_prefix("uint64_t *") else {
             continue;
         };
@@ -939,7 +944,11 @@ fn loaded_tables(lines: &[String]) -> Vec<(String, String)> {
         if !plain(table) || !plain(object) {
             continue;
         }
-        out.push((table.to_owned(), object.trim().to_owned()));
+        out.push(Table {
+            name: table.to_owned(),
+            object: object.trim().to_owned(),
+            lines: at..lines.len(),
+        });
     }
     // Neither the table nor what the object text names is assigned again
     // (a loop could load the table from one object and pass another).
@@ -952,11 +961,15 @@ fn loaded_tables(lines: &[String]) -> Vec<(String, String)> {
                 .any(|at| line[at..].starts_with(&assignment) && !line[..at].ends_with('*'))
         })
     };
-    out.retain(|(table, object)| {
+    out.retain_mut(|loaded| {
+        let (table, object) = (&loaded.name, &loaded.object);
         let declared = lines
             .iter()
             .filter(|line| line.contains(&format!("*{table} = ")))
             .count();
+        if declared != 1 || assigned(table) {
+            return false;
+        }
         let stored = format!("{object} = ");
         // `uint64_t *v1 = g;`, the one definition of a pointer variable, is
         // no second assignment; `*v1 = x;` is a store through it.
@@ -973,9 +986,7 @@ fn loaded_tables(lines: &[String]) -> Vec<(String, String)> {
                     .is_some_and(|(before, _)| defines(before))
             })
             .count();
-        declared == 1
-            && defined <= 1
-            && !assigned(table)
+        let once = defined <= 1
             && identifiers(object).iter().all(|name| !assigned(name))
             && !lines.iter().any(|line| {
                 let ranges = code_ranges(line);
@@ -984,9 +995,80 @@ fn loaded_tables(lines: &[String]) -> Vec<(String, String)> {
                         && !line[..at].bytes().next_back().is_some_and(ident_byte)
                         && !defines(&line[..at])
                 })
-            })
+            });
+        if once {
+            loaded.lines = 0..lines.len();
+            return true;
+        }
+        match lines_after(lines, loaded.lines.start, object) {
+            Some(after) => {
+                loaded.lines = after;
+                true
+            }
+            None => false,
+        }
     });
     out
+}
+
+/// A table a function loads from an object ([`loaded_tables`]).
+struct Table {
+    name: String,
+    object: String,
+    /// Where `object` still names what the table was loaded from.
+    lines: Range<usize>,
+}
+
+/// The lines after line `load` that run one after the other from it, up to
+/// and with the first that may give the variable `name` another value or
+/// that something else runs before or after: what that line reads is still
+/// the old value. None where `name` is no variable of the text's own
+/// (`v2`), or one read by its address.
+fn lines_after(lines: &[String], load: usize, name: &str) -> Option<Range<usize>> {
+    let own = name.strip_prefix('v').is_some_and(|digits| {
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+    });
+    let address = format!("&{name}");
+    if !own
+        || lines.iter().any(|line| {
+            line.match_indices(&address).any(|(at, _)| {
+                !line[at + address.len()..]
+                    .bytes()
+                    .next()
+                    .is_some_and(ident_byte)
+            })
+        })
+    {
+        return None;
+    }
+    let mut end = load + 1;
+    while let Some(line) = lines.get(end) {
+        let text = line.trim();
+        // A loop's test runs again, after the body.
+        if text.starts_with(['}', '{'])
+            || text.ends_with(':')
+            || ["while", "for", "do", "case", "default"]
+                .iter()
+                .any(|word| {
+                    text.strip_prefix(word)
+                        .is_some_and(|rest| !rest.bytes().next().is_some_and(ident_byte))
+                })
+        {
+            break;
+        }
+        end += 1;
+        let ranges = code_ranges(line);
+        let assigns = identifier_places(line, name, &ranges)
+            .into_iter()
+            .any(|at| {
+                let rest = line[at + name.len()..].trim_start();
+                rest.starts_with('=') && !rest.starts_with("==")
+            });
+        if assigns || !text.ends_with(';') {
+            break;
+        }
+    }
+    (end > load + 1).then_some(load + 1..end)
 }
 
 /// The identifiers of an expression's text.
@@ -1058,10 +1140,15 @@ fn table_pointers(lines: &mut [String], convention: Option<crate::ir::CallConven
     };
     let tables = loaded_tables(lines);
     let mut changed = 0;
-    for (table, object) in &tables {
-        for line in lines.iter_mut().filter(|line| !line.starts_with("//")) {
+    for table in &tables {
+        for line in lines[table.lines.clone()]
+            .iter_mut()
+            .filter(|line| !line.starts_with("//"))
+        {
             let mut from = 0;
-            while let Some(text) = table_call(line, table, object, registers, &mut from) {
+            while let Some(text) =
+                table_call(line, &table.name, &table.object, registers, &mut from)
+            {
                 *line = text;
                 changed += 1;
             }
@@ -2145,10 +2232,12 @@ const INFERRED: &str = " /* arguments inferred */";
 /// the parameter's width, and only where `upper` has no effect of its own to drop. A
 /// compiler writes only the low byte of a `bool` or `char` argument, and
 /// both x86-64 conventions leave the bits above it undefined; the callee
-/// may still see them, which the comment says. Returns the number of
-/// arguments changed.
+/// may still see them, which the comment says. So is a variable given such a
+/// value, `v5 = (unknown_rdx_X & 0xffffffffffffff00) | 1;`, whose upper bits
+/// an earlier call left in an argument register: no source says what they
+/// are. Returns the number of values changed.
 fn byte_arguments(lines: &mut [String]) -> usize {
-    let mut changed = 0;
+    let mut changed = bytes_over_unknown(lines);
     for line in lines.iter_mut().filter(|line| !line.starts_with("//")) {
         let ranges = code_ranges(line);
         let bytes = line.as_bytes();
@@ -2199,6 +2288,50 @@ fn byte_arguments(lines: &mut [String]) -> usize {
         }
         for (range, text) in kept.into_iter().rev() {
             line.replace_range(range, &text);
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// The part of [`byte_arguments`] on variables. Only where the text reads
+/// what the call left, `unknown_rdx_X`, for nothing but such values.
+fn bytes_over_unknown(lines: &mut [String]) -> usize {
+    const UPPER: &str = " = (unknown_r";
+    let merged = |line: &str| -> Option<(String, String)> {
+        let at = line.find(UPPER)? + " = ".len();
+        let value = line[at..].strip_suffix(';')?;
+        let (upper, low) = byte_merge(value)?;
+        let register = upper.strip_prefix("unknown_")?.split('_').next()?;
+        (upper.bytes().all(ident_byte)
+            && ["rcx", "rdx", "rsi", "rdi", "r8", "r9"].contains(&register))
+        .then(|| {
+            (
+                upper.to_owned(),
+                format!(
+                    "{}{low} /*~ low byte; upper bits of {upper} kept */;",
+                    &line[..at]
+                ),
+            )
+        })
+    };
+    let found: Vec<(usize, String, String)> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| !line.starts_with("//") && line.contains(UPPER))
+        .filter_map(|(at, line)| merged(line).map(|(upper, text)| (at, upper, text)))
+        .collect();
+    let mut changed = 0;
+    for (at, upper, text) in &found {
+        let alone = lines.iter().enumerate().all(|(index, line)| {
+            line.starts_with("//")
+                || identifier_places(line, upper, &code_ranges(line)).is_empty()
+                || found
+                    .iter()
+                    .any(|(other, name, _)| other == &index && name == upper)
+        });
+        if alone {
+            lines[*at] = text.clone();
             changed += 1;
         }
     }
