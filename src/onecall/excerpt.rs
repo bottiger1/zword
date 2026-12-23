@@ -131,9 +131,10 @@ fn rendered_page(
     artifact: &str,
     offset: usize,
     lines: &[SourceLine],
+    decompilation: &Value,
     annotated: bool,
-) -> Vec<String> {
-    let original = || lines.iter().map(|line| line.text.clone()).collect();
+) -> (Vec<String>, Option<String>) {
+    let original = || (lines.iter().map(|line| line.text.clone()).collect(), None);
     if !annotated {
         return original();
     }
@@ -143,18 +144,28 @@ fn rendered_page(
         text.push('\n');
     }
     let page = json!({
-        "status": "complete",
+        "status": decompilation["status"],
         "address": hex(entry),
-        "decompilation": {"artifact_id": artifact},
+        "decompilation": {
+            "artifact_id": artifact,
+            "status": decompilation["status"],
+            // The types travel through the whole function, as in the text
+            // `decompile` shows.
+            "line_count": decompilation["line_count"],
+        },
         "offset": offset,
         "lines_returned": lines.len(),
         "pseudocode": text,
     });
     let shown = crate::annotations::present::finish_in(session, page, None, true, |page| page);
     match shown["pseudocode"].as_str() {
-        Some(text) if text.lines().count() == lines.len() => {
-            text.lines().map(str::to_owned).collect()
-        }
+        Some(text) if text.lines().count() == lines.len() => (
+            text.lines().map(str::to_owned).collect(),
+            serde_json::from_value(decompilation["status"].clone())
+                .ok()
+                .and_then(|stored| crate::annotations::present::partial_under_types(stored, &shown))
+                .map(str::to_owned),
+        ),
         _ => original(),
     }
 }
@@ -198,6 +209,8 @@ fn around_uses(
     let mut first_match = None;
     let mut matches = 0;
     let mut complete = true;
+    let mut status = row["decompilation"]["status"].clone();
+    let mut partial = None;
     let mut offset = start;
     while offset < end && !session.budget.spent() {
         let count = (end - offset).min(crate::decomp_store::MAX_DECOMPILATION_PAGE_LINES);
@@ -227,9 +240,20 @@ fn around_uses(
                     complete = false;
                     continue;
                 }
-                let strings = rendered.get_or_insert_with(|| {
-                    rendered_page(session, entry, artifact, offset, &page, annotated)
+                let (strings, typed) = rendered.get_or_insert_with(|| {
+                    rendered_page(
+                        session,
+                        entry,
+                        artifact,
+                        offset,
+                        &page,
+                        &row["decompilation"],
+                        annotated,
+                    )
                 });
+                if partial.is_none() {
+                    partial = typed.take();
+                }
                 let Some((from, to)) = window(strings, index, shown_through, bytes - text.len())
                 else {
                     complete = false;
@@ -257,9 +281,15 @@ fn around_uses(
             break;
         }
     }
-    Some(json!({
+    // The excerpt shows the types, the row's own text does not: its status
+    // is the one `decompile` gives the text with them.
+    if partial.is_some() {
+        status = json!("partial");
+    }
+    let mut excerpt = json!({
         "address": hex(entry),
         "artifact_id": artifact,
+        "status": status,
         "lines": shown,
         "of": line_count,
         "first_use_line": first_match?,
@@ -268,7 +298,11 @@ fn around_uses(
         "pseudocode": text,
         "complete": complete && offset == line_count,
         "basis": "Saved pseudocode at indexed use sites or matching address tokens and string literals. Pseudocode and reference relationships are inferred.",
-    }))
+    });
+    if let Some(reason) = partial {
+        excerpt["partial"] = json!(reason);
+    }
+    Some(excerpt)
 }
 
 /// Keep the first page and its paging cursor consistent if its last lines

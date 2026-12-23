@@ -306,6 +306,26 @@ pub fn export_pseudocode(
     output: &Path,
 ) -> Result<usize> {
     export_pseudocode_as(root, binary_id, sweep_id, output, ExportText::Stored)
+        .map(|exported| exported.rows)
+}
+
+/// What an export wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportedRows {
+    pub rows: usize,
+    /// Rows that are partial because of the types their text prints, while
+    /// the sweep counts the stored text as complete.
+    pub partial_under_types: usize,
+}
+
+impl ExportedRows {
+    /// Rows of stored texts, which no type is applied to.
+    pub fn stored(rows: usize) -> Self {
+        Self {
+            rows,
+            partial_under_types: 0,
+        }
+    }
 }
 
 /// [`export_pseudocode`] with rows holding `text`.
@@ -315,7 +335,7 @@ pub fn export_pseudocode_as(
     sweep_id: &str,
     output: &Path,
     text: ExportText,
-) -> Result<usize> {
+) -> Result<ExportedRows> {
     let mut archive = ExportFile::open(output)?;
     let (rows, header) = write_sweep(archive.writer(), root, binary_id, sweep_id, text)?;
     archive.publish(|| true)?;
@@ -1217,7 +1237,7 @@ fn write_sweep(
     binary_id: &str,
     sweep_id: &str,
     text: ExportText,
-) -> Result<(usize, Option<Vec<String>>)> {
+) -> Result<(ExportedRows, Option<Vec<String>>)> {
     let (directory, manifest) = open_sweep_page_manifest(root, binary_id, sweep_id)?;
     ensure!(
         matches!(
@@ -1249,6 +1269,7 @@ fn write_sweep(
                 _ => None,
             };
             let mut previous = None;
+            let mut partial_under_types = 0;
             for offset in (0..count).step_by(MAX_SWEEP_PAGE_ENTRIES) {
                 let end = (offset + MAX_SWEEP_PAGE_ENTRIES).min(count);
                 let entries =
@@ -1267,7 +1288,8 @@ fn write_sweep(
                 }
                 match &pool {
                     Some(pool) => {
-                        for row in pool.render(page)? {
+                        for (row, partial) in pool.render(page)? {
+                            partial_under_types += usize::from(partial);
                             writer.write_all(&row)?;
                         }
                     }
@@ -1281,7 +1303,10 @@ fn write_sweep(
                     }
                 }
             }
-            Ok(count)
+            Ok(ExportedRows {
+                rows: count,
+                partial_under_types,
+            })
         });
     // The whole structure of every class, from the same artifacts.
     let header = match (&written, text) {
@@ -1296,11 +1321,15 @@ fn write_sweep(
     Ok((written?, header))
 }
 
+/// A written row, and whether its text is partial only under the types it
+/// shows.
+type RenderedRow = (Vec<u8>, bool);
+
 /// Threads that write rows through the read-time layers
 /// ([`ExportText::Read`]), each with its own session.
 struct ReadPool {
     jobs: Option<std::sync::mpsc::Sender<(usize, SweepResult)>>,
-    done: std::sync::mpsc::Receiver<(usize, Result<Vec<u8>>)>,
+    done: std::sync::mpsc::Receiver<(usize, Result<RenderedRow>)>,
 }
 
 impl ReadPool {
@@ -1340,7 +1369,7 @@ impl ReadPool {
                     let row = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let mut row = Vec::new();
                         write_read_row(&mut row, root, binary_id, &result, &presenter, quiet)
-                            .map(|()| row)
+                            .map(|partial| (row, partial))
                     }))
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("the read-time layers panicked")))
                     .with_context(|| format!("exporting candidate {:#x}", result.address));
@@ -1356,15 +1385,16 @@ impl ReadPool {
         }
     }
 
-    /// The rows of `page`, in its order.
-    fn render(&self, page: Vec<SweepResult>) -> Result<Vec<Vec<u8>>> {
+    /// The rows of `page`, in its order, each with whether its text is
+    /// partial under the types where the stored text is complete.
+    fn render(&self, page: Vec<SweepResult>) -> Result<Vec<RenderedRow>> {
         let jobs = self.jobs.as_ref().context("export threads stopped")?;
         let count = page.len();
         for job in page.into_iter().enumerate() {
             jobs.send(job)
                 .map_err(|_| anyhow::anyhow!("export threads stopped"))?;
         }
-        let mut rows: Vec<Option<Vec<u8>>> = vec![None; count];
+        let mut rows = vec![None; count];
         for _ in 0..count {
             let (position, row) = self
                 .done
@@ -1383,7 +1413,9 @@ impl Drop for ReadPool {
     }
 }
 
-/// [`write_row`] through the read-time layers of `presenter`.
+/// [`write_row`] through the read-time layers of `presenter`. The row's
+/// status is the shown text's, which the types can make partial where the
+/// stored text is complete; whether they do is returned.
 fn write_read_row(
     writer: &mut impl Write,
     root: &Path,
@@ -1391,96 +1423,140 @@ fn write_read_row(
     result: &SweepResult,
     presenter: &super::view::Presenter<'_>,
     quiet: bool,
-) -> Result<()> {
-    write_row_fields(writer, result, |writer, pin| {
-        let (artifact, partial, lines) = crate::decomp_store::read_pseudocode_source_lines(
-            root,
-            binary_id,
-            result.address,
-            pin,
-            result.graph_artifact_id.as_deref(),
-        )?;
-        let lines = std::sync::Arc::new(crate::onecall::ReturnedLines {
-            entry: result.address,
-            artifact_id: pin.to_owned(),
-            offset: 0,
-            lines,
-        });
-        let (shown, definition, prior) = presenter.shown(&artifact, lines.clone());
-        let mut encoded = EncoderWriter::new(writer, &STANDARD);
-        let rows = super::view::row_lines(
-            &lines.lines,
-            shown.as_deref(),
-            partial.as_deref(),
-            &definition,
-            quiet,
-        );
-        let mut readable = None;
-        if presenter.readable() {
-            let (mut texts, private_slots) = if quiet {
-                super::view::readable_lines(
-                    &presenter.session,
-                    &lines.lines,
-                    shown.as_deref(),
-                    partial.as_deref(),
-                    &definition,
-                )
-            } else {
-                let texts = rows.map(std::borrow::Cow::into_owned).collect();
-                (texts, Vec::new())
-            };
-            let stack = result.graph_artifact_id.as_deref().and_then(|graph| {
-                crate::decompile::stack_floor::stored_stack_facts(
-                    root,
-                    binary_id,
-                    result.address,
-                    graph,
-                )
-            });
-            let stack = presenter.session.with_entry_shown(stack, texts.iter());
-            // The quiet rows' `// assumes:` line may no longer name the
-            // convention of the calls with inferred arguments.
-            let convention = lines
-                .lines
-                .iter()
-                .find(|line| line.text.starts_with("// assumes: "))
-                .and_then(|line| crate::decompile::guesses::header_convention(&line.text));
-            let guesses = crate::decompile::guesses::apply_framed_with(
-                &mut texts,
-                true,
-                &prior,
-                stack.as_ref(),
-                convention,
-                &private_slots,
-            );
-            for (position, line) in texts.iter().enumerate() {
-                if position != 0 {
-                    encoded.write_all(b"\n")?;
-                }
-                encoded.write_all(line.as_bytes())?;
-            }
-            readable = Some(serde_json::json!({
-                "guesses": guesses.total(),
-                "candidates": guesses.candidates_json(),
-            }));
+) -> Result<bool> {
+    let mut body = Vec::new();
+    let text = result
+        .decompilation_artifact_id
+        .as_deref()
+        .map(|pin| read_row_text(&mut body, root, binary_id, result, pin, presenter, quiet))
+        .transpose()?;
+    let partial = text
+        .as_ref()
+        .is_some_and(|text| text.partial_under_types.is_some());
+    let status = match result.status {
+        SweepResultStatus::Complete if partial => SweepResultStatus::Partial,
+        status => status,
+    };
+    write_fields(writer, result, status, |writer| {
+        writer.write_all(&body)?;
+        Ok(text)
+    })?;
+    Ok(partial)
+}
+
+/// Write the text of a row through the read-time layers.
+fn read_row_text<'a>(
+    writer: &mut Vec<u8>,
+    root: &Path,
+    binary_id: &str,
+    result: &SweepResult,
+    pin: &'a str,
+    presenter: &super::view::Presenter<'_>,
+    quiet: bool,
+) -> Result<TextDetails<'a>> {
+    let (artifact, partial, lines) = crate::decomp_store::read_pseudocode_source_lines(
+        root,
+        binary_id,
+        result.address,
+        pin,
+        result.graph_artifact_id.as_deref(),
+    )?;
+    let lines = std::sync::Arc::new(crate::onecall::ReturnedLines {
+        entry: result.address,
+        artifact_id: pin.to_owned(),
+        offset: 0,
+        lines,
+    });
+    let super::view::Shown {
+        texts: shown,
+        definition,
+        guesses: prior,
+        partial: typed,
+    } = presenter.shown(&artifact, lines.clone());
+    // The stored text's own reason, or the one the types add.
+    let partial = partial.or_else(|| {
+        typed
+            .as_deref()
+            .map(crate::annotations::present::typed_partial_line)
+    });
+    let mut encoded = EncoderWriter::new(writer, &STANDARD);
+    let rows = super::view::row_lines(
+        &lines.lines,
+        shown.as_deref(),
+        partial.as_deref(),
+        &definition,
+        quiet,
+    );
+    let mut readable = None;
+    if presenter.readable() {
+        let (mut texts, private_slots) = if quiet {
+            super::view::readable_lines(
+                &presenter.session,
+                &lines.lines,
+                shown.as_deref(),
+                partial.as_deref(),
+                &definition,
+            )
         } else {
-            for (position, line) in rows.enumerate() {
-                if position != 0 {
-                    encoded.write_all(b"\n")?;
-                }
-                encoded.write_all(line.as_bytes())?;
+            let texts = rows.map(std::borrow::Cow::into_owned).collect();
+            (texts, Vec::new())
+        };
+        let stack = result.graph_artifact_id.as_deref().and_then(|graph| {
+            crate::decompile::stack_floor::stored_stack_facts(
+                root,
+                binary_id,
+                result.address,
+                graph,
+            )
+        });
+        let stack = presenter.session.with_entry_shown(stack, texts.iter());
+        // The quiet rows' `// assumes:` line may no longer name the
+        // convention of the calls with inferred arguments.
+        let convention = lines
+            .lines
+            .iter()
+            .find(|line| line.text.starts_with("// assumes: "))
+            .and_then(|line| crate::decompile::guesses::header_convention(&line.text));
+        let guesses = crate::decompile::guesses::apply_framed_with(
+            &mut texts,
+            true,
+            &prior,
+            stack.as_ref(),
+            convention,
+            &private_slots,
+        );
+        for (position, line) in texts.iter().enumerate() {
+            if position != 0 {
+                encoded.write_all(b"\n")?;
             }
+            encoded.write_all(line.as_bytes())?;
         }
-        encoded.finish()?;
-        Ok(TextDetails {
-            status: artifact.status,
-            coverage: serde_json::to_value(&artifact.coverage)?,
-            line_count: artifact.line_count,
-            decompilation_artifact_id: pin,
-            library_types: artifact.library_types.as_ref().map(|types| types.counts),
-            return_type: artifact.return_type.clone(),
-            readable,
-        })
+        readable = Some(serde_json::json!({
+            "guesses": guesses.total(),
+            "candidates": guesses.candidates_json(),
+        }));
+    } else {
+        for (position, line) in rows.enumerate() {
+            if position != 0 {
+                encoded.write_all(b"\n")?;
+            }
+            encoded.write_all(line.as_bytes())?;
+        }
+    }
+    encoded.finish()?;
+    Ok(TextDetails {
+        status: if typed.is_some() {
+            DecompilationStatus::Partial
+        } else {
+            artifact.status
+        },
+        coverage: serde_json::to_value(&artifact.coverage)?,
+        line_count: artifact.line_count,
+        decompilation_artifact_id: pin,
+        library_types: artifact.library_types.as_ref().map(|types| types.counts),
+        return_type: artifact.return_type.clone(),
+        readable,
+        partial_under_types: typed,
     })
 }
 
@@ -1508,6 +1584,10 @@ struct TextDetails<'a> {
     /// The guesses of the `--readable` view (`decompile::guesses`).
     #[serde(skip_serializing_if = "Option::is_none")]
     readable: Option<serde_json::Value>,
+    /// Why the text of the row is partial under the types it prints, where
+    /// the stored text is complete.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    partial_under_types: Option<String>,
 }
 
 fn write_row(
@@ -1575,6 +1655,7 @@ fn write_verified_row<'a>(
             library_types: artifact.library_types.as_ref().map(|types| types.counts),
             return_type: artifact.return_type.clone(),
             readable: None,
+            partial_under_types: None,
         })
     })
 }
@@ -1602,6 +1683,7 @@ fn write_fresh_row(
             library_types: text.library_types,
             return_type: text.return_type.clone(),
             readable: None,
+            partial_under_types: None,
         })
     })
 }
@@ -1611,18 +1693,29 @@ fn write_row_fields<'a, W: Write>(
     result: &'a SweepResult,
     render: impl FnOnce(&mut W, &'a str) -> Result<TextDetails<'a>>,
 ) -> Result<()> {
-    let status = result.status.suffix();
-    write!(writer, "{:#x}\t{status}\t", result.address)?;
-    let text = result
-        .decompilation_artifact_id
-        .as_deref()
-        .map(|pin| render(writer, pin))
-        .transpose()?;
+    write_fields(writer, result, result.status, |writer| {
+        result
+            .decompilation_artifact_id
+            .as_deref()
+            .map(|pin| render(writer, pin))
+            .transpose()
+    })
+}
+
+/// The fields of a row whose text, which `render` writes, has `status`.
+fn write_fields<'a, W: Write>(
+    writer: &mut W,
+    result: &'a SweepResult,
+    status: SweepResultStatus,
+    render: impl FnOnce(&mut W) -> Result<Option<TextDetails<'a>>>,
+) -> Result<()> {
+    write!(writer, "{:#x}\t{}\t", result.address, status.suffix())?;
+    let text = render(writer)?;
     writer.write_all(b"\t")?;
     serde_json::to_writer(
         &mut *writer,
         &RowDetails {
-            sweep_status: result.status,
+            sweep_status: status,
             graph_artifact_id: result.graph_artifact_id.as_deref(),
             text,
         },

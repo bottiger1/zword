@@ -368,10 +368,7 @@ impl QuietPage {
             return None;
         }
         if !self.partial {
-            return self
-                .typed
-                .as_ref()
-                .map(|reason| format!("// partial: {reason}"));
+            return self.typed.as_ref().map(|reason| typed_partial_line(reason));
         }
         let page = crate::decomp_store::read_diagnostic_page(
             session.root,
@@ -930,7 +927,25 @@ fn rewrite_decompilation(
     summary.no_variables = !variables;
     let offset = answer["offset"].as_u64().unwrap_or(0) as usize;
     let returned = answer["lines_returned"].as_u64().unwrap_or(0) as usize;
+    let line_count = answer["decompilation"]["line_count"]
+        .as_u64()
+        .map_or(0, |count| count as usize);
     if returned == 0 {
+        // A page with no line of the text still says what the text is.
+        if typed
+            && line_count > 0
+            && let Some(reason) = unproven_under_types(
+                root,
+                binary_id,
+                session,
+                set,
+                (entry, &artifact, line_count),
+                &[],
+            )
+        {
+            lower_status(answer);
+            summary.types = Some(json!({"partial": reason}));
+        }
         return Ok(());
     }
     let lines =
@@ -961,9 +976,6 @@ fn rewrite_decompilation(
     };
     // Types travel through the whole function, so every page shows the
     // same ones.
-    let line_count = answer["decompilation"]["line_count"]
-        .as_u64()
-        .map_or(0, |count| count as usize);
     let whole = if !typed || (offset == 0 && returned >= line_count) {
         None
     } else if line_count <= crate::types::flow::MAX_LINES {
@@ -1031,18 +1043,33 @@ fn rewrite_decompilation(
         })
         .collect();
     // The types make a value the text shows another one than the code's.
-    if applied
-        .as_ref()
-        .is_some_and(|applied| applied.unproven.is_some())
-        && answer["decompilation"]["status"] == "complete"
-    {
-        answer["decompilation"]["status"] = json!("partial");
-        if answer["status"] == "complete" {
-            answer["status"] = json!("partial");
-        }
+    // The whole function says so, on each of its pages.
+    let unproven = match &applied {
+        Some(applied) if function.len() == lines.len() => applied.unproven,
+        Some(_) => unproven_under_types(
+            root,
+            binary_id,
+            session,
+            set,
+            (entry, &artifact, line_count),
+            function,
+        ),
+        None => None,
+    };
+    if unproven.is_some() {
+        lower_status(answer);
     }
     summary.types = applied.map(|applied| {
         let mut types = applied.summary;
+        match (unproven, types.as_object_mut()) {
+            (Some(reason), Some(types)) => {
+                types.insert("partial".into(), json!(reason));
+            }
+            (None, Some(types)) => {
+                types.remove("partial");
+            }
+            _ => {}
+        }
         if let Some(session) = session {
             types["other_functions"] = crate::classes::fields::other_functions(session);
         }
@@ -1096,6 +1123,90 @@ fn rewrite_decompilation(
     }
     summary.cut_lines = replace_pseudocode_page(answer, &rewritten, offset, max_bytes, types);
     Ok(())
+}
+
+/// Why the whole text `artifact` of the function at `entry` is not proven
+/// under the types of `set`: `function` holds its lines, or none, and they
+/// are read here.
+fn unproven_under_types(
+    root: &Path,
+    binary_id: &str,
+    session: Option<&Session<'_>>,
+    set: &AnnotationSet,
+    (entry, artifact, line_count): (u64, &str, usize),
+    function: &[SourceLine],
+) -> Option<&'static str> {
+    let read = if function.is_empty() {
+        onecall::answer_lines(root, binary_id, session, entry, artifact, 0, line_count).ok()
+    } else {
+        None
+    };
+    let all: &[SourceLine] = read.as_deref().unwrap_or(function);
+    if line_count == 0 || all.len() != line_count {
+        return Some(crate::types::present::NOT_READ_WHOLE);
+    }
+    // Longer texts are shown without what travels between functions.
+    let session = session.filter(|_| line_count <= crate::types::flow::MAX_LINES);
+    let stored = session.map(|session| {
+        let pointer_bytes =
+            crate::types::store::config_of(set).map_or(8, |(abi, _)| u64::from(abi.pointer_size));
+        crate::types::flow::Stored::new(session, pointer_bytes)
+    });
+    let held =
+        session.and_then(|session| crate::classes::fields::class_register(session, entry, all));
+    crate::types::present::apply(
+        set,
+        binary_id,
+        entry,
+        artifact,
+        all,
+        &[],
+        all,
+        stored
+            .as_ref()
+            .map(|stored| stored as &dyn crate::types::flow::World),
+        held,
+    )
+    .and_then(|applied| applied.unproven)
+}
+
+/// Say in a decompile answer that the text it shows is partial where the
+/// stored text is complete: the types applied to it make a value another one
+/// than the code's (`types.partial` says which). Every status of the answer
+/// that describes the text says so. Sweep rows and excerpts take theirs from
+/// such an answer, [`partial_under_types`].
+fn lower_status(answer: &mut Value) {
+    let lower = |status: &mut Value| {
+        if *status == "complete" {
+            *status = json!("partial");
+        }
+    };
+    if answer["decompilation"]["status"] == "complete" {
+        for key in ["status", "analysis_status"] {
+            if let Some(status) = answer.get_mut(key) {
+                lower(status);
+            }
+        }
+        lower(&mut answer["decompilation"]["status"]);
+    }
+}
+
+/// Why the text an answer of [`finish_view`] or [`finish_in`] shows is
+/// partial under the types applied to it, where the stored text, whose
+/// status is `stored`, is complete. The one place a view of a function's
+/// text other than the answer itself learns this from.
+pub(crate) fn partial_under_types(
+    stored: crate::decompile::DecompilationStatus,
+    shown: &Value,
+) -> Option<&str> {
+    (stored == crate::decompile::DecompilationStatus::Complete)
+        .then(|| shown["types"]["partial"].as_str())
+        .flatten()
+}
+
+/// The `// partial:` line of a text that is partial under the types applied.
+pub(crate) fn typed_partial_line(reason: &str) -> String {
+    format!("// partial: {reason}")
 }
 
 fn replace_pseudocode_page(
