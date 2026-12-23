@@ -407,9 +407,11 @@ pub fn writes(ir: &FunctionIr, counts: impl Fn(u64) -> bool) -> Writes {
 /// an import and a `limit` of bodies reached leave no answer (0).
 ///
 /// Bit [`UNTOUCHED_SHIFT`] `+ N` stands for XMM register N that none of them
-/// reads either. It is no argument of the function. A register a result
-/// comes back in has no such bit: a body that does nothing returns what it
-/// received there.
+/// reads either. It is no argument of the function, except in a register a
+/// result comes back in: a body that does nothing returns what it received
+/// there. System V has no bit for those. Under Microsoft x64 XMM0 has one,
+/// and says that much only of a function that takes RCX: the first argument
+/// is in one of the two.
 pub fn left_alone(
     entry: u64,
     convention: CallConvention,
@@ -418,10 +420,10 @@ pub fn left_alone(
     limit: usize,
 ) -> Registers {
     let mut kept = volatile(convention);
-    let mut reads = 0b1 << VECTOR_SHIFT;
-    if convention == CallConvention::SysvAmd64 {
-        reads |= 0b10 << VECTOR_SHIFT;
-    }
+    let mut reads = match convention {
+        CallConvention::MicrosoftX64 => 0,
+        _ => 0b11 << VECTOR_SHIFT,
+    };
     let mut seen = BTreeSet::new();
     let mut work = vec![entry];
     while let Some(address) = work.pop() {

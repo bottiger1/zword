@@ -1160,21 +1160,26 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         &[],
     );
     // A double a callee that keeps XMM0 reads, still there at the return:
-    // the double or the callee's result may be the result. So may the
-    // double across a callee that reads the integer register of its position
-    // and is handed that.
-    for (address, reason) in [
-        (
-            "0x140001280",
-            "floating-point return value is not rendered (at 0x140001291)",
-        ),
-        (
-            "0x1400012a0",
-            "floating-point call argument is not rendered (at 0x1400012a4)",
-        ),
-    ] {
-        expect(&pe, address, "partial", &[reason], &[]);
-    }
+    // the double or the callee's result may be the result.
+    expect(
+        &pe,
+        "0x140001280",
+        "partial",
+        &["floating-point return value is not rendered (at 0x140001291)"],
+        &[],
+    );
+    // Across a callee that takes RCX, the integer register of its position,
+    // and does not use XMM0, the double is no argument and is the result.
+    expect(
+        &pe,
+        "0x1400012a0",
+        "complete",
+        &[
+            "    double v1 = *rcx;\n    sub_1400010b0(rcx);\n",
+            "    return v1;\n",
+        ],
+        &[],
+    );
     // System V: XMM1 is the parameter across get, XMM0 across count.
     expect(
         &elf,

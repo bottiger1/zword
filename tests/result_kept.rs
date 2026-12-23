@@ -151,6 +151,22 @@ fn a_loaded_result_stays_over_a_callee_that_returns_a_number() {
     }
 }
 
+/// `mark(order)` leaves XMM0 alone and takes RCX, the one place of its first
+/// argument: `price`, kept in XMM0 over the call, is none. `same(..)` takes
+/// no RCX and returns the argument it finds in XMM0, which the text shows.
+#[test]
+fn a_number_kept_over_a_call_that_takes_a_pointer_is_no_argument() {
+    let store = fixtures::Scratch::new("result_kept_mark");
+    for image in ["kept.dll", "small.dll"] {
+        let kept = text(&store.0, image, "over_mark");
+        has(&kept, "floatv1=rcx[2];sub_");
+        has(&kept, "(rcx);returnv1+xmm2;}");
+        let through = text(&store.0, image, "through");
+        has(&through, "floatv1=xmm1*rcx[2];sub_");
+        has(&through, "(v1);returnv1+xmm2;}");
+    }
+}
+
 /// `blend` returns nothing: RAX holds the RSP its prologue copied there to
 /// save registers, though no call follows. `blend_slot` and `stored_slot`
 /// return that address.

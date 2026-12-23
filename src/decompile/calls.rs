@@ -469,7 +469,7 @@ pub trait CalleeSource {
     /// function nor anything it calls writes them. A compiler that knows the
     /// callee keeps values in them across the call. Bit
     /// `register_flow::UNTOUCHED_SHIFT + N` stands for XMM register N that
-    /// none of them reads either.
+    /// none of them reads either (see `register_flow::left_alone` for XMM0).
     fn left_alone(&self, _address: u64, _convention: CallConvention) -> u32 {
         0
     }
@@ -1763,7 +1763,8 @@ pub(super) fn ambiguous_floats(
 
 /// The XMM registers (bit N for XMM N) that a direct callee, read whole with
 /// everything it calls, neither reads nor writes. What the function has
-/// there it may keep for itself over the call.
+/// there it may keep for itself over the call. XMM0 only where the callee
+/// takes RCX: another may return the argument it received there.
 fn untouched_floats(function: &Function, site: &CallSite, callees: &dyn CalleeSource) -> u32 {
     let Some(convention) = site.convention.filter(|convention| {
         matches!(
@@ -1774,7 +1775,13 @@ fn untouched_floats(function: &Function, site: &CallSite, callees: &dyn CalleeSo
         return 0;
     };
     reads_address(function, site, convention).map_or(0, |address| {
-        callees.left_alone(address, convention) >> super::register_flow::UNTOUCHED_SHIFT
+        let untouched =
+            callees.left_alone(address, convention) >> super::register_flow::UNTOUCHED_SHIFT;
+        let takes_rcx = untouched & 1 != 0
+            && callees
+                .argument_reads(address, convention)
+                .is_some_and(|reads| reads & 1 != 0);
+        if takes_rcx { untouched } else { untouched & !1 }
     })
 }
 
