@@ -189,9 +189,12 @@ fn a_number_computed_from_a_typed_parameter_needs_no_note() {
         ],
     );
     assert!(!shown[1].contains("/*float*/"), "{shown:?}");
-    assert!(shown[1].contains("scale(1, *(float*)("), "{shown:?}");
+    assert_eq!(shown[1], "    scale(1, *(float*)&p[(uint64_t)i + 4]);");
     assert_eq!(shown[2], "    scale(1, (float)(int32_t)i * 2.0f);");
-    assert!(shown[3].contains("scale(1, *(float*)("), "{shown:?}");
+    assert_eq!(
+        shown[3],
+        "    scale(1, __float_from_bits((uint32_t)p[(uint64_t)i + 4]));"
+    );
 }
 
 /// Arguments past the prototype that code nobody read may take stay in the

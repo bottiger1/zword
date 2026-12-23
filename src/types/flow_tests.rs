@@ -311,7 +311,16 @@ fn the_text_gives_copies_loads_calls_and_returns() {
     assert_eq!(body.params, ["rdi", "rsi"]);
     assert!(body.decls["v3"].pointer_wide);
     assert!(!body.vars["v3"].mixed);
-    assert_eq!(body.vars["v3"].writes, [Write::Value]);
+    // Either may be the address the other is added to.
+    let term = |name: &str| (1, Some(Write::Copy(name.into())));
+    assert_eq!(
+        body.vars["v3"].writes,
+        [Write::Scaled {
+            terms: vec![term("rsi"), term("v1")],
+            offset: 0,
+            load: true
+        }]
+    );
     assert_eq!(
         body.vars["v1"].writes,
         [Write::Load {
@@ -355,6 +364,34 @@ fn a_callee_parameter_types_the_variable_passed_and_what_it_loads() {
             ("v2".into(), named("Dog")),
         ]
     );
+}
+
+/// `?` at the end of a list says that the callee may take more, and `/*?*/`
+/// that a value may be none: what stands before keeps its place.
+#[test]
+fn an_open_list_types_what_stands_before_its_end() {
+    let call = |call: &str| {
+        Graph::default()
+            .add(
+                0x1000,
+                &[
+                    ("void sub_1000(uint64_t rdi, uint64_t rsi) {", None),
+                    (call, Some(0x1010)),
+                    ("}", None),
+                ],
+            )
+            .add(
+                0x200,
+                &[("void sub_200(uint64_t rdi) {", None), ("}", None)],
+            )
+    };
+    let types = || Types::default().sign(FEED, None, &[named("Dog")]);
+    let of = |text: &str| solved(&call(text), &mut types(), 0x1000, MAX_DEPTH);
+    assert_eq!(of("    sub_100(rdi, ?);"), one("rdi", named("Dog")));
+    // The one value in doubt, and one argument too many.
+    assert_eq!(of("    sub_100(/*?*/ rdi);"), []);
+    assert_eq!(of("    sub_100(rdi, rsi);"), []);
+    assert_eq!(of("    sub_100(?);"), []);
 }
 
 #[test]

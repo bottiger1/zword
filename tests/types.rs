@@ -2134,10 +2134,7 @@ fn a_float_lane_is_the_parameter() {
             ("put_f", "    m->f = value;"),
             ("put_d", "    m->d = value;"),
             ("put_union", "    m->u.f = value;"),
-            (
-                "put_at",
-                "    *(float*)((uint64_t)m + i * 4 + 0x20) = value;",
-            ),
+            ("put_at", "    m->v[i] = value;"),
             ("put_second", "    m->f = b;"),
             ("put_second", " = a;"),
             ("bits_f", "__float_bits(value)"),
@@ -2181,7 +2178,7 @@ fn a_reference_is_the_object() {
             ("put_moved", "    r = "),
             ("link", "*place = &item;"),
             ("member", "    item.kind = from.kind;"),
-            ("after", ")&r"),
+            ("after", "&r)[(uint64_t)i]"),
             // Given on to a reference.
             ("both", "    put(r, "),
             ("given", "= pointer(r);"),
@@ -2442,6 +2439,81 @@ fn an_argument_a_callee_hands_on_stays() {
         let post = text("post");
         assert!(post.contains("return /*?*/ mail("), "{post}");
     }
+}
+
+/// `typed_sums`: a load or store whose address the code computes is the
+/// element the source names, through parameters, globals and loaded pointers;
+/// where the address may be of two arrays it stays an address.
+#[test]
+fn a_computed_index_names_the_element() {
+    let scratch = fixtures::Scratch::new("types-sums");
+    let [msvc, gcc] = both_images(&scratch.0, "sums");
+    for (image, text) in [("msvc", &msvc), ("gcc", &gcc)] {
+        for (name, holds) in [
+            ("by_index", "t->entries[i].serial"),
+            ("by_int", "t->entries[i].key"),
+            ("spot_y", "t->spots[i][j].y"),
+            ("slot_key", "t->slots[i]->key"),
+            ("page_key", "t->pages[t->used]->key"),
+            ("global_serial", "g_table->entries[i].serial"),
+            ("global_key", "g_items[i].key"),
+            ("take", "t->entries[i].serial = 0;"),
+            ("take", "t->entries[i].spare"),
+            // Rows counted from 1. The vectors are read as floats, which
+            // the integers before them are not.
+            ("seen_before", "c->seen[i - 1][slot]"),
+            ("at_before", "c->at[i - 1][slot].x"),
+            ("at_before", "c->at[i - 1][slot].y"),
+            ("at_before", "c->at[i - 1][slot].z"),
+            ("second", "t->b[i]"),
+            ("walk", "g_list->entries[i].thing"),
+        ] {
+            let text = text(name);
+            assert!(
+                text.contains(holds),
+                "{image} {name}: no `{holds}` in\n{text}"
+            );
+        }
+        for (name, never) in [
+            // `(&p->x)[i]`, and `b[i - 1]` that may be `a[i + 63]`.
+            ("component", &["more", "p->"][..]),
+            ("second_before", &["t->a", "t->b"]),
+            // Whole numbers of the elements of the array before.
+            ("cell_before", &["few", "more"]),
+            ("diagonal", &["flat"]),
+            // No index is a pointer.
+            ("mark", &["uint8_t *", "flat", "rows"]),
+            // The floats are stored from integer registers or may be: the
+            // rows before `at` hold values of that size too.
+            ("put_before", &["seen"]),
+        ] {
+            let text = text(name);
+            let body = text.split_once("{\n").map_or("", |(_, body)| body);
+            assert!(!body.is_empty(), "{image} {name}");
+            for never in never {
+                assert!(
+                    !body.contains(never),
+                    "{image} {name}: `{never}` in\n{text}"
+                );
+            }
+        }
+    }
+    // The pointer to the base class is used as the derived class: every
+    // call takes it so, and what is read are its members.
+    let walk = msvc("walk");
+    assert!(
+        walk.contains("struct Thing *v1 = (struct Thing *)"),
+        "{walk}"
+    );
+    assert!(walk.contains("v1->flag == 3"), "{walk}");
+    let before = msvc("at_before");
+    let address = "float *v1 = (float *)&c->at[i - 1][slot];";
+    assert!(before.contains(address), "{before}");
+    let keep = msvc("keep");
+    assert!(keep.contains("extern struct Node *g_node;"), "{keep}");
+    assert!(keep.contains("return v1->key + k;"), "{keep}");
+    // The declaration has the name and the type the uses have.
+    assert!(walk.contains("extern struct List *g_list;"), "{walk}");
 }
 
 /// `typed_given`: `bare` and `bare_step` have no prototype of their own, but
