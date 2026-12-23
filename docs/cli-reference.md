@@ -221,6 +221,30 @@ If a decompilation reports `macho_cleanup_available`, pass its decompilation art
 
 Schema 3 can end a trace segment with `conditional_branch`. The stop records the original word, the value and test, and the `taken` and `fallthrough` segments. Those paths inherit the preceding steps and the corresponding branch condition. Each path has an explicit stop, including `infeasible_branch` when a constant rules it out and `branch_depth_limit` when nesting is capped.
 
+## Export every vtable
+
+```text
+zword vtables <path-or-id> [--query TEXT] [--out FILE] [--store DIR] [--budget-ms N]
+```
+
+`vtables` writes one line per slot of every vtable: a header line, then tab separated columns, tables in address order, without paging. `--query` keeps the tables of classes whose name contains the text (case-insensitive). With `--out` the lines go to a new file (an existing one is refused) and the reply counts them; without it they are printed. An error is printed as JSON and the exit code is 1. The tables, slots and names are those of `zword class`.
+
+| Column | Content |
+| --- | --- |
+| `class` | The class, or `vtable_<address>` for a table that no RTTI names. |
+| `table` | The address of slot 0. |
+| `subobject_offset` | Where in the object the pointer to this table is (0: the first table). |
+| `slot`, `slot_offset` | The slot's number, and its byte offset in the table. |
+| `kind` | `code`; `pure` or `deleted` (the runtime's routine for such a function, where a name shows it); `import` (a function of another module); `null` (a zero word between slots: g++ writes it for the destructors of an abstract class). |
+| `function` | The function's address, or `-`. |
+| `name`, `name_source` | `symbol`: the function's name. `import`: the imported name. `inferred`: `Class::slot_N`, as no symbol names it. |
+| `defined_by` | The class whose member the function is by its symbol, where that is the table's class or a base of it: the class itself overrides or introduces the function, a base means that it is inherited. `-` when the symbols do not say (also for thunks). |
+| `source` | `msvc_rtti` or `itanium_rtti`, or `vtable_store` for a table found only from code that stores its address into an object (inferred). |
+| `entry` | `observed` when the word is a slot for certain: the sized `_ZTV` symbol covers it, or it is the first slot of a table with MSVC RTTI. `inferred` otherwise: other data right after a table can look like more slots. |
+| `table_end` | `observed` (the sized symbol states it), `inferred`, or `cut` (the table has more than the 1024 slots read). |
+
+In a name, `\\` stands for a backslash, and control characters are escaped (`\t`, `\n`). When a bound left something out, the last lines start with `# partial:` and say what, and standard error repeats it. Tables without one slot have no line; they are counted on standard error, or in the reply (`tables_without_slots`). In an image that the loader can move, a number that equals a code address is not a slot unless a relocation writes it.
+
 ## Work from Ghidra and IDA
 
 ```text
