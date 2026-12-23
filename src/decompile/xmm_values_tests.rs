@@ -216,6 +216,42 @@ use IssueKind::{FloatCallArgumentNotRendered as Argument, FloatReturnNotRendered
 /// signature and these statements.
 #[track_caller]
 fn rendered(graph: &FunctionGraph, issue: (IssueKind, u64), signature: &str, body: &[&str]) -> Run {
+    shown(graph, issue, signature, body, DecompilationStatus::Complete)
+}
+
+/// As [`rendered`], where the body reads XMM0 and the header shows RCX in
+/// its position: partial for that alone.
+#[track_caller]
+fn rendered_without_xmm0(
+    graph: &FunctionGraph,
+    issue: (IssueKind, u64),
+    signature: &str,
+    body: &[&str],
+) {
+    let run = shown(graph, issue, signature, body, DecompilationStatus::Partial);
+    let reasons: Vec<&str> = run
+        .output
+        .decompilation
+        .unknowns
+        .iter()
+        .map(|unknown| unknown.reason.as_str())
+        .collect();
+    assert_eq!(
+        reasons,
+        ["xmm0 is read before the code sets it, and no recovered parameter carries it"],
+        "{}",
+        run.text()
+    );
+}
+
+#[track_caller]
+fn shown(
+    graph: &FunctionGraph,
+    issue: (IssueKind, u64),
+    signature: &str,
+    body: &[&str],
+    status: DecompilationStatus,
+) -> Run {
     let before = run_before(graph);
     assert_eq!(
         before.status(),
@@ -226,12 +262,7 @@ fn rendered(graph: &FunctionGraph, issue: (IssueKind, u64), signature: &str, bod
     assert_eq!(before.float_issues(), [issue], "{}", before.text());
     let after = run(graph);
     assert_eq!(after.float_issues(), [], "{}", after.text());
-    assert_eq!(
-        after.status(),
-        DecompilationStatus::Complete,
-        "{}",
-        after.text()
-    );
+    assert_eq!(after.status(), status, "{}", after.text());
     assert_eq!(after.signature(), signature, "{}", after.text());
     assert_eq!(after.body(), body, "{}", after.text());
     after
@@ -371,7 +402,7 @@ fn a_float_widened_to_a_double_is_the_argument_of_the_call() {
     // shown for it, as for any position before the last one set. The
     // conversion keeps XMM1's other lanes, which the argument (its low
     // lane) does not read.
-    rendered(
+    rendered_without_xmm0(
         &block(&[&[0xf3, 0x0f, 0x5a, 0xc8], CALL, RET]),
         (Argument, ENTRY),
         "/*?*/ uint64_t sub_140001000(uint64_t rcx)",
@@ -385,7 +416,7 @@ fn a_float_widened_to_a_double_is_the_argument_of_the_call() {
 fn a_register_handed_on_whole_is_shown_under_its_name() {
     // movaps xmm1, xmm0; call; ret: the function's first XMM parameter as
     // the second argument. Nothing says which lane it holds.
-    rendered(
+    rendered_without_xmm0(
         &block(&[&[0x0f, 0x28, 0xc8], CALL, RET]),
         (Argument, ENTRY),
         "/*?*/ uint64_t sub_140001000(uint64_t rcx)",
@@ -1526,12 +1557,13 @@ mod native {
         let mut instructions = code.instructions.to_vec();
         instructions.extend([CALL, RET]);
         let run = run(&block(&instructions));
-        assert_eq!(
-            run.status(),
-            DecompilationStatus::Complete,
-            "{}",
-            run.text()
-        );
+        // A register the body reads that the header has no place for.
+        let status = if run.text().contains("xmm0 read as the caller left it") {
+            DecompilationStatus::Partial
+        } else {
+            DecompilationStatus::Complete
+        };
+        assert_eq!(run.status(), status, "{}", run.text());
         let function = run.function();
         let [call] = run.output.emitted.as_ref().unwrap().calls.calls.as_slice() else {
             panic!("expected one call")

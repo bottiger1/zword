@@ -1108,12 +1108,16 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
             &[],
         );
     }
-    // A callee that calls another, neither using XMM0: the parameter.
+    // A callee that calls another, neither using XMM0: the parameter, which
+    // the header does not carry, so the text is partial.
     expect(
         &pe,
         "0x140001320",
-        "complete",
-        &["sub_1400010c0(/*xmm0*/ xmm0);\n"],
+        "partial",
+        &[
+            "// partial: xmm0 is read before the code sets it, and no recovered parameter carries it\n",
+            "sub_1400010c0(/*xmm0*/ xmm0);\n",
+        ],
         &["__result_xmm0()"],
     );
     // A callee with an instruction that may write XMM0 or not.

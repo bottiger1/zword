@@ -210,3 +210,30 @@ fn a_value_read_before_a_jump_does_not_rule_out_the_callee_s_number() {
         );
     }
 }
+
+/// `x` arrives in XMM1. Where the text reads that register and its header
+/// has no such parameter, the text is partial and says why.
+#[test]
+fn a_text_that_reads_an_undeclared_xmm_register_is_partial() {
+    let store = fixtures::Scratch::new("result_kept_swapped");
+    for image in ["kept.dll", "small.dll"] {
+        let answer = exports::decompile(&store.0, &format!("result_kept/{image}"), "swapped", &[]);
+        let body = exports::body(&answer);
+        let header = body
+            .lines()
+            .find(|line| line.contains(" swapped("))
+            .expect("a header");
+        assert!(
+            body.contains("(__m128)xmm1") && !header.contains("xmm1"),
+            "{image}:\n{body}"
+        );
+        assert_eq!(answer["status"], "partial", "{image}:\n{body}");
+        assert!(
+            body.contains(
+                "// partial: xmm1 is read before the code sets it, and no recovered parameter \
+                 carries it"
+            ),
+            "{image}:\n{body}"
+        );
+    }
+}

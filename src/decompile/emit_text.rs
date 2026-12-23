@@ -958,6 +958,10 @@ struct Printer<'a> {
     /// does not print in the return (by address): the header cannot be
     /// `auto` there, so each is reported as an unrendered result.
     unforwarded: Vec<u64>,
+    /// The XMM registers no call preserves that the body names for a value
+    /// the function was entered with: no parameter of the header carries
+    /// the `float` the caller passes there.
+    undeclared_floats: Vec<String>,
     /// The variables that hold such a call's result for its return alone,
     /// with statements between: declared `auto`, as the function is.
     auto_vars: Vec<VarIx>,
@@ -8608,6 +8612,26 @@ impl Printer<'_> {
         // parameter carries and no note before the text describes: said,
         // never left for the reader to guess.
         let mut undeclared = self.undeclared_registers();
+        if self.function.entry_registers_declared {
+            // A note before the text says what they hold.
+            undeclared.clear();
+        }
+        // Microsoft x64 keeps XMM6 to XMM15 over a call, as RBX: a function
+        // that saves one reads what its caller left, and no parameter.
+        let volatile = if self.function.sysv_float_returns {
+            16
+        } else {
+            6
+        };
+        self.undeclared_floats = undeclared
+            .iter()
+            .filter(|name| {
+                name.strip_prefix("xmm")
+                    .and_then(|number| number.parse::<u8>().ok())
+                    .is_some_and(|number| number < volatile)
+            })
+            .cloned()
+            .collect();
         // The default MXCSR the header assumes is the value MXCSR is read as.
         if self.assumes.as_ref().is_some_and(|(_, parts)| {
             parts
@@ -8731,12 +8755,8 @@ impl Printer<'_> {
 
     /// The registers the body's lines name for a value the routine was
     /// entered with that is no parameter (`Op::LiveIn` printed by the
-    /// register's name), in the order they are first named; none when a
-    /// note before the text says what they hold.
+    /// register's name), in the order they are first named.
     fn undeclared_registers(&self) -> Vec<String> {
-        if self.function.entry_registers_declared {
-            return Vec::new();
-        }
         let roots: std::collections::HashSet<&str> = self
             .function
             .vars
@@ -9660,6 +9680,7 @@ fn emit_tree(
             header_lane: None,
             header_uncertain: false,
             unforwarded: Vec::new(),
+            undeclared_floats: Vec::new(),
             auto_vars: Vec::new(),
             pointer_ok: None,
             lane_form: false,
@@ -9811,6 +9832,7 @@ fn emit_tree(
         params_shown,
         var_types,
         unforwarded,
+        undeclared_floats,
         vectors,
         ..
     } = printer;
@@ -10009,6 +10031,22 @@ fn emit_tree(
         result.unknown(
             Some(address),
             issue_reason(IssueKind::FloatReturnNotRendered),
+        );
+    }
+    // The header lacks a parameter the code reads. A general register is
+    // named in the `// assumes:` line alone.
+    if !undeclared_floats.is_empty() {
+        let (are, them) = if undeclared_floats.len() > 1 {
+            ("are", "them")
+        } else {
+            ("is", "it")
+        };
+        result.unknown(
+            None,
+            format!(
+                "{} {are} read before the code sets {them}, and no recovered parameter carries {them}",
+                undeclared_floats.join(", ")
+            ),
         );
     }
     for (index, block) in function.blocks.iter().enumerate() {
