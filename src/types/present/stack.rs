@@ -52,6 +52,14 @@ impl Context<'_> {
         (position < 6 || position == index).then_some(position)
     }
 
+    /// Whether the function at `address` is a constructor by its name.
+    pub(super) fn constructs(&self, address: u64) -> bool {
+        self.function_name(address).is_some_and(|name| {
+            name.rsplit_once("::")
+                .is_some_and(|(class, function)| class.rsplit("::").next() == Some(function))
+        })
+    }
+
     /// The types of the stack objects whose addresses the calls of the
     /// function pass, by their offset from the entry stack pointer.
     pub(super) fn stack_types(&self, function: &[SourceLine]) -> BTreeMap<i64, ObjectType> {
@@ -103,12 +111,7 @@ impl Context<'_> {
                     if !known {
                         continue;
                     }
-                    let built = index == 0
-                        && self.function_name(callee).is_some_and(|name| {
-                            name.rsplit_once("::").is_some_and(|(class, function)| {
-                                class.rsplit("::").next() == Some(function)
-                            })
-                        });
+                    let built = index == 0 && self.constructs(callee);
                     let beside = self
                         .printed_position(&signature, index)
                         .and_then(|position| spans.get(position + 1))

@@ -327,17 +327,17 @@ impl EnumValues {
 
 /// What the function's text does with one of its variables.
 #[derive(Default)]
-struct Uses {
+pub(super) struct Uses {
     /// How many times it is declared.
-    declared: usize,
+    pub declared: usize,
     /// The assignments of it that are statements, by line.
-    moves: Vec<(usize, Move)>,
+    pub moves: Vec<(usize, Move)>,
     /// Every other occurrence, by line.
-    others: Vec<(usize, usize, usize)>,
+    pub others: Vec<(usize, usize, usize)>,
 }
 
 /// The code of each line of the function, and the uses of its variables.
-fn uses(
+pub(super) fn uses(
     function: &[SourceLine],
     registers: &[&str],
 ) -> Option<(Vec<String>, BTreeMap<String, Uses>)> {
@@ -614,12 +614,17 @@ impl Context<'_> {
                 );
             }
         }
+        self.plan_globals(&codes, &mut plan);
         for (name, retyped) in &plan {
-            if matches!(retyped.own, Own::Enum(_)) {
+            if matches!(retyped.own, Own::Enum(_)) || self.global_names.contains_key(name) {
                 self.vars.insert(
                     name.clone(),
                     Var {
-                        name: None,
+                        name: self
+                            .global_names
+                            .get(name)
+                            .and_then(|address| self.global_pointer(*address))
+                            .map(|(name, _)| name),
                         ty: retyped.ty.clone(),
                         source: PROPAGATED.to_owned(),
                     },
@@ -678,6 +683,55 @@ impl Context<'_> {
         }
     }
 
+    /// The globals the text declares `extern uint64_t g;` that the set
+    /// types as pointers to structures, where every use of them reads the
+    /// same from a pointer.
+    fn plan_globals(&self, codes: &[String], plan: &mut HashMap<String, Retyped>) {
+        if self.abi.pointer_size != 8 {
+            return;
+        }
+        for (name, address) in &self.global_names {
+            let Some((_, ty)) = self.pointer_global(name) else {
+                continue;
+            };
+            // A symbol's name is kept; `g_<address>` goes by the set's.
+            let other = !name.starts_with("g_")
+                && self
+                    .set
+                    .global_name(*address)
+                    .is_some_and(|other| other != name);
+            if other
+                || self.vars.contains_key(name)
+                || self.decls.contains_key(name)
+                || c::render(&ty, "").contains(['(', '['])
+            {
+                continue;
+            }
+            let reads = codes.iter().all(|code| {
+                if code.trim_start().starts_with("extern ") || !code.contains(name.as_str()) {
+                    return true;
+                }
+                let steps = moves(code);
+                code.match_indices(name.as_str()).all(|(start, _)| {
+                    let end = start + name.len();
+                    code[..start].bytes().last().is_some_and(word)
+                        || code[end..].bytes().next().is_some_and(word)
+                        || steps.iter().any(|step| step.place == (start, end))
+                        || pointer_reads(code, start, end)
+                })
+            });
+            if reads {
+                plan.insert(
+                    name.clone(),
+                    Retyped {
+                        ty,
+                        own: Own::Pointer,
+                    },
+                );
+            }
+        }
+    }
+
     /// The edits that declare the variables of [`Self::plan_locals`] with
     /// their types, convert what is assigned to them, and show the moves of
     /// `float` and `double` places as moves of numbers.
@@ -689,9 +743,17 @@ impl Context<'_> {
         };
         self.stored_floats(&code, text, edits);
         let named = !self.retyped.is_empty()
-            && values(&code)
+            && (values(&code)
                 .iter()
-                .any(|&(start, end)| self.retyped.contains_key(&code[start..end]));
+                .any(|&(start, end)| self.retyped.contains_key(&code[start..end]))
+                || line.tokens.iter().any(|token| {
+                    token.kind == TokenKind::Global
+                        && code
+                            .get(
+                                token.start as usize..token.start as usize + usize::from(token.len),
+                            )
+                            .is_some_and(|name| self.retyped.contains_key(name))
+                }));
         if places.is_empty() && !named && !code.contains('[') {
             return;
         }
@@ -1216,7 +1278,13 @@ impl Context<'_> {
 
     /// The edit that declares the variables of the line with their types.
     fn declare(&mut self, text: &str, code: &str, steps: &[Move], edits: &mut Vec<LineEdit>) {
-        let Some(first) = declaration(code) else {
+        let external = code.trim_start().starts_with("extern uint64_t ");
+        let first = if external {
+            code.find("uint64_t ").map(|at| at + "uint64_t ".len())
+        } else {
+            declaration(code)
+        };
+        let Some(first) = first else {
             return;
         };
         let lead = code.len() - code.trim_start().len();
@@ -1243,7 +1311,10 @@ impl Context<'_> {
         {
             return;
         }
-        let base = text[lead..first].trim_end_matches('*').trim_end();
+        let storage = if external { "extern " } else { "" };
+        let base = text[lead + storage.len()..first]
+            .trim_end_matches('*')
+            .trim_end();
         // One declaration for each type, in the order of its first name.
         let mut groups: Vec<(String, Vec<String>)> = Vec::new();
         let mut noted = Vec::new();
@@ -1251,13 +1322,21 @@ impl Context<'_> {
             let (spelled, name) = match self.retyped.get(name) {
                 Some(retyped) => {
                     noted.push(retyped.ty.clone());
-                    let shown = c::render(&retyped.ty, name);
+                    let name = self.display(name);
+                    let shown = c::render(&retyped.ty, &name);
                     let ty = shown[..shown.len() - name.len()].to_owned();
                     let bare = ty.trim_end_matches('*').trim_end().to_owned();
                     let stars = ty.len() - ty.trim_end_matches('*').len();
                     (bare, format!("{}{name}", "*".repeat(stars)))
                 }
-                None => (base.to_owned(), format!("{stars}{name}")),
+                None => {
+                    // By the name the line's own edits give it.
+                    let name = edits
+                        .iter()
+                        .find(|edit| edit.was == *name)
+                        .map_or(name.as_str(), |edit| edit.text.as_str());
+                    (base.to_owned(), format!("{stars}{name}"))
+                }
             };
             match groups.iter_mut().find(|(ty, _)| *ty == spelled) {
                 Some((_, names)) => names.push(name),
@@ -1269,7 +1348,7 @@ impl Context<'_> {
         }
         let shown: Vec<String> = groups
             .iter()
-            .map(|(ty, names)| format!("{ty} {};", names.join(", ")))
+            .map(|(ty, names)| format!("{storage}{ty} {};", names.join(", ")))
             .collect();
         let end = code.trim_end().len();
         replace(edits, text, lead, end, shown.join(" "), "variable");

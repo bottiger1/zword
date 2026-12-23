@@ -311,7 +311,16 @@ fn the_text_gives_copies_loads_calls_and_returns() {
     assert_eq!(body.params, ["rdi", "rsi"]);
     assert!(body.decls["v3"].pointer_wide);
     assert!(!body.vars["v3"].mixed);
-    assert_eq!(body.vars["v3"].writes, [Write::Value]);
+    // Either may be the address the other is added to.
+    let term = |name: &str| (1, Some(Write::Copy(name.into())));
+    assert_eq!(
+        body.vars["v3"].writes,
+        [Write::Scaled {
+            terms: vec![term("rsi"), term("v1")],
+            offset: 0,
+            load: true
+        }]
+    );
     assert_eq!(
         body.vars["v1"].writes,
         [Write::Load {

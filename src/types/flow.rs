@@ -12,10 +12,13 @@
 //! - `return v;`;
 //! - `v = g;`, `v = &g;`, `g = v;`: a global the set types, read, its
 //!   address taken, or written whole;
-//! - `<access through w> = v;`: `v` stored whole into a pointer member.
+//! - `<access through w> = v;`: `v` stored whole into a pointer member;
+//! - `v = *(T*)(w + 8 + (i << 5));`, `v = w + 8 + (i << 5);`: an element of
+//!   an array `w` reaches, loaded, or its address ([`linear`]).
 //!
 //! [`solve`] gives each variable of a function the one type all of that
-//! evidence agrees on: the type of the variable copied, of the member
+//! evidence agrees on (a class given where the base class at its
+//! start is asked for agrees): the type of the variable copied, of the member
 //! loaded or stored into, of the global read or written (a pointer to it
 //! for its address), of the callee's result, of the callee's parameter it
 //! is passed as, of the function's own result it returns. A variable the set types
@@ -48,7 +51,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::model::Ty;
+use super::{linear, model::Ty, operand};
 use crate::{
     annotations::inferred_names::{bare, group, identifiers, statement_start, written},
     classes::fields::{self, Declared, LocalStructs, Use},
@@ -83,6 +86,8 @@ pub(crate) struct Decl {
     pub pointer_wide: bool,
     /// The declared type as the access forms read it.
     pub declared: Option<Declared>,
+    /// The bytes of a declared integer.
+    pub integer: Option<u64>,
 }
 
 /// One write of a variable.
@@ -95,6 +100,14 @@ pub(crate) enum Write {
     /// The same through the pointers loaded on the way:
     /// `v = *(uint64_t*)(base->field_80 + 8);` is of 0x80, then 8.
     Through { base: String, offsets: Vec<i64> },
+    /// A sum of an address and other values, each with its scale and what it
+    /// is where it may be the address: loaded through
+    /// (`v = *(uint64_t*)(w + i * 8);`) or the address itself.
+    Scaled {
+        terms: Vec<(i64, Option<Write>)>,
+        offset: i64,
+        load: bool,
+    },
     /// `v = f(...);`: the call's index in [`Body::calls`].
     Result(usize),
     /// `v = g;` (`address: false`) or `v = &g;` (`true`) for the global at
@@ -179,6 +192,8 @@ pub(crate) struct Body {
     /// Whether the declaration was read: `params` are all it lists.
     pub declared: bool,
     pub decls: HashMap<String, Decl>,
+    /// The globals the text declares `extern uint64_t g;`.
+    pub words: std::collections::HashSet<String>,
     pub structs: LocalStructs,
     pub vars: BTreeMap<String, Evidence>,
     pub calls: Vec<Call>,
@@ -229,6 +244,7 @@ fn decl_of(spelling: &str, pointer_bytes: u64) -> Decl {
     Decl {
         pointer_wide: integer || spelling.ends_with('*'),
         declared: Declared::parse(spelling),
+        integer: operand::integer(spelling),
     }
 }
 
@@ -479,6 +495,11 @@ impl Body {
                 }
             }
         }
+        if let Some(names) = text[indent..].strip_prefix("extern uint64_t ") {
+            let names = names.split(';').next().unwrap_or("");
+            self.words
+                .extend(names.split(", ").map(|name| name.trim().to_owned()));
+        }
         // Calls, by the start of their callee token.
         let mut calls: Vec<(usize, usize, usize)> = Vec::new();
         for index in 0..line.tokens.len() {
@@ -554,7 +575,12 @@ impl Body {
             let write = if trimmed.starts_with('=') && !trimmed.starts_with("==") {
                 let start = range.end + (after.len() - trimmed.len()) + 1;
                 let end = expression_end(text, start);
-                self.value(&line, start..end, &calls, pointer_bytes)
+                match self.value(&line, start..end, &calls, pointer_bytes) {
+                    Write::Value => self
+                        .scaled(&line, start..end, &calls, pointer_bytes)
+                        .unwrap_or(Write::Value),
+                    write => write,
+                }
             } else {
                 Write::Modified
             };
@@ -769,9 +795,99 @@ impl Body {
         }
     }
 
+    /// The same where `v` gets an element of an array or its address, by a
+    /// computed index, or what a global points to.
+    fn scaled(
+        &self,
+        line: &Line<'_>,
+        range: Range<usize>,
+        calls: &[(usize, usize, usize)],
+        pointer_bytes: u64,
+    ) -> Option<Write> {
+        if pointer_bytes != 8 {
+            return None;
+        }
+        let (range, doubtful) = bare(line.text, range);
+        if doubtful || range.is_empty() {
+            return None;
+        }
+        let range = line.uncast(range, pointer_bytes);
+        if !line.text[range.clone()].contains([' ', '[', '*']) {
+            return None;
+        }
+        let code = operand::code(line.text)?;
+        let element = |name: &str| match self.decls.get(name)?.declared.as_ref()? {
+            Declared::Pointer { element, .. } => Some(element.clone()),
+            _ => None,
+        };
+        let access = linear::access(&code, range.start, self, element)
+            .filter(|access| access.end == range.end);
+        let (sum, load) = match access {
+            Some(access)
+                if fields::spelling_bytes(&access.spelled) == Some(pointer_bytes)
+                    && !access.spelled.contains("double") =>
+            {
+                (access.sum, true)
+            }
+            Some(_) => return None,
+            None => (linear::sum(&code, range.start, range.end, self)?, false),
+        };
+        if sum.terms.len() < 2 && !load && sum.offset <= 0 {
+            return None;
+        }
+        let mut address = false;
+        let terms = sum
+            .terms
+            .iter()
+            .map(|term| {
+                let write = (term.scale == 1 && term.wide)
+                    .then(|| self.value(line, term.start..term.end, calls, pointer_bytes))
+                    .filter(|write| !matches!(write, Write::Value | Write::Null));
+                address |= write.is_some();
+                (term.scale, write)
+            })
+            .collect();
+        address.then_some(Write::Scaled {
+            terms,
+            offset: sum.offset,
+            load,
+        })
+    }
+
     /// Whether `name` may hold a pointer.
     fn holds_pointer(&self, name: &str) -> bool {
         self.decls.get(name).is_none_or(|decl| decl.pointer_wide)
+    }
+}
+
+impl linear::Names for Body {
+    fn integer(&self, name: &str) -> Option<u64> {
+        match self.decls.get(name) {
+            Some(decl) => decl.integer,
+            None => self.words.contains(name).then_some(8),
+        }
+    }
+
+    fn step(&self, name: &str) -> Option<u64> {
+        match self.decls.get(name)?.declared.as_ref()? {
+            Declared::Pointer { bytes, .. } => Some(*bytes),
+            _ => None,
+        }
+    }
+
+    fn element(&self, name: &str) -> Option<u64> {
+        match self.decls.get(name)?.declared.as_ref()? {
+            Declared::Pointer { element, .. } => operand::integer(element),
+            _ => None,
+        }
+    }
+
+    fn field(&self, name: &str, field: &str) -> Option<u64> {
+        let Declared::Struct(of) = self.decls.get(name)?.declared.as_ref()? else {
+            return None;
+        };
+        let offset = i64::from_str_radix(field.strip_prefix("field_")?, 16).ok()?;
+        operand::integer(self.structs.get(of)?.get(&offset)?)
     }
 }
 
@@ -855,10 +971,27 @@ pub(crate) trait Facts {
     /// The member of `bytes` bytes at `offset` through a pointer of type
     /// `pointer`: its type and its name.
     fn member(&mut self, pointer: &Ty, offset: i64, bytes: u64) -> Option<(Ty, String)>;
+    /// What `offset` bytes and `scales` times values from a pointer of type
+    /// `pointer` on is: the member of `bytes` bytes there, or without them
+    /// the element or member that starts there.
+    fn element(
+        &mut self,
+        _pointer: &Ty,
+        _offset: i64,
+        _scales: &[i64],
+        _bytes: Option<u64>,
+    ) -> Option<Ty> {
+        None
+    }
     /// Whether a type travels (a pointer to a structure or union).
     fn travels(&self, ty: &Ty) -> bool;
     /// Whether two types are the same type.
     fn same(&self, a: &Ty, b: &Ty) -> bool;
+    /// Whether `inner` points to a base class at the start of what `outer`
+    /// points to: one address is both.
+    fn begins(&self, _outer: &Ty, _inner: &Ty) -> bool {
+        false
+    }
     /// The size of what a pointer of type `pointer` points to.
     fn pointee_size(&self, pointer: &Ty) -> Option<u64>;
     /// The type the set states for the global at `address`.
@@ -970,6 +1103,52 @@ impl Solver<'_, '_> {
         })
     }
 
+    /// The terms with a variable that holds a sum itself, given once, as
+    /// that sum's.
+    fn spread(
+        &self,
+        terms: &[(i64, Option<Write>)],
+        offset: i64,
+        found: &BTreeMap<String, Fact>,
+    ) -> (Vec<(i64, Option<Write>)>, i64) {
+        let mut terms = terms.to_vec();
+        let mut total = offset;
+        for _ in 0..4 {
+            let held = terms
+                .iter()
+                .enumerate()
+                .find_map(|(index, (scale, write))| {
+                    let Some(Write::Copy(name)) = write else {
+                        return None;
+                    };
+                    if *scale != 1 || self.known(name, found).is_some() {
+                        return None;
+                    }
+                    let var = self.body.vars.get(name).filter(|var| !var.mixed)?;
+                    match var.writes.as_slice() {
+                        [
+                            Write::Scaled {
+                                terms,
+                                offset,
+                                load: false,
+                            },
+                        ] => Some((index, terms.clone(), *offset)),
+                        _ => None,
+                    }
+                });
+            let Some((index, inner, by)) = held else {
+                break;
+            };
+            let Some(sum) = total.checked_add(by).filter(|_| terms.len() < 8) else {
+                break;
+            };
+            total = sum;
+            terms.remove(index);
+            terms.extend(inner);
+        }
+        (terms, total)
+    }
+
     fn evaluate(&mut self, write: &Write, found: &BTreeMap<String, Fact>) -> Evaluated {
         match write {
             Write::Copy(source) => match self.known(source, found) {
@@ -978,7 +1157,18 @@ impl Solver<'_, '_> {
             },
             Write::Load { base, offset } => {
                 let Some(fact) = self.known(base, found) else {
-                    return Evaluated::Unknown;
+                    // Through a variable that holds a sum.
+                    let terms = [(1, Some(Write::Copy(base.clone())))];
+                    let (terms, offset) = self.spread(&terms, *offset, found);
+                    if terms.len() < 2 {
+                        return Evaluated::Unknown;
+                    }
+                    let load = Write::Scaled {
+                        terms,
+                        offset,
+                        load: true,
+                    };
+                    return self.evaluate(&load, found);
                 };
                 match self.facts.member(&fact.ty, *offset, self.pointer_bytes) {
                     Some((ty, name)) if self.facts.travels(&ty) => Evaluated::Typed(Fact {
@@ -1011,6 +1201,59 @@ impl Solver<'_, '_> {
                     Evaluated::Unknown
                 }
             }
+            Write::Scaled {
+                terms,
+                offset,
+                load,
+            } => {
+                let (terms, offset) = self.spread(terms, *offset, found);
+                let (terms, offset) = (&terms, &offset);
+                let mut base: Option<(usize, Fact)> = None;
+                for (index, (_, write)) in terms.iter().enumerate() {
+                    if let Some(write) = write
+                        && let Evaluated::Typed(fact) = self.evaluate(write, found)
+                    {
+                        // Two addresses: which one the other is added to
+                        // is not said.
+                        if base.replace((index, fact)).is_some() {
+                            return Evaluated::Unknown;
+                        }
+                    }
+                }
+                let Some((index, fact)) = base else {
+                    return Evaluated::Unknown;
+                };
+                let scales: Vec<i64> = terms
+                    .iter()
+                    .enumerate()
+                    .filter(|(other, _)| *other != index)
+                    .map(|(_, (scale, _))| *scale)
+                    .collect();
+                let bytes = load.then_some(self.pointer_bytes);
+                let Some(ty) = self.facts.element(&fact.ty, *offset, &scales, bytes) else {
+                    return Evaluated::Unknown;
+                };
+                let (ty, step) = if *load {
+                    (ty, "an element it reaches")
+                } else {
+                    let Ok(size) = u32::try_from(self.pointer_bytes) else {
+                        return Evaluated::Unknown;
+                    };
+                    let ty = Ty::Pointer {
+                        to: Box::new(ty),
+                        size,
+                        reference: false,
+                    };
+                    (ty, "the address of an element it reaches")
+                };
+                if !self.facts.travels(&ty) {
+                    return Evaluated::Unknown;
+                }
+                Evaluated::Typed(Fact {
+                    ty,
+                    chain: fact.then(step.to_owned()).chain,
+                })
+            }
             Write::Result(call) => match self.result(*call) {
                 Some(fact) => Evaluated::Typed(fact),
                 None => Evaluated::Unknown,
@@ -1023,6 +1266,50 @@ impl Solver<'_, '_> {
             Write::Value => Evaluated::Unknown,
             Write::Modified => Evaluated::Modified,
         }
+    }
+
+    /// The one class all calls and stores take the variable as, where what
+    /// is written to it are pointers to base classes at its start, the text
+    /// reads past the end of those, and everything it reads is a member of
+    /// that size of the class: the source converts the pointer it loads
+    /// (`static_cast<Derived *>(table->entries[i].base)`).
+    fn derived<'f>(
+        &mut self,
+        name: &str,
+        var: &Evidence,
+        written: &[Fact],
+        taken: &'f [Fact],
+    ) -> Option<&'f Fact> {
+        let (derived, rest) = taken.split_first()?;
+        if written.is_empty()
+            || !rest
+                .iter()
+                .all(|other| self.facts.same(&other.ty, &derived.ty))
+            || !written.iter().all(|given| {
+                self.facts.same(&derived.ty, &given.ty) || self.facts.begins(&derived.ty, &given.ty)
+            })
+        {
+            return None;
+        }
+        let (low, high) = var.reach?;
+        let past = written.iter().all(|given| {
+            self.facts
+                .pointee_size(&given.ty)
+                .is_some_and(|size| u64::try_from(high).is_ok_and(|high| high > size))
+        });
+        let body = self.body;
+        let Some(Declared::Struct(of)) = body.decls.get(name)?.declared.as_ref() else {
+            return None;
+        };
+        let fields = body.structs.get(of)?;
+        (low >= 0
+            && past
+            && !fields.is_empty()
+            && fields.iter().all(|(offset, spelled)| {
+                fields::spelling_bytes(spelled)
+                    .is_some_and(|size| self.facts.member(&derived.ty, *offset, size).is_some())
+            }))
+        .then_some(derived)
     }
 
     /// One pass: each variable's type from the types `found` so far. With
@@ -1065,6 +1352,7 @@ impl Solver<'_, '_> {
                     offered.push(fact.clone());
                 }
             }
+            let written = offered.len();
             for sink in &var.sinks {
                 let fact = match sink {
                     Sink::Argument { call, index } => self.argument(*call, *index),
@@ -1098,6 +1386,28 @@ impl Solver<'_, '_> {
                     types.push(fact);
                 }
             }
+            let mut cast = false;
+            // What is written to it holds the type at its start, and that
+            // type holds what it is given to: a class where its base is
+            // asked for.
+            if types.len() > 1
+                && let Some(given) = offered[..written].iter().find(|given| {
+                    let holds = |outer: &Fact, inner: &Fact| {
+                        self.facts.same(&outer.ty, &inner.ty)
+                            || self.facts.begins(&outer.ty, &inner.ty)
+                    };
+                    offered[..written].iter().all(|other| holds(other, given))
+                        && offered[written..].iter().all(|other| holds(given, other))
+                })
+            {
+                types = vec![given];
+            } else if types.len() > 1
+                && let Some(derived) =
+                    self.derived(name, var, &offered[..written], &offered[written..])
+            {
+                types = vec![derived];
+                cast = true;
+            }
             match types.as_slice() {
                 [] => {}
                 [one] => {
@@ -1106,7 +1416,11 @@ impl Solver<'_, '_> {
                         .filter(|write| !matches!(write, Evaluated::Null))
                         .count();
                     let every = writes.iter().all(|write| match write {
-                        Evaluated::Typed(fact) => self.facts.same(&fact.ty, &one.ty),
+                        Evaluated::Typed(fact) => {
+                            self.facts.same(&fact.ty, &one.ty)
+                                || self.facts.begins(&fact.ty, &one.ty)
+                                || cast && self.facts.begins(&one.ty, &fact.ty)
+                        }
                         Evaluated::Null => true,
                         _ => false,
                     });
@@ -1303,8 +1617,22 @@ pub(crate) trait Stated {
     /// with `count` arguments passes it in that argument.
     fn param(&self, signature: &super::model::Signature, index: usize, count: usize) -> Option<Ty>;
     fn member(&mut self, pointer: &Ty, offset: i64, bytes: u64) -> Option<(Ty, String)>;
+    /// See [`Facts::element`].
+    fn element(
+        &mut self,
+        _pointer: &Ty,
+        _offset: i64,
+        _scales: &[i64],
+        _bytes: Option<u64>,
+    ) -> Option<Ty> {
+        None
+    }
     fn travels(&self, ty: &Ty) -> bool;
     fn same(&self, a: &Ty, b: &Ty) -> bool;
+    /// See [`Facts::begins`].
+    fn begins(&self, _outer: &Ty, _inner: &Ty) -> bool {
+        false
+    }
     fn pointee_size(&self, pointer: &Ty) -> Option<u64>;
     /// The type the set states for the global at `address`.
     fn global(&self, _address: u64) -> Option<Ty> {
@@ -1547,6 +1875,22 @@ impl Facts for Function<'_, '_> {
 
     fn member(&mut self, pointer: &Ty, offset: i64, bytes: u64) -> Option<(Ty, String)> {
         self.propagator.stated.member(pointer, offset, bytes)
+    }
+
+    fn element(
+        &mut self,
+        pointer: &Ty,
+        offset: i64,
+        scales: &[i64],
+        bytes: Option<u64>,
+    ) -> Option<Ty> {
+        self.propagator
+            .stated
+            .element(pointer, offset, scales, bytes)
+    }
+
+    fn begins(&self, outer: &Ty, inner: &Ty) -> bool {
+        self.propagator.stated.begins(outer, inner)
     }
 
     fn travels(&self, ty: &Ty) -> bool {
