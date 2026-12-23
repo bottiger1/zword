@@ -20,6 +20,11 @@
 //! Anything not followed (a jump to code outside the extent, an indirect
 //! jump, bytes that are no instruction, a limit) proves nothing.
 
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+};
+
 use iced_x86::{
     ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory,
     Mnemonic, OpAccess, OpKind, Register,
@@ -27,6 +32,8 @@ use iced_x86::{
 
 /// Most instructions followed from one that takes an address.
 const MAX_STEPS: usize = 256;
+/// Most instructions looked at behind a call for one that reads a register.
+const MAX_READ_STEPS: usize = 4096;
 /// Most instructions of a function looked at.
 const MAX_INSTRUCTIONS: usize = 1 << 15;
 
@@ -83,6 +90,8 @@ struct Use {
     reads: u16,
     /// Written on every path through it, all of the register.
     writes: u16,
+    /// Written at all: what it held before may be gone.
+    changes: u16,
 }
 
 /// The number of a vector register of 16 bytes.
@@ -102,10 +111,9 @@ fn is_conditional_move(instruction: &Instruction) -> bool {
 /// The code of one function.
 pub(super) struct Code {
     instructions: Vec<Instruction>,
-    uses: Vec<Use>,
-    /// Per instruction, the registers some path behind it may read before
-    /// it writes them.
-    live: Vec<u16>,
+    /// Read as they are asked for: most are not.
+    uses: Vec<Cell<Option<Use>>>,
+    factory: RefCell<InstructionInfoFactory>,
     /// The registers that hold a stack address at some place of the code.
     stack: u16,
     convention: &'static Convention,
@@ -122,34 +130,7 @@ impl Code {
             }
             instructions.push(decoder.decode());
         }
-        let mut factory = InstructionInfoFactory::new();
         let mut stack = RSP;
-        let mut uses = Vec::with_capacity(instructions.len());
-        for instruction in &instructions {
-            let mut one = Use::default();
-            for used in factory.info(instruction).used_registers() {
-                let register = used.register();
-                let bit = bit(register);
-                match used.access() {
-                    OpAccess::Read | OpAccess::CondRead => one.reads |= bit,
-                    OpAccess::ReadWrite | OpAccess::ReadCondWrite => one.reads |= bit,
-                    // Of a register of 32 bits the rest is zeroed.
-                    OpAccess::Write if register.size() >= 4 => one.writes |= bit,
-                    _ => {}
-                }
-            }
-            // `xor eax, eax` reads nothing.
-            if matches!(instruction.mnemonic(), Mnemonic::Xor | Mnemonic::Sub)
-                && instruction.op1_kind() == OpKind::Register
-                && instruction.op0_kind() == OpKind::Register
-                && instruction.op0_register() == instruction.op1_register()
-                && instruction.op0_register().size() >= 4
-            {
-                one.writes = bit(instruction.op0_register());
-                one.reads = 0;
-            }
-            uses.push(one);
-        }
         // A register that takes an address of the stack at one place counts
         // as one everywhere.
         loop {
@@ -174,15 +155,55 @@ impl Code {
                 break;
             }
         }
-        let mut code = Self {
-            live: vec![0; instructions.len()],
+        Some(Self {
+            uses: vec![Cell::new(None); instructions.len()],
+            factory: RefCell::new(InstructionInfoFactory::new()),
             instructions,
-            uses,
             stack,
             convention: if windows { &WINDOWS } else { &SYSTEM_V },
-        };
-        code.find_live();
-        Some(code)
+        })
+    }
+
+    fn uses(&self, at: usize) -> Use {
+        if let Some(known) = self.uses[at].get() {
+            return known;
+        }
+        let instruction = &self.instructions[at];
+        let mut one = Use::default();
+        for used in self.factory.borrow_mut().info(instruction).used_registers() {
+            let register = used.register();
+            let bit = bit(register);
+            match used.access() {
+                OpAccess::Read | OpAccess::CondRead => one.reads |= bit,
+                // Of a register of 32 bits the rest is zeroed.
+                OpAccess::Write if register.size() >= 4 => {
+                    one.writes |= bit;
+                    one.changes |= bit;
+                }
+                // Some of what it held may be in what it holds now.
+                OpAccess::Write
+                | OpAccess::CondWrite
+                | OpAccess::ReadWrite
+                | OpAccess::ReadCondWrite => {
+                    one.reads |= bit;
+                    one.changes |= bit;
+                }
+                OpAccess::None | OpAccess::NoMemAccess => {}
+            }
+        }
+        // `xor eax, eax` reads nothing.
+        if matches!(instruction.mnemonic(), Mnemonic::Xor | Mnemonic::Sub)
+            && instruction.op1_kind() == OpKind::Register
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op0_register() == instruction.op1_register()
+            && instruction.op0_register().size() >= 4
+        {
+            one.writes = bit(instruction.op0_register());
+            one.changes = one.writes;
+            one.reads = 0;
+        }
+        self.uses[at].set(Some(one));
+        one
     }
 
     fn at(&self, address: u64) -> Option<usize> {
@@ -220,49 +241,63 @@ impl Code {
         }
     }
 
-    fn find_live(&mut self) {
-        loop {
-            let mut changed = false;
-            for at in (0..self.instructions.len()).rev() {
-                // What a function returns, the source gives away: no more
-                // is asked of it.
-                let behind = match self.next(at) {
-                    Some(next) => next.into_iter().flatten().fold(0, |live, next| {
-                        live | self.uses[next].reads | self.live[next] & !self.uses[next].writes
-                    }),
-                    None => u16::MAX,
-                };
-                if self.live[at] | behind != self.live[at] {
-                    self.live[at] |= behind;
-                    changed = true;
+    /// Whether an instruction some path behind `from` leads to may read one of
+    /// `registers` before it is written. What a function returns, the source
+    /// gives away: no more is asked of it.
+    fn may_read_after(&self, from: usize, registers: u16) -> bool {
+        let mut open = vec![(from, registers)];
+        let mut seen: HashMap<usize, u16> = HashMap::new();
+        let mut steps = 0;
+        while let Some((at, held)) = open.pop() {
+            let Some(next) = self.next(at) else {
+                return true;
+            };
+            for next in next.into_iter().flatten() {
+                let known = seen.entry(next).or_default();
+                let more = held & !*known;
+                *known |= held;
+                if more == 0 {
+                    continue;
                 }
-            }
-            if !changed {
-                return;
+                steps += 1;
+                let used = self.uses(next);
+                if used.reads & more != 0 || steps > MAX_READ_STEPS {
+                    return true;
+                }
+                if more & !used.writes != 0 {
+                    open.push((next, more & !used.writes));
+                }
             }
         }
+        false
     }
 
-    /// The instructions that take `target`'s address, in order.
-    pub fn takes(&self, target: u64) -> impl Iterator<Item = usize> + '_ {
-        (0..self.instructions.len()).filter(move |at| {
-            let instruction = &self.instructions[*at];
-            match instruction.mnemonic() {
-                Mnemonic::Lea => {
-                    instruction.is_ip_rel_memory_operand()
-                        && instruction.ip_rel_memory_address() == target
+    /// The addresses `wanted` accepts that instructions take, each with its
+    /// instruction, by address and then in order.
+    pub fn takes(&self, wanted: impl Fn(u64) -> bool) -> Vec<(u64, usize)> {
+        let mut found = Vec::new();
+        for (at, instruction) in self.instructions.iter().enumerate() {
+            let target = match instruction.mnemonic() {
+                Mnemonic::Lea if instruction.is_ip_rel_memory_operand() => {
+                    instruction.ip_rel_memory_address()
                 }
-                Mnemonic::Mov => {
-                    instruction.op_count() == 2
+                Mnemonic::Mov
+                    if instruction.op_count() == 2
                         && matches!(
                             instruction.op1_kind(),
                             OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64
-                        )
-                        && instruction.immediate(1) == target
+                        ) =>
+                {
+                    instruction.immediate(1)
                 }
-                _ => false,
+                _ => continue,
+            };
+            if wanted(target) {
+                found.push((target, at));
             }
-        })
+        }
+        found.sort_unstable();
+        found
     }
 
     /// Whether the eight bytes an instruction stores go to memory that is no
@@ -312,10 +347,11 @@ impl Code {
             match instruction.flow_control() {
                 FlowControl::Call | FlowControl::IndirectCall => {
                     // An indirect call reads its operand.
-                    if self.uses[at].reads & !RSP & held.general != 0
-                        || held.general & (self.live[at] | self.convention.kept) != 0
-                        || held.general & self.convention.arguments == 0
+                    if self.uses(at).reads & !RSP & held.general != 0
+                        || held.general & self.convention.kept != 0
                         || held.low | held.high != 0
+                        || held.general & self.convention.arguments == 0
+                        || self.may_read_after(at, held.general)
                     {
                         unread = false;
                     } else {
@@ -352,9 +388,9 @@ impl Code {
     /// What holds the value behind an instruction that is no call.
     fn step(&self, at: usize, held: Held) -> Step {
         let instruction = &self.instructions[at];
-        let used = &self.uses[at];
+        let used = self.uses(at);
         let mut after = Held {
-            general: held.general & !used.writes,
+            general: held.general & !used.changes,
             ..held
         };
         let mnemonic = instruction.mnemonic();
@@ -467,6 +503,10 @@ mod tests {
         ("half_of_it_is_stored", false, false, "488d05f97f00008907c3"),
         // lea rax,[rip+T]; add rax,8; mov [rdi],rax; ret
         ("another_value_is_stored", false, false, "488d05f97f00004883c008488907c3"),
+        // lea rax,[rip+T]; mov al,1; mov [rdi],rax; ret
+        ("a_byte_of_it_is_overwritten", false, false, "488d05f97f0000b001488907c3"),
+        // lea rdx,[rip+T]; mov dl,1; call _s+0x4000; ret
+        ("another_value_is_passed", false, false, "488d15f97f0000b201e8f23f0000c3"),
         // lea rax,[rip+T]; mov [rsp+8],rax; ret
         ("a_stack_slot", false, false, "488d05f97f00004889442408c3"),
         // mov r11,rsp; lea rax,[rip+T]; mov [r11-8],rax; ret
@@ -502,9 +542,9 @@ mod tests {
                 .map(|at| u8::from_str_radix(&bytes[2 * at..][..2], 16).unwrap())
                 .collect();
             let code = Code::new(START, &bytes, *windows).unwrap();
-            let takes: Vec<usize> = code.takes(TABLE).collect();
+            let takes = code.takes(|target| target == TABLE);
             assert_eq!(takes.len(), 1, "{name}");
-            assert_eq!(code.is_of_the_source(takes[0]), *expected, "{name}");
+            assert_eq!(code.is_of_the_source(takes[0].1), *expected, "{name}");
         }
     }
 }

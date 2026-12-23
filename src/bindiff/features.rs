@@ -1007,13 +1007,24 @@ fn may_hold_address(
     if let Some(overlaps) = layout.relocation_overlaps(address, end) {
         return overlaps;
     }
+    // Every slot that overlaps the data, read at once where all are mapped.
+    let (first, last) = (address.saturating_sub(7), end.saturating_add(7));
+    let all = mapped_bytes(image, first, last);
+    let all = (all.len() as u64 == last - first).then_some(all);
     [4u64, 8].into_iter().any(|width| {
         let mut slot = address.saturating_sub(width - 1);
         while slot < end {
-            let bytes = mapped_bytes(image, slot, slot.saturating_add(width));
+            let read;
+            let bytes = if let Some(all) = &all {
+                let at = (slot - first) as usize;
+                &all[at..all.len().min(at + width as usize)]
+            } else {
+                read = mapped_bytes(image, slot, slot.saturating_add(width));
+                &read
+            };
             if bytes.len() as u64 == width {
                 let mut word = [0u8; 8];
-                word[..width as usize].copy_from_slice(&bytes);
+                word[..width as usize].copy_from_slice(bytes);
                 if layout.address_in_field(u64::from_le_bytes(word), Some(slot)) {
                     return true;
                 }
@@ -5027,17 +5038,36 @@ fn place_rows(
                 continue;
             };
             let mut of_the_source = Vec::new();
+            // By target, and those of one in the order of the code.
             wanted.sort_by_key(|at| rows[*at].target);
+            let is_wanted = |target: u64| {
+                wanted
+                    .binary_search_by_key(&target, |at| rows[*at].target)
+                    .is_ok()
+            };
+            let takes = code.takes(is_wanted);
+            // The other references of the function to these.
+            let mut others: Vec<u64> = rows
+                .iter()
+                .filter(|reference| {
+                    reference.kind != RefKind::Data
+                        || reference.access() != (0, 0)
+                        || reference.indexed
+                        || reference.through
+                })
+                .map(|reference| reference.target)
+                .filter(|target| is_wanted(*target))
+                .collect();
+            others.sort_unstable();
             for same in wanted.chunk_by(|left, right| rows[*left].target == rows[*right].target) {
                 let target = rows[same[0]].target;
-                let takes: Vec<usize> = code.takes(target).collect();
-                // The references of the function to it are these, in order.
-                let all = rows.iter().filter(|reference| reference.target == target);
-                if takes.len() == same.len() && all.count() == same.len() {
+                let first = takes.partition_point(|take| take.0 < target);
+                let takes = takes[first..].iter().take_while(|take| take.0 == target);
+                if takes.clone().count() == same.len() && others.binary_search(&target).is_err() {
                     let proven = same.iter().zip(takes);
                     of_the_source.extend(
                         proven
-                            .filter(|(_, take)| code.is_of_the_source(*take))
+                            .filter(|(_, take)| code.is_of_the_source(take.1))
                             .map(|(at, _)| *at),
                     );
                 }
