@@ -299,6 +299,8 @@ pub struct CallerIndex {
     /// The code clears call-used registers before its returns
     /// ([`clears_call_used`](Self::clears_call_used)).
     clears_call_used: bool,
+    /// The image base of a PE image, which its jump tables are relative to.
+    image_base: Option<u64>,
 }
 
 /// Returns an image's code must end with a clear of a register that never
@@ -710,6 +712,9 @@ fn elf_header_words(start: u64, bytes: &[u8]) -> Vec<u64> {
         .map(|offset| start.wrapping_add(offset))
         .collect()
 }
+
+/// Entries a jump table is followed to.
+const MAX_SWITCH_CASES: u64 = 1024;
 
 /// Entries one table of the C runtime may have.
 const MAX_TABLE_ENTRIES: u64 = 1 << 20;
@@ -1333,6 +1338,7 @@ impl CallerIndex {
             jumps,
             taken,
             clears_call_used: hardened >= HARDENED_RETURNS,
+            image_base: pe.map(|pe| pe.image_base),
             ..Self::default()
         }
     }
@@ -1764,9 +1770,11 @@ impl CallerIndex {
     /// instruction after the call reads a lane that came from one of them
     /// ([`vector_step`]). Paths are followed until the
     /// register is overwritten, a call clobbers it, or the path leaves; a
-    /// return hands the value on and says nothing; an instruction the walk
-    /// cannot decode, or more than [`MAX_STEPS`] instructions, counts as a
-    /// read of the vector.
+    /// return hands the value on and says nothing, and so does a jump out of
+    /// the function ([`tail_jump`]); a jump through a bounded table goes to
+    /// each of its entries ([`Self::table_targets`]). Any other indirect
+    /// jump, an instruction the walk cannot decode, or more than
+    /// [`MAX_STEPS`] instructions, counts as a read of the vector.
     pub fn xmm0_vector_read(&self, entry: u64, lane_bits: u16) -> bool {
         let mut factory = InstructionInfoFactory::new();
         targeted(&self.calls, entry)
@@ -1783,9 +1791,9 @@ impl CallerIndex {
     ) -> bool {
         let mut seen: HashSet<(u64, UpperLanes)> = HashSet::new();
         let upper = if lane_bits == 32 { 0b1110 } else { 0b1100 };
-        let mut work: Vec<(u64, UpperLanes)> = vec![(next, upper)];
+        let mut work: Vec<(u64, UpperLanes, Recent)> = vec![(next, upper, Recent::default())];
         let mut steps = 0usize;
-        while let Some((mut address, mut tracked)) = work.pop() {
+        while let Some((mut address, mut tracked, mut recent)) = work.pop() {
             while tracked != 0 && seen.insert((address, tracked)) {
                 steps += 1;
                 if steps > MAX_STEPS {
@@ -1804,13 +1812,14 @@ impl CallerIndex {
                     Some(after) => tracked = after,
                     None => return true,
                 }
+                recent.push(instruction);
                 match instruction.flow_control() {
                     FlowControl::Next => address = instruction.next_ip(),
                     FlowControl::ConditionalBranch => {
                         let Some(target) = near_target(&instruction) else {
                             return true;
                         };
-                        work.push((target, tracked));
+                        work.push((target, tracked, Recent::default()));
                         address = instruction.next_ip();
                     }
                     FlowControl::UnconditionalBranch => match near_target(&instruction) {
@@ -1827,11 +1836,127 @@ impl CallerIndex {
                     FlowControl::Return | FlowControl::Exception | FlowControl::Interrupt => {
                         break;
                     }
+                    FlowControl::IndirectBranch if tail_jump(window) => break,
+                    FlowControl::IndirectBranch => {
+                        let Some(targets) = self.table_targets(&recent, factory) else {
+                            return true;
+                        };
+                        work.extend(
+                            targets
+                                .into_iter()
+                                .map(|target| (target, tracked, Recent::default())),
+                        );
+                        break;
+                    }
                     _ => return true,
                 }
             }
         }
         false
+    }
+
+    /// The addresses the last instruction of `recent` may jump to, where it
+    /// is the end of a `switch` as MSVC compiles one:
+    ///
+    /// ```text
+    /// cmp eax, 8 ; ja other ; cdqe
+    /// mov ecx, [rsi + rax*4 + table] ; add rcx, rsi ; jmp rcx
+    /// ```
+    ///
+    /// with the image base in RSI. The compare bounds the table; `None`
+    /// where anything else could reach the jump, or an entry leads out of
+    /// the function.
+    fn table_targets(
+        &self,
+        recent: &Recent,
+        factory: &mut InstructionInfoFactory,
+    ) -> Option<Vec<u64>> {
+        let image_base = self.image_base?;
+        let mut path = recent.newest_first();
+        let jump = path.next()?;
+        let target = general_register(jump, 0)?;
+        let mut writes = |instruction: &Instruction, register: Register| {
+            factory
+                .info(instruction)
+                .used_registers()
+                .iter()
+                .any(|used| {
+                    used.register().full_register() == register
+                        && !matches!(
+                            used.access(),
+                            OpAccess::Read | OpAccess::CondRead | OpAccess::None
+                        )
+                })
+        };
+        // add rcx, rsi
+        let add = path.find(|instruction| writes(instruction, target))?;
+        let base = general_register(add, 1)?;
+        if add.code() != Code::Add_r64_rm64 && add.code() != Code::Add_rm64_r64 {
+            return None;
+        }
+        // mov ecx, [rsi + rax*4 + table]
+        let load =
+            path.find(|instruction| writes(instruction, target) || writes(instruction, base))?;
+        if load.code() != Code::Mov_r32_rm32
+            || load.op1_kind() != OpKind::Memory
+            || load.op0_register().full_register() != target
+            || load.memory_base() != base
+            || load.memory_index_scale() != 4
+            || base == target
+        {
+            return None;
+        }
+        let index = load.memory_index();
+        // cmp eax, 8 ; ja other: the path went on past the branch.
+        let mut above = None;
+        let mut after = load.ip();
+        let compare = loop {
+            let instruction = path.next()?;
+            if instruction.next_ip() != after {
+                return None;
+            }
+            after = instruction.ip();
+            match instruction.mnemonic() {
+                Mnemonic::Cmp if above.is_some() => break instruction,
+                Mnemonic::Ja if above.is_none() => above = Some(()),
+                Mnemonic::Cdqe if index == Register::RAX => {}
+                Mnemonic::Movsxd
+                    if general_register(instruction, 0) == Some(index)
+                        && general_register(instruction, 1) == Some(index) => {}
+                _ if above.is_some() || writes(instruction, index) => return None,
+                _ => {}
+            }
+        };
+        if general_register(compare, 0) != Some(index)
+            || !matches!(
+                compare.op1_kind(),
+                OpKind::Immediate8 | OpKind::Immediate32 | OpKind::Immediate8to32
+            )
+            || compare.op0_register().size() != 4
+        {
+            return None;
+        }
+        let last = compare.immediate(1);
+        if last >= MAX_SWITCH_CASES {
+            return None;
+        }
+        let table = image_base.wrapping_add(load.memory_displacement64());
+        let bytes = self
+            .code_at(table)?
+            .get(..4 * (usize::try_from(last).ok()? + 1))?;
+        let owner = self.owner(jump.ip());
+        let mut targets = Vec::new();
+        for &entry in bytes.as_chunks::<4>().0 {
+            let entry = u32::from_le_bytes(entry);
+            let to = image_base.wrapping_add(u64::from(entry));
+            if self.code_at(to).is_none() || self.owner(to) != owner {
+                return None;
+            }
+            if !targets.contains(&to) {
+                targets.push(to);
+            }
+        }
+        Some(targets)
     }
 
     /// The bytes from `address` to the end of its executable segment.
@@ -2138,6 +2263,44 @@ fn read_bits(factory: &mut InstructionInfoFactory, instruction: &Instruction, li
 fn xmm_number(register: Register) -> Option<u32> {
     let full = register.full_register();
     (full >= Register::ZMM0 && full <= Register::ZMM15).then(|| full as u32 - Register::ZMM0 as u32)
+}
+
+/// The last instructions of a path that no branch joined, the newest of
+/// them last.
+#[derive(Clone, Copy, Default)]
+struct Recent {
+    instructions: [Instruction; 10],
+    count: usize,
+}
+
+impl Recent {
+    fn push(&mut self, instruction: Instruction) {
+        self.instructions[self.count % self.instructions.len()] = instruction;
+        self.count += 1;
+    }
+
+    fn newest_first(&self) -> impl Iterator<Item = &Instruction> {
+        let held = self.count.min(self.instructions.len());
+        (1..=held).map(|back| &self.instructions[(self.count - back) % self.instructions.len()])
+    }
+}
+
+/// The 64-bit register an operand of `instruction` is, or is a part of.
+fn general_register(instruction: &Instruction, operand: u32) -> Option<Register> {
+    (instruction.op_count() > operand && instruction.op_kind(operand) == OpKind::Register)
+        .then(|| instruction.op_register(operand))
+        .filter(|register| register.is_gpr32() || register.is_gpr64())
+        .map(Register::full_register)
+}
+
+/// Whether the indirect jump of these `bytes` is a call in tail position:
+/// MSVC gives such a jump a REX.W prefix it has no other use for (the
+/// unwinder tells by it that the frame is gone), and the jump of a `switch`
+/// none. No other form says so: g++ compiles a computed `goto` to
+/// `jmp [rbx + 8]` where the label is a member, and to `jmp [rip + st]`
+/// where it is in a variable.
+fn tail_jump(bytes: &[u8]) -> bool {
+    matches!(bytes, [0x48..=0x4f, 0xff, ..])
 }
 
 /// Which 32-bit lanes of XMM0 to XMM15 come from the upper lanes of a

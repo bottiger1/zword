@@ -967,6 +967,88 @@ fn the_return_types_layer_is_bit_36_over_array_types() {
     );
 }
 
+/// A path that leaves by a jump MSVC marks as a call in tail position reads
+/// no more of the vector than a call; the cases of a bounded `switch` are
+/// each followed; any other indirect jump may read it.
+#[test]
+fn a_vector_is_followed_through_a_switch_and_not_past_a_tail_jump() {
+    let base = 0x1_4000_0000_u64;
+    let layout = PeLayout {
+        image_base: base,
+        exception_directory: None,
+        base_relocations: None,
+        debug_directory: None,
+        load_config: None,
+    };
+    let read = |after: &[u8], extra: &[(u64, &[u8])], pe: Option<&PeLayout>| {
+        CallerIndex::scan(code(base + 0x1000, after, extra), &[], pe, base)
+            .xmm0_vector_read(base + 0x1000 + CALLEE, 32)
+    };
+    // rex.W jmp rax; rex.W jmp [rax + 0x18]; rex.W jmp [rip + slot]: what
+    // cl gives `p->f(p)`, a call through a table and one of an import.
+    assert!(!read(&[0x48, 0xff, 0xe0], &[], Some(&layout)));
+    assert!(!read(&[0x48, 0xff, 0x60, 0x18], &[], Some(&layout)));
+    assert!(!read(&[0x48, 0xff, 0x25, 0, 1, 0, 0], &[], Some(&layout)));
+    assert!(read(&[0xff, 0xe0], &[], Some(&layout)));
+    assert!(read(&[0xff, 0x24, 0xc8], &[], Some(&layout)));
+    // cmp eax, 1; ja over; cdqe; mov ecx, [rsi + rax*4 + 0x1080];
+    // add rcx, rsi; jmp rcx; over: ret, then the two cases.
+    let switch = |bound: u8, last: &[u8]| {
+        let mut bytes = vec![0x83, 0xf8, bound, 0x77, 0x0e, 0x48, 0x98];
+        bytes.extend([0x8b, 0x8c, 0x86, 0x80, 0x10, 0, 0]);
+        bytes.extend([0x48, 0x01, 0xf1, 0xff, 0xe1, 0xc3]);
+        // movss [rdx], xmm0; ret
+        bytes.extend([0xf3, 0x0f, 0x11, 0x02, 0xc3]);
+        bytes.extend(last);
+        bytes.push(0xc3);
+        bytes
+    };
+    let first = 0x1000 + 5 + 20u32;
+    let table: Vec<u8> = [first, first + 5]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let extra: &[(u64, &[u8])] = &[(0x80, &table)];
+    // movss [rdx], xmm0 or movups [rdx], xmm0 in the last case.
+    let scalar = switch(1, &[0xf3, 0x0f, 0x11, 0x02]);
+    let vector = switch(1, &[0x0f, 0x11, 0x02]);
+    assert!(!read(&scalar, extra, Some(&layout)));
+    assert!(read(&vector, extra, Some(&layout)));
+    // Not relative to an image base, or a table shorter than the bound.
+    assert!(read(&scalar, extra, None));
+    let longer = switch(9, &[0xf3, 0x0f, 0x11, 0x02]);
+    assert!(read(&longer, extra, Some(&layout)));
+}
+
+/// g++ jumps through memory and through a register where the target is a
+/// label of the function too, and its case may store the whole vector:
+/// `goto *p->next`, `goto *state` of a static variable, a `switch`, and a
+/// `switch` in a function that never returns.
+#[test]
+fn a_computed_goto_or_a_switch_of_gcc_may_read_the_vector() {
+    let read = |after: &[u8]| {
+        CallerIndex::scan(code(0x1000, after, &[]), &[], None, 0)
+            .xmm0_vector_read(0x1000 + CALLEE, 32)
+    };
+    // jmp [rbx + 8]; movss [rbp], xmm0; ret; movups [rbp], xmm0; ret
+    assert!(read(&[
+        0xff, 0x63, 0x08, 0xf3, 0x0f, 0x11, 0x45, 0, 0xc3, 0x0f, 0x11, 0x45, 0, 0xc3,
+    ]));
+    // jmp [rip + state]
+    assert!(read(&[0xff, 0x25, 0, 1, 0, 0]));
+    // cmp ebx, 5; ja over; lea rdx, [rip + table]; movsxd rax, [rdx + rbx*4];
+    // add rax, rdx; notrack jmp rax; over: ret
+    let table = [
+        0x48, 0x8d, 0x15, 0, 1, 0, 0, 0x48, 0x63, 0x04, 0x9a, 0x48, 0x01, 0xd0, 0x3e, 0xff, 0xe0,
+    ];
+    let mut switch = vec![0x83, 0xfb, 5, 0x77, table.len() as u8];
+    switch.extend(table);
+    switch.push(0xc3);
+    assert!(read(&switch));
+    // The same without a bound: no other case is possible, no case returns.
+    assert!(read(&table));
+}
+
 /// The upper lanes of the vector in XMM0 are read where a lane that came
 /// from one of them reaches a store, a scalar operation or an instruction
 /// whose lanes are not followed; not where a scalar is masked, spread or
