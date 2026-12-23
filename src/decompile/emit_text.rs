@@ -9771,7 +9771,14 @@ fn emit_with(
             // The layout that counts on rides is another one, and may copy
             // more for them than they save.
             Printed::Text(text) if text.0.stats.rides != 0 => {
-                return Ok(match emit_laid_out(build(Riders::None)?, &render) {
+                if text.0.decompilation.lines.len() > MAX_COMPARED_LINES {
+                    return Ok(*text);
+                }
+                let tree = build(Riders::None)?;
+                if emit::surely_pays(function, calls, &text.0.tree, &tree) {
+                    return Ok(*text);
+                }
+                return Ok(match emit_laid_out(tree, &render) {
                     Ok(Printed::Text(plain)) if !pays(&text.0, &plain.0) => *plain,
                     _ => *text,
                 });
@@ -9824,6 +9831,10 @@ fn emit_laid_out(
 /// Layouts tried without the assignments the one before could not print in
 /// a test; then none prints there.
 const MAX_RIDE_ROUNDS: usize = 3;
+
+/// A text with more lines is not compared with the one without rides: laying
+/// out such a function again takes seconds.
+const MAX_COMPARED_LINES: usize = 1000;
 
 /// What printing one tree came to.
 enum Printed {
