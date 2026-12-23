@@ -102,6 +102,10 @@ pub struct Loader {
     /// Sorted.
     pe: Vec<u64>,
     macho: Option<Arc<macho_fixups::FixupTable>>,
+    /// A PE image without base relocations that the loader may still move
+    /// (`IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE`, and its relocations are not
+    /// stripped): it holds no address the loader would have to change.
+    pub movable: bool,
 }
 
 /// The value the loader leaves in one slot.
@@ -125,6 +129,7 @@ impl Loader {
             symbol: Vec::new(),
             pe: Vec::new(),
             macho: None,
+            movable: false,
         }
     }
 
@@ -944,7 +949,10 @@ fn pe_loader(
         (0, 0)
     };
     if characteristics & 1 != 0 || rva == 0 || size == 0 {
+        const DYNAMIC_BASE: u16 = 0x40;
         loader.model = "pe_fixed_address";
+        loader.movable =
+            characteristics & 1 == 0 && u16_at(&header, optional + 70) & DYNAMIC_BASE != 0;
         loader.filter = Filter::NotApplicable;
         return loader;
     }

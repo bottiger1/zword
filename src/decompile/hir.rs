@@ -978,6 +978,10 @@ impl Op {
     }
 }
 
+fn no_address(lanes: &u8) -> bool {
+    *lanes == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Value {
     pub op: Op,
@@ -991,6 +995,12 @@ pub struct Value {
     /// It is, or is computed from, an unknown value.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tainted: bool,
+    /// The 64-bit lanes of a constant, bit 0 the lowest, that are proven to
+    /// be addresses of the image (`address_constants`): the target of a
+    /// RIP-relative operand, a field a relocation patches, or one of these
+    /// plus a number. A narrower constant has lane 0 only.
+    #[serde(default, skip_serializing_if = "no_address")]
+    pub address: u8,
     /// The simplification rule that gave the value its present form. The
     /// value's origin then also lists the instructions of every value the
     /// rule consumed.
@@ -1235,6 +1245,10 @@ pub struct Function {
     /// stored.
     #[serde(skip)]
     pub zero_return_assumed: bool,
+    /// What a constant of the function that is not proven to be an address
+    /// (`Value::address`) may be. Not stored.
+    #[serde(skip)]
+    pub address_model: super::address_constants::AddressModel,
     /// A line before the text says what the registers this routine reads
     /// before writing hold (a part of another function, an ELF landing
     /// pad's routine), so the text names them without an `// assumes:`

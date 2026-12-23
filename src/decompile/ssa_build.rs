@@ -4064,6 +4064,7 @@ impl<'a> Builder<'a> {
                 result_pair: None,
                 pair_declined: None,
                 zero_return_assumed: false,
+                address_model: Default::default(),
                 entry_registers_declared: false,
                 direction_assumed: false,
                 entry_merges: Vec::new(),
@@ -4653,6 +4654,7 @@ impl<'a> Builder<'a> {
             basis,
             uses: 0,
             tainted: false,
+            address: 0,
             rule: None,
         });
         Ok(id)

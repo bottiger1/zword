@@ -1101,6 +1101,7 @@ impl Build<'_> {
             basis,
             uses: 0,
             tainted: false,
+            address: 0,
             rule: None,
         });
         id
@@ -1157,15 +1158,22 @@ impl Build<'_> {
             _ => None,
         };
         if let Some(address) = constant(self.function, addr) {
+            let proven = self.function.value(addr).address;
             let sum = Op::constant(u128::from(address.wrapping_add(offset)));
-            return self.push(sum, 64, Class::Int, origin, basis);
+            let sum = self.push(sum, 64, Class::Int, origin, basis);
+            self.function.values[sum as usize].address = proven;
+            return sum;
         }
-        let (base, step) = match self.function.value(addr).op {
+        let (base, step, proven) = match self.function.value(addr).op {
             Op::Bin(BinaryOp::Add, base, step) => match constant(self.function, step) {
-                Some(step) => (base, step.wrapping_add(offset)),
-                None => (addr, offset),
+                Some(number) => (
+                    base,
+                    number.wrapping_add(offset),
+                    self.function.value(step).address,
+                ),
+                None => (addr, offset, 0),
             },
-            _ => (addr, offset),
+            _ => (addr, offset, 0),
         };
         if step == 0 {
             return base;
@@ -1177,6 +1185,7 @@ impl Build<'_> {
             origin,
             basis,
         );
+        self.function.values[step as usize].address = proven;
         let sum = self.push(
             Op::Bin(BinaryOp::Add, base, step),
             64,

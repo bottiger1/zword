@@ -262,7 +262,8 @@ pub(crate) fn resolve(
     // (`Constants::place`), and left a constant for every other rule.
     let places = std::cell::RefCell::new(HashMap::new());
     let hook = |id: ValueId, address: u64, bits: u16, uses: Uses, reserved: &HashSet<String>| {
-        if uses.other || uses.offset || !computed(function, ir, id, address) {
+        let proven = function.value(id).address & 1 == 1 || computed(function, ir, id, address);
+        if uses.other || uses.offset || !proven {
             return None;
         }
         if uses.address {
@@ -296,7 +297,9 @@ pub(crate) fn resolve(
         )
     };
     let mut constants =
-        super::literals::resolve_hooked(function, callees, function_starts, Some(&hook));
+        super::literals::resolve_hooked(function, callees, function_starts, Some(&hook), &|id| {
+            passed_as_string(function, callees, table, callee_types, id)
+        });
     constants.set_places(places.take());
     constants
 }
@@ -436,6 +439,29 @@ fn shown(
     }
 }
 
+/// Whether every call the constant is passed to takes it as a `char *`.
+fn passed_as_string(
+    function: &Function,
+    callees: &dyn CalleeSource,
+    table: &CallTable,
+    callee_types: Option<&'static super::profile::SemanticProfile>,
+    id: ValueId,
+) -> bool {
+    let mut passed = false;
+    for call in &table.calls {
+        for (index, arg) in call.args.iter().enumerate() {
+            if arg.value != id {
+                continue;
+            }
+            if !char_pointer_parameter(function, callees, call, callee_types, index, arg.place) {
+                return false;
+            }
+            passed = true;
+        }
+    }
+    passed
+}
+
 /// The literal of a string of fewer than two characters at `address` that
 /// every call the constant is passed to takes as a `char *` its prototype
 /// (or its own text, the callee-types layer) declares.
@@ -447,19 +473,7 @@ fn short_string(
     id: ValueId,
     address: u64,
 ) -> Option<String> {
-    let mut passed = false;
-    for call in &table.calls {
-        for (index, arg) in call.args.iter().enumerate() {
-            if arg.value != id {
-                continue;
-            }
-            if !char_pointer_parameter(function, callees, call, callee_types, index, arg.place) {
-                return None;
-            }
-            passed = true;
-        }
-    }
-    if !passed {
+    if !passed_as_string(function, callees, table, callee_types, id) {
         return None;
     }
     let source = callees.constant_literals()?;

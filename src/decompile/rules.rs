@@ -22,6 +22,7 @@ use crate::ir::{
 };
 use crate::ssa::Variable;
 
+use super::address_constants::{self, Lanes};
 use super::conditions::{self, Form};
 use super::hir::{Class, CondCode, IntrinsicDef, Op, Pred, ValueId, ValueOp, VarId, X86Cc};
 use super::origin::RuleId;
@@ -597,10 +598,23 @@ fn phi_trivial(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
 
 // Binary operators.
 
+/// The lanes of `a op b` on constants that are addresses.
+fn folds_address(cx: &mut Cx<'_>, op: BinaryOp, a: ValueId, b: ValueId) -> u8 {
+    let bits = cx.bits(a);
+    let mut lanes = |id: ValueId| Lanes {
+        constant: cx.constant(id).unwrap_or_default(),
+        address: cx.address_lanes(id),
+    };
+    let (a, b) = (lanes(a), lanes(b));
+    address_constants::combined(op, a, b, bits)
+}
+
 fn fold_binary_constants(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     let (op, a, b) = cx.bin(v)?;
     let (left, right) = (cx.constant(a)?, cx.constant(b)?);
     let folded = const_binary(op, left, right, cx.bits(v))?;
+    let address = folds_address(cx, op, a, b);
+    cx.folds_address(address);
     cx.consume(a);
     cx.consume(b);
     Some(Action::Rewrite(Op::constant(folded)))
@@ -653,6 +667,11 @@ fn sub_constant(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     (op == BinaryOp::Subtract).then_some(())?;
     let right = cx.constant(b)?;
     let bits = cx.bits(v);
+    // The negated address would be a number no other address may be added to
+    // as if it were a step (`(x - &g) + &h`).
+    if cx.address_lanes(b) != 0 {
+        return None;
+    }
     cx.consume(b);
     let negated = cx.make_const(right.wrapping_neg() & low_mask(bits), bits)?;
     Some(Action::Rewrite(Op::Bin(BinaryOp::Add, a, negated)))
@@ -671,7 +690,8 @@ fn add_add_constant(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     cx.consume(a);
     cx.consume(inner_constant);
     cx.consume(outer_constant);
-    let sum = cx.make_const(inner.wrapping_add(outer) & low_mask(bits), bits)?;
+    let address = folds_address(cx, BinaryOp::Add, inner_constant, outer_constant);
+    let sum = cx.make_address(inner.wrapping_add(outer) & low_mask(bits), bits, address)?;
     Some(Action::Rewrite(Op::Bin(BinaryOp::Add, x, sum)))
 }
 
@@ -817,6 +837,8 @@ fn fold_ext(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     };
     let value = cx.constant(a)?;
     cx.consume(a);
+    let address = address_constants::extended(signed, cx.address_lanes(a), cx.bits(a));
+    cx.folds_address(address);
     Some(Action::Rewrite(Op::constant(const_ext(
         signed,
         value,
@@ -861,6 +883,8 @@ fn fold_extract(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     };
     let value = cx.constant(a)?;
     cx.consume(a);
+    let address = address_constants::extracted(lo, cx.address_lanes(a), cx.bits(v));
+    cx.folds_address(address);
     Some(Action::Rewrite(Op::constant(const_extract(
         value,
         lo,
@@ -962,6 +986,13 @@ fn fold_insert(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     }
     cx.consume(into);
     cx.consume(field);
+    let address = address_constants::inserted(
+        cx.address_lanes(into),
+        lo,
+        cx.address_lanes(field),
+        field_bits,
+    );
+    cx.folds_address(address);
     Some(Action::Rewrite(Op::constant(const_insert(
         base, lo, value, field_bits, bits,
     ))))
@@ -1084,7 +1115,9 @@ fn compare_sum_constant(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     }
     cx.consume(a);
     cx.consume(b);
-    let constant = cx.make_const(right.wrapping_sub(added) & low_mask(bits), bits)?;
+    let (_, _, step) = cx.bin(a)?;
+    let address = folds_address(cx, BinaryOp::Subtract, b, step);
+    let constant = cx.make_address(right.wrapping_sub(added) & low_mask(bits), bits, address)?;
     Some(Action::Rewrite(Op::Cmp {
         pred,
         a: x,
@@ -2444,7 +2477,8 @@ fn address_value(
         return None;
     }
     if let Some(absolute) = address.absolute {
-        return cx.make_const(u128::from(absolute), 64);
+        // The IR gives `absolute` to a RIP-relative operand.
+        return cx.make_address(u128::from(absolute), 64, 1);
     }
     let whole = |slice: &crate::ir::RegisterSlice| slice.low_bit == 0 && slice.bits == 64;
     let mut sum = None;

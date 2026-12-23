@@ -78,8 +78,8 @@ use super::tokens::TokenKind;
 pub(crate) enum Held {
     /// The entry stack pointer plus this.
     Frame(i64),
-    /// This 64-bit constant.
-    Const(u64),
+    /// This 64-bit constant, and `Value::address` of it.
+    Const(u64, u8),
     /// A parameter or variable of the text, plus this. `converted`: the
     /// text declares it a pointer, which the pad reads as the integer
     /// `(uint64_t)name`, since C scales what it adds to a pointer.
@@ -210,7 +210,7 @@ impl Text<'_> {
                     pointee: pointee(ty),
                 })
             }
-            Op::Const(constant) => Some(Held::Const(constant.get() as u64)),
+            Op::Const(constant) => Some(Held::Const(constant.get() as u64, value.address)),
             Op::Bin(op @ (BinaryOp::Add | BinaryOp::Subtract), a, b) if depth < 4 => {
                 let constant = |id: ValueId| match &self.function.values.get(id as usize)?.op {
                     Op::Const(constant) => Some(constant.get() as u64 as i64),
@@ -370,6 +370,7 @@ fn push(function: &mut Function, op: Op, positioned: bool) -> ValueId {
         basis: Basis::Assumed,
         uses: 0,
         tainted: false,
+        address: 0,
         rule: None,
     });
     if positioned && let Some(entry) = function.blocks.first_mut() {
@@ -461,11 +462,15 @@ pub(crate) fn apply(function: &mut Function, entry: &Entry) -> bool {
                 };
                 plus(function, sp_value, *offset)
             }
-            Held::Const(constant) => push(
-                function,
-                Op::Const(Const128::new(u128::from(*constant))),
-                false,
-            ),
+            Held::Const(constant, address) => {
+                let id = push(
+                    function,
+                    Op::Const(Const128::new(u128::from(*constant))),
+                    false,
+                );
+                function.values[id as usize].address = *address;
+                id
+            }
             Held::Written => continue,
             Held::Named {
                 name,
@@ -700,7 +705,7 @@ fn left(function: &Function, id: ValueId, placed: bool, depth: usize) -> Option<
                     Variable::Register { root } if root == "rsp");
             placed_sp.then_some(Held::Frame(0))
         }
-        Op::Const(constant) => Some(Held::Const(constant.get() as u64)),
+        Op::Const(constant) => Some(Held::Const(constant.get() as u64, value.address)),
         Op::Bin(op @ (BinaryOp::Add | BinaryOp::Subtract), a, b) if depth < 4 => {
             let step = match &function.values.get(*b as usize)?.op {
                 Op::Const(constant) => constant.get() as u64 as i64,
@@ -713,7 +718,9 @@ fn left(function: &Function, id: ValueId, placed: bool, depth: usize) -> Option<
             };
             Some(match left(function, *a, placed, depth + 1)? {
                 Held::Frame(offset) => Held::Frame(offset.wrapping_add(step)),
-                Held::Const(constant) => Held::Const(constant.wrapping_add(step as u64)),
+                Held::Const(constant, address) => {
+                    Held::Const(constant.wrapping_add(step as u64), address)
+                }
                 Held::Named {
                     name,
                     offset,

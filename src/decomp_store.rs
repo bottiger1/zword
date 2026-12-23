@@ -4666,6 +4666,16 @@ mod callee_log {
             self.inner.address_name(address)
         }
 
+        /// Not recorded either: facts of the image alone, which decide
+        /// whether a constant's token is a name or a number.
+        fn address_model(&self) -> crate::decompile::address_constants::AddressModel {
+            self.inner.address_model()
+        }
+
+        fn address_field(&self, field: u64) -> bool {
+            self.inner.address_field(field)
+        }
+
         fn guard_dispatch_start(&self, address: u64) -> bool {
             let answer = self.inner.guard_dispatch_start(address);
             if answer {

@@ -321,6 +321,7 @@ pub fn run(function: &mut Function) -> bool {
                 basis: Basis::Derived,
                 uses: 0,
                 tainted: function.value(candidate.stored).tainted,
+                address: 0,
                 rule: None,
             });
             let body = &mut function.blocks[candidate.block as usize].body;

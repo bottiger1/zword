@@ -1631,6 +1631,9 @@ impl Printer<'_> {
                     _ => literal(*constant & mask(value.bits)),
                 };
                 self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
+                if let Some(note) = calls.constants.note(id) {
+                    line.text.push_str(note);
+                }
             }
             Op::LiveIn(var)
                 if let Some((_, name, converted, pointee)) =
@@ -3626,8 +3629,13 @@ impl Printer<'_> {
                 && self.tree.var(base).is_none()
                 && matches!(self.function.value(base).op, Op::Bin(..)))
         {
-            // `->` cites the address computation the field name replaces.
-            let computed = self.function.value(address);
+            // `->` cites the address computation the field name replaces, or
+            // the load where the pointer itself is the address.
+            let computed = if self.function.value(address).op.is_leaf() {
+                value
+            } else {
+                self.function.value(address)
+            };
             self.operand(line, base, PRIMARY);
             self.token(
                 line,
@@ -3651,7 +3659,11 @@ impl Printer<'_> {
             && let Some((base, index, field)) = self.decls.struct_field(address, bits)
             && self.struct_pointer(base) == Some(index as u16)
         {
-            let computed = self.function.value(address);
+            let computed = if self.function.value(address).op.is_leaf() {
+                value
+            } else {
+                self.function.value(address)
+            };
             // One of an array of lanes: `p[3]`; as its bits,
             // `*(uint32_t*)&p[3]`.
             if let Some(own) = self.declared_lane(lanes::LanePlace::Elements(index)) {
