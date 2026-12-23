@@ -1996,38 +1996,53 @@ fn named_floats(address: u64, convention: CallConvention, callees: &dyn CalleeSo
     listed_floats(callees.argument_uses(address, convention).listed)
 }
 
+/// What [`kept_for_later`] takes from the end of a call's list.
+#[derive(Default)]
+struct Kept {
+    /// The integer arguments (Microsoft x64: every position).
+    integers: Vec<RecoveredArg>,
+    /// The XMM registers of a System V call.
+    numbers: Vec<RecoveredArg>,
+    /// Every XMM register (bit N for XMM N) that holds a kept value.
+    floats: u8,
+}
+
 /// End `args`, inferred, before the registers that hold what this function
 /// keeps for itself over the call: the direct callee neither reads them nor
 /// writes them, and something after the call reads them there (`after`; GCC's
 /// `-fipa-ra`, MSVC within one unit). The first integer argument stays, and
-/// so does whatever stands before one the callee may take. Returns the XMM
-/// registers (bit N for XMM N) that hold such a value.
+/// so does whatever stands before one the callee may take.
+///
+/// The machine code is the same where the callee has a parameter it ignores,
+/// or returns as it came (`struct pair mk(long a, long b, long c) { return
+/// (struct pair){ a, c }; }` leaves `c` in RDX). So what is taken away is
+/// given back ([`Kept`]), and the text names it as only possible.
 fn kept_for_later(
     function: &Function,
     site: &CallSite,
     args: &mut Vec<RecoveredArg>,
     callees: &dyn CalleeSource,
     after: &dyn Fn() -> Option<super::register_flow::AfterCalls>,
-) -> u8 {
+) -> Kept {
     let Some(convention) = site.convention.filter(|convention| {
         matches!(
             convention,
             CallConvention::MicrosoftX64 | CallConvention::SysvAmd64
         )
     }) else {
-        return 0;
+        return Kept::default();
     };
     let Target::Direct { address } = site.target else {
-        return 0;
+        return Kept::default();
     };
     let numbered = args.iter().any(|arg| arg.float.is_some());
     if args.len() < 2 && !numbered {
-        return 0;
+        return Kept::default();
     }
     let left = callees.left_alone(address, convention);
     let keeps = kept_arguments(left, convention) & if numbered { !0 } else { 0xff };
     if keeps & !1 == 0 {
-        return 0;
+        return Kept::default();
     }
     let uses = callees.argument_uses(address, convention);
     let told = told_arguments(function, site, None, callees);
@@ -2040,7 +2055,7 @@ fn kept_for_later(
         & !maybe_handed_back(address, convention, callees);
     let free = keeps & (unread | untouched << 8);
     if free == 0 {
-        return 0;
+        return Kept::default();
     }
     let bit = |arg: &RecoveredArg| {
         let ArgPlace::Register(var) = arg.place else {
@@ -2061,10 +2076,10 @@ fn kept_for_later(
         .iter()
         .any(|arg| bit(arg).is_some_and(|bit| free & (1 << bit) != 0))
     {
-        return 0;
+        return Kept::default();
     }
     let needed = after().map_or(0, |after| after.needed) & free;
-    let end = |args: &mut Vec<RecoveredArg>, range: std::ops::Range<usize>| {
+    let end = |args: &mut Vec<RecoveredArg>, range: std::ops::Range<usize>| -> Vec<RecoveredArg> {
         let mut from = range.end;
         for index in range.clone().rev() {
             let Some(bit) = bit(&args[index]) else {
@@ -2084,7 +2099,12 @@ fn kept_for_later(
             }
             from = index;
         }
-        args.drain(from..range.end);
+        args.drain(from..range.end)
+            .map(|arg| RecoveredArg {
+                confidence: Confidence::Low,
+                ..arg
+            })
+            .collect()
     };
     let numbers = match convention {
         CallConvention::SysvAmd64 => args
@@ -2095,9 +2115,69 @@ fn kept_for_later(
         _ => 0,
     };
     let integers = args.len() - numbers;
-    end(args, integers..integers + numbers);
-    end(args, 0..integers);
-    (needed >> 8) as u8
+    Kept {
+        numbers: end(args, integers..integers + numbers),
+        integers: end(args, 0..integers),
+        floats: (needed >> 8) as u8,
+    }
+}
+
+/// The XMM registers after the arguments `args` that this function wrote and
+/// something after the call reads again, where the callee leaves them alone
+/// and the list ended before them ([`end_before_untouched`]): the callee may
+/// have parameters it ignores there (`int first(int *p, double x) { return
+/// *p; }`). They join the arguments that are only possible.
+fn waiting_numbers(
+    function: &Function,
+    site: &CallSite,
+    args: &[RecoveredArg],
+    kept: &mut Kept,
+    callees: &dyn CalleeSource,
+    after: &dyn Fn() -> Option<super::register_flow::AfterCalls>,
+) {
+    let untouched = untouched_floats(function, site, callees);
+    if untouched == 0 {
+        return;
+    }
+    let win64 = site.convention == Some(CallConvention::MicrosoftX64);
+    let registers: &[&str] = if win64 {
+        &super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS
+    } else {
+        &super::ssa_build::SYSV_FLOAT_ARGUMENTS
+    };
+    let first = if win64 {
+        args.len() + kept.integers.len()
+    } else {
+        args.iter().filter(|arg| arg.float.is_some()).count() + kept.numbers.len()
+    };
+    let list = if win64 {
+        &mut kept.integers
+    } else {
+        &mut kept.numbers
+    };
+    for (index, root) in registers.iter().enumerate().skip(first) {
+        let Some(var) = register(function, root).filter(|_| untouched & (1 << index) != 0) else {
+            break;
+        };
+        let held = site
+            .args
+            .iter()
+            .find(|arg| arg.loc == ArgLoc::Register(var))
+            .filter(|arg| float_held(function, arg) == Held::Set)
+            .and_then(|arg| float_lane(function, arg.value));
+        let Some((value, lane)) = held else {
+            break;
+        };
+        if after().is_none_or(|after| after.needed >> 8 & (1 << index) == 0) {
+            break;
+        }
+        list.push(RecoveredArg {
+            place: ArgPlace::Register(var),
+            value,
+            float: Some(lane),
+            confidence: Confidence::Low,
+        });
+    }
 }
 
 /// End the list `floats`, by XMM register, before the `untouched` ones that
@@ -2619,6 +2699,10 @@ pub struct RecoveredCall {
     /// evidence of a parameter of this function.
     #[serde(skip)]
     pub(crate) possible: [u8; 2],
+    /// How many of those hold what this function keeps over the call
+    /// ([`kept_for_later`]): `unread` and `bases` count without them.
+    #[serde(skip)]
+    pub(crate) kept: [u8; 2],
     /// How many of the integer register arguments, the last ones, are only
     /// registers this function received and hands on to a variadic callee
     /// that saves them (`/*?*/`), where nothing says how many parameters
@@ -2693,6 +2777,11 @@ pub struct RecoveredCall {
 }
 
 impl RecoveredCall {
+    /// How many arguments hold what this function keeps over the call.
+    pub(crate) fn kept(&self) -> usize {
+        self.kept.iter().map(|&count| usize::from(count)).sum()
+    }
+
     pub(super) fn displayed_arguments(&self) -> &[RecoveredArg] {
         if self.hide_arguments {
             if self.show_objc_receiver {
@@ -7225,7 +7314,7 @@ fn describe(
             function, site, frame, prototype, callees, further, calls_at, tail,
         )
     };
-    let mut float_kept = 0;
+    let mut kept = Kept::default();
     if explicit_call_arguments
         && arity == Source::Heuristic
         && prototype.is_none()
@@ -7240,7 +7329,8 @@ fn describe(
         && contract_arg.is_none()
         && objc_arc.is_none()
     {
-        float_kept = kept_for_later(function, site, &mut args, callees, after);
+        kept = kept_for_later(function, site, &mut args, callees, after);
+        waiting_numbers(function, site, &args, &mut kept, callees, after);
     }
     // Keep the candidate ABI inputs for use analysis and the recovered
     // caller signature. The selector stub does not establish the argument
@@ -7436,11 +7526,25 @@ fn describe(
         // function computed in any register.
         && !tail
         && takes_nothing(function, site, callees);
-    let possible = if explicit_call_arguments && arity != Source::Prototype && !hide_arguments {
+    let mut possible = if explicit_call_arguments && arity != Source::Prototype && !hide_arguments {
         only_possible(function, site, &args, callees)
     } else {
         [0, 0]
     };
+    let numbers = match site.convention {
+        Some(CallConvention::SysvAmd64) => args
+            .iter()
+            .rev()
+            .take_while(|arg| arg.float.is_some())
+            .count(),
+        _ => 0,
+    };
+    let waiting = [kept.integers.len() as u8, kept.numbers.len() as u8];
+    possible[0] += waiting[0];
+    possible[1] += waiting[1];
+    let integers = args.len() - numbers;
+    args.splice(integers..integers, kept.integers);
+    args.extend(kept.numbers);
     let (arg_strings, arg_symbols) = constant_arguments(&args, function, callees, &selector);
     let float_withheld = ambiguous_floats(
         function,
@@ -7450,7 +7554,7 @@ fn describe(
     );
     RecoveredCall {
         float_withheld,
-        float_untouched: untouched_floats(function, site, callees) as u8 | float_kept,
+        float_untouched: untouched_floats(function, site, callees) as u8 | kept.floats,
         float_past: told_arguments(function, site, prototype, callees)
             .floats_most
             .and_then(|most| 0xff_u8.checked_shl(most.into()))
@@ -7484,6 +7588,7 @@ fn describe(
         bases,
         low_stack,
         possible,
+        kept: waiting,
         takes_nothing,
         handed_on,
         show_objc_receiver,

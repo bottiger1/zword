@@ -69,14 +69,14 @@ impl Drop for Fixture {
 /// (`hands_on(a, x)` calls `above(a + 1, 8.0, x)`), is its parameter: the
 /// call of it passes the caller's own number, and where the text cannot
 /// say what the register holds the function is not complete. What MSVC keeps
-/// in R9 over the call, to add it afterwards, is no argument.
+/// in R9 over the call, to add it afterwards, is only a possible argument.
 #[test]
 fn a_number_a_callee_hands_on_is_an_argument() {
     for (file, argument) in [
         // RSI holds what the caller left; the callee does not read it.
         ("passed_gcc.so", "hands_on(rdi, /*xmm0*/ xmm0)"),
-        ("passed.dll", "/*xmm1*/ xmm1) "),
-        ("passed_o1.dll", "/*xmm1*/ xmm1) "),
+        ("passed.dll", "/*xmm1*/ xmm1 /* r8, r9=rcx? */) "),
+        ("passed_o1.dll", "/*xmm1*/ xmm1 /* r8, r9=rcx? */) "),
     ] {
         let fixture = Fixture::of("passed_arguments", file);
         fixture.check("read_and_passed", &[argument], &[argument]);

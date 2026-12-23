@@ -9,6 +9,41 @@ use crate::decompile::guesses;
 /// hands on past its prototype's parameters: ` /*~ also rdx, r8 */`.
 pub(crate) const BEYOND: &str = "/*~ also ";
 
+/// An argument of a call that its text names as only possible
+/// ([`Context::possible_arguments`]).
+pub(super) struct PossibleArgument {
+    /// Where the list then has its value, if that is an integer.
+    pub(super) integer: Option<(usize, usize)>,
+    pub(super) edits: Vec<LineEdit>,
+}
+
+/// The entries of the note `/* rsi=v1, rcx? */` that ends the arguments of
+/// the call whose callee's name ends at `after`, as spans of `text`.
+pub(super) fn note_entries(text: &str, after: usize) -> Vec<(usize, usize)> {
+    let Some((spans, close)) = argument_list(text, after) else {
+        return Vec::new();
+    };
+    let from = spans.last().map_or(after + 1, |span| span.1);
+    let note = &text[from..close];
+    let Some(entries) = note
+        .trim()
+        .strip_prefix("/* ")
+        .and_then(|note| note.strip_suffix("? */"))
+        .filter(|entries| !entries.contains("/*") && !entries.contains("*/"))
+    else {
+        return Vec::new();
+    };
+    let mut at = from + (note.len() - note.trim_start().len()) + "/* ".len();
+    entries
+        .split(", ")
+        .map(|entry| {
+            let span = (at, at + entry.len());
+            at = span.1 + ", ".len();
+            span
+        })
+        .collect()
+}
+
 /// How a call's argument stands for the one byte a parameter reads.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct LowByte {
@@ -890,6 +925,212 @@ impl Context<'_> {
             text.remove(line, edits, from, to);
         }
         edits.sort_by_key(|edit| (edit.start, edit.end));
+    }
+
+    /// The arguments the note at the end of a call's list names as only
+    /// possible (`f(a /* rsi=v1, rcx? */)`) that are in the registers of the
+    /// prototype's parameters after those the list has: the prototype says
+    /// that the callee takes them, and what the register holds at the call is
+    /// what it is given. `spans` are the arguments of the list that `close`
+    /// ends, the last `numbers` of a System V one in XMM registers. They end
+    /// before a register the note leaves out, or one it gives as this
+    /// function received it that its header does not declare.
+    pub(super) fn possible_arguments(
+        &self,
+        text: &str,
+        after: usize,
+        (spans, close): (&[(usize, usize)], usize),
+        numbers: usize,
+        signature: &Signature,
+    ) -> Vec<PossibleArgument> {
+        let mut out = Vec::new();
+        let from = spans.last().map_or(after + 1, |span| span.1);
+        let entries = note_entries(text, after);
+        // An unknown argument in the list: the places are not known.
+        if spans.iter().any(|&(from, to)| more(&text[from..to])) {
+            return out;
+        }
+        let places = self.parameter_registers(signature);
+        let win64 = self.abi.name == "win64";
+        let is_number = |register: &str| register.starts_with("xmm");
+        // The registers of the parameters after those of the list, in the
+        // order the text lists them: a System V call has its integers first.
+        let open: Vec<(&str, usize)> = if win64 {
+            places
+                .into_iter()
+                .filter(|&(_, index)| index >= spans.len())
+                .collect()
+        } else {
+            let after = |number: bool, listed: usize| {
+                places
+                    .iter()
+                    .copied()
+                    .filter(move |(register, _)| {
+                        is_number(register) == number && !register.starts_with("stack_")
+                    })
+                    .skip(listed)
+            };
+            after(false, spans.len() - numbers)
+                .chain(after(true, numbers))
+                .collect()
+        };
+        // What each entry passes: its place in `entries`, whether an XMM
+        // register does, where its value is and how the list shows it.
+        let mut passed: Vec<(usize, bool, (usize, usize), String)> = Vec::new();
+        let mut stopped = [false; 2];
+        for (position, &(at, end)) in entries.iter().enumerate() {
+            let entry = &text[at..end];
+            let (register, value) = entry
+                .split_once('=')
+                .map_or((entry, None), |(register, value)| (register, Some(value)));
+            let number = is_number(register);
+            let class = usize::from(number && !win64);
+            let next = open
+                .iter()
+                .filter(|(place, _)| win64 || is_number(place) == number)
+                .nth(
+                    passed
+                        .iter()
+                        .filter(|argument| win64 || argument.1 == number)
+                        .count(),
+                );
+            let ty = match next {
+                Some(&(place, index)) if place == register && !stopped[class] => {
+                    Some(&signature.params[index].1)
+                }
+                _ => None,
+            };
+            let size = ty.and_then(|ty| self.size_of(ty));
+            // A pointer this function received, for an integer.
+            let pointer = |ty: &Ty| matches!(self.strip(ty), Ty::Pointer { .. });
+            let integer = value.is_none()
+                && ty.is_some_and(|ty| !pointer(ty))
+                && self.vars.get(register).is_some_and(|var| pointer(&var.ty));
+            let shown = match value {
+                Some(value) => Some(self.display(value)),
+                None => self.declares(register).then(|| self.display(register)),
+            };
+            if let (Some(size), Some(shown)) = (size, shown) {
+                // The bits of a register the text has no number for.
+                let label = if number && !self.holds_number(value.unwrap_or(register), size) {
+                    format!("/*{register}*/ ")
+                } else if integer {
+                    "(uint64_t)".to_owned()
+                } else {
+                    String::new()
+                };
+                let start = value.map_or(at, |value| end - value.len());
+                let text = match value {
+                    Some(_) => (label, shown),
+                    None => (label + &shown, String::new()),
+                };
+                passed.push((position, number, (start, end), text.0 + &text.1));
+            } else {
+                // Only what follows in the other registers may still pass.
+                stopped[class] = true;
+            }
+        }
+        let edit = |from: usize, to: usize, new: String| LineEdit {
+            start: from,
+            end: to,
+            was: text[from..to].to_owned(),
+            text: new,
+            kind: "argument",
+        };
+        let first = passed.iter().enumerate().all(|(at, entry)| at == entry.0);
+        if first && (win64 || numbers == 0 || passed.iter().all(|entry| entry.1)) {
+            // The note's first entries become arguments where they stand, and
+            // the rest stays a note.
+            let mut start = from;
+            for (position, number, (value, end), shown) in &passed {
+                let (at, _) = entries[*position];
+                let comma = if start == after + 1 { "" } else { ", " };
+                let kept = *value > at;
+                let own = &text[*value..*end];
+                let (to, new) = if kept {
+                    // The value stays with what else changes in it.
+                    let label = shown.strip_suffix(&self.display(own)).unwrap_or("");
+                    (*value, format!("{comma}{label}"))
+                } else {
+                    (*end, format!("{comma}{shown}"))
+                };
+                out.push(PossibleArgument {
+                    integer: (!number && kept).then_some((*value, *end)),
+                    edits: vec![edit(start, to, new)],
+                });
+                start = *end;
+            }
+            let rest = passed.len() < entries.len();
+            if let Some(last) = out.last_mut() {
+                last.edits.push(if rest {
+                    edit(start, start + ", ".len(), " /* ".to_owned())
+                } else {
+                    edit(start, close, String::new())
+                });
+            }
+            return out;
+        }
+        // Otherwise the note stays, and the list repeats what it passes: the
+        // integers in front of the numbers, which end it.
+        let integers = spans.len() - numbers;
+        let front = match integers.checked_sub(1) {
+            Some(last) => spans[last].1,
+            None => after + 1,
+        };
+        for number in [false, true] {
+            let place = if number { from } else { front };
+            let mut listed = !spans.is_empty() && (place != after + 1 || number);
+            for (_, _, _, shown) in passed.iter().filter(|entry| entry.1 == number) {
+                let new = match (listed, spans.is_empty()) {
+                    (true, _) => format!(", {shown}"),
+                    (false, true) => format!("{shown} "),
+                    (false, false) => format!("{shown}, "),
+                };
+                listed |= spans.is_empty();
+                out.push(PossibleArgument {
+                    integer: None,
+                    edits: vec![edit(place, place, new)],
+                });
+            }
+        }
+        out
+    }
+
+    /// Whether the header shown declares the parameter in `register`.
+    fn declares(&self, register: &str) -> bool {
+        if self.stored_params.is_empty() {
+            self.header_params.iter().any(|name| name == register)
+        } else {
+            self.typed_params.contains(&register)
+        }
+    }
+
+    /// Whether `value`, which the text gives an XMM register, is a number of
+    /// `size` bytes: not the register's bits.
+    fn holds_number(&self, value: &str, size: u64) -> bool {
+        let bits = if size == 4 {
+            "__float_from_bits("
+        } else {
+            "__double_from_bits("
+        };
+        value.starts_with(bits)
+            || operand::number(value) == Some(0)
+            || self
+                .decls
+                .get(value)
+                .is_some_and(|decl| decl.number == Some(size))
+            || value.starts_with("xmm")
+                && self.typed_params.contains(&value)
+                && self.vars.get(value).is_some_and(|var| {
+                    matches!(
+                        self.strip(&var.ty),
+                        Ty::Base {
+                            encoding: Encoding::Float,
+                            size: own,
+                            ..
+                        } if u64::from(own) == size
+                    )
+                })
     }
 
     /// The comment that names the registers of the arguments the call of

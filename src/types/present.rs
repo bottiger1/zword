@@ -333,6 +333,8 @@ struct Context<'a> {
     global_names: HashMap<String, u64>,
     /// How the function's text declares each variable.
     decls: HashMap<String, flow::Decl>,
+    /// The parameters the function's text declares, by register.
+    header_params: Vec<String>,
     /// The struct-types layer's structures of the function, by name.
     structs: fields::LocalStructs,
     /// What the set states of the function's variables (`vars` before
@@ -1209,6 +1211,7 @@ fn apply_under(
         named_widths: named_widths(lines.iter().map(|line| line.text.as_str()), pointer_size),
         global_names: HashMap::new(),
         decls: HashMap::new(),
+        header_params: Vec::new(),
         structs: fields::LocalStructs::new(),
         stated: HashMap::new(),
         typed_params: Vec::new(),
@@ -1312,6 +1315,7 @@ fn apply_under(
     let body = Arc::new(flow::Body::read(function, entry, pointer_size));
     context.decls = body.decls.clone();
     context.global_names = global_names(function.iter().chain(lines));
+    context.header_params = body.params.clone();
     context.structs = body.structs.clone();
     context.tables = body.tables();
     let whole = if function.is_empty() { lines } else { function };
@@ -4800,9 +4804,17 @@ impl Context<'_> {
         };
         let received = self.parameter_registers(signature);
         let win64 = self.abi.name == "win64";
-        for (position, (from, to)) in spans.into_iter().enumerate() {
+        // The registers a note says may pass more (`/* xmm1=xmm0? */`).
+        let listed = spans.len();
+        let noted = calls::note_entries(text, after);
+        for (position, (from, to)) in spans.into_iter().chain(noted).enumerate() {
             let argument = text[from..to].trim();
+            let note = argument.split_once('=').filter(|_| position >= listed);
             let (arrives, value) = match argument.strip_prefix("/*") {
+                None if position >= listed => match note {
+                    Some(entry) => entry,
+                    None => continue,
+                },
                 Some(rest) => match rest.split_once("*/ ") {
                     Some((note, value)) => (note, value),
                     None => continue,
@@ -4823,7 +4835,7 @@ impl Context<'_> {
             // Microsoft x64: an argument on the stack is the parameter of its
             // position, whichever register the text reads it from.
             let slot = format!("stack_{:x}", 8 + 8 * position);
-            let arrives = if win64 && position >= 4 && arrives == value {
+            let arrives = if win64 && position >= 4 && position < listed && arrives == value {
                 slot.as_str()
             } else {
                 arrives
@@ -4885,8 +4897,10 @@ impl Context<'_> {
     /// - arguments after the parameters of a prototype without `...` go
     ///   (into `removed`), where each is a value computed without a load,
     ///   a call or an assignment; otherwise the call stays as printed;
-    /// - fewer arguments than parameters: none is made up, a note says
-    ///   both counts;
+    /// - fewer arguments than parameters: those the text names as only
+    ///   possible (`/* rdx=v1? */`) in the registers of the parameters that
+    ///   follow are passed ([`Self::possible_arguments`]). No other is made
+    ///   up, a note says both counts;
     /// - an argument the caller wrote the low bits of (`/*low 32*/`) to a
     ///   parameter of no more bits: the note goes, the value is converted
     ///   to the parameter's type (a literal that fits needs no cast); to a
@@ -5047,16 +5061,24 @@ impl Context<'_> {
                 .iter()
                 .any(|form| argument.starts_with(form))
         };
+        let numbers = spans.iter().filter(|span| floats(span)).count();
+        let passed = self.possible_arguments(text, after, (&spans, close), numbers, signature);
+        let listed = spans.len();
+        let count = listed + passed.len();
+        // The integers among them take the conversions below.
+        if self.abi.name == "win64" || numbers == 0 {
+            spans.extend(passed.iter().map_while(|argument| argument.integer));
+        }
+        for argument in passed {
+            out.extend(argument.edits);
+        }
         if self.abi.name == "win64" {
-            if spans
-                .iter()
-                .zip(&params)
-                .enumerate()
-                .any(|(index, (span, (_, float, _, _)))| {
+            if spans[..listed].iter().zip(&params).enumerate().any(
+                |(index, (span, (_, float, _, _)))| {
                     // A stack slot holds the number's bits.
                     floats(span) != *float && !(*float && index >= 4)
-                })
-            {
+                },
+            ) {
                 return;
             }
         } else if spans.iter().any(floats) || params.iter().any(|(_, float, _, _)| *float) {
@@ -5099,9 +5121,10 @@ impl Context<'_> {
             removed.push((from, close));
         } else if let Some(from) = noted
             && spans.len() == params.len()
+            && count == listed
         {
             removed.push((from, close));
-        } else if spans.len() < params.len() {
+        } else if count < params.len() {
             // The code passes fewer values than the prototype lists: which
             // parameter each one is cannot be told by position, so none
             // takes the prototype's type or an enumerator name.
@@ -5111,7 +5134,7 @@ impl Context<'_> {
                 text: format!(
                     " /* the prototype has {} parameters; the code sets {} */",
                     params.len(),
-                    spans.len()
+                    count
                 ),
                 kind: "argument",
                 was: String::new(),
@@ -12453,7 +12476,8 @@ mod tests {
             "{texts:?}"
         );
         assert!(
-            texts[1].contains("three(5, /*xmm1*/ a /* r8=v1? */) /* the prototype has 3"),
+            // R8 holds the third argument, whatever put it there.
+            texts[1].contains("three(5, /*xmm1*/ a, v1);"),
             "{texts:?}"
         );
         // A `float` parameter reads another number out of the slot: the whole

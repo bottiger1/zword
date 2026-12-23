@@ -706,7 +706,7 @@ impl Reads {
 #[derive(Debug, Default)]
 pub(super) struct ReadLog {
     vars: Vec<Reads>,
-    params: HashMap<VarId, Reads>,
+    pub(super) params: HashMap<VarId, Reads>,
     /// Writes of each variable that do not convert what they store to the
     /// variable's type.
     untyped_writes: Vec<u32>,

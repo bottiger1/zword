@@ -93,6 +93,8 @@ pub(crate) struct Decl {
     pub declared: Option<Declared>,
     /// The bytes of a declared integer.
     pub integer: Option<u64>,
+    /// The bytes of a `float` or `double`.
+    pub number: Option<u64>,
 }
 
 /// One write of a variable.
@@ -302,6 +304,11 @@ fn decl_of(spelling: &str, pointer_bytes: u64) -> Decl {
         pointer_wide: integer || spelling.ends_with('*'),
         declared: Declared::parse(spelling),
         integer: operand::integer(spelling),
+        number: match spelling {
+            "float" => Some(4),
+            "double" => Some(8),
+            _ => None,
+        },
     }
 }
 

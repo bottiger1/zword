@@ -28,6 +28,25 @@ impl Fixture {
         }
     }
 
+    /// With the types of its debug information loaded.
+    fn typed(file: &str) -> Self {
+        let fixture = Self::of(file);
+        let mut load = Command::new(env!("CARGO_BIN_EXE_zword"));
+        load.env("ZWORD_SYMBOL_PATH", "")
+            .arg("types-load")
+            .arg(&fixture.image);
+        if file.ends_with(".dll") {
+            load.arg(fixture.image.with_extension("pdb"));
+        }
+        let output = load.arg("--store").arg(&fixture.store).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{file}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fixture
+    }
+
     fn text(&self, function: &str) -> String {
         let output = Command::new(env!("CARGO_BIN_EXE_zword"))
             .env("ZWORD_SYMBOL_PATH", "")
@@ -168,4 +187,78 @@ fn a_parameter_left_in_its_register_is_half_of_a_result() {
     let text = kept.text("both_new");
     assert!(text.contains("__double_bits(xmm0 + 1.25"), "{text}");
     assert!(text.contains("__double_bits(2.5"), "{text}");
+}
+
+/// The source passes `counted` three values, and the third comes back as the
+/// second half of its result: GCC loads 77 into RDX, which nothing writes
+/// before the caller reads it. The prototype says the same.
+#[test]
+fn an_argument_the_callee_hands_back_is_passed() {
+    let handed = Fixture::typed("handed.so");
+    let text = handed.text("second_of");
+    assert_eq!(arguments(&text, "counted")[1..], ["5", "0x4d"], "{text}");
+    assert!(!text.contains("the code sets"), "{text}");
+    let text = handed.text("both_of");
+    let value = holding(&text, "(uint64_t)a[1]");
+    let list = arguments(&text, "counted");
+    assert_eq!((list.len(), &list[2]), (3, &value), "{text}");
+    assert!(!text.contains("the code sets"), "{text}");
+    let text = handed.text("same_and_one");
+    let value = holding(&text, "q[1]");
+    assert_eq!(arguments(&text, "same"), ["p", &value], "{text}");
+    // Neither of the two is taken for the other.
+    let text = handed.text("same_twice");
+    assert_eq!(arguments(&text, "same"), ["p", "y"], "{text}");
+}
+
+/// `down` hands `c` to itself alone and `skips` ignores `x`, so the caller
+/// finds both in their registers after the call. They were passed all the
+/// same: in R8 and XMM1 by MSVC, in RDX and XMM0 by GCC.
+#[test]
+fn an_argument_the_caller_reads_again_is_passed() {
+    for file in ["handed.so", "handed.dll"] {
+        let handed = Fixture::typed(file);
+        let text = handed.text("down_and_add");
+        let list = arguments(&text, "down");
+        assert_eq!(list.len(), 3, "{file}: {text}");
+        assert!(!text.contains("the code sets"), "{file}: {text}");
+        assert!(text.contains(&format!(" {} = ", list[2])), "{file}: {text}");
+        let text = handed.text("skipped");
+        let value = holding(&text, "q[1]");
+        assert_eq!(arguments(&text, "skips"), ["p", &value], "{file}: {text}");
+        let text = handed.text("same_and_one");
+        assert_eq!(arguments(&text, "same").len(), 2, "{file}: {text}");
+    }
+}
+
+/// `takes(plain(a, b), d[1])`: `plain` has two parameters, and the number in
+/// XMM0 is no third one.
+#[test]
+fn a_value_that_waits_for_the_next_call_is_not_passed() {
+    let handed = Fixture::typed("handed.so");
+    let text = handed.text("waits");
+    let value = holding(&text, "((double *)d)[1]");
+    assert_eq!(arguments(&text, "plain").len(), 2, "{text}");
+    assert_eq!(arguments(&text, "takes").last(), Some(&value), "{text}");
+}
+
+/// Without types the machine code does not say whether the registers pass
+/// anything, and the text says so.
+#[test]
+fn without_types_a_kept_register_is_a_possible_argument() {
+    let handed = Fixture::of("handed.so");
+    let text = handed.text("second_of");
+    assert!(text.contains("counted(rdi, 5 /* rdx=0x4d? */)"), "{text}");
+    let text = handed.text("same_and_one");
+    let value = holding(&text, "rsi[1]");
+    assert!(
+        text.contains(&format!("same(rdi /* xmm0={value}? */)")),
+        "{text}"
+    );
+    let text = handed.text("waits");
+    let value = holding(&text, "rdx[1]");
+    assert!(
+        text.contains(&format!("plain(rdi, rsi /* xmm0={value}? */)")),
+        "{text}"
+    );
 }

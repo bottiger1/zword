@@ -112,12 +112,12 @@ fn a_library_s_name_takes_no_argument_away() {
 
 /// `late(sum, d, f * 2.0f, f)` calls a leaf that leaves the register of its
 /// last number alone, and only then reads it. GCC keeps `sum` in RCX over
-/// the call of `late` for the addition after it: it is no argument.
+/// the call of `late` for the addition after it: only a possible argument.
 #[test]
 fn a_number_read_after_a_call_that_keeps_it_is_an_argument() {
     Fixture::of("taken_gcc.so").check(
         "gives_late",
-        &[", /*xmm2*/ xmm1 /* rsi, rdx? */) /* arguments"],
+        &[", /*xmm2*/ xmm1 /* rsi, rdx, rcx=v1? */) /* arguments"],
     );
     Fixture::of("taken.dll").check("gives_late", &[", /*xmm3*/ xmm2) /* arguments"]);
 }

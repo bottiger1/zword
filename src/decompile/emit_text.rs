@@ -4197,6 +4197,7 @@ impl Printer<'_> {
         args: &[super::calls::RecoveredArg],
         noted: &[usize],
         listed: bool,
+        kept: &[std::ops::Range<usize>; 2],
     ) {
         if noted.is_empty() {
             return;
@@ -4213,6 +4214,18 @@ impl Printer<'_> {
             line.text.push_str(&self.function.var_name(register));
             let id = args[index].value;
             let value = self.function.value(id);
+            // A number kept over the call is shown, and read, as the list
+            // would show it.
+            let waits = kept.iter().any(|range| range.contains(&index));
+            if waits
+                && let Some(lane) = args[index].float
+                && lane != FloatLane::Register
+                && !matches!(value.op, Op::LiveIn(var) if var == register)
+            {
+                line.text.push('=');
+                self.number_operand(line, id, lane, TERNARY + 1);
+                continue;
+            }
             if let Some(var) = self.tree.var(id) {
                 line.text.push('=');
                 self.var_read(line, var, id);
@@ -4225,7 +4238,15 @@ impl Printer<'_> {
                 }
                 Op::LiveIn(var) if var != register => {
                     line.text.push('=');
+                    // The name alone: nothing of the register is read here.
+                    let read = self.reads.params.get(&var).cloned();
                     self.leaf(line, id);
+                    if waits && args[index].float.is_some() {
+                        match read {
+                            Some(read) => self.reads.params.insert(var, read),
+                            None => self.reads.params.remove(&var),
+                        };
+                    }
                 }
                 _ => {}
             }
@@ -4505,7 +4526,9 @@ impl Printer<'_> {
             self.unknown_arguments(line, call, site_origin);
             listed = true;
         }
-        self.possible_arguments(line, args, &noted, listed);
+        let kept = [(integer_args, call.kept[0]), (args.len(), call.kept[1])]
+            .map(|(end, count)| end.saturating_sub(count.into())..end);
+        self.possible_arguments(line, args, &noted, listed, &kept);
         let has_arguments = !args.is_empty() || unknown_arguments;
         // The return register is no argument of the convention: it is
         // shown under its name, after the arguments.
@@ -8059,7 +8082,8 @@ impl Printer<'_> {
     /// every call here and is not named. The readable view takes the named
     /// ones out of the lists (`guesses::leftover_arguments`).
     fn leftover_arguments(&self) -> Vec<String> {
-        let shown = |call: &RecoveredCall| call.displayed_arguments().len();
+        let shown =
+            |call: &RecoveredCall| call.displayed_arguments().len().saturating_sub(call.kept());
         let mut parts = Vec::new();
         let mut unread: Vec<String> = Vec::new();
         for call in self.calls.calls.iter().filter(|call| call.unread > 0) {
@@ -8114,7 +8138,8 @@ impl Printer<'_> {
         }
         let mut bases: Vec<u64> = Vec::new();
         for call in self.calls.calls.iter().filter(|call| call.bases > 0) {
-            for arg in &call.args[call.args.len() - call.bases..] {
+            let held = &call.args[..call.args.len() - call.kept()];
+            for arg in &held[held.len() - call.bases..] {
                 bases.extend(super::calls::base_address(self.function, arg.value));
             }
         }
@@ -8123,6 +8148,7 @@ impl Printer<'_> {
         bases.retain(|&base| {
             self.calls.calls.iter().all(|call| {
                 let args = call.displayed_arguments();
+                let args = &args[..args.len().saturating_sub(call.kept())];
                 args[..args.len() - call.bases.min(args.len())]
                     .iter()
                     .all(|arg| super::calls::base_address(self.function, arg.value) != Some(base))
