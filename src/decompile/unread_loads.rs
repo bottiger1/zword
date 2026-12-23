@@ -23,11 +23,14 @@
 //!   loaded value;
 //! - the load half of an atomic exchange, which the exchange shows;
 //! - a register a call may receive as an argument, and what a partly
-//!   recovered exit may hand on. The calls of this form name no vector
-//!   register, so a load into one is not claimed in a function that calls,
-//!   nor where it reaches a return.
+//!   recovered exit may hand on. AL holds the number of vector registers a
+//!   variadic call is made with, which a compiler never loads from memory.
+//!   The calls of this form name no vector register, so a load into one is
+//!   not claimed in a function that calls, nor where it reaches a return.
 
-use super::hir::{Block, Class, Function, Op, RetLoc, Target, Terminator, Value, ValueId};
+use super::hir::{
+    Arg, ArgLoc, Block, CallSite, Class, Function, Op, RetLoc, Target, Terminator, Value, ValueId,
+};
 use crate::ir::BinaryOp;
 use crate::ssa::Variable;
 
@@ -87,25 +90,39 @@ fn read_values(function: &Function) -> Vec<bool> {
         );
         match &block.term {
             Terminator::Return { target, .. } => work.extend(*target),
-            Terminator::TailCall { site, .. } => {
-                if let Target::Indirect { value } = site.target {
-                    work.push(value);
-                }
-                work.extend(site.args.iter().map(|arg| arg.value));
-                work.extend(site.stack.iter().chain([&site.mem]));
-            }
+            Terminator::TailCall { site, .. } => work.extend(site_reads(function, site)),
             term => term.for_each_operand(|id| work.push(id)),
         }
     }
     while let Some(id) = work.pop() {
         if !std::mem::replace(&mut read[id as usize], true) {
             let op = &function.value(id).op;
-            if !cleared(function, op) {
+            if let Op::Call(site) = op {
+                work.extend(site_reads(function, site));
+            } else if !cleared(function, op) {
                 op.for_each_operand(|operand| work.push(operand));
             }
         }
     }
     read
+}
+
+/// The values a call may read. RAX passes a variadic callee the count of
+/// vector registers (System V) and no argument.
+fn site_reads(function: &Function, site: &CallSite) -> Vec<ValueId> {
+    let argument = |arg: &&Arg| {
+        let ArgLoc::Register(var) = arg.loc;
+        !function.vars.get(usize::from(var)).is_some_and(
+            |var| matches!(&var.variable, Variable::Register { root } if root.as_str() == "rax"),
+        )
+    };
+    let target = match site.target {
+        Target::Indirect { value } => Some(value),
+        _ => None,
+    };
+    let args = site.args.iter().filter(argument).map(|arg| arg.value);
+    let memory = site.stack.iter().chain([&site.mem]).copied();
+    target.into_iter().chain(args).chain(memory).collect()
 }
 
 /// Whether the operation is the same whatever its operand holds: `xor eax,
@@ -194,7 +211,9 @@ fn computed_with(function: &Function) -> Vec<bool> {
     let mut computed = vec![false; count];
     let mut work: Vec<ValueId> = Vec::new();
     for value in &function.values {
-        if !moves(&value.op) {
+        if let Op::Call(site) = &value.op {
+            work.extend(site_reads(function, site));
+        } else if !moves(&value.op) {
             value.op.for_each_operand(|operand| {
                 if !cleared(function, &value.op) && !extends(function, value, operand) {
                     work.push(operand);
