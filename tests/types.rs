@@ -2361,11 +2361,12 @@ fn a_sum_that_is_a_number_is_computed_as_one() {
 }
 
 /// `note` returns nothing and leaves RAX alone, and its callers keep a value
-/// there over the call (fixture `kept_result`): the stored text reads it as
-/// the call's result, which no type says, so the text with the prototypes is
-/// partial where the stored one is complete. A row of `sweep-export` says so
-/// as `decompile` does, in its status, its metadata and its first line, and
-/// without the types neither does.
+/// there over the call (fixture `kept_result`). A parameter kept there is that
+/// parameter after the call, which the code of `note` proves, so both texts are
+/// complete. `kept` of the ELF file keeps its result there, and its text returns
+/// nothing, which only the prototype contradicts: partial with the types. A row
+/// of `sweep-export` says so as `decompile` does, in its status, its metadata
+/// and its first line, and without the types neither does.
 #[test]
 fn an_exported_row_has_the_status_decompile_gives_the_function() {
     // By the source: `reset`, `plain` and `says` keep `p`, `kept` its result; MSVC
@@ -2380,10 +2381,10 @@ fn an_exported_row_has_the_status_decompile_gives_the_function() {
             "",
             &[
                 (0x1010, false),
-                (0x1030, true),
-                (0x1050, true),
+                (0x1030, false),
+                (0x1050, false),
                 (0x1070, false),
-                (0x1090, true),
+                (0x1090, false),
             ],
         ),
         // `after_note` and `after_pair` call functions with old-style
@@ -2393,9 +2394,9 @@ fn an_exported_row_has_the_status_decompile_gives_the_function() {
             "old.dll",
             "old.pdb",
             &[
-                (0x1_8000_1050, true),
-                (0x1_8000_1070, true),
-                (0x1_8000_1090, true),
+                (0x1_8000_1050, false),
+                (0x1_8000_1070, false),
+                (0x1_8000_1090, false),
                 (0x1_8000_10b0, false),
             ],
         ),
@@ -2404,10 +2405,10 @@ fn an_exported_row_has_the_status_decompile_gives_the_function() {
             "",
             &[
                 (0x1010, true),
-                (0x1030, true),
-                (0x1050, true),
+                (0x1030, false),
+                (0x1050, false),
                 (0x1070, false),
-                (0x1090, true),
+                (0x1090, false),
             ],
         ),
         (
@@ -2415,10 +2416,10 @@ fn an_exported_row_has_the_status_decompile_gives_the_function() {
             "kept.pdb",
             &[
                 (0x1_8000_1010, false),
-                (0x1_8000_1030, true),
-                (0x1_8000_1050, true),
+                (0x1_8000_1030, false),
+                (0x1_8000_1050, false),
                 (0x1_8000_1070, false),
-                (0x1_8000_1090, true),
+                (0x1_8000_1090, false),
             ],
         ),
     ];
