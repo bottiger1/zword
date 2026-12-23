@@ -1,0 +1,904 @@
+//! Places the text reaches by a computed address: the element of an array
+//! with an index the code scales itself (`*(uint32_t*)((uint64_t)p + 8 +
+//! (i << 5))` is `p->entries[i].serial`), and the address of one.
+//!
+//! The address is read as a sum ([`linear`]) and the sum as a path through
+//! the type of the one typed pointer in it ([`layout::scaled_member_at`]):
+//! every term of the sum is the index of an array on the path, so the path
+//! has the address of the sum whatever the terms hold. What is not read
+//! whole stays as it was, and the place is shown as any other is
+//! ([`Context::exact`]).
+
+use super::*;
+use crate::types::{
+    layout::{ScaledStep, Touched},
+    linear::{self, Sum, Term},
+};
+use own::Move;
+
+/// The converted integer `(uint64_t)x` with the conversion and the
+/// parentheses around it left out.
+fn bare(code: &str, mut from: usize, mut to: usize, casts: &[&str]) -> (usize, usize) {
+    loop {
+        to = from + code[from..to].trim_end().len();
+        from = to - code[from..to].trim_start().len();
+        if !operand::operators(code, from, to).is_empty() {
+            return (from, to);
+        }
+        if let Some(cast) = casts.iter().find(|cast| code[from..to].starts_with(**cast)) {
+            from += cast.len();
+        } else if code[from..to].starts_with('(')
+            && matches!(
+                operand::enclosing(code, from + 1, from + 1),
+                Ok(Some((open, close))) if open == from && close + 1 == to
+            )
+        {
+            from += 1;
+            to -= 1;
+        } else {
+            return (from, to);
+        }
+    }
+}
+
+/// `text` with the edits inside `from..to` made; None where one is not
+/// whole inside.
+fn shown(text: &str, (from, to): (usize, usize), edits: &[LineEdit]) -> Option<String> {
+    let mut out = String::new();
+    let mut at = from;
+    for edit in edits {
+        if edit.end < from || edit.start > to || edit.end == from && edit.start < from {
+            continue;
+        }
+        // An insertion at either end may belong to what stands beside.
+        if edit.start == edit.end && (edit.start == from || edit.start == to) {
+            return None;
+        }
+        if edit.start == to || edit.end == from {
+            continue;
+        }
+        if edit.start < at || edit.end > to {
+            return None;
+        }
+        out.push_str(&text[at..edit.start]);
+        out.push_str(&edit.text);
+        at = edit.end;
+    }
+    out.push_str(&text[at..to]);
+    Some(out)
+}
+
+/// `size` bytes at the address itself, read or written as `read`. Moved as
+/// an integer, bytes may still be a floating-point number.
+fn touched(size: u64, read: Read) -> Touched {
+    Touched {
+        delta: 0,
+        size,
+        float: read == Read::Float,
+    }
+}
+
+/// One term of a sum as the page shows it.
+#[derive(Debug, Clone)]
+pub(super) struct Part {
+    scale: i64,
+    /// The stored text has 64 bits there.
+    wide: bool,
+    /// The term without its conversion to 64 bits, as stored.
+    name: String,
+    /// The typed place it is.
+    place: Option<(String, Ty)>,
+    /// How it is shown as a whole subscript, which converts it alike.
+    alone: Option<String>,
+    /// How it is shown among others, with 64 bits.
+    text: Option<String>,
+}
+
+/// A sum a variable holds ([`Context::plan_sums`]).
+#[derive(Debug, Clone)]
+pub(super) struct Held {
+    offset: i64,
+    parts: Vec<Part>,
+}
+
+impl Held {
+    fn add(&mut self, part: Part) -> Option<()> {
+        match self
+            .parts
+            .iter_mut()
+            .find(|known| known.wide == part.wide && known.name == part.name)
+        {
+            Some(known) => known.scale = known.scale.checked_add(part.scale)?,
+            None => self.parts.push(part),
+        }
+        (self.parts.len() <= 8).then_some(())
+    }
+}
+
+/// The index `at` and each of `terms` that many times, as one integer of 64
+/// bits.
+fn index_text(parts: &[Part], at: i64, terms: &[(usize, i64)]) -> Option<String> {
+    if terms.is_empty() {
+        return Some(at.to_string());
+    }
+    if let (0, &[(term, 1)]) = (at, terms) {
+        return parts[term].alone.clone();
+    }
+    let mut out = String::new();
+    for &(term, times) in terms {
+        if !out.is_empty() {
+            out.push_str(" + ");
+        }
+        out.push_str(parts[term].text.as_ref()?);
+        if times != 1 {
+            out.push_str(&format!(" * {times}"));
+        }
+    }
+    match at {
+        0 => {}
+        at if at < 0 => out.push_str(&format!(" - {}", at.unsigned_abs())),
+        at => out.push_str(&format!(" + {at}")),
+    }
+    Some(out)
+}
+
+/// Whether nothing at `others` changes the variable or takes its address.
+fn settled(codes: &[String], others: &[(usize, usize, usize)]) -> bool {
+    others.iter().all(|&(line, start, end)| {
+        let code = &codes[line];
+        !code[..start].ends_with('&') | code[..start].ends_with("&&")
+            // `*(T*)v = x;` stores where it points to.
+            && (!code[end..].trim_start().starts_with("= ") || code[..start].ends_with(['*', ')']))
+            && pointer_use(code, start, end) != Some(PointerUse::Updated)
+    })
+}
+
+/// Whether no line gives the parameter `name` a value or takes its address.
+fn never_given(codes: &[String], name: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    codes.iter().enumerate().all(|(line, code)| {
+        code.match_indices(name).all(|(start, _)| {
+            let end = start + name.len();
+            code[..start].ends_with(word)
+                || code[end..].starts_with(word)
+                || settled(codes, &[(line, start, end)])
+        })
+    })
+}
+
+impl linear::Names for Context<'_> {
+    fn integer(&self, name: &str) -> Option<u64> {
+        match self.decls.get(name) {
+            Some(decl) => decl.integer,
+            None => (self.global_names.contains_key(name)
+                && self.spellings.get(name).map(String::as_str) == Some("uint64_t"))
+            .then_some(8),
+        }
+    }
+
+    fn step(&self, name: &str) -> Option<u64> {
+        match self.decls.get(name)?.declared.as_ref()? {
+            fields::Declared::Pointer { bytes, .. } => Some(*bytes),
+            _ => None,
+        }
+    }
+
+    fn element(&self, name: &str) -> Option<u64> {
+        match self.decls.get(name)?.declared.as_ref()? {
+            fields::Declared::Pointer { element, .. } => operand::integer(element),
+            _ => None,
+        }
+    }
+
+    fn field(&self, name: &str, field: &str) -> Option<u64> {
+        match self.inferred(name, field)? {
+            (bytes, Read::Integer { .. }) => Some(bytes),
+            _ => None,
+        }
+    }
+}
+
+/// Whether the value at `start..end` is an argument of a call or what is
+/// returned, as it is.
+fn handed(code: &str, start: usize, end: usize) -> bool {
+    let mut before = code[..start].trim_end();
+    if let Some(open) = before.strip_suffix("(uint64_t)") {
+        before = open.trim_end();
+    }
+    let called = before.strip_suffix('(').is_some_and(|callee| {
+        callee
+            .bytes()
+            .last()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b')'))
+    });
+    (called || before.ends_with(',') || before.ends_with("return"))
+        && code[end..].trim_start().starts_with([')', ',', ';'])
+}
+
+impl Context<'_> {
+    /// [`layout::scaled_member_at`]; for an address, the first element of an
+    /// array rather than the array.
+    pub(super) fn scaled_member(
+        &self,
+        pointee: &Ty,
+        offset: i64,
+        scales: &[i64],
+        size: Option<u64>,
+        touched: &[Touched],
+    ) -> Option<(Vec<ScaledStep>, Ty)> {
+        let (mut path, mut ty) = layout::scaled_member_at(
+            pointee,
+            offset,
+            scales,
+            size,
+            touched,
+            &self.abi,
+            &self.resolvers,
+        )?;
+        while size.is_none()
+            && let Ty::Array { of, .. } = self.strip(&ty)
+        {
+            path.push(ScaledStep::Index {
+                at: 0,
+                terms: Vec::new(),
+            });
+            ty = *of;
+        }
+        Some((path, ty))
+    }
+
+    /// The pointer a term is, as it is shown, and what it points to.
+    fn pointer_part(&mut self, part: &Part) -> Option<(String, Ty)> {
+        if part.scale != 1 || !part.wide {
+            return None;
+        }
+        let name = part.name.as_str();
+        let (text, ty) = if self.vars.contains_key(name) {
+            let ty = self.vars.get(name)?.ty.clone();
+            (self.typed_base(name, Some(&ty)), ty)
+        } else if let Some(global) = self.pointer_global(name) {
+            global
+        } else if let Some(global) = name
+            .strip_prefix("*(uint64_t*)&")
+            .and_then(|name| self.global_names.get(name))
+            .and_then(|address| self.global_pointer(*address))
+        {
+            global
+        } else {
+            let (text, ty) = part.place.clone()?;
+            // A frame slot or a global by its name: the text declares it as
+            // an integer.
+            if is_identifier(&text) {
+                let pointer = match self.strip(&ty) {
+                    Ty::Pointer { to, size, .. } => Ty::Pointer {
+                        to,
+                        size,
+                        reference: false,
+                    },
+                    _ => return None,
+                };
+                (format!("(({}){text})", c::render(&pointer, "")), pointer)
+            } else {
+                (text, ty)
+            }
+        };
+        let Ty::Pointer { to, .. } = self.strip(&ty) else {
+            return None;
+        };
+        let text = if text.starts_with('*') || text.contains(' ') && !text.starts_with("((") {
+            format!("({text})")
+        } else {
+            text
+        };
+        Some((text, *to))
+    }
+
+    /// The terms of a sum the line has, with the edits so far made; what a
+    /// variable holds ([`Context::plan_sums`]) in its place. None where the
+    /// sum is too long.
+    fn parts(&self, (text, code): (&str, &str), sum: &Sum, edits: &[LineEdit]) -> Option<Held> {
+        let mut out = Held {
+            offset: sum.offset,
+            parts: Vec::new(),
+        };
+        for term in &sum.terms {
+            let (from, to) = bare(code, term.start, term.end, &["(uint64_t)"]);
+            // `((uint8_t *)k)[..]`: bytes from a pointer are the number.
+            let (at, end) = bare(code, from, to, &["(uint64_t)", "(uint8_t *)"]);
+            let pointer = (at, end) != (from, to) && is_identifier(&code[at..end]);
+            let (from, to) = if pointer { (at, end) } else { (from, to) };
+            let name = &code[from..to];
+            // An index is an integer.
+            let number = pointer
+                .then(|| shown(text, (from, to), edits))
+                .flatten()
+                .map(|text| {
+                    let integer = self
+                        .vars
+                        .get(name)
+                        .is_some_and(|var| matches!(self.strip(&var.ty), Ty::Base { .. }));
+                    if integer {
+                        text
+                    } else {
+                        format!("(uint64_t){text}")
+                    }
+                });
+            if term.wide
+                && !self.vars.contains_key(name)
+                && let Some(held) = self.held.get(name)
+            {
+                let by = held.offset.checked_mul(term.scale)?;
+                out.offset = out.offset.checked_add(by)?;
+                for part in &held.parts {
+                    let mut part = part.clone();
+                    part.scale = part.scale.checked_mul(term.scale)?;
+                    out.add(part)?;
+                }
+                continue;
+            }
+            let place = self
+                .places
+                .borrow()
+                .iter()
+                .find(|place| {
+                    (place.start, place.end) == (from, to)
+                        && place.bytes == 8
+                        && !place.member.starts_with('&')
+                })
+                .map(|place| (place.member.clone(), place.ty.clone()));
+            // `(int32_t)p->n` of an `int` member.
+            let (within, end) = bare(code, from, to, &["(int32_t)"]);
+            let int = self
+                .places
+                .borrow()
+                .iter()
+                .find(|place| {
+                    (place.start, place.end) == (within, end)
+                        && place.bytes == 4
+                        && matches!(
+                            self.strip(&place.ty),
+                            Ty::Base {
+                                encoding: Encoding::Signed,
+                                size: 4,
+                                ..
+                            }
+                        )
+                        && code[from..within].contains("(int32_t)")
+                })
+                .map(|place| place.member.clone());
+            let alone = match int {
+                Some(member) => Some(member),
+                None if number.is_some() => number.clone(),
+                None => shown(text, (from, to), edits),
+            };
+            out.add(Part {
+                scale: term.scale,
+                wide: term.wide,
+                name: name.to_owned(),
+                place,
+                alone,
+                text: if number.is_some() {
+                    number
+                } else {
+                    shown(text, (term.start, term.end), edits).map(|text| {
+                        let text = text.trim();
+                        let text = if operand::operators(code, term.start, term.end).is_empty() {
+                            text.to_owned()
+                        } else {
+                            format!("({text})")
+                        };
+                        if term.wide {
+                            text
+                        } else {
+                            format!("(uint64_t){text}")
+                        }
+                    })
+                },
+            })?;
+        }
+        out.parts.retain(|part| part.scale != 0);
+        Some(out)
+    }
+
+    /// The place `sum` is the address of, and its type: of `size` bytes, or
+    /// the outermost one there.
+    /// With `open`, what is done with the address is not all known: without a
+    /// constant it may be the common part of the addresses of several arrays,
+    /// and names none.
+    fn place_of(
+        &mut self,
+        lines: (&str, &str),
+        sum: &Sum,
+        size: Option<u64>,
+        (touched, open): (&[Touched], bool),
+        edits: &[LineEdit],
+    ) -> Option<(String, Ty)> {
+        let Held { offset, mut parts } = self.parts(lines, sum, edits)?;
+        let mut base = None;
+        for (index, part) in parts.iter().enumerate() {
+            if let Some(pointer) = self.pointer_part(part)
+                && base.replace((index, pointer)).is_some()
+            {
+                return None;
+            }
+        }
+        let (base, (name, pointee)) = base?;
+        parts.remove(base);
+        let scales: Vec<i64> = parts.iter().map(|part| part.scale).collect();
+        let (path, ty) = self.scaled_member(&pointee, offset, &scales, size, touched)?;
+        if open && offset == 0 && path.len() > 1 {
+            return None;
+        }
+        // What shares a `_Bool`'s byte is only known at a constant offset.
+        if self.is_bool(&ty) {
+            return None;
+        }
+        let mut out = name;
+        let mut arrow = false;
+        for (index, step) in path.iter().enumerate() {
+            match step {
+                ScaledStep::Index { at: 0, terms } if index == 0 && terms.is_empty() => {
+                    arrow = true;
+                    if path.len() == 1 {
+                        out.insert(0, '*');
+                    }
+                }
+                ScaledStep::Index { at, terms } => {
+                    // An array the pointer itself points to.
+                    if std::mem::take(&mut arrow) {
+                        out.push_str("[0]");
+                    }
+                    let index = index_text(&parts, *at, terms)?;
+                    out.push_str(&format!("[{index}]"));
+                }
+                ScaledStep::Field(field) => {
+                    out.push_str(if std::mem::take(&mut arrow) {
+                        "->"
+                    } else {
+                        "."
+                    });
+                    out.push_str(&crate::ident::display(field));
+                }
+            }
+        }
+        self.note_type(&pointee);
+        Some((out, ty))
+    }
+
+    /// Notes the variables that hold a sum of values nothing changes while
+    /// they do: `v1 = (uint64_t)t + i * 0x28`, given once, where `t` and
+    /// `i` are parameters nothing is assigned to, or variables given once,
+    /// before. A place reached through one is reached through the sum.
+    pub(super) fn plan_sums(&mut self, function: &[SourceLine]) {
+        if self.abi.pointer_size != 8 || self.vars.is_empty() && self.globals.is_empty() {
+            return;
+        }
+        let Some((codes, uses)) = own::uses(function, &[]) else {
+            return;
+        };
+        // Run again, a line gives a variable another value. The block of
+        // `do { ... } while (0);` runs once.
+        let once = |code: &str| code == "} while (0);";
+        let blocks =
+            |start: &dyn Fn(&str) -> bool| codes.iter().filter(|code| start(code.trim())).count();
+        let single = blocks(&|code| code == "do {") == blocks(&once);
+        let repeats = codes.iter().any(|code| {
+            let code = code.trim();
+            !(single && (code == "do {" || once(code)))
+                && (looped(code) || code.contains("goto ") || code.contains("} while"))
+        });
+        let mut given: Vec<(usize, &String, Move)> = uses
+            .iter()
+            .filter(|(name, uses)| {
+                uses.declared == 1 && uses.moves.len() == 1 && !self.vars.contains_key(*name)
+            })
+            .filter(|(_, uses)| settled(&codes, &uses.others))
+            .map(|(name, uses)| (uses.moves[0].0, name, uses.moves[0].1))
+            .collect();
+        given.sort_by_key(|(line, ..)| *line);
+        self.touched = given
+            .iter()
+            .map(|(_, name, _)| ((*name).clone(), self.touched_through(name, &codes)))
+            .collect();
+        let mut kept: HashMap<String, bool> = HashMap::new();
+        for (line, name, step) in given {
+            let code = codes[line].as_str();
+            let (mut from, mut to) = step.value;
+            // `(struct s_1 *)(<sum>)`.
+            (from, to) = bare(code, from, to, &[]);
+            if let Some(decl) = self
+                .decls
+                .get(name)
+                .and_then(|decl| decl.declared.as_ref())
+                .map(|declared| format!("({})", declared.spelled()))
+                && code[from..to].starts_with(&decl)
+                && operand::operators(code, from, to).is_empty()
+            {
+                (from, to) = bare(code, from + decl.len(), to, &[]);
+            }
+            if operand::operators(code, from, to).is_empty() {
+                continue;
+            }
+            let Some(sum) = linear::sum(code, from, to, self) else {
+                continue;
+            };
+            // Names alone: what is loaded may change.
+            let stands = sum.terms.iter().all(|term| {
+                let (from, to) = bare(
+                    code,
+                    term.start,
+                    term.end,
+                    &["(uint64_t)", "(int64_t)", "(uint32_t)", "(int32_t)"],
+                );
+                let term = &code[from..to];
+                if own::is_value(term) {
+                    return uses.get(term).is_some_and(|uses| {
+                        !repeats
+                            && uses.declared == 1
+                            && uses.moves.len() == 1
+                            && uses.moves[0].0 < line
+                            && settled(&codes, &uses.others)
+                    });
+                }
+                *kept.entry(term.to_owned()).or_insert_with(|| {
+                    is_identifier(term)
+                        && self.decls.contains_key(term)
+                        && !term.starts_with("local_")
+                        && !term.starts_with("home_")
+                        && never_given(&codes, term)
+                })
+            });
+            if !stands {
+                continue;
+            }
+            let held = self.quietly(|this| {
+                let mut edits = Vec::new();
+                this.planning = true;
+                this.line(&function[line], &mut edits);
+                this.planning = false;
+                let held = this.parts((&function[line].text, code), &sum, &edits);
+                this.bools.take();
+                this.places.take();
+                this.enum_arguments.take();
+                held
+            });
+            if let Some(held) = held {
+                self.held.insert(name.clone(), held);
+            }
+        }
+    }
+
+    /// What `*p` or `p[4]` reads or writes, where `start..end` is `p`, a
+    /// variable declared as a pointer to numbers.
+    fn through_pointer(&self, code: &str, start: usize, end: usize) -> Option<Touched> {
+        let element = |name: &str| match self.decls.get(name)?.declared.as_ref()? {
+            fields::Declared::Pointer { element, .. } => Some(element.clone()),
+            _ => None,
+        };
+        let spelled = element(&code[start..end])?;
+        let delta = if code[end..].starts_with('[') {
+            let access = linear::access(code, start, self, element)?;
+            let [term] = access.sum.terms.as_slice() else {
+                return None;
+            };
+            (term.scale == 1 && (term.start, term.end) == (start, end))
+                .then_some(access.sum.offset)?
+        } else {
+            // `*p`, and no product, no declaration and no member of `*p`.
+            let before = code[..start].strip_suffix('*')?.trim_end();
+            let operand = before.is_empty()
+                || before.ends_with("return")
+                || before.ends_with(|last: char| "=(,+-*/%&|^<>!~?:;{[".contains(last));
+            if !operand || code[end..].starts_with(['.', '(']) || code[end..].starts_with("->") {
+                return None;
+            }
+            0
+        };
+        let size = fields::spelling_bytes(&spelled)?;
+        Some(Touched {
+            delta,
+            ..touched(size, self.read_of(&spelled)?)
+        })
+    }
+
+    /// What the loads and stores through the variable `name` read and write,
+    /// and whether the text does nothing else with it but hand it on.
+    fn touched_through(&self, name: &str, codes: &[String]) -> (Vec<Touched>, bool) {
+        let mut out: Vec<Touched> = Vec::new();
+        let (mut uses, mut known) = (0, 0);
+        for code in codes.iter().filter(|code| code.contains(name)) {
+            for (start, _) in code.match_indices(name) {
+                let end = start + name.len();
+                let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+                if code[..start].bytes().last().is_some_and(word)
+                    || code[end..].bytes().next().is_some_and(word)
+                {
+                    continue;
+                }
+                uses += 1;
+                known += usize::from(handed(code, start, end));
+                if let Some(one) = self.through_pointer(code, start, end) {
+                    known += 1;
+                    if !out.contains(&one) {
+                        out.push(one);
+                    }
+                }
+            }
+            for (start, _) in code.match_indices("*(") {
+                let Some(access) = linear::access(code, start, self, |_| None) else {
+                    continue;
+                };
+                let [term] = access.sum.terms.as_slice() else {
+                    continue;
+                };
+                let (from, to) = bare(code, term.start, term.end, &["(uint64_t)"]);
+                if term.scale != 1 || &code[from..to] != name {
+                    continue;
+                }
+                let read = fields::spelling_bytes(&access.spelled)
+                    .and_then(|size| Some((size, self.read_of(&access.spelled)?)));
+                let one = read.map(|(size, read)| Touched {
+                    delta: access.sum.offset,
+                    ..touched(size, read)
+                });
+                known += usize::from(one.is_some());
+                if let Some(one) = one.filter(|one| !out.contains(one)) {
+                    out.push(one);
+                }
+            }
+        }
+        // One of the uses is the declaration.
+        (out, uses > 1 && uses == known + 1)
+    }
+
+    /// The access through a variable that holds a sum in the forms
+    /// [`linear::access`] does not read: `v1->field_18`, `*v1`.
+    fn held_access(&self, code: &str, start: usize) -> Option<linear::Access> {
+        let load = code[start..].starts_with('*');
+        let from = start + usize::from(load);
+        let length = code[from..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(code.len() - from);
+        let to = from + length;
+        let name = &code[from..to];
+        if self.vars.contains_key(name) || !self.held.contains_key(name) {
+            return None;
+        }
+        let mut sum = Sum {
+            offset: 0,
+            terms: vec![Term {
+                scale: 1,
+                start: from,
+                end: to,
+                wide: true,
+            }],
+        };
+        let after = &code[to..];
+        if load {
+            let fields::Declared::Pointer { element, .. } =
+                self.decls.get(name)?.declared.as_ref()?
+            else {
+                return None;
+            };
+            return (unary_star(&code[..from])
+                && !declarator(code, from, to)
+                && !after.starts_with(['[', '(', '.'])
+                && !after.starts_with("->"))
+            .then(|| linear::Access {
+                start,
+                end: to,
+                spelled: element.clone(),
+                sum,
+            });
+        }
+        let field = after.strip_prefix("->")?;
+        let length = field
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(field.len());
+        let (field, rest) = field.split_at(length);
+        if rest.starts_with(['[', '(', '.']) || rest.starts_with("->") {
+            return None;
+        }
+        sum.offset = i64::from_str_radix(field.strip_prefix("field_")?, 16).ok()?;
+        let (size, read) = self.inferred(name, field)?;
+        Some(linear::Access {
+            start,
+            end: to + 2 + length,
+            spelled: declared_spelling(size, read),
+            sum,
+        })
+    }
+
+    /// Whether what `start..end` shows can be shown anew: every edit in it
+    /// is whole in it, and nothing later counts on one of them.
+    fn whole(&self, start: usize, end: usize, edits: &[LineEdit]) -> bool {
+        !edits.iter().any(|edit| {
+            let inside = start <= edit.start && edit.end <= end;
+            !inside && edit.start < end && start < edit.end
+        }) && !self
+            .bools
+            .borrow()
+            .iter()
+            .any(|bool| start <= bool.start && bool.end <= end)
+    }
+
+    /// Forgets what was noted of the text inside `start..end`, shown anew.
+    fn forget(&self, start: usize, end: usize) {
+        let inside = |from: usize, to: usize| start <= from && to <= end;
+        self.plain
+            .borrow_mut()
+            .retain(|pointer| !inside(pointer.start, pointer.end));
+        self.float_reads
+            .borrow_mut()
+            .retain(|read| !inside(read.start, read.end));
+        self.places
+            .borrow_mut()
+            .retain(|place| !inside(place.start, place.end));
+    }
+
+    /// Shows the loads and stores of the line through a computed address as
+    /// the place they reach, and such an address as that of the place.
+    pub(super) fn computed_places(&mut self, text: &str, edits: &mut Vec<LineEdit>) {
+        if self.planning
+            || self.abi.pointer_size != 8
+            || self.vars.is_empty() && self.globals.is_empty()
+            || self.held.is_empty() && !text.contains(" + ") && !text.contains('[')
+        {
+            return;
+        }
+        let Some(code) = operand::code(text) else {
+            return;
+        };
+        let bytes = code.as_bytes();
+        let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+        // The accesses inside others are to the right of where those start.
+        for start in (0..bytes.len()).rev() {
+            let load = bytes[start] == b'*'
+                && bytes
+                    .get(start + 1)
+                    .is_some_and(|next| *next == b'(' || word(*next));
+            let name = word(bytes[start]) && (start == 0 || !word(bytes[start - 1]));
+            if !(load || name)
+                || self
+                    .places
+                    .borrow()
+                    .iter()
+                    .any(|place| place.start == start)
+            {
+                continue;
+            }
+            let decls = &self.decls;
+            let Some(access) = linear::access(&code, start, self, |name| {
+                match decls.get(name)?.declared.as_ref()? {
+                    fields::Declared::Pointer { element, .. } => Some(element.clone()),
+                    _ => None,
+                }
+            })
+            .or_else(|| self.held_access(&code, start)) else {
+                continue;
+            };
+            // `p[i]` of a `float *p` is read as it stands.
+            if !load
+                && access.sum.terms[0].start == start
+                && self.scalars(&code[start..access.sum.terms[0].end])
+            {
+                continue;
+            }
+            self.computed_access(text, &code, &access, edits);
+        }
+        for step in own::moves(&code) {
+            let (from, to) = bare(&code, step.value.0, step.value.1, &[]);
+            let place = &code[step.place.0..step.place.1];
+            let (touched, all) = self.touched.get(place).cloned().unwrap_or_default();
+            // An address stored into memory is whole.
+            let open = is_identifier(place) && !all;
+            let pointer = self
+                .decls
+                .get(place)
+                .and_then(|decl| decl.declared.as_ref())
+                .map(fields::Declared::spelled)
+                .filter(|spelled| spelled.ends_with('*'));
+            self.computed_address(text, &code, (from, to), (&touched, open, pointer), edits);
+        }
+    }
+
+    /// Whether `name` is typed as a pointer to anything but a structure.
+    fn scalars(&self, name: &str) -> bool {
+        self.vars.get(name).is_some_and(|var| {
+            matches!(self.strip(&var.ty), Ty::Pointer { to, .. } if self.aggregate(&to).is_none())
+        })
+    }
+
+    fn computed_access(
+        &mut self,
+        text: &str,
+        code: &str,
+        access: &linear::Access,
+        edits: &mut Vec<LineEdit>,
+    ) -> Option<()> {
+        let (start, end) = (access.start, access.end);
+        let spelled = access.spelled.as_str();
+        if spelled.ends_with("128_t") || spelled.starts_with("__m128") {
+            return None;
+        }
+        let size = fields::spelling_bytes(spelled)?;
+        let read = self.read_of(spelled)?;
+        if !self.whole(start, end, edits) {
+            return None;
+        }
+        let (member, ty) = self.place_of(
+            (text, code),
+            &access.sum,
+            Some(size),
+            (&[touched(size, read)], false),
+            edits,
+        )?;
+        if spelled.ends_with('*') && !matches!(self.strip(&ty), Ty::Pointer { .. }) {
+            return None;
+        }
+        self.forget(start, end);
+        let shown = self.exact(text, start, end, member, &ty, read, spelled)?;
+        own::replace(edits, text, start, end, shown, "field").then_some(())
+    }
+
+    /// An address given to a variable: a sum behind at most a conversion to
+    /// a pointer.
+    fn computed_address(
+        &mut self,
+        text: &str,
+        code: &str,
+        (mut from, mut to): (usize, usize),
+        (touched, open, pointer): (&[Touched], bool, Option<String>),
+        edits: &mut Vec<LineEdit>,
+    ) -> Option<()> {
+        let mut cast = false;
+        if code[from..to].starts_with('(')
+            && operand::operators(code, from, to).is_empty()
+            && let Some(close) = code[from..to].find(')')
+            && code[from..from + close].ends_with('*')
+        {
+            from += close + 1;
+            cast = true;
+        }
+        // The group a conversion takes goes with the sum in it.
+        let start = from;
+        let end = to;
+        (from, to) = bare(code, from, to, &[]);
+        if operand::operators(code, from, to).is_empty() {
+            return None;
+        }
+        let sum = linear::sum(code, from, to, self)?;
+        if sum.terms.len() < 2 && sum.offset <= 0 || !self.whole(start, end, edits) {
+            return None;
+        }
+        let (place, ty) = self.place_of((text, code), &sum, None, (touched, open), edits)?;
+        // `&p[i]` is the pointer itself for `*p`.
+        if place.starts_with('*') {
+            return None;
+        }
+        let ty = Ty::Pointer {
+            to: Box::new(ty),
+            size: 8,
+            reference: false,
+        };
+        let address = format!("&{place}");
+        let shown = if cast {
+            address.clone()
+        } else if linear::is_pointer(code, from, to, self) {
+            // `p + i * 3` of a `float *p`, given to such a variable.
+            format!("({}){address}", pointer?)
+        } else {
+            format!("(uint64_t){address}")
+        };
+        self.forget(start, end);
+        self.places.borrow_mut().push(own::Place {
+            start,
+            end,
+            member: address,
+            ty,
+            read: Read::Integer { signed: false },
+            bytes: 8,
+        });
+        own::replace(edits, text, start, end, shown, "field").then_some(())
+    }
+}

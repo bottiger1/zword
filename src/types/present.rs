@@ -96,6 +96,7 @@ mod calls;
 mod own;
 mod references;
 mod stack;
+mod sums;
 
 /// One replacement of a byte range of a stored line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -324,6 +325,8 @@ struct Context<'a> {
     /// The bytes of the frame slots and globals the inferred-types layer
     /// names, from their declarations on the page (`named_widths`).
     named_widths: HashMap<String, (u64, Read)>,
+    /// The globals the page names by a symbol, and where each is.
+    global_names: HashMap<String, u64>,
     /// How the function's text declares each variable.
     decls: HashMap<String, flow::Decl>,
     /// The struct-types layer's structures of the function, by name.
@@ -415,6 +418,13 @@ struct Context<'a> {
     /// The function's own variables declared with the type of what they
     /// hold ([`Context::plan_locals`]).
     retyped: HashMap<String, own::Retyped>,
+    /// The variables that hold a sum of others ([`Context::plan_sums`]).
+    held: HashMap<String, sums::Held>,
+    /// What the text reads and writes through the variables that hold an
+    /// address given once, and whether that is all it does with them.
+    touched: HashMap<String, (Vec<layout::Touched>, bool)>,
+    /// A line is read for the names in it alone ([`Context::plan_sums`]).
+    planning: bool,
     /// The callees whose prototype's enum result named a constant.
     result_enums: std::cell::RefCell<BTreeSet<u64>>,
     /// The type the text declares each name with ([`spellings`]).
@@ -1170,6 +1180,7 @@ fn apply_under(
                 .map(|line| line.text.as_str()),
         ),
         named_widths: named_widths(lines.iter().map(|line| line.text.as_str()), pointer_size),
+        global_names: HashMap::new(),
         decls: HashMap::new(),
         structs: fields::LocalStructs::new(),
         stated: HashMap::new(),
@@ -1188,6 +1199,9 @@ fn apply_under(
         places: std::cell::RefCell::new(Vec::new()),
         enum_arguments: std::cell::RefCell::new(Vec::new()),
         retyped: HashMap::new(),
+        held: HashMap::new(),
+        touched: HashMap::new(),
+        planning: false,
         result_enums: std::cell::RefCell::new(BTreeSet::new()),
         spellings: spellings(
             if function.is_empty() { lines } else { function }
@@ -1260,6 +1274,7 @@ fn apply_under(
     // same values ([`flow`]).
     let body = Arc::new(flow::Body::read(function, entry, pointer_size));
     context.decls = body.decls.clone();
+    context.global_names = global_names(function.iter().chain(lines));
     context.structs = body.structs.clone();
     // A variable written once, with the result of a direct call.
     context.result_vars = body
@@ -1395,6 +1410,7 @@ fn apply_under(
             neighbours.keep_stack_types(entry, context.stack_types(function));
         }
     }
+    context.plan_sums(function);
     let mut places = Vec::with_capacity(lines.len());
     let mut arguments = Vec::with_capacity(lines.len());
     let mut edits = Vec::with_capacity(lines.len());
@@ -3441,9 +3457,12 @@ impl Context<'_> {
                 edits.push(edit);
                 continue;
             }
+            // A parameter, a variable, or a global declared with its type.
+            let own = matches!(token.kind, TokenKind::Param | TokenKind::Local)
+                || token.kind == TokenKind::Global && self.retyped.contains_key(original);
             // An access through a typed variable in another form the
             // printer writes (`p[k]`, `*p`, `*(T*)(p + k /* N bytes */)`).
-            if matches!(token.kind, TokenKind::Param | TokenKind::Local)
+            if own
                 && self.vars.contains_key(original)
                 && let Some(edit) = self.access(text, start, original)
                 && edits.last().is_none_or(|last| last.end <= edit.start)
@@ -3452,7 +3471,7 @@ impl Context<'_> {
                 edits.push(edit);
                 continue;
             }
-            if matches!(token.kind, TokenKind::Param | TokenKind::Local)
+            if own
                 && self.vars.contains_key(original)
                 && let Some(edit) = self.member_address(text, start, original)
                 && edits.last().is_none_or(|last| last.end <= edit.start)
@@ -3530,7 +3549,7 @@ impl Context<'_> {
             }
             match (token.kind, token.entity) {
                 // Only a typed variable gets a name here.
-                (TokenKind::Param | TokenKind::Local, _) if self.vars.contains_key(original) => {
+                _ if own && self.vars.contains_key(original) => {
                     let shown = self.display(original);
                     // A pointer the text computes with (`p + k`, `p[k]`,
                     // `*p`, `p++`): the type it is shown with would step
@@ -3702,6 +3721,7 @@ impl Context<'_> {
             edits.extend(prototyped);
             edits.sort_by_key(|edit| (edit.start, edit.end));
         }
+        self.computed_places(text, edits);
         for change in cut {
             own::replace(
                 edits,
@@ -9634,6 +9654,44 @@ impl flow::Stated for Context<'_> {
         self.member_type(&to, offset, bytes)
     }
 
+    fn element(
+        &mut self,
+        pointer: &Ty,
+        offset: i64,
+        scales: &[i64],
+        bytes: Option<u64>,
+    ) -> Option<Ty> {
+        let Ty::Pointer { to, .. } = self.strip(pointer) else {
+            return None;
+        };
+        self.scaled_member(&to, offset, scales, bytes, &[])
+            .map(|(_, ty)| ty)
+    }
+
+    fn begins(&self, outer: &Ty, inner: &Ty) -> bool {
+        let (Ty::Pointer { to: outer, .. }, Ty::Pointer { to: inner, .. }) =
+            (self.strip(outer), self.strip(inner))
+        else {
+            return false;
+        };
+        let inner = self.canonical(&inner, 0);
+        let mut at = *outer;
+        for _ in 0..16 {
+            let Some(base) = self.aggregate(&at).and_then(|def| {
+                def.fields
+                    .into_iter()
+                    .find(|field| field.offset == 0 && field.name.starts_with("__base_"))
+            }) else {
+                return false;
+            };
+            if self.canonical(&base.ty, 0) == inner {
+                return true;
+            }
+            at = base.ty;
+        }
+        false
+    }
+
     fn travels(&self, ty: &Ty) -> bool {
         let Ty::Pointer { to, .. } = self.strip(ty) else {
             return false;
@@ -10222,6 +10280,43 @@ pub(crate) fn safe_signature(sig: &Signature) -> Signature {
     safe
 }
 
+/// The globals `lines` name, and where each is; none that two addresses go
+/// by.
+fn global_names<'l>(lines: impl Iterator<Item = &'l SourceLine>) -> HashMap<String, u64> {
+    let mut names: HashMap<String, Option<u64>> = HashMap::new();
+    for line in lines {
+        for token in &line.tokens {
+            let start = token.start as usize;
+            let Some(shown) = line.text.get(start..start + usize::from(token.len)) else {
+                continue;
+            };
+            // `&g /* 0x4028 */` is one token.
+            let name = shown.strip_prefix('&').unwrap_or(shown);
+            let name = name.split_once(" /*").map_or(name, |(name, _)| name);
+            let address = match token.entity {
+                Some(EntityRef::Address { address }) => Some(address),
+                Some(_) => None,
+                None => name
+                    .strip_prefix("g_")
+                    .and_then(|hex| u64::from_str_radix(hex, 16).ok()),
+            };
+            if token.kind == TokenKind::Global
+                && is_identifier(name)
+                && let Some(address) = address
+            {
+                names
+                    .entry(name.to_owned())
+                    .and_modify(|known| *known = known.filter(|known| *known == address))
+                    .or_insert(Some(address));
+            }
+        }
+    }
+    names
+        .into_iter()
+        .filter_map(|(name, address)| Some((name, address?)))
+        .collect()
+}
+
 fn path_text(base: &str, path: &[PathStep], arrow: bool) -> String {
     let mut out = base.to_owned();
     let mut first = true;
@@ -10379,7 +10474,23 @@ impl Context<'_> {
         if self.spellings.get(ident).map(String::as_str) != Some("uint64_t") {
             return None;
         }
-        let address = u64::from_str_radix(ident.strip_prefix("g_")?, 16).ok()?;
+        let hex = ident.strip_prefix("g_");
+        let address = match self.global_names.get(ident) {
+            Some(address) => *address,
+            None => u64::from_str_radix(hex?, 16).ok()?,
+        };
+        let (name, pointer) = self.global_pointer(address)?;
+        // Declared as the pointer it is ([`Context::plan_locals`]).
+        if self.retyped.contains_key(ident) {
+            return Some((name, pointer));
+        }
+        let shown = format!("(({}){name})", c::render(&pointer, ""));
+        Some((shown, pointer))
+    }
+
+    /// The name and the type of the global at `address`, where the set types
+    /// it as a pointer to a structure.
+    fn global_pointer(&self, address: u64) -> Option<(String, Ty)> {
         let global = self.globals.get(&address)?;
         let Ty::Pointer { to, size, .. } = self.strip(&global.ty) else {
             return None;
@@ -10395,8 +10506,7 @@ impl Context<'_> {
             .global_name(address)
             .map(str::to_owned)
             .or_else(|| global.name.clone())?;
-        let shown = format!("(({}){name})", c::render(&pointer, ""));
-        Some((shown, pointer))
+        Some((name, pointer))
     }
 
     fn eval(&mut self, node: &Node, depth: usize) -> Option<Shown> {
@@ -11096,7 +11206,11 @@ mod tests {
             ),
             (
                 "    *(uint64_t*)(rdi + 0x8) = *(uint64_t*)(rdi + 0x8) + 0x10;",
-                "    c->next = (uint64_t)c->next + 0x10;",
+                "    c->next = (uint64_t)&c->next->in;",
+            ),
+            (
+                "    *(uint64_t*)(rdi + 0x8) = *(uint64_t*)(rdi + 0x8) + 0x11;",
+                "    c->next = (uint64_t)c->next + 0x11;",
             ),
             (
                 "    *(uint64_t*)(rdi + 0x8) += 0x10;",

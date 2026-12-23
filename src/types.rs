@@ -26,6 +26,7 @@ pub mod debug;
 pub mod dwarf;
 pub mod flow;
 pub mod layout;
+mod linear;
 pub mod model;
 pub(crate) mod operand;
 pub mod pdb;

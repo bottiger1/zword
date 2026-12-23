@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::types::c::{Resolver, render};
-use crate::types::model::{Abi, DefKind, Encoding, MAX_TYPE_DEPTH, Ty, TypeDef};
+use crate::types::model::{Abi, DefKind, Encoding, Field, MAX_TYPE_DEPTH, Ty, TypeDef};
 
 /// The largest struct, union or variable accepted (4 GiB).
 pub const MAX_OBJECT_SIZE: u64 = 1 << 32;
@@ -598,6 +598,575 @@ pub fn member_at_checked(
     }
 }
 
+/// A step of an access path some of whose indices are computed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScaledStep {
+    Field(String),
+    /// `at` and each term (by its place in the scales) that many times.
+    Index {
+        at: i64,
+        terms: Vec<(usize, i64)>,
+    },
+}
+
+/// What is known to be read or written from an address on: `size` bytes at
+/// `delta`. `float` where they are computed with as a floating-point number:
+/// otherwise they may still be one, which compilers move in integer
+/// registers too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Touched {
+    pub delta: i64,
+    pub size: u64,
+    pub float: bool,
+}
+
+/// What a pointer to `pointee` reaches at `offset` bytes and `scales` times
+/// values that are not known: the access path, its first step the index
+/// from the pointer, and the type there. With `size`, a member of exactly
+/// that many bytes; without, the outermost element or member that starts
+/// there.
+///
+/// The address is the same whichever array the values index, but the name
+/// is not, and the constant alone does not say which it is: `a[i - 1]`
+/// starts before `a`, where another member lies. So every array that could
+/// be indexed is found, and one is taken only where it is
+/// - the one the constant is the start of, each value times the size of an
+///   element of its own dimension;
+/// - the only one the constant lies in, with none behind it as near as its
+///   own start is; or
+/// - the only one the constant lies one element before (`a[i - 1]`), where
+///   `touched` are members of it and, for values of one size, not of what
+///   lies at the constant itself: `(&v.x)[i]` runs over members that are no
+///   array.
+///
+/// An index that is a multiple of a value gives way to one that is the value
+/// itself, wherever that array is, is taken only of the one array there is,
+/// and is none where the multiple is the array's length or more.
+///
+/// An array whose elements have no members of the sizes of `touched`, or
+/// none that is a floating-point number where one is, is left out where
+/// another has.
+pub fn scaled_member_at(
+    pointee: &Ty,
+    offset: i64,
+    scales: &[i64],
+    size: Option<u64>,
+    touched: &[Touched],
+    abi: &Abi,
+    resolver: &dyn Resolver,
+) -> Option<(Vec<ScaledStep>, Ty)> {
+    let (element, _) = size_align(pointee, abi, resolver)?;
+    let element = i64::try_from(element).ok().filter(|size| *size > 0)?;
+    if scales.iter().any(|scale| *scale <= 0) {
+        return None;
+    }
+    let mut scaled = Scaled {
+        scales,
+        size,
+        abi,
+        r: resolver,
+        steps: MAX_MEMBER_STEPS,
+        found: Vec::new(),
+        arrays: 0,
+        diagonal: false,
+    };
+    let all: Vec<usize> = (0..scales.len()).collect();
+    let (terms, left) = scaled.taken(&all, element);
+    let at = offset.div_euclid(element);
+    if terms.is_empty() && at != 0 {
+        return None;
+    }
+    let within = offset.rem_euclid(element);
+    let mut path = vec![ScaledStep::Index { at, terms }];
+    if left.is_empty() {
+        let within = u64::try_from(within).ok()?;
+        let ty = scaled.settled(pointee, within, &mut path)?;
+        return Some((path, ty));
+    }
+    let left_scales: Vec<i64> = left.iter().map(|term| scales[*term]).collect();
+    scaled.arrays(pointee, within, 0, &left, 0, &mut path)?;
+    let mut found = std::mem::take(&mut scaled.found);
+    // An address the text goes on from into other members is not of the array
+    // it lies in, but what the addresses of several have in common.
+    found.retain(|reach| {
+        touched.iter().all(|touched| {
+            let at = within
+                .saturating_add(touched.delta)
+                .saturating_sub(reach.start);
+            touched.delta >= 0 && reach.length.is_none_or(|length| at < length)
+        })
+    });
+    let fits = |reach: &Reached| {
+        !touched.is_empty()
+            && touched.iter().all(|touched| {
+                within
+                    .checked_add(touched.delta)
+                    .is_some_and(|at| reach.holds(at, touched, abi, resolver))
+            })
+    };
+    // `b[i][i - 1]` adds the bytes of a row and of an element for each `i`,
+    // which is no index of `b` and may be one of another array: a whole
+    // number of its elements, or the bytes of one.
+    let (alone, diagonal) = (scaled.arrays == 1, scaled.diagonal);
+    // Members of one union lie in one place: any of them, one the values
+    // index as they are before the others.
+    let one = |list: &[&Reached]| {
+        let first = list.iter().find(|reach| reach.natural).or(list.first())?;
+        list.iter()
+            .all(|other| other.overlaps(first))
+            .then(|| Some((first.path.clone(), first.ty.clone()?)))
+            .flatten()
+    };
+    let start: Vec<&Reached> = found
+        .iter()
+        .filter(|reach| reach.begins() && reach.ty.is_some())
+        .collect();
+    if !start.is_empty() {
+        return one(&start);
+    }
+    let mut left: Vec<&Reached> = found.iter().filter(|reach| fits(reach)).collect();
+    let fitting = !left.is_empty();
+    if !fitting {
+        left = found.iter().collect();
+    }
+    if diagonal || !alone && !left.iter().any(|reach| reach.natural) {
+        return None;
+    }
+    // `a[i * 8]` is the less likely where `e[i - 2]` may be meant.
+    let direct = left.iter().any(|reach| reach.natural);
+    let (inside, behind): (Vec<&Reached>, Vec<&Reached>) =
+        left.into_iter().partition(|reach| reach.at >= 0);
+    let less = |list: &[&Reached]| direct && !list.iter().any(|reach| reach.natural);
+    if let Some(at) = inside.iter().map(|reach| reach.at).max() {
+        // `a[i + 62]` or `b[i - 2]`.
+        return if less(&inside) || behind.iter().any(|reach| -reach.at <= at.max(1)) {
+            None
+        } else {
+            one(&inside)
+        };
+    }
+    let near: Vec<&Reached> = behind.into_iter().filter(|reach| reach.at == -1).collect();
+    // Values of two sizes run over no plain members.
+    let rows = left_scales.iter().any(|scale| *scale != left_scales[0]);
+    if !fitting
+        || less(&near)
+        || !rows
+            && touched
+                .iter()
+                .any(|touched| scaled.plain(pointee, within, touched))
+    {
+        return None;
+    }
+    one(&near)
+}
+
+/// An array the terms may index.
+struct Reached {
+    path: Vec<ScaledStep>,
+    /// None where nothing of the size asked for is there: a load of fewer
+    /// bytes than the member has, or no member.
+    ty: Option<Ty>,
+    /// The outermost array indexed: where it starts, its length, and the
+    /// bytes of its element.
+    start: i64,
+    length: Option<i64>,
+    element: Ty,
+    step: i64,
+    /// The outermost index the constant gives.
+    at: i64,
+    /// Every other index the constant gives is 0.
+    first: bool,
+    /// Every dimension has one value at most, and that as it is.
+    natural: bool,
+}
+
+impl Reached {
+    /// The constant is where it starts, and what is added are indices of
+    /// more than one element.
+    fn begins(&self) -> bool {
+        self.at == 0
+            && self.first
+            && self.natural
+            && self.length.is_none_or(|length| length > self.step)
+    }
+
+    fn overlaps(&self, other: &Reached) -> bool {
+        let end = |of: &Reached| of.length.map_or(i64::MAX, |length| of.start + length);
+        self.start < end(other) && other.start < end(self)
+    }
+
+    /// Whether the element has a member that can be `touched`, which is `at` bytes from where the arrays are searched.
+    /// What the inner dimensions add is a whole number of their elements,
+    /// so the place in the innermost one is the same.
+    fn holds(&self, at: i64, touched: &Touched, abi: &Abi, r: &dyn Resolver) -> bool {
+        let Ok(rel) = u64::try_from((at - self.start).rem_euclid(self.step)) else {
+            return false;
+        };
+        let mut wrapper = TypeDef::new(DefKind::Struct, "");
+        wrapper.fields.push(Field {
+            name: String::new(),
+            ty: self.element.clone(),
+            offset: 0,
+            bits: None,
+        });
+        if touched.float {
+            return member_at(&wrapper, rel, touched.size, abi, r)
+                .is_some_and(|(_, ty)| is_float(&ty, r));
+        }
+        // Compilers load only the bytes of a member that count: the low ones
+        // for `(int)e->q`.
+        member_at(&wrapper, rel, touched.size, abi, r).is_some()
+            || [2, 4, 8].into_iter().any(|size| {
+                let start = rel - rel % size;
+                size > touched.size
+                    && rel + touched.size <= start + size
+                    && member_at(&wrapper, start, size, abi, r).is_some()
+            })
+    }
+}
+
+/// Whether `ty` is a floating-point type, through typedefs and qualifiers.
+fn is_float(ty: &Ty, r: &dyn Resolver) -> bool {
+    let mut t = ty.clone();
+    for _ in 0..=MAX_RESOLVE_DEPTH {
+        match t {
+            Ty::Qualified { ty, .. } => t = *ty,
+            Ty::Named {
+                kind: DefKind::Typedef,
+                ref name,
+            } => match r.lookup(DefKind::Typedef, name).and_then(|def| def.target) {
+                Some(target) => t = target,
+                None => return false,
+            },
+            Ty::Base { encoding, .. } => return encoding == Encoding::Float,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// State of one [`scaled_member_at`] lookup.
+struct Scaled<'a> {
+    scales: &'a [i64],
+    size: Option<u64>,
+    abi: &'a Abi,
+    r: &'a dyn Resolver,
+    steps: u32,
+    found: Vec<Reached>,
+    /// The arrays passed, each dimension one.
+    arrays: usize,
+    /// A scale is the bytes of a row and of its element, of one of them.
+    diagonal: bool,
+}
+
+impl Scaled<'_> {
+    /// The terms that index elements of `element` bytes, and the others.
+    fn taken(&self, terms: &[usize], element: i64) -> (Vec<(usize, i64)>, Vec<usize>) {
+        let (taken, left): (Vec<usize>, Vec<usize>) = terms
+            .iter()
+            .partition(|&&term| self.scales[term] % element == 0);
+        let taken = taken
+            .into_iter()
+            .map(|term| (term, self.scales[term] / element))
+            .collect();
+        (taken, left)
+    }
+
+    /// What `ty` has at `rel`, where no term is left.
+    fn settled(&self, ty: &Ty, rel: u64, path: &mut Vec<ScaledStep>) -> Option<Ty> {
+        let size = match self.size {
+            Some(size) => size,
+            None if rel == 0 => return Some(ty.clone()),
+            None => return self.starting(ty, rel, path, 0),
+        };
+        let mut wrapper = TypeDef::new(DefKind::Struct, "");
+        wrapper.fields.push(Field {
+            name: String::new(),
+            ty: ty.clone(),
+            offset: 0,
+            bits: None,
+        });
+        let (steps, ty) = member_at(&wrapper, rel, size, self.abi, self.r)?;
+        path.extend(steps.into_iter().map(|step| match step {
+            PathStep::Field(name) => ScaledStep::Field(name),
+            PathStep::Index(at) => ScaledStep::Index {
+                at: at as i64,
+                terms: Vec::new(),
+            },
+        }));
+        Some(ty)
+    }
+
+    /// The outermost member that starts at `rel` of `ty`; none in a union,
+    /// whose members share the address.
+    fn starting(&self, ty: &Ty, rel: u64, path: &mut Vec<ScaledStep>, depth: usize) -> Option<Ty> {
+        if depth > MAX_RESOLVE_DEPTH {
+            return None;
+        }
+        if rel == 0 {
+            return Some(ty.clone());
+        }
+        if let Some((of, count)) = array_of(ty, self.r) {
+            let (element, _) = size_align(&of, self.abi, self.r)?;
+            let at = rel.checked_div(element)?;
+            if count.is_some_and(|count| at >= count) {
+                return None;
+            }
+            path.push(ScaledStep::Index {
+                at: i64::try_from(at).ok()?,
+                terms: Vec::new(),
+            });
+            return self.starting(&of, rel % element, path, depth + 1);
+        }
+        let def = aggregate_of(ty, self.r)?;
+        if def.kind == DefKind::Union {
+            return None;
+        }
+        let field = def.fields.iter().find(|field| {
+            field.bits.is_none()
+                && field.offset <= rel
+                && size_align(&field.ty, self.abi, self.r)
+                    .is_some_and(|(size, _)| rel - field.offset < size)
+        })?;
+        if !field.name.is_empty() {
+            path.push(ScaledStep::Field(field.name.clone()));
+        }
+        self.starting(&field.ty, rel - field.offset, path, depth + 1)
+    }
+
+    /// Whether a member that is part of no array of the scales lies where
+    /// `touched` is, with its bytes and its kind.
+    fn plain(&self, pointee: &Ty, within: i64, touched: &Touched) -> bool {
+        let Some(at) = within
+            .checked_add(touched.delta)
+            .and_then(|at| u64::try_from(at).ok())
+        else {
+            return false;
+        };
+        let mut wrapper = TypeDef::new(DefKind::Struct, "");
+        wrapper.fields.push(Field {
+            name: String::new(),
+            ty: pointee.clone(),
+            offset: 0,
+            bits: None,
+        });
+        match member_at_checked(&wrapper, at, touched.size, self.abi, self.r) {
+            Ok(Some((_, ty))) => !touched.float || is_float(&ty, self.r),
+            Ok(None) => false,
+            Err(_) => true,
+        }
+    }
+
+    /// Finds the arrays in `ty`, which starts at `base`, that every one of
+    /// `terms` indexes when the constant is `rel` from where the search
+    /// started. None where the search is cut.
+    fn arrays(
+        &mut self,
+        ty: &Ty,
+        rel: i64,
+        base: i64,
+        terms: &[usize],
+        depth: usize,
+        path: &mut Vec<ScaledStep>,
+    ) -> Option<()> {
+        if depth > MAX_RESOLVE_DEPTH || self.steps == 0 {
+            return None;
+        }
+        self.steps -= 1;
+        if array_of(ty, self.r).is_some() {
+            self.passed(ty, rel - base);
+            if let Some(mut reached) = self.indexed(ty, rel - base, terms, path) {
+                reached.start = base;
+                self.found.push(reached);
+            }
+            // An array of structures that hold the array, at one element.
+            let Some((of, count)) = array_of(ty, self.r) else {
+                return Some(());
+            };
+            let Some((element, _)) = size_align(&of, self.abi, self.r) else {
+                return Some(());
+            };
+            let element = i64::try_from(element).ok().filter(|size| *size > 0);
+            let (Some(element), true) = (element, rel >= base) else {
+                return Some(());
+            };
+            let at = (rel - base) / element;
+            if terms.iter().any(|term| self.scales[*term] % element == 0)
+                || count.is_some_and(|count| at.unsigned_abs() >= count)
+            {
+                return Some(());
+            }
+            path.push(ScaledStep::Index {
+                at,
+                terms: Vec::new(),
+            });
+            let done = self.arrays(&of, rel, base + at * element, terms, depth + 1, path);
+            path.pop();
+            return done;
+        }
+        let Some(def) = aggregate_of(ty, self.r) else {
+            return Some(());
+        };
+        for field in &def.fields {
+            if field.bits.is_some() {
+                continue;
+            }
+            let Ok(offset) = i64::try_from(field.offset) else {
+                return None;
+            };
+            let length = path.len();
+            if !field.name.is_empty() {
+                path.push(ScaledStep::Field(field.name.clone()));
+            }
+            let done = self.arrays(&field.ty, rel, base + offset, terms, depth + 1, path);
+            path.truncate(length);
+            done?;
+        }
+        Some(())
+    }
+
+    /// Counts the array `ty`, and whether one value may index two of its
+    /// dimensions where the constant is `rel` bytes from its start: in it,
+    /// or up to two of each before (`b[i - 2][i - 2]`).
+    fn passed(&mut self, ty: &Ty, rel: i64) {
+        let whole = size_align(ty, self.abi, self.r)
+            .and_then(|(size, _)| i64::try_from(size).ok())
+            .filter(|size| *size > 0);
+        let mut rows: Vec<i64> = Vec::new();
+        let mut at = ty.clone();
+        while let Some((of, _)) = array_of(&at, self.r) {
+            self.arrays += 1;
+            if let Some((size, _)) = size_align(&of, self.abi, self.r)
+                && let Ok(size) = i64::try_from(size)
+            {
+                self.diagonal |= rows.iter().any(|row| {
+                    let both = row.saturating_add(size);
+                    self.scales.contains(&both)
+                        && rel >= both.saturating_mul(-2)
+                        && whole.is_none_or(|whole| rel < whole)
+                });
+                rows.push(size);
+            }
+            at = of;
+        }
+    }
+
+    /// The array `ty` indexed by every one of `terms`, `rel` bytes from its
+    /// start on.
+    fn indexed(&self, ty: &Ty, rel: i64, terms: &[usize], path: &[ScaledStep]) -> Option<Reached> {
+        let (of, count) = array_of(ty, self.r)?;
+        let (element, _) = size_align(&of, self.abi, self.r)?;
+        let step = i64::try_from(element).ok().filter(|size| *size > 0)?;
+        let count = match count {
+            Some(count) => Some(i64::try_from(count).ok()?),
+            None => None,
+        };
+        let length = match count {
+            Some(count) => Some(count.checked_mul(step)?),
+            None => None,
+        };
+        if length.is_some_and(|length| rel >= length) {
+            return None;
+        }
+        let mut reached = Reached {
+            path: path.to_vec(),
+            ty: None,
+            start: 0,
+            length,
+            element: of,
+            step,
+            at: rel.div_euclid(step),
+            first: true,
+            natural: true,
+        };
+        let (mut at_type, mut rel, mut left) = (ty.clone(), rel, terms.to_vec());
+        while !left.is_empty() {
+            let Some((of, count)) = array_of(&at_type, self.r) else {
+                // Structures of the array hold the next one.
+                return self.nested(reached, &at_type, rel, &left);
+            };
+            let (element, _) = size_align(&of, self.abi, self.r)?;
+            let element = i64::try_from(element).ok().filter(|size| *size > 0)?;
+            let (taken, others) = self.taken(&left, element);
+            let at = rel.div_euclid(element);
+            if taken.is_empty() && (at < 0 || count.is_some_and(|count| at.unsigned_abs() >= count))
+            {
+                return None;
+            }
+            let whole =
+                |times: i64| times > 1 && count.is_some_and(|count| times.unsigned_abs() >= count);
+            if taken.iter().any(|(_, times)| whole(*times)) {
+                return None;
+            }
+            reached.first &= at == 0 || reached.path.len() == path.len();
+            reached.natural &= match taken.as_slice() {
+                [] => true,
+                [(_, times)] => *times == 1,
+                _ => false,
+            };
+            reached.path.push(ScaledStep::Index { at, terms: taken });
+            rel = rel.rem_euclid(element);
+            left = others;
+            at_type = of;
+        }
+        let within = u64::try_from(rel).ok()?;
+        reached.ty = self.settled(&at_type, within, &mut reached.path);
+        Some(reached)
+    }
+
+    /// The rest of `terms` in an array inside the structure `ty`, an
+    /// element of the array `outer` indexes.
+    fn nested(&self, mut outer: Reached, ty: &Ty, rel: i64, terms: &[usize]) -> Option<Reached> {
+        let mut inner = Scaled {
+            scales: self.scales,
+            size: self.size,
+            abi: self.abi,
+            r: self.r,
+            steps: self.steps,
+            found: Vec::new(),
+            arrays: 0,
+            diagonal: false,
+        };
+        let mut path = outer.path.clone();
+        inner.arrays(ty, rel, 0, terms, 1, &mut path)?;
+        if inner.found.iter().any(|reach| reach.ty.is_some()) {
+            inner.found.retain(|reach| reach.ty.is_some());
+        }
+        // Which of several is not said here.
+        let first = inner.found.iter().position(Reached::begins);
+        let one = match (first, inner.found.len()) {
+            (Some(first), _) => inner.found.swap_remove(first),
+            (None, 1) if inner.found[0].at >= 0 => inner.found.remove(0),
+            _ => return None,
+        };
+        outer.path = one.path;
+        outer.ty = one.ty;
+        outer.first &= one.at == 0 && one.first;
+        outer.natural &= one.natural;
+        Some(outer)
+    }
+}
+
+/// The struct or union `ty` names, through typedefs and qualifiers.
+fn aggregate_of(ty: &Ty, r: &dyn Resolver) -> Option<TypeDef> {
+    let mut t = ty.clone();
+    for _ in 0..=MAX_RESOLVE_DEPTH {
+        match t {
+            Ty::Qualified { ty, .. } => t = *ty,
+            Ty::Named {
+                kind: DefKind::Typedef,
+                ref name,
+            } => t = r.lookup(DefKind::Typedef, name)?.target?,
+            Ty::Named {
+                kind: kind @ (DefKind::Struct | DefKind::Union),
+                ref name,
+            } => return r.lookup(kind, name).filter(|def| !def.declaration_only),
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// State of one [`member_at_checked`] lookup.
 ///
 /// Two memos keep a lookup linear in the distinct aggregates it reaches:
@@ -748,7 +1317,177 @@ impl Search<'_> {
 mod tests {
     use super::*;
     use crate::types::c::{NoTypes, ParseOptions, parse};
-    use crate::types::model::{Encoding, Field};
+
+    /// The place `offset` and `scales` reach from a `struct s *`, as text.
+    fn scaled(text: &str, offset: i64, scales: &[i64], touched: Option<Touched>) -> Option<String> {
+        let abi = Abi::SYSV_X86_64;
+        let types = lay(text, abi);
+        let pointee = Ty::Named {
+            kind: DefKind::Struct,
+            name: "s".into(),
+        };
+        let size = touched.map(|touched| touched.size);
+        let touched: Vec<Touched> = touched.into_iter().collect();
+        let (path, _) = scaled_member_at(
+            &pointee,
+            offset,
+            scales,
+            size,
+            &touched,
+            &abi,
+            &Defs(&types),
+        )?;
+        Some(
+            path.iter()
+                .map(|step| match step {
+                    ScaledStep::Field(name) => format!(".{name}"),
+                    ScaledStep::Index { at, terms } => {
+                        let terms: String = terms
+                            .iter()
+                            .map(|(term, times)| format!("{times}*{}+", ["i", "j"][*term]))
+                            .collect();
+                        format!("[{terms}{at}]")
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    fn read(size: u64, float: bool) -> Option<Touched> {
+        Some(Touched {
+            delta: 0,
+            size,
+            float,
+        })
+    }
+
+    #[test]
+    fn a_computed_index_is_of_the_array_it_can_only_be_of() {
+        // 0x48 bytes, then 102 rows of 3 integers, then as many of vectors.
+        let text = "struct v { float x, y, z; }; struct s { float up[3]; short pad[30]; \
+            int seen[102][3]; struct v at[102][3]; int tail; };";
+        // `seen[i - 1][j]`: what lies before is of another size.
+        assert_eq!(
+            scaled(text, 60, &[12, 4], read(4, false)).as_deref(),
+            Some("[0].seen[1*i+-1][1*j+0]")
+        );
+        // `at[i - 1][j].x`: the constant lies in `seen`, which has no float.
+        assert_eq!(
+            scaled(text, 72 + 102 * 12 - 36, &[36, 12], read(4, true)).as_deref(),
+            Some("[0].at[1*i+-1][1*j+0].x")
+        );
+        // Moved in an integer register it can be either.
+        assert_eq!(
+            scaled(text, 72 + 102 * 12 - 36, &[36, 12], read(4, false)),
+            None
+        );
+        assert_eq!(scaled(text, 72 + 102 * 12 - 36, &[36, 12], None), None);
+        assert_eq!(
+            scaled(text, 72, &[12, 4], read(4, false)).as_deref(),
+            Some("[0].seen[1*i+0][1*j+0]")
+        );
+        assert_eq!(
+            scaled(text, 72 + 12, &[12, 4], read(4, false)).as_deref(),
+            Some("[0].seen[1*i+1][1*j+0]")
+        );
+    }
+
+    #[test]
+    fn an_index_two_arrays_may_have_is_of_neither() {
+        let text = "struct s { int a[64]; int b[64]; };";
+        let at = |offset| scaled(text, offset, &[4], read(4, false));
+        assert_eq!(at(0).as_deref(), Some("[0].a[1*i+0]"));
+        assert_eq!(at(4).as_deref(), Some("[0].a[1*i+1]"));
+        assert_eq!(at(256).as_deref(), Some("[0].b[1*i+0]"));
+        // `a[i + 63]` or `b[i - 1]`, `a[i + 62]` or `b[i - 2]`.
+        assert_eq!(at(252), None);
+        assert_eq!(at(248), None);
+        // `(&p->x)[i]` runs over members that are no array.
+        let text = "struct s { float x, y, z, a[8]; };";
+        for offset in [0, 4, 8] {
+            assert_eq!(scaled(text, offset, &[4], read(4, true)), None, "{offset}");
+        }
+        assert_eq!(
+            scaled(text, 12, &[4], read(4, true)).as_deref(),
+            Some("[0].a[1*i+0]")
+        );
+        // Two elements before is no index from 1.
+        let text = "struct s { short n[8]; int a[8]; };";
+        assert_eq!(scaled(text, 8, &[4], read(4, false)), None);
+        assert_eq!(
+            scaled(text, 12, &[4], read(4, false)).as_deref(),
+            Some("[0].a[1*i+-1]")
+        );
+        // `e[i - 1]` starts where `head` does.
+        let text = "struct e { int k; int v[9]; }; struct s { int head[10]; struct e e[8]; };";
+        assert_eq!(scaled(text, 0, &[40], read(4, false)), None);
+        assert_eq!(
+            scaled(text, 40, &[40], read(4, false)).as_deref(),
+            Some("[0].e[1*i+0].k")
+        );
+        assert_eq!(
+            scaled(text, 44, &[40, 4], read(4, false)).as_deref(),
+            Some("[0].e[1*i+0].v[1*j+0]")
+        );
+    }
+
+    #[test]
+    fn an_address_other_members_are_read_from_is_of_no_array() {
+        // `s + i * 8`, which `b[i]` and `c[i]` have in common.
+        let text = "struct s { long a[8]; long b[8]; double c[8]; };";
+        let through = |delta| {
+            Some(Touched {
+                delta,
+                size: 8,
+                float: false,
+            })
+        };
+        assert_eq!(scaled(text, 0, &[8], through(64)), None);
+        assert_eq!(
+            scaled(text, 0, &[8], through(0)).as_deref(),
+            Some("[0].a[1*i+0]")
+        );
+    }
+
+    #[test]
+    fn a_multiple_as_the_index_gives_way_to_the_value_itself() {
+        // `e[i - 2].k` starts where `a` does; `a[i * 8]` has one element.
+        let e = "struct e { long q; int k; int v[5]; };";
+        let text = format!("{e} struct s {{ long n; int a[8]; int b[8]; struct e e[8]; }};");
+        let at = |offset| scaled(&text, offset, &[32], read(4, false));
+        assert_eq!(at(16), None);
+        assert_eq!(at(48), None);
+        assert_eq!(at(80).as_deref(), Some("[0].e[1*i+0].k"));
+        // Nor where the array is long enough for some of them.
+        let text = format!("{e} struct s {{ long n; int a[16]; struct e e[8]; }};");
+        assert_eq!(scaled(&text, 16, &[32], read(4, false)), None);
+        // `b[i][i - 1]` as `a[i * 4 + 7]`, or as `v[i + 7]`.
+        let text = "struct s { float a[64]; float b[8][3]; };";
+        assert_eq!(scaled(text, 252, &[16], read(4, true)), None);
+        let of = "struct v { float x, y, z, w; }; struct s { struct v v[8]; float b[8][3]; };";
+        assert_eq!(scaled(of, 124, &[16], read(4, true)), None);
+        assert_eq!(
+            scaled(of, 12, &[16], read(4, true)).as_deref(),
+            Some("[0].v[1*i+0].w")
+        );
+        // An array that far off is not the one.
+        let text = "struct v { float x, y, z, w; };\
+                    struct s { int n; struct v v[8]; int a[8]; float b[8][3]; };";
+        assert_eq!(
+            scaled(text, 20, &[16], read(4, true)).as_deref(),
+            Some("[0].v[1*i+1].x")
+        );
+        // `(int)d[i - 1].q`, whose low bytes alone are loaded, or `c[i + 7].w`.
+        let text = "struct c { long q; int k; float f; char w[4]; void *p; };\
+                    struct s { struct c c[8]; double n[2]; struct c d[8]; };";
+        assert_eq!(scaled(text, 240, &[32], read(4, false)), None);
+        // Without the other array there is no other reading.
+        let text = "struct s { long n; int a[16]; };";
+        assert_eq!(
+            scaled(text, 16, &[32], read(4, false)).as_deref(),
+            Some("[0].a[8*i+2]")
+        );
+    }
 
     // The structs below were laid out by clang 18.1.3
     // (`-Xclang -fdump-record-layouts -fsyntax-only`) for x86_64-linux-gnu,
