@@ -2656,7 +2656,7 @@ pub(super) fn own_slot_call(
             }
             let base = base.class?;
             let table = model.vtable_of(base, 0)?;
-            if !matches!(table.end, "non_code_word" | "next_table") {
+            if !matches!(table.end, "non_code_word" | "next_table" | "symbol_end") {
                 return None;
             }
             slots = slots.max(table.slots.len());
