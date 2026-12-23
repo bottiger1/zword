@@ -6,11 +6,15 @@
 #define NOINLINE static __declspec(noinline)
 #define EXPORT extern "C" __declspec(dllexport)
 #define ABS(x) ((float)fabs(x))
+extern "C" void *_AddressOfReturnAddress(void);
+#pragma intrinsic(_AddressOfReturnAddress)
+#define SLOT() _AddressOfReturnAddress()
 extern "C" int _fltused = 0;
 #else
 #define NOINLINE static __attribute__((noinline))
 #define EXPORT extern "C"
 #define ABS(x) __builtin_fabsf(x)
+#define SLOT() ((void *)((char *)__builtin_dwarf_cfa() - 8))
 #endif
 
 struct Unit {
@@ -57,4 +61,26 @@ EXPORT float counted(Unit *unit, float x) {
     if (count > 0)
         return x;
     return unit->rate;
+}
+
+// Where the return address lies, taken after a call that leaves RAX alone.
+EXPORT void *slot(Unit *unit) {
+    clear(unit);
+    return SLOT();
+}
+
+// The same on one path, a parameter on the other.
+EXPORT void *slot_or(Unit *unit, Unit *other) {
+    clear(unit);
+    return unit->level ? (void *)other : SLOT();
+}
+
+// Returns nothing. Under MSVC the prologue copies RSP to RAX to save
+// registers, and RAX still holds that copy at the return.
+EXPORT void settle(Unit *unit, float a, float b, float c) {
+    float d = a * b, e = b * c, f = a - c, g = a + b, h = c - b;
+    float i = d * e, j = d - g, k = e * f;
+    clear(unit);
+    unit->power = a * d + b * e + c * f + g * h + i * j - k;
+    unit->rate = (a + d) * (b + e) * (c + f) * (g + h) * (i + j) * k;
 }

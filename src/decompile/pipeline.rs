@@ -4400,6 +4400,11 @@ pub(crate) fn native(
     match built {
         Ok(build) => {
             let mut function = build.function;
+            function.prologue_copy_returned =
+                matches!(
+                    calls::function_convention(&ir, side.as_ref()),
+                    Some(CallConvention::MicrosoftX64)
+                ) && crate::callee_effects::prologue_copy_returned(&ir);
             // Read before any pass removes a store into the return address.
             // A part of another function, or a landing pad's routine, starts
             // in that function's frame: its entry stack pointer does not
