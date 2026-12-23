@@ -1,0 +1,728 @@
+//! `zword vtables` on compiler output (`tests/fixtures/classes/hier.cpp`)
+//! and on copies of it with damaged class data.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use serde_json::Value;
+
+#[path = "common/native_fixtures.rs"]
+mod fixtures;
+
+const ELF: &str = "hier-gcc-O2";
+const PE: &str = "hier-msvc-O0.exe";
+const PE_BASE: u64 = 0x1_4000_0000;
+const HEADER: &str = "class\ttable\tsubobject_offset\tslot\tslot_offset\tkind\tfunction\tname\t\
+                      name_source\tdefined_by\tsource\tentry\ttable_end";
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/classes")
+        .join(name)
+}
+
+fn run(store: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+        .args(args)
+        .arg("--store")
+        .arg(store)
+        .output()
+        .expect("running zword");
+    (
+        output.status.code(),
+        String::from_utf8(output.stdout).expect("UTF-8 output"),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// One line, by column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Row {
+    class: String,
+    table: u64,
+    offset: String,
+    slot: usize,
+    kind: String,
+    function: String,
+    name: String,
+    defined_by: String,
+    source: String,
+    entry: String,
+    end: String,
+}
+
+fn number(text: &str) -> u64 {
+    u64::from_str_radix(text.strip_prefix("0x").expect(text), 16).expect(text)
+}
+
+fn rows(text: &str) -> Vec<Row> {
+    let mut lines = text.lines();
+    assert_eq!(lines.next(), Some(HEADER));
+    lines
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| {
+            let cells: Vec<&str> = line.split('\t').collect();
+            assert_eq!(cells.len(), HEADER.split('\t').count(), "{line}");
+            let slot = cells[3].parse().unwrap();
+            assert_eq!(number(cells[4]), 8 * slot as u64, "{line}");
+            Row {
+                class: cells[0].into(),
+                table: number(cells[1]),
+                offset: cells[2].into(),
+                slot,
+                kind: cells[5].into(),
+                function: cells[6].into(),
+                name: cells[7].into(),
+                defined_by: cells[9].into(),
+                source: cells[10].into(),
+                entry: cells[11].into(),
+                end: cells[12].into(),
+            }
+        })
+        .collect()
+}
+
+fn export(store: &Path, path: &Path) -> Vec<Row> {
+    let (code, out, err) = run(store, &["vtables", path.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "{}: {err}", path.display());
+    rows(&out)
+}
+
+fn table<'r>(all: &'r [Row], class: &str, offset: &str) -> Vec<&'r Row> {
+    all.iter()
+        .filter(|row| row.class == class && row.offset == offset)
+        .collect()
+}
+
+/// What the C++ source and the Itanium ABI say of the tables g++ writes:
+/// the virtual functions in the order of their declaration, two entries for
+/// a virtual destructor, those of a base first, and a second table with a
+/// thunk for the second base.
+#[test]
+fn every_slot_of_a_gcc_image_is_listed() {
+    let scratch = fixtures::Scratch::new("vtables-elf");
+    let all = export(&scratch.0.join("store"), &fixture(ELF));
+    let names = |class: &str, offset: &str| -> Vec<(String, String)> {
+        table(&all, class, offset)
+            .iter()
+            .enumerate()
+            .map(|(slot, row)| {
+                assert_eq!(row.slot, slot);
+                (row.name.clone(), row.defined_by.clone())
+            })
+            .collect()
+    };
+    let expect = |rows: &[(&str, &str)]| -> Vec<(String, String)> {
+        rows.iter()
+            .map(|&(name, class)| (name.into(), class.into()))
+            .collect()
+    };
+    assert_eq!(
+        names("Circle", "0"),
+        expect(&[
+            ("Circle::~Circle()", "Circle"),
+            ("Circle::~Circle()", "Circle"),
+            ("Circle::area() const", "Circle"),
+            ("Circle::name() const", "Circle"),
+        ])
+    );
+    assert_eq!(
+        names("Square", "0")[2..],
+        expect(&[
+            ("Square::area() const", "Square"),
+            ("Shape::name() const", "Shape"),
+        ])
+    );
+    assert_eq!(
+        names("Dog", "0")[..6],
+        expect(&[
+            ("Dog::speak() const", "Dog"),
+            ("Animal::eat(int) const", "Animal"),
+            ("Animal::sleep() const", "Animal"),
+            ("Animal::move(int) const", "Animal"),
+            ("Animal::size() const", "Animal"),
+            ("Dog::describe(int) const", "Dog"),
+        ])
+    );
+    assert_eq!(names("Dog", "0").len(), 8);
+    assert_eq!(
+        names("Widget", "0"),
+        expect(&[
+            ("Widget::label() const", "Widget"),
+            ("Widget::print() const", "Widget"),
+        ])
+    );
+    assert_eq!(
+        names("Widget", "16"),
+        expect(&[("non-virtual thunk to Widget::print() const", "-")])
+    );
+    // The image's sized `_ZTV` symbols cover every table.
+    for row in &all {
+        assert_eq!(row.source, "itanium_rtti", "{row:?}");
+        assert_eq!(row.entry, "observed", "{row:?}");
+    }
+}
+
+/// The Microsoft ABI writes one entry for the destructor. The function
+/// addresses are the words of the file at the tables. Without symbols only
+/// the first slot is certain.
+#[test]
+fn every_slot_of_a_microsoft_abi_image_is_listed() {
+    let scratch = fixtures::Scratch::new("vtables-pe");
+    let all = export(&scratch.0.join("store"), &fixture(PE));
+    let functions = |class: &str, offset: &str| -> Vec<u64> {
+        table(&all, class, offset)
+            .iter()
+            .map(|row| number(&row.function) - PE_BASE)
+            .collect()
+    };
+    assert_eq!(
+        functions("Dog", "0"),
+        [0x19b0, 0x19c0, 0x19e0, 0x19f0, 0x1a10, 0x1a20, 0x1a40]
+    );
+    assert_eq!(functions("Shape", "0"), [0x1b10, 0x1070, 0x1b30]);
+    assert_eq!(functions("Widget", "0"), [0x1ba0]);
+    assert_eq!(functions("Widget", "16"), [0x1bb0]);
+    assert_eq!(all.len(), 37);
+    let tables: BTreeSet<u64> = all.iter().map(|row| row.table).collect();
+    assert_eq!(tables.len(), 15);
+    for row in &all {
+        assert_eq!(row.source, "msvc_rtti", "{row:?}");
+        assert_eq!(row.name, format!("{}::slot_{}", row.class, row.slot));
+        assert_eq!(row.defined_by, "-", "{row:?}");
+        let entry = if row.slot == 0 {
+            "observed"
+        } else {
+            "inferred"
+        };
+        assert_eq!(row.entry, entry, "{row:?}");
+        assert_eq!(row.end, "inferred", "{row:?}");
+    }
+}
+
+/// `tests/fixtures/vtable_export`: thunks of another library are slots, and
+/// a static array of functions right after a table is not.
+#[test]
+fn a_table_ends_where_its_symbol_says() {
+    let scratch = fixtures::Scratch::new("vtables-ends");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vtable_export/ends.so");
+    let all = export(&scratch.0.join("store"), &path);
+    let shown = |class: &str, offset: &str| -> Vec<(String, String)> {
+        table(&all, class, offset)
+            .iter()
+            .map(|row| {
+                assert_eq!(row.end, "observed", "{row:?}");
+                (row.kind.clone(), row.name.clone())
+            })
+            .collect()
+    };
+    let expect = |rows: &[(&str, &str)]| -> Vec<(String, String)> {
+        rows.iter()
+            .map(|&(kind, name)| (kind.into(), name.into()))
+            .collect()
+    };
+    assert_eq!(
+        shown("U", "0"),
+        expect(&[("code", "U::u() const"), ("code", "U::u2() const")])
+    );
+    assert_eq!(
+        shown("Here", "0"),
+        expect(&[
+            ("code", "Here::first() const"),
+            ("import", "_ZNK4Both3oneEv"),
+            ("import", "_ZNK4Both3twoEv"),
+            ("code", "Here::three() const"),
+        ])
+    );
+    assert_eq!(
+        shown("Here", "16"),
+        expect(&[
+            ("import", "_ZThn16_NK4Both3oneEv"),
+            ("import", "_ZThn16_NK4Both3twoEv"),
+            ("code", "non-virtual thunk to Here::three() const"),
+        ])
+    );
+}
+
+/// The export says of each class what `zword class` says.
+#[test]
+fn the_export_and_class_agree() {
+    let scratch = fixtures::Scratch::new("vtables-class");
+    let store = scratch.0.join("store");
+    for file in [ELF, PE] {
+        let path = fixture(file);
+        let all = export(&store, &path);
+        let classes: BTreeSet<&str> = all.iter().map(|row| row.class.as_str()).collect();
+        assert!(classes.len() >= 10, "{file}: {classes:?}");
+        for class in classes {
+            let (code, out, err) = run(
+                &store,
+                &[
+                    "class",
+                    path.to_str().unwrap(),
+                    class,
+                    "--slot-limit",
+                    "1024",
+                ],
+            );
+            assert_eq!(code, Some(0), "{err}");
+            let answer: Value = serde_json::from_str(&out).unwrap();
+            let mut shown = Vec::new();
+            for table in answer["class"]["vtables"].as_array().unwrap() {
+                for slot in table["slots"].as_array().unwrap() {
+                    let text = |key: &str| slot[key].as_str().map(str::to_owned);
+                    shown.push((
+                        number(table["address"].as_str().unwrap()),
+                        table["offset"].to_string(),
+                        slot["index"].as_u64().unwrap() as usize,
+                        text("target").unwrap_or("-".into()),
+                        text("name").or(text("import")).unwrap_or("-".into()),
+                    ));
+                }
+            }
+            let listed: Vec<_> = all
+                .iter()
+                .filter(|row| row.class == class)
+                .map(|row| {
+                    (
+                        row.table,
+                        row.offset.clone(),
+                        row.slot,
+                        row.function.clone(),
+                        row.name.clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(listed, shown, "{file}: {class}");
+        }
+    }
+}
+
+#[test]
+fn out_writes_a_new_file_and_query_selects_classes() {
+    let scratch = fixtures::Scratch::new("vtables-out");
+    let store = scratch.0.join("store");
+    let path = fixture(ELF);
+    let path = path.to_str().unwrap();
+    let file = scratch.0.join("tables.tsv");
+    let out = file.to_str().unwrap();
+    let (_, printed, _) = run(&store, &["vtables", path]);
+    let (code, reply, err) = run(&store, &["vtables", path, "--out", out]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), printed);
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["status"], "complete");
+    assert_eq!(reply["slots"], rows(&printed).len());
+    // An existing file is left as it is.
+    std::fs::write(&file, "mine").unwrap();
+    let (code, reply, _) = run(&store, &["vtables", path, "--out", out]);
+    assert_ne!(code, Some(0));
+    assert!(reply.contains("exists"), "{reply}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+
+    let (_, some, _) = run(&store, &["vtables", path, "--query", "dOG"]);
+    let some = rows(&some);
+    assert_eq!(some.len(), 8);
+    assert!(some.iter().all(|row| row.class == "Dog"));
+    let (code, none, err) = run(&store, &["vtables", path, "--query", "NoSuchClass"]);
+    assert_eq!(code, Some(0));
+    assert!(rows(&none).is_empty());
+    assert!(err.contains("No table is of a class"), "{err}");
+}
+
+fn read32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+}
+
+fn read64(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+}
+
+fn put32(bytes: &mut [u8], at: usize, value: u32) {
+    bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put64(bytes: &mut [u8], at: usize, value: u64) {
+    bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+/// The sections of [`PE`]: `(RVA, file offset, file size)`.
+const RDATA: (u32, u32, u32) = (0x2000, 4608, 2560);
+const DATA: (u32, u32, u32) = (0x3000, 7168, 512);
+const RELOC: (u32, u32, u32) = (0x15000, 8704, 512);
+/// Zero words of `.data` in the file that no relocation writes.
+const PE_FREE: u32 = 0x31c0;
+
+fn pe_at(rva: u32) -> usize {
+    [RDATA, DATA, RELOC]
+        .into_iter()
+        .find(|&(start, _, size)| rva >= start && rva < start + size)
+        .map(|(start, file, _)| (file + rva - start) as usize)
+        .expect("a mapped RVA")
+}
+
+/// The entries of the base relocation directory: file offset by the RVA of
+/// the word.
+fn pe_relocations(bytes: &[u8]) -> BTreeMap<u32, usize> {
+    let mut found = BTreeMap::new();
+    let start = RELOC.1 as usize;
+    let mut at = start;
+    while at < start + 148 {
+        let (page, size) = (read32(bytes, at), read32(bytes, at + 4) as usize);
+        for entry in (at + 8..at + size).step_by(2) {
+            let word = u16::from_le_bytes([bytes[entry], bytes[entry + 1]]);
+            if word >> 12 == 10 {
+                found.insert(page + u32::from(word & 0xfff), entry);
+            }
+        }
+        at += size;
+    }
+    found
+}
+
+/// Where the parts of one class of [`PE`] are, as RVAs.
+struct Parts {
+    table: u32,
+    locator: u32,
+    descriptor: u32,
+    hierarchy: u32,
+    bases: u32,
+}
+
+fn pe_parts(bytes: &[u8], all: &[Row], class: &str) -> Parts {
+    let table = (table(all, class, "0")[0].table - PE_BASE) as u32;
+    let locator = (read64(bytes, pe_at(table - 8)) - PE_BASE) as u32;
+    let hierarchy = read32(bytes, pe_at(locator + 16));
+    Parts {
+        table,
+        locator,
+        descriptor: read32(bytes, pe_at(locator + 12)),
+        hierarchy,
+        bases: read32(bytes, pe_at(hierarchy + 12)),
+    }
+}
+
+/// What a damaged copy must still list: the original rows, but at most so
+/// many slots of `Dog`'s table, and the added `(table, functions)`.
+struct Damage {
+    name: &'static str,
+    bytes: Vec<u8>,
+    dog: usize,
+    added: Option<(u64, Vec<u64>)>,
+}
+
+fn keys(all: &[Row]) -> BTreeSet<(u64, usize, String)> {
+    all.iter()
+        .map(|row| (row.table, row.slot, row.function.clone()))
+        .collect()
+}
+
+fn check(scratch: &Path, original: &[Row], damages: Vec<Damage>) {
+    for damage in damages {
+        let path = scratch.join("damaged");
+        std::fs::write(&path, &damage.bytes).unwrap();
+        let mut found = export(&scratch.join("store"), &path);
+        // A table that lost its class is still one that a constructor
+        // stores: it is listed as such, under no class.
+        let unnamed: Vec<Row> = found
+            .extract_if(.., |row| row.source == "vtable_store")
+            .collect();
+        for row in &unnamed {
+            assert_eq!(damage.dog, 0, "{}: {row:?}", damage.name);
+            assert_eq!(row.class, format!("vtable_{:x}", row.table));
+            assert_eq!(row.entry, "inferred");
+        }
+        let dog: Vec<Row> = original
+            .iter()
+            .filter(|row| row.class == "Dog")
+            .cloned()
+            .collect();
+        assert!(
+            keys(&unnamed).is_subset(&keys(&dog)),
+            "{}: {unnamed:?}",
+            damage.name
+        );
+        let mut expected: BTreeSet<_> = original
+            .iter()
+            .filter(|row| row.class != "Dog" || row.slot < damage.dog)
+            .map(|row| (row.table, row.slot, row.function.clone()))
+            .collect();
+        if let Some((table, functions)) = damage.added {
+            for (slot, function) in functions.iter().enumerate() {
+                expected.insert((table, slot, format!("0x{function:x}")));
+            }
+        }
+        assert_eq!(keys(&found), expected, "{}", damage.name);
+    }
+}
+
+#[test]
+fn damaged_microsoft_class_data_gives_no_other_table() {
+    let scratch = fixtures::Scratch::new("vtables-pe-damage");
+    let good = std::fs::read(fixture(PE)).unwrap();
+    let original = export(&scratch.0.join("store"), &fixture(PE));
+    let relocations = pe_relocations(&good);
+    let dog = pe_parts(&good, &original, "Dog");
+    let animal = pe_parts(&good, &original, "Animal");
+    let header = pe_at(dog.table - 8);
+    let code = read64(&good, pe_at(dog.table));
+    assert!((0..8).all(|word| {
+        let rva = PE_FREE + 8 * word;
+        read64(&good, pe_at(rva)) == 0 && !relocations.contains_key(&rva)
+    }));
+    let mut damages = Vec::new();
+    let mut damage = |name, dog, change: &dyn Fn(&mut Vec<u8>)| {
+        let mut bytes = good.clone();
+        change(&mut bytes);
+        damages.push(Damage {
+            name,
+            bytes,
+            dog,
+            added: None,
+        });
+    };
+    // The word before the table.
+    damage("locator outside the image", 0, &|b| {
+        put64(b, header, PE_BASE + 0x1000_0000);
+    });
+    damage("locator in code", 0, &|b| put64(b, header, code));
+    damage("locator word pointing to itself", 0, &|b| {
+        put64(b, header, PE_BASE + u64::from(dog.table) - 8);
+    });
+    // The locator.
+    let locator = pe_at(dog.locator);
+    damage("locator's own address wrong", 0, &|b| {
+        put32(b, locator + 20, 0xffff_fff0);
+    });
+    damage("locator as its own type descriptor", 0, &|b| {
+        put32(b, locator + 12, dog.locator);
+    });
+    damage("type descriptor outside the image", 0, &|b| {
+        put32(b, locator + 12, 0xffff_fff0);
+    });
+    damage("type descriptor in code", 0, &|b| {
+        put32(b, locator + 12, (code - PE_BASE) as u32);
+    });
+    damage("hierarchy outside the image", 0, &|b| {
+        put32(b, locator + 16, 0xffff_fff0);
+    });
+    // The hierarchy says nothing of the slots.
+    let hierarchy = pe_at(dog.hierarchy);
+    damage("base count 0xffffffff", 7, &|b| {
+        put32(b, hierarchy + 8, u32::MAX);
+    });
+    damage("base array outside the image", 7, &|b| {
+        put32(b, hierarchy + 12, 0xffff_fff0);
+    });
+    damage("a class that is its own base", 7, &|b| {
+        let own = read32(b, pe_at(dog.bases));
+        put32(b, pe_at(dog.bases + 4), own);
+    });
+    damage("two classes that are each other's base", 7, &|b| {
+        let own = read32(b, pe_at(animal.bases));
+        let other = read32(b, pe_at(dog.bases));
+        put32(b, pe_at(PE_FREE), own);
+        put32(b, pe_at(PE_FREE + 4), other);
+        put32(b, pe_at(animal.hierarchy + 8), 2);
+        put32(b, pe_at(animal.hierarchy + 12), PE_FREE);
+    });
+    // Words equal to addresses where the loader changes nothing.
+    damage("numbers shaped like a table", 7, &|b| {
+        put64(b, pe_at(PE_FREE), PE_BASE + u64::from(dog.locator));
+        for slot in 1..4 {
+            put64(b, pe_at(PE_FREE + 8 * slot), code);
+        }
+    });
+    damage("a number after the third slot", 3, &|b| {
+        let entry = relocations[&(dog.table + 24)];
+        b[entry..entry + 2].copy_from_slice(&[0, 0]);
+    });
+    // A table whose second slot is the last word of its section.
+    let last = DATA.0 + DATA.2 - 24;
+    let mut bytes = good.clone();
+    put64(&mut bytes, pe_at(last), PE_BASE + u64::from(dog.locator));
+    put64(&mut bytes, pe_at(last + 8), code);
+    put64(&mut bytes, pe_at(last + 16), code + 0x10);
+    let block = RELOC.1 as usize + 148;
+    put32(&mut bytes, block, DATA.0);
+    put32(&mut bytes, block + 4, 16);
+    for word in 0..3 {
+        let entry = 0xa000 | (last + 8 * word - DATA.0) as u16;
+        let at = block + 8 + 2 * word as usize;
+        bytes[at..at + 2].copy_from_slice(&entry.to_le_bytes());
+    }
+    let pe = read32(&bytes, 60) as usize;
+    put32(&mut bytes, pe + 24 + 112 + 44, 164);
+    let sections = pe + 24 + 240;
+    assert_eq!(&bytes[sections + 80..sections + 85], b".data");
+    put32(&mut bytes, sections + 80 + 8, DATA.2);
+    assert_eq!(&bytes[sections + 160..sections + 166], b".reloc");
+    put32(&mut bytes, sections + 160 + 8, 164);
+    damages.push(Damage {
+        name: "a table up to the end of its section",
+        bytes,
+        dog: 7,
+        added: Some((PE_BASE + u64::from(last) + 8, vec![code, code + 0x10])),
+    });
+    check(&scratch.0, &original, damages);
+
+    // A type name without an end takes the names after it with it.
+    let mut bytes = good.clone();
+    bytes[pe_at(dog.descriptor + 16) + 4..(DATA.1 + DATA.2) as usize].fill(b'A');
+    let path = scratch.0.join("endless");
+    std::fs::write(&path, &bytes).unwrap();
+    let found = export(&scratch.0.join("store"), &path);
+    assert!(found.iter().all(|row| row.class != "Dog"));
+    assert!(keys(&found).is_subset(&keys(&original)));
+}
+
+/// The dynamic relocations of [`ELF`]: file offset of the row by the
+/// address it writes.
+fn elf_relocations(bytes: &[u8]) -> BTreeMap<u64, usize> {
+    (0x1a90..0x1a90 + 0xb88)
+        .step_by(24)
+        .map(|row| (read64(bytes, row), row))
+        .collect()
+}
+
+#[test]
+fn damaged_itanium_class_data_gives_no_other_table() {
+    let scratch = fixtures::Scratch::new("vtables-elf-damage");
+    let good = std::fs::read(fixture(ELF)).unwrap();
+    let original = export(&scratch.0.join("store"), &fixture(ELF));
+    let relocations = elf_relocations(&good);
+    // `st_value` of the symbol, plus the addend, that a row writes.
+    let target = |slot: u64| {
+        let row = relocations[&slot];
+        let info = read64(&good, row + 8);
+        let symbol = 0x9b8 + 24 * (info >> 32) as usize;
+        let value = if info & 0xffff_ffff == 8 {
+            0
+        } else {
+            read64(&good, symbol + 8)
+        };
+        value + read64(&good, row + 16)
+    };
+    // As R_X86_64_RELATIVE to `value`.
+    let point = |bytes: &mut Vec<u8>, slot: u64, value: u64| {
+        put64(bytes, relocations[&slot] + 8, 8);
+        put64(bytes, relocations[&slot] + 16, value);
+    };
+    let first = |class: &str| table(&original, class, "0")[0].table;
+    let dog = first("Dog");
+    let info = |class: &str| target(first(class) - 8);
+    let code = target(dog);
+    let mut damages = Vec::new();
+    let mut damage = |name, dog, change: &dyn Fn(&mut Vec<u8>)| {
+        let mut bytes = good.clone();
+        change(&mut bytes);
+        damages.push(Damage {
+            name,
+            bytes,
+            dog,
+            added: None,
+        });
+    };
+    damage("typeinfo outside the image", 0, &|b| {
+        point(b, dog - 8, 0x7fff_ffff_0000);
+    });
+    damage("typeinfo in code", 0, &|b| point(b, dog - 8, code));
+    damage("typeinfo word pointing to itself", 0, &|b| {
+        point(b, dog - 8, dog - 8);
+    });
+    damage("type name outside the image", 0, &|b| {
+        point(b, info("Dog") + 8, 0x7fff_ffff_0000);
+    });
+    damage("a class that is its own base", 8, &|b| {
+        point(b, info("Dog") + 16, info("Dog"));
+    });
+    damage("two classes that are each other's base", 8, &|b| {
+        // Left's virtual base is Diamond, whose first base is Left.
+        assert_eq!(target(info("Diamond") + 24), info("Left"));
+        point(b, info("Left") + 24, info("Diamond"));
+    });
+    // The unwind table, which no relocation writes and nothing here needs.
+    let free = 0x4268 + 0x400;
+    damage("numbers shaped like a table", 8, &|b| {
+        put64(b, free, 0);
+        put64(b, free + 8, info("Dog"));
+        for slot in 2..5 {
+            put64(b, free + 8 * slot, code);
+        }
+    });
+    damage("a number after the third slot", 3, &|b| {
+        put64(b, relocations[&(dog + 24)] + 8, 0);
+        // `.data.rel.ro` is 0x1000 further in memory than in the file.
+        put64(b, (dog + 24 - 0x1000) as usize, code);
+    });
+    check(&scratch.0, &original, damages);
+
+    let mut endless = good.clone();
+    let name = target(info("Dog") + 8) as usize;
+    assert_eq!(&endless[name..name + 5], b"3Dog\0");
+    endless[name + 4..0x4268 + 0x4cc].fill(b'A');
+    let mut many = good.clone();
+    let diamond = (info("Diamond") - 0x1000) as usize;
+    assert_eq!(read32(&many, diamond + 20), 2);
+    put32(&mut many, diamond + 20, u32::MAX);
+    for (bytes, name) in [(endless, "endless name"), (many, "base count")] {
+        let path = scratch.0.join("damaged");
+        std::fs::write(&path, &bytes).unwrap();
+        let found = export(&scratch.0.join("store"), &path);
+        assert!(keys(&found).is_subset(&keys(&original)), "{name}");
+        if name == "endless name" {
+            assert!(found.iter().all(|row| row.class != "Dog"));
+        }
+    }
+}
+
+/// Bits of the RTTI (locators, hierarchies, base classes, type
+/// descriptors) turned over at random: a table may be lost, but no slot may
+/// appear that the file does not have. With bits of the tables themselves
+/// turned over too, every function is still an address in the code.
+#[test]
+fn flipped_rtti_bits_invent_no_slot() {
+    let scratch = fixtures::Scratch::new("vtables-flips");
+    let good = std::fs::read(fixture(PE)).unwrap();
+    let original = keys(&export(&scratch.0.join("store"), &fixture(PE)));
+    let relocations = pe_relocations(&good);
+    let words: Vec<u32> = (0x2010..0x2840).chain(0x3000..PE_FREE).step_by(8).collect();
+    let rtti: Vec<u32> = words
+        .iter()
+        .copied()
+        .filter(|word| !relocations.contains_key(word))
+        .collect();
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = |bound: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as usize % bound
+    };
+    let mut lost = 0;
+    for round in 0..60 {
+        let from = if round % 3 == 0 { &words } else { &rtti };
+        let mut bytes = good.clone();
+        for _ in 0..=round % 12 {
+            let at = pe_at(from[next(from.len())]) + next(8);
+            bytes[at] ^= 1 << next(8);
+        }
+        let path = scratch.0.join("flipped.exe");
+        std::fs::write(&path, &bytes).unwrap();
+        let found = export(&scratch.0.join("store"), &path);
+        if round % 3 == 0 {
+            for row in &found {
+                let function = number(&row.function) - PE_BASE;
+                assert!((0x1000..0x1000 + 3388).contains(&function), "{row:?}");
+            }
+        } else {
+            let found = keys(&found);
+            assert!(found.is_subset(&original), "round {round}");
+            lost += usize::from(found != original);
+        }
+    }
+    assert!(lost > 5, "the flips hit nothing: {lost}");
+}

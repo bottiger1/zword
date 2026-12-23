@@ -39,6 +39,7 @@ use crate::{
 
 mod declared;
 pub mod demangle;
+pub mod export;
 pub mod fields;
 mod itanium;
 mod msvc;
