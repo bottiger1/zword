@@ -4517,6 +4517,168 @@ fn float_idioms_print_as_the_c_they_compile_from() {
     }
 }
 
+/// `tests/fixtures/packed_shifts` (see its README): every shift of a whole
+/// register by an immediate is the intrinsic the source calls.
+#[test]
+fn packed_shifts_by_a_constant_are_their_intrinsics() {
+    let calls = [
+        ("left16", "0x1000", "0x180001010", "_mm_slli_epi16(", ", 3)"),
+        (
+            "left32",
+            "0x1010",
+            "0x180001020",
+            "_mm_slli_epi32(",
+            ", 31)",
+        ),
+        (
+            "left64",
+            "0x1020",
+            "0x180001030",
+            "_mm_slli_epi64(",
+            ", 52)",
+        ),
+        (
+            "right16",
+            "0x1030",
+            "0x180001040",
+            "_mm_srli_epi16(",
+            ", 15)",
+        ),
+        (
+            "right32",
+            "0x1040",
+            "0x180001050",
+            "_mm_srli_epi32(",
+            ", 23)",
+        ),
+        (
+            "right64",
+            "0x1050",
+            "0x180001060",
+            "_mm_srli_epi64(",
+            ", 32)",
+        ),
+        (
+            "signed16",
+            "0x1060",
+            "0x180001070",
+            "_mm_srai_epi16(",
+            ", 8)",
+        ),
+        (
+            "signed32",
+            "0x1070",
+            "0x180001080",
+            "_mm_srai_epi32(",
+            ", 31)",
+        ),
+        ("signs", "0x1080", "0x180001090", "_mm_srli_epi32(", ", 4)"),
+    ];
+    for file in ["shifts.so", "shifts.dll"] {
+        let rows = fixture_rows("packed_shifts", file);
+        for (name, elf, pe, call, count) in calls {
+            let address = if file.ends_with(".so") { elf } else { pe };
+            let text = complete_row(&rows, file, address);
+            let line = text
+                .lines()
+                .find(|line| line.contains(call))
+                .unwrap_or_else(|| panic!("{file} {name}: {text}"));
+            assert!(line.contains(count), "{file} {name}: {text}");
+        }
+    }
+}
+
+/// `tests/fixtures/scalar_moves` (see its README). A `float` result that is
+/// only stored is one where MOVSS stores it, and stays the bits where MOVD
+/// does; a scalar rounded to an integer is the intrinsic; a slot of the
+/// frame that holds a sum is a number in every access; a vector in `_RDATA`
+/// is its value.
+#[test]
+fn scalars_only_moved_are_numbers_where_the_code_says_so() {
+    let functions = [
+        ("store_f", "0x1040", "0x180001150", "float v", true),
+        ("store_d", "0x1060", "0x180001130", "double v", true),
+        ("store_i", "0x1080", "0x180001170", "float", false),
+        ("store_q", "0x10a0", "0x180001190", "double", false),
+        (
+            "round_f",
+            "0x10c0",
+            "0x1800010e0",
+            "(uint32_t)_mm_cvtss_si32(_mm_set_ss(",
+            true,
+        ),
+        (
+            "round_fl",
+            "0x10d0",
+            "0x1800010f0",
+            "_mm_cvtss_si64(_mm_set_ss(",
+            true,
+        ),
+        (
+            "round_d",
+            "0x10e0",
+            "0x1800010c0",
+            "(uint32_t)_mm_cvtsd_si32(_mm_set_sd(",
+            true,
+        ),
+        (
+            "round_dl",
+            "0x10f0",
+            "0x1800010d0",
+            "_mm_cvtsd_si64(_mm_set_sd(",
+            true,
+        ),
+        (
+            "scaled",
+            "0x1190",
+            "0x180001100",
+            "_mm_setr_ps(0.5f, 2.0f, 4.0f, 8.0f)",
+            true,
+        ),
+    ];
+    for file in ["moves.so", "moves.dll"] {
+        let rows = fixture_rows("scalar_moves", file);
+        for (name, elf, pe, part, shown) in functions {
+            let address = if file.ends_with(".so") { elf } else { pe };
+            let text = complete_row(&rows, file, address);
+            assert_eq!(text.contains(part), shown, "{file} {name}: {text}");
+            assert!(!text.contains("__x86_float_"), "{file} {name}: {text}");
+        }
+    }
+    // The local of `local`: three floats, one of them only copied and one
+    // only zeroed, and an integer that has the bits of 1.0f.
+    let cold = Cold::new(
+        "onecall-scalar-moves-frame",
+        &fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/scalar_moves/moves.dll"),
+        )
+        .unwrap(),
+    );
+    let found = cold.cold("decompile", &["0x180001030", "--readable"]);
+    let text = found["pseudocode"].as_str().unwrap();
+    for line in [
+        "    float f_0;\n    float f_4;\n    float f_8;\n    uint32_t f_c;\n",
+        ".f_8 = 0.0f;",
+        ".f_c = 0x3f800000;",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+    assert!(!text.contains("*)&frame"), "{text}");
+}
+
+/// The readable text of every function of an image of `tests/fixtures`.
+fn fixture_rows(directory: &str, file: &str) -> Vec<ExportRow> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(directory)
+        .join(file);
+    let cold = Cold::new(
+        &format!("onecall-{directory}-{file}"),
+        &fs::read(path).unwrap(),
+    );
+    sweep_export(&cold, "store", "rows.tsv", true)
+}
+
 /// `joins.c` of `tests/fixtures/float_lanes`: a value that feeds a join of
 /// lanes and is read again after it, as the argument of a call or as the
 /// result, keeps a variable of its own. The register it is read from is
@@ -4531,7 +4693,7 @@ fn a_value_read_after_a_join_as_argument_or_result_keeps_its_variable() {
                 // o[3] = take(o[0] * o[1])
                 (
                     "0x180001000",
-                    "float v1 = rdx->field_4 * rdx->field_0;",
+                    "float v1 = rdx[1] * rdx[0];",
                     "rcx[0xa] = v2;",
                     "(/*float*/ v1)",
                 ),
