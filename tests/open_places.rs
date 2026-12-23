@@ -125,3 +125,19 @@ fn an_inheriting_constructor_of_a_virtual_base_takes_no_parameters() {
         "{text}"
     );
 }
+
+/// `ignores(short, double, u64, short, double)` does not read its `double`
+/// in XMM1, and passes a `float` in XMM1 itself: RDX is a parameter of
+/// neither function, and no call of `ignores` has it.
+#[test]
+fn a_float_the_callee_ignores_is_no_integer_register() {
+    let text = Fixture::of("places.dll").text("passes");
+    let list = text
+        .lines()
+        .find(|line| line.contains("(0xac, "))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(list.contains("(0xac, /*double*/ 755.0"), "{text}");
+    assert!(list.contains(", 0x206, 0x13e, "), "{text}");
+    assert_eq!(parameters(&text), [""], "{text}");
+    assert!(!text.contains("rdx"), "{text}");
+}

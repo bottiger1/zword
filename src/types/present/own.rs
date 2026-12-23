@@ -1199,8 +1199,7 @@ impl Context<'_> {
         {
             return false;
         }
-        let whole = call_arguments(&line.text, end)
-            .and_then(|spans| spans.last().copied())
+        let whole = argument_list(&line.text, end)
             .is_some_and(|(_, close)| code[close + 1..to].trim().is_empty());
         whole
             && called(token)

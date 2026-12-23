@@ -1443,6 +1443,12 @@ fn apply_under(
                 line_edits.push(edit);
             }
             context.line(line, &mut line_edits);
+            if !header_done
+                && let Some((_, sig, source)) = &signature
+                && matches!(source.as_str(), store::DECLARED | store::DEBUG_INFO)
+            {
+                context.ignored_floats(line, sig, &mut line_edits);
+            }
             context.float_return(line, &mut line_edits);
             context.float_argument_values(line, &mut line_edits);
             context.placed_floats(line, &mut line_edits);
@@ -1894,8 +1900,14 @@ fn surround(edits: &mut Vec<LineEdit>, added: Vec<LineEdit>) -> bool {
 
 /// The arguments at the top level of the call whose callee's name ends at
 /// `after` in `text`, as spans of `text`; None where no complete argument
-/// list follows.
+/// list follows. The note of the registers that may pass more arguments
+/// (`/* rdx=v1? */`) is none of them.
 pub(crate) fn call_arguments(text: &str, after: usize) -> Option<Vec<(usize, usize)>> {
+    argument_list(text, after).map(|(spans, _)| spans)
+}
+
+/// [`call_arguments`], and where the parenthesis that closes the list is.
+pub(crate) fn argument_list(text: &str, after: usize) -> Option<(Vec<(usize, usize)>, usize)> {
     if !text[after..].starts_with('(') {
         return None;
     }
@@ -1918,8 +1930,16 @@ pub(crate) fn call_arguments(text: &str, after: usize) -> Option<Vec<(usize, usi
             ')' | ']' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    spans.push((from, at));
-                    return Some(spans);
+                    // The registers that may pass more (`/* rdx=v1? */`) are
+                    // none of the last argument.
+                    let to = match text[from..at].rfind("/*") {
+                        Some(note) if text[from..at].ends_with("? */") => {
+                            from + text[from..from + note].trim_end().len()
+                        }
+                        _ => at,
+                    };
+                    spans.push((from, to));
+                    return Some((spans, at));
                 }
             }
             ',' if depth == 1 => {
@@ -1938,17 +1958,34 @@ pub(crate) fn call_arguments(text: &str, after: usize) -> Option<Vec<(usize, usi
 fn whole_argument(line: &SourceLine, index: usize) -> bool {
     let text = line.text.as_str();
     let token = &line.tokens[index];
-    let start = token.start as usize;
+    let mut start = token.start as usize;
     let end = start + usize::from(token.len);
     let mut before = text[..start].trim_end();
     if let Some(open) = before.strip_suffix("*/").and_then(|rest| rest.rfind("/*")) {
         before = text[..open].trim_end();
     }
-    if !(before.ends_with('(') || before.ends_with(','))
-        || !text
-            .get(end..)
-            .is_some_and(|after| after.trim_start().starts_with([',', ')']))
+    // The registers that may pass more arguments (`/* r9=rcx? */`).
+    let noted = |rest: &str| {
+        let end = rest.find("*/")?;
+        rest[..end].ends_with("? ").then_some(end + 2)
+    };
+    let Some(mut rest) = text.get(end..).map(str::trim_start) else {
+        return false;
+    };
+    let in_note = text[..start]
+        .rfind("/*")
+        .filter(|&open| !text[open..start].contains("*/"))
+        .filter(|_| noted(rest).is_some());
+    if let Some(open) = in_note {
+        before = "(";
+        rest = ")";
+        start = open;
+    } else if rest.starts_with("/*")
+        && let Some(end) = noted(rest)
     {
+        rest = rest[end..].trim_start();
+    }
+    if !(before.ends_with('(') || before.ends_with(',')) || !rest.starts_with([',', ')']) {
         return false;
     }
     // The parenthesis the argument list opens with.
@@ -4364,6 +4401,75 @@ impl Context<'_> {
 }
 
 impl Context<'_> {
+    /// The parameters of the stored header `line` that stand for a position
+    /// nothing in the body reads, in the integer register of that position,
+    /// where `sig` passes a `float` or `double` there: Microsoft x64 passes
+    /// it in the XMM register, so it is declared as the prototype has it.
+    /// For a header the prototype does not replace.
+    fn ignored_floats(&self, line: &SourceLine, sig: &Signature, edits: &mut Vec<LineEdit>) {
+        if self.abi.name != "win64" || !own_header(line, self.entry) {
+            return;
+        }
+        let differs = self
+            .set
+            .get(store::SIGNATURE, &annotations::address_key(self.entry))
+            .is_some_and(|entry| {
+                let value = store::unpack(&entry.value);
+                value["folded_passing_differs"] == true || value["folded_params_differ"] == true
+            });
+        if differs {
+            return;
+        }
+        let placed = self.parameter_registers(sig);
+        let parameters = line
+            .tokens
+            .iter()
+            .filter(|token| token.kind == TokenKind::Param);
+        for (position, (token, integer)) in parameters
+            .zip(store::argument_registers(&self.abi))
+            .enumerate()
+        {
+            let start = token.start as usize;
+            let end = start + usize::from(token.len);
+            let number = format!("xmm{position}");
+            if line.text.get(start..end) != Some(*integer)
+                || self.forwarded_only.contains_key(*integer)
+                || self.vars.contains_key(*integer)
+                || self.caller_left_reads.contains(&number)
+            {
+                continue;
+            }
+            let Some((name, ty)) = placed
+                .iter()
+                .find(|(register, _)| *register == number)
+                .and_then(|&(_, index)| sig.params.get(index))
+            else {
+                continue;
+            };
+            let Some(open) = line.text[..start].rfind(['(', ',']) else {
+                continue;
+            };
+            let from = open + 1 + usize::from(line.text[open + 1..].starts_with(' '));
+            if edits.iter().any(|edit| edit.start < end && from < edit.end) {
+                continue;
+            }
+            let name = if name.is_empty() {
+                number
+            } else {
+                crate::ident::display(name).into_owned()
+            };
+            let edit = LineEdit {
+                start: from,
+                end,
+                text: c::render(ty, &name),
+                kind: "parameter",
+                was: line.text[from..end].to_owned(),
+            };
+            let place = edits.partition_point(|other| other.end <= from);
+            edits.insert(place, edit);
+        }
+    }
+
     /// The parameters of the stored header (`stored`, by register or
     /// stack slot) the prototype `sig` does not have, where the header may
     /// show the prototype though the counts differ: every parameter of the
@@ -4552,7 +4658,8 @@ impl Context<'_> {
             _ => None,
         };
         let received = self.parameter_registers(signature);
-        for (from, to) in spans {
+        let win64 = self.abi.name == "win64";
+        for (position, (from, to)) in spans.into_iter().enumerate() {
             let argument = text[from..to].trim();
             let (arrives, value) = match argument.strip_prefix("/*") {
                 Some(rest) => match rest.split_once("*/ ") {
@@ -4571,6 +4678,14 @@ impl Context<'_> {
             }
             let Some(own) = self.vars.get(value).and_then(|var| scalar(&var.ty)) else {
                 continue;
+            };
+            // Microsoft x64: an argument on the stack is the parameter of its
+            // position, whichever register the text reads it from.
+            let slot = format!("stack_{:x}", 8 + 8 * position);
+            let arrives = if win64 && position >= 4 && arrives == value {
+                slot.as_str()
+            } else {
+                arrives
             };
             let Some(&(_, index)) = received.iter().find(|(register, _)| *register == arrives)
             else {
@@ -4768,7 +4883,7 @@ impl Context<'_> {
             let pointer = matches!(stripped, Ty::Pointer { .. });
             params.push((size, float, pointer, ty.clone()));
         }
-        let Some(mut spans) = call_arguments(text, after) else {
+        let Some((mut spans, close)) = argument_list(text, after) else {
             return;
         };
         if spans.len() == 1 && text[spans[0].0..spans[0].1].trim().is_empty() {
@@ -4795,8 +4910,12 @@ impl Context<'_> {
         } else if spans.iter().any(floats) || params.iter().any(|(_, float, _, _)| *float) {
             return;
         }
-        let close = spans.last().map_or(after + 1, |&(_, to)| to);
         if spans.len() > params.len() && !signature.variadic {
+            // A note of registers that may pass more goes with the arguments
+            // before it, or keeps them.
+            if let Some(last) = spans.last_mut() {
+                last.1 = close;
+            }
             let extra = &spans[params.len()..];
             // Unread code is not asked about an XMM register
             // (`flow::World::parameters_read`).
@@ -6281,7 +6400,7 @@ impl Context<'_> {
         else {
             return None;
         };
-        let (_, close) = *call_arguments(text, name.1)?.last()?;
+        let (_, close) = argument_list(text, name.1)?;
         // Without the note after the call (`/* arguments inferred */`).
         let text = operand::code(text)?;
         let text = text.as_str();
@@ -12013,6 +12132,77 @@ mod tests {
                 "    return v1 + v2 + sub_2c00(/*xmm0*/ xmm2);",
                 "}",
             ]
+        );
+    }
+
+    /// `long both(double a, double b, bool c, float d)` under Microsoft x64
+    /// takes XMM0, XMM1, R8 and XMM3; the code ignores `b` and `d` and passes
+    /// `a` on whole, as the seventh argument (a `double` in a stack slot) or
+    /// beside a note of registers that may pass more. The stored header has
+    /// the integer register of the second position.
+    #[test]
+    fn an_ignored_float_is_no_integer_register_on_win64() {
+        let prototypes: &[(&str, &str)] = &[
+            ("0x2800", "int both(double a, double b, _Bool c, float d)"),
+            (
+                "0x2900",
+                "float seven(int a, short b, int c, int d, _Bool e, int f, double g)",
+            ),
+            ("0x2a00", "int three(int a, double b, int c)"),
+            (
+                "0x2b00",
+                "float six(int a, short b, int c, int d, _Bool e, float f)",
+            ),
+            ("0x2c00", "int last(short a, double b, short c)"),
+        ];
+        let header = "uint32_t sub_2800(uint128_t xmm0, uint64_t rdx, uint8_t r8) {";
+        let shown = |body: &[&str]| {
+            let mut lines = vec![header];
+            lines.extend(body);
+            caller_left_texts(Abi::WIN64, prototypes, 0x2800, &[], &lines)
+        };
+        let texts = shown(&[
+            "    return (uint32_t)(int32_t)sub_2900(5, 3, 7, 7, 1, 9, xmm0);",
+            "}",
+        ]);
+        assert!(
+            texts[0].contains("both(double a, double b, _Bool c, float d)"),
+            "{texts:?}"
+        );
+        assert!(
+            texts[1].contains("seven(5, 3, 7, 7, true, 9, a)"),
+            "{texts:?}"
+        );
+        let texts = shown(&[
+            "    return sub_2a00(5, /*xmm1*/ xmm0, 7 /* r9=v1? */) + \
+             sub_2a00(5, /*xmm1*/ xmm0 /* r8=v1? */);",
+            "}",
+        ]);
+        assert!(
+            texts[0].contains("both(double a, double b, _Bool c, float d)"),
+            "{texts:?}"
+        );
+        assert!(
+            texts[1].contains("three(5, /*xmm1*/ a, 7 /* r9=v1? */)"),
+            "{texts:?}"
+        );
+        assert!(
+            texts[1].contains("three(5, /*xmm1*/ a /* r8=v1? */) /* the prototype has 3"),
+            "{texts:?}"
+        );
+        // A `float` parameter reads another number out of the slot: the whole
+        // register stays, and the header that declares it. The second
+        // parameter is a `double` all the same.
+        let texts = shown(&["    return sub_2b00(5, 3, 7, 7, 1, xmm0);", "}"]);
+        assert!(
+            texts[0].contains("(uint128_t a, double b, uint8_t c)"),
+            "{texts:?}"
+        );
+        // One the body names is what the code reads.
+        let texts = shown(&["    return sub_2b00(rdx, 3, 7, 7, 1, xmm0);", "}"]);
+        assert!(
+            texts[0].contains("(uint128_t a, uint64_t rdx, uint8_t c)"),
+            "{texts:?}"
         );
     }
 
