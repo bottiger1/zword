@@ -63,3 +63,32 @@ fn what_an_atomic_operation_gives_is_read_behind_it_in_every_copy() {
         }
     }
 }
+
+/// The machine code of each function reads the memory its operand comes
+/// from once, in front of the operation; the text reads nothing behind it.
+#[test]
+fn an_atomic_operand_from_memory_is_not_read_again_behind_the_operation() {
+    let store = fixtures::Scratch::new("atomic_operands");
+    for (function, builtin) in [
+        ("swap_own", "__sync_val_compare_and_swap("),
+        ("add_own", "__atomic_fetch_add("),
+        ("swap_volatile", "__sync_val_compare_and_swap("),
+        ("swap_other", "__sync_val_compare_and_swap("),
+        ("swap_far", "__sync_val_compare_and_swap("),
+    ] {
+        for view in [&[][..], &["--readable"]] {
+            let answer = exports::decompile(&store.0, "atomic_tails/operands.so", function, view);
+            let text = exports::body(&answer);
+            let (_, statements) = text.split_once("{\n").expect("the header");
+            let (before, behind) = statements.split_once(builtin).expect("the operation");
+            let (arguments, behind) = behind.split_once(';').unwrap();
+            // The destination itself is `&*p`, or a pointer's name.
+            let reads = |text: &str| text.replace("&*", "").matches('*').count();
+            let casts = |text: &str| text.matches("*)").count();
+            let loads = |text: &str| reads(text) - casts(text);
+            assert_eq!(loads(before), 1, "{function}:\n{text}");
+            assert_eq!(loads(arguments), 0, "{function}:\n{text}");
+            assert_eq!(loads(behind), 0, "{function}:\n{text}");
+        }
+    }
+}

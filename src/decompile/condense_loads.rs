@@ -39,6 +39,9 @@
 //! printing two would present one access of a word that other threads may
 //! write as two independent reads, which ordinary memory alone permits.
 //!
+//! Nor is a load that an atomic operation's operand is computed from, where
+//! the text names the operand again behind the operation (`kept`).
+//!
 //! `eval::run_tree` evaluates a reread load where the text reads it and
 //! fails the run if the memory it reads is not the memory the load read.
 //!
@@ -78,6 +81,7 @@ pub(crate) fn rematerialize(
     kind: &mut [Kind],
     var_of: &mut [u32],
     vars: &[VarInfo],
+    kept: &std::collections::HashSet<ValueId>,
     aliasing: Option<&Aliasing>,
     budget: &mut Budget,
 ) -> Result<(), LimitHit> {
@@ -116,6 +120,7 @@ pub(crate) fn rematerialize(
                 continue;
             };
             if kind[slot] != Kind::Var
+                || kept.contains(&id)
                 || !matches!(value.bits, 8 | 16 | 32 | 64)
                 || value.class != Class::Int
                 || function
