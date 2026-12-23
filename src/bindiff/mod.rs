@@ -171,6 +171,10 @@ pub struct Request {
     /// List the functions of the C++ runtime and the import thunks of the
     /// added and removed views, which are only counted otherwise.
     pub show_runtime: bool,
+    /// Leave out the changed pairs that would be of `runtime_binding` but
+    /// for something of them that is not proven the same
+    /// (`runtime_binding_unproven`).
+    pub except_runtime_binding_unproven: bool,
     /// Leave out rows whose name on either side is one of these, for
     /// example names recorded from an earlier diff with `names`. `None`
     /// is no name filter; a list, even an empty one, is a filter the
@@ -206,6 +210,7 @@ impl Default for Request {
             except_already_there: false,
             except_runtime_binding: false,
             show_runtime: false,
+            except_runtime_binding_unproven: false,
             except_names: None,
             except_names_notes: 0,
             names: false,
@@ -442,7 +447,9 @@ impl<'a> Proof<'a> {
             if pair.enters_changed {
                 return unproven("may enter code of another function that differs", at);
             }
-            if pair.assumes != 0 {
+            // That data may be written ([`matcher::WRITABLE`]) is none: the
+            // code that writes it is compared on its own.
+            if pair.assumes & matcher::ASSUMPTIONS != 0 {
                 let on = matcher::assumptions(pair.assumes).join(", ");
                 return unproven(&format!("is the same on an assumption only: {on}"), at);
             }
@@ -607,6 +614,7 @@ struct Against {
     names: HashSet<String>,
     /// Leave out the pairs that differ in a runtime binding alone.
     runtime: bool,
+    runtime_unproven: bool,
 }
 
 const INFERRED: [&str; 4] = [
@@ -956,6 +964,7 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
     };
     let mut against = Against {
         runtime: request.except_runtime_binding,
+        runtime_unproven: request.except_runtime_binding_unproven,
         names: request.except_names.iter().flatten().cloned().collect(),
         ..Against::default()
     };
@@ -1445,7 +1454,8 @@ fn assumed_counts(diff: &Diff) -> Value {
 /// What the comparison of a pair's code found that the pseudocode need not
 /// show, as grounds against calling the texts equal.
 fn classed(pair: &Pair) -> Vec<String> {
-    let mut out: Vec<String> = change::names(pair.changes)
+    let mut out: Vec<String> = pair
+        .kinds()
         .into_iter()
         .filter(|name| !matches!(*name, "instructions" | "operands" | "size"))
         .map(|name| format!("the comparison of the code lists {name} under changes"))
@@ -1453,7 +1463,7 @@ fn classed(pair: &Pair) -> Vec<String> {
     if pair.enters_changed {
         out.push("the code may enter a part of another function that changed".to_owned());
     }
-    if pair.same_code {
+    if pair.same_code || pair.unproven != 0 {
         out.extend(
             unproven::names(pair.unproven)
                 .into_iter()
@@ -1670,16 +1680,21 @@ impl Context<'_> {
             "basis": basis::name(pair.basis),
             "confidence": pair.confidence,
         });
-        let mut changes = change::names(pair.changes);
+        let mut changes = pair.kinds();
         if pair.enters_changed {
             changes.push("may_enter_changed_part");
         }
         if !changes.is_empty() {
             row["changes"] = json!(changes);
         }
-        let binding = pair.is_runtime_binding();
-        if binding {
-            row["runtime_binding"] = json!(change::runtime_reasons(pair.changes));
+        let binding = pair.is_runtime_binding() || pair.is_symbol_binding();
+        for (bits, field) in [
+            (change::RUNTIME, "runtime_binding"),
+            (change::SYMBOL, "symbol_binding"),
+        ] {
+            if pair.changes & bits != 0 {
+                row[field] = json!(change::binding_reasons(pair.changes));
+            }
         }
         if pair.same_code || pair.unproven != 0 {
             row["unproven"] = json!(unproven::names(pair.unproven));
@@ -1880,6 +1895,8 @@ impl Context<'_> {
             && (self.name_matches(self.old_index, pair.old)
                 || self.name_matches(self.new_index, pair.new))
             && !(self.against.runtime && pair.is_runtime_binding())
+            && !(self.against.runtime_unproven
+                && pair.binding_unproven() == Some("runtime_binding_unproven"))
             && self.kept_against(&[(Which::Old, pair.old), (Which::New, pair.new)])
             && !(self.request.except_already_there
                 && !pair.identical
@@ -2020,6 +2037,7 @@ impl Context<'_> {
         self.against.also.is_some()
             || self.against.except.is_some()
             || self.against.runtime
+            || self.against.runtime_unproven
             || self.request.except_names.is_some()
     }
 
@@ -2048,6 +2066,9 @@ impl Context<'_> {
         }
         if self.against.runtime {
             filters["except_runtime_binding"] = json!(true);
+        }
+        if self.against.runtime_unproven {
+            filters["except_runtime_binding_unproven"] = json!(true);
         }
         if let Some(total) = total_before {
             filters["total_before_filters"] = json!(total);
@@ -2166,7 +2187,7 @@ impl Context<'_> {
                     "assumed_counts": assumed_counts(diff),
                     "weak_matches": self.weak().len(),
                     "most_changed": top,
-                    "next": "view changed pages every changed pair, least similar first; view same_code pages pairs whose code is the same but whose references (calls or data) are not proven to correspond, so each needs a look; view pair with a function gives the blocks, calls, strings, constants, data and pseudocode lines that differ",
+                    "next": "view changed pages every changed pair, those that differ only in how a name is bound last, and least similar first; view same_code pages pairs whose code is the same but whose references (calls or data) are not proven to correspond, so each needs a look; view pair with a function gives the blocks, calls, strings, constants, data and pseudocode lines that differ",
                 });
                 if self.filtered() {
                     let pairs = |keep: &dyn Fn(&Pair) -> bool| {

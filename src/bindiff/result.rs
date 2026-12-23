@@ -15,7 +15,7 @@ use crate::{
 
 use super::matcher::{self, MAX_GROUP_MEMBERS, Outcome, Pair};
 
-pub(crate) const DIFF_PROFILE: &str = crate::with_fork_revision!("diff-v10");
+pub(crate) const DIFF_PROFILE: &str = crate::with_fork_revision!("diff-v11");
 const MAGIC: &[u8; 8] = b"ZWDIFF01";
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const PAIR_BYTES: usize = 20;
@@ -65,6 +65,13 @@ pub(crate) struct Counts {
     /// something else about them is not proven the same, as of `same_code`.
     #[serde(default)]
     pub runtime_binding_unproven: usize,
+    /// As these two, where some name is not proven to be the runtime's.
+    #[serde(default)]
+    pub symbol_binding: usize,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub symbol_binding_by_reason: std::collections::BTreeMap<String, usize>,
+    #[serde(default)]
+    pub symbol_binding_unproven: usize,
     /// Pairs of parts of paired functions' code, shown in their owners'
     /// rows (`cold_part`) and not counted as changed, same code or
     /// identical.
@@ -100,7 +107,8 @@ pub(crate) struct Diff {
     pub removed: Vec<u32>,
     pub added: Vec<u32>,
     pub groups: Vec<(Vec<u32>, Vec<u32>)>,
-    /// Pair indexes of changed pairs, least similar first.
+    /// Pair indexes of changed pairs, those that differ only in how a name
+    /// is bound last (see [`Pair::rank`]), and least similar first.
     pub changed: Vec<u32>,
 }
 
@@ -140,7 +148,10 @@ fn changed_order(pairs: &[Pair]) -> Vec<u32> {
             !pair.identical && !pair.same_code && !pair.part
         })
         .collect();
-    changed.sort_by_key(|at| (pairs[*at as usize].similarity, pairs[*at as usize].old));
+    changed.sort_by_key(|at| {
+        let pair = &pairs[*at as usize];
+        (pair.rank(), pair.similarity, pair.old)
+    });
     changed
 }
 
@@ -168,10 +179,20 @@ pub(crate) fn counts(outcome: &Outcome) -> Counts {
     counts.changed = counts.matched - counts.parts - counts.identical - counts.same_code;
     for pair in outcome.pairs.iter().filter(|pair| !pair.part) {
         counts.runtime_binding += usize::from(pair.is_runtime_binding());
-        counts.runtime_binding_unproven +=
-            usize::from(!pair.identical && !pair.same_code && pair.unproven != 0);
-        for reason in matcher::change::runtime_reasons(pair.changes) {
-            let of_reason = &mut counts.runtime_binding_by_reason;
+        counts.symbol_binding += usize::from(pair.is_symbol_binding());
+        match pair.binding_unproven() {
+            Some("runtime_binding_unproven") => counts.runtime_binding_unproven += 1,
+            Some(_) => counts.symbol_binding_unproven += 1,
+            None => {}
+        }
+        let of_reason = if pair.is_runtime_binding() {
+            &mut counts.runtime_binding_by_reason
+        } else if pair.is_symbol_binding() {
+            &mut counts.symbol_binding_by_reason
+        } else {
+            continue;
+        };
+        for reason in matcher::change::binding_reasons(pair.changes) {
             *of_reason.entry(reason.to_owned()).or_default() += 1;
         }
     }
