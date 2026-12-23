@@ -9771,11 +9771,14 @@ fn emit_with(
             // The layout that counts on rides is another one, and may copy
             // more for them than they save.
             Printed::Text(text) if text.0.stats.rides != 0 => {
-                if text.0.decompilation.lines.len() > MAX_COMPARED_LINES {
+                // (Only the text without rides may be complete.)
+                let partial = text.0.decompilation.status != DecompilationStatus::Complete
+                    && !partial_in_any_layout(function);
+                if !partial && text.0.decompilation.lines.len() > MAX_COMPARED_LINES {
                     return Ok(*text);
                 }
                 let tree = build(Riders::None)?;
-                if emit::surely_pays(function, calls, &text.0.tree, &tree) {
+                if !partial && emit::surely_pays(function, calls, &text.0.tree, &tree) {
                     return Ok(*text);
                 }
                 return Ok(match emit_laid_out(tree, &render) {
@@ -9790,8 +9793,14 @@ fn emit_with(
     Err(EmitError::Internal("an assignment rides that none may"))
 }
 
-/// Whether a text is kept over the plain one ([`emit::shortening_pays`]).
+/// Whether a text is kept over the plain one: a complete one over a partial
+/// one, else by [`emit::shortening_pays`].
 fn pays(text: &Emitted, plain: &Emitted) -> bool {
+    let complete =
+        |emitted: &Emitted| emitted.decompilation.status == DecompilationStatus::Complete;
+    if complete(text) != complete(plain) {
+        return complete(text);
+    }
     let lines = |emitted: &Emitted| emitted.decompilation.lines.len() as i64;
     let added = i64::from(emit::jump_cost(&text.tree)) - i64::from(emit::jump_cost(&plain.tree));
     let gotos = emit::more_gotos(&text.tree, &plain.tree);
@@ -9826,6 +9835,13 @@ fn emit_laid_out(
     } else {
         Ok(Printed::Text(plain))
     }
+}
+
+/// Whether the function itself, not a layout, leaves its text partial.
+fn partial_in_any_layout(function: &Function) -> bool {
+    function.omitted_issues > 0
+        || (function.issues.iter()).any(|issue| issue.kind != IssueKind::InferredCallAbi)
+        || (function.blocks.iter()).any(|block| matches!(block.term, Terminator::Switch { .. }))
 }
 
 /// Layouts tried without the assignments the one before could not print in
@@ -10757,6 +10773,39 @@ mod tests {
         assert!(shortening_pays(1, 4, 0));
         // Longer for fewer jumps still weighs the two.
         assert!(shortening_pays(-1, -4, -1));
+    }
+
+    #[test]
+    fn a_complete_text_is_kept_over_a_partial_one() {
+        let output = run_profile(
+            &crate::decompile::emit::tests::diamond(),
+            None,
+            profile::native(),
+        );
+        let emitted = output.emitted.unwrap();
+        let long = Emitted {
+            decompilation: output.decompilation,
+            tree: emitted.tree,
+            var_numbers: emitted.var_numbers,
+            params_shown: emitted.params_shown,
+            var_types: emitted.var_types,
+            elided: Vec::new(),
+            stats: emitted.stats,
+        };
+        let mut short = long.clone();
+        short.decompilation.lines.truncate(3);
+        let partial = |text: &Emitted| {
+            let mut text = text.clone();
+            text.decompilation.status = DecompilationStatus::Partial;
+            text
+        };
+        assert_eq!(long.decompilation.status, DecompilationStatus::Complete);
+        // Of two alike the shorter one is kept.
+        assert!(pays(&short, &long) && !pays(&long, &short));
+        assert!(pays(&partial(&short), &partial(&long)));
+        // The longer one, where it alone is complete.
+        assert!(!pays(&partial(&short), &long));
+        assert!(pays(&long, &partial(&short)));
     }
 
     #[test]
