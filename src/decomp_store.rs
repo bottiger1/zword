@@ -4592,7 +4592,8 @@ mod callee_log {
             ArgumentUses {
                 unread: (masks & 0x7f) as u32,
                 used: (masks >> 8 & 0xff) as u32,
-                late: (masks >> 32) as u32,
+                late: (masks >> 32 & 0xff) as u32,
+                listed: (masks >> 40 & 0xffff) as u32,
                 destroyed: (masks >> 16 & 0xffff) as u32,
                 unfollowed: masks & 0x80 != 0,
             }
@@ -5046,7 +5047,9 @@ mod callee_log {
                 | u32::from(answer.unfollowed) << 7
                 | (answer.used & 0xff) << 8
                 | (answer.destroyed & 0xffff) << 16;
-            let masks = u64::from(masks) | u64::from(answer.late) << 32;
+            let masks = u64::from(masks)
+                | u64::from(answer.late & 0xff) << 32
+                | u64::from(answer.listed & 0xffff) << 40;
             if masks != 0 {
                 self.log
                     .borrow_mut()
@@ -5614,6 +5617,7 @@ mod callee_log_tests {
                     unread,
                     used,
                     late: unread & 0b10,
+                    listed: (used >> 1 & 0b1) * 0x401,
                     destroyed,
                     unfollowed: address == 0x9008,
                 }
@@ -5632,11 +5636,17 @@ mod callee_log_tests {
                 recording.argument_uses(address, MicrosoftX64)
             });
             assert_eq!(
-                answers.map(|uses| (uses.unread, uses.used, uses.destroyed, uses.late)),
+                answers.map(|uses| (
+                    uses.unread,
+                    uses.used,
+                    uses.destroyed,
+                    uses.late,
+                    uses.listed
+                )),
                 [
-                    (0b1000, 0b0011, 0, 0),
-                    (0, 0, 0, 0),
-                    (0b1111, 0, 0xff3f, 0b10)
+                    (0b1000, 0b0011, 0, 0, 0x401),
+                    (0, 0, 0, 0, 0),
+                    (0b1111, 0, 0xff3f, 0b10, 0)
                 ]
             );
             let log = recording.into_log();

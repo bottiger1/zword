@@ -1,10 +1,9 @@
 # What the harness sees on the fixture images (difftest.py fast --update --raw):
 # finding|limit unit target opt function category, and per function and image
 # outcome unit target opt function status inputs=N <non-ok outcome counts> <digest>
-finding boolargs.c linux O0 b_cmp7 return
-finding boolargs.c linux sO0 b_cmp7 return
 finding repro.c linux O1 rp_identity return_void
 finding repro.c linux O2 rp_identity return_void
+limit boolargs.c linux O0 b_cmp7 stop_every_input
 limit boolargs.c linux O1 b_and2 assumed_extension
 limit boolargs.c linux O1 b_pass assumed_extension
 limit boolargs.c linux O1 b_two assumed_extension
@@ -15,6 +14,7 @@ limit boolargs.c linux O2 b_pass assumed_extension
 limit boolargs.c linux O2 b_two assumed_extension
 limit boolargs.c linux O2 q_b assumed_extension
 limit boolargs.c linux O2 q_b2 assumed_extension
+limit boolargs.c linux sO0 b_cmp7 stop_every_input
 limit boolargs.c linux sO1 b_and2 assumed_extension
 limit boolargs.c linux sO1 b_pass assumed_extension
 limit boolargs.c linux sO1 b_two assumed_extension
@@ -220,7 +220,7 @@ limit repro.c linux O2 rp_maskmov stop_every_input
 limit repro.c linux O2 rp_stream_load compile_error
 outcome boolargs.c linux O0 b_and complete inputs=42 all-ok ce8f896109c4
 outcome boolargs.c linux O0 b_and2 complete inputs=16 all-ok ce8f896109c4
-outcome boolargs.c linux O0 b_cmp7 partial/partial inputs=42 return=11 9ee78668c1fd
+outcome boolargs.c linux O0 b_cmp7 partial/partial inputs=42 stop=42 cd37c6488992
 outcome boolargs.c linux O0 b_eq32 complete inputs=38 all-ok ce8f896109c4
 outcome boolargs.c linux O0 b_ld complete inputs=16 all-ok ce8f896109c4
 outcome boolargs.c linux O0 b_ldb complete inputs=16 all-ok ce8f896109c4
@@ -328,7 +328,7 @@ outcome boolargs.c linux gO2 q_b5 complete inputs=42 all-ok ce8f896109c4
 outcome boolargs.c linux gO2 q_b7 complete inputs=42 emulator_stopped=2 62a869268ed8
 outcome boolargs.c linux sO0 b_and complete inputs=42 all-ok ce8f896109c4
 outcome boolargs.c linux sO0 b_and2 complete inputs=16 all-ok ce8f896109c4
-outcome boolargs.c linux sO0 b_cmp7 partial/partial inputs=42 return=11 9ee78668c1fd
+outcome boolargs.c linux sO0 b_cmp7 partial/partial inputs=42 stop=42 cd37c6488992
 outcome boolargs.c linux sO0 b_eq32 complete inputs=38 all-ok ce8f896109c4
 outcome boolargs.c linux sO0 b_ld complete inputs=16 all-ok ce8f896109c4
 outcome boolargs.c linux sO0 b_ldb complete inputs=16 all-ok ce8f896109c4
