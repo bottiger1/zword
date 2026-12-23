@@ -153,7 +153,7 @@ pub(super) fn drop_unread_values(lines: &mut Vec<String>) {
             body[at] = line;
         }
     }
-    let unread = never_read(&body);
+    let unread = never_read(&body, &parameters(&lines[at]));
     if !unread.is_empty() {
         changed = true;
         drop_unread(&mut body, unread);
@@ -191,16 +191,17 @@ pub(crate) fn unread_assignments(lines: &[String]) -> std::collections::BTreeSet
         return out;
     };
     let mut body = lines[at + 1..at + 1 + end].to_vec();
+    let params = parameters(&lines[at]);
     loop {
         let before = out.len();
-        for name in never_read(&body) {
+        for name in never_read(&body, &params) {
             for (index, line) in body.iter_mut().enumerate() {
                 if mentions(line, &name)
                     && let Use::Assigned {
                         condition, value, ..
                     } = use_of(line, &name)
                     && condition.is_empty()
-                    && pure(uncast(&value))
+                    && computes(uncast(&value))
                 {
                     line.clear();
                     out.insert(at + 1 + index);
@@ -217,7 +218,7 @@ pub(crate) fn unread_assignments(lines: &[String]) -> std::collections::BTreeSet
 /// target a jump table gives for the `switch` on the next line: the table's
 /// entry for the selector is read to jump there, and by nothing else where
 /// the variable is not read.
-fn jump_target(body: &[String], at: usize, value: &str) -> bool {
+fn jump_target(body: &[String], at: usize, value: &str, params: &[String]) -> bool {
     let Some(selector) = body
         .get(at + 1)
         .and_then(|next| next.trim().strip_prefix("switch ("))
@@ -225,17 +226,49 @@ fn jump_target(body: &[String], at: usize, value: &str) -> bool {
     else {
         return false;
     };
-    let value = without_notes(value);
+    let Some((rest, index)) = table_entry(&without_notes(value)) else {
+        return false;
+    };
+    let index_loads = loads(&index, params);
+    let index = variables(&index);
+    let selected = variables(selector);
+    let variable = |word: &&String| numbered(word) || params.contains(word);
+    !loads(&rest, params)
+        && !index_loads
+        && index
+            .iter()
+            .filter(variable)
+            .all(|word| selected.contains(word))
+        && index.iter().any(|word| variable(&word))
+}
+
+/// `value` with 0 for its only read of a table, and the index read:
+/// `g_table[index]`, or, of a table in a code section, whose address prints
+/// by its distance from the image's header,
+/// `*(uint32_t*)(index * 4 + ((uint64_t)&__ImageBase + 0x1160))`.
+fn table_entry(value: &str) -> Option<(String, String)> {
+    const BASE: &str = "(uint64_t)&__ImageBase";
+    let ranges = code_ranges(value);
+    if let Some((before, _)) = value.split_once("*(uint32_t*)(") {
+        let open = before.len() + "*(uint32_t*)".len();
+        let close = closing(value, open, &ranges)?;
+        let (index, table) = value[open + 1..close].rsplit_once(" * 4 + ")?;
+        let offset = table
+            .strip_prefix(&format!("({BASE} + 0x"))?
+            .strip_suffix(')')?;
+        if offset.is_empty() || !offset.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let rest = format!("{before}0{}", &value[close + 1..]).replace(BASE, "0");
+        return Some((rest, index.to_owned()));
+    }
     let mut tables = value.match_indices("g_");
     let (Some((from, _)), None) = (tables.next(), tables.next()) else {
-        return false;
+        return None;
     };
-    let ranges = code_ranges(&value);
-    let Some(open) = value[from..].find('[').map(|open| from + open) else {
-        return false;
-    };
+    let open = value[from..].find('[').map(|open| from + open)?;
     if !identifier(&value[from..open]) {
-        return false;
+        return None;
     }
     let mut depth = 0usize;
     let close = value[open..]
@@ -248,20 +281,11 @@ fn jump_target(body: &[String], at: usize, value: &str) -> bool {
                 _ => {}
             }
             (depth == 0).then_some(open + offset)
-        });
-    let Some(close) = close else {
-        return false;
-    };
-    let rest = format!("{}0{}", &value[..from], &value[close + 1..]);
-    let index = variables(&value[open + 1..close]);
-    let selected = variables(selector);
-    !loads(&rest)
-        && !loads(&value[open + 1..close])
-        && index
-            .iter()
-            .filter(|word| numbered(word))
-            .all(|word| selected.contains(word))
-        && index.iter().any(|word| numbered(word))
+        })?;
+    Some((
+        format!("{}0{}", &value[..from], &value[close + 1..]),
+        value[open + 1..close].to_owned(),
+    ))
 }
 
 /// Whether `text` is a name the printer makes for a value, `v12`.
@@ -365,8 +389,9 @@ pub(super) fn held_as_byte(body: &[String], name: &str) -> Option<bool> {
 }
 
 /// The variables of `body` that are only declared, assigned values that do
-/// nothing else, and named in notes.
-fn never_read(body: &[String]) -> Vec<String> {
+/// nothing else, and named in notes. `params`: the parameters the header
+/// names.
+fn never_read(body: &[String], params: &[String]) -> Vec<String> {
     // How often each is named, and how often where a declaration, an
     // assignment or a note would name it. `use_of` decides on those named
     // nowhere else.
@@ -400,7 +425,8 @@ fn never_read(body: &[String]) -> Vec<String> {
                 // A call is made without its result; a helper's (`_mm_`,
                 // `__`) says what the register holds.
                 Use::Assigned { value, .. } => {
-                    (pure(&value) && (!loads(&value) || jump_target(body, at, &value)))
+                    (computes(&value)
+                        && (!loads(&value, params) || jump_target(body, at, &value, params)))
                         || (single_call(uncast(&value)) && !uncast(&value).starts_with('_'))
                 }
             })
@@ -408,9 +434,29 @@ fn never_read(body: &[String]) -> Vec<String> {
     unread
 }
 
+/// The names the header line `header` gives its parameters, but those a
+/// reference (reading it reads memory) or a function pointer has.
+fn parameters(header: &str) -> Vec<String> {
+    let header = without_notes(header);
+    let Some(list) = header
+        .strip_suffix(") {")
+        .and_then(|header| header.rsplit_once('('))
+        .map(|(_, list)| list)
+    else {
+        return Vec::new();
+    };
+    list.split(',')
+        .filter(|param| !param.contains(['&', ')', '[', '<', '>']))
+        .filter_map(|param| param.rsplit([' ', '*']).next())
+        .filter(|name| identifier(name) && !name.starts_with("g_"))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Whether `value` may read memory, the 128-bit copy of a global aside: a
-/// dereference, or a name that is no variable of the printer's.
-fn loads(value: &str) -> bool {
+/// dereference, or a name that is no variable of the printer's and none of
+/// the parameters `params`.
+fn loads(value: &str, params: &[String]) -> bool {
     let value = without_notes(value);
     let global = value
         .strip_prefix("*(uint128_t*)&")
@@ -423,6 +469,7 @@ fn loads(value: &str) -> bool {
         || dereferences(&value)
         || variables(&value).iter().any(|word| {
             !(numbered(word)
+                || params.contains(word)
                 // What the function received in a register.
                 || matches!(
                     word.as_str(),
@@ -492,7 +539,7 @@ fn drop_unread(body: &mut Vec<String>, mut work: Vec<String>) {
                     condition, value, ..
                 } => {
                     let value = uncast(value);
-                    (pure(value) || single_call(value))
+                    (computes(value) || single_call(value))
                         && (condition.is_empty() || guard(condition))
                 }
             });
@@ -515,7 +562,7 @@ fn drop_unread(body: &mut Vec<String>, mut work: Vec<String>) {
                     condition, value, ..
                 } => {
                     let value = uncast(&value);
-                    if pure(value) {
+                    if computes(value) {
                         if condition.is_empty() || pure(&condition["if ".len()..]) {
                             remove_statement(body, at);
                         } else {
@@ -775,6 +822,14 @@ fn identifier(text: &str) -> bool {
         .is_some_and(|byte| !byte.is_ascii_digit())
         && text.bytes().all(ident_byte)
         && !text.is_empty()
+}
+
+/// [`pure`], or an entry of a table of the image ([`table_entry`]), whose
+/// address `pure` would take for a call's argument.
+fn computes(value: &str) -> bool {
+    pure(value)
+        || table_entry(&without_notes(value))
+            .is_some_and(|(rest, index)| pure(&rest) && pure(&index))
 }
 
 /// Whether `text` computes a value and does nothing else: it calls nothing
