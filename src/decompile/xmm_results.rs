@@ -503,7 +503,7 @@ fn handed_results(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, u8> {
             )
         })
     };
-    let entry = ir.blocks.first().map(|block| block.start);
+    let entry = Some(ir.entry);
     let mut held_in: Vec<[u64; 2]> = ir
         .blocks
         .iter()
@@ -579,6 +579,16 @@ fn handed_results(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, u8> {
     results
 }
 
+/// The position of the block `ir` starts with. The blocks are in address
+/// order, and a jump may lead to code before the entry (a function in tail
+/// position, a part of its own).
+fn entry_block(ir: &FunctionIr) -> usize {
+    ir.blocks
+        .iter()
+        .position(|block| block.start == ir.entry)
+        .unwrap_or(0)
+}
+
 /// The XMM argument registers of `abi` that a call of `ir`, or a jump of
 /// `tail_jumps` (by address, to another function), finds with an entry value
 /// of one of them moved there on every path (`movapd xmm1, xmm0`) or still in
@@ -630,7 +640,7 @@ pub(crate) fn entries_handed_on(
     let some: [u8; 16] = entry.map(|held| held.map_or(0, |register| 1 << register));
     // And the XMM registers a call left unknown on some path.
     let mut held_in: Vec<Option<(Held, [u8; 16], u16)>> = vec![None; ir.blocks.len()];
-    if let Some(first) = held_in.first_mut() {
+    if let Some(first) = held_in.get_mut(entry_block(ir)) {
         *first = Some((entry, some, 0));
     }
     let mut found = BTreeSet::new();
@@ -754,7 +764,7 @@ pub(crate) fn entry_held_at_calls(
         .map(|(position, block)| (block.start, position))
         .collect();
     let mut held_in: Vec<Option<(u8, u8)>> = vec![None; ir.blocks.len()];
-    if let Some(first) = held_in.first_mut() {
+    if let Some(first) = held_in.get_mut(entry_block(ir)) {
         *first = Some((all, all));
     }
     let mut found = BTreeMap::new();
@@ -845,7 +855,7 @@ pub(crate) fn entry_held_before(
         .map(|(position, block)| (block.start, position))
         .collect();
     let mut held_in: Vec<Option<u8>> = vec![None; ir.blocks.len()];
-    if let Some(first) = held_in.first_mut() {
+    if let Some(first) = held_in.get_mut(entry_block(ir)) {
         *first = Some(all);
     }
     let mut found = BTreeMap::new();
@@ -1043,7 +1053,7 @@ pub(crate) fn xmm0_at_exits(
         .collect();
     let mut calls: BTreeMap<u64, CallXmm0> = BTreeMap::new();
     let mut state_in: Vec<Option<Xmm0Origins>> = vec![None; ir.blocks.len()];
-    if let Some(first) = state_in.first_mut() {
+    if let Some(first) = state_in.get_mut(entry_block(ir)) {
         *first = Some(Xmm0Origins {
             entry: true,
             ..Xmm0Origins::default()
@@ -1477,7 +1487,7 @@ pub(crate) fn result_paths(
         .map(|(position, block)| (block.start, position))
         .collect();
     let mut held_in: Vec<Option<[ResultPaths; 2]>> = vec![None; ir.blocks.len()];
-    held_in[0] = Some([ResultPaths::ENTRY, ResultPaths::ENTRY]);
+    held_in[entry_block(ir)] = Some([ResultPaths::ENTRY, ResultPaths::ENTRY]);
     let mut out: [ResultPaths; 2] = Default::default();
     let mut settled = false;
     for _ in 0..MAX_PASSES {
@@ -2554,6 +2564,22 @@ mod tests {
             graph.blocks[0].instructions.push(record);
         }
         lift_function_for_schema(&graph, crate::ir::X86_PACKED_CONVERT_IR_SCHEMA_VERSION)
+    }
+
+    /// `movaps xmm1, xmm3; call; jmp 0x1000`, entered at 0x1100: the block
+    /// at 0x1000, before the entry, is not where the function starts.
+    #[test]
+    fn a_function_starts_at_its_entry_and_not_at_its_lowest_block() {
+        let mut ir = lifted(&[&[0x0f, 0x28, 0xcb], CALL, &[0xe9, 0xf3, 0xfe, 0xff, 0xff]]);
+        let mut entry = ir.blocks[0].clone();
+        entry.start = 0x1100;
+        entry.successors = vec![0x1000];
+        ir.blocks[0] = lifted(&[RET]).blocks.remove(0);
+        ir.blocks.push(entry);
+        ir.entry = 0x1100;
+        let (handed, _) = entries_handed_on(&ir, Abi::Microsoft, &[]);
+        let handed: Vec<(u8, u8)> = handed.iter().map(|&(_, from, to)| (from, to)).collect();
+        assert_eq!(handed, [(0, 0), (2, 2), (3, 1), (3, 3)]);
     }
 
     const RET: &[u8] = &[0xc3];
