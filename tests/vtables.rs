@@ -247,6 +247,230 @@ fn a_table_ends_where_its_symbol_says() {
     );
 }
 
+fn exported(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/vtable_export")
+        .join(name)
+}
+
+/// The rows, the `# partial:` lines and the reply of `--out`.
+fn full_export(scratch: &Path, path: &Path, more: &[&str]) -> (Vec<Row>, Vec<String>, Value) {
+    let store = scratch.join("store");
+    let file = scratch.join("all.tsv");
+    let mut args = vec!["vtables", path.to_str().unwrap()];
+    args.extend(more);
+    args.extend(["--out", file.to_str().unwrap()]);
+    let (code, reply, err) = run(&store, &args);
+    assert_eq!(code, Some(0), "{}: {err}", path.display());
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let comments = text
+        .lines()
+        .filter(|line| line.starts_with('#'))
+        .map(str::to_owned)
+        .collect();
+    (rows(&text), comments, serde_json::from_str(&reply).unwrap())
+}
+
+fn read_back<'r>(rows: impl IntoIterator<Item = &'r Row>) -> Vec<(String, String)> {
+    rows.into_iter()
+        .map(|row| (row.kind.clone(), row.name.clone()))
+        .collect()
+}
+
+fn expected(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+    rows.iter()
+        .map(|&(kind, name)| (kind.into(), name.into()))
+        .collect()
+}
+
+/// `List<...>` of the 24 messages of `slots.cpp`, as C++ and mangled.
+fn long_type() -> (String, String) {
+    let name = |n| format!("A_message_type_with_a_name_long_enough_to_fill_a_symbol_{n}");
+    let numbers = || (10..18).chain(20..28).chain(30..38);
+    let shown: Vec<String> = numbers().map(name).collect();
+    let mangled: String = numbers()
+        .map(|n| format!("{}{}", name(n).len(), name(n)))
+        .collect();
+    (
+        format!("List<{}>", shown.join(", ")),
+        format!("4ListIJ{mangled}EE"),
+    )
+}
+
+/// `slots.cpp`: the two entries of a destructor nobody defined are zeros at
+/// the end of the table, a slot whose symbol is longer than 1024 bytes
+/// is one, and a class whose base is in another library has a table for the
+/// time that base is built. The same tables are there without typeinfo.
+#[test]
+fn slots_at_the_end_with_long_names_and_of_foreign_classes_are_listed() {
+    let scratch = fixtures::Scratch::new("vtables-slots");
+    let (shown, mangled) = long_type();
+    assert!(mangled.len() > 1024);
+    let cost = format!("Task::cost({shown} const*) const");
+    let put = format!("Sink::put({shown} const*) const");
+    let last = format!("_ZN6Middle4lastEPK{mangled}");
+    for (file, source, status) in [
+        ("slots.so", "itanium_rtti", "complete"),
+        ("slots-nortti.so", "symbol", "partial"),
+    ] {
+        let (all, comments, reply) = full_export(&scratch.0, &exported(file), &[]);
+        assert_eq!(reply["status"], status, "{file}: {reply}");
+        assert_eq!(comments.is_empty(), status == "complete", "{comments:?}");
+        let slots = |class: &str, offset: &str| read_back(table(&all, class, offset));
+        assert_eq!(
+            slots("Task", "0"),
+            expected(&[
+                ("pure", "__cxa_pure_virtual"),
+                ("code", &cost),
+                ("null", "-"),
+                ("null", "-"),
+            ])
+        );
+        assert_eq!(
+            slots("Sink", "0"),
+            expected(&[
+                ("code", "Sink::open(int) const"),
+                ("code", &put),
+                ("code", "Sink::flush(int) const"),
+            ])
+        );
+        let middle = [
+            ("import", "_ZN6Middle6middleEv"),
+            ("import", "plain_label"),
+            ("import", last.as_str()),
+        ];
+        let root = [("import", "_ZN4Root4rootEv")];
+        // `long b` of `Middle` is at 8, its virtual base `Root` at 16.
+        assert_eq!(slots("Middle", "0"), expected(&middle));
+        assert_eq!(slots("Middle", "16"), expected(&root));
+        assert_eq!(
+            slots("Own", "0"),
+            expected(&[&middle[..], &[("code", "Own::own()")]].concat())
+        );
+        assert_eq!(slots("Own", "16"), expected(&root));
+        assert_eq!(all.len(), 4 + 3 + 3 + 1 + 4 + 1, "{file}");
+        for row in &all {
+            assert_eq!((&*row.source, &*row.end), (source, "observed"), "{row:?}");
+        }
+    }
+}
+
+/// Without the vtables' sized symbols, words after a table that may be its
+/// last slots are not listed, and the export is not called complete.
+#[test]
+fn doubtful_words_after_a_table_without_a_symbol_are_said() {
+    let scratch = fixtures::Scratch::new("vtables-stripped");
+    let (all, comments, reply) = full_export(&scratch.0, &exported("slots-stripped.so"), &[]);
+    assert_eq!(reply["status"], "partial");
+    // `plain_label` may be data: `Own` has more slots than are listed.
+    for (class, slot, note) in [
+        ("Task", ("pure", "__cxa_pure_virtual"), "zeros"),
+        (
+            "Own",
+            ("import", "_ZN6Middle6middleEv"),
+            "bound to a symbol",
+        ),
+    ] {
+        let rows = table(&all, class, "0");
+        assert_eq!(read_back(rows.iter().copied())[0], expected(&[slot])[0]);
+        assert!(rows.iter().all(|row| row.end == "inferred"), "{rows:?}");
+        assert!(
+            comments.iter().any(|line| line.contains(note)),
+            "{comments:?}"
+        );
+    }
+    assert_eq!(table(&all, "Task", "0").len(), 2);
+}
+
+/// `names.cpp`: a type descriptor whose name is longer than 1024 bytes.
+#[test]
+fn a_class_with_a_long_type_name_is_listed() {
+    let scratch = fixtures::Scratch::new("vtables-names");
+    let (all, comments, reply) = full_export(&scratch.0, &exported("names.dll"), &[]);
+    let names: Vec<String> = (0..24)
+        .map(|n| format!("struct A_type_with_a_name_long_enough_to_fill_a_type_descriptor<{n}>"))
+        .collect();
+    let class = format!("Handler<struct List<{}>>", names.join(", "));
+    let slots = table(&all, &class, "0");
+    assert_eq!(slots.len(), 2, "{all:?}");
+    assert!(slots.iter().all(|row| row.kind == "code"));
+    assert_eq!((&reply["status"], comments.len()), (&"complete".into(), 0));
+}
+
+/// `arrays.cpp`: the one table is stored at the start of a new object. The
+/// arrays of functions are stored in a later field and on the stack: they
+/// are no vtables, and are left out and counted unless asked for.
+#[test]
+fn an_array_of_functions_is_no_vtable() {
+    let scratch = fixtures::Scratch::new("vtables-arrays");
+    for (file, arrays) in [("arrays.so", 1), ("arrays.dll", 2)] {
+        let path = exported(file);
+        let (all, comments, reply) = full_export(&scratch.0, &path, &[]);
+        let own: Vec<&Row> = all.iter().filter(|row| row.source != "msvc_rtti").collect();
+        assert_eq!(own.len(), 3, "{file}: {own:?}");
+        for (slot, row) in own.iter().enumerate() {
+            assert_eq!(row.slot, slot);
+            assert_eq!(row.table, own[0].table);
+            assert_eq!(row.source, "vtable_store");
+            assert_eq!((&*row.entry, &*row.end), ("inferred", "inferred"));
+        }
+        assert_eq!(reply["status"], "partial", "{file}");
+        assert_eq!(reply["left_out"], arrays, "{file}");
+        let last = comments.last().unwrap();
+        assert!(last.contains("--inferred"), "{last}");
+        assert!(last.contains(&format!(" {arrays} ")), "{last}");
+        assert!(
+            comments.iter().any(|line| line.contains("RTTI")),
+            "{comments:?}"
+        );
+
+        let (more, comments, reply) = full_export(&scratch.0, &path, &["--inferred"]);
+        assert_eq!(reply["left_out"], Value::Null);
+        assert!(comments.iter().all(|line| !line.contains("--inferred")));
+        let doubtful: BTreeSet<u64> = more
+            .iter()
+            .filter(|row| row.source == "pointer_store")
+            .map(|row| row.table)
+            .collect();
+        assert_eq!(doubtful.len(), arrays, "{file}");
+        assert!(!doubtful.contains(&own[0].table));
+        let certain: Vec<Row> = more
+            .into_iter()
+            .filter(|row| row.source != "pointer_store")
+            .collect();
+        assert_eq!(certain, all);
+    }
+}
+
+/// A relocation whose symbol cannot be read is still a slot.
+#[test]
+fn a_slot_whose_symbol_is_not_read_is_not_null() {
+    let scratch = fixtures::Scratch::new("vtables-unread");
+    let mut bytes = std::fs::read(exported("slots.so")).unwrap();
+    let all = export(&scratch.0.join("store"), &exported("slots.so"));
+    let middle = table(&all, "Own", "0")[0].table;
+    // The R_X86_64_64 rows of the slot `plain_label` name a symbol outside
+    // the symbol table.
+    let slot = middle + 8;
+    let row = (0..bytes.len() - 24)
+        .step_by(8)
+        .find(|&at| read64(&bytes, at) == slot && read64(&bytes, at + 8) & 0xffff_ffff == 1)
+        .unwrap();
+    put64(&mut bytes, row + 8, 0x00ff_ffff << 32 | 1);
+    let path = scratch.0.join("unread.so");
+    std::fs::write(&path, &bytes).unwrap();
+    let (all, comments, reply) = full_export(&scratch.0, &path, &[]);
+    let own = table(&all, "Own", "0");
+    assert_eq!(own.len(), 4, "{own:?}");
+    assert_eq!((&*own[1].kind, &*own[1].name), ("unread", "-"));
+    assert_eq!(reply["status"], "partial");
+    assert!(
+        comments.iter().any(|line| line.contains("not read")),
+        "{comments:?}"
+    );
+}
+
 /// The export says of each class what `zword class` says.
 #[test]
 fn the_export_and_class_agree() {
@@ -426,14 +650,18 @@ fn check(scratch: &Path, original: &[Row], damages: Vec<Damage>) {
         std::fs::write(&path, &damage.bytes).unwrap();
         let mut found = export(&scratch.join("store"), &path);
         // A table that lost its class is still one that a constructor
-        // stores: it is listed as such, under no class.
+        // stores or a vtable symbol covers: it is listed under no class.
         let unnamed: Vec<Row> = found
-            .extract_if(.., |row| row.source == "vtable_store")
+            .extract_if(.., |row| {
+                row.class.starts_with("vtable_") || row.class.starts_with("typeinfo_")
+            })
             .collect();
         for row in &unnamed {
             assert_eq!(damage.dog, 0, "{}: {row:?}", damage.name);
-            assert_eq!(row.class, format!("vtable_{:x}", row.table));
-            assert_eq!(row.entry, "inferred");
+            if row.source == "vtable_store" {
+                assert_eq!(row.class, format!("vtable_{:x}", row.table));
+                assert_eq!(row.entry, "inferred");
+            }
         }
         let dog: Vec<Row> = original
             .iter()

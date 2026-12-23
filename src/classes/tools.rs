@@ -154,6 +154,22 @@ fn stored(
     Some(model)
 }
 
+/// The relocations of the session's image.
+pub(super) fn loader(
+    session: &Session<'_>,
+    image: &crate::image::Image,
+) -> Option<data_refs::Loader> {
+    let Ok(Ok((snapshot, _))) = session.image() else {
+        return None;
+    };
+    match nav_format::open_analysis(session.root, snapshot) {
+        Ok(nav_format::Opened::Image(mut source, _)) => {
+            Some(data_refs::relocations(image, Some(&mut source)))
+        }
+        _ => None,
+    }
+}
+
 /// The model built with `refs` (or without): this process's, the store's,
 /// or built now and stored.
 fn obtain(
@@ -172,15 +188,7 @@ fn obtain(
         Ok((_, image)) => image.clone(),
         Err(message) => return Ok(Err(unsupported(session, message))),
     };
-    let loader = match session.image()? {
-        Ok((snapshot, _)) => match nav_format::open_analysis(session.root, snapshot) {
-            Ok(nav_format::Opened::Image(mut source, _)) => {
-                Some(data_refs::relocations(&image, Some(&mut source)))
-            }
-            _ => None,
-        },
-        Err(_) => None,
-    };
+    let loader = loader(session, &image);
     let model = super::model_for(session.binary_id, &image, index, refs, loader);
     // A store that cannot be written still gets its answer; the next
     // process builds the model again.
