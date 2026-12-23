@@ -1567,7 +1567,7 @@ fn typed_text_is_the_source_again() {
         ("place", "item->weight = weight;", "xmm"),
         ("place", "item->mode = mode;", "xmm"),
         ("place_end", "place(item->next, ", "xmm"),
-        ("place_end", "/*float*/ item->weight)", "__float_from_bits"),
+        ("place_end", ", item->weight)", "/*float*/"),
         ("reset_at", "reset(&item->at)", "(uint64_t)item"),
         ("copy_of", "return __return_storage_ptr;", "rdi"),
         (
@@ -2091,6 +2091,10 @@ type TextOf = Box<dyn Fn(&str) -> String>;
 /// The typed text of each named function of `NAME.dll` (with its PDB) and
 /// `NAME.so` of a fixture directory.
 fn both_images(scratch: &Path, name: &str) -> [TextOf; 2] {
+    both_images_as(scratch, name, false)
+}
+
+fn both_images_as(scratch: &Path, name: &str, readable: bool) -> [TextOf; 2] {
     let input = scratch.join("in");
     let store = scratch.join("store");
     let file = |ending: &str| fixture(&format!("../typed_{name}/{name}.{ending}"), &input);
@@ -2103,7 +2107,9 @@ fn both_images(scratch: &Path, name: &str) -> [TextOf; 2] {
         let id = loaded["binary_id"].as_str().unwrap().to_owned();
         let store = store.clone();
         Box::new(move |name: &str| {
-            run(&store, &["decompile", &id, name])["pseudocode"]
+            let mut arguments = vec!["decompile", id.as_str(), name];
+            arguments.extend(readable.then_some("--readable"));
+            run(&store, &arguments)["pseudocode"]
                 .as_str()
                 .unwrap_or_default()
                 .to_owned()
@@ -2297,6 +2303,64 @@ fn a_returned_reference_is_a_number_in_byte_arithmetic() {
             let rest = &rest[close.unwrap() + 1..];
             assert!(rest.starts_with(after), "{name}: `{after}` in\n{text}");
         }
+    }
+}
+
+/// `typed_calls`: a callee's prototype says what a call passes and gives. A
+/// `bool` is the low byte of its register, whatever stands above it; an enum
+/// is passed, stored and compared as itself; what returns nothing gives no
+/// value; and a reference is given the object.
+#[test]
+fn a_call_reads_as_its_prototype_declares_it() {
+    let scratch = fixtures::Scratch::new("types-calls");
+    let [msvc, gcc] = both_images(&scratch.0, "calls");
+    for text in [&msvc, &gcc] {
+        for (name, holds, never) in [
+            // The caller only writes DL: the rest of RDX is no parameter.
+            ("tire", "tire(struct Rider *r) {", "rdx"),
+            ("tire", "    rest(r, true)", "| 1"),
+            ("wake", "    rest(r, false)", "| 0"),
+            ("same_gait", "weight(r, r->gait)", "(uint32_t)r->gait"),
+            ("stop", "    set_gait(r, STAND)", " = set_gait"),
+            ("stop", "    rest(r, true)", " = rest"),
+            ("next_gait", "LEAP", "(uint32_t)LEAP"),
+            ("by_gait", "    r->gait = g;", "(uint32_t)g;"),
+            ("is_running", "r->gait != RUN", "(uint32_t)r->gait"),
+            ("guard", "Lock::open(", "return"),
+            ("draw", "    line(", "return"),
+            // `n * 5` is stored where `taken` is pointed to, and read back
+            // from there: one place under one name.
+            ("give", "taken(*(", " v "),
+        ] {
+            let text = text(name);
+            assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
+            let code: Vec<&str> = text.lines().filter(|l| !l.starts_with("//")).collect();
+            assert!(
+                !code.join("\n").contains(never),
+                "{name}: `{never}` in\n{text}"
+            );
+        }
+    }
+}
+
+/// `typed_calls`: an object of the frame whose address a call passes to a
+/// `T *` or `T &`, or a constructor receives, is a `T` of the readable view.
+#[test]
+fn a_frame_object_has_the_type_its_callee_takes() {
+    let scratch = fixtures::Scratch::new("types-objects");
+    let [msvc, gcc] = both_images_as(&scratch.0, "calls", true);
+    for text in [&msvc, &gcc] {
+        let guard = text("guard");
+        assert!(guard.contains("    struct Lock obj_"), "{guard}");
+        assert!(guard.contains("Lock::Lock(&frame.obj_"), "{guard}");
+        let draw = text("draw");
+        assert_eq!(draw.matches("    struct Vec obj_").count(), 2, "{draw}");
+        // `z` is stored by itself in both objects.
+        assert_eq!(draw.matches(".z = ").count(), 2, "{draw}");
+        assert!(draw.contains("line(frame.obj_"), "{draw}");
+        let look = text("look");
+        assert!(look.contains("    struct Hit "), "{look}");
+        assert!(look.contains(".gait"), "{look}");
     }
 }
 
