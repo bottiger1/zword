@@ -157,6 +157,32 @@ fn accesses_of_several_widths_at_once_share_a_member() {
     assert!(text.contains("    g(&frame.obj_28);\n"), "{text}");
 }
 
+/// Four floats copied at once are an array of them: the copies go through its
+/// address.
+#[test]
+fn floats_moved_sixteen_bytes_at_a_time_are_an_array() {
+    let (text, _) = readable(
+        "void f(float *rcx) {\n\
+         \x20   *(uint128_t*)(rsp - 0x20) = *(uint128_t*)rcx;\n\
+         \x20   *(float*)(rsp - 0x1c) = *(float*)(rsp - 0x18) * 2.0f;\n\
+         \x20   *(uint128_t*)(rsp - 0x40) = 0;\n\
+         \x20   *(uint32_t*)(rsp - 0x40) = 3;\n\
+         \x20   g(rsp - 0x20, rsp - 0x40);\n\
+         }",
+    );
+    for line in [
+        "    float f_0[4];",
+        "    *(uint128_t*)frame.obj_20.f_0 = *(uint128_t*)rcx;",
+        "    frame.obj_20.f_0[1] = frame.obj_20.f_0[2] * 2.0f;",
+        // One word of the other is an integer.
+        "    uint128_t f_0;",
+        "    frame.obj_40.f_0 = 0;",
+        "    *(uint32_t*)&frame.obj_40.f_0 = 3;",
+    ] {
+        assert!(text.contains(line), "{line:?} in {text}");
+    }
+}
+
 #[test]
 fn any_other_use_of_the_stack_pointer_is_its_address_in_the_frame() {
     let (text, _) = readable(

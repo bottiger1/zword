@@ -108,10 +108,35 @@ fn agreed(accesses: &[&(i64, String, i64)]) -> Option<String> {
     unsigned(*bytes).map(str::to_owned)
 }
 
+/// The numbers the bytes `[low, high)` hold, with their size: all but the
+/// `accesses` of more than one are `float`s or `double`s at multiples of
+/// their size, and those are at least half of them.
+fn numbers(accesses: &[(i64, String, i64)], low: i64, high: i64) -> Option<(&'static str, i64)> {
+    [("float", 4), ("double", 8)]
+        .into_iter()
+        .find(|&(number, lane)| {
+            let wide = accesses.iter().filter(|access| access.2 > lane).count();
+            wide > 0
+                && wide * 2 <= accesses.len()
+                && (high - low) % lane == 0
+                && accesses.iter().all(|(offset, spelling, bytes)| {
+                    *bytes > lane || spelling == number && (offset - low) % lane == 0
+                })
+        })
+}
+
 impl Storage {
     /// The variable of the bytes `[low, high)`, which `accesses` (offset,
     /// type, bytes) make up.
     fn over(accesses: &[(i64, String, i64)], low: i64, high: i64) -> Self {
+        if let Some((spelling, lane)) = numbers(accesses, low, high) {
+            return Self {
+                offset: low,
+                bytes: high - low,
+                spelling: spelling.to_owned(),
+                elements: Some((high - low) / lane),
+            };
+        }
         let whole: Vec<_> = accesses
             .iter()
             .filter(|(offset, _, bytes)| *offset == low && offset + bytes == high)
