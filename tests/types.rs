@@ -3101,3 +3101,20 @@ fn an_index_of_no_proven_array_names_none() {
         );
     }
 }
+
+/// `typed_hooks`: C takes no pointer as an index.
+#[test]
+fn an_index_is_no_pointer() {
+    let scratch = fixtures::Scratch::new("types-hooks-index");
+    let [msvc, gcc] = both_images(&scratch.0, "hooks");
+    for (image, text) in [("msvc", &msvc), ("gcc", &gcc)] {
+        names_hold(
+            image,
+            text,
+            &[
+                ("clear_cell", "g->cells[", &["*)k"]),
+                ("read_cell", "g->cells[", &["*)k"]),
+            ],
+        );
+    }
+}

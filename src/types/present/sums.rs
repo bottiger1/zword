@@ -164,6 +164,27 @@ fn index_text(parts: &[Part], at: i64, terms: &[(usize, i64)]) -> Option<String>
     Some(out)
 }
 
+/// `text` as an integer: `(uint64_t)k` for `((uint8_t *)k)`, the cast that
+/// makes a pointer of a parameter the code adds to.
+fn integer_of(text: String) -> String {
+    let mut inside = text.trim();
+    while let Some(within) = inside
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+        && within.starts_with('(')
+    {
+        inside = within;
+    }
+    let pointed = inside
+        .strip_prefix('(')
+        .and_then(|rest| rest.split_once(" *)"))
+        .filter(|(to, name)| is_identifier(to) && is_identifier(name));
+    match pointed {
+        Some((_, name)) => format!("(uint64_t){name}"),
+        None => text,
+    }
+}
+
 /// Whether nothing at `others` changes the variable or takes its address.
 fn settled(codes: &[String], others: &[(usize, usize, usize)]) -> bool {
     others.iter().all(|&(line, start, end)| {
@@ -336,7 +357,11 @@ impl Context<'_> {
             let number = pointer
                 .then(|| shown(text, (from, to), edits))
                 .flatten()
+                .map(integer_of)
                 .map(|text| {
+                    if text.starts_with('(') {
+                        return text;
+                    }
                     let integer = self
                         .vars
                         .get(name)
@@ -393,7 +418,7 @@ impl Context<'_> {
             let alone = match int {
                 Some(member) => Some(member),
                 None if number.is_some() => number.clone(),
-                None => shown(text, (from, to), edits),
+                None => shown(text, (from, to), edits).map(integer_of),
             };
             out.add(Part {
                 scale: term.scale,
@@ -405,6 +430,7 @@ impl Context<'_> {
                     number
                 } else {
                     shown(text, (term.start, term.end), edits).map(|text| {
+                        let text = integer_of(text);
                         let text = text.trim();
                         let text = if operand::operators(code, term.start, term.end).is_empty() {
                             text.to_owned()
