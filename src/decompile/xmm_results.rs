@@ -579,16 +579,19 @@ fn handed_results(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, u8> {
     results
 }
 
-/// The XMM argument registers of `abi` that a direct call of `ir`, or a
-/// jump of `tail_jumps` (by address, to another function), finds with an
-/// entry value of one of them moved there on every path (`movapd xmm1,
-/// xmm0`) or still in its own register: the callee, the register that held
-/// the value at entry and the one it is handed in.
+/// The XMM argument registers of `abi` that a call of `ir`, or a jump of
+/// `tail_jumps` (by address, to another function), finds with an entry value
+/// of one of them moved there on every path (`movapd xmm1, xmm0`) or still in
+/// its own register: the callee (`None` for one called through a pointer),
+/// the register that held the value at entry and the one it is handed in.
+/// With them the argument registers (bit N of XMM N) whose entry value one of
+/// these calls finds in an argument register on some paths only: the text
+/// names a variable both paths assign.
 pub(crate) fn entries_handed_on(
     ir: &FunctionIr,
     abi: Abi,
     tail_jumps: &[u64],
-) -> BTreeSet<(u64, u8, u8)> {
+) -> (BTreeSet<(Option<u64>, u8, u8)>, u8) {
     use crate::ir::{Location, Value};
     /// Per XMM register: the argument register whose entry value it holds.
     type Held = [Option<u8>; 16];
@@ -622,17 +625,20 @@ pub(crate) fn entries_handed_on(
     for (register, held) in entry.iter_mut().enumerate().take(abi.arguments()) {
         *held = Some(register as u8);
     }
-    let mut held_in: Vec<Option<Held>> = vec![None; ir.blocks.len()];
+    // Per XMM register: the entry values some path leaves in it.
+    let some: [u8; 16] = entry.map(|held| held.map_or(0, |register| 1 << register));
+    let mut held_in: Vec<Option<(Held, [u8; 16])>> = vec![None; ir.blocks.len()];
     if let Some(first) = held_in.first_mut() {
-        *first = Some(entry);
+        *first = Some((entry, some));
     }
     let mut found = BTreeSet::new();
+    let mut joined = 0;
     let mut settled = false;
     for _ in 0..=MAX_PASSES {
         let report = settled;
         let mut changed = false;
         for (position, block) in ir.blocks.iter().enumerate() {
-            let Some(mut held) = held_in[position] else {
+            let Some((mut held, mut some)) = held_in[position] else {
                 continue;
             };
             for instruction in &block.instructions {
@@ -645,36 +651,45 @@ pub(crate) fn entries_handed_on(
                     | Effect::AbiCall {
                         target: ControlTarget::Direct { address },
                         ..
-                    } => Some(*address),
+                    } => Some(Some(*address)),
                     Effect::Branch {
                         target: ControlTarget::Direct { address },
                         ..
-                    } if tail => Some(*address),
+                    } if tail => Some(Some(*address)),
+                    Effect::Call { .. } | Effect::AbiCall { .. } => Some(None),
+                    Effect::Branch {
+                        target: ControlTarget::Indirect { .. },
+                        ..
+                    } => Some(None),
                     _ => None,
                 });
                 if report && let Some(target) = target {
                     found.extend(
                         (0..abi.arguments()).filter_map(|to| Some((target, held[to]?, to as u8))),
                     );
+                    joined |= (0..abi.arguments())
+                        .filter(|&to| held[to].is_none())
+                        .fold(0, |all, to| all | some[to]);
                 }
                 match step {
                     Step::Plain { writes, .. } => {
-                        let moved = copy(instruction).map(|(from, to)| (to, held[from]));
-                        for (register, value) in held.iter_mut().enumerate() {
+                        let moved =
+                            copy(instruction).map(|(from, to)| (to, held[from], some[from]));
+                        for register in 0..16 {
                             if writes & (1 << register) != 0 {
-                                *value = None;
+                                (held[register], some[register]) = (None, 0);
                             }
                         }
-                        if let Some((to, value)) = moved
+                        if let Some((to, value, values)) = moved
                             && writes == 1 << to
                         {
-                            held[to] = value;
+                            (held[to], some[to]) = (value, values);
                         }
                     }
                     Step::Call { kept, .. } => {
-                        for (register, value) in held.iter_mut().enumerate() {
+                        for register in 0..16 {
                             if abi.volatile() & !kept & (1 << register) != 0 {
-                                *value = None;
+                                (held[register], some[register]) = (None, 0);
                             }
                         }
                     }
@@ -687,14 +702,17 @@ pub(crate) fn entries_handed_on(
                 .filter_map(|start| index.get(start).copied())
             {
                 let merged = match held_in[next] {
-                    None => held,
-                    Some(mut known) => {
+                    None => (held, some),
+                    Some((mut known, mut any)) => {
                         for (known, here) in known.iter_mut().zip(&held) {
                             if known != here {
                                 *known = None;
                             }
                         }
-                        known
+                        for (any, here) in any.iter_mut().zip(&some) {
+                            *any |= here;
+                        }
+                        (known, any)
                     }
                 };
                 if held_in[next] != Some(merged) {
@@ -708,7 +726,8 @@ pub(crate) fn entries_handed_on(
         }
         settled = !changed;
     }
-    found
+    // Nothing was collected without a fixed point.
+    (found, if settled { joined } else { u8::MAX })
 }
 
 /// At each call of `ir`, and at each jump of `tail_jumps` (by jump

@@ -23,6 +23,7 @@ use iced_x86::{
     OpKind, Register,
 };
 
+use super::callee_reads::FLOAT_READS_SHIFT;
 use super::calls::argument_registers;
 use crate::ir::{CallConvention, ControlTarget, Effect, FunctionIr, InstructionIr};
 
@@ -94,6 +95,9 @@ pub enum Late {
     /// The function at the address receives it in the register of this bit
     /// of [`argument_registers`].
     Passed(u64, u32),
+    /// Still in RDX where a System V function returns: the second half of a
+    /// result only if it returns one of two registers.
+    Returned,
 }
 
 /// The integer argument registers whose entry value may be read after a
@@ -114,11 +118,17 @@ const MAX_NAMED: usize = 127;
 
 /// Adds `way` to `ways`, a list of sets none of which holds another. Fewer
 /// members claim less, so past the limit the common members stand for all.
-fn add_way(ways: &mut Vec<u128>, way: u128) -> bool {
+///
+/// With `proof` a way claims more the fewer members it has: past the limit
+/// further ways are left out instead.
+fn add_way(ways: &mut Vec<u128>, way: u128, proof: bool) -> bool {
     if ways.iter().any(|known| known & !way == 0) {
         return false;
     }
     ways.retain(|known| way & !known != 0);
+    if proof && ways.len() >= MAX_WAYS {
+        return false;
+    }
     ways.push(way);
     if ways.len() > MAX_WAYS {
         let common = ways.iter().fold(u128::MAX, |all, way| all & way);
@@ -475,13 +485,35 @@ pub fn written(
 /// `callee_reads::register_uses`'s to say. `None` when an instruction does
 /// not decode.
 pub fn late_uses(ir: &FunctionIr, convention: CallConvention) -> Option<LateUses> {
+    late(ir, convention, false)
+}
+
+/// The argument registers, the vector ones included (their bits as in
+/// `BodyReads::direct`), whose entry value `ir` reads after a call where
+/// every condition of a fact holds: a lower bound, where [`late_uses`] is
+/// an upper one.
+pub fn late_reads(ir: &FunctionIr, convention: CallConvention) -> Option<LateUses> {
+    late(ir, convention, true)
+}
+
+fn late(ir: &FunctionIr, convention: CallConvention, proof: bool) -> Option<LateUses> {
     /// In a register: the argument it came in, whether a call lies between,
     /// and the ways it can have got here.
     type State = BTreeMap<(u8, u8, bool), Vec<u128>>;
-    let arguments: Vec<u8> = argument_registers(convention)
+    // Each with the bit that stands for it.
+    let mut arguments: Vec<(u8, u8)> = argument_registers(convention)
         .iter()
-        .map(|name| number(name).map(|number| number as u8))
+        .zip(0u8..)
+        .map(|(name, bit)| number(name).map(|number| (number as u8, bit)))
         .collect::<Option<_>>()?;
+    const VECTORS: u8 = FLOAT_READS_SHIFT as u8;
+    if proof {
+        let count = match convention {
+            CallConvention::MicrosoftX64 => 4,
+            _ => 8,
+        };
+        arguments.extend((0..count).map(|index| (16 + index, VECTORS + index)));
+    }
     let mut factory = InstructionInfoFactory::new();
     let mut code: Vec<Vec<Step<'_>>> = Vec::with_capacity(ir.blocks.len());
     let mut calls = false;
@@ -503,8 +535,8 @@ pub fn late_uses(ir: &FunctionIr, convention: CallConvention) -> Option<LateUses
     let mut facts: BTreeMap<(u32, Late), Vec<u128>> = BTreeMap::new();
     let mut states: Vec<State> = vec![State::new(); ir.blocks.len()];
     let entry = *inside.get(&ir.entry)?;
-    for (index, &register) in arguments.iter().enumerate() {
-        states[entry].insert((register, index as u8, false), vec![0]);
+    for &(register, bit) in &arguments {
+        states[entry].insert((register, bit, false), vec![0]);
     }
     let mut work: Vec<usize> = (0..ir.blocks.len()).rev().collect();
     while let Some(index) = work.pop() {
@@ -515,16 +547,19 @@ pub fn late_uses(ir: &FunctionIr, convention: CallConvention) -> Option<LateUses
                         state: &State,
                         target: Option<u64>| {
             for ((register, argument, after), ways) in state {
-                let Some(place) = arguments.iter().position(|known| known == register) else {
+                let Some(&(_, place)) = arguments.iter().find(|(known, _)| known == register)
+                else {
                     continue;
                 };
-                if !after {
+                // What is in place at a call nobody knows need not be read.
+                let moved = (*register < 16) == (*argument < VECTORS);
+                if !after || (proof && (target.is_none() || !moved)) {
                     continue;
                 }
                 let late = target.map_or(Late::Used, |address| Late::Passed(address, 1 << place));
                 let known = facts.entry((1 << argument, late)).or_default();
                 for &way in ways {
-                    add_way(known, way);
+                    add_way(known, way, proof);
                 }
             }
         };
@@ -548,15 +583,18 @@ pub fn late_uses(ir: &FunctionIr, convention: CallConvention) -> Option<LateUses
                     } else {
                         match callee {
                             Callee::Direct(address) | Callee::Slot(address) => {
-                                numbered(&mut late.conditions, (*address, register))
-                                    .map_or(0, |number| 1 << number)
+                                match numbered(&mut late.conditions, (*address, register)) {
+                                    Some(number) => 1 << number,
+                                    None if proof => continue,
+                                    None => 0,
+                                }
                             }
                             Callee::Unseen => continue,
                         }
                     };
                     let kept = after.entry((register, argument, true)).or_default();
                     for way in ways {
-                        add_way(kept, way | condition);
+                        add_way(kept, way | condition, proof);
                     }
                 }
                 state = after;
@@ -570,37 +608,62 @@ pub fn late_uses(ir: &FunctionIr, convention: CallConvention) -> Option<LateUses
             let same = step.decoded.op_count() == 2
                 && step.decoded.op0_kind() == OpKind::Register
                 && step.decoded.op1_kind() == OpKind::Register;
-            let copy = same && step.decoded.mnemonic() == Mnemonic::Mov;
-            let clears = same
-                && matches!(step.decoded.mnemonic(), Mnemonic::Xor | Mnemonic::Sub)
-                && step.decoded.op0_register() == step.decoded.op1_register();
+            let vector = proof && step.decoded.op0_register().is_vector_register();
+            let copy = same
+                && match step.decoded.mnemonic() {
+                    Mnemonic::Mov => true,
+                    Mnemonic::Movaps
+                    | Mnemonic::Movapd
+                    | Mnemonic::Movups
+                    | Mnemonic::Movupd
+                    | Mnemonic::Movdqa
+                    | Mnemonic::Movdqu => vector,
+                    _ => false,
+                };
+            let clears =
+                same && match step.decoded.mnemonic() {
+                    Mnemonic::Xor | Mnemonic::Sub => true,
+                    Mnemonic::Xorps | Mnemonic::Xorpd | Mnemonic::Pxor => vector,
+                    _ => false,
+                } && step.decoded.op0_register() == step.decoded.op1_register();
             let mut reads = if clears { 0 } else { step.reads };
-            if step.decoded.flow_control() == FlowControl::Return {
+            let returns = step.decoded.flow_control() == FlowControl::Return;
+            if returns {
                 // RAX, and the second half of a System V result.
                 reads |= 1;
-                if convention == CallConvention::SysvAmd64 {
+                if convention == CallConvention::SysvAmd64 && !proof {
                     reads |= 1 << 2;
                 }
             }
-            let held: Vec<(u8, bool, Vec<u128>)> = state
+            let held: Vec<(u8, u8, bool, Vec<u128>)> = state
                 .iter()
                 .filter(|((register, ..), _)| reads & (1 << register) != 0)
-                .map(|(&(_, argument, after), ways)| (argument, after, ways.clone()))
+                .map(|(&(register, argument, after), ways)| {
+                    (register, argument, after, ways.clone())
+                })
                 .collect();
             if !copy {
-                for (argument, _, ways) in held.iter().filter(|(_, after, _)| *after) {
-                    let known = facts.entry((1 << argument, Late::Used)).or_default();
+                for (register, argument, _, ways) in held.iter().filter(|(_, _, after, _)| *after) {
+                    let late = if returns && *register == 2 {
+                        Late::Returned
+                    } else {
+                        Late::Used
+                    };
+                    let known = facts.entry((1 << argument, late)).or_default();
                     for &way in ways {
-                        add_way(known, way);
+                        add_way(known, way, proof);
                     }
                 }
             }
-            state.retain(|(register, ..), _| step.whole & (1 << register) == 0);
-            for register in (0..16u8).filter(|register| step.writes & (1 << register) != 0) {
-                for (argument, after, ways) in &held {
+            // What a partial write leaves is no proof of a later read.
+            let gone = if proof { step.writes } else { step.whole };
+            state.retain(|(register, ..), _| gone & (1 << register) == 0);
+            let followed = if proof { 24u8 } else { 16 };
+            for register in (0..followed).filter(|register| step.writes & (1 << register) != 0) {
+                for (_, argument, after, ways) in &held {
                     let kept = state.entry((register, *argument, *after)).or_default();
                     for &way in ways {
-                        add_way(kept, way);
+                        add_way(kept, way, proof);
                     }
                 }
             }
@@ -613,7 +676,7 @@ pub fn late_uses(ir: &FunctionIr, convention: CallConvention) -> Option<LateUses
             for (&place, ways) in &state {
                 let into = states[next].entry(place).or_default();
                 for &way in ways {
-                    changed |= add_way(into, way);
+                    changed |= add_way(into, way, proof);
                 }
             }
             if changed && !work.contains(&next) {
@@ -762,7 +825,7 @@ pub fn since_written(
             for (into, from) in states[next].iter_mut().zip(&state) {
                 for (into, from) in into.iter_mut().zip(from) {
                     for &way in from {
-                        changed |= add_way(into, way);
+                        changed |= add_way(into, way, false);
                     }
                 }
             }

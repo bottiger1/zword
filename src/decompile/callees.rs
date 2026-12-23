@@ -513,6 +513,10 @@ pub struct CalleeNames {
     /// defines (see `Builder::elf_stubs`): they name calls, but a jump to
     /// one is not taken for a tail call by their name alone.
     defined_stubs: BTreeSet<u64>,
+    /// x86-64 ELF: the imported symbols that are a system library's own
+    /// functions at every slot ([`Image::system_import`]). `None` for
+    /// an image whose imports are not judged this way.
+    library_symbols: Option<std::collections::HashSet<Box<str>>>,
     /// The function of the image such a PLT entry, or an ELF import slot
     /// whose relocation binds a symbol the image defines, reaches: the one
     /// start a defined function symbol of that name gives. Their argument
@@ -1309,7 +1313,8 @@ impl CalleeNames {
             self.signature_sets.insert(address, set.into());
         }
         let prototype = |name: &str| {
-            self.database_prototype_for(None, name)
+            self.database_row(None, name)
+                .map(|(row, _)| row)
                 .map(declared_parameters)
         };
         let evidence: Vec<(u64, String)> = evidence_rows(&applied, &prototype).collect();
@@ -1539,6 +1544,24 @@ impl CalleeNames {
     }
 
     fn database_prototype_for(&self, library: Option<&str>, symbol: &str) -> Option<Prototype> {
+        let (prototype, proven) = self.database_row(library, symbol)?;
+        if proven {
+            return Some(prototype);
+        }
+        // Another module's function, or the image's own, that only has the
+        // name of a library's: the declaration may type what the call
+        // passes, but it leaves nothing out, so its parameters are the
+        // least the call takes. One with numbers says where each argument
+        // is, and that leaves the others out.
+        prototype.of_integers().map(|prototype| Prototype {
+            variadic: true,
+            ..prototype
+        })
+    }
+
+    /// The database's declaration of a function of that name, and whether
+    /// the function `symbol` is bound to is shown to be that one.
+    fn database_row(&self, library: Option<&str>, symbol: &str) -> Option<(Prototype, bool)> {
         let family = Family::for_format(&self.format)?;
         let symbol = match self.format.as_str() {
             "macho" => symbol.strip_prefix('_').unwrap_or(symbol),
@@ -1550,7 +1573,32 @@ impl CalleeNames {
         if found.name.stack_bytes_agree == Some(false) {
             return None;
         }
-        convert(found.prototype, &self.format, &self.architecture)
+        let prototype = convert(found.prototype, &self.format, &self.architecture)?;
+        Some((prototype, self.is_library_function(library, symbol)))
+    }
+
+    /// Whether the function bound to an import's name is shown to be the
+    /// library's the database declares ([`Image::system_import`],
+    /// [`crate::known_imports::system_function`]), or the function compilers
+    /// call by its name when a stack check fails.
+    fn is_library_function(&self, library: Option<&str>, symbol: &str) -> bool {
+        if symbol.split('@').next() == Some("__stack_chk_fail") {
+            return true;
+        }
+        match self.format.as_str() {
+            "pe" => library.is_some_and(|library| {
+                let mut library = library.to_owned();
+                if !library.to_ascii_lowercase().ends_with(".dll") {
+                    library.push_str(".dll");
+                }
+                crate::known_imports::system_function("pe", &library, "", symbol)
+            }),
+            "elf" => self.library_symbols.as_ref().is_none_or(|symbols| {
+                let base = symbol.split_once('@').map_or(symbol, |(base, _)| base);
+                symbols.contains(base)
+            }),
+            _ => true,
+        }
     }
 }
 
@@ -1654,6 +1702,21 @@ fn record_import_library(
         }
         Entry::Occupied(_) => {}
     }
+}
+
+/// See [`CalleeNames::library_symbols`]. A symbol some slot asks for
+/// without such a version is not among them.
+fn library_symbols(image: &Image) -> Option<std::collections::HashSet<Box<str>>> {
+    if image.info.format != "elf" || image.info.architecture != "x86_64" {
+        return None;
+    }
+    let mut found = std::collections::HashSet::new();
+    let mut other = std::collections::HashSet::new();
+    for (slot, name, _) in image.elf_import_slot_versions(MAX_BINDINGS) {
+        let proven = image.system_import(slot).is_some();
+        (if proven { &mut found } else { &mut other }).insert(name.into_boxed_str());
+    }
+    Some(&found - &other)
 }
 
 /// The argument count of a declared prototype in the terms call recovery
@@ -2266,6 +2329,15 @@ impl CalleeSource for CalleeNames {
                     super::register_flow::volatile(convention),
                     convention,
                 ),
+                // A slot bound to a function of this image calls the one
+                // whose header the text shows.
+                listed: self
+                    .bound_functions
+                    .get(&address)
+                    .zip(self.reads.as_ref())
+                    .map_or(0, |(&function, reads)| {
+                        reads.argument_uses(function, convention, import).listed
+                    }),
                 ..ArgumentUses::default()
             },
             Some(Import::StackProbe) => ArgumentUses::default(),
@@ -4498,6 +4570,7 @@ impl Builder {
             guard_dispatch_starts: self.guard_dispatch_starts,
             guard_dispatch_slots: self.guard_dispatch_slots,
             defined_stubs: self.defined_stubs,
+            library_symbols: library_symbols(image),
             bound_functions,
             structor_twins,
             no_result,

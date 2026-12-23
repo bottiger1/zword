@@ -133,6 +133,16 @@ impl Prototype {
         )
     }
 
+    /// Whether the count comes from a database row whose function has no
+    /// `...`: the callee is not shown to be the function the row declares,
+    /// and its parameters are only the least the call takes
+    /// (`callees::database_prototype_for`).
+    pub(super) fn only_named(self) -> bool {
+        self.variadic
+            && super::protos::by_row_id(super::protos::RowId(self.row))
+                .is_some_and(|row| !row.is_variadic())
+    }
+
     /// The prototype, unless it declares a floating-point parameter: what
     /// takes the parameters for the integer registers in order.
     pub fn of_integers(self) -> Option<Self> {
@@ -1772,7 +1782,9 @@ fn unfollowed_callee(site: &CallSite, callees: &dyn CalleeSource) -> bool {
 /// register it reads decides; the reads are a lower bound (a limit stops
 /// them, a register handed to an import is not followed), so that the
 /// other register is not reported read only withholds the answer, it
-/// never gives one. Zero for any other call.
+/// never gives one. Where it is known to read neither, the one its own text
+/// hands on ([`ArgumentUses::listed`](super::callee_reads::ArgumentUses)) is
+/// its parameter there. Zero for any other call.
 fn positional_reads(function: &Function, site: &CallSite, callees: &dyn CalleeSource) -> u32 {
     let Target::Direct { address } = site.target else {
         return 0;
@@ -1785,9 +1797,22 @@ fn positional_reads(function: &Function, site: &CallSite, callees: &dyn CalleeSo
     {
         return 0;
     }
-    callees
+    let shift = super::callee_reads::FLOAT_READS_SHIFT;
+    let reads = callees
         .argument_reads(address, CallConvention::MicrosoftX64)
-        .unwrap_or(0)
+        .unwrap_or(0);
+    // Where it hands a register on to code nobody knows, that may take
+    // either of the position.
+    let open =
+        !(reads | reads >> shift | callees.handed_unknown(address, CallConvention::MicrosoftX64))
+            & 0xf;
+    if open == 0 {
+        return reads;
+    }
+    let listed = callees
+        .argument_uses(address, CallConvention::MicrosoftX64)
+        .listed;
+    reads | listed & open | (listed >> 8 & open) << shift
 }
 
 /// Whether the callee of `site` takes XMM register `var` as an argument,
@@ -1979,6 +2004,13 @@ fn float_arguments<'a>(
                 .find(|arg| arg.loc == ArgLoc::Register(var))?;
             let takes = reads >> super::callee_reads::FLOAT_READS_SHIFT & (1 << index) != 0
                 && reads & (1 << index) == 0;
+            // The callee takes the integer register of the position, also
+            // where the text cannot say what that holds.
+            if reads & (1 << index) != 0
+                && reads >> super::callee_reads::FLOAT_READS_SHIFT & (1 << index) == 0
+            {
+                return None;
+            }
             match float_held(function, arg) {
                 Held::Set => {}
                 // The callee takes it whatever it holds: the function's
@@ -1993,8 +2025,9 @@ fn float_arguments<'a>(
             }
             // A register moved from one a call left holds the whole
             // register the callee returned: its width is the callee's.
+            // So does one the callee takes, whose content no width is known of.
             let (value, lane) = float_lane(function, arg.value).or_else(|| {
-                moved_unknown(function, arg).then_some((arg.value, FloatLane::Register))
+                (takes || moved_unknown(function, arg)).then_some((arg.value, FloatLane::Register))
             })?;
             let (value, lane) = against_read(arg, value, lane, reads, index);
             if reads >> super::callee_reads::FLOAT_READS_SHIFT & (1 << index) != 0
@@ -4571,8 +4604,12 @@ fn sysv_float_arguments(
                     Some((arg, arg.value, FloatLane::Register))
                 }
                 Held::Unknown => None,
+                // One the callee reads is its argument also where the width
+                // of its content is not known.
                 Held::Set => {
-                    let (value, lane) = float_lane(function, arg.value)?;
+                    let (value, lane) = float_lane(function, arg.value).or_else(|| {
+                        (reads & (1 << index) != 0).then_some((arg.value, FloatLane::Register))
+                    })?;
                     Some((arg, value, lane))
                 }
                 // Its entry value: an argument only below one written for
@@ -5061,9 +5098,12 @@ fn exception_state_slot(
 }
 
 /// Whether the direct callee of a call (System V or Microsoft x64) reads an
-/// integer argument register at entry past the arguments `args` shows: a
-/// register the call leaves unknown ended the list before it
-/// (`ordered_arguments`), so the text shows `?` there.
+/// argument register at entry past the arguments `args` shows, or lists one
+/// among the parameters of its own text
+/// ([`ArgumentUses::listed`](super::callee_reads::ArgumentUses)): a register
+/// the call leaves unknown, or that it did not set, ended the list before it
+/// (`ordered_arguments`), so the text shows `?` there. No call has fewer
+/// arguments than its callee's header without saying so.
 fn reads_past(
     function: &Function,
     site: &CallSite,
@@ -5080,12 +5120,24 @@ fn reads_past(
         return false;
     }
     let registers = argument_registers(convention);
-    let Some(reads) = reads_address(function, site, convention)
-        .and_then(|address| callees.argument_reads(address, convention))
-    else {
+    let Some(address) = reads_address(function, site, convention) else {
         return false;
     };
-    let reads = reads & ((1 << registers.len()) - 1);
+    // A function without an answer of its own has `listed` for all of them.
+    let reads = callees.argument_reads(address, convention).unwrap_or(0);
+    // The stack slots it loads.
+    let slots = callees
+        .stack_argument_reads(address, convention)
+        .unwrap_or(0);
+    let stacked = args
+        .iter()
+        .filter(|arg| matches!(arg.place, ArgPlace::Stack { .. }))
+        .count();
+    if (u32::BITS - slots.leading_zeros()) as usize > stacked {
+        return true;
+    }
+    let mut numbers = reads >> super::callee_reads::FLOAT_READS_SHIFT & 0xff;
+    let mut reads = reads & ((1 << registers.len()) - 1);
     // Microsoft x64: a position passes its integer or its XMM register.
     let shown = args
         .iter()
@@ -5094,7 +5146,34 @@ fn reads_past(
                 && (arg.float.is_none() || convention == CallConvention::MicrosoftX64)
         })
         .count();
-    (u32::BITS - reads.leading_zeros()) as usize > shown
+    let listed = callees.argument_uses(address, convention).listed;
+    let whole = (1 << registers.len()) - 1;
+    // Nothing says which stack slots a function not read whole takes.
+    if listed & 0xffff == whole | 0xff00 && stacked == 0 && shown >= registers.len() {
+        return true;
+    }
+    reads |= listed & 0xff;
+    numbers |= listed >> 8 & 0xff;
+    let numbers_past = if convention == CallConvention::MicrosoftX64 {
+        // The register shown at a position is not the one the callee has
+        // there. A variadic callee is handed a double in both.
+        if args.iter().enumerate().take(shown).any(|(index, arg)| {
+            let bit = 1 << index;
+            match arg.float {
+                None => numbers & bit != 0 && reads & bit == 0,
+                Some(FloatLane::Double) => false,
+                Some(_) => reads & bit != 0 && numbers & bit == 0,
+            }
+        }) {
+            return true;
+        }
+        reads |= numbers & 0xf;
+        false
+    } else {
+        let shown = args.iter().filter(|arg| arg.float.is_some()).count();
+        (u32::BITS - numbers.leading_zeros()) as usize > shown
+    };
+    numbers_past || (u32::BITS - reads.leading_zeros()) as usize > shown
 }
 
 /// Whether a jump (System V or Microsoft x64) to a destination whose reads
@@ -6009,9 +6088,15 @@ fn describe(
             || (tail
                 && arity == Source::Heuristic
                 && hands_on_received(function, site, &args, callees))
-            || (arity == Source::Heuristic
+            || (arity != Source::Prototype
                 && prototype.is_none()
+                && declared_numbers.is_none()
                 && reads_past(function, site, &args, callees))
+            // Before a `...` the declared parameters are passed all the same.
+            || (arity == Source::Heuristic
+                && prototype.is_some_and(|prototype| {
+                    prototype.variadic && args.len() < usize::from(prototype.parameters)
+                }))
             || match arity {
                 Source::Prototype => prototype
                     .is_some_and(|prototype| args.len() < usize::from(prototype.parameters)),
@@ -6066,46 +6151,53 @@ fn describe(
         args.clear();
         arity = Source::Summary;
     }
-    let (unread, bases) = if explicit_call_arguments && !hide_arguments && prototype.is_none() {
-        // System V passes numbers in registers of their own, listed last:
-        // that a call has one says nothing about the integers before it.
-        let numbers = match site.convention {
-            Some(CallConvention::SysvAmd64) => args
-                .iter()
-                .rev()
-                .take_while(|arg| arg.float.is_some())
-                .count(),
-            _ => 0,
-        };
-        let integers = args.len() - numbers;
-        // Beside a number, an integer register the callee is proven not to
-        // use is no argument it needs, the first one included.
-        let ignored = if numbers == 0 {
-            0
-        } else {
-            unread_arguments(function, site, &args[..integers], callees)
-        };
-        let (unread, bases, doubtful) = leftovers(function, site, &args[..integers], callees);
-        // The header names the last registers of a list: before numbers
-        // those are marked instead.
-        let (unread, bases) = if numbers == 0 {
+    // The parameters of a declaration found by the name alone are the call's
+    // first arguments; what the function set past them may be left over.
+    let named = prototype
+        .filter(|prototype| prototype.only_named())
+        .map(|prototype| usize::from(prototype.parameters));
+    let (unread, bases) =
+        if explicit_call_arguments && !hide_arguments && (prototype.is_none() || named.is_some()) {
+            // System V passes numbers in registers of their own, listed last:
+            // that a call has one says nothing about the integers before it.
+            let numbers = match site.convention {
+                Some(CallConvention::SysvAmd64) => args
+                    .iter()
+                    .rev()
+                    .take_while(|arg| arg.float.is_some())
+                    .count(),
+                _ => 0,
+            };
+            let integers = args.len() - numbers;
+            // Beside a number, an integer register the callee is proven not to
+            // use is no argument it needs, the first one included.
+            let ignored = if numbers == 0 {
+                0
+            } else {
+                unread_arguments(function, site, &args[..integers], callees)
+            };
+            let (unread, bases, doubtful) = leftovers(function, site, &args[..integers], callees);
+            // The header names the last registers of a list: before numbers
+            // those are marked instead.
+            let (unread, bases) = if numbers == 0 {
+                (unread, bases)
+            } else {
+                (0, 0)
+            };
+            // Nothing but the register's content speaks for these: an earlier
+            // call or an instruction already had the value. The text marks them
+            // (`/*?*/`), those the callee is proven not to use in its header.
+            let (shown, listed) = (integers, integers - unread);
+            if arity == Source::Heuristic {
+                let first = listed.min(shown - doubtful.max(ignored));
+                for arg in &mut args[first.max(named.unwrap_or(0)).min(listed)..listed] {
+                    arg.confidence = Confidence::Low;
+                }
+            }
             (unread, bases)
         } else {
             (0, 0)
         };
-        // Nothing but the register's content speaks for these: an earlier
-        // call or an instruction already had the value. The text marks them
-        // (`/*?*/`), those the callee is proven not to use in its header.
-        let (shown, listed) = (integers, integers - unread);
-        if arity == Source::Heuristic {
-            for arg in &mut args[listed.min(shown - doubtful.max(ignored))..listed] {
-                arg.confidence = Confidence::Low;
-            }
-        }
-        (unread, bases)
-    } else {
-        (0, 0)
-    };
     let (arg_strings, arg_symbols) = constant_arguments(&args, function, callees, &selector);
     let float_withheld = ambiguous_floats(
         function,

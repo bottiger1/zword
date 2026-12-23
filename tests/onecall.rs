@@ -1160,22 +1160,20 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         &[],
     );
     // A double a callee that keeps XMM0 reads, still there at the return:
-    // the double or the callee's result may be the result. The double
-    // across a callee that does not read it is shown as its argument, and
-    // is no more certain.
-    for (address, at) in [
-        ("0x140001280", "0x140001291"),
-        ("0x1400012a0", "0x1400012b1"),
+    // the double or the callee's result may be the result. So may the
+    // double across a callee that reads the integer register of its position
+    // and is handed that.
+    for (address, reason) in [
+        (
+            "0x140001280",
+            "floating-point return value is not rendered (at 0x140001291)",
+        ),
+        (
+            "0x1400012a0",
+            "floating-point call argument is not rendered (at 0x1400012a4)",
+        ),
     ] {
-        expect(
-            &pe,
-            address,
-            "partial",
-            &[&format!(
-                "floating-point return value is not rendered (at {at})"
-            )],
-            &[],
-        );
+        expect(&pe, address, "partial", &[reason], &[]);
     }
     // System V: XMM1 is the parameter across get, XMM0 across count.
     expect(
@@ -1279,16 +1277,17 @@ fn a_callee_s_whole_code_decides_what_its_result_registers_hold() {
     };
     // Retpolines: what the pointer's callee left.
     for (function, dispatch) in [
-        ("k_thunk", "sub_1630"),
-        ("k_inline", "sub_1660"),
-        ("k_push", "sub_16a0"),
+        ("k_thunk", "sub_1630(rdi)"),
+        ("k_inline", "sub_1660(rdi)"),
+        // It leaves XMM0 as it came or sets it: may take one.
+        ("k_push", "sub_16a0(rdi, ?)"),
     ] {
         expect(
             &more,
             function,
             "complete",
             &[&format!(
-                "    {dispatch}(rdi);\n    uint128_t v1 = __result_xmm0();\n    double v2 = sub_1600(?, /*xmm0*/ v1);\n"
+                "    {dispatch};\n    uint128_t v1 = __result_xmm0();\n    double v2 = sub_1600(?, /*xmm0*/ v1);\n"
             )],
             &[],
         );
@@ -1463,7 +1462,7 @@ fn a_return_hands_on_what_its_callee_returns() {
     for (function, line) in [
         (
             "k_int_tail",
-            "auto sub_1b10() {\n    return sub_1a60(?); /* tail call */\n",
+            "auto sub_1b10(uint64_t rdi) {\n    return sub_1a60(rdi); /* tail call */\n",
         ),
         (
             "k_dbl_tail",
@@ -1523,7 +1522,7 @@ fn a_function_that_hands_on_whole_results_returns_auto() {
     );
     // Tail jumps hand on the callee's whole result.
     expect("k_two", "complete", "auto sub_1730(uint32_t rdi) {\n");
-    expect("k_int_dbl", "complete", "auto sub_1740(uint32_t rdi) {\n");
+    expect("k_int_dbl", "complete", "auto sub_1740(uint64_t rdi) {\n");
     for (function, at) in [("k_dbl_rdx", "0x1759"), ("k_mixed", "0x178b")] {
         expect(
             function,
@@ -1582,7 +1581,7 @@ fn calls_hand_on_results_through_chains_tail_calls_and_return_thunks() {
     for (function, line) in [
         (
             "k_h1_tail",
-            "auto k_h1_tail(uint64_t rdi) {\n    return sub_1c20(rdi); /* tail call */\n}",
+            "auto k_h1_tail(uint64_t rdi) {\n    return sub_1c20(rdi, ?); /* tail call */\n}",
         ),
         ("k_h3", "auto k_h3(uint32_t rdi) {\n"),
         ("k_made", "auto k_made(uint32_t rdi, uint64_t rsi) {\n"),
