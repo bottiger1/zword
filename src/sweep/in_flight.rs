@@ -142,7 +142,13 @@ impl Journal {
         // sharing; this process opened it with sharing, so either order
         // works there, and Unix removes it before the lock is released.
         let _ = fs::remove_file(&self.path);
-        drop(self.file);
+        self.release();
+    }
+
+    /// Give the lock up. Closing the file alone would not while a child
+    /// process that is being started has a copy of it.
+    fn release(self) {
+        let _ = self.file.unlock();
     }
 }
 
@@ -343,7 +349,7 @@ impl InFlight {
                         suspects.insert(index);
                     }
                     // Kept until the row is published; the lock is released.
-                    drop(journal.file);
+                    journal.release();
                 }
                 _ => journal.remove(),
             }
