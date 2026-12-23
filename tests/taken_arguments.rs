@@ -197,6 +197,42 @@ fn a_register_an_earlier_call_left_alone_stays_where_the_callee_reads_it() {
     Fixture::of("carried.dll").check("calls_two", &[header, "(v1, rdx)"]);
 }
 
+/// `scale` takes one pointer. `before` stands in the register of a fourth
+/// argument (MSVC) or a third number (gcc) over its call, for the caller
+/// alone, and `x` and `y` stay where they came in: they are the parameters.
+#[test]
+fn a_number_kept_over_a_call_is_no_argument() {
+    let dll = Fixture::of("kept_float.dll").text("0x180001030", &[]);
+    let so = Fixture::of("kept_float_gcc.so").text("keeps_over", &[]);
+    for (text, call, numbers, others) in [
+        (&dll, " sub_180001070(rcx)", ["xmm1", "xmm2"], ["rdx", "r8"]),
+        (&so, " scale(rdi)", ["xmm0", "xmm1"], ["rsi", "rdx"]),
+    ] {
+        assert!(!text.contains("// partial"), "{text}");
+        assert!(text.contains(call), "{text}");
+        let header = text.lines().find(|line| line.ends_with(") {")).unwrap();
+        assert!(numbers.iter().all(|name| header.contains(name)), "{text}");
+        assert!(others.iter().all(|name| !text.contains(name)), "{text}");
+    }
+}
+
+/// `mix` reads the same register: the number is its argument.
+#[test]
+fn a_number_kept_over_a_call_stays_where_the_callee_reads_it() {
+    for (file, function, call) in [
+        ("kept_float.dll", "0x180001000", " sub_180001050(rcx, "),
+        ("kept_float_gcc.so", "hands_and_keeps", " mix(rdi, "),
+    ] {
+        let text = Fixture::of(file).text(function, &[]);
+        let line = text.lines().find(|line| line.contains(call));
+        let line = line.unwrap_or_else(|| panic!("{text}"));
+        let arguments = line.split_once(call).unwrap().1;
+        let arguments = arguments.split(", ").count();
+        assert_eq!(arguments, 3, "{text}");
+        assert!(!line.contains('?'), "{text}");
+    }
+}
+
 /// `early(Pair{y, y + 151.5f}, n)` passes both numbers in XMM0: the call
 /// shows the whole register, its second number shifted into place. A callee
 /// that takes one `float` is shown that.

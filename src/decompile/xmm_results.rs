@@ -2189,7 +2189,21 @@ pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTa
         return;
     }
     let shown = rendered(function, calls, abi);
-    if shown.is_empty() {
+    let masked = |mask: fn(&super::calls::RecoveredCall) -> u8| -> BTreeSet<(u64, u8)> {
+        calls
+            .calls
+            .iter()
+            .filter_map(|call| Some((function.insns.get(call.instruction as usize)?, mask(call))))
+            .flat_map(|(insn, mask)| {
+                (0..abi.arguments() as u8)
+                    .filter(move |register| mask & (1 << register) != 0)
+                    .map(move |register| (insn.address, register))
+            })
+            .collect()
+    };
+    // What the callee is proven not to look at is no argument of the call.
+    let untouched = masked(|call| call.float_untouched);
+    if shown.is_empty() && untouched.is_empty() {
         return;
     }
     // A place the text shows needs nothing more. A register an
@@ -2204,20 +2218,12 @@ pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTa
         .collect();
     // A register call recovery found ambiguous (`calls::ambiguous_floats`)
     // keeps its issue: the text shows the integer register of its position.
-    let withheld: BTreeSet<(u64, u8)> = calls
-        .calls
-        .iter()
-        .filter_map(|call| Some((function.insns.get(call.instruction as usize)?, call)))
-        .flat_map(|(insn, call)| {
-            (0..abi.arguments() as u8)
-                .filter(move |register| call.float_withheld & (1 << register) != 0)
-                .map(move |register| (insn.address, register))
-        })
-        .collect();
+    let withheld = masked(|call| call.float_withheld);
     let remaining: Vec<Issue> = hidden(ir, &Sites::NONE, abi)
         .iter()
         .filter(|entry| match entry.kind {
             IssueKind::FloatReturnNotRendered => !shown.returns.contains(&entry.site),
+            _ if untouched.contains(&(entry.site, entry.register)) => false,
             _ => {
                 withheld.contains(&(entry.site, entry.register))
                     || (shown.shown(entry.site) & (1 << entry.register) == 0

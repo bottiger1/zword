@@ -467,7 +467,9 @@ pub trait CalleeSource {
     /// `address` under `convention` (System V or Microsoft x64) is proven to
     /// leave as they were, as `register_flow` numbers them: neither the
     /// function nor anything it calls writes them. A compiler that knows the
-    /// callee keeps values in them across the call.
+    /// callee keeps values in them across the call. Bit
+    /// `register_flow::UNTOUCHED_SHIFT + N` stands for XMM register N that
+    /// none of them reads either.
     fn left_alone(&self, _address: u64, _convention: CallConvention) -> u32 {
         0
     }
@@ -1747,6 +1749,35 @@ pub(super) fn ambiguous_floats(
     mask
 }
 
+/// The XMM registers (bit N for XMM N) that a direct callee, read whole with
+/// everything it calls, neither reads nor writes. What the function has
+/// there it may keep for itself over the call.
+fn untouched_floats(function: &Function, site: &CallSite, callees: &dyn CalleeSource) -> u32 {
+    let Some(convention) = site.convention.filter(|convention| {
+        matches!(
+            convention,
+            CallConvention::MicrosoftX64 | CallConvention::SysvAmd64
+        )
+    }) else {
+        return 0;
+    };
+    reads_address(function, site, convention).map_or(0, |address| {
+        callees.left_alone(address, convention) >> super::register_flow::UNTOUCHED_SHIFT
+    })
+}
+
+/// End the list `floats`, by XMM register, before the `untouched` ones that
+/// no other argument stands behind; `integers` positions are taken anyway.
+/// One before another argument keeps its place.
+fn end_before_untouched<T>(floats: &mut [Option<T>], integers: usize, untouched: u32) {
+    for (index, entry) in floats.iter_mut().enumerate().skip(integers).rev() {
+        if entry.is_some() && untouched & (1 << index) == 0 {
+            break;
+        }
+        *entry = None;
+    }
+}
+
 /// Whether the callee of `site` is not known (System V: a call through a
 /// pointer), or a direct one has code its analysis did not follow
 /// ([`ArgumentUses::unfollowed`](super::callee_reads::ArgumentUses)), a
@@ -2109,6 +2140,10 @@ pub struct RecoveredCall {
     /// function keeps its floating-point issue (`xmm_results::discharge`).
     #[serde(skip)]
     pub(super) float_withheld: u8,
+    /// XMM registers (bit N for XMM N) the callee is proven neither to read
+    /// nor to write ([`untouched_floats`]): the call needs no value there.
+    #[serde(skip)]
+    pub(super) float_untouched: u8,
     #[serde(skip)]
     pub(super) hide_arguments: bool,
     /// Whether the callee's declared prototype is variadic; `None` without
@@ -4587,41 +4622,43 @@ fn sysv_float_arguments(
     let unfollowed = unfollowed_callee(site, callees) || (mask.is_none() && !declared);
     let mask = mask.unwrap_or(0);
     let reads = mask >> super::callee_reads::FLOAT_READS_SHIFT;
-    let entries: Vec<Option<(&Arg, ValueId, FloatLane)>> = super::ssa_build::SYSV_FLOAT_ARGUMENTS
-        .iter()
-        .enumerate()
-        .map(|(index, root)| {
-            let var = register(function, root)?;
-            let arg = site
-                .args
-                .iter()
-                .find(|arg| arg.loc == ArgLoc::Register(var))?;
-            match float_held(function, arg) {
-                // A register the callee reads is its argument whatever it
-                // holds: one the text cannot say leaves the function
-                // partial rather than the argument out.
-                Held::Unknown if reads & (1 << index) != 0 => {
-                    Some((arg, arg.value, FloatLane::Register))
+    let mut entries: Vec<Option<(&Arg, ValueId, FloatLane)>> =
+        super::ssa_build::SYSV_FLOAT_ARGUMENTS
+            .iter()
+            .enumerate()
+            .map(|(index, root)| {
+                let var = register(function, root)?;
+                let arg = site
+                    .args
+                    .iter()
+                    .find(|arg| arg.loc == ArgLoc::Register(var))?;
+                match float_held(function, arg) {
+                    // A register the callee reads is its argument whatever it
+                    // holds: one the text cannot say leaves the function
+                    // partial rather than the argument out.
+                    Held::Unknown if reads & (1 << index) != 0 => {
+                        Some((arg, arg.value, FloatLane::Register))
+                    }
+                    Held::Unknown => None,
+                    // One the callee reads is its argument also where the width
+                    // of its content is not known.
+                    Held::Set => {
+                        let (value, lane) = float_lane(function, arg.value).or_else(|| {
+                            (reads & (1 << index) != 0).then_some((arg.value, FloatLane::Register))
+                        })?;
+                        Some((arg, value, lane))
+                    }
+                    // Its entry value: an argument only below one written for
+                    // the call or that the callee reads, and of no known lane.
+                    Held::Entry => {
+                        let (value, lane) = float_lane(function, arg.value)
+                            .unwrap_or((arg.value, FloatLane::Register));
+                        Some((arg, value, lane))
+                    }
                 }
-                Held::Unknown => None,
-                // One the callee reads is its argument also where the width
-                // of its content is not known.
-                Held::Set => {
-                    let (value, lane) = float_lane(function, arg.value).or_else(|| {
-                        (reads & (1 << index) != 0).then_some((arg.value, FloatLane::Register))
-                    })?;
-                    Some((arg, value, lane))
-                }
-                // Its entry value: an argument only below one written for
-                // the call or that the callee reads, and of no known lane.
-                Held::Entry => {
-                    let (value, lane) =
-                        float_lane(function, arg.value).unwrap_or((arg.value, FloatLane::Register));
-                    Some((arg, value, lane))
-                }
-            }
-        })
-        .collect();
+            })
+            .collect();
+    end_before_untouched(&mut entries, 0, untouched_floats(function, site, callees));
     if entries.iter().all(Option::is_none) {
         return Vec::new();
     }
@@ -4721,7 +4758,11 @@ fn ordered_arguments(
         .collect();
     let reads = positional_reads(function, site, callees);
     let unfollowed = convention == CallConvention::MicrosoftX64 && unfollowed_callee(site, callees);
-    let floats = float_arguments(function, site, convention, &state, reads, unfollowed);
+    let mut floats = float_arguments(function, site, convention, &state, reads, unfollowed);
+    // The integer positions the function set or the callee reads.
+    let integers = last_set(&state).max((u32::BITS - (reads & 0xf).leading_zeros()) as usize);
+    let untouched = untouched_floats(function, site, callees);
+    end_before_untouched(&mut floats[..], integers, untouched);
     // A C++ symbol that leaves a `this` or a hidden result pointer open
     // bounds what the caller's registers show: positions below the least
     // count are arguments, and none past the most. A call that sets no
@@ -6338,6 +6379,7 @@ fn describe(
     );
     RecoveredCall {
         float_withheld,
+        float_untouched: untouched_floats(function, site, callees) as u8,
         instruction,
         kind,
         name,

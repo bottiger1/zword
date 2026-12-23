@@ -30,6 +30,12 @@ use crate::ir::{CallConvention, ControlTarget, Effect, FunctionIr, InstructionIr
 /// A set of registers, as the module says.
 pub type Registers = u32;
 
+/// The bit of XMM0 in [`Registers`].
+const VECTOR_SHIFT: u32 = 16;
+/// The bit of XMM0 among those [`left_alone`] adds for the XMM registers no
+/// code reads.
+pub const UNTOUCHED_SHIFT: u32 = 24;
+
 /// The register of `name` (`"r8"`, `"xmm2"`), as its bit's number.
 pub fn number(name: &str) -> Option<usize> {
     if let Some(vector) = name.strip_prefix("xmm") {
@@ -66,6 +72,9 @@ const VOLATILE_EVERYWHERE: Registers = 0b1111_0000_0111;
 pub struct Writes {
     /// Registers an instruction writes, anywhere and in any part.
     pub own: Registers,
+    /// Registers an instruction reads, anywhere and in any part, or may
+    /// read: all of them for one whose reads nothing lists.
+    pub reads: Registers,
     /// A call or a jump through a pointer: what is there may use every
     /// volatile register, and no compiler takes it for less.
     pub unseen: bool,
@@ -355,11 +364,13 @@ pub fn writes(ir: &FunctionIr, counts: impl Fn(u64) -> bool) -> Writes {
                         for number in registers.iter().filter_map(|root| number(root)) {
                             found.own |= 1 << number;
                         }
+                        found.reads = Registers::MAX;
                     }
                     _ => {}
                 }
             }
             found.own |= step.writes;
+            found.reads |= step.reads;
             if step.decoded.mnemonic() == Mnemonic::Pop {
                 found.popped |= step.writes & VOLATILE_EVERYWHERE;
             }
@@ -394,6 +405,11 @@ pub fn writes(ir: &FunctionIr, counts: impl Fn(u64) -> bool) -> Writes {
 /// are: neither its body nor any function it reaches writes them in any
 /// part, every instruction of all of them known. A call through a pointer,
 /// an import and a `limit` of bodies reached leave no answer (0).
+///
+/// Bit [`UNTOUCHED_SHIFT`] `+ N` stands for XMM register N that none of them
+/// reads either. It is no argument of the function. A register a result
+/// comes back in has no such bit: a body that does nothing returns what it
+/// received there.
 pub fn left_alone(
     entry: u64,
     convention: CallConvention,
@@ -402,6 +418,10 @@ pub fn left_alone(
     limit: usize,
 ) -> Registers {
     let mut kept = volatile(convention);
+    let mut reads = 0b1 << VECTOR_SHIFT;
+    if convention == CallConvention::SysvAmd64 {
+        reads |= 0b10 << VECTOR_SHIFT;
+    }
     let mut seen = BTreeSet::new();
     let mut work = vec![entry];
     while let Some(address) = work.pop() {
@@ -415,12 +435,13 @@ pub fn left_alone(
             return 0;
         };
         kept &= !writes.own;
+        reads |= writes.reads;
         if kept == 0 || !writes.whole || writes.unseen || !writes.slots.is_empty() {
             return 0;
         }
         work.extend(&writes.callees);
     }
-    kept
+    kept | (kept & !reads) >> VECTOR_SHIFT << UNTOUCHED_SHIFT
 }
 
 /// The names of `registers`, for the call effects that keep them.
