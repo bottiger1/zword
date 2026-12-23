@@ -8116,6 +8116,31 @@ pub(crate) fn shortening_pays(saved: i64, added: i64, gotos: i64) -> bool {
     !wasteful(-saved, gotos) && (wasteful(saved, -gotos) || saved > added)
 }
 
+/// Whether a printed text would be kept over that of `plain` even if the
+/// estimate were wrong by [`ESTIMATE_SLACK`] lines, so that `plain` need not
+/// be printed to know.
+pub(super) fn surely_pays(
+    function: &Function,
+    calls: &CallTable,
+    printed: &Tree,
+    plain: &Tree,
+) -> bool {
+    let lines = |tree: &Tree| {
+        tree.lines.set(None);
+        i64::from(text_cost(function, calls, tree))
+    };
+    let added = i64::from(jump_cost(printed)) - i64::from(jump_cost(plain));
+    shortening_pays(
+        lines(plain) - lines(printed) - ESTIMATE_SLACK,
+        added,
+        more_gotos(printed, plain),
+    )
+}
+
+/// Lines [`text_cost`] may miss by when two layouts of one function are
+/// compared.
+const ESTIMATE_SLACK: i64 = 2;
+
 /// Whether a layout with `lines` and `gotos` more than another only costs
 /// more to read: it is longer and has as many jumps, wherever they lead.
 fn wasteful(lines: i64, gotos: i64) -> bool {
