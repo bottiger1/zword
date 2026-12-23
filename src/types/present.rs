@@ -791,6 +791,10 @@ const NO_FLOAT_SHOWN: &str = "the floating-point result of the prototype is not 
 const KEPT_OVER_CALL: &str = "a returned float is not the result of the call before it: the \
      callee is not shown to set XMM0, and its caller may keep a value there over the call";
 
+/// The page of a text whose other pages could not be read.
+pub const NOT_READ_WHOLE: &str = "the whole text could not be read to check its types against the \
+     code";
+
 /// The value of a call of a function that returns `void`.
 const VOID_RESULT: &str = "a value is taken from a call of a function that returns none: its \
      caller may keep one in RAX over the call";
@@ -1236,7 +1240,7 @@ fn apply_under(
     // Only the return type of the stored header replaced.
     let mut return_shown = false;
     let mut header_line = None;
-    for line in lines {
+    for (index, line) in lines.iter().enumerate() {
         let mut line_edits = Vec::new();
         if !header_done
             && !return_shown
@@ -1275,9 +1279,8 @@ fn apply_under(
             context.float_argument_values(line, &mut line_edits);
             context.void_result(
                 line,
-                signature
-                    .as_ref()
-                    .is_some_and(|(_, sig, _)| sig.ret.is_some()),
+                signature.as_ref().map(|(_, sig, _)| sig.ret.is_some()),
+                (function.len() == lines.len()).then_some((lines, index)),
             );
             context.bool_return(&line.text, &mut line_edits);
             context.own_types(line, &mut line_edits);
@@ -5308,8 +5311,14 @@ impl Context<'_> {
     /// Note where `line` uses what a call of a function that returns `void`,
     /// or a float in XMM0, left in RAX ([`Applied::unproven`]): GCC keeps a value there over a
     /// call it knows leaves RAX alone, as [`Self::sets_xmm0`] says of XMM0.
-    /// `returns`: the function shown returns a value.
-    fn void_result(&self, line: &SourceLine, returns: bool) {
+    /// `returns`: the function shown returns a value, or not, where that is
+    /// known. `whole`: every line of the function, and which one `line` is.
+    fn void_result(
+        &self,
+        line: &SourceLine,
+        returns: Option<bool>,
+        whole: Option<(&[SourceLine], usize)>,
+    ) {
         for token in &line.tokens {
             let start = token.start as usize;
             let Some(address) = called(token) else {
@@ -5323,7 +5332,10 @@ impl Context<'_> {
                 continue;
             };
             let float = self.float_result(&signature).is_some();
-            if signature.ret.is_some() && !float || self.is_library_copy(address, &signature) {
+            if signature.ret.is_some() && !float
+                || self.is_library_copy(address, &signature)
+                || self.is_untyped_assembly(address, &signature)
+            {
                 continue;
             }
             let Some(code) = operand::code(&line.text) else {
@@ -5339,7 +5351,7 @@ impl Context<'_> {
                         .and_then(|name| self.spellings.get(name.trim_start_matches('*')))
                         .is_some_and(|spelling| value::spelled(spelling) == Kind::Integer)
             } else if before.ends_with("return") {
-                returns
+                returns == Some(true)
             } else {
                 before.ends_with([
                     '=', '+', '-', '*', '/', '%', '&', '|', '^', '<', '>', '?', ',',
@@ -5347,7 +5359,11 @@ impl Context<'_> {
                     || before.ends_with("*)")
                     || before.ends_with("_t)")
             };
-            if used && self.unproven.get().is_none() {
+            if used
+                && self.unproven.get().is_none()
+                && !(returns == Some(false)
+                    && whole.is_some_and(|(lines, index)| only_returned(lines, index, start)))
+            {
                 self.unproven
                     .set(Some(if float { RAX_KEPT } else { VOID_RESULT }));
             }
@@ -5366,6 +5382,18 @@ impl Context<'_> {
                 .map(str::to_owned)
                 .or_else(|| self.function_name(address))
                 .is_some_and(|name| ["memcpy", "memmove", "memset"].contains(&name.as_str()))
+    }
+
+    /// Whether `address` is a routine that a PDB says no more of than
+    /// `void name(void)` while its code reads parameters: that is how a PDB
+    /// writes a routine in assembly. No compiler knows which registers it
+    /// leaves alone, so what a caller finds in RAX after it is its result.
+    fn is_untyped_assembly(&self, address: u64, signature: &Signature) -> bool {
+        signature.ret.is_none()
+            && signature.params.is_empty()
+            && self
+                .callee_reads(address, 0..0, false)
+                .is_some_and(|reads| reads.count > 0)
     }
 
     /// Whether `at..end` of the line is a call of a function, whose own
@@ -6884,6 +6912,77 @@ impl Order {
                 looped && (open..=close).contains(&one) && (open..=close).contains(&other)
             })
     }
+}
+
+/// Whether the call whose callee is named at `callee` on the line `index`
+/// gives its value to a variable, and to nothing else, that is only read by
+/// the `return`s of the function: in one that returns nothing, that reads
+/// what the call happened to leave in RAX and shows no value of the program.
+fn only_returned(lines: &[SourceLine], index: usize, callee: usize) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let codes: Vec<Option<String>> = lines.iter().map(|line| operand::code(&line.text)).collect();
+    let Some(code) = codes[index].as_deref() else {
+        return false;
+    };
+    // `v1 = f(x);` or `uint64_t v1 = f(x);`
+    let Some(target) = code[..callee].trim_end().strip_suffix('=') else {
+        return false;
+    };
+    let target = target.trim();
+    let start = target.rfind(|c| !word(c)).map_or(0, |at| at + 1);
+    let (declared, name) = target.split_at(start);
+    if !name.starts_with('v')
+        || name.len() < 2
+        || !name[1..].bytes().all(|byte| byte.is_ascii_digit())
+        || !declared.is_empty()
+            && !(declared.starts_with(char::is_alphabetic)
+                && declared.chars().all(|c| word(c) || matches!(c, ' ' | '*')))
+    {
+        return false;
+    }
+    let Some(open) = code[callee..].find('(').map(|open| callee + open) else {
+        return false;
+    };
+    let Ok(Some((_, close))) = operand::enclosing(code, open + 1, open + 1) else {
+        return false;
+    };
+    if code[close + 1..].trim() != ";" {
+        return false;
+    }
+    let order = Order::new(&codes);
+    codes.iter().enumerate().all(|(to, code)| {
+        let Some(code) = code.as_deref() else {
+            // What this line reads is not known.
+            return !lines[to].text.contains(name);
+        };
+        code.match_indices(name).all(|(at, _)| {
+            let (before, after) = (&code[..at], &code[at + name.len()..]);
+            if before.ends_with(word) || after.starts_with(word) {
+                return true;
+            }
+            if before.ends_with('&') && !before.ends_with("&&") {
+                return false;
+            }
+            if to == index {
+                return at < callee || !order.in_loop(index, index);
+            }
+            let before = before.trim();
+            // `return v1;`, `if (c) return v1;`
+            if after.trim() == ";" && before.rsplit(|c| !word(c)).next() == Some("return") {
+                return true;
+            }
+            // `v1 = x;`, `uint64_t v1;`: writes and declarations.
+            let written = after.trim_start().starts_with("= ") || after.trim() == ";";
+            if written
+                && (before.is_empty()
+                    || before.starts_with(char::is_alphabetic)
+                        && before.chars().all(|c| word(c) || matches!(c, ' ' | '*')))
+            {
+                return true;
+            }
+            !order.reaches(&codes, index, to)
+        })
+    })
 }
 
 /// Whether the line `code` starts a loop.
@@ -13199,6 +13298,14 @@ mod tests {
 
     /// [`rec_applied`] of stored lines.
     fn rec_applied_to(prototypes: &[(&str, &str)], lines: &[SourceLine]) -> Applied {
+        rec_applied_in(prototypes, lines, None)
+    }
+
+    fn rec_applied_in(
+        prototypes: &[(&str, &str)],
+        lines: &[SourceLine],
+        world: Option<&dyn flow::World>,
+    ) -> Applied {
         let abi = Abi::SYSV_X86_64;
         let parsed = c::parse(
             "struct rec { char *cur; char *end; unsigned char *up; unsigned long ul; double d; \
@@ -13264,7 +13371,7 @@ mod tests {
             lines,
             &[],
             lines,
-            None,
+            world,
             None,
         )
         .unwrap()
@@ -13623,6 +13730,137 @@ mod tests {
         ] {
             let (_, unproven) = returned_as("int", &["    uint64_t v1;", "    double d1;", body]);
             assert_eq!(unproven, expected, "{body}");
+        }
+    }
+
+    /// A PDB writes a routine in assembly as `void name(void)`. One whose code
+    /// reads parameters is no function without them: what it leaves in RAX
+    /// is its result. One that reads none may be what it says.
+    #[test]
+    fn an_assembly_routine_that_reads_parameters_may_give_a_value() {
+        let texts = [
+            "uint64_t sub_1000(uint64_t rdi) {",
+            "    uint64_t v1 = sub_2700(rdi, 3) /* arguments inferred */;",
+            "    return v1;",
+            "}",
+        ];
+        let lines: Vec<SourceLine> = texts
+            .iter()
+            .map(|text| crate::types::flow::tests::stored(text, None))
+            .collect();
+        for (prototype, read, expected) in [
+            ("void compare(void)", Some(2), None),
+            ("void compare(void)", Some(0), Some(VOID_RESULT)),
+            ("void compare(void)", None, Some(VOID_RESULT)),
+            ("void compare(int a)", Some(2), Some(VOID_RESULT)),
+        ] {
+            let functions: Vec<_> = read
+                .map(|count| (0x2700, count, true))
+                .into_iter()
+                .collect();
+            let code = Code::new(&functions);
+            let applied = rec_applied_in(
+                &[("0x1000", "int own(struct rec *s)"), ("0x2700", prototype)],
+                &lines,
+                Some(&code),
+            );
+            assert_eq!(applied.unproven, expected, "{prototype} {read:?}");
+        }
+    }
+
+    /// `void own(...) { ...; note(3); }`: the stored text returns RAX, which
+    /// the prototype says is no value. Read by anything else it is one.
+    #[test]
+    fn a_void_calls_value_that_only_a_void_function_returns_is_none() {
+        for (own, body, expected) in [
+            (
+                "void",
+                &["    v1 = sub_2700(3);", "    return /*?*/ v1;"][..],
+                None,
+            ),
+            (
+                "void",
+                &["    uint64_t v1 = sub_2700(3);", "    return v1;"],
+                None,
+            ),
+            (
+                "void",
+                &[
+                    "    v1 = 5;",
+                    "    sub_2800(v1);",
+                    "    if (rdi != 0) {",
+                    "        v1 = sub_2700(3);",
+                    "    } else {",
+                    "        sub_2800(v1);",
+                    "    }",
+                    "    return v1;",
+                ],
+                None,
+            ),
+            (
+                "int",
+                &["    v1 = sub_2700(3);", "    return /*?*/ v1;"],
+                Some(VOID_RESULT),
+            ),
+            (
+                "void",
+                &[
+                    "    v1 = sub_2700(3);",
+                    "    sub_2800(v1);",
+                    "    return v1;",
+                ],
+                Some(VOID_RESULT),
+            ),
+            (
+                "void",
+                &["    v1 = sub_2700(3);", "    v2 = v1;", "    return v2;"],
+                Some(VOID_RESULT),
+            ),
+            (
+                "void",
+                &["    v1 = sub_2700(3);", "    return v1 + 1;"],
+                Some(VOID_RESULT),
+            ),
+            (
+                "void",
+                &["    v1 = sub_2700(3) + 1;", "    return v1;"],
+                Some(VOID_RESULT),
+            ),
+            (
+                "void",
+                &["    v1 = sub_2700(3);", "    *v1 = 2;", "    return v1;"],
+                Some(VOID_RESULT),
+            ),
+            (
+                "void",
+                &[
+                    "    sub_2100(&v1);",
+                    "    v1 = sub_2700(3);",
+                    "    return v1;",
+                ],
+                Some(VOID_RESULT),
+            ),
+            (
+                "void",
+                &[
+                    "    while (rdi != 0) {",
+                    "        sub_2800(v1);",
+                    "        v1 = sub_2700(3);",
+                    "    }",
+                    "    return v1;",
+                ],
+                Some(VOID_RESULT),
+            ),
+            (
+                "void",
+                &["    *(uint64_t*)rdi = sub_2700(3);", "    return;"],
+                Some(VOID_RESULT),
+            ),
+        ] {
+            let mut texts = vec!["    uint64_t v1;"];
+            texts.extend(body);
+            let (_, unproven) = returned_as(own, &texts);
+            assert_eq!(unproven, expected, "{own} {body:#?}");
         }
     }
 

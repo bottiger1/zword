@@ -108,29 +108,13 @@ impl<'a> Presenter<'a> {
     /// The text of each stored line of a whole decompilation as `zword
     /// decompile` shows it, one per line, and the lines the class layer
     /// prints before the function (the definition of the structure of the
-    /// class of `this`). `None` when no layer changed a line or the
+    /// class of `this`). No texts when no layer changed a line or the
     /// layers' text does not line up with the stored lines.
-    /// Also the guesses the layers made for the `--readable` view.
-    pub(super) fn shown(
-        &self,
-        saved: &SavedDecompilation,
-        lines: Arc<ReturnedLines>,
-    ) -> (Option<Vec<String>>, Vec<String>, Guesses) {
-        let mut definition = Vec::new();
-        let mut guesses = Guesses::default();
-        let texts = self.shown_lines(saved, lines, &mut definition, &mut guesses);
-        (texts, definition, guesses)
-    }
-
-    fn shown_lines(
-        &self,
-        saved: &SavedDecompilation,
-        lines: Arc<ReturnedLines>,
-        definition: &mut Vec<String>,
-        guesses: &mut Guesses,
-    ) -> Option<Vec<String>> {
+    /// Also the guesses the layers made for the `--readable` view, and why
+    /// the text is partial where the stored one is not.
+    pub(super) fn shown(&self, saved: &SavedDecompilation, lines: Arc<ReturnedLines>) -> Shown {
         if lines.lines.is_empty() {
-            return None;
+            return Shown::default();
         }
         let entry = saved.address;
         let function = self
@@ -192,19 +176,43 @@ impl<'a> Presenter<'a> {
                     |answer| answer,
                 )
             });
-        let text = shown["pseudocode"].as_str()?;
-        definition.extend(
-            crate::classes::present::lines_before(&shown["classes"])
+        let partial = crate::annotations::present::partial_under_types(saved.status, &shown)
+            .map(str::to_owned);
+        let Some(text) = shown["pseudocode"].as_str() else {
+            return Shown {
+                partial,
+                ..Shown::default()
+            };
+        };
+        let texts = (text != pseudocode)
+            .then(|| {
+                text.split_terminator('\n')
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|texts| texts.len() == lines.lines.len());
+        Shown {
+            texts,
+            definition: crate::classes::present::lines_before(&shown["classes"])
                 .into_iter()
-                .map(str::to_owned),
-        );
-        *guesses = Guesses::from_json(&shown["classes"]["readable"]);
-        if text == pseudocode {
-            return None;
+                .map(str::to_owned)
+                .collect(),
+            guesses: Guesses::from_json(&shown["classes"]["readable"]),
+            partial,
         }
-        let texts: Vec<String> = text.split_terminator('\n').map(str::to_owned).collect();
-        (texts.len() == lines.lines.len()).then_some(texts)
     }
+}
+
+/// What the layers show of a whole decompilation ([`Presenter::shown`]).
+#[derive(Default)]
+pub(super) struct Shown {
+    /// The text of each stored line, where a layer changed one.
+    pub(super) texts: Option<Vec<String>>,
+    /// The lines before the function.
+    pub(super) definition: Vec<String>,
+    pub(super) guesses: Guesses,
+    /// Why the shown text is partial where the stored text is complete.
+    pub(super) partial: Option<String>,
 }
 
 /// The lines of a row: each stored line through the layers' text `shown`,

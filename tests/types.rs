@@ -2214,3 +2214,114 @@ fn a_sum_that_is_a_number_is_computed_as_one() {
         "{left}"
     );
 }
+
+/// `note` returns nothing and leaves RAX alone, and its callers keep a value
+/// there over the call (fixture `kept_result`): the stored text reads it as
+/// the call's result, which no type says, so the text with the prototypes is
+/// partial where the stored one is complete. A row of `sweep-export` says so
+/// as `decompile` does, in its status, its metadata and its first line, and
+/// without the types neither does.
+#[test]
+fn an_exported_row_has_the_status_decompile_gives_the_function() {
+    // By the source: `reset`, `plain` and `says` keep `p`, `kept` its result; MSVC
+    // inlined `note` into `kept`. `done` keeps nothing.
+    // Its address, and whether its text with the types is partial.
+    type Function = (u64, bool);
+    let images: [(&str, &str, &[Function]); 2] = [
+        (
+            "kept.so",
+            "",
+            &[
+                (0x1010, true),
+                (0x1030, true),
+                (0x1050, true),
+                (0x1070, false),
+                (0x1090, true),
+            ],
+        ),
+        (
+            "kept.dll",
+            "kept.pdb",
+            &[
+                (0x1_8000_1010, false),
+                (0x1_8000_1030, true),
+                (0x1_8000_1050, true),
+                (0x1_8000_1070, false),
+                (0x1_8000_1090, true),
+            ],
+        ),
+    ];
+    for (file, debug, functions) in images {
+        let scratch = fixtures::Scratch::new(&format!("types-kept-{file}"));
+        let input = scratch.0.join("in");
+        let path = fixture(&format!("../kept_result/{file}"), &input);
+        let path = path.to_str().unwrap();
+        let store = scratch.0.join("store");
+        let mut load = vec!["types-load".to_owned(), path.to_owned()];
+        if !debug.is_empty() {
+            let debug = fixture(&format!("../kept_result/{debug}"), &input);
+            load.push(debug.to_str().unwrap().to_owned());
+        }
+        run(&store, &load.iter().map(String::as_str).collect::<Vec<_>>());
+        for view in ["", "--readable", "--no-types"] {
+            let options: Vec<&str> = Some(view)
+                .filter(|view| !view.is_empty())
+                .into_iter()
+                .collect();
+            let output = scratch.0.join(format!("rows{view}.tsv"));
+            let mut args = vec!["sweep-export", path, "--output", output.to_str().unwrap()];
+            args.extend(&options);
+            let summary = run(&store, &args);
+            let rows = std::fs::read_to_string(&output).unwrap();
+            let typed = view != "--no-types";
+            let expected = functions.iter().filter(|(_, partial)| *partial).count();
+            assert_eq!(
+                summary["partial_under_types"],
+                if typed { expected } else { 0 },
+                "{file} {view}: {summary}"
+            );
+            for &(address, partial) in functions {
+                let row: Vec<&str> = rows
+                    .lines()
+                    .find(|row| row.starts_with(&format!("{address:#x}\t")))
+                    .unwrap_or_else(|| panic!("no row {address:#x}"))
+                    .split('\t')
+                    .collect();
+                let details: Value = serde_json::from_str(row[3]).unwrap();
+                let text = {
+                    use base64::Engine;
+                    let bytes = base64::engine::general_purpose::STANDARD.decode(row[2]);
+                    String::from_utf8(bytes.unwrap()).unwrap()
+                };
+                let mut args = vec!["decompile", path];
+                let entry = format!("{address:#x}");
+                args.push(&entry);
+                args.extend(&options);
+                let shown = run(&store, &args);
+                let status = if partial && typed {
+                    "partial"
+                } else {
+                    "complete"
+                };
+                let at = format!("{file} {view} {entry}: {details}\n{text}\n{shown}");
+                assert_eq!(shown["status"], status, "{at}");
+                assert_eq!(shown["decompilation"]["status"], status, "{at}");
+                assert_eq!(row[1], status, "{at}");
+                // Also a page past the last line.
+                let end = details["line_count"].to_string();
+                args.extend(["--offset", &end]);
+                let page = run(&store, &args);
+                assert_eq!(page["pseudocode"], "", "{at}");
+                assert_eq!(page["status"], status, "{at}: {page}");
+                assert_eq!(details["status"], status, "{at}");
+                assert_eq!(details["sweep_status"], status, "{at}");
+                assert_eq!(
+                    details["partial_under_types"].is_string(),
+                    partial && typed,
+                    "{at}"
+                );
+                assert_eq!(text.starts_with("// partial: "), partial && typed, "{at}");
+            }
+        }
+    }
+}
