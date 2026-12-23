@@ -1276,6 +1276,19 @@ pub(crate) trait World {
     fn lost_over_call(&self, _entry: u64, _abi: &str) -> u32 {
         0
     }
+    /// Whether every call of `callee` the function at `entry` makes at the
+    /// addresses `sites` finds in the argument registers `positions` only
+    /// what the function did not put there for it
+    /// (`crate::decompile::call_leftovers`; Microsoft x64).
+    fn left_over(
+        &self,
+        _entry: u64,
+        _sites: &[u64],
+        _callee: u64,
+        _positions: std::ops::Range<usize>,
+    ) -> bool {
+        false
+    }
 }
 
 /// How many parameters a function's own code reads, up to the last one.
@@ -1745,6 +1758,42 @@ impl World for Stored<'_> {
             artifact: artifact.clone(),
             body: self.body(entry, artifact, graph)?,
         })
+    }
+
+    fn left_over(
+        &self,
+        entry: u64,
+        sites: &[u64],
+        callee: u64,
+        positions: std::ops::Range<usize>,
+    ) -> bool {
+        use crate::decompile::call_leftovers::Code;
+        // The function shown asks for each of its calls.
+        type Last = std::sync::Mutex<Option<(String, u64, Option<Arc<Code>>)>>;
+        static LAST: std::sync::OnceLock<Last> = std::sync::OnceLock::new();
+        let last = LAST.get_or_init(Default::default);
+        let known = last
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .filter(|(binary, at, _)| binary == self.session.binary_id && *at == entry)
+            .map(|(.., code)| code.clone());
+        let code = known.unwrap_or_else(|| {
+            let Ok(Ok((_, image))) = self.session.kept_image() else {
+                return None;
+            };
+            let code =
+                crate::analysis::analyze_function(image, entry, callee_reads::SIGNATURE_LIMITS)
+                    .ok()
+                    .and_then(|graph| Code::of(&graph))
+                    .map(Arc::new);
+            if image.capture_failure().is_none() {
+                *last.lock().unwrap_or_else(|error| error.into_inner()) =
+                    Some((self.session.binary_id.to_owned(), entry, code.clone()));
+            }
+            code
+        });
+        code.is_some_and(|code| code.left_over(sites, callee, positions))
     }
 
     /// From the image alone: the answer is the same whichever functions

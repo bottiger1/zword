@@ -1,0 +1,218 @@
+//! Whether an argument register still holds, where a call is made, what the
+//! code before it left there for its own use, or what the function itself was
+//! called with: nothing the function put there for the call.
+//!
+//! A call hands every register on, and the text prints the ones its callee
+//! may read. Where the callee's prototype has fewer parameters, the readable
+//! view leaves the others out as a guess (`crate::types::present`), but never
+//! one the function writes for nothing else: `mov r8d, 5` whose value nothing
+//! but the call can take is an argument, whatever the prototype says.
+
+use std::collections::{BTreeMap, HashSet};
+
+use iced_x86::{
+    Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, OpAccess, Register,
+};
+
+use crate::analysis::FunctionGraph;
+
+/// The argument registers of the Microsoft x64 convention, in order.
+const REGISTERS: [Register; 4] = [Register::RCX, Register::RDX, Register::R8, Register::R9];
+
+/// The instructions of an x86-64 function's blocks.
+pub(crate) struct Code {
+    entry: u64,
+    blocks: BTreeMap<u64, Vec<Instruction>>,
+    successors: BTreeMap<u64, Vec<u64>>,
+    before: BTreeMap<u64, Vec<u64>>,
+}
+
+/// What an instruction does with a register.
+#[derive(Debug, Clone, Copy, Default)]
+struct Use {
+    reads: bool,
+    writes: bool,
+}
+
+fn used(instruction: &Instruction, register: Register) -> Use {
+    let mut out = Use::default();
+    let mut factory = InstructionInfoFactory::new();
+    for used in factory.info(instruction).used_registers() {
+        if used.register().full_register() != register {
+            continue;
+        }
+        match used.access() {
+            OpAccess::Read | OpAccess::CondRead => out.reads = true,
+            OpAccess::Write | OpAccess::CondWrite => out.writes = true,
+            OpAccess::ReadWrite | OpAccess::ReadCondWrite => {
+                out.reads = true;
+                out.writes = true;
+            }
+            OpAccess::None | OpAccess::NoMemAccess => {}
+        }
+    }
+    out
+}
+
+/// Whether control leaves for a function there and comes back, or does not.
+fn calls(instruction: &Instruction) -> bool {
+    matches!(
+        instruction.flow_control(),
+        FlowControl::Call | FlowControl::IndirectCall
+    )
+}
+
+impl Code {
+    /// The code of `graph`; None where it is not all of the function's, as a
+    /// way into a block may then be missing.
+    pub(crate) fn of(graph: &FunctionGraph) -> Option<Self> {
+        // Nothing says where a jump without a known target goes.
+        let known = super::callee_reads::holds_all_code(graph)
+            && !graph
+                .warnings
+                .iter()
+                .any(|warning| warning.starts_with("unresolved indirect branch at "));
+        if graph.architecture != "x86_64" || !known {
+            return None;
+        }
+        let mut code = Code {
+            entry: graph.entry,
+            blocks: BTreeMap::new(),
+            successors: BTreeMap::new(),
+            before: BTreeMap::new(),
+        };
+        for block in &graph.blocks {
+            let mut instructions = Vec::with_capacity(block.instructions.len());
+            for record in &block.instructions {
+                let bytes = crate::ir::decode_hex(&record.bytes)?;
+                let instruction =
+                    Decoder::with_ip(64, &bytes, record.address, DecoderOptions::NONE).decode();
+                if instruction.is_invalid() || instruction.len() != bytes.len() {
+                    return None;
+                }
+                instructions.push(instruction);
+            }
+            code.blocks.insert(block.start, instructions);
+            code.successors
+                .insert(block.start, block.successors.clone());
+            for &next in &block.successors {
+                code.before.entry(next).or_default().push(block.start);
+            }
+        }
+        Some(code)
+    }
+
+    /// Whether every call and jump to `callee` at the addresses `sites` finds
+    /// in each of the argument registers `positions` something the function
+    /// did not put there for it. False where there is no such call.
+    pub(crate) fn left_over(
+        &self,
+        sites: &[u64],
+        callee: u64,
+        positions: std::ops::Range<usize>,
+    ) -> bool {
+        let Some(registers) = REGISTERS.get(positions) else {
+            return false;
+        };
+        let mut found = false;
+        for (&start, block) in &self.blocks {
+            for (index, instruction) in block.iter().enumerate() {
+                if !sites.contains(&instruction.ip()) || instruction.near_branch_target() != callee
+                {
+                    continue;
+                }
+                found = true;
+                if !registers
+                    .iter()
+                    .all(|&register| self.left_in(register, start, index))
+                {
+                    return false;
+                }
+            }
+        }
+        found
+    }
+
+    /// [`Self::left_over`] of `register` before instruction `index` of the
+    /// block at `start`.
+    fn left_in(&self, register: Register, start: u64, index: usize) -> bool {
+        let mut seen = HashSet::new();
+        let mut work = vec![(start, index)];
+        while let Some((at, end)) = work.pop() {
+            let Some(block) = self.blocks.get(&at) else {
+                return false;
+            };
+            let last = block[..end]
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, instruction)| calls(instruction) || used(instruction, register).writes);
+            if let Some((index, instruction)) = last {
+                // What a call left there, or took and kept.
+                if calls(instruction) || self.read_after(register, at, index + 1) {
+                    continue;
+                }
+                return false;
+            }
+            let before = self.before.get(&at).map_or(&[][..], Vec::as_slice);
+            // What the function was called with.
+            if before.is_empty() && at != self.entry {
+                return false;
+            }
+            for &previous in before {
+                if seen.insert(previous) {
+                    let length = self.blocks.get(&previous).map_or(0, Vec::len);
+                    work.push((previous, length));
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether an instruction that is no call reads `register` on a way from
+    /// instruction `index` of the block at `start`, before it is written.
+    fn read_after(&self, register: Register, start: u64, index: usize) -> bool {
+        let mut seen = HashSet::new();
+        let mut work = vec![(start, index)];
+        while let Some((at, from)) = work.pop() {
+            let Some(block) = self.blocks.get(&at) else {
+                continue;
+            };
+            let mut ended = false;
+            for instruction in &block[from..] {
+                if calls(instruction) {
+                    ended = true;
+                    break;
+                }
+                let used = used(instruction, register);
+                // `xor r8d, r8d` reads nothing.
+                let zeroes = used.writes
+                    && instruction.op_count() == 2
+                    && instruction.op0_register() == instruction.op1_register()
+                    && matches!(
+                        instruction.mnemonic(),
+                        iced_x86::Mnemonic::Xor | iced_x86::Mnemonic::Sub
+                    );
+                if used.reads && !zeroes {
+                    return true;
+                }
+                if used.writes {
+                    ended = true;
+                    break;
+                }
+            }
+            if !ended {
+                for &next in self.successors.get(&at).into_iter().flatten() {
+                    if seen.insert(next) {
+                        work.push((next, 0));
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+#[path = "call_leftovers_tests.rs"]
+mod tests;
