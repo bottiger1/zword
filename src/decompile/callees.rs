@@ -484,6 +484,9 @@ pub struct CalleeNames {
     /// The image's log-format string sections (Mach-O `__oslogstring`),
     /// for the readable-structure layer's literals only.
     log_strings: StringSections,
+    /// Read-only sections that hold constants and no strings
+    /// ([`Sections::Constants`]), for `read_only_bytes`.
+    constants: StringSections,
     /// What the loader writes into the image, for `read_only_bytes`; none
     /// read, nothing is read-only.
     loader_writes: Option<LoaderWrites>,
@@ -744,6 +747,18 @@ impl LoaderWrites {
                 .take_while(|range| range.start < end)
                 .any(|range| address < range.end)
     }
+}
+
+/// Which read-only sections [`Builder::string_sections`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sections {
+    /// The ones with strings (see [`StringSections`]).
+    Strings,
+    /// Log-format strings alone (Mach-O `__oslogstring`).
+    LogStrings,
+    /// PE `_RDATA`, where MSVC's runtime keeps the tables and constants of
+    /// its vector mathematics.
+    Constants,
 }
 
 /// Bytes of a section that deciding on the string at one address can read:
@@ -1402,7 +1417,7 @@ impl CalleeNames {
                         .and_then(|owned| owned.capture_reader(snapshot)),
                     CalleeTables::Compact(_) => None,
                 };
-                builder.string_sections(tables, capture, false)
+                builder.string_sections(tables, capture, Sections::Strings)
             }
             _ => StringSections::default(),
         };
@@ -1410,7 +1425,13 @@ impl CalleeNames {
         // readable-structure layer only.
         let log_strings = match tables {
             Some(tables) if image.info.format == "macho" && image.go_call_index().is_none() => {
-                builder.string_sections(tables, None, true)
+                builder.string_sections(tables, None, Sections::LogStrings)
+            }
+            _ => StringSections::default(),
+        };
+        let constants = match tables {
+            Some(tables) if image.info.format == "pe" && image.go_call_index().is_none() => {
+                builder.string_sections(tables, None, Sections::Constants)
             }
             _ => StringSections::default(),
         };
@@ -1420,6 +1441,7 @@ impl CalleeNames {
         names.objc_classes = classes;
         names.strings = strings;
         names.log_strings = log_strings;
+        names.constants = constants;
         names.loader_writes = match tables {
             Some(tables) if image.go_call_index().is_none() => loader_writes(image, tables),
             _ => None,
@@ -2570,7 +2592,10 @@ impl super::literals::LiteralSource for CalleeNames {
         {
             return None;
         }
-        let window = self.strings.window(address, len)?;
+        let window = self
+            .strings
+            .window(address, len)
+            .or_else(|| self.constants.window(address, len))?;
         (window.bytes.len() == len).then_some(window.bytes)
     }
 
@@ -3301,13 +3326,11 @@ impl Builder {
     /// out by the caller: Go strings carry a length and no terminating NUL.
     /// With `capture`, a reader of the whole file the layout describes, the
     /// same sections are listed and their bytes are left in the capture.
-    /// The image's read-only string sections; with `log`, its log-format
-    /// string sections instead (Mach-O `__oslogstring`, strings only).
     fn string_sections(
         &mut self,
         tables: CalleeTables<'_>,
         capture: Option<CaptureReader>,
-        log: bool,
+        kind: Sections,
     ) -> StringSections {
         let mut source = match tables {
             CalleeTables::Stored(root, snapshot) => match nav_format::open_analysis(root, snapshot)
@@ -3322,8 +3345,9 @@ impl Builder {
         };
         let format = self.format.clone();
         let wanted = |name: &str| match format.as_str() {
-            "macho" if log => name == "__oslogstring",
-            _ if log => false,
+            "macho" if kind == Sections::LogStrings => name == "__oslogstring",
+            "pe" if kind == Sections::Constants => name == "_RDATA",
+            _ if kind != Sections::Strings => false,
             // A relocatable object keeps its merged-string sections apart
             // (`.rodata.str1.1`, `.rodata.str1.8`), and its layout keeps
             // their names.
@@ -3341,7 +3365,7 @@ impl Builder {
         let capture = capture.filter(|capture| source.base == 0 && source.size == capture.len());
         // Sections that hold strings only (`literals`).
         let only_strings = |name: &str| match format.as_str() {
-            _ if log => true,
+            _ if kind == Sections::LogStrings => true,
             "elf" => name
                 .strip_prefix(".rodata.")
                 .is_some_and(|rest| rest.starts_with("str") || rest.contains(".str")),
@@ -4575,6 +4599,7 @@ impl Builder {
             reads: None,
             strings: StringSections::default(),
             log_strings: StringSections::default(),
+            constants: StringSections::default(),
             loader_writes: None,
             dyld: None,
             dyld_resolved: Mutex::default(),

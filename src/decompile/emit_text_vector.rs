@@ -255,6 +255,18 @@ pub(super) fn integer_intrinsic(op: PackedBinaryOp, lane_bits: u16) -> Option<St
     Some(format!("_mm_{name}_{sign}{bits}"))
 }
 
+/// The intrinsic of a packed shift whose count is an immediate
+/// (`_mm_srai_epi16`).
+fn immediate_shift(op: PackedBinaryOp, lane_bits: u16) -> Option<String> {
+    let name = match op {
+        PackedBinaryOp::ShiftLeftByCount => "slli",
+        PackedBinaryOp::ShiftRightByCount => "srli",
+        PackedBinaryOp::ShiftRightArithmeticByCount => "srai",
+        _ => return None,
+    };
+    integer_intrinsic(op, lane_bits).map(|_| format!("_mm_{name}_epi{lane_bits}"))
+}
+
 /// The CMPSS/CMPSD compare mask `id` puts into the low lane of `into`,
 /// with its predicate, lane width and right operand, where its left
 /// operand is that lane: `_mm_cmplt_ss(into, b)`.
@@ -709,67 +721,67 @@ impl Printer<'_> {
     /// through the vector type itself, whose dereference C takes as aligned
     /// (`*(__m128*)p`); any other through its unaligned form.
     pub(super) fn vector_access_aligned(&self, origin: OriginId) -> bool {
-        use iced_x86::{Decoder, DecoderOptions, EncodingKind, Mnemonic};
-        let bitness = match self
-            .summary
-            .convention
-            .and_then(crate::decompile::calls::stack_pointer)
-        {
-            Some("rsp") => 64,
-            Some("esp") => 32,
-            _ => return false,
+        use iced_x86::{EncodingKind, Mnemonic};
+        self.instructions(origin).is_some_and(|instructions| {
+            !instructions.is_empty()
+                && instructions.iter().all(|instruction| {
+                    if instruction.memory_size().size() < 16 {
+                        return false;
+                    }
+                    match instruction.encoding() {
+                        EncodingKind::Legacy => !matches!(
+                            instruction.mnemonic(),
+                            Mnemonic::Movups
+                                | Mnemonic::Movupd
+                                | Mnemonic::Movdqu
+                                | Mnemonic::Lddqu
+                                | Mnemonic::Pcmpestri
+                                | Mnemonic::Pcmpestri64
+                                | Mnemonic::Pcmpestrm
+                                | Mnemonic::Pcmpestrm64
+                                | Mnemonic::Pcmpistri
+                                | Mnemonic::Pcmpistrm
+                        ),
+                        EncodingKind::VEX | EncodingKind::EVEX => matches!(
+                            instruction.mnemonic(),
+                            Mnemonic::Vmovaps
+                                | Mnemonic::Vmovapd
+                                | Mnemonic::Vmovdqa
+                                | Mnemonic::Vmovdqa32
+                                | Mnemonic::Vmovdqa64
+                                | Mnemonic::Vmovntps
+                                | Mnemonic::Vmovntpd
+                                | Mnemonic::Vmovntdq
+                                | Mnemonic::Vmovntdqa
+                        ),
+                        _ => false,
+                    }
+                })
+        })
+    }
+
+    /// The x86 instructions `origin` stands for, decoded; `None` where one
+    /// is not known.
+    pub(super) fn instructions(&self, origin: OriginId) -> Option<Vec<iced_x86::Instruction>> {
+        use iced_x86::{Decoder, DecoderOptions};
+        let bitness = match crate::decompile::calls::stack_pointer(self.summary.convention?)? {
+            "rsp" => 64,
+            "esp" => 32,
+            _ => return None,
+        };
+        let decoded = |&insn: &_| {
+            let original = crate::decompile::original_instruction(self.ir, self.function, insn)?;
+            let text = original.bytes.as_str();
+            let bytes = (0..text.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok())
+                .collect::<Option<Vec<u8>>>()?;
+            let instruction =
+                Decoder::with_ip(bitness, &bytes, original.address, DecoderOptions::NONE).decode();
+            (!instruction.is_invalid()).then_some(instruction)
         };
         let members = self.function.origins.members(origin);
-        !members.is_empty()
-            && members.iter().all(|&insn| {
-                let Some(original) =
-                    crate::decompile::original_instruction(self.ir, self.function, insn)
-                else {
-                    return false;
-                };
-                let text = original.bytes.as_str();
-                let Some(bytes) = (0..text.len())
-                    .step_by(2)
-                    .map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok())
-                    .collect::<Option<Vec<u8>>>()
-                else {
-                    return false;
-                };
-                let instruction =
-                    Decoder::with_ip(bitness, &bytes, original.address, DecoderOptions::NONE)
-                        .decode();
-                if instruction.is_invalid() || instruction.memory_size().size() < 16 {
-                    return false;
-                }
-                match instruction.encoding() {
-                    EncodingKind::Legacy => !matches!(
-                        instruction.mnemonic(),
-                        Mnemonic::Movups
-                            | Mnemonic::Movupd
-                            | Mnemonic::Movdqu
-                            | Mnemonic::Lddqu
-                            | Mnemonic::Pcmpestri
-                            | Mnemonic::Pcmpestri64
-                            | Mnemonic::Pcmpestrm
-                            | Mnemonic::Pcmpestrm64
-                            | Mnemonic::Pcmpistri
-                            | Mnemonic::Pcmpistrm
-                    ),
-                    EncodingKind::VEX | EncodingKind::EVEX => matches!(
-                        instruction.mnemonic(),
-                        Mnemonic::Vmovaps
-                            | Mnemonic::Vmovapd
-                            | Mnemonic::Vmovdqa
-                            | Mnemonic::Vmovdqa32
-                            | Mnemonic::Vmovdqa64
-                            | Mnemonic::Vmovntps
-                            | Mnemonic::Vmovntpd
-                            | Mnemonic::Vmovntdq
-                            | Mnemonic::Vmovntdqa
-                    ),
-                    _ => false,
-                }
-            })
+        members.iter().map(decoded).collect()
     }
 
     /// The vector type of a value.
@@ -1263,10 +1275,26 @@ impl Printer<'_> {
                 self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
                 line.text.push('(');
             }
-            self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
+            // A count that is a constant is the immediate of the form for
+            // one: `_mm_slli_epi32(v, 31)`.
+            let immediate = match function.value(right).op {
+                Op::Const(count) if self.tree.var(right).is_none() => {
+                    immediate_shift(*op, *lane_bits).map(|text| (text, count.get() as u64))
+                }
+                _ => None,
+            };
+            let text = match &immediate {
+                Some((name, _)) => name,
+                None => &text,
+            };
+            self.token(line, text, TokenKind::Intrinsic, value.origin, value.basis);
             line.text.push('(');
             self.vector_operand(line, left, Domain::Si, TERNARY + 1);
-            if op.extension().is_none() {
+            if let Some((_, count)) = immediate {
+                // A count is 64 bits; from the lanes' width on, all are
+                // the same.
+                let _ = write!(line.text, ", {}", count.min(255));
+            } else if op.extension().is_none() {
                 line.text.push_str(", ");
                 self.vector_operand(line, right, Domain::Si, TERNARY + 1);
             }
