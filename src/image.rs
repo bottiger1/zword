@@ -5948,6 +5948,18 @@ impl Image {
         pe_eh::handler_callbacks(self)
     }
 
+    /// What the exception handler data that covers the code at each of
+    /// `addresses` of a PE x64 image says of it: `None` where no handler
+    /// that does anything covers it, an error where it cannot be read.
+    /// `type_name` gives the name of a type descriptor.
+    pub(crate) fn pe_x64_handled_code(
+        &self,
+        addresses: &[u64],
+        type_name: &dyn Fn(u64) -> Option<String>,
+    ) -> Result<Vec<Result<Option<crate::handled_code::HandledCode>, String>>, &'static str> {
+        pe_eh::handled_code(self, addresses, type_name)
+    }
+
     /// Whether a funclet or a filter of another function's exception handling
     /// starts at `address` in a PE x64 image, as its handler data says.
     /// `None` when the exception directory is not indexed.

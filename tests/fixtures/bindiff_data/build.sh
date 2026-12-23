@@ -934,3 +934,16 @@ g++ $R -o replaced_behind.so replaced_1.o -l:libsupc++.a replaced_2.o -l:libgcc_
 printf '%s\n' .text._ZNSt9bad_allocD2Ev .text._ZdaPv .text._ZdaPvm .text._ZNKSt9bad_alloc4whatEv > replaced.order
 g++ -fuse-ld=gold $R -Wl,--section-ordering-file,replaced.order -o replaced_ordered.so replaced_1.o replaced_2s.o replaced_3.o -l:libsupc++.a $E
 gzip -9nf replaced_*.so
+# handlers.cc, by g++ 13: with the C++ runtime imported, and linked in and
+# hidden (own); _edit: with EDIT. By cl 19.50, with __CxxFrameHandler4 and,
+# by the older tables (fh3), __CxxFrameHandler3.
+H='-O2 -std=c++14 -w -DSPECIFIED -fPIC -shared -fvisibility=hidden -Wl,-Bsymbolic'
+for e in '' _edit; do
+  g++ $H ${e:+-DEDIT} -o handlers$e.so handlers.cc
+  g++ $H ${e:+-DEDIT} -Wl,--exclude-libs,ALL -o handlers_own$e.so handlers.cc $X
+done
+gzip -9nf handlers*.so
+# Where cl is:
+#   for e in '' _edit; do for h in '' _fh3; do
+#     cl /nologo /O2 /EHsc /MD /LD ${h:+/d2FH4-} ${e:+/DEDIT} /Brepro /Tp handlers.cc /Fe:handlers$h$e.dll /link /Brepro
+#   done; done

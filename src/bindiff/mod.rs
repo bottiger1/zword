@@ -14,6 +14,7 @@
 
 mod align;
 pub(crate) mod detail;
+mod exceptions;
 mod features;
 mod index_bounds;
 mod matcher;

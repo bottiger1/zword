@@ -15,6 +15,7 @@ use super::{
 use crate::pe_metadata::{PeImportIndex, PeImportTable};
 
 mod c_scope_dispatcher;
+mod content;
 mod fh3;
 mod fh3_handler;
 mod fh4;
@@ -149,6 +150,17 @@ pub(super) fn handler_owner(image: &Image, address: u64, unwind_in_code: bool) -
     }
     let index = kind_index(image, unwind_in_code).as_ref().ok()?;
     kinds::covering_owner(index, address)
+}
+
+/// What the handler data that covers each of `addresses` says of the code
+/// (see [`kinds::handled_code`]), read as [`handler_callbacks`] are.
+pub(super) fn handled_code(
+    image: &Image,
+    addresses: &[u64],
+    type_name: &dyn Fn(u64) -> Option<String>,
+) -> Result<Vec<Result<Option<crate::handled_code::HandledCode>, String>>, &'static str> {
+    let index = kind_index(image, true).as_ref().map_err(|error| *error)?;
+    kinds::handled_code(image, index, addresses, type_name)
 }
 
 /// The callbacks the language handler data of the PE x64 image names (see

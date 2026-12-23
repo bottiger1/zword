@@ -29,8 +29,8 @@ use object::{Object, ReadRef, pe, read::ReadCache};
 
 use super::{
     CHAIN_INFO, EXCEPTION_HANDLER, MAX_OWNER_TARGETS, MAX_RUNTIME_ROWS, MAX_SCOPE_ROWS,
-    ScopeEvidence, ScopeKind, ScopeTable, ScopeTarget, UNWIND_HANDLER, c_scope_dispatcher, dword,
-    fh3, fh3_handler,
+    ScopeEvidence, ScopeKind, ScopeTable, ScopeTarget, UNWIND_HANDLER, c_scope_dispatcher, content,
+    dword, fh3, fh3_handler,
     fh4::{self, RethrowOrigin},
     fh4_catch, fh4_handler, gs_check,
     handler_flow::{Target, cpp_rethrow_slot},
@@ -38,6 +38,7 @@ use super::{
     parse_scope_rows, prove_handler, rel32_target,
 };
 use crate::{
+    handled_code::HandledCode,
     image::{
         BoundedObjectRead, Image, ImageInput, Segment, mapped_file_offset, pe_loader_write_ranges,
         ranges_overlap, verify_pe_x64_owner_layout,
@@ -1224,6 +1225,77 @@ pub(super) fn covering_owner(index: &KindIndex, address: u64) -> Option<u64> {
     let covering = index.owners.get(at.checked_sub(1)?)?;
     (rva < covering.end && !matches!(covering.state, OwnerState::Error(_)))
         .then(|| index.base.wrapping_add(u64::from(covering.of)))
+}
+
+/// What the handler data of the owner whose handler covers each of
+/// `addresses` says of its code (see [`content`]), `None` where no handler
+/// that does anything covers it, and why where it cannot be read.
+pub(super) fn handled_code(
+    image: &Image,
+    index: &KindIndex,
+    addresses: &[u64],
+    type_name: &dyn Fn(u64) -> Option<String>,
+) -> Result<Vec<Result<Option<HandledCode>, String>>, &'static str> {
+    let file = open_cached(image)?;
+    let reader = Reader {
+        file: &file,
+        segments: &image.info.segments,
+        base: index.base,
+        directory: index.directory.clone(),
+        writes: index.writes.as_deref(),
+        unwind_in_code: index.unwind_in_code,
+    };
+    let one = |address: u64| -> Result<Option<HandledCode>, String> {
+        let base = index.base;
+        let covering = |rva: u32| {
+            let at = index.owners.partition_point(|owner| owner.start <= rva);
+            let owner = &index.owners[at.checked_sub(1)?];
+            (rva < owner.end).then_some(owner)
+        };
+        let rva = address
+            .checked_sub(base)
+            .and_then(|rva| rva.try_into().ok());
+        let Some(mut owner) = rva.and_then(covering) else {
+            return Ok(None);
+        };
+        if matches!(owner.state, OwnerState::Fragment) {
+            owner = covering(owner.of).ok_or("the chained unwind row names no function")?;
+        }
+        let proof = match owner.state {
+            OwnerState::Handler(slot) => index.handlers[slot as usize]
+                .1
+                .as_ref()
+                .map_err(String::clone)?,
+            OwnerState::Error(reason) => return Err(reason.to_owned()),
+            OwnerState::Fragment => return Err("a chained unwind row names another".to_owned()),
+        };
+        let data = u64::from(owner.handler_word) + 4;
+        let data_end = u64::from(owner.data_end);
+        let own = |rva: u64, size: u64| {
+            (rva.checked_add(size)? <= data_end && reader.immutable(rva, size))
+                .then(|| reader.unwind_data(rva, size))
+                .flatten()
+        };
+        let table = |rva: u64, size: u64| {
+            (reader.immutable(rva, size))
+                .then(|| reader.original_data(rva, size))
+                .flatten()
+        };
+        let info = || {
+            own(data, 4)
+                .map(|(_, bytes)| dword(bytes, 0))
+                .ok_or("the handler data is not immutable read-only data")
+        };
+        let extent = (base + u64::from(owner.start), base + u64::from(owner.end));
+        let read = match proof.kind {
+            ScopeKind::ContinueSearch | ScopeKind::GsCheck => return Ok(None),
+            ScopeKind::C => content::c_scopes(&own, base, data),
+            ScopeKind::Fh3 => content::fh3(&table, type_name, base, info()?, extent.1),
+            ScopeKind::Fh4 => content::fh4(&table, type_name, base, info()?, extent),
+        };
+        read.map(Some).map_err(str::to_owned)
+    };
+    Ok(addresses.iter().map(|address| one(*address)).collect())
 }
 
 /// Whether a row of the index covers `address`: one that declares a

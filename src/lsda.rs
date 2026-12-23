@@ -369,6 +369,35 @@ pub(crate) fn clauses(
     }
 }
 
+/// The types the exception specification `filter` (negative) of `table`
+/// lists: the runtime takes the exception where none of them matches it.
+/// `None` as for [`clauses`], and when the list is longer than
+/// [`MAX_ROWS`].
+pub(crate) fn specification(
+    table: &CallSiteTable,
+    filter: i64,
+    read: &dyn Fn(u64, usize) -> Option<Vec<u8>>,
+) -> Option<Vec<Entry>> {
+    let (encoding, base) = table.types?;
+    // The lists lie behind the type table, as uleb128 filters up to a zero.
+    let mut at = base.checked_add(filter.checked_neg()?.checked_sub(1)?.try_into().ok()?)?;
+    let mut listed = Vec::new();
+    while listed.len() <= MAX_ROWS {
+        let bytes = read(at, 10)?;
+        let mut cursor = Cursor {
+            bytes: &bytes,
+            at: 0,
+        };
+        let filter = cursor.uleb()?;
+        if filter == 0 {
+            return Some(listed);
+        }
+        listed.push(entry(encoding, base, filter.try_into().ok()?, read)?);
+        at = at.checked_add(cursor.at as u64)?;
+    }
+    None
+}
+
 /// The type table entry `filter` below `base`.
 fn entry(
     encoding: u8,
@@ -437,6 +466,39 @@ mod tests {
             ]
         );
         assert_eq!(table.landing_pads(), [(0x1020, true)]);
+    }
+
+    /// `throw(B, A)` and `throw()`, behind the types A and B.
+    #[test]
+    fn an_exception_specification_lists_its_types() {
+        let start = 0x7f8;
+        let memory = [
+            0x00, 0x60, 0x00, 0x00, // type 2: B, at 0x6000
+            0x00, 0x50, 0x00, 0x00, // type 1: A, at 0x5000
+            0x02, 0x01, 0x00, // filter -1
+            0x00, // filter -4
+            0x03, // filter -5: a list that does not end
+        ];
+        let read = |address: u64, length: usize| -> Option<Vec<u8>> {
+            let from = usize::try_from(address.checked_sub(start)?).ok()?;
+            let bytes = memory.get(from..)?;
+            (!bytes.is_empty()).then(|| bytes[..length.min(bytes.len())].to_vec())
+        };
+        let table = CallSiteTable {
+            rows: Vec::new(),
+            row_bytes: Vec::new(),
+            address: 0,
+            file_offset: 0,
+            action_table: 0,
+            types: Some((0x03, 0x800)),
+        };
+        assert_eq!(
+            specification(&table, -1, &read),
+            Some(vec![Entry::TypeInfo(0x6000), Entry::TypeInfo(0x5000)])
+        );
+        assert_eq!(specification(&table, -4, &read), Some(Vec::new()));
+        assert_eq!(specification(&table, -5, &read), None);
+        assert_eq!(specification(&table, 1, &read), None);
     }
 
     /// Tables the personality routine reads otherwise than as listed, or
