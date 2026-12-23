@@ -210,6 +210,10 @@ fn without_argument(line: &str, name: &str) -> String {
     out + rest
 }
 
+/// The lines that name a variable, and what each does with it, `None` where
+/// its address is taken.
+type Named = (Vec<usize>, Option<HashMap<usize, Line>>);
+
 /// The lines `v1 = r8;` and `v1 = v2;` of `body` whose value no line reads
 /// before another takes its place: what a register held on a way where only
 /// an argument the text no longer shows took it. `own` are the names of the
@@ -233,7 +237,7 @@ fn unread_copies(body: &[String], own: &[String]) -> Vec<usize> {
     let Some(flow) = Flow::of(body) else {
         return Vec::new();
     };
-    let mut named: HashMap<&str, (Vec<usize>, Option<HashMap<usize, Line>>)> = copies
+    let mut named: HashMap<&str, Named> = copies
         .iter()
         .map(|(_, name)| (name.as_str(), Default::default()))
         .collect();
@@ -330,11 +334,8 @@ fn own_step(line: &str, name: &str) -> Option<String> {
         .strip_prefix(name)?
         .strip_prefix(" = ")?
         .strip_suffix(';')?;
-    (![b',', b';', b'=']
-        .iter()
-        .any(|&byte| top_level(value, byte))
-        && !value.contains(&format!("{name} = ")))
-    .then(|| value.to_owned())
+    (!b",;=".iter().any(|&byte| top_level(value, byte)) && !value.contains(&format!("{name} = ")))
+        .then(|| value.to_owned())
 }
 
 /// The lines of `body` that name `name`, and how. The bits above a byte that
@@ -540,7 +541,7 @@ fn shorter_header(header: &str, before: &[String], after: &[String]) -> Option<S
     let mut dropped = false;
     while let Some(name) = parameters
         .last()
-        .and_then(|last| last.split([' ', '*']).last())
+        .and_then(|last| last.split([' ', '*']).next_back())
         && register(name)
         && !named(after, name)
     {
