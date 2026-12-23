@@ -17,6 +17,9 @@ left out with `-x`; the PE image with MSVC `cl /Od /GS- /GR- /MD /LD`.
 | `parts.so` | `parts.cpp` twice, one part `-fno-rtti`, `-s` | `9c37f33727c3529197460bf331e47fab9238b7ecbec1b181bf3c42cbea64e09c` |
 | `parts.dll` | `parts.cpp` twice, `/O2`, one part `/GR-` | `60a710b45bc94e061c591e07cc9a5bf003908946265d74a5ce431fa47f417a5b` |
 | `stream.so` | `stream.cpp` | `91a018d4cc22cf3aaf992efe2d76962f4511ee7a5131ea8fe4af24689bc4d810` |
+| `inside.so` | `inside.cpp` | `c74dfb1ac990b2af879f1915b42c814a8664dd302e0d8dd22b51da5b00a52d32` |
+| `next.dll` | `next.cpp` twice, `/O2`, part 2 `/GR-` | `0299d6eafdd802d270c9e320299d87c6c65eeff1ede3a984fe762bb9adfef02d` |
+| `merged.dll` | the same with `/DMADE` and `/MERGE:.rdata=.data` | `549fb84bfb8323586159d90728405153e386a52742bd3ce17fb6d5316e8a3a5b` |
 
 `ends.cpp`:
 
@@ -64,3 +67,11 @@ functions the loader calls follows the tables without a gap.
 
 `stream.cpp`: the construction tables of `Pipe` for the bases of its stream
 hold only zeros, and their typeinfo is another library's.
+
+`next.cpp`: in `next.dll` the table of `Next` (no type information) follows
+that of `Typed` without a gap, and only `object`, in the writable data, holds
+its address. In `merged.dll` all constants are in a section the program can
+write.
+
+`inside.cpp`: a pointer in data to the second entry of `Typed`'s table. The
+symbol of the table says that the entry belongs to it.

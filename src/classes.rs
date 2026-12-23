@@ -750,6 +750,24 @@ impl Data {
         Ok(String::from_utf8(text.to_vec()).ok())
     }
 
+    /// The addresses for which `wanted` holds that pointers in the data hold.
+    fn pointers(&self, wanted: &dyn Fn(u64) -> bool) -> BTreeSet<u64> {
+        let words = self.words().filter_map(|word| {
+            // Without fixups a word holds its pointer, or a relocation does.
+            if self.fixups.is_none() && !self.raw64(word).is_some_and(wanted) {
+                return None;
+            }
+            self.pointer(word)
+        });
+        self.relative
+            .values()
+            .chain(self.defined.values())
+            .copied()
+            .chain(words)
+            .filter(|&value| wanted(value))
+            .collect()
+    }
+
     /// Every 8-byte aligned word address of the data, with its block.
     pub(crate) fn words(&self) -> impl Iterator<Item = u64> + '_ {
         self.blocks.iter().flat_map(|(start, bytes)| {
@@ -1164,12 +1182,124 @@ fn section_end(image: &Image, address: u64) -> u64 {
         .unwrap_or(address)
 }
 
+/// Where other data can start inside a run of function addresses.
+pub(crate) struct Starts {
+    /// The addresses in use, with the reason a table ends there
+    /// ([`Vtable::end`]).
+    addresses: BTreeMap<u64, &'static str>,
+    /// The sections of an ELF image's data, ascending.
+    sections: Vec<(u64, u64)>,
+    /// False when the exports of a PE image were not all read.
+    pub complete: bool,
+}
+
+impl Starts {
+    /// The addresses for which `wanted` holds and that something uses as
+    /// the start of data: a symbol or export names it, a pointer in any
+    /// data section holds it, or (with the reference index) code takes the
+    /// address or writes there.
+    pub(crate) fn read(
+        image: &Image,
+        data: &Data,
+        symbols: &Symbols,
+        refs: Option<&QuickRefs>,
+        wanted: &dyn Fn(u64) -> bool,
+    ) -> Self {
+        let mut addresses: BTreeMap<u64, &'static str> = symbols
+            .starts
+            .iter()
+            .copied()
+            .filter(|&address| wanted(address))
+            .map(|address| (address, "next_symbol"))
+            .collect();
+        let mut complete = true;
+        // PE exports of data (the function index names only code).
+        if image.info.format == "pe" {
+            match image.pe_export_addresses(MAX_EXPORTS) {
+                Ok((exports, cut)) => {
+                    complete = !cut;
+                    for address in exports.into_iter().filter(|&address| wanted(address)) {
+                        addresses.entry(address).or_insert("next_symbol");
+                    }
+                }
+                Err(_) => complete = false,
+            }
+        }
+        for value in data.pointers(wanted) {
+            addresses.entry(value).or_insert("referenced");
+        }
+        if let Some(refs) = refs {
+            for ordinal in 0..refs.len() {
+                let row = refs.row(ordinal);
+                if matches!(
+                    row.kind,
+                    RefKind::DataAddress
+                        | RefKind::ImmediateAddress
+                        | RefKind::DataWrite
+                        | RefKind::DataReadWrite
+                ) && wanted(row.target)
+                {
+                    addresses.entry(row.target).or_insert("referenced");
+                }
+            }
+        }
+        let mut sections: Vec<(u64, u64)> = image
+            .named_data_section_ranges()
+            .into_iter()
+            .map(|(_, start, end)| (start, end))
+            .collect();
+        sections.sort_unstable();
+        Self {
+            addresses,
+            sections,
+            complete,
+        }
+    }
+
+    /// Where data that begins at `table` ends at the latest, and why: the
+    /// end of its section, or the next address in use.
+    pub(crate) fn end(&self, image: &Image, table: u64) -> (u64, &'static str) {
+        let mut end = section_end(image, table);
+        let after = self.sections.partition_point(|&(start, _)| start <= table);
+        if let Some(&(_, own)) = after.checked_sub(1).map(|at| &self.sections[at])
+            && table < own
+        {
+            end = end.min(own);
+        }
+        match self
+            .addresses
+            .range(table.saturating_add(1)..)
+            .next()
+            .filter(|&(&at, _)| at < end)
+        {
+            Some((&at, &why)) => (at, why),
+            None => (end, "section_end"),
+        }
+    }
+
+    /// End a table before other data that its slots ran into. The size its
+    /// sized symbol states (`group_end`) is certain: nothing in it is other
+    /// data.
+    pub(crate) fn end_table(&self, image: &Image, group_end: Option<u64>, table: &mut Vtable) {
+        let (end, why) = match group_end {
+            Some(end) => (end.min(section_end(image, table.address)), "symbol_end"),
+            None => self.end(image, table.address),
+        };
+        let keep = usize::try_from(end.saturating_sub(table.address) / 8).unwrap_or(usize::MAX);
+        if keep < table.slots.len() {
+            table.slots.truncate(keep);
+            table.end = why;
+        }
+    }
+}
+
 /// End each vtable before other data that its slots ran into: at the end
 /// of its section (`section_end`), at the end of the sized ELF symbol of
 /// its vtable group (`symbol_end`), at the first address past its address
 /// point that a symbol or export names (`next_symbol`), and at the first
-/// one a relocation or, with the reference index, code takes the address
-/// of or writes (`referenced`). A slot past that is no slot of the table.
+/// one that a pointer in data holds or, with the reference index, code takes
+/// the address of or writes (`referenced`). A slot past that is no slot of
+/// the table.
 /// False when the exports of a PE image were not all read.
 fn end_tables(
     image: &Image,
@@ -1195,69 +1325,11 @@ fn end_tables(
         let after = spans.partition_point(|&(start, _)| start < value);
         after > 0 && value < spans[after - 1].1
     };
-    let mut starts: BTreeMap<u64, &'static str> = symbols
-        .starts
-        .iter()
-        .copied()
-        .filter(|&address| interior(address))
-        .map(|address| (address, "next_symbol"))
-        .collect();
-    // PE exports of data (the function index names only code).
-    let mut complete = true;
-    if image.info.format == "pe" {
-        match image.pe_export_addresses(MAX_EXPORTS) {
-            Ok((addresses, cut)) => {
-                complete = !cut;
-                for address in addresses {
-                    if interior(address) {
-                        starts.entry(address).or_insert("next_symbol");
-                    }
-                }
-            }
-            Err(_) => complete = false,
-        }
+    let starts = Starts::read(image, data, symbols, refs, &interior);
+    for table in &mut model.vtables {
+        starts.end_table(image, groups.end_of(table.address), table);
     }
-    for &value in data.relative.values() {
-        if interior(value) {
-            starts.entry(value).or_insert("referenced");
-        }
-    }
-    if let Some(refs) = refs {
-        for ordinal in 0..refs.len() {
-            let row = refs.row(ordinal);
-            if matches!(
-                row.kind,
-                RefKind::DataAddress
-                    | RefKind::ImmediateAddress
-                    | RefKind::DataWrite
-                    | RefKind::DataReadWrite
-            ) && interior(row.target)
-            {
-                starts.entry(row.target).or_insert("referenced");
-            }
-        }
-    }
-    let known = extents(image, groups, model);
-    for (table, extent) in model.vtables.iter_mut().zip(known) {
-        let mut cut = (section_end(image, table.address), "section_end");
-        // Words after the end its own symbol states are other data.
-        if let Some(end) = extent.group_end
-            && end < cut.0
-        {
-            cut = (end, "symbol_end");
-        }
-        if let Some((&at, &why)) = starts.range(table.address.saturating_add(1)..).next()
-            && at < cut.0
-        {
-            cut = (at, why);
-        }
-        let keep = usize::try_from(cut.0.saturating_sub(table.address) / 8).unwrap_or(usize::MAX);
-        if keep < table.slots.len() {
-            table.slots.truncate(keep);
-            table.end = cut.1;
-        }
-    }
-    complete
+    starts.complete
 }
 
 /// Per function, the slots holding it past what is known of their

@@ -13,8 +13,8 @@ use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Value, json};
 
 use super::{
-    ClassModel, Data, Extent, Groups, SlotTarget, Source, Symbols, UNREAD_NAME, Vtable, demangle,
-    evidence, extent,
+    ClassModel, Data, Extent, Groups, SlotTarget, Source, Starts, Symbols, UNREAD_NAME, Vtable,
+    demangle, evidence, extent,
     itanium::{self, pure_routine},
     tools,
 };
@@ -87,6 +87,8 @@ struct Counts {
     cut_names: usize,
     /// Tables that may be arrays, not listed.
     doubtful: usize,
+    /// Those in a section that the program can write.
+    writable: usize,
 }
 
 /// A table to write.
@@ -112,6 +114,9 @@ struct Tables {
     /// keeps, and the functions whose name was not read to its end.
     long: HashMap<u64, String>,
     cut: HashSet<u64>,
+    read_only: evidence::ReadOnly,
+    /// A symbol states the size of every table listed.
+    sized: bool,
     /// Tables listed from their first function: zeros before it may be
     /// slots.
     open: HashSet<u64>,
@@ -238,6 +243,15 @@ fn tables(
         });
         used.contains(&address)
     };
+    // A table of its own, a counted one or other data starts at an address
+    // in use, whatever precedes it.
+    let starts = Starts::read(image, &data, &symbols, Some(refs), &|address| {
+        address % 8 == 0
+            && (evidence::function_word(&data, address) || data.raw64(address) == Some(0))
+    });
+    for extra in &mut extra {
+        starts.end_table(image, groups.end_of(extra.table.address), &mut extra.table);
+    }
     let (mut by_symbol, mut unread) = itanium::symbol_tables(&data, &names, &known, &referenced);
     unread.extend(
         long_groups
@@ -251,6 +265,7 @@ fn tables(
             .iter()
             .filter(|table| table.source != Source::VtableStore)
             .chain(extra.iter().chain(&by_symbol).map(|extra| &extra.table)),
+        model.format != "pe",
     );
     unread.extend(itanium::unlisted_groups(&data, &groups, &|word| {
         covered.holds(word)
@@ -282,7 +297,7 @@ fn tables(
     let without_rtti = !by_symbol.is_empty();
     extra.append(&mut by_symbol);
     let stores = evidence::tables(
-        image, &data, &symbols, &groups, &covered, index, refs, model,
+        image, &data, &symbols, &groups, &covered, &starts, index, refs, model,
     );
     open.extend(&stores.open);
     if stores.empty > 0 {
@@ -320,6 +335,24 @@ fn tables(
     } else if without_rtti || !stores.tables.is_empty() {
         reasons.push(
             "some tables have no RTTI: others that no symbol or code told of may be missing".into(),
+        );
+    }
+    // Where the loader moves the image, tables have relocations and are not in
+    // such data.
+    let unread = data.loader.is_none()
+        && image
+            .named_data_section_ranges()
+            .iter()
+            .any(|(name, start, end)| {
+                (name.starts_with(".rodata") || name.starts_with(".data.rel.ro"))
+                    && end - start >= 24
+                    && !data.contains(*start)
+            });
+    if unread {
+        reasons.push(
+            "read-only data that shares a segment with the code was not read: tables in it are \
+             missing"
+                .into(),
         );
     }
     if image.laid_out_object() {
@@ -400,6 +433,13 @@ fn tables(
         }
     }
     Ok(Tables {
+        read_only: sections,
+        sized: model.format == "elf"
+            && groups.complete
+            && !listed.is_empty()
+            && listed
+                .iter()
+                .all(|listed| listed.extent.group_end.is_some()),
         listed,
         doubtful,
         bound,
@@ -443,6 +483,7 @@ fn write_tables(
         }
         if doubtful && !args.inferred {
             counts.doubtful += 1;
+            counts.writable += usize::from(!tables.read_only.holds(table.address));
             continue;
         }
         counts.unreadable += usize::from(table.end == "unreadable");
@@ -562,9 +603,17 @@ fn routine(name: &str) -> Option<&'static str> {
     })
 }
 
+/// What no count can tell, for an image whose symbols do not state the sizes
+/// of its tables. `zword vtables --help` says it too.
+const NOT_SEEN: &str = "no symbol states the size of these tables, so two kinds of table without \
+                        RTTI cannot be seen or counted, whatever the status: one that holds only \
+                        zeros, and one right after another table when no code or data refers to \
+                        it (its functions are then listed as inferred slots of the table before \
+                        it)";
+
 /// `zword vtables`: the lines on standard output, or in `args.out` with a
 /// reply that counts them. What a bound left out is said in `# partial:`
-/// lines at the end, and on standard error.
+/// lines at the end, and on standard error; [`NOT_SEEN`] comes last.
 pub fn vtables(session: &Session<'_>, args: &VtablesArgs) -> Result<Value> {
     let unfinished = |answer: Value| {
         anyhow!(
@@ -657,13 +706,17 @@ pub fn vtables(session: &Session<'_>, args: &VtablesArgs) -> Result<Value> {
         }
         if counts.doubtful > 0 {
             reasons.push(format!(
-                "{} tables of function addresses were left out, as nothing says whether they are \
-                 vtables or arrays: --inferred lists them",
-                counts.doubtful
+                "{} tables of function addresses were left out ({} of them in sections the \
+                 program can write), as nothing says whether they are vtables or arrays: \
+                 --inferred lists them",
+                counts.doubtful, counts.writable
             ));
         }
         for reason in &reasons {
             writeln!(out, "# partial: {}", field(reason))?;
+        }
+        if !tables.sized {
+            writeln!(out, "# note: {NOT_SEEN}")?;
         }
         out.flush()?;
         Ok(counts)
@@ -687,6 +740,9 @@ pub fn vtables(session: &Session<'_>, args: &VtablesArgs) -> Result<Value> {
     for reason in &reasons {
         eprintln!("zword vtables: partial: {reason}");
     }
+    if !tables.sized {
+        eprintln!("zword vtables: {NOT_SEEN}");
+    }
     let mut reply = json!({
         "status": if reasons.is_empty() { "complete" } else { "partial" },
         "binary_id": session.binary_id,
@@ -698,6 +754,9 @@ pub fn vtables(session: &Session<'_>, args: &VtablesArgs) -> Result<Value> {
     });
     if counts.doubtful > 0 {
         reply["left_out"] = json!(counts.doubtful);
+    }
+    if !tables.sized {
+        reply["not_seen"] = json!(NOT_SEEN);
     }
     if !reasons.is_empty() {
         reply["partial_reasons"] = json!(reasons);

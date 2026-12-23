@@ -17,7 +17,7 @@ use iced_x86::{
     OpKind, Register,
 };
 
-use super::{ClassModel, Data, Groups, MAX_SLOTS, SlotTarget, Source, Symbols, Vtable};
+use super::{ClassModel, Data, Groups, MAX_SLOTS, SlotTarget, Source, Starts, Symbols, Vtable};
 use crate::{
     function_index::FunctionIndex,
     image::Image,
@@ -503,13 +503,14 @@ fn allocator(name: &str) -> bool {
 pub(super) struct Covered(BTreeMap<u64, u64>);
 
 impl Covered {
-    pub(super) fn new<'t>(tables: impl Iterator<Item = &'t Vtable>) -> Self {
+    /// `headers`: the tables without RTTI have the Itanium header.
+    pub(super) fn new<'t>(tables: impl Iterator<Item = &'t Vtable>, headers: bool) -> Self {
         let mut spans = BTreeMap::new();
         for table in tables {
-            let header = if table.source == Source::MsvcRtti {
-                8
-            } else {
-                16
+            let header = match table.source {
+                Source::MsvcRtti => 8,
+                Source::VtableStore if !headers => 0,
+                _ => 16,
             };
             spans.insert(
                 table.address.saturating_sub(header),
@@ -533,15 +534,15 @@ impl Covered {
 
 /// The function a word of data holds, by its value or by the symbol the
 /// loader binds it to.
-fn function_word(data: &Data, at: u64) -> bool {
+pub(super) fn function_word(data: &Data, at: u64) -> bool {
     match data.pointer(at) {
         Some(value) => data.is_code(value),
         None => data.bound(at).is_some_and(|name| !name.starts_with("_ZT")),
     }
 }
 
-/// The start of every run of function addresses in data the program cannot
-/// change that may be a vtable and is in none of the tables read.
+/// The start of every run of function addresses in data that code does not
+/// write, that may be a vtable and is in none of the tables read.
 ///
 /// The Itanium header before a table is a number and the typeinfo, a zero
 /// without type information; before a function it can also be a null slot.
@@ -552,19 +553,20 @@ fn function_word(data: &Data, at: u64) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn runs(
     data: &Data,
-    sections: &ReadOnly,
+    places: &Places,
     symbols: &Symbols,
     groups: &Groups,
     covered: &Covered,
     taken: &HashSet<u64>,
     read: &HashSet<u64>,
+    written: &HashSet<u64>,
     headers: bool,
 ) -> Vec<u64> {
     let mut starts = Vec::new();
     let mut previous = None;
     let slot = |at: u64| function_word(data, at) && (taken.contains(&at) || !read.contains(&at));
     for word in data.words() {
-        if !sections.holds(word) || !slot(word) {
+        if !places.hold(word) || written.contains(&word) || !slot(word) {
             continue;
         }
         let first = previous != word.checked_sub(8) || taken.contains(&word);
@@ -618,6 +620,7 @@ pub(super) fn tables(
     symbols: &Symbols,
     groups: &Groups,
     covered: &Covered,
+    starts: &Starts,
     index: &FunctionIndex,
     refs: &QuickRefs,
     model: &ClassModel,
@@ -625,22 +628,19 @@ pub(super) fn tables(
     let elf = image.info.format == "elf";
     let headers = elf || image.info.format == "macho";
     let sections = ReadOnly::of(image);
+    let places = Places::of(image);
     let mut found = Found::default();
     let mut wanted: HashMap<u64, Vtable> = model
         .vtables
         .iter()
         .filter(|table| table.source == Source::VtableStore)
         .filter(|table| groups.end_of(table.address).is_none())
-        .map(|table| {
-            let mut table = table.clone();
-            let left = sections.end(table.address) - table.address;
-            table.slots.truncate((left / 8) as usize);
-            (table.address, table)
-        })
+        .map(|table| (table.address, table.clone()))
         .collect();
     // The words whose address code or data holds, and those code reads.
     let mut taken: HashSet<u64> = HashSet::new();
     let mut read: HashSet<u64> = HashSet::new();
+    let mut written: HashSet<u64> = HashSet::new();
     let mut referenced: BTreeSet<u64> = BTreeSet::new();
     for row in (0..refs.len()).map(|at| refs.row(at)) {
         if row.target % 8 != 0 {
@@ -649,12 +649,15 @@ pub(super) fn tables(
         match row.kind {
             RefKind::DataAddress | RefKind::ImmediateAddress => {
                 referenced.insert(row.target);
-                if sections.holds(row.target) {
+                if places.hold(row.target) {
                     taken.insert(row.target);
                 }
             }
             RefKind::DataRead | RefKind::IndirectCallSlot | RefKind::IndirectJumpSlot => {
                 read.insert(row.target);
+            }
+            RefKind::DataWrite | RefKind::DataReadWrite => {
+                written.insert(row.target);
             }
             _ => {}
         }
@@ -666,7 +669,7 @@ pub(super) fn tables(
     for word in data.words() {
         let target = |at: u64| {
             data.pointer(at)
-                .filter(|&value| value % 8 == 0 && !data.is_code(value) && sections.holds(value))
+                .filter(|&value| value % 8 == 0 && !data.is_code(value) && places.hold(value))
         };
         let Some(value) = target(word) else {
             continue;
@@ -696,22 +699,9 @@ pub(super) fn tables(
             if wanted.contains_key(&target) || groups.end_of(target).is_some() {
                 continue;
             }
-            if let Some(table) = candidate(
-                image,
-                data,
-                symbols,
-                model,
-                &sections,
-                covered,
-                &referenced,
-                target,
-            ) {
+            if let Some(table) = candidate(image, data, model, starts, covered, target) {
                 wanted.insert(target, table);
-            } else if headers
-                && zero(target)
-                && sections.holds(target)
-                && after_header(data, target)
-            {
+            } else if headers && zero(target) && places.hold(target) && after_header(data, target) {
                 // Null slots first: the table is listed from its first
                 // function, unless that has a reference of its own.
                 let first = (1..=MAX_SLOTS as u64)
@@ -719,16 +709,7 @@ pub(super) fn tables(
                     .find(|&at| !zero(at));
                 if let Some(first) = first
                     && !taken.contains(&first)
-                    && let Some(table) = candidate(
-                        image,
-                        data,
-                        symbols,
-                        model,
-                        &sections,
-                        covered,
-                        &referenced,
-                        first,
-                    )
+                    && let Some(table) = candidate(image, data, model, starts, covered, first)
                 {
                     found.open.insert(first);
                     wanted.insert(target, table);
@@ -832,7 +813,7 @@ pub(super) fn tables(
         read.insert(pointer);
     }
     let rest: Vec<u64> = runs(
-        data, &sections, symbols, groups, covered, &taken, &read, headers,
+        data, &places, symbols, groups, covered, &taken, &read, &written, headers,
     )
     .into_iter()
     .filter(|start| !listed.contains(start))
@@ -842,21 +823,12 @@ pub(super) fn tables(
     } else {
         Objects::default()
     };
-    let within = Covered::new(found.tables.iter().chain(&found.doubtful));
+    let within = Covered::new(found.tables.iter().chain(&found.doubtful), headers);
     for start in rest {
         if within.holds(start) || objects.hold(start) {
             continue;
         }
-        if let Some(table) = candidate(
-            image,
-            data,
-            symbols,
-            model,
-            &sections,
-            covered,
-            &referenced,
-            start,
-        ) {
+        if let Some(table) = candidate(image, data, model, starts, covered, start) {
             found.doubtful.push(table);
         } else {
             found.empty += 1;
@@ -919,11 +891,9 @@ fn read_code(image: &Image, address: u64, size: usize) -> Option<Vec<u8>> {
 fn candidate(
     image: &Image,
     data: &Data,
-    symbols: &Symbols,
     model: &ClassModel,
-    sections: &ReadOnly,
+    starts: &Starts,
     covered: &Covered,
-    referenced: &BTreeSet<u64>,
     target: u64,
 ) -> Option<Vtable> {
     let slot_at = |at: u64| {
@@ -948,10 +918,8 @@ fn candidate(
         return None;
     }
     let after = target.checked_add(8)?;
-    let mut stop = super::section_end(image, target).min(sections.end(target));
+    let mut stop = starts.end(image, target).0;
     let next = [
-        referenced.range(after..).next().copied(),
-        symbols.starts.range(after..).next().copied(),
         model.by_address.range(after..).next().map(|(&at, _)| at),
         covered.after(after),
     ];
@@ -1008,6 +976,64 @@ fn has_header(data: &Data, table: u64, offset: i64) -> bool {
     offset >= 0 && typeinfo && word(16) == Some(offset.wrapping_neg() as u64)
 }
 
+/// The data that can hold tables. A vtable is read-only, but a linker can be
+/// told to put constants in a section that the program can write.
+struct Places(Vec<(u64, u64)>);
+
+impl Places {
+    fn of(image: &Image) -> Self {
+        // Lists for the loader, its own tables, and unwind data.
+        let other = |name: &str| {
+            [
+                ".got",
+                ".plt",
+                ".init_array",
+                ".fini_array",
+                ".preinit_array",
+                ".ctors",
+                ".dtors",
+                ".dynamic",
+                ".dyn",
+                ".gnu",
+                ".rel",
+                ".hash",
+                ".note",
+                ".interp",
+                ".eh_frame",
+                ".gcc_except_table",
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        };
+        let mut spans: Vec<(u64, u64)> = image
+            .named_data_section_ranges()
+            .into_iter()
+            .filter(|(name, ..)| !other(name))
+            .map(|(_, start, end)| (start, end))
+            .collect();
+        if spans.is_empty() {
+            spans = image
+                .info
+                .segments
+                .iter()
+                .map(|segment| {
+                    (
+                        segment.address,
+                        segment.address.saturating_add(segment.memory_size),
+                    )
+                })
+                .collect();
+        }
+        spans.sort_unstable();
+        Self(spans)
+    }
+
+    fn hold(&self, address: u64) -> bool {
+        let at = self.0.partition_point(|&(start, _)| start <= address);
+        at > 0 && address < self.0[at - 1].1
+    }
+}
+
 /// Whether data at an address can be a typeinfo: its second word points to
 /// its name.
 fn type_object(data: &Data, address: u64) -> bool {
@@ -1055,19 +1081,10 @@ impl ReadOnly {
     }
 
     pub(super) fn holds(&self, address: u64) -> bool {
-        self.0.is_none() || self.end(address) != u64::MAX
-    }
-
-    /// Where the section of an address ends, if it is known.
-    fn end(&self, address: u64) -> u64 {
-        self.0
-            .as_ref()
-            .and_then(|spans| {
-                let at = spans.partition_point(|&(start, _)| start <= address);
-                Some(spans[at.checked_sub(1)?].1)
-            })
-            .filter(|&end| address < end)
-            .unwrap_or(u64::MAX)
+        self.0.as_ref().is_none_or(|spans| {
+            let at = spans.partition_point(|&(start, _)| start <= address);
+            at > 0 && address < spans[at - 1].1
+        })
     }
 }
 
