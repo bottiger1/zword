@@ -2198,7 +2198,7 @@ fn a_pointer_given_to_a_reference_is_its_object() {
             // A pointer parameter takes the pointer.
             ("still", "settle(p)"),
             ("kind_of", "&chosen("),
-            ("address_of", "return &chosen("),
+            ("address_of", "return (uint64_t)&chosen("),
         ] {
             let text = text(name);
             assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
@@ -2208,6 +2208,48 @@ fn a_pointer_given_to_a_reference_is_its_object() {
     }
     let again = gcc("again");
     assert!(again.contains("return chosen(a, *a.next, "), "{again}");
+}
+
+/// `typed_results`: a callee that returns `T &` gives an address, which C
+/// steps by the size of a `T`. The text counts in bytes, so it computes with
+/// the number, through any member, element or cast the source reads it by.
+#[test]
+fn a_returned_reference_is_a_number_in_byte_arithmetic() {
+    let scratch = fixtures::Scratch::new("types-results");
+    let [msvc, gcc] = both_images(&scratch.0, "results");
+    for text in [&msvc, &gcc] {
+        // The callee, what stands before the call and what after it.
+        for (name, callee, before, after) in [
+            // `Item` is 32 bytes: `b` at 8, `c` at 12, `next` at 24.
+            ("member", "pick", "*(uint32_t*)((uint64_t)&", " + 8)"),
+            ("chain", "pick", "*(uint64_t*)((uint64_t)&", " + 0x18)"),
+            ("address", "pick", "return (uint64_t)&", " + 8;"),
+            ("element", "slot", "*(uint64_t*)((uint64_t)&", " + 8)"),
+            ("half", "slot", "*(uint32_t*)((uint64_t)&", " + 4)"),
+            ("scaled", "pick", "*(uint16_t*)((uint64_t)&", " + "),
+            ("byte", "octet", "*(uint8_t*)((uint64_t)&", " + 3)"),
+            ("distance", "slot", "return (uint64_t)&", " - "),
+            ("method", "Box::at", "*(uint32_t*)((uint64_t)&", " + 8)"),
+            // No arithmetic: the pointer is the address.
+            ("first", "pick", "*(uint64_t*)&", " + 1;"),
+            ("passed", "pick", "settle(&", ")"),
+            ("plain", "pick", "return &", ";"),
+        ] {
+            let text = text(name).replace(" /* arguments inferred */", "");
+            let call = format!("{before}{callee}(");
+            let Some(at) = text.find(&call) else {
+                panic!("{name}: no `{call}` in\n{text}");
+            };
+            let rest = &text[at + call.len()..];
+            let mut depth = 1;
+            let close = rest.find(|c| {
+                depth += i32::from(c == '(') - i32::from(c == ')');
+                depth == 0
+            });
+            let rest = &rest[close.unwrap() + 1..];
+            assert!(rest.starts_with(after), "{name}: `{after}` in\n{text}");
+        }
+    }
 }
 
 /// `typed_given`: `bare` and `bare_step` have no prototype of their own, but

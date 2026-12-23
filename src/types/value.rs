@@ -313,13 +313,14 @@ pub(super) fn reaches_arithmetic(code: &str, mut start: usize, mut end: usize) -
         if next(operand::COMMA).is_some() {
             return false;
         }
-        if all[..right]
+        if let Some(assign) = all[..right]
             .iter()
             .rev()
             .take_while(|operator| operator.precedence() != operand::COMMA)
-            .any(|operator| operator.precedence() == operand::ASSIGN)
+            .find(|operator| operator.precedence() == operand::ASSIGN)
         {
-            return false;
+            // `v1 += p` computes with it.
+            return assign.text != "=";
         }
         let Some((open, close)) = group else {
             return false;
@@ -627,6 +628,9 @@ mod tests {
             ("v = ~@;", true),
             ("v = -@;", true),
             ("v = *(c ? @ : n);", true),
+            ("v += @;", true),
+            ("*(uint64_t*)x -= c ? @ : n;", true),
+            ("x[@ + 1] = v;", true),
             ("v = (c ? @ : n)[2];", true),
             ("v = (@, x) + 8;", false),
             ("v = (x = @) + 8;", false),

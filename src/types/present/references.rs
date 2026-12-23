@@ -166,7 +166,8 @@ impl Context<'_> {
             }
         }
         // A result that is a reference: `&f(x)` is the address the text
-        // computes with.
+        // has, a pointer to C, so what computes with it takes it as the
+        // number it is there: `(uint64_t)&f(x) + 8`.
         let mut taken: Vec<Change> = Vec::new();
         for call in &calls {
             let Some(object) = call.signature.ret.as_ref().and_then(|ty| self.referred(ty)) else {
@@ -200,7 +201,13 @@ impl Context<'_> {
                     taken.push((at, at, "(&".to_owned()));
                     taken.push((end, end, ")".to_owned()));
                 } else {
-                    taken.push((at, at, "&".to_owned()));
+                    let start = call_start(&code, at);
+                    let address = if value::reaches_arithmetic(&code, start, end) {
+                        format!("{INTEGER_CAST}&")
+                    } else {
+                        "&".to_owned()
+                    };
+                    taken.push((start, start, address));
                 }
             }
         }

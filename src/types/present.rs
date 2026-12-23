@@ -5857,15 +5857,7 @@ impl Context<'_> {
         // Without the note after the call (`/* arguments inferred */`).
         let text = operand::code(text)?;
         let text = text.as_str();
-        // `Cls::f(...)`.
-        let start = text[..name.0]
-            .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '~'))
-            .len();
-        let start = if text[start..name.0].contains("::") {
-            start
-        } else {
-            name.0
-        };
+        let start = call_start(text, name.0);
         let end = close + 1;
         if self.step_of(&to) == Some(1) {
             if self.byte_pointer_stands(text, start, end) {
@@ -9371,6 +9363,19 @@ fn standing(text: &str, start: usize, end: usize) -> Standing {
 }
 
 const INTEGER_CAST: &str = "(uint64_t)";
+
+/// Where the call starts whose callee's name is at `name`: `Cls::f(...)`
+/// with its class.
+fn call_start(text: &str, name: usize) -> usize {
+    let start = text[..name]
+        .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '~'))
+        .len();
+    if text[start..name].contains("::") {
+        start
+    } else {
+        name
+    }
+}
 
 /// Whether `text` ends with a unary `*` (one that reads or writes through
 /// what follows). The printer writes a binary one with spaces on both
