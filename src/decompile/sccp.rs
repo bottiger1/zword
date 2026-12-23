@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::address_constants::AddressModel;
+use super::address_constants::{self, AddressModel, Lanes};
 use super::dom;
 use super::eval::mips_divide;
 use super::hir::{
@@ -26,14 +26,22 @@ use super::rules::{self, SCCP_CONSTANT, low_mask};
 enum Lattice {
     /// No executable path has given it a value yet.
     Unseen,
-    Constant(u128),
+    /// The constant, and the lanes of it that are addresses
+    /// (`Value::address`).
+    Constant(u128, u8),
     Varies,
 }
 
-fn meet(left: Lattice, right: Lattice) -> Lattice {
+fn meet(model: AddressModel, left: Lattice, right: Lattice) -> Lattice {
     match (left, right) {
         (Lattice::Unseen, other) | (other, Lattice::Unseen) => other,
-        (Lattice::Constant(a), Lattice::Constant(b)) if a == b => left,
+        // An address and a number that are equal here are not where the
+        // image is loaded elsewhere.
+        (Lattice::Constant(a, x), Lattice::Constant(b, y))
+            if a == b && (x == y || !model.moves()) =>
+        {
+            Lattice::Constant(a, x & y)
+        }
         _ => Lattice::Varies,
     }
 }
@@ -81,34 +89,45 @@ impl Solver<'_> {
         if value.class != Class::Int || !(1..=128).contains(&bits) {
             return Lattice::Varies;
         }
-        let both = |a: Lattice, b: Lattice, fold: &dyn Fn(u128, u128) -> Option<u128>| match (a, b)
-        {
+        let model = self.function.address_model;
+        // The constant with the lanes that are addresses, where there is one
+        // wherever the image is loaded.
+        let folded = |constant: Option<u128>, lanes: Option<u8>| match (
+            constant,
+            address_constants::foldable(model, lanes),
+        ) {
+            (Some(constant), Some(lanes)) => Lattice::Constant(constant, lanes),
+            _ => Lattice::Varies,
+        };
+        let both = |a: Lattice, b: Lattice, fold: &dyn Fn(Lanes, Lanes) -> Lattice| match (a, b) {
             (Lattice::Varies, _) | (_, Lattice::Varies) => Lattice::Varies,
-            (Lattice::Constant(a), Lattice::Constant(b)) => {
-                fold(a, b).map_or(Lattice::Varies, Lattice::Constant)
-            }
+            (Lattice::Constant(a, x), Lattice::Constant(b, y)) => fold(
+                Lanes {
+                    constant: a,
+                    address: x,
+                },
+                Lanes {
+                    constant: b,
+                    address: y,
+                },
+            ),
             _ => Lattice::Unseen,
         };
-        let one = |a: Lattice, fold: &dyn Fn(u128) -> u128| match a {
-            Lattice::Constant(a) => Lattice::Constant(fold(a)),
+        let one = |a: Lattice, fold: &dyn Fn(u128, u8) -> (u128, Option<u8>)| match a {
+            Lattice::Constant(a, address) => {
+                let (constant, lanes) = fold(a, address);
+                folded(Some(constant), lanes)
+            }
             other => other,
         };
+        // An operation that makes a number of numbers alone.
+        let number = |address: u8| (address == 0).then_some(0);
         match &value.op {
             Op::Phi { inputs, .. } => {
                 let mut result = Lattice::Unseen;
-                let mut address = None;
                 for &(from, input) in inputs.iter() {
                     if self.edges.contains(&(from, block)) {
-                        result = meet(result, self.of(input));
-                        // An address and a number that are equal here are
-                        // not where the image is loaded elsewhere.
-                        let value = self.function.value(input);
-                        if self.function.address_model == AddressModel::Relocated
-                            && matches!(value.op, Op::Const(_))
-                            && *address.get_or_insert(value.address) != value.address
-                        {
-                            result = Lattice::Varies;
-                        }
+                        result = meet(model, result, self.of(input));
                     }
                 }
                 result
@@ -118,7 +137,10 @@ impl Solver<'_> {
                     return Lattice::Varies;
                 }
                 both(self.of(*a), self.of(*b), &|a, b| {
-                    rules::const_binary(*op, a, b, bits)
+                    folded(
+                        rules::const_binary(*op, a.constant, b.constant, bits),
+                        address_constants::combined(*op, a, b, bits),
+                    )
                 })
             }
             Op::Intrinsic { name, args } if bits == 32 => {
@@ -135,23 +157,38 @@ impl Solver<'_> {
                     return Lattice::Varies;
                 }
                 both(self.of(*left), self.of(*right), &|left, right| {
-                    mips_divide(left, right, *signed, *remainder)
+                    folded(
+                        mips_divide(left.constant, right.constant, *signed, *remainder),
+                        number(left.address | right.address),
+                    )
                 })
             }
-            Op::Not(a) => one(self.of(*a), &|a| !a & low_mask(bits)),
-            Op::Neg(a) => one(self.of(*a), &|a| a.wrapping_neg() & low_mask(bits)),
+            Op::Not(a) => one(self.of(*a), &|a, x| (!a & low_mask(bits), number(x))),
+            Op::Neg(a) => one(self.of(*a), &|a, x| {
+                (a.wrapping_neg() & low_mask(bits), number(x))
+            }),
             Op::Ext { signed, v } => {
                 let from = self.bits(*v);
                 if from == 0 || from >= bits {
                     return Lattice::Varies;
                 }
-                one(self.of(*v), &|a| rules::const_ext(*signed, a, from, bits))
+                one(self.of(*v), &|a, x| {
+                    (
+                        rules::const_ext(*signed, a, from, bits),
+                        address_constants::extended(*signed, x, from),
+                    )
+                })
             }
             Op::Extract { lo, v } => {
                 if u16::from(*lo) + bits > self.bits(*v) {
                     return Lattice::Varies;
                 }
-                one(self.of(*v), &|a| rules::const_extract(a, *lo, bits))
+                one(self.of(*v), &|a, x| {
+                    (
+                        rules::const_extract(a, *lo, bits),
+                        address_constants::extracted(*lo, x, bits),
+                    )
+                })
             }
             Op::Insert { lo, into, v } => {
                 let field = self.bits(*v);
@@ -159,7 +196,16 @@ impl Solver<'_> {
                     return Lattice::Varies;
                 }
                 both(self.of(*into), self.of(*v), &|into, v| {
-                    Some(rules::const_insert(into, *lo, v, field, bits))
+                    folded(
+                        Some(rules::const_insert(
+                            into.constant,
+                            *lo,
+                            v.constant,
+                            field,
+                            bits,
+                        )),
+                        address_constants::inserted(into.address, *lo, v.address, field, bits),
+                    )
                 })
             }
             Op::Cmp { pred, a, b } => {
@@ -168,14 +214,18 @@ impl Solver<'_> {
                     return Lattice::Varies;
                 }
                 both(self.of(*a), self.of(*b), &|a, b| {
-                    Some(u128::from(rules::const_compare(*pred, a, b, width)))
+                    let holds = rules::const_compare(*pred, a.constant, b.constant, width);
+                    folded(
+                        Some(u128::from(holds)),
+                        address_constants::comparable(*pred, a, b, width).then_some(0),
+                    )
                 })
             }
             Op::Select { c, t, f } => match self.of(*c) {
                 Lattice::Unseen => Lattice::Unseen,
-                Lattice::Constant(1) => self.of(*t),
-                Lattice::Constant(_) => self.of(*f),
-                Lattice::Varies => meet(self.of(*t), self.of(*f)),
+                Lattice::Constant(1, _) => self.of(*t),
+                Lattice::Constant(..) => self.of(*f),
+                Lattice::Varies => meet(model, self.of(*t), self.of(*f)),
             },
             _ => Lattice::Varies,
         }
@@ -192,7 +242,7 @@ impl Solver<'_> {
             return Ok(());
         }
         // A value only moves down: a second constant means it varies.
-        let new = meet(old, self.transfer(id, block));
+        let new = meet(self.function.address_model, old, self.transfer(id, block));
         if new == old {
             return Ok(());
         }
@@ -217,8 +267,8 @@ impl Solver<'_> {
         match &self.function.blocks[block as usize].term {
             Terminator::Branch { cond, then_, else_ } => match self.of(*cond) {
                 Lattice::Unseen => Err(()),
-                Lattice::Constant(1) => Ok(Some(*then_)),
-                Lattice::Constant(_) => Ok(Some(*else_)),
+                Lattice::Constant(1, _) => Ok(Some(*then_)),
+                Lattice::Constant(..) => Ok(Some(*else_)),
                 Lattice::Varies => Ok(None),
             },
             _ => Ok(None),
@@ -298,7 +348,7 @@ pub fn run(function: &mut Function, budget: &mut Budget) -> Result<Outcome, Limi
         if let Op::Const(constant) = value.op
             && value.class == Class::Int
         {
-            lattice[index] = Lattice::Constant(constant & low_mask(value.bits));
+            lattice[index] = Lattice::Constant(constant & low_mask(value.bits), value.address);
         }
         value
             .op
@@ -354,7 +404,7 @@ pub fn run(function: &mut Function, budget: &mut Budget) -> Result<Outcome, Limi
             return Ok(Outcome::default());
         }
         if let Terminator::Branch { cond, then_, else_ } = &block.term
-            && let Lattice::Constant(constant) = lattice[*cond as usize]
+            && let Lattice::Constant(constant, _) = lattice[*cond as usize]
         {
             let target = if constant == 1 { *then_ } else { *else_ };
             folded[index as usize] = Some(target);
@@ -420,7 +470,7 @@ pub fn run(function: &mut Function, budget: &mut Budget) -> Result<Outcome, Limi
             block.phis.iter().chain(&block.body).copied().collect()
         };
         for id in ids {
-            let Lattice::Constant(constant) = lattice[id as usize] else {
+            let Lattice::Constant(constant, address) = lattice[id as usize] else {
                 continue;
             };
             let value = &function.values[id as usize];
@@ -445,7 +495,6 @@ pub fn run(function: &mut Function, budget: &mut Budget) -> Result<Outcome, Limi
                 origin = function.origins.union(origin, operand.origin);
                 basis = basis.weakest(operand.basis);
             }
-            let address = super::address_constants::folded(function, id);
             let value = &mut function.values[id as usize];
             value.address = address;
             value.op = Op::constant(constant);

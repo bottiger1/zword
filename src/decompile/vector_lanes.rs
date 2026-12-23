@@ -322,6 +322,8 @@ impl Lanes<'_> {
             return Step::Leaf;
         }
         match value.op {
+            // The bits of an address the loader moves are no number.
+            Op::Const(_) if value.address != 0 && self.function.address_model.moves() => stop,
             Op::Const(constant) => Step::Const((constant.get() >> lo) & mask(bits)),
             Op::Ext {
                 signed: false,

@@ -27,8 +27,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::address_constants::AddressModel;
 use super::calls::CalleeSource;
 use super::hir::{Class, Function, Op, Pred, Target, Terminator, ValueId};
+use super::names::AddressName;
 use crate::ir::BinaryOp;
 
 /// Distinct constants looked up per function.
@@ -257,6 +259,72 @@ impl Constants {
         self.places = places;
     }
 
+    /// Print each address nothing names, in an image the loader moves, by its
+    /// distance from the image's header: `((uint64_t)&__ImageBase + 0x12f0)`.
+    /// Its number is another one where the image is loaded.
+    pub(crate) fn from_header(&mut self, function: &Function) {
+        let AddressModel::Relocated {
+            header: Some(header),
+        } = function.address_model
+        else {
+            return;
+        };
+        let users = users(function);
+        for id in users.keys().copied() {
+            let value = function.value(id);
+            let Op::Const(constant) = value.op else {
+                continue;
+            };
+            if !matches!(value.bits, 32 | 64 | 128)
+                || !super::address_constants::moves(function, id)
+                || self.shown.contains_key(&id)
+                || self.places.contains_key(&id)
+                || classify(function, &users, id).other
+            {
+                continue;
+            }
+            let named = |address: u64, bits: u16| {
+                let distance = address.wrapping_sub(header.address);
+                let (sign, distance) = if bits == 32 {
+                    ('+', distance & u64::from(u32::MAX))
+                } else if (distance as i64) < 0 {
+                    ('-', distance.wrapping_neg())
+                } else {
+                    ('+', distance)
+                };
+                if distance == 0 {
+                    format!("(uint{bits}_t)&{}", header.name)
+                } else {
+                    format!("((uint{bits}_t)&{} {sign} {distance:#x})", header.name)
+                }
+            };
+            let whole = constant.get();
+            let text = if value.bits == 128 {
+                let half = |lane: u8| {
+                    let half = (whole >> (64 * u32::from(lane))) as u64;
+                    if value.address >> lane & 1 == 1 {
+                        named(half, 64)
+                    } else {
+                        format!("{half:#x}")
+                    }
+                };
+                format!("__u128({}, {})", half(1), half(0))
+            } else {
+                named(whole as u64, value.bits)
+            };
+            self.stats.names += 1;
+            self.shown.insert(
+                id,
+                Shown {
+                    text,
+                    shape: Shape::Name,
+                    address: constant.get() as u64,
+                    comment: format!(" /* {:#x} */", constant.get() as u64),
+                },
+            );
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.shown.len()
     }
@@ -428,9 +496,14 @@ pub(crate) fn resolve_hooked(
         }
         let Some((start, name)) = source.data_symbol(address) else {
             if function_starts
-                && !uses.address
-                && !uses.offset
-                && let Some(shown) = function_name(callees, address, bits, uses.value, &reserved)
+                && (super::address_constants::moves(function, id) || !uses.address && !uses.offset)
+                && !(super::address_constants::stub_is_another(function, id)
+                    && matches!(
+                        callees.address_name(address),
+                        Some(AddressName::ImportThunk(_))
+                    ))
+                && let Some(shown) =
+                    function_name(callees, address, bits, uses.value || uses.offset, &reserved)
             {
                 out.stats.names += 1;
                 out.shown.insert(id, shown);
@@ -556,6 +629,16 @@ fn users(function: &Function) -> HashMap<ValueId, Vec<User>> {
 fn classify(function: &Function, users: &HashMap<ValueId, Vec<User>>, id: ValueId) -> Uses {
     let mut uses = Uses::default();
     let narrow = function.value(id).bits == 32;
+    // An address of an image the loader moves is no number for any reader: an
+    // operand it is not read through takes it as an integer, `(uint64_t)&x`.
+    let moves = super::address_constants::moves(function, id);
+    let integer = |uses: &mut Uses| {
+        if moves {
+            uses.value = true;
+        } else {
+            uses.other = true;
+        }
+    };
     // (value, widened to 64 bits, read straight from the constant)
     let mut stack = vec![(id, !narrow, true)];
     let mut visited = HashSet::new();
@@ -567,7 +650,7 @@ fn classify(function: &Function, users: &HashMap<ValueId, Vec<User>>, id: ValueI
         for &user in users.get(&current).map_or(&[][..], Vec::as_slice) {
             steps += 1;
             if steps > MAX_FLOW_STEPS {
-                uses.other = true;
+                integer(&mut uses);
                 return uses;
             }
             match user {
@@ -583,7 +666,7 @@ fn classify(function: &Function, users: &HashMap<ValueId, Vec<User>>, id: ValueI
                         Op::Ext { signed: false, .. } if !wide && value.bits == 64 => {
                             stack.push((reader, true, false));
                         }
-                        _ if !wide => uses.other = true,
+                        _ if !wide => integer(&mut uses),
                         Op::Call(site) => {
                             if matches!(site.target, Target::Indirect { value } if value == current)
                             {
@@ -629,12 +712,12 @@ fn classify(function: &Function, users: &HashMap<ValueId, Vec<User>>, id: ValueI
                         {
                             uses.value = true;
                         }
-                        _ => uses.other = true,
+                        _ => integer(&mut uses),
                     }
                 }
                 User::Terminator(block) => {
                     if !wide {
-                        uses.other = true;
+                        integer(&mut uses);
                         continue;
                     }
                     match &function.blocks[block as usize].term {
@@ -660,7 +743,7 @@ fn classify(function: &Function, users: &HashMap<ValueId, Vec<User>>, id: ValueI
                                 uses.value = true;
                             }
                         }
-                        _ => uses.other = true,
+                        _ => integer(&mut uses),
                     }
                 }
             }

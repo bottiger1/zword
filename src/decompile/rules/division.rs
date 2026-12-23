@@ -32,7 +32,9 @@ pub(super) enum Low {
 pub(super) fn low_part(cx: &mut Cx<'_>, v: ValueId, bits: u16) -> Low {
     let mut v = v;
     for _ in 0..8 {
-        if let Op::Const(constant) = cx.op(v) {
+        if let Op::Const(constant) = cx.op(v)
+            && (cx.known(v).is_none() || cx.constant(v).is_some())
+        {
             return Low::Constant(constant.get() & low_mask(bits));
         }
         let width = cx.bits(v);

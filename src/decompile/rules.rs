@@ -599,21 +599,25 @@ fn phi_trivial(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
 // Binary operators.
 
 /// The lanes of `a op b` on constants that are addresses.
-fn folds_address(cx: &mut Cx<'_>, op: BinaryOp, a: ValueId, b: ValueId) -> u8 {
+/// `None` where they may not be folded.
+fn folds_address(cx: &mut Cx<'_>, op: BinaryOp, a: ValueId, b: ValueId) -> Option<u8> {
     let bits = cx.bits(a);
-    let mut lanes = |id: ValueId| Lanes {
-        constant: cx.constant(id).unwrap_or_default(),
+    let (a, b) = (lanes_of(cx, a)?, lanes_of(cx, b)?);
+    cx.foldable(address_constants::combined(op, a, b, bits))
+}
+
+fn lanes_of(cx: &mut Cx<'_>, id: ValueId) -> Option<Lanes> {
+    Some(Lanes {
+        constant: cx.known(id)?,
         address: cx.address_lanes(id),
-    };
-    let (a, b) = (lanes(a), lanes(b));
-    address_constants::combined(op, a, b, bits)
+    })
 }
 
 fn fold_binary_constants(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     let (op, a, b) = cx.bin(v)?;
-    let (left, right) = (cx.constant(a)?, cx.constant(b)?);
+    let (left, right) = (cx.known(a)?, cx.known(b)?);
     let folded = const_binary(op, left, right, cx.bits(v))?;
-    let address = folds_address(cx, op, a, b);
+    let address = folds_address(cx, op, a, b)?;
     cx.folds_address(address);
     cx.consume(a);
     cx.consume(b);
@@ -623,7 +627,7 @@ fn fold_binary_constants(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
 /// A constant left operand of a commutative operator moves to the right.
 fn commute_constant(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     let (op, a, b) = cx.bin(v)?;
-    if !commutative(op) || cx.constant(a).is_none() || cx.constant(b).is_some() {
+    if !commutative(op) || cx.known(a).is_none() || cx.known(b).is_some() {
         return None;
     }
     Some(Action::Rewrite(Op::Bin(op, b, a)))
@@ -679,18 +683,22 @@ fn sub_constant(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
 
 /// `(x + c1) + c2` becomes `x + (c1 + c2)`.
 fn add_add_constant(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
-    let (a, outer) = binary_with_right_constant(cx, v, BinaryOp::Add)?;
-    let (x, inner) = binary_with_right_constant(cx, a, BinaryOp::Add)?;
+    let (BinaryOp::Add, a, outer_constant) = cx.bin(v)? else {
+        return None;
+    };
+    let outer = cx.known(outer_constant)?;
+    let (BinaryOp::Add, x, inner_constant) = cx.bin(a)? else {
+        return None;
+    };
+    let inner = cx.known(inner_constant)?;
     let bits = cx.bits(v);
     if cx.bits(a) != bits || cx.bits(x) != bits {
         return None;
     }
-    let (_, _, outer_constant) = cx.bin(v)?;
-    let (_, _, inner_constant) = cx.bin(a)?;
+    let address = folds_address(cx, BinaryOp::Add, inner_constant, outer_constant)?;
     cx.consume(a);
     cx.consume(inner_constant);
     cx.consume(outer_constant);
-    let address = folds_address(cx, BinaryOp::Add, inner_constant, outer_constant);
     let sum = cx.make_address(inner.wrapping_add(outer) & low_mask(bits), bits, address)?;
     Some(Action::Rewrite(Op::Bin(BinaryOp::Add, x, sum)))
 }
@@ -835,9 +843,10 @@ fn fold_ext(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     let Op::Ext { signed, v: a } = cx.op(v) else {
         return None;
     };
-    let value = cx.constant(a)?;
-    cx.consume(a);
+    let value = cx.known(a)?;
     let address = address_constants::extended(signed, cx.address_lanes(a), cx.bits(a));
+    let address = cx.foldable(address)?;
+    cx.consume(a);
     cx.folds_address(address);
     Some(Action::Rewrite(Op::constant(const_ext(
         signed,
@@ -881,9 +890,10 @@ fn fold_extract(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     let Op::Extract { lo, v: a } = cx.op(v) else {
         return None;
     };
-    let value = cx.constant(a)?;
-    cx.consume(a);
+    let value = cx.known(a)?;
     let address = address_constants::extracted(lo, cx.address_lanes(a), cx.bits(v));
+    let address = cx.foldable(address)?;
+    cx.consume(a);
     cx.folds_address(address);
     Some(Action::Rewrite(Op::constant(const_extract(
         value,
@@ -979,19 +989,21 @@ fn fold_insert(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     let Op::Insert { lo, into, v: field } = cx.op(v) else {
         return None;
     };
-    let (base, value) = (cx.constant(into)?, cx.constant(field)?);
+    let (base, value) = (cx.known(into)?, cx.known(field)?);
     let (bits, field_bits) = (cx.bits(v), cx.bits(field));
     if bits > 128 || u16::from(lo) + field_bits > bits {
         return None;
     }
-    cx.consume(into);
-    cx.consume(field);
     let address = address_constants::inserted(
         cx.address_lanes(into),
         lo,
         cx.address_lanes(field),
         field_bits,
+        bits,
     );
+    let address = cx.foldable(address)?;
+    cx.consume(into);
+    cx.consume(field);
     cx.folds_address(address);
     Some(Action::Rewrite(Op::constant(const_insert(
         base, lo, value, field_bits, bits,
@@ -1048,8 +1060,10 @@ fn fold_compare_constants(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     let Op::Cmp { pred, a, b } = cx.op(v) else {
         return None;
     };
-    let (left, right) = (cx.constant(a)?, cx.constant(b)?);
+    let (left, right) = (cx.known(a)?, cx.known(b)?);
     let bits = cx.bits(a);
+    let (x, y) = (lanes_of(cx, a)?, lanes_of(cx, b)?);
+    cx.foldable(address_constants::comparable(pred, x, y, bits).then_some(0))?;
     cx.consume(a);
     cx.consume(b);
     Some(Action::Rewrite(Op::constant(u128::from(const_compare(
@@ -1075,7 +1089,7 @@ fn compare_constant_left(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     let Op::Cmp { pred, a, b } = cx.op(v) else {
         return None;
     };
-    if cx.constant(a).is_none() || cx.constant(b).is_some() {
+    if cx.known(a).is_none() || cx.known(b).is_some() {
         return None;
     }
     Some(Action::Rewrite(Op::Cmp {
@@ -1107,16 +1121,26 @@ fn compare_difference_zero(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
 
 /// `x + c == k` is `x == k - c`.
 fn compare_sum_constant(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
-    let (pred, a, b, right) = equality_with_constant(cx, v)?;
-    let (x, added) = binary_with_right_constant(cx, a, BinaryOp::Add)?;
+    let Op::Cmp {
+        pred: pred @ (Pred::Eq | Pred::Ne),
+        a,
+        b,
+    } = cx.op(v)
+    else {
+        return None;
+    };
+    let right = cx.known(b)?;
+    let (BinaryOp::Add, x, step) = cx.bin(a)? else {
+        return None;
+    };
+    let added = cx.known(step)?;
     let bits = cx.bits(a);
     if cx.bits(x) != bits {
         return None;
     }
+    let address = folds_address(cx, BinaryOp::Subtract, b, step)?;
     cx.consume(a);
     cx.consume(b);
-    let (_, _, step) = cx.bin(a)?;
-    let address = folds_address(cx, BinaryOp::Subtract, b, step);
     let constant = cx.make_address(right.wrapping_sub(added) & low_mask(bits), bits, address)?;
     Some(Action::Rewrite(Op::Cmp {
         pred,

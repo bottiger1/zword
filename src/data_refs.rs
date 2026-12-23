@@ -103,9 +103,12 @@ pub struct Loader {
     pe: Vec<u64>,
     macho: Option<Arc<macho_fixups::FixupTable>>,
     /// A PE image without base relocations that the loader may still move
-    /// (`IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE`, and its relocations are not
-    /// stripped): it holds no address the loader would have to change.
+    /// (`IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE`, or a DLL, whose address may
+    /// be taken, and its relocations are not stripped): it holds no address
+    /// the loader would have to change.
     pub movable: bool,
+    /// The address a PE header says the image is linked at.
+    pub(crate) image_base: Option<u64>,
 }
 
 /// The value the loader leaves in one slot.
@@ -130,6 +133,7 @@ impl Loader {
             pe: Vec::new(),
             macho: None,
             movable: false,
+            image_base: None,
         }
     }
 
@@ -939,6 +943,7 @@ fn pe_loader(
         ),
         _ => return loader,
     };
+    loader.image_base = Some(image_base);
     // IMAGE_FILE_RELOCS_STRIPPED, or no base relocation directory.
     let (rva, size) = if count > 5 && directories + 48 <= header.len() {
         (
@@ -950,9 +955,10 @@ fn pe_loader(
     };
     if characteristics & 1 != 0 || rva == 0 || size == 0 {
         const DYNAMIC_BASE: u16 = 0x40;
+        const DLL: u16 = 0x2000;
         loader.model = "pe_fixed_address";
-        loader.movable =
-            characteristics & 1 == 0 && u16_at(&header, optional + 70) & DYNAMIC_BASE != 0;
+        loader.movable = characteristics & 1 == 0
+            && (u16_at(&header, optional + 70) & DYNAMIC_BASE != 0 || characteristics & DLL != 0);
         loader.filter = Filter::NotApplicable;
         return loader;
     }

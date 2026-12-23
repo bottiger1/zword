@@ -614,7 +614,7 @@ impl Printer<'_> {
             self.read_only_literal = true;
             self.cite(line, addr);
             self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
-            if let Some(address) = self.constant(addr) {
+            if let Some(address) = self.constant_address(addr) {
                 line.text.push_str(&format!(" /* {address:#x} */"));
             }
             return;
@@ -806,7 +806,7 @@ impl Printer<'_> {
                 if let Op::Load { addr, .. } = value.op {
                     self.read_only_literal = true;
                     self.cite(line, addr);
-                    if let Some(address) = self.constant(addr) {
+                    if let Some(address) = self.constant_address(addr) {
                         let _ = write!(line.text, " /* {address:#x} */");
                     }
                 }

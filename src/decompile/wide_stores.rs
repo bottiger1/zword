@@ -133,7 +133,7 @@ fn halves(
             for lane in 0..2 {
                 joined[lane] = match (a[lane], b[lane]) {
                     (Half::Const(0, _), other) | (other, Half::Const(0, _)) => other,
-                    (Half::Const(x, _), Half::Const(y, _)) => Half::Const(x | y, 0),
+                    (Half::Const(x, 0), Half::Const(y, 0)) => Half::Const(x | y, 0),
                     _ => return None,
                 };
             }
@@ -264,7 +264,12 @@ pub(crate) fn split(function: &mut Function, ir: &FunctionIr) -> usize {
                         |half| matches!(half, Half::Const(constant, _) if targets.contains(constant)),
                     )
                 };
-            if !slot && !joined && !named {
+            // Nor may the text have the number of an address the loader moves.
+            let moved = function.address_model.moves()
+                && pair
+                    .iter()
+                    .any(|half| matches!(half, Half::Const(_, address) if *address != 0));
+            if !slot && !joined && !named && !moved {
                 continue;
             }
             let store = function.values[id as usize].clone();
