@@ -370,6 +370,7 @@ pub fn apply_framed_with(
 ) -> Guesses {
     let mut guesses = prior.clone();
     if whole {
+        tidy_declarations(lines);
         if let Some(mut stack) = stack.cloned() {
             let typed;
             (stack.typed, typed) = super::stack_types::retype_locals(lines, &stack.typed);
@@ -1526,6 +1527,40 @@ pub(super) fn declaration(lines: &[String]) -> Option<usize> {
             && line.ends_with(") {")
             && line.contains('(')
     })
+}
+
+/// Puts each `extern` declaration on a line of its own where the types
+/// applied put several on one, and leaves out the lines among them that
+/// declare nothing any more.
+fn tidy_declarations(lines: &mut Vec<String>) {
+    let Some(at) = lines
+        .iter()
+        .position(|line| line.starts_with("    extern "))
+    else {
+        return;
+    };
+    let ours = |line: &String| line.is_empty() || line.starts_with("    extern ");
+    let from = at
+        - lines[..at]
+            .iter()
+            .rev()
+            .take_while(|line| line.is_empty())
+            .count();
+    let count = lines[from..].iter().take_while(|line| ours(line)).count();
+    let run = &lines[from..from + count];
+    if !run
+        .iter()
+        .any(|line| line.is_empty() || line.contains("; extern "))
+    {
+        return;
+    }
+    let tidy: Vec<String> = run
+        .iter()
+        .filter(|line| !line.is_empty())
+        .flat_map(|line| line.trim_start().trim_end_matches(';').split("; extern "))
+        .map(|text| format!("    extern {};", text.trim_start_matches("extern ")))
+        .collect();
+    lines.splice(from..from + count, tidy);
 }
 
 /// The byte ranges of `line` that are code: outside string and character

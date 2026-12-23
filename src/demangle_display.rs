@@ -88,9 +88,62 @@ fn msvc(name: &str) -> Option<String> {
     (text.len() <= MAX_OUTPUT_BYTES).then_some(text)
 }
 
+/// The qualified names, with their template arguments and without types or
+/// parameters, of the Microsoft-mangled `names`; None for a name that does
+/// not decode, or that is no variable's or function's own (`??_C@`,
+/// `??_R0`, a thunk, a virtual table: one class may have several).
+pub fn msvc_names(names: Vec<String>) -> Vec<Option<String>> {
+    use msvc_demangler::DemangleFlags;
+    let count = names.len();
+    let decode = |name: &String| {
+        let made = ["??_C", "??_R", "??_7", "??_8", "??_9", "??_B"];
+        if !name.starts_with('?')
+            || made.iter().any(|prefix| name.starts_with(prefix))
+            || name.len() > MAX_INPUT_BYTES
+        {
+            return None;
+        }
+        let flags = DemangleFlags::NAME_ONLY
+            | DemangleFlags::NO_CLASS_TYPE
+            | DemangleFlags::NO_MS_KEYWORDS
+            | DemangleFlags::MS_TYPENAMES
+            | DemangleFlags::SPACE_BEFORE_POINTER;
+        let parsed = msvc_demangler::parse(name).ok()?;
+        if msvc_demangler::serialize(&parsed, DemangleFlags::llvm()).starts_with("[thunk]") {
+            return None;
+        }
+        let text = msvc_demangler::serialize(&parsed, flags);
+        (!text.is_empty() && !text.contains('?') && text.len() <= MAX_OUTPUT_BYTES).then_some(text)
+    };
+    // One thread for all of them, with the stack [`msvc`] gives one.
+    std::thread::Builder::new()
+        .stack_size(MSVC_STACK_BYTES)
+        .spawn(move || names.iter().map(decode).collect::<Vec<_>>())
+        .ok()
+        .and_then(|thread| thread.join().ok())
+        .unwrap_or_else(|| vec![None; count])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_of_public_symbols_are_names_and_nothing_more() {
+        let names = [
+            ("?total@@YAHH@Z", Some("total")),
+            ("?origin@@3UPoint@@A", Some("origin")),
+            ("?current@store@@3ULine@@A", Some("store::current")),
+            ("??$scaled@$06@@YAHH@Z", Some("scaled<7>")),
+            ("??_C@_03ABCDEFGH@abc@", None),
+            ("??_7Dog@@6B@", None),
+            ("?", None),
+            ("total", None),
+        ];
+        let shown = msvc_names(names.iter().map(|(raw, _)| (*raw).to_owned()).collect());
+        let shown: Vec<Option<&str>> = shown.iter().map(Option::as_deref).collect();
+        assert_eq!(shown, names.map(|(_, name)| name));
+    }
 
     #[test]
     fn names_demangle_in_full_and_overloads_stay_apart() {

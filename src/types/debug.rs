@@ -21,8 +21,8 @@ use super::{
     c::{self, Resolver},
     dwarf, layout,
     model::{
-        Abi, DebugIdentity, DebugInfo, DebugLimits, DefKind, Encoding, Location, Signature, Ty,
-        TypeDef,
+        Abi, DebugIdentity, DebugInfo, DebugLimits, DefKind, Encoding, Global, Location, Signature,
+        Ty, TypeDef,
     },
     pdb,
     store::{self},
@@ -914,7 +914,33 @@ fn convert_entries(
         }
         import.push(store::SIGNATURE, key, value);
     }
-    for global in globals {
+    let public = if types_only {
+        &[][..]
+    } else {
+        &info.public_functions[..]
+    };
+    for function in public {
+        let key = address_key(function.address);
+        let kept = keep(store::PUBLIC, &key);
+        if kept != Keep::Write {
+            skip(&mut import, kept);
+            continue;
+        }
+        if import.truncated {
+            import.refuse(store::PUBLIC, &key);
+            continue;
+        }
+        let mut value = json!({
+            "source": store::DEBUG_INFO,
+            "name": function.name,
+            "linkage_name": function.linkage_name,
+            "names": function.names,
+            "debug_file": debug_file,
+        });
+        mark(&mut value);
+        import.push(store::PUBLIC, key, value);
+    }
+    for global in placed_globals(globals, abi, &resolver) {
         let key = address_key(global.address);
         let kept = keep(store::GLOBAL, &key);
         if kept != Keep::Write {
@@ -937,6 +963,9 @@ fn convert_entries(
         }
         if let Some(linkage) = &global.linkage_name {
             value["linkage_name"] = json!(linkage);
+        }
+        if global.publics > 1 {
+            value["names"] = json!(global.publics);
         }
         mark(&mut value);
         import.push(store::GLOBAL, key, value);
@@ -1002,6 +1031,75 @@ fn convert_entries(
         }
     }
     import
+}
+
+/// The globals to store, one for each address: of several records there the
+/// first whose type has a size. `publics` of it is how many different names
+/// the debug information gives the place (at least the names of its own
+/// records); where the records give it different types it has none, since
+/// which of them the code means is not known.
+fn placed_globals(globals: &[Global], abi: &Abi, resolver: &dyn Resolver) -> Vec<Global> {
+    let sized = |global: &Global| {
+        layout::size_align(&global.ty, abi, resolver).is_some_and(|(size, _)| size > 0)
+    };
+    let mut at: HashMap<u64, usize> = HashMap::new();
+    let mut groups: Vec<Vec<&Global>> = Vec::new();
+    for global in globals {
+        let group = *at.entry(global.address).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[group].push(global);
+    }
+    groups
+        .into_iter()
+        .map(|group| {
+            let chosen = (group.iter().find(|global| sized(global))).unwrap_or(&group[0]);
+            let mut placed = (*chosen).clone();
+            if group.len() == 1 {
+                return placed;
+            }
+            // `x` beside `ns::x` is one variable, by a record with its scope
+            // and one without.
+            let mut names: Vec<&str> = group.iter().map(|global| global.name.as_str()).collect();
+            names.sort_unstable();
+            names.dedup();
+            let part_of = |short: &str, long: &str| {
+                long.strip_suffix(short)
+                    .is_some_and(|scope| scope.ends_with("::"))
+            };
+            let own = names
+                .iter()
+                .filter(|name| !names.iter().any(|other| part_of(name, other)))
+                .count();
+            if let Some(whole) = names.iter().find(|other| part_of(&placed.name, other)) {
+                placed.name = (*whole).to_owned();
+            }
+            placed.publics = placed.publics.max(own);
+            for global in &group {
+                placed.linkage_name = placed.linkage_name.or_else(|| global.linkage_name.clone());
+                placed.publics = placed.publics.max(global.publics);
+            }
+            if group
+                .iter()
+                .any(|global| sized(global) && *unqualified(&global.ty) != *unqualified(&placed.ty))
+            {
+                placed.ty = Ty::Unknown {
+                    reason: "the debug information gives the place several types".to_owned(),
+                    size: None,
+                };
+            }
+            placed
+        })
+        .collect()
+}
+
+/// `ty` without the qualifiers around it.
+fn unqualified(ty: &Ty) -> &Ty {
+    match ty {
+        Ty::Qualified { ty, .. } => unqualified(ty),
+        ty => ty,
+    }
 }
 
 /// The last component of a shown debug-file path: what the stored record
@@ -1276,6 +1374,7 @@ pub fn load_debug_info_with_display(
         "types": info.types.len(),
         "functions": info.functions.len(),
         "globals": info.globals.len(),
+        "public_functions": info.public_functions.len(),
         "variables": info.functions.iter().map(|f| f.params.len() + f.locals.len()).sum::<usize>(),
         "units": info.units,
         "units_failed": info.units_failed,
@@ -1566,6 +1665,7 @@ mod section_budget_tests {
             linkage_name: None,
             address: at,
             ty: int.clone(),
+            publics: 0,
         };
         let typedef = |name: &str| {
             let mut def = TypeDef::new(DefKind::Typedef, name);
@@ -2065,6 +2165,60 @@ mod section_budget_tests {
 mod fold_tests {
     use super::*;
     use crate::types::model::{Abi, Function, Signature, Ty};
+
+    /// One address has one name and one type in the store, and says so where
+    /// the debug information gives it more.
+    #[test]
+    fn a_place_with_several_records_claims_no_more_than_they_agree_on() {
+        let base = |name: &str, size| Ty::Base {
+            name: name.into(),
+            encoding: crate::types::model::Encoding::Signed,
+            size,
+        };
+        let global = |name: &str, address, ty: Ty| crate::types::model::Global {
+            name: name.into(),
+            linkage_name: None,
+            address,
+            ty,
+            publics: 0,
+        };
+        let untyped = || Ty::Unknown {
+            reason: "public symbol".into(),
+            size: None,
+        };
+        let placed = placed_globals(
+            &[
+                // One variable: a record with its type, one with its scope.
+                global("total", 0x10, base("int", 4)),
+                global("ns::total", 0x10, untyped()),
+                // Two of one type merged by the linker.
+                global("a", 0x20, base("int", 4)),
+                global("b", 0x20, base("int", 4)),
+                // Two of different types.
+                global("c", 0x30, base("int", 4)),
+                global("d", 0x30, base("long long", 8)),
+                global("alone", 0x40, base("int", 4)),
+            ],
+            &Abi::WIN64,
+            &crate::types::c::NoTypes,
+        );
+        let shown: Vec<(u64, &str, usize, bool)> = placed
+            .iter()
+            .map(|global| {
+                let typed = !matches!(global.ty, Ty::Unknown { .. });
+                (global.address, global.name.as_str(), global.publics, typed)
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (0x10, "ns::total", 1, true),
+                (0x20, "a", 2, true),
+                (0x30, "c", 2, false),
+                (0x40, "alone", 0, true),
+            ]
+        );
+    }
 
     /// The only prototype at an address is known where a PDB has a type
     /// for every public symbol there; other debug files list no such names.
