@@ -167,6 +167,19 @@ fn a_computation_on_a_moved_address_is_no_number() {
         }
         let show = |function| text(&store.0, &format!("moved_addresses/{image}"), function);
         assert!(show("distance").contains("return 0x800;"));
+        // The function `triple` lies below 0x10000 in the ELF file and may lie
+        // anywhere in memory: `x & triple` has bits above the lowest 16.
+        for function in ["upper_bits", "cleared_word", "cleared_word_after_a_branch"] {
+            let text = show(function);
+            let anded = text.contains("& (uint64_t)triple")
+                || text.contains("& (uint64_t)sub_180001000")
+                || text.contains("(uint64_t)triple &");
+            assert!(anded, "{image} {function}:\n{text}");
+        }
+        if image == "moved.so" {
+            let text = show("header");
+            assert!(text.contains("return (uint64_t)&"), "{text}");
+        }
         // A constant distance from the symbol, which its page keeps.
         for (function, elf, pe) in [
             ("aligned_in_page", "&bytes + 0x30)", "&g_180003040;"),

@@ -51,3 +51,25 @@ API void hook(int (**slot)(int)) { *slot = triple; }
 // A device's register read before a call: it is no argument of it.
 API int taken(int a, int b) { return a * 7 ^ b; }
 API int read_then_call(int x) { (void)device; return taken(x, 5) + 1; }
+
+#ifndef _MSC_VER
+// The first byte of the image, address 0 of the file.
+extern "C" HERE const unsigned char __ehdr_start[];
+API const void *header(void) { return __ehdr_start; }
+#endif
+
+// The bits of an address below 0x10000 of the file are no zeros above it.
+API u64 upper_bits(u64 x) { return x & (u64)triple & ~0xffffull; }
+API u64 cleared_word(u64 x, u64 y) {
+  u64 value = x & (u64)triple;
+  *(unsigned short *)&value = (unsigned short)y;
+  return value;
+}
+// The same behind a branch: what a join's readers need of each bit.
+API u64 cleared_word_after_a_branch(u64 x, u64 y, u64 *to) {
+  if (x) to[3] = 1;
+  u64 value = y & (u64)triple;
+  *(unsigned short *)&value = 0;
+  to[2] = value;
+  return x + 1;
+}

@@ -427,13 +427,9 @@ fn walks_va_list(function: &Function, offsets: &[Option<i64>], start: i64) -> bo
 
 /// A positive constant that is a whole number of 8-byte slots.
 fn step(function: &Function, id: ValueId) -> Option<u128> {
-    match function.value(id).op {
-        Op::Const(constant) => {
-            let value = constant.get() as u64 as i64;
-            (value > 0 && value % 8 == 0).then_some(constant.get())
-        }
-        _ => None,
-    }
+    let constant = super::address_constants::number(function, id)?;
+    let value = constant as u64 as i64;
+    (value > 0 && value % 8 == 0).then_some(constant)
 }
 
 /// An access of the frame: its offset from the entry stack pointer, its

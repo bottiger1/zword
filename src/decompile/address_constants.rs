@@ -25,7 +25,7 @@
 
 use std::collections::HashSet;
 
-use iced_x86::{Code, Decoder, DecoderOptions, OpKind};
+use iced_x86::{Code, Decoder, DecoderOptions, Mnemonic, OpKind};
 
 use super::calls::CalleeSource;
 use super::hir::{Function, Op, Pred, ValueId};
@@ -203,6 +203,16 @@ pub(crate) fn moves(function: &Function, id: ValueId) -> bool {
     function.address_model.moves() && function.value(id).address != 0
 }
 
+/// The number a constant is, for whatever follows from its bits or its size.
+/// An address of an image the loader moves is none: loaded elsewhere it has
+/// other bits, and `x & address & ~0xffff` is zero in no such image.
+pub(crate) fn number(function: &Function, id: ValueId) -> Option<u128> {
+    match function.values.get(id as usize)?.op {
+        Op::Const(constant) if !moves(function, id) => Some(constant.get()),
+        _ => None,
+    }
+}
+
 /// Whether a constant prints as the address it equals only where its use
 /// shows that it is one.
 pub(crate) fn needs_use(function: &Function, id: ValueId) -> bool {
@@ -226,7 +236,7 @@ pub(crate) fn mark(function: &mut Function, ir: &FunctionIr, callees: &dyn Calle
             continue;
         };
         let (constant, bits) = (constant.get(), value.bits);
-        if bits < 32 || constant == 0 {
+        if bits < 32 {
             continue;
         }
         let &[member] = function.origins.members(value.origin) else {
@@ -304,7 +314,9 @@ fn evidence(
     };
     let mut decoder = Decoder::with_ip(64, &buffer[..size], ip, DecoderOptions::NONE);
     let instruction = decoder.decode();
-    if instruction.is_invalid() {
+    // Zero is the address of an ELF header only where the instruction does
+    // nothing but compute it: any other holds zeros of its own.
+    if instruction.is_invalid() || constant == 0 && instruction.mnemonic() != Mnemonic::Lea {
         return Evidence::None;
     }
     let mask = super::rules::low_mask(bits);

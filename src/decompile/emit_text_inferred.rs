@@ -937,9 +937,9 @@ impl Printer<'_> {
         if value.bits != 64 {
             return None;
         }
-        let constant = |id: ValueId| match self.function.value(id).op {
-            Op::Const(constant) => Some(constant.get() as u64 as i64),
-            _ => None,
+        let constant = |id: ValueId| {
+            let constant = crate::decompile::address_constants::number(self.function, id)?;
+            Some(constant as u64 as i64)
         };
         let (base, bytes) = match (constant(a), constant(b)) {
             (_, Some(bytes)) if op == BinaryOp::Add => (a, bytes),

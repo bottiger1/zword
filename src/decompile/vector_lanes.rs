@@ -128,7 +128,7 @@ impl Lanes<'_> {
     /// The bits of a constant or of a load of read-only data.
     fn constant(&self, id: ValueId) -> Option<u128> {
         match self.value(id).op {
-            Op::Const(constant) => Some(constant.get()),
+            Op::Const(_) => super::address_constants::number(self.function, id),
             Op::Load { .. } => self.function.read_only.get(&id).copied(),
             // A scalar load clears the lanes above.
             Op::Ext { signed: false, v } if matches!(self.value(v).op, Op::Load { .. }) => {

@@ -647,9 +647,9 @@ fn memcmp_compares(
                 .zip(args.iter())
                 .find_map(|(&var, &arg)| (function.var_name(var) == name).then_some(arg))
         };
-        let count = read_of("rcx").and_then(|count| match function.value(count).op {
-            Op::Const(constant) => Some(constant.get() & u128::from(u64::MAX)),
-            _ => None,
+        let count = read_of("rcx").and_then(|count| {
+            let count = super::address_constants::number(function, count)?;
+            Some(count & u128::from(u64::MAX))
         });
         if !count.is_some_and(|count| count > 0)
             || !read_of("df").is_some_and(|df| direction_clear(function, df))

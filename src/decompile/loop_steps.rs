@@ -112,7 +112,8 @@ pub(crate) fn narrow_joins(function: &mut Function) -> bool {
     let zero_extended = |id: ValueId| {
         let value = function.value(id);
         match value.op {
-            Op::Const(constant) => constant.get() <= u128::from(u32::MAX),
+            Op::Const(_) => super::address_constants::number(function, id)
+                .is_some_and(|constant| constant <= u128::from(u32::MAX)),
             Op::Ext { signed: false, v } => function.value(v).bits == 32,
             _ => false,
         }

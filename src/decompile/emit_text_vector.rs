@@ -1678,10 +1678,7 @@ fn gathered(function: &Function, tree: &Tree, id: ValueId, depth: u8) -> Option<
     if value.bits != 128 || value.class != Class::Int {
         return None;
     }
-    let constant = |id: ValueId| match function.value(id).op {
-        Op::Const(constant) => Some(constant.get()),
-        _ => None,
-    };
+    let constant = |id: ValueId| crate::decompile::address_constants::number(function, id);
     match value.op {
         Op::Const(constant) if constant == 0 => Some([Lane::Zero; 4]),
         Op::Bin(BinaryOp::Or, a, b) => {
