@@ -249,6 +249,11 @@ pub enum Ty {
     },
 }
 
+/// Why the return type of a function is unknown whose debug information was
+/// written without types: it says nothing of a result, not even that there is
+/// one.
+pub const WITHOUT_TYPES: &str = "debug information without types";
+
 /// A function prototype.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Signature {

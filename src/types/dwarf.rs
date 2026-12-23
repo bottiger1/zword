@@ -17,7 +17,7 @@
 use crate::types::model::{
     DebugInfo, DebugLimits, DefKind, Encoding, Field, Function, Global, Location,
     MAX_MEMBER_ADDRESSES, MAX_MEMBERS, MAX_TYPE_DEPTH, Signature, Ty, TypeDef, Variable,
-    cut_debug_name, debug_name,
+    WITHOUT_TYPES, cut_debug_name, debug_name,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -216,6 +216,7 @@ mod at {
     pub const BIT_SIZE: u16 = 0x0d;
     pub const LOW_PC: u16 = 0x11;
     pub const HIGH_PC: u16 = 0x12;
+    pub const PRODUCER: u16 = 0x25;
     pub const CONST_VALUE: u16 = 0x1c;
     pub const LOWER_BOUND: u16 = 0x22;
     pub const UPPER_BOUND: u16 = 0x2f;
@@ -1525,6 +1526,8 @@ struct Ctx<'a, 'l> {
     seen_globals: HashMap<(u64, String), ()>,
     /// The basename of the current compile unit's `DW_AT_name`.
     unit_file: Option<String>,
+    /// The current compile unit was written without types ([`untyped`]).
+    unit_untyped: bool,
     /// Entries at address 0 per symbol at 0 (its index in
     /// [`Sections::at_zero`]), also the copies `seen_funcs` and
     /// `seen_globals` leave out.
@@ -1640,6 +1643,7 @@ pub fn read(
         seen_funcs: HashMap::new(),
         seen_globals: HashMap::new(),
         unit_file: None,
+        unit_untyped: false,
         zero_claims: HashMap::new(),
         zero_pick: HashMap::new(),
         items_full: false,
@@ -1940,6 +1944,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
         self.saved_prefixes.clear();
         self.out.units += 1;
         self.unit_file = None;
+        self.unit_untyped = false;
         if let Err(e) = self.walk(&u) {
             self.out.units_failed += 1;
             self.unit_problem(u.sect, u.off, &format!("{e}; the DIEs before it were kept"));
@@ -2115,6 +2120,10 @@ impl<'a, 'l> Ctx<'a, 'l> {
                         .rd
                         .name(u, attrs, at::NAME)
                         .map(|name| basename(&name).to_owned());
+                    self.unit_untyped = self
+                        .rd
+                        .name(u, attrs, at::PRODUCER)
+                        .is_some_and(|producer| untyped(&producer));
                 }
             }
             tag::NAMESPACE => {
@@ -3035,6 +3044,10 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 .unwrap_or_else(|| format!("__anon_func_{:x}", f.low));
             let ret_ref = f.ret.or(ci.ty);
             let ret = match ret_ref {
+                None if self.unit_untyped => Some(Ty::Unknown {
+                    reason: WITHOUT_TYPES.into(),
+                    size: None,
+                }),
                 None => None,
                 Some(_) => Some(self.ty_opt(ret_ref, 0)),
             };
@@ -3676,6 +3689,20 @@ fn subrange_count(a: &[Attr]) -> Option<u64> {
     } else {
         u64::try_from(n).ok()
     }
+}
+
+/// Whether `producer`, which GCC ends with its options, says that the debug
+/// information has the least level (`-g1`): functions and lines, no types.
+/// There a function without a return type is not one that returns nothing.
+fn untyped(producer: &str) -> bool {
+    producer
+        .split_ascii_whitespace()
+        .filter_map(|option| {
+            let level = option.strip_prefix("-g")?;
+            Some(level.strip_prefix("gdb").unwrap_or(level))
+        })
+        .rfind(|level| level.bytes().all(|byte| byte.is_ascii_digit()))
+        == Some("1")
 }
 
 /// Place a bitfield given its absolute bit offset (LSB-relative within
@@ -4547,6 +4574,25 @@ mod tests {
         );
         let count = g("geo::Shape::count");
         assert_eq!(count.linkage_name.as_deref(), Some("_ZN3geo5Shape5countE"));
+    }
+
+    /// The last level of the options counts, as it does for GCC.
+    #[test]
+    fn the_least_level_of_debug_information_has_no_types() {
+        let gcc = "GNU C17 13.3.0 -mtune=generic -march=x86-64";
+        for (options, expected) in [
+            ("-g1 -O2 -fPIC", true),
+            ("-g -g1 -O2", true),
+            ("-ggdb1", true),
+            ("-g1 -gdwarf-4", true),
+            ("-g -O2", false),
+            ("-g1 -g", false),
+            ("-g1 -ggdb3", false),
+            ("-O2 -g10", false),
+            ("", false),
+        ] {
+            assert_eq!(untyped(&format!("{gcc} {options}")), expected, "{options}");
+        }
     }
 
     #[test]
