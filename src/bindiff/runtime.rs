@@ -937,13 +937,14 @@ pub(crate) fn definitions<'a>(index: &'a FunctionIndex, bodies: &[u64]) -> HashM
 }
 
 /// Which functions of an image are the C++ runtime's or the standard
-/// library's, for a list that counts them instead of naming each: those whose
-/// name says nothing of a program's (see [`names`]) or is reserved to the
+/// library's, for a list that counts them instead of naming each: those only
+/// the library can define by their name (see
+/// [`names::only_the_library_defines`]) or whose name is reserved to the
 /// runtime, and those proven to be the runtime's by where they lie. An
-/// instance of the library's template over built-in types is the library's
-/// code too, whichever unit has it. What a program may replace or define
-/// itself (`operator new`, `__cxa_pure_virtual`) is the runtime's only by that
-/// proof. Itanium names alone are read.
+/// instance of a class template of the library over its own types is the
+/// library's code too, whichever unit has it. What a program may replace or
+/// define itself (`operator new`, `__cxa_pure_virtual`) is the runtime's only
+/// by that proof. Itanium names alone are read.
 pub(crate) struct Own {
     placed: HashSet<u64>,
 }
@@ -963,7 +964,7 @@ impl Own {
         const RESERVED: &[&str] = &["__cxa_", "__gxx_", "_Unwind_"];
         let whole = whole_name(name);
         self.placed.contains(&address)
-            || names::is_the_librarys(whole) && !needs_body(whole)
+            || names::only_the_library_defines(whole) && !needs_body(whole)
             || RESERVED.iter().any(|space| whole.starts_with(space))
                 && whole != "__cxa_pure_virtual"
     }

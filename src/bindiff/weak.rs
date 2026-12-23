@@ -5,7 +5,11 @@
 //! renamed, or two functions, one gone and one new, that look alike or are
 //! called from the same place. Nothing in the files tells which, so the pair
 //! stays and the lists of added and removed functions name its two sides
-//! too, marked with what they are paired with (`weak_match`).
+//! too, marked with what they are paired with (`weak_match`). So it is with
+//! a function one build exports and the other, which exports others, has no
+//! name for.
+
+use std::collections::HashSet;
 
 use crate::function_index::FunctionIndex;
 
@@ -23,6 +27,36 @@ pub(super) fn is_weak(pair: &Pair, old: &FunctionIndex, new: &FunctionIndex) -> 
         (Some(left), Some(right)) => !same_function(left, right),
         _ => false,
     }
+}
+
+/// Whether one build exports the function of `pair` under a name that the
+/// other build has nowhere, and that one has no name for its own: a function
+/// that is new there, or one that was not exported. `exported` are the
+/// addresses each build exports.
+pub(super) fn is_export_of_one(
+    pair: &Pair,
+    sides: [&FunctionIndex; 2],
+    exported: [&HashSet<u64>; 2],
+    names: [&HashSet<&str>; 2],
+) -> bool {
+    let ordinals = [pair.old as usize, pair.new as usize];
+    let own = [0, 1].map(|side| observed_name(sides[side], ordinals[side]));
+    let (side, name) = match own {
+        [Some(name), None] => (0, name),
+        [None, Some(name)] => (1, name),
+        _ => return false,
+    };
+    let address = sides[side].function(ordinals[side]).address;
+    // A build that exports nothing says nothing of what it lacks.
+    exported[side].contains(&address)
+        && !exported[1 - side].is_empty()
+        && !names[1 - side].contains(name)
+}
+
+/// Whether a build has a name for one function of `pair` alone.
+pub(super) fn is_named_once(pair: &Pair, old: &FunctionIndex, new: &FunctionIndex) -> bool {
+    observed_name(old, pair.old as usize).is_some()
+        != observed_name(new, pair.new as usize).is_some()
 }
 
 /// Whether two symbols may be of one function: the same name but for what a

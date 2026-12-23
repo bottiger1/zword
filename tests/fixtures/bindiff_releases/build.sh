@@ -9,3 +9,21 @@ $CC -O1 -DLEVEL=0 $link there.c -o there_A.so
 $CC -O2 -DLEVEL=1 $link there.c -o there_B.so
 $CC -O2 -DLEVEL=2 -fno-omit-frame-pointer $link there.c -o there_C.so
 strip -s there_C.so -o there_C_stripped.so
+
+CXX="${CXX:-g++}"
+for level in 0 1 2; do
+    $CXX -O2 -shared -fPIC -Wl,--build-id=none -s -DLEVEL=$level kinds.cpp -o kinds_$level.so
+    $CC -O2 -DLEVEL=$level $link -s proven.c -o proven_$level.so
+done
+for level in 1 2; do
+    $CXX -O2 -shared -fPIC -Wl,--build-id=none -DLEVEL=$level library.cpp -o library_$level.so
+    $CC -O2 -DLEVEL=$level $link -s exports.c -o exports_$level.so
+done
+# With MSVC's cl on the path: its handlers are functions of their own.
+if command -v cl > /dev/null; then
+    for level in 0 1 2; do
+        cl /nologo /O2 /EHsc /MD /LD /w /DLEVEL=$level /Tp kinds.cpp \
+            /Fo:kinds.obj /Fe:kinds_$level.dll /link /Brepro
+        rm -f kinds.obj kinds_$level.lib kinds_$level.exp
+    done
+fi
