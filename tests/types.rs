@@ -2978,12 +2978,8 @@ fn a_table_read_before_the_object_changes_names_nothing() {
     for (image, text) in [("msvc", &msvc), ("gcc", &gcc)] {
         names_hold(image, text, &[("old_table", "[2])(", &["visit"])]);
     }
-    // The object is still the same one.
-    names_hold(
-        "msvc",
-        &msvc,
-        &[("same_table", "node->__vftable->visit(node, ", &[])],
-    );
+    // The object is the same one, but the call before may have written it.
+    names_hold("msvc", &msvc, &[("same_table", "[2])(node, ", &["visit"])]);
 }
 
 /// `typed_names`: `p->id` is a base's member only where nothing nearer has
@@ -3054,6 +3050,29 @@ fn an_index_outside_an_array_does_not_name_it() {
                 ("spot_y", "return ", &["rows", "last", "spots"]),
                 ("last_c", "return ", &["rows", "spots", "last"]),
                 ("spot_w", "k->spots[", &[]),
+            ],
+        );
+    }
+}
+
+/// `typed_hooks`: a call or a store through another pointer may write the
+/// table of the object after it was read, as hooks do. The function called
+/// is one of the table that was read.
+#[test]
+fn a_table_that_may_be_written_since_names_nothing() {
+    let scratch = fixtures::Scratch::new("types-hooks-tables");
+    let [msvc, gcc] = both_images(&scratch.0, "hooks");
+    for (image, text) in [("msvc", &msvc), ("gcc", &gcc)] {
+        names_hold(
+            image,
+            text,
+            &[
+                ("after_call", "[1])(", &["__vftable", "scale"]),
+                ("after_store", "[1])(", &["__vftable", "scale"]),
+                ("after_one_way", "[1])(", &["__vftable", "scale"]),
+                ("in_loop", "[1])(", &["__vftable", "scale"]),
+                ("as_argument", "(shape, v2)", &["__vftable", "scale"]),
+                ("plain_call", "shape->__vftable->scale(", &[]),
             ],
         );
     }

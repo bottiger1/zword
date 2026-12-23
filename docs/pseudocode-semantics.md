@@ -389,7 +389,7 @@ With debug information loaded, `(**(uint64_t*)(*(uint64_t*)v5 + 0x10))(v5)` read
 
 - The variable has a class of the loaded types, or a pointer to one, and the class begins with a table: its own, or its first base's.
 - The function is the one the class gives for the entry, or the first of its bases (from the class down along its first bases) that gives one. More than one function for the entry gives no name, and neither do different names in the class and its bases. The destructors that the compiler adds to a PDB have a place in the table of a base that need not be the first, and are left out.
-- A table read into a variable first, `(*v2[9])(v1, v3)`, names the function only where the first argument is the object the table was read from and neither has been given another value since.
+- A table read into a variable first, `(*v2[9])(v1, v3)`, names the function only where the first argument is the object the table was read from and neither has been given another value since, and where nothing between can have written the object, on any way there or in a loop around: no call, also not one that computes an argument, and no store but into the object behind its table, or into the function's own frame where that is not handed out. Hooks replace the table of an object, and the call goes through the one read before.
 - The function's prototype types the arguments and the result, as a direct call's does.
 - A destructor has no name here: the compiler passes it an argument, or gives it a second entry, that its prototype does not have.
 

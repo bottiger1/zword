@@ -8,9 +8,9 @@ fn read(body: &str) -> (Ranges, String, usize) {
         .lines()
         .map(|text| crate::types::flow::tests::stored(text, None))
         .collect();
-    let line = text.lines().find(|line| line.contains("use(")).unwrap();
+    let line = text.lines().find(|line| line.contains("use")).unwrap();
     let params = ["a", "b", "n"].map(str::to_owned);
-    let at = line.find("use(").unwrap() + 4;
+    let at = line.find("use").unwrap() + 4;
     (Ranges::read(&lines, &params), line.to_owned(), at)
 }
 
@@ -104,11 +104,25 @@ fn a_loop_counts_from_and_to() {
 #[test]
 fn a_variable_holds_what_it_was_computed_from() {
     let holds = |body: &str| {
-        let (ranges, line, _) = read(body);
-        ranges.holds((&line, None), "v1", "a")
+        let (ranges, line, _) = read(&body.replace("use(", "(*use)("));
+        ranges.holds((&line, None), line.find("(*use").unwrap(), "v1", "a")
     };
     assert!(holds("uint64_t *v1 = *(uint64_t **)a;\nuse(v1);"));
-    assert!(holds("v1 = *(uint64_t **)a;\nb = 3;\ng(b);\nuse(v1);"));
+    for body in [
+        "v1 = *(uint64_t **)a;\nb = 3;\nuse(v1);",
+        "v1 = *(uint64_t **)a;\nif (b != 0) {\nb = 3;\n}\nuse(v1);",
+        "v1 = *(uint64_t **)a;\nv2 = *(uint64_t*)(b + 8) + (uint32_t)(b + 1);\nuse(v1);",
+        // Not where the table lies.
+        "v1 = *(uint64_t **)a;\n*(uint64_t *)(a + 8) = b;\nuse(v1);",
+        "v1 = *(uint64_t **)a;\na->field_10 = b;\nuse(v1);",
+        "v1 = *(uint64_t **)a;\n*(uint64_t *)(rsp - 8) = b;\nuse(v1);",
+        // Made after the call.
+        "v1 = *(uint64_t **)a;\nb = g(use(v1));",
+        "v1 = *(uint64_t **)a;\nif (use(v1) != 0 && g(b)) return 1;",
+        "v1 = *(uint64_t **)a;\n*(uint64_t*)(rsp + 8) = rbx;\nb = rsp + 8;\nuse(v1);",
+    ] {
+        assert!(holds(body), "{body}");
+    }
     for body in [
         "v1 = *(uint64_t **)a;\na = b;\nuse(v1);",
         "v1 = *(uint64_t **)a;\na = a + 8;\nv1 = v1 + 1;\nuse(v1);",
@@ -118,7 +132,49 @@ fn a_variable_holds_what_it_was_computed_from() {
         "v1 = *(uint64_t **)a;\nL:\nuse(v1);",
         "v1 = *(uint64_t **)a;\n*(uint64_t *)a = b;\nuse(v1);",
         "v1 = *(uint64_t **)a;\ng(&a);\nuse(v1);",
+        // What may write the table.
+        "v1 = *(uint64_t **)a;\ng(b);\nuse(v1);",
+        "v1 = *(uint64_t **)a;\n(*(uint64_t*)b)(b);\nuse(v1);",
+        "v1 = *(uint64_t **)a;\n*(uint64_t *)b = 3;\nuse(v1);",
+        "v1 = *(uint64_t **)a;\n*(uint64_t *)(b + 8) = 3;\nuse(v1);",
+        "v1 = *(uint64_t **)a;\nb->field_8 += 3;\nuse(v1);",
+        "v1 = *(uint64_t **)a;\nb->field_8++;\nuse(v1);",
+        "v1 = *(uint64_t **)a;\ng_1000 = 3;\nuse(v1);",
+        "v1 = *(uint64_t **)a;\nif (b != 0) {\ng(b);\n}\nuse(v1);",
+        "v1 = *(uint64_t **)a;\nif (g(b) == 0) return 1;\nuse(v1);",
+        "v1 = *(uint64_t **)a;\nwhile (b != 0) {\nuse(v1);\ng(b);\n}",
+        "v1 = *(uint64_t **)a;\nwhile (b != 0) {\nb = use(v1);\n}",
+        "v1 = *(uint64_t **)a;\nb = g(b) + use(v1);",
+        "v1 = *(uint64_t **)a;\nb = use(v1, g(b));",
+        "v1 = *(uint64_t **)a;\nb = use(v1, b != 0 && g(b));",
+        "v1 = *(uint64_t **)a;\nif (g(b) != 0 && use(v1)) return 1;",
     ] {
         assert!(!holds(body), "{body}");
+    }
+}
+
+/// Where a loop is known to end, all the values are.
+#[test]
+fn a_loop_with_one_end_proves_its_values() {
+    let both = (Some(8), Some(15));
+    for text in [
+        "uint64_t v1 = 8;\ndo {\nuse(v1);\nv1 = v1 + 1;\n} while (v1 != 16);",
+        "uint64_t v1 = 8;\ndo {\nuse(v1);\nv1 = v1 + 1;\n} while (v1 < 16);",
+        "uint64_t v1 = 8;\nwhile (v1 < 16) {\nuse(v1);\nv1 = v1 + 1;\n}",
+        "uint64_t v1 = 8;\nwhile (true) {\nuse(v1);\nif (v1 == 15) break;\nv1 = v1 + 1;\n}",
+    ] {
+        assert_eq!(within(text, "v1"), both, "{text}");
+    }
+    for text in [
+        // The step does not meet the end.
+        "uint64_t v1 = 8;\ndo {\nuse(v1);\nv1 = v1 + 3;\n} while (v1 != 16);",
+        // Another loop goes on.
+        "uint64_t v1 = 8;\ndo {\nv1 = v1 + 1;\n} while (v1 != 16);\nwhile (b != v1) {\nuse(v1);\nv1 = v1 + 1;\n}",
+        // Counted twice, in a loop within, and behind the use.
+        "uint64_t v1 = 8;\ndo {\nuse(v1);\nv1 = v1 + 1;\nif (b != 0) v1 = v1 + 1;\n} while (v1 != 16);",
+        "uint64_t v1 = 8;\ndo {\nuse(v1);\ndo {\nv1 = v1 + 1;\n} while (b != v1);\n} while (v1 != 16);",
+        "uint64_t v1 = 8;\ndo {\nv1 = v1 + 1;\nuse(v1);\n} while (v1 != 16);",
+    ] {
+        assert_eq!(within(text, "v1").1, None, "{text}");
     }
 }

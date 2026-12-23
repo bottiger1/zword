@@ -18,6 +18,11 @@ use crate::decompile::SourceLine;
 /// The most lines and block depth read.
 const MAX_LINES: usize = 100_000;
 const MAX_DEPTH: usize = 256;
+/// The most variables a loop may count.
+const MAX_COUNTED: usize = 64;
+
+/// How a line that opens a block starts, but for a function's header.
+const HEADS: [&str; 7] = ["if (", "}", "while (", "for (", "switch (", "do ", "else"];
 
 /// What is known of a value.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -71,6 +76,20 @@ struct Known {
 struct Link {
     name: String,
     from: Vec<String>,
+    /// Where it was read from, where that is all it is: the variable that
+    /// points there and the bytes behind.
+    read: Option<(String, i64)>,
+}
+
+/// What a line may write in memory.
+#[derive(Debug, Clone, PartialEq)]
+enum Effect {
+    /// Anything: a call, or a store that may be anywhere.
+    Any,
+    /// The function's own frame, whose address it hands out.
+    Frame,
+    /// From so many bytes behind a variable on.
+    Behind(String, i64),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -111,6 +130,8 @@ pub(crate) struct Ranges {
     counted: HashMap<String, Bounds>,
     /// The variables declared as signed integers.
     signed: HashSet<String>,
+    /// The parameters nothing is assigned to.
+    kept: HashSet<String>,
 }
 
 fn key(line: &SourceLine) -> (String, Option<u64>) {
@@ -158,6 +179,154 @@ fn constant(code: &str, from: usize, to: usize) -> Option<i64> {
     // More may be a negative number of 32 bits.
     let value = operand::number(text)?;
     (value < 0x8000_0000).then_some(value as i64)
+}
+
+/// The calls in `code`: where the parentheses of the arguments open and
+/// close. What is not known to be a cast counts.
+fn calls(code: &str) -> Vec<(usize, usize)> {
+    let bytes = code.as_bytes();
+    let mut opened: Vec<(usize, bool)> = Vec::new();
+    let mut out = Vec::new();
+    // The group that closed last, and whether it was a cast.
+    let mut closed: Option<(usize, bool)> = None;
+    for (at, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'(' => {
+                let before = code[..at].trim_end();
+                let word = before
+                    .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap_or("");
+                let call = if before.ends_with(')') {
+                    before.len() == at
+                        && !matches!(closed, Some((end, true)) if end + 1 == before.len())
+                } else {
+                    before.ends_with([']', '>'])
+                        || !word.is_empty()
+                            && !matches!(
+                                word,
+                                "if" | "while" | "for" | "switch" | "return" | "sizeof"
+                            )
+                };
+                opened.push((at, call));
+            }
+            b')' => {
+                if let Some((open, call)) = opened.pop() {
+                    if call {
+                        out.push((open, at));
+                    }
+                    closed = Some((at, !call && cast(&code[open + 1..at])));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether what stands in parentheses is a type.
+fn cast(inside: &str) -> bool {
+    let words = inside
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b' ' | b'*' | b':'));
+    words
+        && inside.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && (inside.ends_with('*')
+            || operand::integer(inside).is_some()
+            || inside.starts_with("struct ")
+            || matches!(
+                inside,
+                "float" | "double" | "bool" | "uint128_t" | "int128_t"
+            ))
+}
+
+/// The variable `text` is a place behind, and how many bytes: `*(T*)v`,
+/// `*(T*)(v + 8)`, `*(T*)((uint64_t)v + 8)`, `v->field_8`.
+fn behind(text: &str) -> Option<(&str, i64)> {
+    if let Some((name, field)) = text.split_once("->field_") {
+        let at = i64::from_str_radix(field, 16).ok()?;
+        return identifier(name).then_some((name, at));
+    }
+    let rest = text.strip_prefix('*')?;
+    let Some(rest) = rest.strip_prefix('(') else {
+        return identifier(rest).then_some((rest, 0));
+    };
+    let (spelled, place) = rest.split_once(')')?;
+    if !spelled.ends_with('*') || !cast(spelled) {
+        return None;
+    }
+    if identifier(place) {
+        return Some((place, 0));
+    }
+    let sum = place.strip_prefix('(')?.strip_suffix(')')?;
+    let sum = sum.strip_prefix("(uint64_t)").unwrap_or(sum);
+    let (name, by) = sum.split_once(' ')?;
+    let by = by.strip_prefix("+ ").or(by.strip_prefix("- "))?;
+    let value = constant(by, 0, by.len())?;
+    let value = if sum.contains(" - ") { -value } else { value };
+    identifier(name).then_some((name, value))
+}
+
+/// The places `code` gives a value to by `=`, `+=`, `++` and the like, and
+/// None where one is not read.
+fn stores(code: &str) -> Option<Vec<&str>> {
+    let mut code = code.trim();
+    for word in ["} else if", "if", "while", "} while", "switch"] {
+        if code.starts_with(word) && code[word.len()..].starts_with(" (") {
+            let (from, to) = condition(code, word)?;
+            if !stores(&code[from..to])?.is_empty() {
+                return None;
+            }
+            code = code[to + 1..].trim();
+        }
+    }
+    let code = code.strip_prefix("return ").unwrap_or(code);
+    if let Some((from, to)) = for_header(code) {
+        let mut out = Vec::new();
+        for part in code[from..to].split(';') {
+            out.extend(stores(part)?);
+        }
+        return Some(out);
+    }
+    let code = code.trim_end_matches([';', '{']).trim_end();
+    let mut out = Vec::new();
+    let mut from = 0;
+    for (at, _) in code.match_indices('=') {
+        if at < from || code[at + 1..].starts_with('=') {
+            continue;
+        }
+        let before = &code[from..at];
+        let place = match before.as_bytes().last() {
+            Some(b' ') => before,
+            Some(b'=' | b'!') => continue,
+            Some(b'<') if !before.ends_with("<<") => continue,
+            Some(b'>') if !before.ends_with(">>") => continue,
+            Some(_) => before.trim_end_matches(|c: char| "+-*/%&|^<>".contains(c)),
+            None => return None,
+        };
+        out.push(place.trim());
+        from = at + 1;
+    }
+    let rest = &code[from..];
+    for step in ["++", "--"] {
+        if let Some(at) = rest.find(step) {
+            // Alone, and once.
+            let place = rest.strip_suffix(step).or(rest.strip_prefix(step))?;
+            if at != 0 && at + 2 != rest.len() || !out.is_empty() {
+                return None;
+            }
+            out.push(place.trim());
+        }
+    }
+    Some(out)
+}
+
+/// Whether `place` is a variable, given or declared: `v1`, `uint64_t *v1`.
+fn variable(place: &str) -> Option<&str> {
+    let mut words = place.split([' ', '*']).filter(|word| !word.is_empty());
+    let named = place.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+    let last = place.rsplit([' ', '*']).next()?;
+    (named && words.all(identifier)).then_some(last)
 }
 
 /// Whether the statement `code` goes elsewhere.
@@ -214,7 +383,18 @@ impl Ranges {
             {
                 // `(int)x` declares nothing.
                 let part = part.trim_end_matches(')');
-                if matches!(before, "int" | "int32_t" | "int64_t" | "long") && identifier(part) {
+                if matches!(
+                    before,
+                    "int"
+                        | "int8_t"
+                        | "int16_t"
+                        | "int32_t"
+                        | "int64_t"
+                        | "long"
+                        | "short"
+                        | "char"
+                ) && identifier(part)
+                {
                     out.signed.insert(part.to_owned());
                     let declares = code.trim_start().starts_with("int");
                     before = if declares && !code.contains('(') {
@@ -228,10 +408,193 @@ impl Ranges {
             }
         }
         out.count(&codes, params, &taken);
-        if out.blocks(function, &codes, &writes, &taken).is_none() {
+        out.kept = (params.iter())
+            .filter(|name| !writes.contains_key(name.as_str()) && !taken.contains(name.as_str()))
+            .cloned()
+            .collect();
+        // Every use of the frame's address is of what lies there.
+        let mut handed = false;
+        for code in &codes {
+            handed |= code.match_indices("rsp").any(|(at, _)| {
+                let after = code[at + 3..].trim_start_matches(|c: char| {
+                    c.is_ascii_hexdigit() || matches!(c, ' ' | '+' | '-' | 'x')
+                });
+                let read = code[..at].strip_suffix("*)(").and_then(|before| {
+                    let (before, spelled) = before.rsplit_once('(')?;
+                    let alone = before.strip_suffix('*')?;
+                    Some(cast(spelled) && !alone.trim_end().ends_with('&'))
+                });
+                read != Some(true) || !after.starts_with(')')
+            });
+        }
+        let mut effects = Vec::with_capacity(codes.len());
+        for code in &codes {
+            effects.push(out.effects(code, params, &taken, handed));
+        }
+        if out
+            .blocks(function, &codes, &writes, &taken, &effects)
+            .is_none()
+        {
             out.lines.clear();
         }
         out
+    }
+
+    /// What the line `code` may write in memory. `handed`: the address of
+    /// the frame goes elsewhere.
+    fn effects(
+        &self,
+        code: &str,
+        params: &[String],
+        taken: &HashSet<&str>,
+        handed: bool,
+    ) -> Vec<Effect> {
+        let code = code.trim();
+        // The header is no call.
+        if code.starts_with("extern ")
+            || code.ends_with(") {") && !HEADS.iter().any(|head| code.starts_with(head))
+        {
+            return Vec::new();
+        }
+        let Some(places) = stores(code).filter(|_| calls(code).is_empty()) else {
+            return vec![Effect::Any];
+        };
+        // `*(uint64_t*)(rsp + 8) = rbx;` keeps the caller's value, in a place
+        // of the compiler's own.
+        if let Some((place, value)) = code.split_once(" = ")
+            && let Some(value) = value.strip_suffix(';')
+            && matches!(behind(place), Some(("rsp", _)))
+            && (matches!(
+                value,
+                "rbx" | "rbp" | "rsi" | "rdi" | "r12" | "r13" | "r14" | "r15"
+            ) || (value.strip_prefix("xmm"))
+                .and_then(|number| number.parse::<u8>().ok())
+                .is_some_and(|number| (6..16).contains(&number)))
+            && !params.iter().any(|param| param == value)
+        {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for place in places {
+            if let Some(name) = variable(place) {
+                let digits = name.strip_prefix('v').unwrap_or("");
+                let own = !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+                    || name.starts_with("local_")
+                    || params.iter().any(|param| param == name);
+                if !own || taken.contains(name) {
+                    out.push(Effect::Any);
+                }
+                continue;
+            }
+            match behind(place) {
+                Some(("rsp", _)) if !handed => {}
+                Some(("rsp", _)) => out.push(Effect::Frame),
+                Some((name, by)) if by > 0 => out.push(Effect::Behind(name.to_owned(), by)),
+                _ => out.push(Effect::Any),
+            }
+        }
+        out
+    }
+
+    /// Whether `link` holds after `effect`: what it was read from is kept.
+    fn stays(&self, link: &Link, effect: &Effect) -> bool {
+        let Some((name, at)) = &link.read else {
+            return false;
+        };
+        match effect {
+            Effect::Any => false,
+            Effect::Frame => self.kept.contains(name),
+            // A pointer is 8 bytes at most.
+            Effect::Behind(base, by) => base == name && *by >= at + 8,
+        }
+    }
+
+    /// What is known in every run of the loop from line `at` to `end` of a
+    /// variable that is `first` before it and that it counts: until the one
+    /// line that counts, no more than the end tested behind that line, or
+    /// before it.
+    fn counts(
+        &self,
+        codes: &[String],
+        depths: &[usize],
+        (at, end): (usize, usize),
+        line: usize,
+        (name, first): (&str, i64),
+    ) -> Option<Bounds> {
+        let code = codes[line].trim();
+        let [(given, (from, to), false)] = assignments(code)[..] else {
+            return None;
+        };
+        let (of, by, _) = self.place(code, from, to)?;
+        if given != name || of != name || by == 0 || !code.ends_with(';') {
+            return None;
+        }
+        // In no loop within, and reached from the start of this alone.
+        for (inner, code) in codes[at + 1..end].iter().enumerate() {
+            let inner = at + 1 + inner;
+            let code = code.trim();
+            let depth = depths[inner];
+            if code.ends_with(':') && identifier(&code[..code.len() - 1])
+                || inner < line
+                    && repeats(code)
+                    && !codes[inner + 1..line]
+                        .iter()
+                        .zip(&depths[inner + 1..line])
+                        .any(|(code, of)| *of == depth && code.trim().starts_with('}'))
+            {
+                return None;
+            }
+        }
+        let reached = |not: i64| {
+            let away = not.checked_sub(first)?;
+            (away % by == 0 && away / by >= 0).then_some(not)
+        };
+        let ends = |known: &Known, tested: bool| -> Option<i64> {
+            if let Some(not) = known.not {
+                let last = reached(not)?;
+                return if tested {
+                    Some(last)
+                } else {
+                    (last != first).then(|| last.checked_sub(by)).flatten()
+                };
+            }
+            let last = if by > 0 {
+                known.bounds.most
+            } else {
+                known.bounds.least
+            }?;
+            // One more is counted where the test is before.
+            if tested { None } else { Some(last) }
+        };
+        let tail = codes[end].trim();
+        let mut last = None;
+        if codes[at].trim() == "do {"
+            && let Some((from, to)) = condition(tail, "while")
+        {
+            let known = self.comparisons(tail, from, to, true);
+            let mut found = known.iter().filter(|known| known.name == name);
+            last = found.find_map(|known| ends(known, false));
+        }
+        for before in at + 1..line {
+            let code = codes[before].trim();
+            if last.is_none()
+                && depths[before] == depths[at] + 1
+                && code.starts_with("if (")
+                && let Some((from, to)) = condition(code, "if")
+                && leaves(code[to + 1..].trim_start())
+                && !code[to + 1..].trim_start().starts_with("continue")
+            {
+                let known = self.comparisons(code, from, to, false);
+                let mut found = known.iter().filter(|known| known.name == name);
+                last = found.find_map(|known| ends(known, true));
+            }
+        }
+        let last = last?;
+        Some(Bounds {
+            least: Some(first.min(last)),
+            most: Some(first.max(last)),
+            ..Bounds::default()
+        })
     }
 
     /// Follows the blocks; None where they are not read.
@@ -241,7 +604,14 @@ impl Ranges {
         codes: &[String],
         writes: &HashMap<&str, Vec<usize>>,
         taken: &HashSet<&str>,
+        effects: &[Vec<Effect>],
     ) -> Option<()> {
+        // How many lines before each write memory.
+        let mut writing = vec![0usize];
+        for effects in effects {
+            writing.push(writing[writing.len() - 1] + usize::from(!effects.is_empty()));
+        }
+        let mut depths = Vec::with_capacity(codes.len());
         // Where the block each line opens ends.
         let mut ends: HashMap<usize, usize> = HashMap::new();
         let mut open = Vec::new();
@@ -250,6 +620,7 @@ impl Ranges {
             if code.starts_with('}') {
                 ends.insert(open.pop()?, at);
             }
+            depths.push(open.len());
             if code.ends_with('{') {
                 open.push(at);
             }
@@ -304,14 +675,38 @@ impl Ranges {
                 shared = None;
             }
             let opens = code.ends_with('{');
-            let repeats = opens
-                && (code.starts_with("while (")
-                    || code.starts_with("for (")
-                    || code.starts_with("do "));
-            if repeats {
+            let mut counted = Vec::new();
+            if repeats(code) {
                 let end = *ends.get(&at)?;
+                let known = stack.iter().flat_map(|block| &block.state.known);
+                for known in known.take(MAX_COUNTED) {
+                    if let (Some(first), true) =
+                        (known.bounds.least, known.bounds.least == known.bounds.most)
+                        && let Some(lines) = writes.get(known.name.as_str())
+                        && let from = lines.partition_point(|line| *line <= at)
+                        && let Some(line) = lines.get(from).filter(|line| **line < end)
+                        && lines.get(from + 1).is_none_or(|line| *line > end)
+                        && let Some(bounds) = self.counts(
+                            codes,
+                            &depths,
+                            (at, end),
+                            *line,
+                            (known.name.as_str(), first),
+                        )
+                    {
+                        counted.push(Known {
+                            name: known.name.clone(),
+                            bounds,
+                            not: None,
+                        });
+                    }
+                }
+                let writing = writing[end + 1] != writing[at];
                 for block in &mut stack {
                     block.forget(&|name| written(name, at, end));
+                    if writing {
+                        block.state.links.clear();
+                    }
                 }
                 shared = None;
             }
@@ -330,21 +725,15 @@ impl Ranges {
                 .or_insert_with(|| Some(Arc::clone(state)));
             // What the line changes, itself or through a pointer.
             let given = assignments(code);
-            let through = code
-                .split_once(" = ")
-                .map(|(place, _)| place)
-                .filter(|place| place.starts_with('*') || place.ends_with("->field_0"))
-                .map(|place| place.strip_suffix("->field_0").unwrap_or(place))
-                .and_then(|place| place.rsplit([')', '*']).next())
-                .filter(|name| identifier(name));
             let gives = |name: &str| given.iter().any(|(given, ..)| *given == name);
-            if !given.is_empty() || through.is_some() {
+            if !given.is_empty() || !effects[at].is_empty() {
                 shared = None;
                 for block in &mut stack {
                     block.forget(&gives);
-                    block.state.links.retain(|link| {
-                        !link.from.iter().any(|name| Some(name.as_str()) == through)
-                    });
+                    block
+                        .state
+                        .links
+                        .retain(|link| (effects[at].iter()).all(|effect| self.stays(link, effect)));
                 }
                 stack
                     .last_mut()?
@@ -384,6 +773,7 @@ impl Ranges {
                     condition(code, "while").filter(|_| code.starts_with("while ("))
                 {
                     block.state.known = read(self.comparisons(code, from, to, true));
+                    block.state.known.extend(counted);
                 } else if let Some((from, to)) = for_condition(code) {
                     // The header's own steps come before it is tested.
                     block.state.known = self.comparisons(code, from, to, true);
@@ -391,6 +781,9 @@ impl Ranges {
                         .state
                         .known
                         .retain(|known| !taken.contains(known.name.as_str()));
+                    block.state.known.extend(counted);
+                } else {
+                    block.state.known = counted;
                 }
                 stack.push(block);
                 continue;
@@ -412,13 +805,27 @@ impl Ranges {
                 && !taken.contains(name)
                 && code.ends_with(';')
             {
+                if let Some(value) = constant(code, from, to) {
+                    let bounds = Bounds {
+                        least: Some(value),
+                        most: Some(value),
+                        ..Bounds::default()
+                    };
+                    let name = name.to_owned();
+                    let not = None;
+                    block.state.known.push(Known { name, bounds, not });
+                    shared = None;
+                }
+                let read = behind(&code[from..to])
+                    .filter(|(_, at)| code[from..to].contains("->field_") || *at == 0)
+                    .map(|(name, at)| (name.to_owned(), at));
                 let from: Vec<String> = names(&code[from..to])
                     .filter(|from| *from != name && !taken.contains(from))
                     .map(str::to_owned)
                     .collect();
-                if !from.is_empty() {
+                if !from.is_empty() && effects[at].is_empty() {
                     let name = name.to_owned();
-                    block.state.links.push(Link { name, from });
+                    block.state.links.push(Link { name, from, read });
                     shared = None;
                 }
             }
@@ -539,24 +946,19 @@ impl Ranges {
                     .filter(|last| last * sign >= first * sign)
                     .min_by_key(|last| last * sign);
                 let bounds = self.counted.entry(name.to_owned()).or_default();
-                // A step of 1 may come before the use.
-                let one = given[name].iter().flatten().all(|value| {
-                    matches!(value, Given::Constant(_))
-                        || matches!(value, Given::Added(_, by) if by * sign <= 1)
-                });
-                let past = last.filter(|_| one).and_then(|last| last.checked_add(sign));
+                // That it ends there is not proven: another loop may go on.
                 let found = match sign {
                     1 => Bounds {
                         least: Some(first),
                         from: Some(first),
                         to: last,
-                        most: past,
+                        most: None,
                     },
                     _ => Bounds {
                         most: Some(first),
                         to: Some(first),
                         from: last,
-                        least: past,
+                        least: None,
                     },
                 };
                 *bounds = bounds.and(found);
@@ -808,21 +1210,76 @@ impl Ranges {
         bounds.plus(by)
     }
 
-    /// Whether `name` was computed from `from`, and neither has changed when
-    /// the line starts.
-    pub(crate) fn holds(&self, line: (&str, Option<u64>), name: &str, from: &str) -> bool {
-        self.state(line).is_some_and(|state| {
-            state
-                .links
-                .iter()
-                .any(|link| link.name == name && link.from.iter().any(|one| one == from))
-        })
+    /// Whether `name` was computed from `from`, and neither they nor what
+    /// was read there can have changed when the call at `at` of the line is
+    /// made: on every way there, and by nothing else on the line.
+    pub(crate) fn holds(
+        &self,
+        line: (&str, Option<u64>),
+        at: usize,
+        name: &str,
+        from: &str,
+    ) -> bool {
+        let Some(code) = operand::code(line.0) else {
+            return false;
+        };
+        // One it is an argument of is made later.
+        let inner = |(open, close): &(usize, usize)| *open < at && at < *close;
+        let own = operand::enclosing(&code, at + 1, at + 1);
+        let Ok(Some((_, own))) = own else {
+            return false;
+        };
+        let alone = calls(&code)
+            .iter()
+            .all(|call| call.0 == own + 1 || inner(call) || later(&code, at, call.0));
+        alone
+            && self.state(line).is_some_and(|state| {
+                state
+                    .links
+                    .iter()
+                    .any(|link| link.name == name && link.from.iter().any(|one| one == from))
+            })
     }
+}
+
+/// Whether what is at `at` is done before what is at `then`: to the left of
+/// the `&&`, `||` or `?` between them.
+fn later(code: &str, at: usize, then: usize) -> bool {
+    let (mut start, mut end) = (at, at);
+    loop {
+        let (from, to) = match operand::enclosing(code, start, end) {
+            Ok(Some((open, close))) => (open + 1, close),
+            Ok(None) => (0, code.len()),
+            Err(()) => return false,
+        };
+        if then < from || then <= at {
+            return false;
+        }
+        if then < to {
+            return operand::operators(code, from, to).iter().any(|operator| {
+                matches!(operator.text, "&&" | "||" | "?") && at < operator.at && operator.at < then
+            });
+        }
+        (start, end) = (from - 1, to + 1);
+    }
+}
+
+/// Whether the line opens a loop.
+fn repeats(code: &str) -> bool {
+    code.ends_with('{')
+        && ["while (", "for (", "do "]
+            .iter()
+            .any(|head| code.starts_with(head))
+}
+
+/// Where the three parts of `for (a; b; c) {` start and end.
+fn for_header(code: &str) -> Option<(usize, usize)> {
+    condition(code, "for").filter(|_| code.starts_with("for ("))
 }
 
 /// Where the condition of `for (a; b; c) {` starts and ends.
 fn for_condition(code: &str) -> Option<(usize, usize)> {
-    let (from, to) = condition(code, "for").filter(|_| code.starts_with("for ("))?;
+    let (from, to) = for_header(code)?;
     let mut parts = code[from..to].match_indices(';').map(|(at, _)| from + at);
     match (parts.next(), parts.next(), parts.next()) {
         (Some(first), Some(second), None) => Some((first + 1, second)),

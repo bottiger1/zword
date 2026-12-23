@@ -134,8 +134,10 @@ impl Context<'_> {
             if !passed.starts_with([',', ')']) {
                 return None;
             }
-            // Neither has another value since the table was read.
-            if !self.ranges.holds((text, self.source), name, object) {
+            // Neither has another value since the table was read, and nothing
+            // can have written the object: hooks replace its table.
+            let line = (text, self.source);
+            if !self.ranges.holds(line, open, name, object) {
                 return None;
             }
             name = object;
