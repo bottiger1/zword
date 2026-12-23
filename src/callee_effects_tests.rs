@@ -183,6 +183,32 @@ fn kept_calls_are_recognized_only_in_their_own_shape() {
     assert_eq!(kept_call(&effects[..1]), None);
 }
 
+/// Whether [`keep_result`] keeps RAX over the call before the return in
+/// `<set RAX>; call 0x9000; ret`, the first instruction of the bytes `set`.
+fn keeps_result_over(set: &str, callee: LeavesResult) -> bool {
+    let mut ir = program(vec![
+        write("rax", load(based("rsp", 0))),
+        call(CallConvention::SysvAmd64, None),
+        ret(),
+    ]);
+    ir.blocks[0].instructions[0].bytes = set.into();
+    keep_result(&mut ir, &BTreeMap::from([(0x9000, callee)]));
+    kept_registers(&ir.blocks[0].instructions[1].effects) == ["rax"]
+}
+
+#[test]
+fn a_result_is_kept_over_a_call_that_returns_nothing() {
+    // mov rax, [rsp]
+    assert!(keeps_result_over("488b0424", LeavesResult::Nothing));
+    // Made for the return alone: the function's own, whatever is in XMM0.
+    assert!(keeps_result_over("488b0424", LeavesResult::Unknown));
+    // The callee returns a number, says its prototype.
+    assert!(!keeps_result_over("488b0424", LeavesResult::Stated));
+    // pop rax, which removes a stack argument, is no result.
+    assert!(!keeps_result_over("58", LeavesResult::Nothing));
+    assert!(!keeps_result_over("58", LeavesResult::Unknown));
+}
+
 /// An x86-64 ELF whose one segment maps `code` at 0x1000 (read, execute).
 fn elf_image(code: &[u8]) -> (std::path::PathBuf, crate::image::Image) {
     use std::sync::atomic::{AtomicU64, Ordering};

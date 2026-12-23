@@ -2572,9 +2572,9 @@ fn an_exported_row_has_the_status_decompile_gives_the_function() {
                 (0x1_8000_1090, false),
             ],
         ),
-        // Every `keep_...` returns what it read before the call: complete
-        // only where the text shows it, which is where the compiler had to
-        // save it. The other callees leave RAX alone. `after_...` returns
+        // Every `keep_...` returns what it read before the call, and the
+        // text shows it, saved or kept in RAX over a callee that leaves RAX
+        // alone. `after_...` returns
         // what its callee left, which is no value of its own where the
         // callee is known to write RAX.
         (
@@ -2592,8 +2592,8 @@ fn an_exported_row_has_the_status_decompile_gives_the_function() {
                 (0x11a0, false), // keep_outer
                 (0x11c0, false), // keep_through
                 (0x11e0, false), // keep_early
-                (0x1200, true),  // keep_half
-                (0x1220, true),  // keep_unused
+                (0x1200, false), // keep_half
+                (0x1220, false), // keep_unused
             ],
         ),
         // `long after_double(double x)` leaves a `double` in XMM0 and nothing
@@ -2615,14 +2615,14 @@ fn an_exported_row_has_the_status_decompile_gives_the_function() {
                 (0x1_8000_10e0, true),  // after_outer
                 (0x1_8000_10f0, false), // after_through
                 (0x1_8000_1100, false), // keep_note
-                (0x1_8000_1120, true),  // keep_spin
-                (0x1_8000_1130, true),  // keep_pool
+                (0x1_8000_1120, false), // keep_spin
+                (0x1_8000_1130, false), // keep_pool
                 (0x1_8000_1140, false), // keep_cold
                 (0x1_8000_1160, false), // keep_outer
                 (0x1_8000_1180, false), // keep_through
                 (0x1_8000_11a0, false), // keep_early
-                (0x1_8000_11c0, true),  // keep_half
-                (0x1_8000_11e0, true),  // keep_unused
+                (0x1_8000_11c0, false), // keep_half
+                (0x1_8000_11e0, false), // keep_unused
             ],
         ),
     ];

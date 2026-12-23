@@ -17,6 +17,7 @@ use crate::analysis::{
     AnalysisStatus, BoundaryConfidence, FunctionGraph, TAIL_JUMP_WARNING_PREFIX,
 };
 use crate::arm32::ArmMode;
+use crate::callee_effects::LeavesResult;
 use crate::ir::{
     CallConvention, ControlTarget, Effect, FlagRule, FunctionIr, LiftStatus,
     lift_function_for_schema,
@@ -2865,9 +2866,9 @@ fn unknown_float_returns(
 /// alone (`return_uses::kept_for_its_effect`: `mov eax, [rdi]` is a
 /// volatile read as well), nor a write read on another path ([`rax_read_after`]; `table`
 /// says which calls may read RAX). `None` where some path has no such
-/// write (past the bound, at an instruction not lifted exactly or at the
-/// entry too); otherwise whether every path has one, that is no path's RAX
-/// is what a call left.
+/// write (past the bound, at an instruction not lifted exactly, at a call
+/// that hands RAX back or at the entry too); otherwise whether every path
+/// has one, that is no path's RAX is what a call left.
 pub(crate) fn rax_set_for_the_return(
     function: &hir::Function,
     ir: &FunctionIr,
@@ -2909,6 +2910,20 @@ pub(crate) fn rax_set_for_the_return(
     let mut seen = Vec::new();
     let mut steps = 0;
     let mut by_call = false;
+    // A callee that leaves RAX as it was (`callee_effects::keep_across_calls`,
+    // `tail_results`): whether it reads RAX is not known.
+    let hands_back = |instruction: &crate::ir::InstructionIr| {
+        crate::callee_effects::kept_call(&instruction.effects).is_some()
+            && crate::callee_effects::kept_registers(&instruction.effects).contains(&"rax")
+    };
+    if ir
+        .blocks
+        .get(last.ir_block as usize)
+        .and_then(|block| block.instructions.get(last.ir_index as usize))
+        .is_some_and(hands_back)
+    {
+        return None;
+    }
     while let Some((at, before, mut read)) = work.pop() {
         if seen.contains(&(at, before, read)) {
             continue;
@@ -2932,6 +2947,9 @@ pub(crate) fn rax_set_for_the_return(
                 .iter()
                 .any(|effect| matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. }))
             {
+                if hands_back(instruction) {
+                    return None;
+                }
                 found = true;
                 by_call = true;
                 break;
@@ -4029,13 +4047,13 @@ fn keep_floats_across_calls(
 /// Microsoft x64 calls never write (`CalleeSource::left_alone`): GCC
 /// (`-fipa-ra`) and MSVC (in one unit, or with /LTCG) keep arguments of a
 /// later call, a result and other values in them. Returns the callees that
-/// leave RAX alone, which is not added, and whether they leave XMM0 alone too
+/// leave RAX alone, which is not added, and what they do with a result
 /// (`crate::callee_effects::keep_result`).
 fn keep_untouched_registers(
     ir: &FunctionIr,
     callees: &dyn CalleeSource,
     kept: &mut Vec<(u64, Vec<String>)>,
-) -> BTreeMap<u64, bool> {
+) -> BTreeMap<u64, LeavesResult> {
     let mut result_kept = BTreeMap::new();
     let mut asked = BTreeSet::new();
     for instruction in ir.blocks.iter().flat_map(|block| &block.instructions) {
@@ -4054,7 +4072,17 @@ fn keep_untouched_registers(
         }
         let mut roots = super::register_flow::names(callees.left_alone(*address, *convention));
         if roots.iter().any(|root| root == "rax") {
-            result_kept.insert(*address, roots.iter().any(|root| root == "xmm0"));
+            let result = if roots.iter().any(|root| root == "xmm0") {
+                LeavesResult::Nothing
+            } else if callees
+                .prototype(&calls::Callee::Address(*address))
+                .is_some_and(|prototype| !prototype.from_itanium_symbol())
+            {
+                LeavesResult::Stated
+            } else {
+                LeavesResult::Unknown
+            };
+            result_kept.insert(*address, result);
             roots.retain(|root| root != "rax");
         }
         if roots.is_empty() {
@@ -4334,6 +4362,13 @@ pub(crate) fn native(
                 .filter(|(_, registers)| registers.iter().any(|root| root == "xmm0"))
                 .map(|(callee, _)| *callee)
                 .collect();
+            if let Some(convention @ CallConvention::MicrosoftX64) =
+                calls::function_convention(&ir, Some(side))
+            {
+                xmm0_kept.extend(tail_jump_destinations(&ir, side).into_values().filter(
+                    |&target| super::tail_results::left_alone(callees, target, convention).1,
+                ));
+            }
             xmm_kept = side
                 .kept_across_calls
                 .iter()
@@ -4531,6 +4566,56 @@ pub(crate) fn native(
                 *side = trimmed_side;
                 ir = again;
                 built = Ok(retried);
+            }
+        }
+        // Under Microsoft x64 a jump to a function that returns nothing is a
+        // call and a return (`tail_results`): build once more with it as one.
+        if let Some(side) = side.as_mut()
+            && let Ok(build) = built.as_ref()
+            && let Some(convention @ CallConvention::MicrosoftX64) =
+                calls::function_convention(&ir, Some(side))
+        {
+            let found = super::tail_results::find(&build.function, &ir, callees);
+            let earlier = discarded_work
+                .saturating_add(build.stats.work)
+                .saturating_add(
+                    ir.blocks
+                        .iter()
+                        .map(|block| 1 + block.instructions.len() as u64)
+                        .sum(),
+                );
+            if !found.is_empty() && earlier < options.work_budget {
+                let mut again = ir.clone();
+                super::tail_results::apply(&mut again, &found, convention);
+                let retry_options = BuildOptions {
+                    work_budget: options.work_budget.saturating_sub(earlier),
+                    ..options.clone()
+                };
+                let mut again_side = side.clone();
+                let mut retry_sites = float_sites(&again, Some(&again_side));
+                retry_sites.pair = sites.pair;
+                again_side.float_sites = retry_sites.clone();
+                if let Ok(mut retried) = ssa_build::build_with_float_sites(
+                    &again,
+                    &retry_options,
+                    &objc_arc_calls,
+                    &stack_checks,
+                    keeps_stack_check_x12,
+                    &again_side.callee_overwrites_preserved,
+                    &retry_sites,
+                ) {
+                    call_shapes(
+                        &mut retried.function,
+                        Some(&again_side),
+                        callees,
+                        &objc_arc_calls,
+                        profile.has_objc_arc_contracts(),
+                    );
+                    discarded_work = earlier;
+                    *side = again_side;
+                    ir = again;
+                    built = Ok(retried);
+                }
             }
         }
     }

@@ -138,6 +138,7 @@ pub mod summary;
 pub mod switch;
 mod switch_chains;
 mod tail_inversion;
+pub(crate) mod tail_results;
 pub mod tailcall;
 pub mod tokens;
 pub(crate) mod try_regions;

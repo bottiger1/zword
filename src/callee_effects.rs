@@ -824,8 +824,13 @@ fn keeps(effect: &Effect) -> bool {
 
 /// The convention of a call instruction whose effects are a call followed
 /// only by what [`keep_across_calls`] adds: the registers the callee hands
-/// back.
+/// back. A tail jump shown as a call (`decompile::tail_results`) returns
+/// after it.
 pub(crate) fn kept_call(effects: &[Effect]) -> Option<CallConvention> {
+    let effects = match effects {
+        [call @ .., Effect::Return { stack_pop_bytes: 0 }] => call,
+        _ => effects,
+    };
     match effects {
         // A 32-bit x86 call whose callee removes its arguments, or the
         // stack probe: the stack pointer it returns with (IR schema 49,
@@ -894,6 +899,20 @@ pub(crate) fn pointer_slot(target: &ControlTarget) -> Option<u64> {
     }
 }
 
+/// The write that leaves the register `root` as it was.
+pub(crate) fn kept_write(root: &str) -> Option<Effect> {
+    let slice = whole_register(root)?;
+    Some(Effect::Write {
+        destination: Location::Register {
+            slice: slice.clone(),
+        },
+        value: Value::Read {
+            location: Box::new(Location::Register { slice }),
+        },
+        zero_extend_upper: false,
+    })
+}
+
 /// Add to every call of `ir` to a callee of `kept` (a direct call by its
 /// target, a call through an import slot by the slot) a write of each
 /// register the callee hands back with its value from before the call.
@@ -916,19 +935,7 @@ pub(crate) fn keep_across_calls(ir: &mut FunctionIr, kept: &[(u64, Vec<String>)]
         if let Some(callee) = callee
             && let Some((_, registers)) = kept.iter().find(|(kept, _)| *kept == callee)
         {
-            for root in registers {
-                if let Some(slice) = whole_register(root) {
-                    added.push(Effect::Write {
-                        destination: Location::Register {
-                            slice: slice.clone(),
-                        },
-                        value: Value::Read {
-                            location: Box::new(Location::Register { slice }),
-                        },
-                        zero_extend_upper: false,
-                    });
-                }
-            }
+            added.extend(registers.iter().filter_map(|root| kept_write(root)));
         }
         if !added.is_empty() {
             instruction.effects.extend(added);
@@ -938,14 +945,28 @@ pub(crate) fn keep_across_calls(ir: &mut FunctionIr, kept: &[(u64, Vec<String>)]
     changed
 }
 
+/// What a callee that never writes RAX does with a result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeavesResult {
+    /// It leaves XMM0 alone too: it returns nothing.
+    Nothing,
+    /// It writes XMM0, where its result may be.
+    Unknown,
+    /// As `Unknown`, and a documented prototype says what it returns.
+    Stated,
+}
+
 /// As [`keep_across_calls`] for RAX, which the direct callees `kept` never
-/// write. A callee that leaves XMM0 alone as well (`true`) returns nothing:
+/// write. A callee that leaves XMM0 alone as well returns nothing:
 /// RAX is after every call of it what it was before
-/// (`int r = f(); note(); return r;`). After a call of another only an
-/// instruction that is no return is known to read that value. Where only a
-/// return may, RAX stays what the call left there, its result as far as the
-/// return can tell: the callee may return in XMM0.
-pub(crate) fn keep_result(ir: &mut FunctionIr, kept: &BTreeMap<u64, bool>) {
+/// (`int r = f(); note(); return r;`), and that is a result unless a `pop`
+/// set it, which removes a stack argument. After a call of another an
+/// instruction that is no return reads that value, and so does a return
+/// where RAX was set for it alone
+/// (`decompile::tail_results::made_for_the_return`). Where else only a
+/// return may read it, RAX stays what the call left there, its result as
+/// far as the return can tell: the callee may return in XMM0.
+pub(crate) fn keep_result(ir: &mut FunctionIr, kept: &BTreeMap<u64, LeavesResult>) {
     if kept.is_empty() {
         return;
     }
@@ -959,10 +980,25 @@ pub(crate) fn keep_result(ir: &mut FunctionIr, kept: &BTreeMap<u64, bool>) {
                     if slice.root == "rax")
             })
     };
-    let returns_nothing = |instruction: &InstructionIr| {
-        matches!(instruction.effects.first(), Some(Effect::AbiCall {
-            target: ControlTarget::Direct { address }, ..
-        }) if kept.get(address) == Some(&true))
+    // Whether RAX is the function's own result at a return after the call.
+    let own_result = |position: usize, at: usize| {
+        let Some(Effect::AbiCall {
+            target: ControlTarget::Direct { address },
+            convention,
+            ..
+        }) = ir.blocks[position].instructions[at].effects.first()
+        else {
+            return false;
+        };
+        match kept.get(address) {
+            Some(LeavesResult::Nothing) => {
+                !crate::decompile::tail_results::popped(ir, position, at)
+            }
+            Some(LeavesResult::Unknown) => {
+                crate::decompile::tail_results::made_for_the_return(ir, position, at, *convention)
+            }
+            Some(LeavesResult::Stated) | None => false,
+        }
     };
     let result =
         |variable: &Variable| matches!(variable, Variable::Register { root } if root == "rax");
@@ -1044,33 +1080,20 @@ pub(crate) fn keep_result(ir: &mut FunctionIr, kept: &BTreeMap<u64, bool>) {
     let mut calls = BTreeSet::new();
     for position in 0..ir.blocks.len() {
         let mut live = leaving(&live_in, position);
-        for instruction in ir.blocks[position].instructions.iter().rev() {
-            if keeps_result(instruction) && (live || returns_nothing(instruction)) {
+        for (at, instruction) in ir.blocks[position].instructions.iter().enumerate().rev() {
+            if keeps_result(instruction) && (live || own_result(position, at)) {
                 calls.insert(instruction.address);
             }
             live = before(instruction, live);
         }
     }
-    let Some(slice) = whole_register("rax") else {
-        return;
-    };
     for instruction in ir
         .blocks
         .iter_mut()
         .flat_map(|block| &mut block.instructions)
         .filter(|instruction| calls.contains(&instruction.address))
     {
-        instruction.effects.push(Effect::Write {
-            destination: Location::Register {
-                slice: slice.clone(),
-            },
-            value: Value::Read {
-                location: Box::new(Location::Register {
-                    slice: slice.clone(),
-                }),
-            },
-            zero_extend_upper: false,
-        });
+        instruction.effects.extend(kept_write("rax"));
     }
 }
 
@@ -1078,6 +1101,9 @@ pub(crate) fn keep_result(ir: &mut FunctionIr, kept: &BTreeMap<u64, bool>) {
 /// entered with in RAX only because a Microsoft x64 prologue copied it
 /// there (`mov rax, rsp`, the base of the register saves that follow) and
 /// the callees of every call since leave RAX alone: no result.
+/// On a path without a call the copy must be seen as the base of a save of
+/// a register the function preserves: `return *p = _AddressOfReturnAddress();`
+/// may be `mov rax, rsp; mov [rcx], rax; ret` (MSVC writes `lea rax, [rsp]`).
 /// Not where some path to a return makes RAX from RSP otherwise
 /// (`touch(); return _AddressOfReturnAddress();`): that address is one.
 pub(crate) fn prologue_copy_returned(ir: &FunctionIr) -> bool {
@@ -1097,16 +1123,22 @@ pub(crate) fn prologue_copy_returned(ir: &FunctionIr) -> bool {
     };
     // The copy: before anything moves RSP, and read before the first call.
     let mut copy = None;
+    let mut read = false;
+    let mut saves = false;
     for (index, instruction) in ir.blocks[entry].instructions.iter().enumerate() {
         let Some((reads, writes)) = access(instruction) else {
+            if read {
+                break;
+            }
             return false;
         };
         if copy.is_some() {
-            if reads.contains(&rax) {
+            read |= reads.contains(&rax);
+            saves |= reads.contains(&rax) && stores_preserved(instruction);
+            let calls = (instruction.effects.iter())
+                .any(|effect| matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. }));
+            if calls || writes.contains(&rax) {
                 break;
-            }
-            if writes.contains(&rax) {
-                return false;
             }
         } else if let [
             Effect::Write {
@@ -1123,11 +1155,8 @@ pub(crate) fn prologue_copy_returned(ir: &FunctionIr) -> bool {
         } else if writes.contains(&rsp) {
             return false;
         }
-        if index + 1 == ir.blocks[entry].instructions.len() {
-            return false;
-        }
     }
-    let Some(copy) = copy else {
+    let Some(copy) = copy.filter(|_| read) else {
         return false;
     };
     let mut work: Vec<(usize, usize, bool)> = ir
@@ -1165,7 +1194,7 @@ pub(crate) fn prologue_copy_returned(ir: &FunctionIr) -> bool {
             };
             if writes.contains(&rax) {
                 if (at, index) == (entry, copy) {
-                    found |= called;
+                    found |= called || saves;
                 } else if reads.contains(&rsp) {
                     return false;
                 }
@@ -1180,6 +1209,26 @@ pub(crate) fn prologue_copy_returned(ir: &FunctionIr) -> bool {
         }
     }
     found
+}
+
+/// Whether `instruction` stores a register Microsoft x64 preserves.
+fn stores_preserved(instruction: &InstructionIr) -> bool {
+    const PRESERVED: [&str; 18] = [
+        "rbx", "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15", "xmm6", "xmm7", "xmm8", "xmm9",
+        "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+    ];
+    instruction.effects.iter().any(|effect| {
+        let Effect::Write {
+            destination: Location::Memory { .. },
+            value: Value::Read { location },
+            ..
+        } = effect
+        else {
+            return false;
+        };
+        matches!(&**location, Location::Register { slice }
+            if PRESERVED.contains(&slice.root.as_str()))
+    })
 }
 
 #[cfg(test)]

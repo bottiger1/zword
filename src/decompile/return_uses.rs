@@ -2743,6 +2743,23 @@ pub(crate) fn lifted_kept_for_its_effect(insn: &crate::ir::InstructionIr) -> boo
     instruction.code() == Code::INVALID || kept_for_its_effect(&instruction)
 }
 
+/// Whether a lifted instruction is a `pop`.
+pub(crate) fn lifted_pop(insn: &crate::ir::InstructionIr) -> bool {
+    crate::ir::decode_hex(insn.bytes.as_str()).is_some_and(|bytes| {
+        Decoder::with_ip(64, &bytes, insn.address, DecoderOptions::NONE)
+            .decode()
+            .mnemonic()
+            == Mnemonic::Pop
+    })
+}
+
+/// Whether a lifted instruction is a [`plain_load`].
+pub(crate) fn lifted_plain_load(insn: &crate::ir::InstructionIr) -> bool {
+    crate::ir::decode_hex(insn.bytes.as_str()).is_some_and(|bytes| {
+        plain_load(&Decoder::with_ip(64, &bytes, insn.address, DecoderOptions::NONE).decode())
+    })
+}
+
 /// Whether some return of the function hands back a value an instruction
 /// wrote to RAX (or a part of it) for that return alone: a register move,
 /// constant, address computation, extension, condition or arithmetic on
