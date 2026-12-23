@@ -96,8 +96,10 @@ pub(crate) struct DiffRequest {
     /// of type information) are bound, which one build imports and the
     /// other links in, or which one binds by name and the other directly.
     /// Only ELF builds with symbols have such pairs: it takes proof that
-    /// the definition is the runtime's, not one of the program's own. The
-    /// counts say how many there are.
+    /// the definition is the runtime's, not one of the program's own. Pairs
+    /// whose references are not all proven to correspond (the row's
+    /// unproven names them) are left out too. The counts say how many
+    /// there are, and how many of those.
     #[serde(default)]
     pub except_runtime_binding: bool,
     /// Leave out rows whose name on either side is one of these (names a

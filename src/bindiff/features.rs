@@ -31,7 +31,7 @@ use crate::{
     store::object_directory,
 };
 
-pub(crate) const FEATURES_PROFILE: &str = crate::with_fork_revision!("diff-features-v10");
+pub(crate) const FEATURES_PROFILE: &str = crate::with_fork_revision!("diff-features-v11");
 const MAGIC: &[u8; 8] = b"ZWDFEA01";
 const PARTIAL_MAGIC: &[u8; 8] = b"ZWDFPT01";
 const FILE_NAME: &str = "diff-features-v1.zwi";
@@ -2419,6 +2419,10 @@ pub(crate) struct FeaturesHeader {
     /// account for (see `Image::elf_loader_executable_bytes`).
     #[serde(default)]
     pub loader_executable_bytes: u64,
+    /// The functions a program may replace in the C++ runtime whose code is
+    /// that of the runtime's own (see `runtime::known_bodies`), sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_bodies: Vec<u64>,
     /// The places with a slot that holds one of the C++ runtime's functions
     /// or objects, by address, access width and view (see [`RuntimePlace`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3392,6 +3396,7 @@ fn build_within(
         needed: image.elf_needed_libraries().unwrap_or_default(),
         headerless_code: headerless_code(image),
         loader_executable_bytes: image.elf_loader_executable_bytes(),
+        runtime_bodies: super::runtime::known_bodies(image, index),
         runtime_places: runtime.places,
         runtime_names: runtime.names,
     };
@@ -5874,6 +5879,7 @@ mod tests {
             needed: Vec::new(),
             headerless_code: Vec::new(),
             loader_executable_bytes: 0,
+            runtime_bodies: Vec::new(),
             runtime_places: Vec::new(),
             runtime_names: Vec::new(),
         };
@@ -6119,6 +6125,7 @@ mod tests {
             needed: Vec::new(),
             headerless_code: Vec::new(),
             loader_executable_bytes: 0,
+            runtime_bodies: Vec::new(),
             runtime_places: Vec::new(),
             runtime_names: Vec::new(),
         };

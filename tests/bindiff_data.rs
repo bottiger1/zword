@@ -27,7 +27,7 @@ mod common;
 use std::{collections::HashMap, path::Path, process::Command};
 
 use common::Scratch;
-use object::{Object, ObjectSymbol};
+use object::{Object, ObjectSection, ObjectSymbol};
 use serde_json::{Value, json};
 
 const EDITS: [&str; 23] = [
@@ -6958,24 +6958,34 @@ fn equal_is_true_only_for_what_is_proven_the_same() {
     }
 }
 
-/// The builds of runtime.cc a pair of names stands for, written out of the
-/// fixtures, and their answers by the name of a function's old side: what
-/// differs, and why where that is a runtime binding.
+/// Builds of the fixtures (of runtime.cc, by the end of their names),
+/// written out of them, and their answers by the name of a function's old
+/// side: what differs, and why where that is a runtime binding.
 struct RuntimeBuilds {
     scratch: Scratch,
+    prefix: &'static str,
 }
 
 impl RuntimeBuilds {
     fn new(name: &str) -> Self {
+        Self::of(name, "runtime_")
+    }
+
+    fn of(name: &str, prefix: &'static str) -> Self {
         Self {
             scratch: Scratch::new(name),
+            prefix,
         }
     }
 
     fn image(&self, name: &str) -> String {
+        if name.ends_with(".dll") {
+            return fixture(name);
+        }
         let path = self.scratch.0.join(format!("{name}.so"));
         if !path.exists() {
-            let file = std::fs::File::open(fixture(&format!("runtime_{name}.so.gz"))).unwrap();
+            let packed = fixture(&format!("{}{name}.so.gz", self.prefix));
+            let file = std::fs::File::open(packed).unwrap();
             let mut bytes = flate2::read::GzDecoder::new(file);
             std::io::copy(&mut bytes, &mut std::fs::File::create(&path).unwrap()).unwrap();
         }
@@ -7130,5 +7140,37 @@ fn a_runtime_without_symbols_is_not_known() {
         let counts = &answer["counts"];
         assert!(counts["changed"].as_u64() > Some(0), "{counts}");
         assert_eq!(counts["runtime_binding"], 0, "{counts}");
+    }
+}
+
+/// Where a link put the program's own functions tells whose they are only
+/// between members of one library, and never of what a program may replace.
+#[test]
+fn array_operators_of_the_program_among_the_runtimes_are_no_runtime_binding() {
+    let builds = RuntimeBuilds::of("bindiff-data-replaced", "");
+    // Between two archives, and between two functions of one archive that
+    // an ordering file names.
+    for own in ["replaced_behind", "replaced_ordered"] {
+        for (old, new) in [("replaced_import", own), (own, "replaced_import")] {
+            let changed = builds.changed(old, new, &["--except-runtime-binding"]);
+            for function in ["_Z4dropPi", "_Z4makei"] {
+                let kinds = &changed[function].0;
+                assert!(kinds.contains("call_targets"), "{old} {new} {kinds}");
+            }
+        }
+    }
+    // What the program does not replace is still the runtime's.
+    let changed = builds.changed("replaced_import", "replaced_ordered", &[]);
+    assert_eq!(changed["_Z7side_ofP5Shape"].0, "runtime_binding");
+}
+
+#[test]
+fn an_import_from_another_library_is_no_runtime_binding() {
+    let builds = RuntimeBuilds::new("bindiff-data-runtime-other");
+    // The link found operator delete in a library that has its own.
+    for (old, new) in [("other", "hidden"), ("hidden", "other")] {
+        let changed = builds.changed(old, new, &["--except-runtime-binding"]);
+        assert_eq!(changed["_Z7droppedPi"].0, "call_targets", "{old} {new}");
+        assert!(!changed.contains_key("_Z7guardedi"), "{old} {new}");
     }
 }
