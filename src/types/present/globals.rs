@@ -102,9 +102,11 @@ fn spelled_addresses(text: &str) -> impl Iterator<Item = u64> {
     })
 }
 
-/// The statements of a line of `extern` declarations: for each the type and
-/// the declarators, as `*`, name and `[]`.
-fn declarations(code: &str) -> Option<Vec<(&str, Vec<(&str, &str, &str)>)>> {
+/// A type and its declarators, as `*`, name and `[]`.
+type Declaration<'a> = (&'a str, Vec<(&'a str, &'a str, &'a str)>);
+
+/// The statements of a line of `extern` declarations.
+fn declarations(code: &str) -> Option<Vec<Declaration<'_>>> {
     let code = code.trim();
     let mut out = Vec::new();
     for statement in code.strip_suffix(';')?.split(';') {

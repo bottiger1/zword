@@ -1506,6 +1506,17 @@ def run_image(job):
             res["limits"].append({"function": "-", "category": "types_not_loaded",
                                   "detail": (r.stdout + r.stderr)[-500:]})
             return res
+        # The text names globals the PDB names, and a DLL's symbols are its
+        # exports only. A wrong address here reads other bytes than the
+        # machine code does.
+        r = run([zword_bin, "types", "--store", store, image, "--kind", "global", "--limit", "200"], TOOL_TIMEOUT)
+        try:
+            rows = json.loads(r.stdout)["rows"]
+        except (ValueError, KeyError):
+            rows = []
+        for row in rows:
+            if row.get("name"):
+                syms.setdefault(row["name"], (int(row["key"], 16), row.get("size", 0), "data"))
     units, info = {}, {}
 
     def prepare(k):
