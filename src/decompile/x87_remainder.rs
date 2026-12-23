@@ -127,6 +127,7 @@ fn narrow(function: &mut Function) -> bool {
                         uses: 0,
                         tainted: false,
                         address: 0,
+                        for_effect: false,
                         rule: Some(X87_REMAINDER),
                     });
                     (function.values.len() - 1) as ValueId

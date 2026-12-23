@@ -134,6 +134,7 @@ fn add(function: &mut Function, op: Op, bits: u16, like: ValueId) -> ValueId {
         uses: 0,
         tainted: false,
         address: 0,
+        for_effect: false,
         rule: Some(SIGNED_REMAINDER_JOIN),
     });
     id

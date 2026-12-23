@@ -139,6 +139,7 @@ mod tail_inversion;
 pub mod tailcall;
 pub mod tokens;
 pub(crate) mod try_regions;
+mod unread_loads;
 pub(crate) mod unread_text;
 #[cfg(test)]
 mod unread_text_tests;

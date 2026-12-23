@@ -371,6 +371,7 @@ fn push(function: &mut Function, op: Op, positioned: bool) -> ValueId {
         uses: 0,
         tainted: false,
         address: 0,
+        for_effect: false,
         rule: None,
     });
     if positioned && let Some(entry) = function.blocks.first_mut() {

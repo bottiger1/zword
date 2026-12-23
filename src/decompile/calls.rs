@@ -3133,6 +3133,7 @@ pub fn tail_stack_arguments(function: &mut Function, callees: &dyn CalleeSource)
                 uses: 0,
                 tainted: false,
                 address: 0,
+                for_effect: false,
                 rule: None,
             });
             if positioned {
@@ -3382,6 +3383,7 @@ fn entry_value(
         uses: 0,
         tainted: false,
         address: 0,
+        for_effect: false,
         rule: None,
     });
     (var, (function.values.len() - 1) as ValueId)
