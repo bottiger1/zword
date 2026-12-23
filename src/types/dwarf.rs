@@ -3045,9 +3045,8 @@ impl<'a, 'l> Ctx<'a, 'l> {
             let ret_ref = f.ret.or(ci.ty);
             // What another unit says of the function may hold its types.
             let untyped = !self.unit_typed
-                && f.chain.is_none_or(|at| {
-                    at.sect == u.sect && (u.off..u.end as u64).contains(&at.off)
-                });
+                && f.chain
+                    .is_none_or(|at| at.sect == u.sect && (u.off..u.end as u64).contains(&at.off));
             let ret = match ret_ref {
                 None => None,
                 Some(_) => Some(self.ty_opt(ret_ref, 0)),
