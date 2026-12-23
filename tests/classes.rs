@@ -1208,8 +1208,8 @@ fn the_type_of_a_symbol_fixes_the_unit_of_the_body() {
         ),
         (
             "_Z5tableP3Reg",
-            "(Reg* rdi)",
-            "*(uint64_t*)((uint64_t)rdi + 0x18)",
+            "*rdi /* Reg* */)",
+            "rdi->field_18",
         ),
         (
             "_Z6shortsPK5Smalli",
