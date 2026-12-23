@@ -677,7 +677,11 @@ fn spellings<'l>(lines: impl Iterator<Item = &'l str>) -> HashMap<String, String
         let spelling = spelling.trim();
         if !is_identifier(name)
             || spelling.is_empty()
-            || matches!(spelling, "return" | "goto" | "else" | "case")
+            // `return a * b;` declares no `b`.
+            || matches!(
+                spelling.split(' ').next(),
+                Some("return" | "goto" | "else" | "case")
+            )
             || !spelling
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b' ' | b'*'))
@@ -13783,6 +13787,16 @@ mod tests {
         let (shown, unproven) =
             returned_from("float", "float", &["    return *(float*)(rdi + 0x28);"]);
         assert_eq!((shown[0].as_str(), unproven), ("    return s->f;", None));
+        // A product of two names is no declaration of the second.
+        let (shown, unproven) = returned_from(
+            "float",
+            "float",
+            &[
+                "    float v1 = *(float*)(rdi + 0x28);",
+                "    return v1 * v1;",
+            ],
+        );
+        assert_eq!((shown[1].as_str(), unproven), ("    return v1 * v1;", None));
         // A float where the prototype returns a double is not its value.
         let (_, unproven) =
             returned_from("float", "double", &["    return *(float*)(rdi + 0x28);"]);

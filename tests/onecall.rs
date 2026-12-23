@@ -12632,7 +12632,7 @@ fn a_scalar_returned_over_lanes_packed_code_made_is_the_whole_register() {
         assert!(!store.contains("/*float*/"), "{compiler}: {store}");
         // Scalar: the float, saying the lanes above it are not shown.
         for text in [narrow, after_call] {
-            assert!(returns_a_number(&text), "{compiler}: {text}");
+            assert!(returns_a_number(text), "{compiler}: {text}");
             assert!(text.contains(CLAUSE), "{compiler}: {text}");
         }
         // Whatever a text shows of a lane alone, it says so.
