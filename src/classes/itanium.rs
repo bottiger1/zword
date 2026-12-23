@@ -25,8 +25,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{
-    Abi, Base, Class, ClassModel, Data, LONG_NAME, MAX_BASES, MAX_CLASSES, MAX_SLOTS, MAX_VTABLES,
-    SlotTarget, Source, Symbols, Vtable, demangle,
+    Abi, Base, Class, ClassModel, Data, Groups, LONG_NAME, MAX_BASES, MAX_CLASSES, MAX_SLOTS,
+    MAX_VTABLES, SlotTarget, Source, Symbols, Vtable, demangle,
 };
 use crate::image::Image;
 
@@ -212,10 +212,25 @@ fn base_ref(data: &Data, at: u64) -> Option<BaseRef> {
     data.pointer(at).map(BaseRef::Local)
 }
 
-pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut ClassModel) {
+/// A vtable the class model has no class for.
+pub(super) struct Extra {
+    /// The class, as an imported typeinfo or the table's symbol names it.
+    pub class: String,
+    pub table: Vtable,
+}
+
+/// Classes and vtables of the image, into `model`, and the vtables whose
+/// typeinfo is another module's or not read.
+pub(super) fn read(
+    image: &Image,
+    data: &Data,
+    symbols: &Symbols,
+    groups: &Groups,
+    model: &mut ClassModel,
+) -> Vec<Extra> {
     let found = typeinfos(data, symbols);
     if found.is_empty() {
-        return;
+        return Vec::new();
     }
     model.abi = Abi::Itanium;
     let arm64 = image.info.architecture == "aarch64";
@@ -363,43 +378,19 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
         }
         headers.push((word, class, offset_to_top));
     }
-    let boundaries: HashSet<u64> = headers
+    let foreign = foreign_headers(image, data, groups, &found, &class_at, &inside_typeinfo);
+    // Where each table's header starts.
+    let mut starts: Vec<u64> = headers
         .iter()
-        .flat_map(|&(word, _, _)| [word - 8, word])
+        .map(|&(word, _, _)| word - 8)
+        .chain(foreign.iter().map(|&(word, _, _)| word - 8))
         .collect();
-    let slot_at = |at: u64| -> Option<SlotTarget> {
-        // A typeinfo object (its first word is bound too) ends a table.
-        if inside_typeinfo(at) {
-            return None;
-        }
-        if let Some(value) = data.pointer(at)
-            && data.is_code(value)
-        {
-            return Some(SlotTarget::Code(value));
-        }
-        if let Some(name) = data.bound(at) {
-            let bare = name.split('@').next().unwrap_or(name);
-            // A bound slot is a function of another module only when its
-            // name says so: a pure-virtual routine, a thunk or a mangled
-            // function (static data members are bound the same way).
-            let function = pure_routine(bare)
-                || ["_ZTh", "_ZTv", "_ZTc"]
-                    .iter()
-                    .any(|thunk| bare.starts_with(thunk))
-                || (bare.starts_with("_Z")
-                    && !bare.starts_with("_ZT")
-                    && demangle::itanium_symbol(bare).is_some_and(|symbol| {
-                        symbol.special.is_none() && symbol.text.contains('(')
-                    }));
-            if !function {
-                return None;
-            }
-            return Some(SlotTarget::Import(name.to_owned()));
-        }
-        match data.pointer(at) {
-            Some(value) if data.is_code(value) => Some(SlotTarget::Code(value)),
-            _ => None,
-        }
+    starts.sort_unstable();
+    let reader = Reader {
+        data,
+        groups,
+        starts,
+        inside_typeinfo: &inside_typeinfo,
     };
     for (word, class, offset_to_top) in headers {
         if model.vtables.len() >= MAX_VTABLES {
@@ -407,56 +398,7 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
             break;
         }
         let table = word + 8;
-        let mut slots = Vec::new();
-        let mut end = "non_code_word";
-        let mut slot = 0u64;
-        while slot <= MAX_SLOTS as u64 {
-            if slot == MAX_SLOTS as u64 {
-                end = "slot_bound";
-                break;
-            }
-            let at = table + 8 * slot;
-            if boundaries.contains(&at) {
-                end = "next_table";
-                break;
-            }
-            if let Some(target) = slot_at(at) {
-                slots.push(target);
-                slot += 1;
-                continue;
-            }
-            // Zero words between slots (GCC's destructors of an abstract
-            // class) are kept when a slot follows within four words.
-            if data.raw64(at) == Some(0) && !data.relocated(at) {
-                let mut run = 1u64;
-                let mut resumes = false;
-                while run <= 4 {
-                    let next = at + 8 * run;
-                    if boundaries.contains(&next) {
-                        break;
-                    }
-                    if slot_at(next).is_some() {
-                        resumes = true;
-                        break;
-                    }
-                    if data.raw64(next) != Some(0) || data.relocated(next) {
-                        break;
-                    }
-                    run += 1;
-                }
-                if resumes {
-                    for _ in 0..run {
-                        slots.push(SlotTarget::Null);
-                    }
-                    slot += run;
-                    continue;
-                }
-            }
-            if data.raw64(at).is_none() {
-                end = "unreadable";
-            }
-            break;
-        }
+        let (slots, end) = reader.slots(table, || without_virtual_bases(model, class));
         // A table without one slot is kept only when the loader writes its
         // typeinfo word (a relocated pointer): the same two words also occur
         // in relocation rows and other metadata.
@@ -477,6 +419,418 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
             stores: Vec::new(),
         });
     }
+    let mut extra = Vec::new();
+    for (word, class, offset_to_top) in foreign {
+        let table = word + 8;
+        let (slots, end) = reader.slots(table, || false);
+        let in_group = groups.end_of(table).is_some();
+        if !in_group
+            && slots
+                .iter()
+                .find(|slot| **slot != SlotTarget::Null)
+                .is_none()
+        {
+            continue;
+        }
+        extra.push(Extra {
+            class,
+            table: Vtable {
+                address: table,
+                class: None,
+                offset: -offset_to_top,
+                header: Some(word),
+                slots,
+                end,
+                source: Source::ItaniumRtti,
+                stores: Vec::new(),
+            },
+        });
+    }
+    extra
+}
+
+/// Table headers `(typeinfo word, class, offset to top)` whose typeinfo is
+/// another module's (the construction vtables of a class with virtual bases
+/// that derives from a class of a library), or one of this image that was
+/// not read. A typeinfo pointer after a zero word is in other data as well:
+/// the word must lie in the sized symbol of a vtable group, or the image
+/// must hold the address of the table (as a virtual table table does).
+fn foreign_headers(
+    image: &Image,
+    data: &Data,
+    groups: &Groups,
+    found: &BTreeMap<u64, &'static str>,
+    class_at: &HashMap<u64, usize>,
+    inside_typeinfo: &dyn Fn(u64) -> bool,
+) -> Vec<(u64, String, i64)> {
+    if image.info.format != "elf" {
+        return Vec::new();
+    }
+    let mut words: Vec<(u64, String)> = data
+        .bound
+        .iter()
+        .filter(|(word, name)| !data.defined.contains_key(word) && name.starts_with("_ZTI"))
+        .filter_map(|(&word, name)| Some((word, typeinfo_symbol_name(name)?)))
+        .collect();
+    // An image at a fixed address refers to its own copy of the typeinfo.
+    let copies: HashMap<u64, String> = super::elf_symbol_relocations_of(image, &[5], &[])
+        .map(|(copied, ..)| copied)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(at, name)| name.starts_with("_ZTI") && !class_at.contains_key(at))
+        .collect();
+    if !copies.is_empty() {
+        for word in data.words() {
+            if let Some(name) = data.pointer(word).and_then(|value| copies.get(&value))
+                && let Some(class) = typeinfo_symbol_name(name)
+            {
+                words.push((word, class));
+            }
+        }
+    }
+    for &(start, size, _) in &groups.rows {
+        for word in (start..start.saturating_add(size))
+            .step_by(8)
+            .take(MAX_SLOTS)
+        {
+            let Some(value) = data.pointer(word) else {
+                if data.raw64(word).is_none() {
+                    break;
+                }
+                continue;
+            };
+            if value != 0 && found.contains_key(&value) && !class_at.contains_key(&value) {
+                words.push((word, format!("typeinfo_{value:x}")));
+            }
+        }
+    }
+    let mut headers: Vec<(u64, String, i64)> = words
+        .into_iter()
+        .filter(|(word, _)| {
+            word % 8 == 0 && *word >= 8 && !inside_typeinfo(*word) && !data.relocated(word - 8)
+        })
+        .filter_map(|(word, class)| {
+            let offset = data.raw64(word - 8)? as i64;
+            (offset <= 0 && offset > -MAX_OFFSET_TO_TOP && offset % 4 == 0)
+                .then_some((word, class, offset))
+        })
+        .collect();
+    headers.sort_unstable();
+    headers.dedup_by_key(|&mut (word, ..)| word);
+    let mut wanted: HashSet<u64> = headers
+        .iter()
+        .map(|&(word, ..)| word + 8)
+        .filter(|&table| groups.end_of(table).is_none())
+        .collect();
+    if !wanted.is_empty() {
+        let mut held = HashSet::new();
+        held.extend(
+            data.relative
+                .values()
+                .filter(|value| wanted.contains(value)),
+        );
+        if data.loader.is_none() {
+            held.extend(
+                data.words()
+                    .filter_map(|word| data.pointer(word))
+                    .filter(|value| wanted.contains(value)),
+            );
+        }
+        wanted = held;
+    }
+    headers.retain(|&(word, ..)| groups.end_of(word + 8).is_some() || wanted.contains(&(word + 8)));
+    headers
+}
+
+/// Whether no class `class` derives from, directly or not, is a virtual
+/// base: its tables then hold no offsets but the one to the top.
+fn without_virtual_bases(model: &ClassModel, class: usize) -> bool {
+    let mut seen = HashSet::from([class]);
+    let mut work = vec![class];
+    while let Some(next) = work.pop() {
+        if model.classes[next].bases_partial {
+            return false;
+        }
+        for base in &model.classes[next].bases {
+            let Some(index) = base.class else {
+                return false;
+            };
+            if base.virtual_base {
+                return false;
+            }
+            if seen.insert(index) {
+                work.push(index);
+            }
+        }
+    }
+    true
+}
+
+/// Reads the slots of tables.
+struct Reader<'a> {
+    data: &'a Data,
+    groups: &'a Groups,
+    /// Where the header of each table (its offset to the top) lies,
+    /// ascending.
+    starts: Vec<u64>,
+    inside_typeinfo: &'a dyn Fn(u64) -> bool,
+}
+
+/// The function a word holds. In a table's sized group (`grouped`) every
+/// word that is bound to a symbol and is no typeinfo is a slot; elsewhere
+/// the symbol must be a function by its name, as static data is bound the
+/// same way.
+fn slot_word(data: &Data, at: u64, grouped: bool) -> Option<SlotTarget> {
+    if let Some(value) = data.pointer(at) {
+        return data.is_code(value).then_some(SlotTarget::Code(value));
+    }
+    let name = data.bound(at)?;
+    let bare = name.split('@').next().unwrap_or(name);
+    let function = pure_routine(bare)
+        || ["_ZTh", "_ZTv", "_ZTc"]
+            .iter()
+            .any(|thunk| bare.starts_with(thunk))
+        || (!bare.starts_with("_ZT")
+            && (grouped
+                || (bare.starts_with("_Z")
+                    && demangle::itanium_symbol(bare).is_some_and(|symbol| {
+                        symbol.special.is_none() && symbol.text.contains('(')
+                    }))));
+    function.then(|| SlotTarget::Import(name.to_owned()))
+}
+
+/// The run of zero words the loader does not write, from `at` to `stop`:
+/// at most `limit`.
+fn zeros(data: &Data, at: u64, stop: u64, limit: usize) -> usize {
+    (0..limit as u64)
+        .map(|word| at + 8 * word)
+        .take_while(|&at| at < stop && data.raw64(at) == Some(0) && !data.relocated(at))
+        .count()
+}
+
+impl Reader<'_> {
+    /// The slots of the table at `table`, and why they end
+    /// ([`Vtable::end`]). `no_offsets` says whether the class has no virtual
+    /// base, so that no other offsets precede the next table's header.
+    fn slots(&self, table: u64, no_offsets: impl Fn() -> bool) -> (Vec<SlotTarget>, &'static str) {
+        let group_end = self.groups.end_of(table);
+        let next = self
+            .starts
+            .get(self.starts.partition_point(|&start| start < table))
+            .copied();
+        let stop = next.unwrap_or(u64::MAX).min(group_end.unwrap_or(u64::MAX));
+        let at_next = next == Some(stop);
+        let slot_at = |at: u64| {
+            // A typeinfo object (its first word is bound too) ends a table.
+            if (self.inside_typeinfo)(at) {
+                return None;
+            }
+            slot_word(self.data, at, group_end.is_some())
+        };
+        let mut slots = Vec::new();
+        loop {
+            let at = table + 8 * slots.len() as u64;
+            if at >= stop {
+                return (slots, if at_next { "next_table" } else { "symbol_end" });
+            }
+            if let Some(target) = slot_at(at) {
+                if slots.len() == MAX_SLOTS {
+                    return (slots, "slot_bound");
+                }
+                slots.push(target);
+                continue;
+            }
+            if self.data.raw64(at).is_none() {
+                return (slots, "unreadable");
+            }
+            let run = zeros(self.data, at, stop, MAX_SLOTS + 1);
+            let after = at + 8 * run as u64;
+            // The destructors of an abstract class, which g++ writes as two
+            // zeros: slots where a slot follows, or where the table must
+            // end right after them.
+            let follows = after < stop && slot_at(after).is_some();
+            let last = after == stop && group_end.is_some() && (!at_next || no_offsets());
+            if run > 0
+                && slots.len() + run <= MAX_SLOTS
+                && (follows && (run == 2 || group_end.is_some()) || last && run == 2)
+            {
+                slots.extend(std::iter::repeat_n(SlotTarget::Null, run));
+                continue;
+            }
+            return (
+                slots,
+                match group_end {
+                    // Offsets of the next table may be zero too, and other
+                    // data after a table without a sized symbol.
+                    _ if run >= 2 && !follows => "zero_words",
+                    Some(_) if at_next && !follows => "next_table",
+                    _ if self
+                        .data
+                        .bound(at)
+                        .is_some_and(|name| !name.starts_with("_ZT"))
+                        && !(self.inside_typeinfo)(at) =>
+                    {
+                        "bound_word"
+                    }
+                    _ => "non_code_word",
+                },
+            );
+        }
+    }
+}
+
+/// The tables of the groups that hold no typeinfo pointer, by their sized
+/// symbols (`-fno-rtti`), and how many groups were not understood.
+/// `known` has the address points of the other tables.
+///
+/// The header of a table is its offset to the top and a zero for the
+/// typeinfo; offsets of virtual bases may precede it. The first table's
+/// offset is zero, a later one's negative.
+pub(super) fn symbol_tables(
+    data: &Data,
+    groups: &[(u64, u64, String)],
+    known: &std::collections::BTreeSet<u64>,
+) -> (Vec<Extra>, usize) {
+    enum Word {
+        Slot(SlotTarget),
+        Number(i64),
+    }
+    let mut tables = Vec::new();
+    let mut unread = 0;
+    let mut done = HashSet::new();
+    for (start, size, name) in groups {
+        let end = start.saturating_add(*size);
+        if start % 8 != 0 || known.range(start..=&end).next().is_some() || !done.insert(*start) {
+            continue;
+        }
+        // The bytes of another module's table, which the loader copies, are
+        // not in the image.
+        if data.raw64(*start).is_none() {
+            continue;
+        }
+        let mut words = Vec::new();
+        let mut at = *start;
+        while at < end && words.len() <= 2 * MAX_SLOTS {
+            match (slot_word(data, at, true), data.raw64(at)) {
+                (Some(slot), _) => words.push(Word::Slot(slot)),
+                (None, Some(raw)) if !data.relocated(at) => words.push(Word::Number(raw as i64)),
+                _ => break,
+            }
+            at += 8;
+        }
+        if at < end {
+            unread += 1;
+            continue;
+        }
+        let zero = |at: usize| matches!(words.get(at), Some(Word::Number(0)));
+        let slot = |at: usize| matches!(words.get(at), Some(Word::Slot(_)));
+        let next_slot = |from: usize| (from..words.len()).find(|&at| slot(at));
+        // Address points, with the offset to the top and where the words
+        // before each header begin.
+        let mut points: Vec<(usize, i64, usize)> = Vec::new();
+        let mut understood = true;
+        // A class with virtual bases and no virtual function has no slot.
+        let Some(first) = next_slot(0) else {
+            continue;
+        };
+        match (0..first).rev().take_while(|&at| zero(at)).count() {
+            4 if first == 4 => points.push((2, 0, 0)),
+            run if run >= 2 => points.push((first, 0, 0)),
+            _ => {
+                unread += 1;
+                continue;
+            }
+        }
+        let mut at = first;
+        while understood && at < words.len() {
+            if slot(at) {
+                at += 1;
+                continue;
+            }
+            let Some(next) = next_slot(at) else {
+                break;
+            };
+            let header = (at..next)
+                .rev()
+                .find(|&word| matches!(words[word], Word::Number(number) if number != 0));
+            match header {
+                None if next - at == 2 => {}
+                Some(header) => {
+                    let Word::Number(offset) = words[header] else {
+                        break;
+                    };
+                    let point = match next - header {
+                        2 => next,
+                        4 => next - 2,
+                        _ => 0,
+                    };
+                    if point == 0 || offset > 0 || offset <= -MAX_OFFSET_TO_TOP || offset % 4 != 0 {
+                        understood = false;
+                    } else {
+                        points.push((point, offset, at));
+                    }
+                }
+                None => understood = false,
+            }
+            if understood {
+                at = next;
+            }
+        }
+        if !understood {
+            unread += 1;
+        }
+        let class = demangle::itanium_symbol(name)
+            .map_or_else(|| name[4..].to_owned(), |symbol| symbol.qualified);
+        for (position, &(point, offset, _)) in points.iter().enumerate() {
+            // Up to the numbers before the next header, or to the end.
+            let next = points.get(position + 1);
+            let stop = next.map_or(if understood { words.len() } else { at }, |next| next.2);
+            let mut slots: Vec<SlotTarget> = words[point..stop]
+                .iter()
+                .map(|word| match word {
+                    Word::Slot(target) => target.clone(),
+                    Word::Number(_) => SlotTarget::Null,
+                })
+                .collect();
+            let zeros_at_end = slots
+                .iter()
+                .rev()
+                .take_while(|slot| **slot == SlotTarget::Null)
+                .count();
+            let mut why = if next.is_some() {
+                "next_table"
+            } else {
+                "symbol_end"
+            };
+            let numbers = words[stop..]
+                .iter()
+                .take_while(|word| matches!(word, Word::Number(0)));
+            if next.is_none() && !understood || next.is_some() && numbers.count() >= 2 {
+                why = "zero_words";
+            } else if next.is_none() && zeros_at_end != 0 && zeros_at_end != 2 {
+                slots.truncate(slots.len() - zeros_at_end);
+                why = "zero_words";
+            }
+            if slots.len() > MAX_SLOTS {
+                slots.truncate(MAX_SLOTS);
+                why = "slot_bound";
+            }
+            tables.push(Extra {
+                class: class.clone(),
+                table: Vtable {
+                    address: start + 8 * point as u64,
+                    class: None,
+                    offset: -offset,
+                    header: None,
+                    slots,
+                    end: why,
+                    source: Source::Symbol,
+                    stores: Vec::new(),
+                },
+            });
+        }
+    }
+    (tables, unread)
 }
 
 /// Members, constructors and destructors named by the image's function
@@ -575,7 +929,7 @@ enum Member {
 mod fuzz_regressions {
     use std::{collections::HashMap, path::Path};
 
-    use crate::classes::{Abi, ClassModel, Data, Symbols};
+    use crate::classes::{Abi, ClassModel, Data, Groups, Symbols};
     use crate::image::Image;
 
     #[test]
@@ -593,7 +947,7 @@ mod fuzz_regressions {
         };
         let mut model = ClassModel::empty(&image);
 
-        super::read(&image, &data, &symbols, &mut model);
+        super::read(&image, &data, &symbols, &Groups::read(&image), &mut model);
 
         assert_eq!(model.abi, Abi::Itanium);
         assert!(model.classes.is_empty());

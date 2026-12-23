@@ -3,7 +3,7 @@
 //! `zword class` shows ([`super::tools::read_class`]).
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     fs::OpenOptions,
     io::{self, BufWriter, Write},
     path::PathBuf,
@@ -12,9 +12,14 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Value, json};
 
-use super::{ClassModel, Extent, SlotTarget, Source, itanium::pure_routine, tools};
+use super::{
+    ClassModel, Data, Extent, Groups, SlotTarget, Source, Symbols, UNREAD_NAME, Vtable, demangle,
+    evidence, extent,
+    itanium::{self, pure_routine},
+    tools,
+};
 use crate::{
-    function_index::FunctionIndex,
+    function_index::{FunctionIndex, MAX_NAME_BYTES},
     onecall::{Session, hex},
 };
 
@@ -32,6 +37,11 @@ pub struct VtablesArgs {
     /// then gives the counts.
     #[arg(long)]
     pub out: Option<PathBuf>,
+    /// List also what may be an array of function addresses and no vtable:
+    /// code keeps its address, but not at the start of an object (source
+    /// `pointer_store`).
+    #[arg(long)]
+    pub inferred: bool,
 }
 
 impl VtablesArgs {
@@ -60,6 +70,42 @@ struct Counts {
     without_slots: usize,
     /// Tables whose slots were read up to [`super::MAX_SLOTS`].
     cut: usize,
+    /// Tables followed by zeros that may be slots.
+    zeros: usize,
+    /// Tables followed by a word bound to a symbol of an unknown kind.
+    bound: usize,
+    /// Slots whose symbol was not read.
+    unread: usize,
+    /// Slots whose function's name was not read to its end.
+    cut_names: usize,
+    /// Tables that may be arrays, not listed.
+    doubtful: usize,
+}
+
+/// A table to write.
+struct Listed {
+    class: String,
+    /// The position in the model, for a table it has.
+    position: Option<usize>,
+    table: Vtable,
+    extent: Extent,
+    source: &'static str,
+}
+
+/// The tables in address order, those of the model and those only their
+/// symbols, an imported typeinfo or the code that stores them tell of.
+struct Tables {
+    listed: Vec<Listed>,
+    /// What may be an array of functions.
+    doubtful: Vec<Listed>,
+    /// Names of the functions slots are bound to, by slot: the function
+    /// index leaves out long ones.
+    bound: HashMap<u64, String>,
+    /// The names of functions that are longer than the function index
+    /// keeps, and the functions whose name was not read to its end.
+    long: HashMap<u64, String>,
+    cut: HashSet<u64>,
+    reasons: Vec<String>,
 }
 
 /// A text as one field: no tab, line end or other control character, and
@@ -121,42 +167,228 @@ fn with_bases(model: &ClassModel, class: usize) -> BTreeSet<usize> {
     seen
 }
 
+/// Every table of the image.
+fn tables(
+    session: &Session<'_>,
+    index: &FunctionIndex,
+    model: &ClassModel,
+    refs: &crate::quick_refs::QuickRefs,
+) -> Result<Tables> {
+    let image = match session.image()? {
+        Ok((_, image)) => image,
+        Err(message) => return Err(anyhow!("no vtables were written: {message}")),
+    };
+    let data = Data::read(image, tools::loader(session, image));
+    let symbols = Symbols::read(index, model.format == "macho");
+    let groups = Groups::read(image);
+    let mut reasons = Vec::new();
+    let mut names: Vec<(u64, u64, String)> = Vec::new();
+    let mut long_groups: Vec<(u64, u64)> = Vec::new();
+    // A sized symbol names each group of an image without type information.
+    let read = image.elf_vtable_symbols(super::MAX_OBJECTS, &mut |start, size, name| {
+        match std::str::from_utf8(name) {
+            Ok(name) if name.len() <= super::MAX_NAME_BYTES => {
+                names.push((start, size, name.to_owned()));
+            }
+            _ => long_groups.push((start, start.saturating_add(size))),
+        }
+    });
+    if !groups.complete || read.is_err() {
+        reasons.push("the symbols of the vtables were not all read".to_owned());
+    }
+    // Tables whose typeinfo another module has.
+    let mut extra = if model.format == "elf" {
+        let mut scratch = ClassModel::empty(image);
+        itanium::read(image, &data, &symbols, &groups, &mut scratch)
+    } else {
+        Vec::new()
+    };
+    let known: BTreeSet<u64> = model
+        .vtables
+        .iter()
+        .filter(|table| table.source != Source::VtableStore)
+        .map(|table| table.address)
+        .chain(extra.iter().map(|extra| extra.table.address))
+        .collect();
+    extra.retain(|extra| !model.by_address.contains_key(&extra.table.address));
+    let (mut by_symbol, unread) = itanium::symbol_tables(&data, &names, &known);
+    let unread_groups = unread
+        + long_groups
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|&(start, end)| known.range(start..=end).next().is_none())
+            .count();
+    if unread_groups > 0 {
+        reasons.push(format!(
+            "{unread_groups} symbols of vtables name data that was not read as tables"
+        ));
+    }
+    let without_rtti = !by_symbol.is_empty();
+    extra.append(&mut by_symbol);
+    let stores = evidence::tables(image, &data, &symbols, &groups, index, refs, model);
+    let mut listed: Vec<Listed> = model
+        .vtables
+        .iter()
+        .enumerate()
+        .filter(|(_, table)| table.source != Source::VtableStore)
+        .map(|(position, table)| Listed {
+            class: table.class_name(model).into_owned(),
+            position: Some(position),
+            table: table.clone(),
+            extent: extent(image, &groups, table),
+            source: tools::source_name(table.source),
+        })
+        .collect();
+    listed.extend(extra.into_iter().map(|extra| Listed {
+        class: extra.class,
+        position: None,
+        extent: extent(image, &groups, &extra.table),
+        source: tools::source_name(extra.table.source),
+        table: extra.table,
+    }));
+    if listed.is_empty() {
+        reasons.push(
+            "no RTTI and no symbol of a vtable was found: only tables whose address code stores \
+             into an object are listed, and others may be missing"
+                .into(),
+        );
+    } else if without_rtti || !stores.tables.is_empty() {
+        reasons.push(
+            "some tables have no RTTI: others that no symbol or code told of may be missing".into(),
+        );
+    }
+    if image.laid_out_object() {
+        reasons.push(
+            "a relocatable object: tables that the linker completes may be missing or short".into(),
+        );
+    }
+    if stores.unfollowed {
+        reasons.push(
+            "not all code that refers to tables of functions was followed: tables without RTTI \
+             may be missing"
+                .into(),
+        );
+    }
+    let stored = |table: Vtable, source: &'static str| Listed {
+        class: table.class_name(model).into_owned(),
+        position: model.by_address.get(&table.address).copied(),
+        extent: extent(image, &groups, &table),
+        source,
+        table,
+    };
+    listed.extend(
+        stores
+            .tables
+            .into_iter()
+            .map(|table| stored(table, "vtable_store")),
+    );
+    listed.sort_by_key(|listed| listed.table.address);
+    listed.dedup_by_key(|listed| listed.table.address);
+    let doubtful = stores
+        .doubtful
+        .into_iter()
+        .map(|table| stored(table, "pointer_store"))
+        .collect::<Vec<_>>();
+    // The function index keeps the first bytes of a longer name.
+    let indexed = |function: u64| {
+        let function = index.at_entry(function)?;
+        let name = index.function_name(&function)?;
+        name.inferred_from.is_none().then_some(name.name)
+    };
+    let mut cut: HashMap<u64, &str> = HashMap::new();
+    for listed in listed.iter().chain(&doubtful) {
+        for target in &listed.table.slots {
+            if let SlotTarget::Code(function) = target
+                && let Some(name) = indexed(*function)
+                && name.len() + 4 > MAX_NAME_BYTES
+            {
+                cut.insert(*function, name);
+            }
+        }
+    }
+    let long = if cut.is_empty() {
+        HashMap::new()
+    } else {
+        image
+            .elf_full_names(&cut, super::MAX_NAME_BYTES, super::MAX_LONG_NAMES)
+            .unwrap_or_default()
+    };
+    let cut: HashSet<u64> = cut
+        .into_keys()
+        .filter(|function| !long.contains_key(function))
+        .collect();
+    let mut bound = HashMap::new();
+    for listed in &listed {
+        for (slot, target) in listed.table.slots.iter().enumerate() {
+            let at = listed.table.address + 8 * slot as u64;
+            if let SlotTarget::Code(function) = target
+                && data.defined.get(&at) == Some(function)
+                && let Some(name) = data.bound(at)
+                && name != UNREAD_NAME
+                && (cut.contains(function)
+                    || index
+                        .at_entry(*function)
+                        .is_none_or(|function| index.function_name(&function).is_none()))
+            {
+                bound.insert(at, name.to_owned());
+            }
+        }
+    }
+    Ok(Tables {
+        listed,
+        doubtful,
+        bound,
+        long,
+        cut,
+        reasons,
+    })
+}
+
 fn write_tables(
     out: &mut dyn Write,
     index: &FunctionIndex,
     model: &ClassModel,
-    extents: &[Extent],
-    query: Option<&str>,
+    tables: &Tables,
+    args: &VtablesArgs,
 ) -> io::Result<Counts> {
     let macho = model.format == "macho";
-    let needle = query.map(str::to_lowercase);
+    let needle = args.query.as_deref().map(str::to_lowercase);
     let members = members(model);
     let mut counts = Counts::default();
     writeln!(out, "{HEADER}")?;
-    for (position, table) in model.vtables.iter().enumerate() {
-        let class_name = table.class_name(model);
+    let mut rows: Vec<(&Listed, bool)> = tables
+        .listed
+        .iter()
+        .map(|listed| (listed, false))
+        .chain(tables.doubtful.iter().map(|listed| (listed, true)))
+        .collect();
+    rows.sort_by_key(|(listed, _)| listed.table.address);
+    for (listed, doubtful) in rows {
+        let table = &listed.table;
         if let Some(needle) = &needle {
             let raw = table
                 .class
                 .and_then(|class| model.classes[class].raw_name.as_deref());
-            if !class_name.to_lowercase().contains(needle)
+            if !listed.class.to_lowercase().contains(needle)
                 && !raw.is_some_and(|raw| raw.to_lowercase().contains(needle))
             {
                 continue;
             }
+        }
+        if doubtful && !args.inferred {
+            counts.doubtful += 1;
+            continue;
         }
         if table.slots.is_empty() {
             counts.without_slots += 1;
             continue;
         }
         counts.tables += 1;
-        let class_text = field(&class_name);
+        let class_text = field(&listed.class);
         let address = hex(table.address);
         let bases = table.class.map(|class| with_bases(model, class));
-        let extent = extents.get(position).copied().unwrap_or(Extent {
-            known: 0,
-            group_end: None,
-        });
+        let extent = listed.extent;
         // The symbol of the group states the end when the slots reach it,
         // or when the next table's header inside the group ends them.
         let after = table.address.saturating_add(8 * table.slots.len() as u64);
@@ -169,6 +401,8 @@ fn write_tables(
         {
             "observed"
         } else {
+            counts.zeros += usize::from(table.end == "zero_words");
+            counts.bound += usize::from(table.end == "bound_word");
             "inferred"
         };
         for (slot, target) in table.slots.iter().enumerate() {
@@ -182,10 +416,38 @@ fn write_tables(
                     {
                         defined_by = field(&model.classes[class].name);
                     }
-                    match tools::function_label(index, *address, macho) {
+                    let whole = tables
+                        .long
+                        .get(address)
+                        .or_else(|| tables.bound.get(&(table.address + 8 * slot as u64)))
+                        .map(|raw| {
+                            demangle::itanium_symbol(raw)
+                                .map_or_else(|| raw.clone(), |symbol| symbol.text)
+                        });
+                    let label = whole.or_else(|| {
+                        let name = tools::function_label(index, *address, macho)?;
+                        Some(if tables.cut.contains(address) {
+                            counts.cut_names += 1;
+                            format!("{name}...")
+                        } else {
+                            name
+                        })
+                    });
+                    match label {
                         Some(name) => (routine(&name).unwrap_or("code"), field(&name), "symbol"),
-                        None => ("code", field(&model.slot_name(position, slot)), "inferred"),
+                        None => (
+                            "code",
+                            field(&match listed.position {
+                                Some(position) => model.slot_name(position, slot),
+                                None => format!("{}::slot_{slot}", listed.class),
+                            }),
+                            "inferred",
+                        ),
                     }
+                }
+                SlotTarget::Import(name) if name == UNREAD_NAME => {
+                    counts.unread += 1;
+                    ("unread", "-".to_owned(), "-")
                 }
                 SlotTarget::Import(name) => {
                     (routine(name).unwrap_or("import"), field(name), "import")
@@ -198,7 +460,7 @@ fn write_tables(
                  {defined_by}\t{}\t{}\t{end}",
                 table.offset,
                 hex(8 * slot as u64),
-                tools::source_name(table.source),
+                listed.source,
                 if slot < extent.known {
                     "observed"
                 } else {
@@ -243,35 +505,65 @@ pub fn vtables(session: &Session<'_>, args: &VtablesArgs) -> Result<Value> {
         "no vtables were written: {}",
         model.unsupported.as_deref().unwrap_or_default()
     );
-    let mut reasons = model.partial_reasons.clone();
-    match session.references(&index, 1, 2, &|_| Value::Null)? {
-        Ok(refs) => {
-            let coverage = &refs.header.coverage;
-            if coverage.row_limit_reached
-                || coverage.decode_limit_reached
-                || coverage.unreadable_functions > 0
-            {
-                reasons.push(
-                    "not all code was read for the addresses it stores: tables without RTTI may \
-                     be missing"
-                        .into(),
-                );
-            }
-        }
+    let refs = match session.references(&index, 1, 2, &|_| Value::Null)? {
+        Ok(refs) => refs,
         Err(response) => return Err(unfinished(response)),
-    }
-    let extents = match session.image()? {
-        Ok((_, image)) => super::extents(image, &model),
-        Err(message) => return Err(anyhow!("no vtables were written: {message}")),
     };
+    let tables = tables(session, &index, &model, &refs)?;
+    let mut reasons = model.partial_reasons.clone();
+    reasons.extend(tables.reasons.iter().cloned());
+    let coverage = &refs.header.coverage;
+    if coverage.row_limit_reached
+        || coverage.decode_limit_reached
+        || coverage.unreadable_functions > 0
+    {
+        reasons.push(
+            "not all code was read for the addresses it stores: tables without RTTI may be \
+             missing"
+                .into(),
+        );
+    }
     let mut write = |out: &mut dyn Write| -> io::Result<Counts> {
         let mut out = BufWriter::new(out);
-        let counts = write_tables(&mut out, &index, &model, &extents, args.query.as_deref())?;
+        let counts = write_tables(&mut out, &index, &model, &tables, args)?;
         if counts.cut > 0 {
             reasons.push(format!(
                 "{} tables have more than the {} slots read",
                 counts.cut,
                 super::MAX_SLOTS
+            ));
+        }
+        if counts.zeros > 0 {
+            reasons.push(format!(
+                "{} tables are followed by zeros that may be slots of theirs (destructors of an \
+                 abstract class) or offsets of the next table",
+                counts.zeros
+            ));
+        }
+        if counts.bound > 0 {
+            reasons.push(format!(
+                "{} tables are followed by a word bound to a symbol that does not say whether it \
+                 is a function: slots may be missing",
+                counts.bound
+            ));
+        }
+        if counts.unread > 0 {
+            reasons.push(format!(
+                "{} slots are bound to a symbol that was not read",
+                counts.unread
+            ));
+        }
+        if counts.cut_names > 0 {
+            reasons.push(format!(
+                "{} slots have a name of which only the first {MAX_NAME_BYTES} bytes were read",
+                counts.cut_names
+            ));
+        }
+        if counts.doubtful > 0 {
+            reasons.push(format!(
+                "{} tables of function addresses were left out, as nothing says whether they are \
+                 vtables or arrays: --inferred lists them",
+                counts.doubtful
             ));
         }
         for reason in &reasons {
@@ -308,10 +600,13 @@ pub fn vtables(session: &Session<'_>, args: &VtablesArgs) -> Result<Value> {
         "slots": counts.slots,
         "tables_without_slots": counts.without_slots,
     });
+    if counts.doubtful > 0 {
+        reply["left_out"] = json!(counts.doubtful);
+    }
     if !reasons.is_empty() {
         reply["partial_reasons"] = json!(reasons);
     }
-    let note = if model.classes.is_empty() && model.vtables.is_empty() {
+    let note = if model.classes.is_empty() && counts.tables == 0 && args.query.is_none() {
         Some(tools::NO_RTTI.to_owned())
     } else if counts.tables + counts.without_slots == 0 && args.query.is_some() {
         Some("No table is of a class whose name contains the query.".to_owned())
