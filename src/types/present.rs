@@ -79,7 +79,7 @@ use super::{
     flow,
     layout::{self, PathStep},
     model::{Abi, DefKind, Encoding, Signature, Ty, TypeDef},
-    operand,
+    operand, ranges,
     store::{self, Resolvers},
     value::{self, Kind},
 };
@@ -408,6 +408,10 @@ struct Context<'a> {
     /// The objects whose table pointer a variable holds
     /// ([`flow::Body::tables`]).
     tables: HashMap<String, flow::Write>,
+    /// What the text says of its variables at each line.
+    ranges: ranges::Ranges,
+    /// The address of the line at hand.
+    source: Option<u64>,
     /// Whether a class and its bases have one member of a name
     /// ([`Self::one_member`]).
     one_member: std::cell::RefCell<HashMap<(String, String), bool>>,
@@ -1206,6 +1210,8 @@ fn apply_under(
         unnamed_params: unnamed.clone(),
         aliased_slots: HashSet::new(),
         tables: HashMap::new(),
+        ranges: Default::default(),
+        source: None,
         one_member: Default::default(),
         void_calls: HashMap::new(),
         result_vars: HashMap::new(),
@@ -1295,6 +1301,8 @@ fn apply_under(
     context.global_names = global_names(function.iter().chain(lines));
     context.structs = body.structs.clone();
     context.tables = body.tables();
+    let whole = if function.is_empty() { lines } else { function };
+    context.ranges = ranges::Ranges::read(whole, &body.params);
     // A variable written once, with the result of a direct call.
     context.result_vars = body
         .vars
@@ -3444,6 +3452,7 @@ impl Context<'_> {
 
     fn line(&mut self, line: &SourceLine, edits: &mut Vec<LineEdit>) {
         let text = line.text.as_str();
+        self.source = line.source.as_ref().map(|source| source.address);
         self.float_reads.borrow_mut().clear();
         self.places.borrow_mut().clear();
         self.enum_arguments.borrow_mut().clear();
@@ -7407,7 +7416,7 @@ fn looped(code: &str) -> bool {
 /// The names `code` gives a value, with where it is written and whether it
 /// is combined with what they hold: `v1 = x`, `uint8_t *v1 = x`, `v1 += x`,
 /// `v1++`.
-fn assignments(code: &str) -> Vec<(&str, (usize, usize), bool)> {
+pub(super) fn assignments(code: &str) -> Vec<(&str, (usize, usize), bool)> {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let mut out = Vec::new();
     let mut at = 0;

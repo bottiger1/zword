@@ -1,0 +1,877 @@
+//! What the conditions of the text say of its variables at a place in it:
+//! the values one may have there, and which others it was computed from that
+//! have not changed since.
+//!
+//! The text is read by its blocks. What a condition says holds in the arm it
+//! leads to, behind an arm that leaves (`if (i > 7) return;`), and until a
+//! line gives the variable another value. A loop forgets what it changes, a
+//! label everything. What is found chooses between names for one address, and
+//! is never what a value is computed by.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use super::operand;
+use super::present::assignments;
+use crate::decompile::SourceLine;
+
+/// The most lines and block depth read.
+const MAX_LINES: usize = 100_000;
+const MAX_DEPTH: usize = 256;
+
+/// What is known of a value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Bounds {
+    /// It is none below and none above.
+    pub least: Option<i64>,
+    pub most: Option<i64>,
+    /// The code itself names it as one it may have: the constant a loop
+    /// starts from or ends at, or a comparison leaves. That an unsigned
+    /// value is not negative says nothing of the kind.
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+}
+
+impl Bounds {
+    fn and(self, other: Bounds) -> Bounds {
+        let tighter = |a: Option<i64>, b: Option<i64>, pick: fn(i64, i64) -> i64| match (a, b) {
+            (Some(a), Some(b)) => Some(pick(a, b)),
+            (a, b) => a.or(b),
+        };
+        Bounds {
+            least: tighter(self.least, other.least, i64::max),
+            most: tighter(self.most, other.most, i64::min),
+            from: tighter(self.from, other.from, i64::max),
+            to: tighter(self.to, other.to, i64::min),
+        }
+    }
+
+    fn plus(self, by: i64) -> Bounds {
+        let add = |value: Option<i64>| value.and_then(|value| value.checked_add(by));
+        Bounds {
+            least: add(self.least),
+            most: add(self.most),
+            from: add(self.from),
+            to: add(self.to),
+        }
+    }
+}
+
+/// What one comparison says of a variable.
+#[derive(Debug, Clone, PartialEq)]
+struct Known {
+    name: String,
+    bounds: Bounds,
+    /// It is not this value.
+    not: Option<i64>,
+}
+
+/// `var`, computed from `from`, neither changed since.
+#[derive(Debug, Clone, PartialEq)]
+struct Link {
+    name: String,
+    from: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct State {
+    known: Vec<Known>,
+    links: Vec<Link>,
+}
+
+/// The arms of an `if` so far.
+#[derive(Debug, Default)]
+struct Arms {
+    /// What the conditions not met say, and the only one met.
+    unmet: Vec<Known>,
+    met: Vec<Known>,
+    count: usize,
+    /// What holds behind the arms, all but those that leave, and what those
+    /// change.
+    behind: Vec<Known>,
+    leaving: bool,
+    changed: HashSet<String>,
+}
+
+#[derive(Debug, Default)]
+struct Block {
+    state: State,
+    arms: Option<Arms>,
+    switch: bool,
+    /// The last statement goes elsewhere.
+    leaves: bool,
+    changed: HashSet<String>,
+}
+
+/// Each line of a function's text with what is known where it starts.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Ranges {
+    lines: HashMap<(String, Option<u64>), Option<Arc<State>>>,
+    /// Of every value a variable gets, by where it counts from and to.
+    counted: HashMap<String, Bounds>,
+    /// The variables declared as signed integers.
+    signed: HashSet<String>,
+}
+
+fn key(line: &SourceLine) -> (String, Option<u64>) {
+    let at = line.source.as_ref().map(|source| source.address);
+    (line.text.clone(), at)
+}
+
+fn trim(code: &str, mut from: usize, mut to: usize) -> (usize, usize) {
+    loop {
+        to = from + code[from..to].trim_end().len();
+        from = to - code[from..to].trim_start().len();
+        if code[from..to].starts_with('(')
+            && matches!(
+                operand::enclosing(code, from + 1, from + 1),
+                Ok(Some((open, close))) if open == from && close + 1 == to
+            )
+        {
+            from += 1;
+            to -= 1;
+        } else {
+            return (from, to);
+        }
+    }
+}
+
+fn identifier(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// The names `code` mentions.
+fn names(code: &str) -> impl Iterator<Item = &str> {
+    code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|word| identifier(word))
+}
+
+fn constant(code: &str, from: usize, to: usize) -> Option<i64> {
+    let (from, to) = trim(code, from, to);
+    let text = &code[from..to];
+    if let Some(positive) = text.strip_prefix('-') {
+        return i64::try_from(operand::number(positive)?).ok().map(|n| -n);
+    }
+    // More may be a negative number of 32 bits.
+    let value = operand::number(text)?;
+    (value < 0x8000_0000).then_some(value as i64)
+}
+
+/// Whether the statement `code` goes elsewhere.
+fn leaves(code: &str) -> bool {
+    let word = |word: &str| {
+        code.strip_prefix(word)
+            .is_some_and(|rest| rest.starts_with([' ', ';']))
+    };
+    word("return") || word("break") || word("continue") || word("goto")
+}
+
+/// Where the condition behind `word` (`if`, `while`) of the line starts and
+/// ends: what stands in its parentheses.
+fn condition(code: &str, word: &str) -> Option<(usize, usize)> {
+    let open = code.find(&format!("{word} ("))? + word.len() + 1;
+    match operand::enclosing(code, open + 1, open + 1) {
+        Ok(Some((found, close))) if found == open => Some((open + 1, close)),
+        _ => None,
+    }
+}
+
+impl Ranges {
+    /// Reads the text of a function whose parameters are `params`.
+    pub(crate) fn read(function: &[SourceLine], params: &[String]) -> Ranges {
+        if function.len() > MAX_LINES {
+            return Ranges::default();
+        }
+        let Some(codes) = function
+            .iter()
+            .map(|line| operand::code(&line.text))
+            .collect::<Option<Vec<String>>>()
+        else {
+            return Ranges::default();
+        };
+        let mut writes: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut taken: HashSet<&str> = HashSet::new();
+        let mut out = Ranges::default();
+        for (at, code) in codes.iter().enumerate() {
+            for (name, ..) in assignments(code) {
+                writes.entry(name).or_default().push(at);
+            }
+            // `&v1` may be written by anyone, `&v1->x` is another place.
+            for (and, _) in code.match_indices('&') {
+                let after = &code[and + 1..];
+                let name = names(after).next().filter(|name| after.starts_with(name));
+                let of = |name: &&str| !after[name.len()..].starts_with(['-', '.', '[']);
+                taken.extend(name.filter(of).filter(|_| !code[..and].ends_with('&')));
+            }
+            // `int32_t v1, v2;`, `f(int a, uint64_t b)`.
+            let mut before = "";
+            for part in code
+                .split([' ', '(', ',', ';'])
+                .filter(|part| !part.is_empty())
+            {
+                // `(int)x` declares nothing.
+                let part = part.trim_end_matches(')');
+                if matches!(before, "int" | "int32_t" | "int64_t" | "long") && identifier(part) {
+                    out.signed.insert(part.to_owned());
+                    let declares = code.trim_start().starts_with("int");
+                    before = if declares && !code.contains('(') {
+                        before
+                    } else {
+                        part
+                    };
+                } else {
+                    before = part;
+                }
+            }
+        }
+        out.count(&codes, params, &taken);
+        if out.blocks(function, &codes, &writes, &taken).is_none() {
+            out.lines.clear();
+        }
+        out
+    }
+
+    /// Follows the blocks; None where they are not read.
+    fn blocks(
+        &mut self,
+        function: &[SourceLine],
+        codes: &[String],
+        writes: &HashMap<&str, Vec<usize>>,
+        taken: &HashSet<&str>,
+    ) -> Option<()> {
+        // Where the block each line opens ends.
+        let mut ends: HashMap<usize, usize> = HashMap::new();
+        let mut open = Vec::new();
+        for (at, code) in codes.iter().enumerate() {
+            let code = code.trim();
+            if code.starts_with('}') {
+                ends.insert(open.pop()?, at);
+            }
+            if code.ends_with('{') {
+                open.push(at);
+            }
+            if open.len() > MAX_DEPTH {
+                return None;
+            }
+        }
+        if !open.is_empty() {
+            return None;
+        }
+        let written = |name: &str, from: usize, to: usize| {
+            writes.get(name).is_some_and(|lines| {
+                let first = lines.partition_point(|line| *line < from);
+                lines.get(first).is_some_and(|line| *line <= to)
+            })
+        };
+        let mut stack = vec![Block::default()];
+        let mut shared: Option<Arc<State>> = None;
+        for (at, whole) in codes.iter().enumerate() {
+            let code = whole.trim();
+            let mut arms = None;
+            if code.starts_with('}') {
+                let closed = stack.pop()?;
+                shared = None;
+                let outer = stack.last_mut()?;
+                outer.changed.extend(closed.changed.iter().cloned());
+                if let Some(mut known) = closed.arms {
+                    known.close(closed.leaves, closed.changed);
+                    if code.starts_with("} else") {
+                        arms = Some(known);
+                    } else {
+                        outer.state.known.extend(known.after());
+                    }
+                }
+                outer.leaves = false;
+            }
+            let label = code.ends_with(':') && identifier(&code[..code.len() - 1]);
+            let case = code.starts_with("case ") || code.starts_with("default:");
+            if label || case {
+                // Reached from elsewhere: a `case` from the head of the
+                // `switch`, a label from anywhere.
+                let from = match stack.iter().rposition(|block| block.switch) {
+                    Some(at) if case => at,
+                    _ => 0,
+                };
+                for block in &mut stack[from..] {
+                    block.state = State::default();
+                    if let Some(arms) = &mut block.arms {
+                        arms.forget();
+                    }
+                }
+                shared = None;
+            }
+            let opens = code.ends_with('{');
+            let repeats = opens
+                && (code.starts_with("while (")
+                    || code.starts_with("for (")
+                    || code.starts_with("do "));
+            if repeats {
+                let end = *ends.get(&at)?;
+                for block in &mut stack {
+                    block.forget(&|name| written(name, at, end));
+                }
+                shared = None;
+            }
+            let state = shared.get_or_insert_with(|| {
+                let mut all = State::default();
+                for block in &stack {
+                    all.known.extend(block.state.known.iter().cloned());
+                    all.links.extend(block.state.links.iter().cloned());
+                }
+                Arc::new(all)
+            });
+            // Two lines alike: what is known at both is not looked for.
+            self.lines
+                .entry(key(&function[at]))
+                .and_modify(|known| *known = None)
+                .or_insert_with(|| Some(Arc::clone(state)));
+            // What the line changes, itself or through a pointer.
+            let given = assignments(code);
+            let through = code
+                .split_once(" = ")
+                .map(|(place, _)| place)
+                .filter(|place| place.starts_with('*') || place.ends_with("->field_0"))
+                .map(|place| place.strip_suffix("->field_0").unwrap_or(place))
+                .and_then(|place| place.rsplit([')', '*']).next())
+                .filter(|name| identifier(name));
+            let gives = |name: &str| given.iter().any(|(given, ..)| *given == name);
+            if !given.is_empty() || through.is_some() {
+                shared = None;
+                for block in &mut stack {
+                    block.forget(&gives);
+                    block.state.links.retain(|link| {
+                        !link.from.iter().any(|name| Some(name.as_str()) == through)
+                    });
+                }
+                stack
+                    .last_mut()?
+                    .changed
+                    .extend(given.iter().map(|(name, ..)| (*name).to_owned()));
+            }
+            let read = |known: Vec<Known>| -> Vec<Known> {
+                known
+                    .into_iter()
+                    .filter(|known| !taken.contains(known.name.as_str()) && !gives(&known.name))
+                    .collect()
+            };
+            if opens {
+                shared = None;
+                let mut block = Block {
+                    switch: code.starts_with("switch ("),
+                    ..Block::default()
+                };
+                if let Some((from, to)) =
+                    condition(code, "if").filter(|_| code.starts_with("if (") || arms.is_some())
+                {
+                    let mut now = arms.unwrap_or_default();
+                    let unmet = read(self.comparisons(code, from, to, false));
+                    let met = read(self.comparisons(code, from, to, true));
+                    block.state.known = now.unmet.clone();
+                    block.state.known.extend(met.iter().cloned());
+                    // Of the first condition alone.
+                    now.met = if now.count == 0 { met } else { Vec::new() };
+                    now.count += 1;
+                    now.unmet.extend(unmet);
+                    block.arms = Some(now);
+                } else if let Some(mut now) = arms {
+                    now.count += 1;
+                    block.state.known = now.unmet.clone();
+                    block.arms = Some(now);
+                } else if let Some((from, to)) =
+                    condition(code, "while").filter(|_| code.starts_with("while ("))
+                {
+                    block.state.known = read(self.comparisons(code, from, to, true));
+                } else if let Some((from, to)) = for_condition(code) {
+                    // The header's own steps come before it is tested.
+                    block.state.known = self.comparisons(code, from, to, true);
+                    block
+                        .state
+                        .known
+                        .retain(|known| !taken.contains(known.name.as_str()));
+                }
+                stack.push(block);
+                continue;
+            }
+            let block = stack.last_mut()?;
+            if code.is_empty() {
+                continue;
+            }
+            block.leaves = leaves(code);
+            if code.starts_with("if (")
+                && let Some((from, to)) = condition(code, "if")
+            {
+                if leaves(code[to + 1..].trim_start()) {
+                    let known = read(self.comparisons(code, from, to, false));
+                    block.state.known.extend(known);
+                    shared = None;
+                }
+            } else if let [(name, (from, to), false)] = given[..]
+                && !taken.contains(name)
+                && code.ends_with(';')
+            {
+                let from: Vec<String> = names(&code[from..to])
+                    .filter(|from| *from != name && !taken.contains(from))
+                    .map(str::to_owned)
+                    .collect();
+                if !from.is_empty() {
+                    let name = name.to_owned();
+                    block.state.links.push(Link { name, from });
+                    shared = None;
+                }
+            }
+        }
+        (stack.len() == 1).then_some(())
+    }
+
+    /// Finds the variables that count: every value given is a constant, or
+    /// one of them and a constant of one sign more.
+    fn count(&mut self, codes: &[String], params: &[String], taken: &HashSet<&str>) {
+        #[derive(Clone, Copy)]
+        enum Given<'a> {
+            Constant(i64),
+            Added(&'a str, i64),
+        }
+        let mut given: HashMap<&str, Option<Vec<Given>>> = HashMap::new();
+        for code in codes {
+            for (name, (from, to), combined) in assignments(code) {
+                let value = if combined {
+                    None
+                } else if let Some(value) = constant(code, from, to) {
+                    Some(Given::Constant(value))
+                } else {
+                    self.place(code, from, to)
+                        .map(|(from, by, _)| Given::Added(from, by))
+                };
+                let values = given.entry(name).or_insert_with(|| Some(Vec::new()));
+                match (values.as_mut(), value) {
+                    (Some(values), Some(value)) => values.push(value),
+                    _ => *values = None,
+                }
+            }
+        }
+        for name in params
+            .iter()
+            .map(String::as_str)
+            .chain(taken.iter().copied())
+        {
+            given.insert(name, None);
+        }
+        // The least of a variable that only goes up, `sign` 1, or the
+        // greatest of one that only goes down, all times `sign`.
+        fn start<'a>(
+            name: &'a str,
+            sign: i64,
+            given: &HashMap<&'a str, Option<Vec<Given<'a>>>>,
+            passed: &mut Vec<&'a str>,
+            steps: &mut usize,
+        ) -> Option<i64> {
+            if passed.contains(&name) {
+                return Some(i64::MAX);
+            }
+            *steps += 1;
+            if passed.len() > 8 || *steps > 64 {
+                return None;
+            }
+            passed.push(name);
+            let mut least = i64::MAX;
+            for value in given.get(name)?.as_ref()? {
+                least = least.min(match *value {
+                    Given::Constant(value) => value * sign,
+                    Given::Added(from, by) if by * sign >= 0 => {
+                        start(from, sign, given, passed, steps)?.saturating_add(by * sign)
+                    }
+                    Given::Added(..) => return None,
+                });
+            }
+            passed.pop();
+            Some(least)
+        }
+        // The constants the loops end at.
+        let mut ends: Vec<Known> = Vec::new();
+        for code in codes {
+            let code = code.trim();
+            let (span, met) = if code.starts_with("if (") {
+                let span = condition(code, "if")
+                    .filter(|(_, to)| code[to + 1..].trim_start().starts_with("break;"));
+                (span, false)
+            } else if code.starts_with("for (") {
+                (for_condition(code), true)
+            } else if code.starts_with("while (") || code.starts_with("} while (") {
+                (condition(code, "while"), true)
+            } else {
+                (None, false)
+            };
+            if let Some((from, to)) = span {
+                ends.extend(self.comparisons(code, from, to, met));
+            }
+        }
+        for &name in given.keys() {
+            for sign in [1, -1] {
+                let Some(first) = start(name, sign, &given, &mut Vec::new(), &mut 0)
+                    .filter(|first| *first != i64::MAX)
+                    .map(|first| first * sign)
+                else {
+                    continue;
+                };
+                let steps = given[name]
+                    .iter()
+                    .flatten()
+                    .any(|value| matches!(value, Given::Added(_, by) if *by != 0));
+                // A copy of it is compared with the end too.
+                let copy = |other: &str| {
+                    other == name
+                        || matches!(given.get(other), Some(Some(values)) if matches!(
+                            values[..], [Given::Added(from, 0)] if from == name
+                        ))
+                };
+                let last = ends
+                    .iter()
+                    .filter(|_| steps)
+                    .filter(|end| copy(&end.name))
+                    .filter_map(|end| match end.not {
+                        Some(not) => not.checked_sub(sign),
+                        None if sign == 1 => end.bounds.to,
+                        None => end.bounds.from,
+                    })
+                    .filter(|last| last * sign >= first * sign)
+                    .min_by_key(|last| last * sign);
+                let bounds = self.counted.entry(name.to_owned()).or_default();
+                // A step of 1 may come before the use.
+                let one = given[name].iter().flatten().all(|value| {
+                    matches!(value, Given::Constant(_))
+                        || matches!(value, Given::Added(_, by) if by * sign <= 1)
+                });
+                let past = last.filter(|_| one).and_then(|last| last.checked_add(sign));
+                let found = match sign {
+                    1 => Bounds {
+                        least: Some(first),
+                        from: Some(first),
+                        to: last,
+                        most: past,
+                    },
+                    _ => Bounds {
+                        most: Some(first),
+                        to: Some(first),
+                        from: last,
+                        least: past,
+                    },
+                };
+                *bounds = bounds.and(found);
+            }
+        }
+    }
+
+    /// The variable `code[from..to]` is, with what is added and whether the
+    /// value is taken as a signed one.
+    fn place<'c>(&self, code: &'c str, from: usize, to: usize) -> Option<(&'c str, i64, bool)> {
+        let (from, to) = trim(code, from, to);
+        let text = &code[from..to];
+        if identifier(text) {
+            return Some((text, 0, self.signed.contains(text)));
+        }
+        match operand::operators(code, from, to)[..] {
+            [] => {
+                let (cast, _) = text.strip_prefix('(')?.split_once(')')?;
+                // Fewer bytes hold another value.
+                operand::integer(cast).filter(|bytes| *bytes >= 4)?;
+                let (name, by, _) = self.place(code, from + cast.len() + 2, to)?;
+                Some((name, by, cast.starts_with("int")))
+            }
+            [ref operator] if matches!(operator.text, "+" | "-") => {
+                let (name, by, signed) = self.place(code, from, operator.at)?;
+                let more = constant(code, operator.end(), to)?;
+                let more = if operator.text == "-" { -more } else { more };
+                Some((name, by.checked_add(more)?, signed))
+            }
+            _ => None,
+        }
+    }
+
+    /// What the condition `code[from..to]` says where it is `met`, or is
+    /// not.
+    fn comparisons(&self, code: &str, from: usize, to: usize, met: bool) -> Vec<Known> {
+        let (from, to) = trim(code, from, to);
+        if code[from..to].starts_with('!') && operand::operators(code, from, to).is_empty() {
+            return self.comparisons(code, from + 1, to, !met);
+        }
+        let operators = operand::operators(code, from, to);
+        let Some(lowest) = operators.iter().map(|operator| operator.precedence()).min() else {
+            return Vec::new();
+        };
+        if lowest == if met { operand::BOTH } else { operand::EITHER } {
+            let mut out = Vec::new();
+            let mut at = from;
+            for operator in operators.iter().filter(|one| one.precedence() == lowest) {
+                out.extend(self.comparisons(code, at, operator.at, met));
+                at = operator.end();
+            }
+            out.extend(self.comparisons(code, at, to, met));
+            return out;
+        }
+        let mut relations = operators.iter().filter(|operator| {
+            matches!(operator.precedence(), operand::RELATION | operand::EQUALITY)
+        });
+        let (Some(relation), None) = (relations.next(), relations.next()) else {
+            return Vec::new();
+        };
+        if !matches!(lowest, operand::RELATION | operand::EQUALITY) {
+            return Vec::new();
+        }
+        let (left, right) = ((from, relation.at), (relation.end(), to));
+        let (place, value, turned) = if let Some(value) = constant(code, right.0, right.1) {
+            (left, value, false)
+        } else if let Some(value) = constant(code, left.0, left.1) {
+            (right, value, true)
+        } else {
+            return Vec::new();
+        };
+        let Some((name, by, signed)) = self.place(code, place.0, place.1) else {
+            return Vec::new();
+        };
+        let text = match (relation.text, turned) {
+            ("<", true) => ">",
+            (">", true) => "<",
+            ("<=", true) => ">=",
+            (">=", true) => "<=",
+            (text, _) => text,
+        };
+        let text = match (text, met) {
+            (text, true) => text,
+            ("<", false) => ">=",
+            (">", false) => "<=",
+            ("<=", false) => ">",
+            (">=", false) => "<",
+            ("==", false) => "!=",
+            _ => "==",
+        };
+        let mut not = None;
+        let up = |value: i64| Bounds {
+            to: Some(value),
+            most: Some(value),
+            least: (!signed).then_some(0),
+            // `i - 8 <= 7` starts at 8.
+            from: (!signed && by != 0).then_some(0),
+        };
+        let down = |value: i64| Bounds {
+            from: Some(value),
+            // An unsigned value may be a negative number.
+            least: signed.then_some(value),
+            ..Bounds::default()
+        };
+        let bounds = match text {
+            "<" => up(value - 1),
+            "<=" => up(value),
+            ">" if signed || by == 0 => down(value + 1),
+            ">=" if signed || by == 0 => down(value),
+            "==" => Bounds {
+                least: Some(value),
+                most: Some(value),
+                from: Some(value),
+                to: Some(value),
+            },
+            "!=" => {
+                not = value.checked_sub(by);
+                Bounds::default()
+            }
+            _ => return Vec::new(),
+        };
+        vec![Known {
+            name: name.to_owned(),
+            bounds: bounds.plus(-by),
+            not,
+        }]
+    }
+
+    /// What the conditions on the line itself say at `at`: those before in a
+    /// chain of `&&` or `||`, that of a `?`, and that of `if (c) x;`.
+    fn on_line(&self, code: &str, at: usize) -> Vec<Known> {
+        let mut out = Vec::new();
+        let lead = code.len() - code.trim_start().len();
+        if code[lead..].starts_with("if (")
+            && let Some((from, to)) = condition(code, "if")
+            && at > to
+        {
+            out.extend(self.comparisons(code, from, to, true));
+        }
+        let (mut start, mut end) = (at, at);
+        loop {
+            let (from, to) = match operand::enclosing(code, start, end) {
+                Ok(Some((open, close))) => (open + 1, close),
+                Ok(None) => (lead, code.len()),
+                Err(()) => return out,
+            };
+            let operators = operand::operators(code, from, to);
+            // The operand the place is in, between commas.
+            let comma = |operator: &&operand::Operator| operator.precedence() <= operand::ASSIGN;
+            let first = (operators.iter().filter(comma))
+                .filter(|operator| operator.at < at)
+                .map(|operator| operator.end())
+                .max()
+                .unwrap_or(from);
+            let last = (operators.iter().filter(comma))
+                .filter(|operator| operator.at > at)
+                .map(|operator| operator.at)
+                .min()
+                .unwrap_or(to);
+            let inside: Vec<_> = operators
+                .iter()
+                .filter(|operator| first <= operator.at && operator.at < last)
+                .collect();
+            let chosen: Vec<_> = inside
+                .iter()
+                .filter(|operator| operator.precedence() == operand::CONDITION)
+                .collect();
+            let first = first
+                + if code[first..].starts_with("return ") {
+                    7
+                } else {
+                    0
+                };
+            if let [question, colon] = chosen[..]
+                && question.text == "?"
+                && at > question.at
+            {
+                out.extend(self.comparisons(code, first, question.at, at < colon.at));
+            } else if chosen.is_empty() {
+                for (precedence, met) in [(operand::BOTH, true), (operand::EITHER, false)] {
+                    let mut chain = inside
+                        .iter()
+                        .filter(|operator| operator.precedence() <= operand::BOTH);
+                    if !chain.all(|operator| operator.precedence() == precedence) {
+                        continue;
+                    }
+                    let mut before = first;
+                    for operator in inside.iter().filter(|one| one.precedence() == precedence) {
+                        if operator.at > at {
+                            break;
+                        }
+                        out.extend(self.comparisons(code, before, operator.at, met));
+                        before = operator.end();
+                    }
+                }
+            }
+            if from == lead && to == code.len() {
+                return out;
+            }
+            (start, end) = (from - 1, to + 1);
+        }
+    }
+
+    /// The state where the line of that text and address starts.
+    fn state(&self, (text, address): (&str, Option<u64>)) -> Option<&State> {
+        self.lines.get(&(text.to_owned(), address))?.as_deref()
+    }
+
+    /// What is known of the value `term` where it stands at `at` of the line.
+    pub(crate) fn bounds(&self, line: (&str, Option<u64>), at: usize, term: &str) -> Bounds {
+        let Some(code) = operand::code(line.0) else {
+            return Bounds::default();
+        };
+        let (from, to) = trim(term, 0, term.len());
+        // `i & 15`.
+        if let [operator] = &operand::operators(term, from, to)[..]
+            && operator.text == "&"
+            && let Some(mask) = constant(term, operator.end(), to)
+            && mask >= 0
+        {
+            return Bounds {
+                least: Some(0),
+                most: Some(mask),
+                from: None,
+                to: Some(mask),
+            };
+        }
+        let Some((name, by, _)) = self.place(term, from, to) else {
+            return Bounds::default();
+        };
+        let mut known = self.on_line(&code, at);
+        if let Some(state) = self.state(line) {
+            known.extend(state.known.iter().cloned());
+        }
+        known.retain(|known| known.name == name);
+        let mut bounds = self.counted.get(name).copied().unwrap_or_default();
+        for known in &known {
+            bounds = bounds.and(known.bounds);
+        }
+        // `i != 0`.
+        for not in known.iter().filter_map(|known| known.not) {
+            for low in [&mut bounds.least, &mut bounds.from] {
+                *low = low.map(|low| low + i64::from(low == not));
+            }
+            for high in [&mut bounds.most, &mut bounds.to] {
+                *high = high.map(|high| high - i64::from(high == not));
+            }
+        }
+        bounds.plus(by)
+    }
+
+    /// Whether `name` was computed from `from`, and neither has changed when
+    /// the line starts.
+    pub(crate) fn holds(&self, line: (&str, Option<u64>), name: &str, from: &str) -> bool {
+        self.state(line).is_some_and(|state| {
+            state
+                .links
+                .iter()
+                .any(|link| link.name == name && link.from.iter().any(|one| one == from))
+        })
+    }
+}
+
+/// Where the condition of `for (a; b; c) {` starts and ends.
+fn for_condition(code: &str) -> Option<(usize, usize)> {
+    let (from, to) = condition(code, "for").filter(|_| code.starts_with("for ("))?;
+    let mut parts = code[from..to].match_indices(';').map(|(at, _)| from + at);
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(first), Some(second), None) => Some((first + 1, second)),
+        _ => None,
+    }
+}
+
+impl Arms {
+    fn close(&mut self, leaves: bool, changed: HashSet<String>) {
+        if self.count == 1 || self.leaving {
+            self.leaving = leaves;
+            if leaves {
+                self.behind = self.unmet.clone();
+            }
+        }
+        // `if (i < 8) {...} else return;`
+        if self.count == 2 && leaves && self.behind.is_empty() {
+            self.behind = std::mem::take(&mut self.met);
+        }
+        if !leaves {
+            self.changed.extend(changed);
+        }
+    }
+
+    fn after(self) -> impl Iterator<Item = Known> {
+        let changed = self.changed;
+        self.behind
+            .into_iter()
+            .filter(move |known| !changed.contains(&known.name))
+    }
+
+    fn forget(&mut self) {
+        self.unmet.clear();
+        self.met.clear();
+        self.behind.clear();
+        self.leaving = false;
+        self.count = 9;
+    }
+}
+
+impl Block {
+    fn forget(&mut self, name: &dyn Fn(&str) -> bool) {
+        self.state.known.retain(|known| !name(&known.name));
+        self.state
+            .links
+            .retain(|link| !name(&link.name) && !link.from.iter().any(|from| name(from)));
+    }
+}
+
+#[cfg(test)]
+#[path = "ranges_tests.rs"]
+mod tests;

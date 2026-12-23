@@ -2968,3 +2968,20 @@ fn an_entry_of_another_table_names_no_function() {
         );
     }
 }
+
+/// `typed_names`: the table was read before the object is the next one, so
+/// the function called is not that of the object passed.
+#[test]
+fn a_table_read_before_the_object_changes_names_nothing() {
+    let scratch = fixtures::Scratch::new("types-names-object");
+    let [msvc, gcc] = both_images(&scratch.0, "names");
+    for (image, text) in [("msvc", &msvc), ("gcc", &gcc)] {
+        names_hold(image, text, &[("old_table", "[2])(", &["visit"])]);
+    }
+    // The object is still the same one.
+    names_hold(
+        "msvc",
+        &msvc,
+        &[("same_table", "node->__vftable->visit(node, ", &[])],
+    );
+}

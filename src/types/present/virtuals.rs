@@ -134,6 +134,10 @@ impl Context<'_> {
             if !passed.starts_with([',', ')']) {
                 return None;
             }
+            // Neither has another value since the table was read.
+            if !self.ranges.holds((text, self.source), name, object) {
+                return None;
+            }
             name = object;
         }
         // From the variable to the object, by the members loaded.

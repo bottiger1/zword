@@ -1,0 +1,124 @@
+use super::*;
+
+/// What is known of `term` where `use(` of the text is, whose parameters are
+/// `a`, `b` and the signed `n`.
+fn read(body: &str) -> (Ranges, String, usize) {
+    let text = format!("int f(uint64_t a, uint64_t b, int64_t n) {{\n{body}\n}}");
+    let lines: Vec<SourceLine> = text
+        .lines()
+        .map(|text| crate::types::flow::tests::stored(text, None))
+        .collect();
+    let line = text.lines().find(|line| line.contains("use(")).unwrap();
+    let params = ["a", "b", "n"].map(str::to_owned);
+    let at = line.find("use(").unwrap() + 4;
+    (Ranges::read(&lines, &params), line.to_owned(), at)
+}
+
+fn bounds(body: &str, term: &str) -> Bounds {
+    let (ranges, line, at) = read(body);
+    ranges.bounds((&line, None), at, term)
+}
+
+fn within(body: &str, term: &str) -> (Option<i64>, Option<i64>) {
+    let found = bounds(body, term);
+    (found.least, found.most)
+}
+
+fn named(body: &str, term: &str) -> (Option<i64>, Option<i64>) {
+    let found = bounds(body, term);
+    (found.from, found.to)
+}
+
+/// A condition holds in its arm and behind an arm that leaves.
+#[test]
+fn a_condition_holds_where_it_leads() {
+    let both = (Some(8), Some(15));
+    assert_eq!(within("if (a - 8 > 7) return 1;\nuse(a);", "a"), both);
+    assert_eq!(named("if (a - 8 > 7) return 1;\nuse(a);", "a"), both);
+    assert_eq!(within("if (a - 8 <= 7) {\nuse(a);\n}", "a"), both);
+    assert_eq!(within("if (n < 8 || n > 15) return 1;\nuse(n);", "n"), both);
+    assert_eq!(within("if (n >= 8 && n < 16) use(n);", "n"), both);
+    assert_eq!(
+        within("if (a > 7) {\nb = 1;\n} else {\nuse(a);\n}", "a"),
+        (Some(0), Some(7))
+    );
+    assert_eq!(
+        within("if (a > 7) {\nb = 1;\nreturn 1;\n}\nuse(a);", "a"),
+        (Some(0), Some(7))
+    );
+    assert_eq!(within("b = a <= 7 ? use(a) : 1;", "a"), (Some(0), Some(7)));
+    // What is added counts, and a mask says the same.
+    let more = within("if (a > 7) return 1;\nuse(a);", "a + 8");
+    assert_eq!(more, both);
+    assert_eq!(within("use(a);", "a & 15"), (Some(0), Some(15)));
+}
+
+/// It does not hold elsewhere.
+#[test]
+fn a_condition_does_not_hold_elsewhere() {
+    let never = (None, None);
+    for body in [
+        "use(a);\nif (a > 7) return 1;",
+        // One of two.
+        "if (a > 7 && b > 7) return 1;\nuse(a);",
+        "if (a > 7) {\nb = 1;\n}\nuse(a);",
+        // Another value since.
+        "if (a > 7) return 1;\na = b;\nuse(a);",
+        "if (a > 7) {\nreturn 1;\n}\na = b;\nuse(a);",
+        "if (a > 7) return 1;\nwhile (b != 0) {\nuse(a);\na = b;\n}",
+        "if (a > 7) return 1;\nif (b != 0) {\na = b;\n}\nuse(a);",
+        // Written through a pointer.
+        "if (a > 7) return 1;\ng(&a);\nuse(a);",
+        // Reached from elsewhere.
+        "if (b == 3) goto L;\nif (a > 7) return 1;\nL:\nuse(a);",
+        // Another variable, and only a few of its bits.
+        "if (b > 7) return 1;\nuse(a);",
+        "if ((uint8_t)a > 7) return 1;\nuse(a);",
+    ] {
+        assert_eq!(within(body, "a"), never, "{body}");
+        assert_eq!(named(body, "a"), never, "{body}");
+    }
+    // No bound below: an unsigned comparison says nothing of what a signed
+    // one takes for negative.
+    assert_eq!(within("if (a < 8) return 1;\nuse(a);", "a"), never);
+}
+
+/// A counting variable goes from where it starts to where the loop ends.
+#[test]
+fn a_loop_counts_from_and_to() {
+    let both = (Some(8), Some(15));
+    let text = "int64_t v1;\nfor (v1 = 8; v1 < 16; v1 = v1 + 1) {\nuse(v1);\n}";
+    assert_eq!(named(text, "v1"), both);
+    let text = "uint64_t v1 = 8;\ndo {\nuse(v1);\nv1 = v1 + 1;\n} while (v1 != 16);";
+    assert_eq!(named(text, "v1"), both);
+    // More is added than the loop says.
+    let text = "uint64_t v1 = 8;\ndo {\nuse(v1);\nv1 = v1 + b;\n} while (v1 != 16);";
+    assert_eq!(named(text, "v1"), (None, None));
+    // It starts from two places.
+    let text =
+        "uint64_t v1 = 8;\nif (b != 0) v1 = 0;\ndo {\nuse(v1);\nv1 = v1 + 1;\n} while (v1 != 16);";
+    assert_eq!(named(text, "v1"), (Some(0), Some(15)));
+}
+
+/// A variable is computed from another until one of them gets a value.
+#[test]
+fn a_variable_holds_what_it_was_computed_from() {
+    let holds = |body: &str| {
+        let (ranges, line, _) = read(body);
+        ranges.holds((&line, None), "v1", "a")
+    };
+    assert!(holds("uint64_t *v1 = *(uint64_t **)a;\nuse(v1);"));
+    assert!(holds("v1 = *(uint64_t **)a;\nb = 3;\ng(b);\nuse(v1);"));
+    for body in [
+        "v1 = *(uint64_t **)a;\na = b;\nuse(v1);",
+        "v1 = *(uint64_t **)a;\na = a + 8;\nv1 = v1 + 1;\nuse(v1);",
+        "v1 = *(uint64_t **)a;\nif (b != 0) {\na = b;\n}\nuse(v1);",
+        "v1 = *(uint64_t **)a;\nwhile (b != 0) {\nuse(v1);\na = b;\n}",
+        "if (b != 0) {\nv1 = *(uint64_t **)a;\n}\nuse(v1);",
+        "v1 = *(uint64_t **)a;\nL:\nuse(v1);",
+        "v1 = *(uint64_t **)a;\n*(uint64_t *)a = b;\nuse(v1);",
+        "v1 = *(uint64_t **)a;\ng(&a);\nuse(v1);",
+    ] {
+        assert!(!holds(body), "{body}");
+    }
+}

@@ -31,6 +31,7 @@ pub mod model;
 pub(crate) mod operand;
 pub mod pdb;
 pub mod present;
+mod ranges;
 pub mod store;
 pub mod symbols;
 pub mod tools;
