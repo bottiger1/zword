@@ -19,6 +19,22 @@ pub(crate) fn code(text: &str) -> Option<String> {
                 out[at..end].fill(b' ');
                 end
             }
+            // A name's scope between quotes (`anonymous namespace').
+            b'`' => {
+                let mut open = 0;
+                let mut close = at;
+                loop {
+                    match (out.get(close)?, out[close - usize::from(close > 0)]) {
+                        (b'`', _) | (b'\'', b' ') => open += 1,
+                        (b'\'', _) => open -= 1,
+                        _ => {}
+                    }
+                    close += 1;
+                    if open == 0 {
+                        break close;
+                    }
+                }
+            }
             quote @ (b'"' | b'\'') => {
                 let mut close = at + 1;
                 while *out.get(close)? != quote {

@@ -373,6 +373,7 @@ fn listing_kind(kind: &str) -> Result<&'static str> {
         "signature" | "function_signature" => store::SIGNATURE,
         "variable" => store::VARIABLE,
         "global" => store::GLOBAL,
+        "public_function" => store::PUBLIC,
         "debug_file" => store::DEBUG_FILE,
         "enum_part" => store::ENUM_PART,
         other => {
@@ -380,7 +381,7 @@ fn listing_kind(kind: &str) -> Result<&'static str> {
                 kind
             } else {
                 bail!(
-                    "kind must be struct, union, enum, typedef, signature, variable, global or debug_file"
+                    "kind must be struct, union, enum, typedef, signature, variable, global, public_function or debug_file"
                 )
             }
         }
@@ -522,7 +523,15 @@ fn row(
                     out["size"] = json!(size);
                 }
             }
-            for field in ["name", "pin", "debug_file", "linkage_name"] {
+            for field in ["name", "names", "pin", "debug_file", "linkage_name"] {
+                if !value[field].is_null() {
+                    out[field] = value[field].clone();
+                }
+            }
+        }
+        store::PUBLIC => {
+            out["address"] = json!(key);
+            for field in ["name", "names", "debug_file", "linkage_name"] {
                 if !value[field].is_null() {
                     out[field] = value[field].clone();
                 }
