@@ -5522,7 +5522,10 @@ fn runtime_bindings(
     unclassified: &[Pair],
     pairs: &mut [Pair],
 ) {
-    let definitions = [old, new].map(|side| super::runtime::definitions(side.resolver.index));
+    let definitions = [old, new].map(|side| {
+        let bodies = &side.features.header.runtime_bodies;
+        super::runtime::definitions(side.resolver.index, bodies)
+    });
     if definitions.iter().all(HashMap::is_empty) {
         return;
     }
@@ -5542,14 +5545,23 @@ fn runtime_bindings(
     if differ.is_empty() {
         return;
     }
-    // What a build imports: the names no symbol of its own has.
+    // What a build imports: the names no symbol of its own has. Of a name
+    // that a program may define in the runtime's place, only what the build
+    // was linked to find in the runtime's library, by the version its slot
+    // asks for, is the runtime's.
     let imports = [old, new].map(|side| {
         let resolver = &side.resolver;
         let slots = resolver.imports_at.iter();
-        slots
+        let mut names: HashSet<&str> = slots
             .filter(|(slot, _)| !resolver.defined_slots.contains_key(slot))
             .map(|(_, name)| *name)
-            .collect::<HashSet<&str>>()
+            .collect();
+        for (_, name, version) in &side.features.header.import_versions {
+            if super::runtime::needs_body(name) && !super::runtime::is_version(version) {
+                names.remove(name.as_str());
+            }
+        }
+        names
     });
     let mut imported: HashSet<&str> = HashSet::new();
     for (one, other) in [(0, 1), (1, 0)] {

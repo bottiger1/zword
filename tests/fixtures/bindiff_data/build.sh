@@ -914,4 +914,23 @@ g++ $S -o runtime_own_replace.so -DREPLACE runtime.cc $X
 g++ $S -Wl,--exclude-libs,ALL -o runtime_hidden.so runtime.cc $X
 g++ $S -Wl,--exclude-libs,ALL -o runtime_hidden_edit.so -DEDIT runtime.cc $X
 strip -o runtime_hidden_s.so runtime_hidden.so
+# runtime_other: operator delete is imported from another library's own.
+printf '%s\n' '#include <new>' '#include <cstdlib>' \
+  'void operator delete(void *at) noexcept { std::free(at); }' \
+  'void operator delete(void *at, std::size_t) noexcept { std::free(at); }' > other.cc
+g++ -O2 -fPIC -shared -o libother.so other.cc
+g++ $S -o runtime_other.so runtime.cc -L. -lother
 gzip -9nf runtime_*.so
+# replaced.cc: without the program's operator new[] and delete[] (import);
+# with them in an object between two members of archives the link names
+# (behind); and between two functions of one archive by a file gold orders
+# sections by (ordered).
+for p in 1 2 3; do g++ -O2 -fPIC -fvisibility=hidden -DPART=$p -c -o replaced_$p.o replaced.cc; done
+g++ -O2 -fPIC -fvisibility=hidden -ffunction-sections -DPART=2 -c -o replaced_2s.o replaced.cc
+R='-shared -Wl,-Bsymbolic -nodefaultlibs -Wl,--exclude-libs,ALL'
+E='-Wl,--start-group -l:libgcc_eh.a -l:libgcc.a -Wl,--end-group -lc'
+g++ -shared -o replaced_import.so replaced_1.o replaced_3.o
+g++ $R -o replaced_behind.so replaced_1.o -l:libsupc++.a replaced_2.o -l:libgcc_eh.a replaced_3.o -l:libsupc++.a $E
+printf '%s\n' .text._ZNSt9bad_allocD2Ev .text._ZdaPv .text._ZdaPvm .text._ZNKSt9bad_alloc4whatEv > replaced.order
+g++ -fuse-ld=gold $R -Wl,--section-ordering-file,replaced.order -o replaced_ordered.so replaced_1.o replaced_2s.o replaced_3.o -l:libsupc++.a $E
+gzip -9nf replaced_*.so
