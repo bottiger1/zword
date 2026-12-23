@@ -1607,8 +1607,10 @@ enum Command {
         /// Decode the static table at the address into rows, as the loader
         /// leaves it: pointers as strings, symbols or functions, small
         /// numbers, zero cells left out. The record size comes from code
-        /// that walks the rows, or is the one that fits the table; where
-        /// neither tells, no rows are printed and the answer says why.
+        /// that walks the rows, or is the smallest that fits the table;
+        /// where neither tells, no rows are printed and the answer says
+        /// why. Of data the program can write these are the values in the
+        /// file, which it may change.
         #[arg(long, conflicts_with_all = ["length", "allow_short"])]
         rows: bool,
         /// With --rows: the record size in bytes, or the name of a saved

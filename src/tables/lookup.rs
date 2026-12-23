@@ -78,7 +78,6 @@ pub(crate) struct Reader {
     pub(super) slots: OnceCell<HashMap<u64, usize>>,
     pub(super) based: OnceCell<Vec<(u64, u32)>>,
     pub(super) at_start: OnceCell<Option<HashSet<u32>>>,
-    pub(super) zero_references: OnceCell<Vec<(u64, u64)>>,
     pub(super) values: RefCell<HashMap<(u64, u64), Rc<Values>>>,
     rows: RefCell<HashMap<u64, Rc<Vec<loops::Rows>>>>,
     evidence: RefCell<HashMap<u32, Rc<Evidence>>>,
@@ -132,7 +131,6 @@ impl Reader {
             slots: OnceCell::new(),
             based: OnceCell::new(),
             at_start: OnceCell::new(),
-            zero_references: OnceCell::new(),
             values: RefCell::default(),
             rows: RefCell::default(),
             evidence: RefCell::default(),
@@ -292,10 +290,10 @@ impl Reader {
         let mut functions: Vec<u32> = function.into_iter().collect();
         let mut layout = Err(String::new());
         // Data the file has no bytes of reads as zero, which says nothing.
-        if !self.data.in_file(start) && self.data.is_data(start) {
+        if !self.data.in_this_file(start) && self.data.is_data(start) {
             let range = self.object(start).unwrap_or(start..start + 8);
             let values = self.values(&range);
-            if let Values::Unknown(reason) = &*values {
+            if let Values::Missing(reason) = &*values {
                 return Found {
                     address,
                     layout: Err(reason.clone()),
@@ -341,10 +339,25 @@ impl Reader {
             }
             Err(_) => Rc::new(Values::Constant),
         };
+        // A pointer the loader puts there in a way not read here.
+        let unread = layout.as_ref().is_ok_and(|layout| {
+            layout.words.iter().any(
+                |word| matches!(&word.pointer, Some(Pointer::Import(name, _)) if name.is_empty()),
+            )
+        });
+        let values = if unread && *values == Values::Constant {
+            Rc::new(Values::InFile {
+                writers: Vec::new(),
+                filled: Vec::new(),
+                cut: None,
+            })
+        } else {
+            values
+        };
         match (&*values, &mut layout) {
-            (Values::Unknown(reason), _) => layout = Err(reason.clone()),
-            (Values::Initial { filled, .. }, Ok(layout)) => {
-                super::forget(layout.start, &mut layout.words, filled);
+            (Values::Missing(reason), _) => layout = Err(reason.clone()),
+            (Values::InFile { filled, .. }, Ok(layout)) => {
+                super::mark(layout.start, &mut layout.words, filled);
             }
             _ => {}
         }

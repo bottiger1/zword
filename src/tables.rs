@@ -6,12 +6,12 @@
 //! with a count it is given ([`loops`]) or the C library is told their size.
 //! Without that, the size is likely where one size alone fits the data: no
 //! column holds pointers in one row and numbers in another, and one column
-//! holds a pointer in every row. Where two sizes fit, no rows are shown.
+//! holds a pointer in every row. Where several sizes fit, it is the smallest if
+//! that divides all others; else no rows are shown.
 //!
 //! Words are read as the loader leaves them: a relative relocation's target,
-//! not the zero the file stores. In writable memory these are the values the
-//! program starts with, and only where no code that runs at start-up may
-//! change them ([`writers`]).
+//! not the zero the file stores. Of data the program can write they are only
+//! the values in the file ([`writers`]).
 
 pub(crate) mod compare;
 pub(crate) mod evidence;
@@ -75,13 +75,14 @@ pub(crate) enum Pointer {
 pub(crate) struct Word {
     pub bytes: [u8; 8],
     pub pointer: Option<Pointer>,
-    /// Bytes (by bit) that code stores at start-up: not known.
-    pub unknown: u8,
+    /// Bytes (by bit) that code was seen to store to at start-up; what is
+    /// here is what the file holds.
+    pub stored: u8,
 }
 
 impl Word {
     pub fn is_zero(&self) -> bool {
-        self.pointer.is_none() && self.unknown == 0 && self.bytes == [0; 8]
+        self.pointer.is_none() && self.stored == 0 && self.bytes == [0; 8]
     }
 
     /// Not a pointer, and not zero.
@@ -91,25 +92,12 @@ impl Word {
 }
 
 /// Mark the bytes of `words`, read at `start`, that lie in one of `filled`.
-pub(crate) fn forget(start: u64, words: &mut [Word], filled: &[Range<u64>]) {
-    for range in filled {
-        for at in range.clone() {
-            if let Some(at) = at.checked_sub(start)
-                && let Some(word) = words.get_mut((at / 8) as usize)
-            {
-                word.unknown |= 1 << (at % 8);
-            }
-        }
-    }
-    for word in words.iter_mut().filter(|word| word.unknown != 0) {
-        // No part of a pointer is one.
-        if word.pointer.take().is_some() {
-            word.unknown = 0xff;
-        }
-        for at in 0..8 {
-            if word.unknown & (1 << at) != 0 {
-                word.bytes[at] = 0;
-            }
+pub(crate) fn mark(start: u64, words: &mut [Word], filled: &[Range<u64>]) {
+    for at in filled.iter().flat_map(Clone::clone) {
+        if let Some(at) = at.checked_sub(start)
+            && let Some(word) = words.get_mut((at / 8) as usize)
+        {
+            word.stored |= 1 << (at % 8);
         }
     }
 }
@@ -144,6 +132,8 @@ pub(crate) struct Data {
     addends: HashMap<u64, u64>,
     /// What the loader makes read-only before any code of the image runs.
     relro: Range<u64>,
+    /// Data the loader copies from another image.
+    copied: Vec<u64>,
     /// Every pointer the data holds, as target and slot, sorted.
     pointers: OnceLock<Vec<(u64, u64)>>,
     /// Every relocation of the image was read.
@@ -228,6 +218,11 @@ impl Data {
         } else {
             Default::default()
         };
+        let (copied, resolvers) = if image.info.format == "elf" {
+            crate::classes::elf_loader_actions(image).unwrap_or((Vec::new(), true))
+        } else {
+            Default::default()
+        };
         let mut names = BTreeMap::new();
         let mut places: HashMap<&str, u64> = HashMap::new();
         let mut shared = HashSet::new();
@@ -249,10 +244,13 @@ impl Data {
             defined,
             addends,
             // The loader protects whole pages: what shares the last one with
-            // other data stays writable.
+            // other data stays writable. Code of the image that runs before
+            // that may write all of it.
             relro: image
                 .elf_relro_range()
+                .filter(|_| !resolvers && !image.elf_starts_itself())
                 .map_or(0..0, |range| range.start..range.end & !(PAGE - 1)),
+            copied,
             pointers: OnceLock::new(),
             complete,
             objects: image.data_objects(MAX_OBJECTS),
@@ -288,6 +286,18 @@ impl Data {
 
     pub fn region_end(&self, address: u64) -> Option<u64> {
         self.region(address).map(|region| region.end)
+    }
+
+    /// Whether the file holds the bytes `address` has in memory: not where
+    /// it has none, nor where the loader copies them from another image.
+    pub fn in_this_file(&self, address: u64) -> bool {
+        self.in_file(address)
+            && !self.copied.iter().any(|copied| {
+                *copied == address
+                    || self
+                        .object_at(*copied)
+                        .is_some_and(|object| object.contains(&address))
+            })
     }
 
     /// Whether code of the image may write the byte: its segment is
@@ -463,7 +473,7 @@ impl Data {
         let to = |target: u64| Word {
             bytes: target.to_le_bytes(),
             pointer: Some(Pointer::To(target)),
-            unknown: 0,
+            stored: 0,
         };
         if let Some(target) = self.defined.get(&slot) {
             return to(*target);
@@ -475,7 +485,7 @@ impl Data {
                     name.clone(),
                     self.addends.get(&slot).copied().unwrap_or(0),
                 )),
-                unknown: 0,
+                stored: 0,
             };
         }
         let loaded = self.loader.loaded(slot, raw);
@@ -484,7 +494,7 @@ impl Data {
             (Some(_), None) => Word {
                 bytes,
                 pointer: Some(Pointer::Import(String::new(), 0)),
-                unknown: 0,
+                stored: 0,
             },
             // An image at a fixed address has no relocations: a number that
             // is an address of one of its sections is taken as a pointer.
@@ -897,6 +907,15 @@ fn whole_object(
     {
         candidates = told;
     }
+    // Where the smallest divides all others, they are groups of its records.
+    let grouped = candidates.len() > 1
+        && divides(least)
+        && candidates.iter().all(|record| record.is_multiple_of(least));
+    let others = if grouped {
+        candidates.split_off(1)
+    } else {
+        Vec::new()
+    };
     if !candidates.iter().all(|record| divides(*record)) {
         return Err(format!(
             "records of {} bytes fit it, but the address is inside of one",
@@ -926,9 +945,16 @@ fn whole_object(
             "it reads as records of {least:#x} bytes, or of {record:#x} bytes with empty ones between"
         ));
     }
-    let basis = format!(
-        "likely: {least:#x} bytes is the one record size that fits its pointers and its size of {size:#x} bytes"
-    );
+    let basis = if others.is_empty() {
+        format!(
+            "likely: {least:#x} bytes is the one record size that fits its pointers and its size of {size:#x} bytes"
+        )
+    } else {
+        format!(
+            "likely: {least:#x} bytes is the smallest record size that fits its pointers and its size of {size:#x} bytes; so do its multiples {}",
+            sizes(&others)
+        )
+    };
     Ok(layout(least, words, basis, false))
 }
 
@@ -1116,7 +1142,9 @@ fn counted_from(
         .filter(|other| *other < size && size.is_multiple_of(*other))
         .filter(|other| fits(data, &words, *other).is_some())
         .collect();
-    if hints.asked.is_none() && others.len() > 1 {
+    let grouped =
+        others.first() == Some(&record) && others.iter().all(|other| other.is_multiple_of(record));
+    if hints.asked.is_none() && others.len() > 1 && !grouped {
         return Err(format!(
             "records of {} bytes all fit it, and no code was seen that walks them with a count",
             sizes(&others)
@@ -1128,7 +1156,7 @@ fn counted_from(
         )
     } else {
         format!(
-            "likely: {rows} rows of {record:#x} bytes (the number is seen with the address) end where something else starts, and no other size fits their pointers"
+            "likely: {rows} rows of {record:#x} bytes (the number is seen with the address) end where something else starts, and no smaller size fits their pointers"
         )
     };
     Ok(layout(record, words, basis, false))

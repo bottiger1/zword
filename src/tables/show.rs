@@ -5,7 +5,7 @@ use serde_json::{Value as Json, json};
 use super::{
     Hints, Kind, Layout, Pointer, Word,
     lookup::{Found, Reader, RecordType},
-    writers::Values,
+    writers::{STORES, Values, Writer},
 };
 use crate::{
     onecall::Session,
@@ -16,8 +16,11 @@ use crate::{
     },
 };
 
-/// Functions listed that may store in one table.
+/// Functions listed that write or may write one table, and in a text.
 const MAX_WRITERS: usize = 16;
+const MAX_WRITERS_TEXT: usize = 4;
+/// What the answers say of the values of data the program can write.
+pub(crate) const IN_FILE: &str = "values in the file; the program may change them";
 /// Rows of one table shown with a function, and in an answer about it.
 const MAX_ROWS_BESIDE: usize = 48;
 pub(crate) const MAX_ROWS_ASKED: usize = 1024;
@@ -62,17 +65,17 @@ impl Column {
     }
 }
 
-/// The bytes of a cell, and whether each is known.
+/// The bytes of a cell, and whether code stores to one at start-up.
 fn bytes(row: &[Word], column: &Column) -> (Vec<u8>, bool) {
-    let mut known = true;
+    let mut stored = false;
     let bytes = (column.offset..column.offset + column.size)
         .map(|at| {
             let word = &row[(at / 8) as usize];
-            known &= word.unknown & (1 << (at % 8)) == 0;
+            stored |= word.stored & (1 << (at % 8)) != 0;
             word.bytes[(at % 8) as usize]
         })
         .collect();
-    (bytes, known)
+    (bytes, stored)
 }
 
 fn number(bytes: &[u8]) -> u64 {
@@ -145,11 +148,11 @@ pub(crate) fn columns(reader: &Reader, rows: &[&[Word]]) -> Vec<Column> {
                 .collect();
             let used = values.iter().filter(|value| **value != 0).count();
             let place = offset + 4 * u64::from(half);
-            // Bytes that are not known are shown as that.
-            let unknown = rows
+            // Where code stores something, the zero is shown.
+            let stored = rows
                 .iter()
-                .any(|row| row[at].unknown & (0xf << (4 * half)) != 0);
-            if used == 0 && unknown {
+                .any(|row| row[at].stored & (0xf << (4 * half)) != 0);
+            if used == 0 && stored {
                 push(place, 4, Form::Number);
             }
             if used == 0 {
@@ -372,8 +375,22 @@ fn taken(reader: &Reader, target: u64, name: String) -> String {
     }
 }
 
-/// A cell as text; `None` for zero.
+/// A cell as text; `None` for zero. A value that start-up code stores over
+/// has a `?` behind it.
 pub(crate) fn cell(reader: &Reader, row: &[Word], column: &Column) -> Option<String> {
+    let (bytes, stored) = bytes(row, column);
+    let text = value(reader, row, column, &bytes);
+    if !stored {
+        return text;
+    }
+    let zero = || match column.form {
+        Form::Pointer { .. } => "null".to_owned(),
+        _ => "0".to_owned(),
+    };
+    Some(format!("{}?", text.unwrap_or_else(zero)))
+}
+
+fn value(reader: &Reader, row: &[Word], column: &Column, bytes: &[u8]) -> Option<String> {
     let word = &row[(column.offset / 8) as usize];
     if let Some(target) = &word.pointer {
         let whole = column.offset.is_multiple_of(8) && column.size == 8;
@@ -383,10 +400,6 @@ pub(crate) fn cell(reader: &Reader, row: &[Word], column: &Column) -> Option<Str
         } else {
             format!("(part of {})", pointer(reader, target, strings))
         });
-    }
-    let (bytes, known) = bytes(row, column);
-    if !known {
-        return Some("?".to_owned());
     }
     if bytes.iter().all(|byte| *byte == 0) {
         return None;
@@ -399,10 +412,10 @@ pub(crate) fn cell(reader: &Reader, row: &[Word], column: &Column) -> Option<Str
         let text = std::str::from_utf8(&bytes[..end]).ok();
         return Some(match text {
             Some(text) if bytes[end..].iter().all(|byte| *byte == 0) => quoted(text),
-            _ => hex_bytes(&bytes),
+            _ => hex_bytes(bytes),
         });
     }
-    let value = number(&bytes);
+    let value = number(bytes);
     let narrow = signed(value, column.size);
     Some(match column.form {
         Form::Signed => narrow.to_string(),
@@ -427,14 +440,9 @@ fn hex_bytes(bytes: &[u8]) -> String {
 fn raw(row: &[Word]) -> String {
     row.iter()
         .map(|word| {
-            (0..8)
-                .map(|at| {
-                    if word.unknown & (1 << at) == 0 {
-                        format!("{:02x}", word.bytes[at])
-                    } else {
-                        "??".to_owned()
-                    }
-                })
+            word.bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
                 .collect::<String>()
         })
         .collect::<Vec<_>>()
@@ -460,23 +468,96 @@ pub(crate) fn row(reader: &Reader, columns: &[Column], row: &[Word]) -> String {
     }
 }
 
-/// The functions that may store in data later, by name and what they do;
-/// `None` where there is none.
-pub(crate) fn writers(reader: &Reader, values: &Values) -> Option<Json> {
-    let Values::Initial { writers, .. } = values else {
-        return None;
+/// Say in `out` what is known of the values: for data the program can write,
+/// that they are the file's and which functions write it or may.
+pub(crate) fn say_values(reader: &Reader, values: &Values, out: &mut Json) {
+    let Values::InFile {
+        writers,
+        filled,
+        cut,
+    } = values
+    else {
+        out["values"] = json!("constant: the program cannot write this data");
+        return;
     };
-    let named: Vec<String> = writers
+    out["values"] = json!(IN_FILE);
+    let name = |writer: &Writer| {
+        let function = writer.function;
+        let name = reader
+            .function_name(function)
+            .map_or_else(|| format!("fn_{function:x}"), plain);
+        format!("{name} ({function:#x})")
+    };
+    let (sure, maybe): (Vec<&Writer>, Vec<&Writer>) =
+        writers.iter().partition(|writer| writer.does == STORES);
+    let written: Vec<String> = sure
         .iter()
         .take(MAX_WRITERS)
-        .map(|(function, does)| {
-            let name = reader
-                .function_name(*function)
-                .map_or_else(|| format!("fn_{function:x}"), plain);
-            format!("{name} ({function:#x}) {does}")
+        .map(|writer| {
+            let when = if writer.at_start { " at start-up" } else { "" };
+            format!("{}{when}", name(writer))
         })
         .collect();
-    (!named.is_empty()).then(|| json!(named))
+    let may: Vec<String> = maybe
+        .iter()
+        .take(MAX_WRITERS)
+        .map(|writer| {
+            let when = if writer.at_start { "at start-up, " } else { "" };
+            format!("{}, {when}which {}", name(writer), writer.does)
+        })
+        .collect();
+    for (key, listed, all) in [
+        ("written_by", written, sure.len()),
+        ("may_be_written_by", may, maybe.len()),
+    ] {
+        if !listed.is_empty() {
+            out[key] = json!(listed);
+        }
+        if all > MAX_WRITERS {
+            out[format!("{key}_total")] = json!(all);
+        }
+    }
+    if !filled.is_empty() {
+        out["question_mark"] = json!("the value in the file, which start-up code stores over");
+    }
+    if let Some(cut) = cut {
+        out["writers_not_searched"] = json!(cut);
+    }
+}
+
+/// [`say_values`] as comment lines.
+fn values_text(table: &Json) -> String {
+    let mut out = format!("// {}\n", table["values"].as_str().unwrap_or_default());
+    for (key, words) in [
+        ("written_by", "written by"),
+        ("may_be_written_by", "may be written by"),
+    ] {
+        let all: Vec<&str> = table[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Json::as_str)
+            .collect();
+        if all.is_empty() {
+            continue;
+        }
+        let total = table[format!("{key}_total")]
+            .as_u64()
+            .unwrap_or(all.len() as u64);
+        let shown = &all[..all.len().min(MAX_WRITERS_TEXT)];
+        out.push_str(&format!("// {words} {}", shown.join("; ")));
+        if total > shown.len() as u64 {
+            out.push_str(&format!("; and {} more", total - shown.len() as u64));
+        }
+        out.push('\n');
+    }
+    if let Some(cut) = table["writers_not_searched"].as_str() {
+        out.push_str(&format!("// its writers were not looked for: {cut}\n"));
+    }
+    if let Some(mark) = table["question_mark"].as_str() {
+        out.push_str(&format!("// ? {mark}\n"));
+    }
+    out
 }
 
 /// A found table as JSON.
@@ -508,7 +589,7 @@ pub(crate) fn table(reader: &Reader, found: &Found, limit: usize, with_raw: bool
         "address": format!("{:#x}", layout.start),
         "record_size": layout.record,
         "row_count": layout.rows(),
-        "layout": if layout.proven { "certain" } else { "likely" },
+        "layout": if layout.proven && *found.values == Values::Constant { "certain" } else { "likely" },
         "basis": layout.basis,
         "rows": rows,
     });
@@ -527,40 +608,7 @@ pub(crate) fn table(reader: &Reader, found: &Found, limit: usize, with_raw: bool
             .map(|at| json!(raw(layout.row(at))))
             .collect();
     }
-    let state = match &*found.values {
-        Values::Initial {
-            writers,
-            open,
-            filled,
-        } => {
-            let mut state =
-                "initial values, which the program starts with: the table can be written at run time"
-                    .to_owned();
-            if writers.is_empty() {
-                state.push_str("; no code was found that does");
-            }
-            if !filled.is_empty() {
-                state.push_str("; code stores the cells shown as ? as it starts");
-            }
-            if !open.is_empty() {
-                let by: Vec<String> = open
-                    .iter()
-                    .take(4)
-                    .map(|function| format!("{function:#x}"))
-                    .collect();
-                state.push_str(&format!(
-                    " (its address is handed on by the function at {}, whose callers are not all known)",
-                    by.join(", ")
-                ));
-            }
-            state
-        }
-        _ => "constant: nothing can write the table once it is loaded".to_owned(),
-    };
-    if let Some(by) = writers(reader, &found.values) {
-        out["may_be_stored_by"] = by;
-    }
-    out["values"] = json!(state);
+    say_values(reader, &found.values, &mut out);
     out
 }
 
@@ -680,7 +728,7 @@ pub fn comment(answer: &Json) -> String {
             table["record_size"].as_u64().unwrap_or(0),
             text(&table["basis"]),
         ));
-        out.push_str(&format!("// {}\n", text(&table["values"])));
+        out.push_str(&values_text(table));
         for row in table["rows"].as_array().into_iter().flatten() {
             out.push_str(&format!("//   {}\n", text(row)));
         }

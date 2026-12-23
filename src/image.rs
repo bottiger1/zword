@@ -4522,6 +4522,19 @@ impl Image {
             })
     }
 
+    /// Whether an ELF image starts itself: a static program or the loader.
+    /// Its own code then runs before anything is made read-only.
+    pub(crate) fn elf_starts_itself(&self) -> bool {
+        let needs_others = matches!(self.elf_dynamic_bytes(), Ok(Some((dynamic, _)))
+            if dynamic
+                .chunks_exact(16)
+                .take_while(|row| row[..8] != [0; 8])
+                .any(|row| row[..8] == 1_u64.to_le_bytes()));
+        self.info.entry.is_some_and(|entry| entry != 0)
+            && !self.elf_metadata.has_interpreter
+            && !needs_others
+    }
+
     /// The import slots of an x86-64 ELF image (`GLOB_DAT`, `JUMP_SLOT`,
     /// `R_X86_64_64`, and a thread-local variable's `TPOFF64`, `DTPMOD64`
     /// or `TLSDESC`, bound to a symbol another module defines), each with

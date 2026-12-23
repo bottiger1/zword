@@ -1,13 +1,11 @@
-//! Whether the bytes the file holds of a piece of data are those a running
-//! program finds.
+//! Which code writes a piece of data, as a help to the reader.
 //!
-//! They are where nothing can write them: the memory is read-only, or the
-//! loader makes it so before any code of the image runs. In writable memory
-//! they are what the data starts with, unless code that runs at start-up
-//! writes it. Every function that names the data, or a place that holds its
-//! address, is walked ([`super::flow`]) and so is what it calls with that
-//! address. Code that may write and may run at start-up makes the values
-//! unknown; other code that may write is named.
+//! Data the program cannot write has the values of the file. For all other
+//! data no search proves that: other images, threads and code the index does
+//! not know may write it. So its values are only said to be those in the
+//! file, with the functions found to write it: every function that names the
+//! data, or a place that holds its address, is walked ([`super::flow`]) and
+//! so is what it calls with that address.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -32,10 +30,10 @@ use crate::{
 /// References to one place read.
 const MAX_REFERENCES: usize = 1 << 12;
 /// Functions that name one table, and pieces of code walked for it.
-const MAX_ROOTS: usize = 2048;
-const MAX_WALKS: usize = 8192;
+const MAX_ROOTS: usize = 256;
+const MAX_WALKS: usize = 1024;
 /// Places that hold its address, and rounds of finding more of them.
-const MAX_HOLDERS: usize = 1024;
+const MAX_HOLDERS: usize = 256;
 const MAX_ROUNDS: usize = 8;
 /// Bytes before a slot in which what holds it may start, without a symbol.
 const MAX_LEAD: u64 = 256;
@@ -46,29 +44,36 @@ const MAX_CODE: u64 = 1 << 20;
 /// Bytes of data without a symbol read for functions it points to.
 const MAX_DATA: u64 = 4096;
 
-/// What is known of the values of a piece of data.
+/// What the file says of the values of a piece of data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Values {
-    /// Nothing can write them.
+    /// The program cannot write them.
     Constant,
-    /// They are those the program starts with.
-    Initial {
-        /// Functions that may store in it later, and why that is said.
-        writers: Vec<(u64, &'static str)>,
-        /// Functions that hand on its address and whose callers are not
-        /// known.
-        open: Vec<u64>,
-        /// Bytes that code stores as the program starts: what the file holds
-        /// there says nothing.
+    /// They are those in the file; the program may change them.
+    InFile {
+        writers: Vec<Writer>,
+        /// Bytes that code stores to by their address at start-up.
         filled: Vec<Range<u64>>,
+        /// Why not all code that names it was read.
+        cut: Option<&'static str>,
     },
-    /// Why the file does not say them.
-    Unknown(String),
+    /// Why the file does not hold them.
+    Missing(String),
+}
+
+/// A function that writes the data or may.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Writer {
+    pub function: u64,
+    /// It may run before the program's own code.
+    pub at_start: bool,
+    pub does: &'static str,
 }
 
 pub(crate) const STORES: &str = "stores in it";
-const HANDS_ON: &str = "hands its address to code that is not followed";
-const KEEPS: &str = "stores its address where it is not followed";
+const HANDS_ON: &str = "may hand its address to code that is not followed";
+const KEEPS: &str = "may store its address where it is not followed";
+const RETURNS: &str = "hands on its address, and not all its callers are known";
 const CUT: &str = "names it and could not be read to its end";
 
 /// Imports that neither write what they are given nor hand it on.
@@ -291,119 +296,82 @@ impl Reader {
 
     fn search(&self, range: &Range<u64>) -> Values {
         let last = range.end.saturating_sub(1).max(range.start);
-        if !self.data.writable(range.start) && !self.data.writable(last) {
-            return Values::Constant;
-        }
-        if !self.data.in_file(last) {
+        if !self.data.in_this_file(last) {
             let by = self
                 .zero_filled()
                 .iter()
                 .find(|place| range.contains(&place.target))
                 .map(|place| self.index.function(place.function as usize).address);
-            return Values::Unknown(match by {
+            return Values::Missing(match by {
                 Some(by) => format!(
                     "the file holds no bytes of it: it is filled at run time, and the static initialiser at {by:#x} names it"
                 ),
                 None => "the file holds no bytes of it: it is filled at run time".to_owned(),
             });
         }
-        match self.writers(range) {
-            Ok(found) => {
-                let mut writers = Vec::new();
-                let mut filled = Vec::new();
-                for (function, does) in &found.writers {
-                    if self.runs_first(*function) {
-                        return Values::Unknown(format!(
-                            "the function at {function:#x} may run at start-up and {does}, so the file does not say its values"
-                        ));
-                    }
-                    writers.push((*function, *does));
-                }
-                // A store at a fixed place leaves the rest as it was.
-                for (function, places) in found.stores {
-                    if self.runs_first(function) {
-                        filled.extend(places);
-                    } else {
-                        writers.push((function, STORES));
-                    }
-                }
-                writers.sort_unstable();
-                writers.dedup_by_key(|writer| writer.0);
-                Values::Initial {
+        if !self.data.writable(range.start) && !self.data.writable(last) {
+            return Values::Constant;
+        }
+        let mut writers = Vec::new();
+        let mut filled = Vec::new();
+        let found = match self.writers(range) {
+            Ok(found) => found,
+            Err(cut) => {
+                return Values::InFile {
                     writers,
-                    open: found.open.into_iter().collect(),
                     filled,
-                }
+                    cut: Some(cut),
+                };
             }
-            Err(reason) => Values::Unknown(reason.to_owned()),
+        };
+        for (function, does) in found.writers {
+            writers.push(Writer {
+                function,
+                at_start: self.runs_first(function),
+                does,
+            });
+        }
+        for (function, places) in found.stores {
+            let at_start = self.runs_first(function);
+            // A store at a fixed place leaves the rest as it was.
+            if at_start {
+                filled.extend(places);
+            }
+            writers.retain(|writer| writer.function != function);
+            writers.push(Writer {
+                function,
+                at_start,
+                does: STORES,
+            });
+        }
+        for function in found.open {
+            if writers.iter().all(|writer| writer.function != function) {
+                writers.push(Writer {
+                    function,
+                    at_start: false,
+                    does: RETURNS,
+                });
+            }
+        }
+        // Those that store first, and of them those that run first.
+        writers.sort_by_key(|writer| (writer.does != STORES, !writer.at_start, writer.function));
+        Values::InFile {
+            writers,
+            filled,
+            cut: None,
         }
     }
 
-    /// Whether the function may run before the program's own code.
+    /// Whether the function is one of those start-up code reaches.
     fn runs_first(&self, function: u64) -> bool {
         let ordinal = self.index.at_entry(function).map(|one| one.ordinal as u32);
-        match (self.at_start(), ordinal) {
-            (Some(first), Some(ordinal)) => first.contains(&ordinal),
-            _ => true,
-        }
-    }
-
-    /// Where code may name data the file holds no bytes of, for which the
-    /// reference index has no rows: target and source, sorted. Any four bytes
-    /// of code that read as such an offset count; the code around them is
-    /// walked before anything is said of it.
-    fn zero_references(&self) -> &[(u64, u64)] {
-        self.zero_references.get_or_init(|| {
-            let image = &self.data.image;
-            let zero: Vec<Range<u64>> = image
-                .info
-                .segments
-                .iter()
-                .filter(|segment| !segment.executable && segment.file_size < segment.memory_size)
-                .map(|segment| {
-                    segment.address + segment.file_size..segment.address + segment.memory_size
-                })
-                .collect();
-            let mut out = Vec::new();
-            for segment in image
-                .info
-                .segments
-                .iter()
-                .filter(|segment| segment.executable)
-            {
-                let length = segment.file_size.min(segment.memory_size);
-                let mut done = 0;
-                while done < length {
-                    // Pieces share the seven bytes a number may lie across.
-                    let most = (length - done).min(1 << 20);
-                    let start = segment.address + done;
-                    let Some(code) = code_bytes(&self.data, start, most + 7) else {
-                        break;
-                    };
-                    for (at, bytes) in code.windows(4).enumerate().take(most as usize) {
-                        let offset =
-                            i64::from(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
-                        let next = (start + at as u64 + 4).wrapping_add_signed(offset);
-                        for behind in [0, 1, 2, 4] {
-                            let target = next.wrapping_add(behind);
-                            if zero.iter().any(|zero| zero.contains(&target)) {
-                                out.push((target, start + at as u64));
-                            }
-                        }
-                    }
-                    done += most;
-                }
-            }
-            out.sort_unstable();
-            out
-        })
+        matches!((self.at_start(), ordinal), (Some(first), Some(ordinal)) if first.contains(&ordinal))
     }
 
     /// The functions whose code may write `range` or hand on its address.
     fn writers(&self, range: &Range<u64>) -> Result<Writers, &'static str> {
-        const MANY: &str = "too much code names it to tell whether its values change at start-up";
-        const NO_FUNCTION: &str =
-            "code in no known function names it, which may change its values at start-up";
+        const MANY: &str = "more code names it than is searched";
+        const NO_FUNCTION: &str = "code in no known function names it";
         let mut holders: Vec<Range<u64>> = Vec::new();
         let mut returning: BTreeMap<u64, Returned> = BTreeMap::new();
         for _ in 0..MAX_ROUNDS {
@@ -433,16 +401,6 @@ impl Reader {
                 for row in rows {
                     if row.kind != RefKind::DataPointer {
                         roots.insert(row.function.ok_or(NO_FUNCTION)?);
-                    }
-                }
-                if end > start && !self.data.in_file(end - 1) {
-                    let zero = self.zero_references();
-                    let first = zero.partition_point(|place| place.0 < start);
-                    for (_, source) in zero[first..].iter().take_while(|place| place.0 < end) {
-                        // Bytes between functions are no code.
-                        if let Some((function, _)) = self.code_at(*source) {
-                            roots.insert(function.ordinal as u32);
-                        }
                     }
                 }
                 Ok(())

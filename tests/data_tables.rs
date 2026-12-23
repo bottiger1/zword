@@ -14,6 +14,9 @@ use std::{path::Path, process::Command};
 use common::Scratch;
 use serde_json::Value;
 
+/// What every answer says of data the program can write.
+const IN_FILE: &str = "values in the file; the program may change them";
+
 fn fixture(name: &str) -> String {
     format!(
         "{}/tests/fixtures/data_tables/{name}",
@@ -143,7 +146,7 @@ fn a_table_is_shown_with_the_rows_its_source_gives() {
     // Nothing in the image walks these rows, and the program can write them.
     assert_eq!(door["layout"], "likely");
     let values = door["values"].as_str().unwrap();
-    assert!(values.starts_with("initial values"), "{values}");
+    assert_eq!(values, IN_FILE);
 
     let door = shown(&store, "tables_base.dll", "door_describe");
     let found = rows(&door);
@@ -220,40 +223,45 @@ fn a_table_filled_as_the_program_starts_prints_no_values() {
         let reason = table["reason"].as_str().unwrap();
         assert!(reason.contains("filled at run time"), "{reason}");
     }
-    // MSVC writes what is constant into the file, so only what comes from
-    // another function is missing there.
+    // MSVC writes what is constant into the file; what comes from another
+    // function is stored over the zero there.
     for table in with_rows(&decompiled(&store, "tables_base.dll", "use_unknown")) {
-        assert!(rows(&table)[1].ends_with("+0xc ?"), "{table}");
-    }
-    for file in ["init_escaped.so", "init_branched.so"] {
-        let answer = decompiled(&store, file, "use_rows");
-        assert!(with_rows(&answer).is_empty(), "{file}: {answer}");
+        assert!(rows(&table)[1].ends_with("+0xc 0?"), "{table}");
+        assert_eq!(table["values"], IN_FILE, "{table}");
     }
 }
 
 /// Start-up code changes these through a loop, a pointer in another object,
-/// a function of the image and a function of another image: the file's
-/// numbers are not those of the running program.
+/// a function of the image and a function of another image. The answer gives
+/// the numbers of the source as what is in the file, claims nothing of the
+/// running program, and names the code it found.
 #[test]
-fn a_table_start_up_code_may_write_prints_no_values() {
+fn a_table_start_up_code_writes_has_values_of_the_file_only() {
     let scratch = Scratch::new("data-tables-start-up");
     let store = scratch.0.join("store");
+    let mut found = 0;
     for kind in ["so", "dll"] {
         let (file, other) = (format!("known_0.{kind}"), format!("known_1.{kind}"));
-        for (function, value) in [
-            ("use_looped", "41"),
-            ("use_held", "52"),
-            ("use_called", "63"),
-            ("use_sorted", "73"),
+        for (function, row) in [
+            ("use_looped", r#"[0] +0x0 "loop one", +0x8 41, +0xc 1"#),
+            ("use_held", r#"[1] +0x0 "held two", +0x8 52, +0xc 2"#),
+            ("use_called", r#"[2] +0x0 "call three", +0x8 63, +0xc 3"#),
+            ("use_sorted", r#"[0] +0x0 "sort one", +0x8 73, +0xc 1"#),
         ] {
             let answer = decompiled(&store, &file, function);
-            for table in with_rows(&answer) {
-                let rows = rows(&table).join("\n");
-                assert!(
-                    !rows.contains(&format!("+0x8 {value}")),
-                    "{file} {function}: {rows}"
-                );
+            assert!(
+                !answer.to_string().contains("starts with"),
+                "{file} {function}: {answer}"
+            );
+            let tables = with_rows(&answer);
+            assert!(kind == "dll" || tables.len() == 1, "{function}: {answer}");
+            for table in &tables {
+                assert!(rows(table).iter().any(|shown| shown == row), "{table}");
+                assert_eq!(table["values"], IN_FILE, "{file} {function}: {table}");
+                assert_eq!(table["layout"], "likely", "{file} {function}: {table}");
+                found += list(table, "written_by").len() + list(table, "may_be_written_by").len();
             }
+            // The two files hold the same rows. That is no equality.
             let pair = json(
                 &store,
                 &[
@@ -270,22 +278,58 @@ fn a_table_start_up_code_may_write_prints_no_values() {
             );
             for table in pair["tables"]["compared"].as_array().into_iter().flatten() {
                 let status = table["status"].as_str().unwrap();
-                assert!(!status.starts_with("equal"), "{file} {function}: {table}");
-            }
-            for key in ["equal_without_rows", "equal_as_loaded_without_rows"] {
                 assert!(
-                    pair["tables"].get(key).is_none(),
-                    "{file} {function}: {pair}"
+                    ["same_in_file", "unproven"].contains(&status),
+                    "{file} {function}: {table}"
                 );
+                assert!(table.get("rows_equal").is_none(), "{table}");
             }
+            assert!(
+                pair["tables"].get("equal_without_rows").is_none(),
+                "{file} {function}: {pair}"
+            );
         }
     }
+    assert!(found >= 4, "no code that writes was named");
+    let looped = shown(&store, "known_0.so", "use_looped");
+    let by = list(&looped, "written_by");
+    assert!(by.len() == 1 && by[0].ends_with(" at start-up"), "{by:?}");
+}
+
+/// Code the search does not see stores these at start-up: through a pointer
+/// of each thread's own. The answer must not say otherwise.
+#[test]
+fn a_store_that_is_not_found_is_not_denied() {
+    let scratch = Scratch::new("data-tables-hidden");
+    let store = scratch.0.join("store");
+    let table = shown(&store, "hidden_0.so", "use_hidden");
+    assert_eq!(rows(&table)[2], r#"[2] +0x0 "hide three", +0x8 3, +0xc 1"#);
+    assert_eq!(table["values"], IN_FILE, "{table}");
+    assert_ne!(table["layout"], "certain", "{table}");
+    let (_, tables) = compared(&store, "hidden_0.so", "hidden_1.so", "use_hidden");
+    assert_eq!(tables[0]["status"], "same_in_file", "{}", tables[0]);
+    assert_eq!(tables[0]["rows_same_in_file"], 5, "{}", tables[0]);
+    assert!(tables[0].get("rows_equal").is_none(), "{}", tables[0]);
+    // The loader makes these read-only before any code of the image runs.
+    let table = shown(&store, "hidden_0.so", "use_fixed");
+    let values = table["values"].as_str().unwrap();
+    assert!(values.starts_with("constant"), "{values}");
+    let (_, tables) = compared(&store, "hidden_0.so", "hidden_1.so", "use_fixed");
+    assert_eq!(tables[0]["status"], "equal", "{}", tables[0]);
+    // Rows of 16 bytes also read as rows of 32: the finer ones are shown.
+    let table = shown(&store, "hidden_0.so", "use_grouped");
+    assert_eq!(table["record_size"], 0x10, "{table}");
+    assert_eq!(table["row_count"], 8, "{table}");
+    assert_eq!(table["layout"], "likely", "{table}");
+    // Relocated by a function of the image, which runs before that.
+    let table = shown(&store, "hidden_resolver.so", "use_fixed");
+    assert_eq!(table["values"], IN_FILE, "{table}");
 }
 
 /// Start-up code only reads the one, and the program may write the other
-/// later: both are shown as what the program starts with.
+/// later: both are shown as what is in the file.
 #[test]
-fn a_writable_table_is_said_to_hold_initial_values() {
+fn a_writable_table_is_said_to_hold_values_of_the_file() {
     let scratch = Scratch::new("data-tables-initial");
     let store = scratch.0.join("store");
     let counted = shown(&store, "known_0.so", "use_counted");
@@ -298,10 +342,10 @@ fn a_writable_table_is_said_to_hold_initial_values() {
         ]
     );
     let values = counted["values"].as_str().unwrap();
-    assert!(values.starts_with("initial values"), "{values}");
-    assert!(counted.get("may_be_stored_by").is_none(), "{counted}");
+    assert_eq!(values, IN_FILE);
+    assert!(counted.get("written_by").is_none(), "{counted}");
     let later = shown(&store, "known_0.so", "use_later");
-    let by = list(&later, "may_be_stored_by");
+    let by = list(&later, "written_by");
     assert_eq!(by.len(), 1, "{later}");
     assert!(by[0].starts_with("set_later"), "{by:?}");
 
@@ -310,9 +354,10 @@ fn a_writable_table_is_said_to_hold_initial_values() {
         list(&tables[0], "changed"),
         [r#"row "count one": +0x8 81 -> 82"#]
     );
+    assert_eq!(tables[0]["status"], "changed_in_file", "{}", tables[0]);
     // Equal in both files, which says nothing of what is stored later.
     let (_, tables) = compared(&store, "known_0.so", "known_1.so", "use_later");
-    assert_eq!(tables[0]["status"], "unproven", "{}", tables[0]);
+    assert_eq!(tables[0]["status"], "same_in_file", "{}", tables[0]);
 }
 
 /// The 6 passed with twelve rows of 16 bytes is an identifier: neither 6
@@ -338,7 +383,10 @@ fn a_number_is_a_count_only_where_its_role_is_known() {
         r#"[5] +0x0 "alias f", +0x8 11, +0x10 "to f", +0x18 12"#
     );
     for table in with_rows(&decompiled(&store, "known_0.so", "use_aliases")) {
-        assert_eq!(table["record_size"], 0x20, "{table}");
+        // Each row reads as two rows of half the size as well.
+        assert_eq!(table["layout"], "likely", "{table}");
+        let size = table["record_size"].as_u64().unwrap();
+        assert!([0x10, 0x20].contains(&size), "{table}");
     }
 }
 
@@ -442,7 +490,12 @@ fn a_pair_lists_the_rows_that_changed_by_their_key() {
                     continue;
                 }
                 assert_eq!(tables.len(), 1, "{old} {new}: {tables:?}");
-                assert_eq!(tables[0]["status"], "changed", "{old} {new}: {}", tables[0]);
+                let status = if edit == "sum" {
+                    "changed"
+                } else {
+                    "changed_in_file"
+                };
+                assert_eq!(tables[0]["status"], status, "{old} {new}: {}", tables[0]);
                 assert_eq!(list(&tables[0], "changed"), [expected], "{old} {new}");
                 for key in ["added", "removed", "moved"] {
                     assert!(tables[0].get(key).is_none(), "{old} {new}: {}", tables[0]);
@@ -460,48 +513,39 @@ fn a_table_that_grew_or_moved_a_row_is_matched_by_key() {
     // The new member moves the two after it by its 260 bytes.
     for (kind, at) in [("so", 4), ("dll", 3)] {
         let (base, grown) = (format!("tables_base.{kind}"), format!("tables_grow.{kind}"));
-        if kind == "dll" {
-            // Eight rows without a symbol may be four of twice the size.
-            for (old, new) in [(&base, &grown), (&grown, &base)] {
-                let (pair, tables) = compared(&store, old, new, "door_describe");
-                assert_eq!(tables[0]["status"], "unproven", "{}", tables[0]);
-                assert!(has_change(&pair, "data"), "{pair}");
-            }
-        } else {
-            let row = format!(r#"[{at}] +0x0 "its_material", +0x8 8, +0xc 24, +0x10 260, +0x12 2"#);
-            let (pair, tables) = compared(&store, &base, &grown, "door_describe");
-            assert_eq!(list(&tables[0], "added"), std::slice::from_ref(&row));
-            assert_eq!(
-                list(&tables[0], "changed"),
-                [
-                    r#"row "its_speed": +0xc 24 -> 284"#,
-                    r#"row "its_owner": +0xc 32 -> 288"#
-                ]
-            );
-            assert!(list(&tables[0], "removed").is_empty());
-            // The rows behind the new one have other indexes now.
-            let shifted = |from: usize, to: usize| {
-                format!("4 rows: [{from}]..[{}] -> [{to}]..[{}]", from + 3, to + 3)
-            };
-            assert_eq!(list(&tables[0], "moved"), [shifted(at, at + 1)]);
-            assert!(has_change(&pair, "data"), "{pair}");
-            let (_, tables) = compared(&store, &grown, &base, "door_describe");
-            assert_eq!(list(&tables[0], "removed"), [row]);
-            assert_eq!(
-                list(&tables[0], "changed"),
-                [
-                    r#"row "its_speed": +0xc 284 -> 24"#,
-                    r#"row "its_owner": +0xc 288 -> 32"#
-                ]
-            );
-            assert!(list(&tables[0], "added").is_empty());
-            assert_eq!(list(&tables[0], "moved"), [shifted(at + 1, at)]);
-        }
+        let row = format!(r#"[{at}] +0x0 "its_material", +0x8 8, +0xc 24, +0x10 260, +0x12 2"#);
+        let (pair, tables) = compared(&store, &base, &grown, "door_describe");
+        assert_eq!(list(&tables[0], "added"), std::slice::from_ref(&row));
+        assert_eq!(
+            list(&tables[0], "changed"),
+            [
+                r#"row "its_speed": +0xc 24 -> 284"#,
+                r#"row "its_owner": +0xc 32 -> 288"#
+            ]
+        );
+        assert!(list(&tables[0], "removed").is_empty());
+        // The rows behind the new one have other indexes now.
+        let shifted = |from: usize, to: usize| {
+            format!("4 rows: [{from}]..[{}] -> [{to}]..[{}]", from + 3, to + 3)
+        };
+        assert_eq!(list(&tables[0], "moved"), [shifted(at, at + 1)]);
+        assert!(has_change(&pair, "data"), "{pair}");
+        let (_, tables) = compared(&store, &grown, &base, "door_describe");
+        assert_eq!(list(&tables[0], "removed"), [row]);
+        assert_eq!(
+            list(&tables[0], "changed"),
+            [
+                r#"row "its_speed": +0xc 284 -> 24"#,
+                r#"row "its_owner": +0xc 288 -> 32"#
+            ]
+        );
+        assert!(list(&tables[0], "added").is_empty());
+        assert_eq!(list(&tables[0], "moved"), [shifted(at + 1, at)]);
 
         let moved = format!("tables_move.{kind}");
         for (old, new) in [(&base, &moved), (&moved, &base)] {
             let (pair, tables) = compared(&store, old, new, "door_describe");
-            assert_eq!(tables[0]["status"], "changed");
+            assert_eq!(tables[0]["status"], "changed_in_file");
             let first = if kind == "so" { 1 } else { 0 };
             let (one, two) = (format!("[{first}]"), format!("[{}]", first + 1));
             let moved = list(&tables[0], "moved");
@@ -545,7 +589,7 @@ fn what_a_rows_pointers_go_to_is_compared() {
         ] {
             let (pair, tables) = compared(&store, old, new, "door_describe");
             assert_eq!(list(&tables[0], "changed"), [expected], "{old} {new}");
-            assert_eq!(tables[0]["rows_equal"], 6);
+            assert_eq!(tables[0]["rows_same_in_file"], 6);
             assert!(has_change(&pair, "data"), "{pair}");
         }
     }
@@ -582,9 +626,9 @@ fn what_a_rows_pointers_go_to_is_compared() {
 fn pointers_that_moved_to_equal_targets_are_equal() {
     let scratch = Scratch::new("data-tables-shifted");
     let store = scratch.0.join("store");
-    for (function, count, status) in [
-        ("door_describe", 7, "equal_as_loaded"),
-        ("sum_angles", 5, "equal"),
+    for (function, count, status, rows) in [
+        ("door_describe", 7, "same_in_file", "rows_same_in_file"),
+        ("sum_angles", 5, "equal", "rows_equal"),
     ] {
         for (old, new) in [
             ("tables_base.so", "tables_shift.so"),
@@ -592,7 +636,7 @@ fn pointers_that_moved_to_equal_targets_are_equal() {
         ] {
             let (pair, tables) = compared(&store, old, new, function);
             assert_eq!(tables[0]["status"], status, "{function}: {}", tables[0]);
-            assert_eq!(tables[0]["rows_equal"], count, "{function}");
+            assert_eq!(tables[0][rows], count, "{function}");
             // The matching itself may report `data` for `sum_angles`: one of
             // its texts has two letters, and reads as a number as well.
             if function == "door_describe" {

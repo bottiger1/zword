@@ -28,3 +28,11 @@ for edit in 0 1; do
         -Wl,--build-id=none -o known_$edit.so known.cpp
     strip --strip-debug known_$edit.so
 done
+for edit in 0 1; do
+    g++ -O2 -fPIC -shared -fno-stack-protector -fcf-protection=none -DEDIT=$edit \
+        -Wl,--build-id=none -o hidden_$edit.so hidden.cpp
+    strip --strip-debug hidden_$edit.so
+done
+g++ -O2 -fPIC -shared -fno-stack-protector -fcf-protection=none -DEDIT=0 -DRESOLVER \
+    -Wl,--build-id=none -o hidden_resolver.so hidden.cpp
+strip --strip-debug hidden_resolver.so

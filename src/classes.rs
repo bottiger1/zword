@@ -697,6 +697,17 @@ pub(crate) fn elf_symbol_relocations_with_addends(
     elf_symbol_relocations_of(image, &[1, 6, 7], &[])
 }
 
+/// The places of an x86-64 image the loader copies from another image
+/// (`R_X86_64_COPY`), and whether it calls functions of this image that
+/// answer relocations (`R_X86_64_IRELATIVE`) before it has relocated it.
+pub(crate) fn elf_loader_actions(image: &Image) -> Option<(Vec<u64>, bool)> {
+    let (copied, resolved, _, _) = elf_symbol_relocations_of(image, &[5, 37], &[])?;
+    Some((
+        copied.keys().copied().collect(),
+        resolved.keys().any(|slot| !copied.contains_key(slot)),
+    ))
+}
+
 /// [`elf_symbol_relocations`] for the relocation types `x86_64` (or
 /// `aarch64`) lists.
 #[allow(clippy::type_complexity)]
@@ -779,6 +790,9 @@ fn elf_symbol_relocations_of(
                     continue;
                 };
                 let symbol = info >> 32;
+                if symbol == 0 && info == 37 && wanted.contains(&37) {
+                    defined.insert(slot, word(entry, 16).unwrap_or(0));
+                }
                 if symbol == 0 || !wanted.contains(&(info & 0xffff_ffff)) {
                     continue;
                 }
