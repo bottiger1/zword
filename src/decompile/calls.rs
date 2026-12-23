@@ -5287,7 +5287,7 @@ fn carried_over(
             // What an earlier call left alone stands there as if written.
             let kept = Arg {
                 written: false,
-                ..raw.clone()
+                ..*raw
             };
             Some((at, index, held(function, &kept)))
         })
