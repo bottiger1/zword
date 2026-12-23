@@ -48,7 +48,8 @@ const MIN_ADDRESS: u64 = 0x1000;
 /// One half of a stored value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Half {
-    Const(u64),
+    /// A constant, and `Value::address` of it.
+    Const(u64, u8),
     /// A 64-bit value.
     Value(ValueId),
     /// The 8 bytes at `addr` plus `offset` (0 or 8), in memory state `mem`.
@@ -58,10 +59,7 @@ enum Half {
         offset: u64,
     },
     /// Bits `lo .. lo + 64` of a 128-bit value.
-    Lane {
-        v: ValueId,
-        lo: u8,
-    },
+    Lane { v: ValueId, lo: u8 },
 }
 
 /// The halves of a value stored into two stack argument slots: as
@@ -106,11 +104,11 @@ fn halves(
         Op::Const(constant) => {
             let constant = constant.get();
             [
-                Half::Const(constant as u64),
-                Half::Const((constant >> 64) as u64),
+                Half::Const(constant as u64, value.address & 1),
+                Half::Const((constant >> 64) as u64, value.address >> 1 & 1),
             ]
         }
-        Op::Ext { signed: false, v } if sixty_four(*v) => [Half::Value(*v), Half::Const(0)],
+        Op::Ext { signed: false, v } if sixty_four(*v) => [Half::Value(*v), Half::Const(0, 0)],
         Op::Insert { lo: 0, into, v } if sixty_four(*v) => [
             Half::Value(*v),
             halves(function, *into, depth + 1, parts)?[1],
@@ -123,16 +121,19 @@ fn halves(
             if matches!(function.values.get(*count as usize).map(|c| &c.op),
                 Some(Op::Const(c)) if c.get() == 64) =>
         {
-            [Half::Const(0), halves(function, *a, depth + 1, parts)?[0]]
+            [
+                Half::Const(0, 0),
+                halves(function, *a, depth + 1, parts)?[0],
+            ]
         }
         Op::Bin(BinaryOp::Or, a, b) => {
             let a = halves(function, *a, depth + 1, parts)?;
             let b = halves(function, *b, depth + 1, parts)?;
-            let mut joined = [Half::Const(0); 2];
+            let mut joined = [Half::Const(0, 0); 2];
             for lane in 0..2 {
                 joined[lane] = match (a[lane], b[lane]) {
-                    (Half::Const(x), Half::Const(y)) => Half::Const(x | y),
-                    (Half::Const(0), other) | (other, Half::Const(0)) => other,
+                    (Half::Const(0, _), other) | (other, Half::Const(0, _)) => other,
+                    (Half::Const(x, _), Half::Const(y, _)) => Half::Const(x | y, 0),
                     _ => return None,
                 };
             }
@@ -251,14 +252,16 @@ pub(crate) fn split(function: &mut Function, ir: &FunctionIr) -> usize {
                 && pair.iter().any(|half| matches!(half, Half::Value(_)))
                 && pair.iter().all(|half| match *half {
                     Half::Value(value) => !from_wider(function, value, 0),
-                    Half::Const(_) => true,
+                    Half::Const(..) => true,
                     Half::Load { .. } | Half::Lane { .. } => false,
                 });
-            let named =
-                !slot && !joined && pair.iter().all(|half| matches!(half, Half::Const(_))) && {
+            let named = !slot
+                && !joined
+                && pair.iter().all(|half| matches!(half, Half::Const(..)))
+                && {
                     let targets = rip_targets(function, ir, v);
                     pair.iter().any(
-                        |half| matches!(half, Half::Const(constant) if targets.contains(constant)),
+                        |half| matches!(half, Half::Const(constant, _) if targets.contains(constant)),
                     )
                 };
             if !slot && !joined && !named {
@@ -337,6 +340,7 @@ impl Added {
             basis: self.basis,
             uses: 0,
             tainted: false,
+            address: 0,
             rule: None,
         });
         self.values.push(id);
@@ -353,7 +357,11 @@ impl Added {
     fn half(&mut self, function: &mut Function, half: Half) -> ValueId {
         match half {
             Half::Value(value) => value,
-            Half::Const(constant) => self.constant(function, constant),
+            Half::Const(constant, address) => {
+                let id = self.constant(function, constant);
+                function.values[id as usize].address = address;
+                id
+            }
             Half::Load { mem, addr, offset } => {
                 let addr = if offset == 0 {
                     addr
@@ -369,10 +377,17 @@ impl Added {
     /// `address + 8`, a constant offset folded into the address's own.
     fn plus_eight(&mut self, function: &mut Function, addr: ValueId) -> ValueId {
         match function.values[addr as usize].op {
-            Op::Const(address) => self.constant(function, (address.get() as u64).wrapping_add(8)),
+            Op::Const(constant) => {
+                let address = function.values[addr as usize].address;
+                let id = self.constant(function, (constant.get() as u64).wrapping_add(8));
+                function.values[id as usize].address = address;
+                id
+            }
             Op::Bin(BinaryOp::Add, base, offset) => match function.values[offset as usize].op {
-                Op::Const(offset) => {
-                    let offset = self.constant(function, (offset.get() as u64).wrapping_add(8));
+                Op::Const(constant) => {
+                    let address = function.values[offset as usize].address;
+                    let offset = self.constant(function, (constant.get() as u64).wrapping_add(8));
+                    function.values[offset as usize].address = address;
                     self.push(function, Op::Bin(BinaryOp::Add, base, offset), 64)
                 }
                 _ => self.offset(function, addr),
@@ -485,11 +500,20 @@ pub(crate) fn split_loads(function: &mut Function) -> usize {
                     Op::Bin(BinaryOp::Add, base, step) => constant(step).map(|step| (base, step)),
                     _ => None,
                 };
+                let proven = match function.values[addr as usize].op {
+                    Op::Bin(BinaryOp::Add, _, step) => function.values[step as usize].address,
+                    _ => function.values[addr as usize].address,
+                };
                 let address = match (offset, constant(addr), based) {
                     (0, ..) => addr,
-                    (_, Some(address), _) => new.constant(function, address.wrapping_add(offset)),
+                    (_, Some(address), _) => {
+                        let sum = new.constant(function, address.wrapping_add(offset));
+                        function.values[sum as usize].address = proven;
+                        sum
+                    }
                     (_, None, Some((base, step))) => {
                         let sum = new.constant(function, step.wrapping_add(offset));
+                        function.values[sum as usize].address = proven;
                         new.push(function, Op::Bin(BinaryOp::Add, base, sum), 64)
                     }
                     (_, None, None) => {

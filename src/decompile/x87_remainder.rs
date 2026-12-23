@@ -126,6 +126,7 @@ fn narrow(function: &mut Function) -> bool {
                         basis: Basis::Derived,
                         uses: 0,
                         tainted: false,
+                        address: 0,
                         rule: Some(X87_REMAINDER),
                     });
                     (function.values.len() - 1) as ValueId

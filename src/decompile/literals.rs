@@ -191,9 +191,49 @@ pub struct Constants {
     /// Addresses a later layer names only where the text reads or writes
     /// through them (`*(T *)&g_X`): no other rule sees them as printed.
     places: HashMap<ValueId, Shown>,
+    /// What the image has at the address a number equals, as a comment for
+    /// after the number: nothing shows that it is the address
+    /// (`address_constants::needs_use`).
+    notes: HashMap<ValueId, String>,
 }
 
 impl Constants {
+    /// The comment printed after the number `value`.
+    pub fn note(&self, value: ValueId) -> Option<&str> {
+        self.notes.get(&value).map(String::as_str)
+    }
+
+    /// Print as numbers, with the name in a comment, the constants that
+    /// `keep` does not find used as addresses.
+    fn demote(&mut self, function: &Function, keep: impl Fn(ValueId) -> bool) {
+        let demoted: Vec<ValueId> = self
+            .shown
+            .keys()
+            .copied()
+            .filter(|&id| super::address_constants::needs_use(function, id) && !keep(id))
+            .collect();
+        for id in demoted {
+            let Some(shown) = self.shown.remove(&id) else {
+                continue;
+            };
+            self.hooked.remove(&id);
+            match shown.shape {
+                Shape::String => self.stats.strings -= 1,
+                Shape::Name => self.stats.names -= 1,
+            }
+            let text = shown
+                .text
+                .replace("(uint64_t)", "")
+                .replace("(uint32_t)", "")
+                .replace("*/", "* /");
+            let text = text
+                .strip_prefix('(')
+                .and_then(|text| text.strip_suffix(')'))
+                .unwrap_or(&text);
+            self.notes.insert(id, format!(" /* {text} */"));
+        }
+    }
+
     pub fn get(&self, value: ValueId) -> Option<&Shown> {
         self.shown.get(&value)
     }
@@ -252,6 +292,8 @@ pub(crate) struct Uses {
     pub address: bool,
     /// An operand of an addition, or the left operand of a subtraction.
     pub offset: bool,
+    /// The sum is the address of a load or store.
+    pub indexed: bool,
     /// An operand of `==` or `!=`.
     pub compare: bool,
     /// Any other use: the constant is not read as a pointer.
@@ -284,17 +326,18 @@ pub fn resolve_with(
     callees: &dyn CalleeSource,
     function_starts: bool,
 ) -> Constants {
-    resolve_hooked(function, callees, function_starts, None)
+    resolve_hooked(function, callees, function_starts, None, &|_| false)
 }
 
 /// As `resolve_with`; a constant of an address no data object starts at
 /// or contains, and that no function start names, is then offered to
-/// `hook`.
+/// `hook`. `typed` says whether a prototype takes a constant as a pointer.
 pub(crate) fn resolve_hooked(
     function: &Function,
     callees: &dyn CalleeSource,
     function_starts: bool,
     hook: Option<Hook<'_>>,
+    typed: &dyn Fn(ValueId) -> bool,
 ) -> Constants {
     let mut out = Constants::default();
     let Some(source) = callees.constant_literals() else {
@@ -316,6 +359,7 @@ pub(crate) fn resolve_hooked(
         block.term.for_each_operand(&mut visit);
     }
     let reserved = reserved_names(function);
+    let mut reached = HashSet::new();
     for id in candidates {
         let Some(address) = candidate(function, id) else {
             continue;
@@ -323,6 +367,9 @@ pub(crate) fn resolve_hooked(
         let uses = classify(function, &users, id);
         if uses.other {
             continue;
+        }
+        if uses.address || uses.indexed {
+            reached.insert(id);
         }
         if out.stats.examined as usize >= MAX_CONSTANTS
             || out.stats.bytes_read as usize >= MAX_BYTES
@@ -422,6 +469,7 @@ pub(crate) fn resolve_hooked(
             },
         );
     }
+    out.demote(function, |id| reached.contains(&id) || typed(id));
     out
 }
 
@@ -469,7 +517,10 @@ fn candidate(function: &Function, id: ValueId) -> Option<u64> {
     let Op::Const(constant) = value.op else {
         return None;
     };
-    if value.class != Class::Int || !matches!(value.bits, 32 | 64) {
+    if value.class != Class::Int
+        || !matches!(value.bits, 32 | 64)
+        || !super::address_constants::may_be_address(function, id)
+    {
         return None;
     }
     let mask = if value.bits == 64 {
@@ -556,9 +607,27 @@ fn classify(function: &Function, users: &HashMap<ValueId, Vec<User>>, id: ValueI
                             pred: Pred::Eq | Pred::Ne,
                             ..
                         } => uses.compare = true,
-                        Op::Bin(BinaryOp::Add, ..) => uses.offset = true,
+                        Op::Bin(BinaryOp::Add, ..) => {
+                            uses.offset = true;
+                            uses.indexed |= users.get(&reader).is_some_and(|users| {
+                                users.iter().any(|user| {
+                                    matches!(user, User::Value(user) if matches!(
+                                        function.value(*user).op,
+                                        Op::Load { addr, .. } | Op::Store { addr, .. }
+                                            if addr == reader
+                                    ))
+                                })
+                            });
+                        }
                         Op::Bin(BinaryOp::Subtract, a, b) if *a == current && *b != current => {
                             uses.offset = true;
+                        }
+                        // The distance to an address (`p - buffer`): only a
+                        // proven one is known to be no number.
+                        Op::Bin(BinaryOp::Subtract, _, b)
+                            if *b == current && function.value(id).address & 1 == 1 =>
+                        {
+                            uses.value = true;
                         }
                         _ => uses.other = true,
                     }

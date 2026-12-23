@@ -133,6 +133,7 @@ fn add(function: &mut Function, op: Op, bits: u16, like: ValueId) -> ValueId {
         basis: Basis::Derived,
         uses: 0,
         tainted: false,
+        address: 0,
         rule: Some(SIGNED_REMAINDER_JOIN),
     });
     id

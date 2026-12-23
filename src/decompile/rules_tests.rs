@@ -60,6 +60,7 @@ impl Sketch {
                 result_pair: None,
                 pair_declined: None,
                 zero_return_assumed: false,
+                address_model: Default::default(),
                 entry_registers_declared: false,
                 direction_assumed: false,
                 entry_merges: Vec::new(),
@@ -153,6 +154,7 @@ impl Sketch {
             basis,
             uses: 0,
             tainted: false,
+            address: 0,
             rule: None,
         });
         (self.function.values.len() - 1) as ValueId

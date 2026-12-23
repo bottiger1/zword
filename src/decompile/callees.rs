@@ -48,6 +48,7 @@ use crate::{
 };
 
 use super::abi::{AbiId, AssignStatus, Place};
+use super::address_constants::AddressModel;
 use super::calls::{self, Callee, CalleeSource, ObjcArcRegister, Prototype};
 use super::darwin_stack_check;
 use super::protos::{self, Family};
@@ -479,6 +480,8 @@ pub struct CalleeNames {
     /// What the loader writes into the image, for `read_only_bytes`; none
     /// read, nothing is read-only.
     loader_writes: Option<LoaderWrites>,
+    /// What a plain number in the code may be.
+    address_model: AddressModel,
     /// Data objects symbol tables name, by address.
     data: HashMap<u64, Box<str>>,
     /// The cache view of a dyld image, and the targets outside the image
@@ -707,8 +710,8 @@ pub struct StringSections {
 /// ranges `Image::loader_writes` gives.
 pub(crate) struct LoaderWrites {
     relocations: crate::data_refs::Loader,
-    /// Sorted by start.
-    ranges: Vec<std::ops::Range<u64>>,
+    /// Sorted by start; `None` when they are not known in full.
+    ranges: Option<Vec<std::ops::Range<u64>>>,
 }
 
 impl std::fmt::Debug for LoaderWrites {
@@ -716,7 +719,7 @@ impl std::fmt::Debug for LoaderWrites {
         formatter
             .debug_struct("LoaderWrites")
             .field("relocations", &self.relocations.model)
-            .field("ranges", &self.ranges.len())
+            .field("ranges", &self.ranges.as_ref().map(Vec::len))
             .finish()
     }
 }
@@ -726,11 +729,12 @@ impl LoaderWrites {
     fn may_write(&self, address: u64, len: usize) -> bool {
         let end = address.saturating_add(len as u64);
         self.relocations.may_write(address, len)
-            || self
-                .ranges
-                .iter()
-                .take_while(|range| range.start < end)
-                .any(|range| address < range.end)
+            || self.ranges.as_ref().is_none_or(|ranges| {
+                ranges
+                    .iter()
+                    .take_while(|range| range.start < end)
+                    .any(|range| address < range.end)
+            })
     }
 }
 
@@ -1411,6 +1415,7 @@ impl CalleeNames {
             Some(tables) if image.go_call_index().is_none() => loader_writes(image, tables),
             _ => None,
         };
+        names.address_model = address_model(image, tables.is_some(), names.loader_writes.as_ref());
         names.dyld = image.dyld_cache_view().cloned().map(DyldView);
         names.entry_signature = entry_signature(image);
         names.runtime_starts = runtime_starts(image);
@@ -2281,6 +2286,16 @@ impl CalleeSource for CalleeNames {
         self.names_layer_address(address)
     }
 
+    fn address_model(&self) -> AddressModel {
+        self.address_model
+    }
+
+    fn address_field(&self, field: u64) -> bool {
+        self.loader_writes
+            .as_ref()
+            .is_some_and(|writes| writes.relocations.loaded(field, 0).relocation.is_some())
+    }
+
     fn resource_note(&self, query: u64) -> Option<String> {
         let (root, binary_id) = self.resources.as_ref()?;
         self.resource_index
@@ -3110,8 +3125,8 @@ enum CalleeTables<'a> {
     Compact(&'a Arc<[u8]>),
 }
 
-/// What the loader writes into `image` (`LoaderWrites`); `None` when that
-/// is not known in full.
+/// What the loader writes into `image` (`LoaderWrites`); `None` when the
+/// image's tables cannot be read.
 fn loader_writes(image: &Image, tables: CalleeTables<'_>) -> Option<LoaderWrites> {
     let mut source = match tables {
         CalleeTables::Stored(root, snapshot) => match nav_format::open_analysis(root, snapshot) {
@@ -3120,12 +3135,29 @@ fn loader_writes(image: &Image, tables: CalleeTables<'_>) -> Option<LoaderWrites
         },
         CalleeTables::Compact(bytes) => Source::from_owned(Arc::clone(bytes)),
     };
-    let ranges = image.loader_writes()?;
+    let ranges = image.loader_writes();
     let relocations = crate::data_refs::relocations(image, Some(&mut source));
     Some(LoaderWrites {
         relocations,
         ranges,
     })
+}
+
+/// What a plain number in the code of `image` may be. Where the relocations
+/// are not known, it is a number: only a RIP-relative operand is an address.
+fn address_model(image: &Image, tables: bool, writes: Option<&LoaderWrites>) -> AddressModel {
+    if !tables
+        || image.info.architecture != "x86_64"
+        || !matches!(image.info.format.as_str(), "elf" | "pe")
+        || image.go_call_index().is_some()
+    {
+        return AddressModel::Unexamined;
+    }
+    match writes.map(|writes| (writes.relocations.model, writes.relocations.movable)) {
+        Some(("elf_fixed_address" | "elf_static", _)) => AddressModel::Fixed { elf: true },
+        Some(("pe_fixed_address", false)) => AddressModel::Fixed { elf: false },
+        _ => AddressModel::Relocated,
+    }
 }
 
 impl Builder {
@@ -4409,6 +4441,7 @@ impl Builder {
             strings: StringSections::default(),
             log_strings: StringSections::default(),
             loader_writes: None,
+            address_model: AddressModel::default(),
             dyld: None,
             dyld_resolved: Mutex::default(),
             data: self

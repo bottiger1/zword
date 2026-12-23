@@ -517,6 +517,18 @@ pub trait CalleeSource {
         None
     }
 
+    /// What a plain number in the image's code may be
+    /// (`super::address_constants`).
+    fn address_model(&self) -> super::address_constants::AddressModel {
+        super::address_constants::AddressModel::Unexamined
+    }
+
+    /// Whether the loader writes an address to the field at `field` (a
+    /// relocation of the image is for exactly this place).
+    fn address_field(&self, _field: u64) -> bool {
+        false
+    }
+
     /// The note on the image resource a resource-loading call names, or the
     /// image facts it needs (`resource_calls`; `query` packs kind and IDs).
     fn resource_note(&self, _query: u64) -> Option<String> {
@@ -2943,6 +2955,7 @@ pub fn tail_stack_arguments(function: &mut Function, callees: &dyn CalleeSource)
                 basis: Basis::Derived,
                 uses: 0,
                 tainted: false,
+                address: 0,
                 rule: None,
             });
             if positioned {
@@ -3191,6 +3204,7 @@ fn entry_value(
         basis: Basis::Derived,
         uses: 0,
         tainted: false,
+        address: 0,
         rule: None,
     });
     (var, (function.values.len() - 1) as ValueId)
@@ -5657,10 +5671,16 @@ fn constant_arguments(
         let Op::Const(constant) = function.value(arg.value).op else {
             continue;
         };
+        if !super::address_constants::may_be_address(function, arg.value) {
+            continue;
+        }
         let Ok(address) = u64::try_from(constant.get()) else {
             continue;
         };
         if let Some((text, wide)) = callees.string_at(address) {
+            if super::address_constants::needs_use(function, arg.value) {
+                continue;
+            }
             strings.push((index as u32, text, wide));
         } else if let Some(name) = callees.data_name(address) {
             symbols.push((index as u32, super::callees::c_identifier(&name)));
