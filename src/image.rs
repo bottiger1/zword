@@ -384,6 +384,8 @@ pub struct Image {
     function_evidence: FunctionEvidence,
     /// What opening the image left unread, and why.
     open_warnings: Vec<String>,
+    /// zword laid the image out from a relocatable object.
+    laid_out: bool,
     go_call_index: GoCallIndex,
     pe_import_index: PeImportCache,
     /// [`Image::content_key`], computed once per handle.
@@ -855,6 +857,7 @@ impl Image {
             }
             (info, ElfMetadata::default(), high_vm_segments)
         };
+        let mut laid_out = false;
         // An image zword laid out from a relocatable object carries the
         // layout report: what is synthetic is reported with every analysis.
         // The trailer is bytes of the file: it is honored only when it is
@@ -869,6 +872,7 @@ impl Image {
                 ("elf", "elf_relocatable") | ("pe", "coff_object")
             )
         {
+            laid_out = true;
             open_warnings.extend(
                 report
                     .warnings
@@ -885,6 +889,7 @@ impl Image {
             elf_metadata,
             function_evidence,
             open_warnings,
+            laid_out,
             go_call_index: OnceLock::new(),
             pe_import_index: OnceLock::new(),
             content_key: OnceLock::new(),
@@ -993,6 +998,7 @@ impl Image {
                 elf_metadata: ElfMetadata::default(),
                 function_evidence: FunctionEvidence::default(),
                 open_warnings,
+                laid_out: false,
                 go_call_index: OnceLock::new(),
                 pe_import_index: OnceLock::new(),
                 content_key: OnceLock::new(),
@@ -1087,6 +1093,7 @@ impl Image {
             elf_metadata: ElfMetadata::default(),
             function_evidence: FunctionEvidence::default(),
             open_warnings: Vec::new(),
+            laid_out: false,
             go_call_index: OnceLock::new(),
             pe_import_index: OnceLock::new(),
             content_key: OnceLock::new(),
@@ -1154,6 +1161,7 @@ impl Image {
             },
             function_evidence: FunctionEvidence::default(),
             open_warnings: crate::raw_firmware::view_warnings(view),
+            laid_out: false,
             go_call_index: OnceLock::new(),
             pe_import_index: OnceLock::new(),
             content_key: OnceLock::new(),
@@ -1373,6 +1381,7 @@ impl Image {
             elf_metadata: ElfMetadata::default(),
             function_evidence: FunctionEvidence::default(),
             open_warnings: Vec::new(),
+            laid_out: false,
             go_call_index: OnceLock::new(),
             pe_import_index: OnceLock::new(),
             content_key: OnceLock::new(),
@@ -2854,14 +2863,73 @@ impl Image {
         Ok((found, false))
     }
 
+    /// Whether zword laid the image out from a relocatable object.
+    pub(crate) fn laid_out_object(&self) -> bool {
+        self.laid_out
+    }
+
     /// The extent of up to `limit` Itanium vtable groups (`_ZTV`, and
     /// construction vtables `_ZTC`) an ELF image's symbol tables (static
     /// and dynamic) define with a size ([`VtableExtent`]), and whether
     /// more were left unread.
     pub(crate) fn elf_vtable_extents(&self, limit: usize) -> Result<(Vec<VtableExtent>, bool)> {
         let mut found = Vec::new();
+        let more = self.elf_vtable_symbols(limit, &mut |start, size, name| {
+            found.push((start, size, name.starts_with(b"_ZTV")));
+        })?;
+        Ok((found, more))
+    }
+
+    /// Give `found` the address, size and name of each symbol
+    /// [`elf_vtable_extents`](Self::elf_vtable_extents) reads, up to
+    /// `limit`: whether there are more.
+    pub(crate) fn elf_vtable_symbols(
+        &self,
+        limit: usize,
+        found: &mut dyn FnMut(u64, u64, &[u8]),
+    ) -> Result<bool> {
         if self.info.format != "elf" || !self.elf_metadata.linked_sections {
-            return Ok((found, false));
+            return Ok(false);
+        }
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("file lock poisoned"))?;
+        let cache = object::read::ReadCache::new(file.try_clone()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object = object::File::parse(&bounded)
+            .map_err(|error| anyhow!(error).context("reading the ELF symbol tables"))?;
+        let mut count = 0;
+        for symbol in object.symbols().chain(object.dynamic_symbols()) {
+            if symbol.kind() != SymbolKind::Data || !symbol.is_definition() || symbol.size() == 0 {
+                continue;
+            }
+            let Ok(name) = symbol.name_bytes() else {
+                continue;
+            };
+            if !name.starts_with(b"_ZTV") && !name.starts_with(b"_ZTC") {
+                continue;
+            }
+            if count == limit {
+                return Ok(true);
+            }
+            count += 1;
+            found(symbol.address(), symbol.size(), name);
+        }
+        Ok(false)
+    }
+
+    /// The names of ELF symbols, in full, of which `cut` has the first
+    /// bytes: by address, up to `longest` bytes each and `total` together.
+    pub(crate) fn elf_full_names(
+        &self,
+        cut: &std::collections::HashMap<u64, &str>,
+        longest: usize,
+        mut total: usize,
+    ) -> Result<std::collections::HashMap<u64, String>> {
+        let mut found = std::collections::HashMap::new();
+        if self.info.format != "elf" || !self.elf_metadata.linked_sections {
+            return Ok(found);
         }
         let file = self
             .file
@@ -2872,24 +2940,19 @@ impl Image {
         let object = object::File::parse(&bounded)
             .map_err(|error| anyhow!(error).context("reading the ELF symbol tables"))?;
         for symbol in object.symbols().chain(object.dynamic_symbols()) {
-            if symbol.kind() != SymbolKind::Data
-                || !symbol.is_definition()
-                || symbol.size() == 0
-                || !symbol
-                    .name_bytes()
-                    .is_ok_and(|name| name.starts_with(b"_ZTV") || name.starts_with(b"_ZTC"))
+            if let Some(first) = cut.get(&symbol.address())
+                && symbol.is_definition()
+                && !found.contains_key(&symbol.address())
+                && let Ok(name) = symbol.name()
+                && name.starts_with(first)
+                && name.len() <= longest
+                && let Some(left) = total.checked_sub(name.len())
             {
-                continue;
+                total = left;
+                found.insert(symbol.address(), name.to_owned());
             }
-            if found.len() == limit {
-                return Ok((found, true));
-            }
-            let whole = symbol
-                .name_bytes()
-                .is_ok_and(|name| name.starts_with(b"_ZTV"));
-            found.push((symbol.address(), symbol.size(), whole));
         }
-        Ok((found, false))
+        Ok(found)
     }
 
     pub(crate) fn elf_entry_symbol(&self, entry: u64) -> Result<Option<FunctionSymbol>> {

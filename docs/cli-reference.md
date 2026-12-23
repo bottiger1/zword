@@ -224,26 +224,32 @@ Schema 3 can end a trace segment with `conditional_branch`. The stop records the
 ## Export every vtable
 
 ```text
-zword vtables <path-or-id> [--query TEXT] [--out FILE] [--store DIR] [--budget-ms N]
+zword vtables <path-or-id> [--query TEXT] [--out FILE] [--inferred] [--store DIR] [--budget-ms N]
 ```
 
-`vtables` writes one line per slot of every vtable: a header line, then tab separated columns, tables in address order, without paging. `--query` keeps the tables of classes whose name contains the text (case-insensitive). With `--out` the lines go to a new file (an existing one is refused) and the reply counts them; without it they are printed. An error is printed as JSON and the exit code is 1. The tables, slots and names are those of `zword class`.
+`vtables` writes one line per slot of every vtable: a header line, then tab separated columns, tables in address order, without paging. `--query` keeps the tables of classes whose name contains the text (case-insensitive). With `--out` the lines go to a new file (an existing one is refused) and the reply counts them; without it they are printed. An error is printed as JSON and the exit code is 1. The tables, slots and names are those of `zword class`, and in an ELF image also those that `class` does not show: the table a class has while a base of another library is built, and tables that only a `_ZTV` symbol names (`-fno-rtti`).
 
 | Column | Content |
 | --- | --- |
-| `class` | The class, or `vtable_<address>` for a table that no RTTI names. |
+| `class` | The class, `vtable_<address>` for a table that no RTTI names, or `typeinfo_<address>` where the name in the typeinfo could not be read. |
 | `table` | The address of slot 0. |
 | `subobject_offset` | Where in the object the pointer to this table is (0: the first table). |
 | `slot`, `slot_offset` | The slot's number, and its byte offset in the table. |
-| `kind` | `code`; `pure` or `deleted` (the runtime's routine for such a function, where a name shows it); `import` (a function of another module); `null` (a zero word between slots: g++ writes it for the destructors of an abstract class). |
+| `kind` | `code`; `pure` or `deleted` (the runtime's routine for such a function, where a name shows it); `import` (a function of another module); `null` (a zero word: g++ writes two for the destructors of an abstract class that nothing defines); `unread` (the loader binds the slot to a symbol that could not be read). |
 | `function` | The function's address, or `-`. |
 | `name`, `name_source` | `symbol`: the function's name. `import`: the imported name. `inferred`: `Class::slot_N`, as no symbol names it. |
 | `defined_by` | The class whose member the function is by its symbol, where that is the table's class or a base of it: the class itself overrides or introduces the function, a base means that it is inherited. `-` when the symbols do not say (also for thunks). |
-| `source` | `msvc_rtti` or `itanium_rtti`, or `vtable_store` for a table found only from code that stores its address into an object (inferred). |
+| `source` | `msvc_rtti` or `itanium_rtti`; `symbol` for a table without RTTI that a sized `_ZTV` symbol covers; `vtable_store` for one without either whose address x86-64 code stores at the start of an object, `this` or one just allocated (inferred); with `--inferred` also `pointer_store`. |
 | `entry` | `observed` when the word is a slot for certain: the sized `_ZTV` symbol covers it, or it is the first slot of a table with MSVC RTTI. `inferred` otherwise: other data right after a table can look like more slots. |
 | `table_end` | `observed` (the sized symbol states it), `inferred`, or `cut` (the table has more than the 1024 slots read). |
 
-In a name, `\\` stands for a backslash, and control characters are escaped (`\t`, `\n`). When a bound left something out, the last lines start with `# partial:` and say what, and standard error repeats it. Tables without one slot have no line; they are counted on standard error, or in the reply (`tables_without_slots`). In an image that the loader can move, a number that equals a code address is not a slot unless a relocation writes it.
+In a name, `\\` stands for a backslash, and control characters are escaped (`\t`, `\n`). When something is left out or may be missing, the last lines start with `# partial:` and say what, standard error repeats it, and the reply's `status` is `partial`. That is always so for an image without RTTI, or with some tables that have none: nothing says that all of them were found.
+
+Data that holds function addresses and whose address code keeps, but not at the start of an object, may be an array of functions as well as a vtable (a second table of an object without RTTI looks the same). Such data is not listed: the last `# partial:` line and `left_out` in the reply count it, and `--inferred` lists it with the source `pointer_store`. In an image that is not x86-64 every table without RTTI and symbol is counted there.
+
+Without a sized symbol, two zeros after the last function may be the destructors of an abstract class or other data. Zeros that may be slots, and a word bound to a symbol that does not say whether it is a function, are not listed, and a `# partial:` line counts the tables. Names up to 64 KiB are read.
+
+Tables without one slot have no line; they are counted on standard error, or in the reply (`tables_without_slots`). In an image that the loader can move, a number that equals a code address is not a slot unless a relocation writes it.
 
 ## Work from Ghidra and IDA
 
