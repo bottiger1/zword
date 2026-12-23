@@ -9,7 +9,9 @@ use serde_json::{Value, json};
 
 use super::{ClassModel, SlotTarget, Source, demangle};
 use crate::{
+    data_refs,
     function_index::FunctionIndex,
+    nav_format,
     onecall::{Detail, Session, hex},
 };
 
@@ -68,6 +70,51 @@ pub(crate) fn prepared(
         Err(response) => return Ok(Err(response)),
     };
     Ok(obtain(session, &index, refs.as_deref())?.map(|model| (index, model)))
+}
+
+/// Whether one of `addresses` may be that of a vtable with RTTI, without any
+/// index: the word before such a table points to the class's type
+/// information, so it is in the file and either no zero or one the loader
+/// writes. True where the image does not say.
+pub(crate) fn may_hold_vtable(session: &Session<'_>, addresses: impl Iterator<Item = u64>) -> bool {
+    let Ok(Ok((snapshot, image))) = session.image() else {
+        return true;
+    };
+    if image.info.architecture != "x86_64" || !matches!(image.info.format.as_str(), "elf" | "pe") {
+        return true;
+    }
+    let mut zeros = Vec::new();
+    for address in addresses {
+        let Some(word) = address.checked_sub(8) else {
+            continue;
+        };
+        let backed = image.info.segments.iter().any(|segment| {
+            let size = segment.file_size.min(segment.memory_size);
+            word.checked_sub(segment.address)
+                .is_some_and(|delta| delta < size && size - delta >= 8)
+        });
+        if !backed {
+            continue;
+        }
+        match image.read_mapped_bytes(word, 8) {
+            Ok(read) if read.bytes.iter().all(|&byte| byte == 0) => zeros.push(word),
+            _ => return true,
+        }
+    }
+    // Only an ELF relocation has its value elsewhere than in the word.
+    if zeros.is_empty() || image.info.format == "pe" {
+        return false;
+    }
+    let Ok(nav_format::Opened::Image(mut source, _)) =
+        nav_format::open_analysis(session.root, snapshot)
+    else {
+        return true;
+    };
+    let loader = data_refs::relocations(image, Some(&mut source));
+    loader.filter == data_refs::Filter::Incomplete
+        || zeros
+            .iter()
+            .any(|&word| loader.loaded(word, 0).relocation.is_some())
 }
 
 /// The binary's reference index: stored, or built now within the

@@ -2921,7 +2921,12 @@ fn vtable_names(
             }
         }
     }
-    if places.is_empty() {
+    // The index the model needs is not built only to find that no address
+    // here is a table's.
+    if places.is_empty()
+        || !matches!(session.stored_function_index(), Ok(Some(_)))
+            && !super::tools::may_hold_vtable(session, places.iter().map(|place| place.1))
+    {
         return None;
     }
     let (_, model) = super::tools::prepared(session, false).ok()?.ok()?;
