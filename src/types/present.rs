@@ -5922,6 +5922,11 @@ impl Context<'_> {
         read: Read,
         spelled: &str,
     ) -> Option<String> {
+        // The operand of `&` is the object, no value: a conversion of it
+        // would name none (`*(uint8_t*)&s->flags`).
+        if matches!(read, Read::Integer { .. } | Read::Float) && text[..start].ends_with('&') {
+            return Some(member);
+        }
         enum Fit {
             Same,
             Convert,
@@ -10884,6 +10889,15 @@ mod tests {
         assert_eq!(
             shown_with("    v1 = rdi->field_4;"),
             "    v1 = (uint32_t)c->state;"
+        );
+        // An address is one of the member, not of its converted value.
+        assert_eq!(
+            shown_with("    v1 = *(uint8_t*)&rdi->field_4 & 1;"),
+            "    v1 = *(uint8_t*)&c->state & 1;"
+        );
+        assert_eq!(
+            shown_with("    sub_2000(&rdi->field_4);"),
+            "    sub_2000(&c->state);"
         );
         assert_eq!(
             shown_with("    v1 = rdi->field_0;"),

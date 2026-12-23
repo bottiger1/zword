@@ -674,19 +674,23 @@ fn stores_through_a_structure_pointer_are_fields() {
     has(&after, "uint32_t field_4;");
 }
 
+/// The field is one of the widths, the other a cast of its address.
 #[test]
-fn two_widths_at_one_offset_are_no_structure() {
+fn two_widths_at_one_offset_are_one_field() {
     // mov eax, [rcx+8]; movzx edx, byte [rcx+8]; add eax, edx;
     // add eax, [rcx+0x10]; ret
-    let (before, after, _) = struct_texts(&[
+    let (_, after, _) = struct_texts(&[
         &[0x8b, 0x41, 0x08],
         &[0x0f, 0xb6, 0x51, 0x08],
         &[0x01, 0xd0],
         &[0x03, 0x41, 0x10],
         RET,
     ]);
-    assert_eq!(before, after);
-    assert!(!after.contains("struct"), "{after}");
+    has(&after, "uint32_t field_8;");
+    has(
+        &after,
+        "return rcx->field_8 + *(uint8_t*)&rcx->field_8 + rcx->field_10;",
+    );
 }
 
 #[test]
