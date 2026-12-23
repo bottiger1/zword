@@ -34,3 +34,5 @@ for level in 1 2; do
     $CXX -O2 $link -fno-semantic-interposition -DLEVEL=$level edits.cpp -o edits_$level.so
     strip -s edits_$level.so -o edits_${level}_stripped.so
 done
+# Records of one size in four instances and of another in the fifth.
+$CXX -O2 $link sizes.cpp -o sizes.so

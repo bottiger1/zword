@@ -8,6 +8,7 @@ mod common;
 use std::{collections::BTreeMap, path::Path, process::Command};
 
 use common::Scratch;
+use object::{Object, ObjectSymbol};
 use serde_json::{Value, json};
 
 fn zword(store: &Path, args: &[&str]) -> Value {
@@ -588,5 +589,33 @@ fn functions_whose_table_holds_something_else_are_a_list() {
         let table = table(of);
         assert_eq!(table["layout"], "uncertain", "{table}");
         assert!(table["record_size"].is_null());
+    }
+}
+
+#[test]
+fn another_instance_gives_no_record_size_that_the_table_speaks_against() {
+    let scratch = Scratch::new("bindiff-releases-sizes");
+    let store = scratch.0.join("store");
+    let file = fixture("sizes.so");
+    let id = zword(&store, &["prepare", &file])["binary_id"].clone();
+    let id = id.as_str().expect("an identity").to_owned();
+    let bytes = std::fs::read(&file).expect("the fixture");
+    let elf = object::File::parse(&*bytes).expect("an ELF file");
+    let size = |type_name: &str| {
+        let table = elf
+            .symbols()
+            .find(|symbol| {
+                let name = symbol.name().unwrap_or_default();
+                name.contains(type_name) && name.ends_with("E4rows")
+            })
+            .expect("the table");
+        let address = format!("0x{:x}", table.address());
+        let reply = zword(&store, &["read-native-bytes", &id, &address, "--rows"]);
+        reply["record_size"].clone()
+    };
+    // sizeof(Long) is 32, with a pointer in every second 16 bytes only.
+    assert_eq!(size("4Long"), 32);
+    for of in 1..=4 {
+        assert_eq!(size(&format!("5ShortILi{of}E")), 16);
     }
 }

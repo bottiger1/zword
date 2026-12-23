@@ -298,13 +298,17 @@ impl Data {
     /// Whether the file holds the bytes `address` has in memory: not where
     /// it has none, nor where the loader copies them from another image.
     pub fn in_this_file(&self, address: u64) -> bool {
-        self.in_file(address)
-            && !self.copied.iter().any(|copied| {
-                *copied == address
-                    || self
-                        .object_at(*copied)
-                        .is_some_and(|object| object.contains(&address))
-            })
+        self.in_file(address) && !self.is_copied(address)
+    }
+
+    /// Whether the loader copies what lies at `address` from another image.
+    pub fn is_copied(&self, address: u64) -> bool {
+        self.copied.iter().any(|copied| {
+            *copied == address
+                || self
+                    .object_at(*copied)
+                    .is_some_and(|object| object.contains(&address))
+        })
     }
 
     /// Whether code of the image may write the byte: its segment is
@@ -717,24 +721,41 @@ impl Layout {
 
 /// Whether records of `record` bytes, a size known from elsewhere, are in no
 /// conflict with `words`: no column has pointers and numbers, or texts and
-/// other pointers. Unlike [`fits`] it takes records without a pointer.
+/// other pointers. Unlike [`fits`] it takes records without a pointer, but
+/// not where they come in turns: where every second record lacks the text
+/// that the others have, it is the rest of a record twice as long.
 fn columns_agree(data: &Data, words: &[Word], record: u64) -> bool {
     let width = (record / 8) as usize;
-    width != 0
-        && (0..width).all(|column| {
-            let (mut text, mut other, mut number) = (false, false, false);
-            for word in words.iter().skip(column).step_by(width) {
-                match &word.pointer {
-                    Some(pointer) => match data.kind(pointer) {
-                        Kind::Text => text = true,
-                        Kind::Code | Kind::Data => other = true,
-                        _ => {}
-                    },
-                    None => number |= word.is_number(),
-                }
+    if width == 0 {
+        return false;
+    }
+    let cells = |column: usize| words.iter().skip(column).step_by(width);
+    let agree = (0..width).all(|column| {
+        let (mut text, mut other, mut number) = (false, false, false);
+        for word in cells(column) {
+            match &word.pointer {
+                Some(pointer) => match data.kind(pointer) {
+                    Kind::Text => text = true,
+                    Kind::Code | Kind::Data => other = true,
+                    _ => {}
+                },
+                None => number |= word.is_number(),
             }
-            !(text && other || (text || other) && number)
-        })
+        }
+        !(text && other || (text || other) && number)
+    });
+    let points = |column: usize| cells(column).map(|word| word.pointer.is_some());
+    let has_pointer = (0..width).any(|column| points(column).any(|points| points));
+    // Of a longer record there are two at least: one column has a pointer in
+    // each part of it.
+    let rows = words.len().div_ceil(width);
+    agree
+        && (!has_pointer
+            || (2..=rows / 2).all(|turn| {
+                (0..width).any(|column| {
+                    (0..turn).all(|at| points(column).skip(at).step_by(turn).any(|points| points))
+                })
+            }))
 }
 
 /// Whether records of `record` bytes fit `words`: no column with pointers
