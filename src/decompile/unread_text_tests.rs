@@ -267,3 +267,54 @@ fn the_entry_of_a_jump_table_is_read_for_the_jump() {
     assert_eq!(lines("    switch ((uint32_t)rcx) {"), [0; 0]);
     assert_eq!(lines("    if (v1 == 1) {"), [0; 0]);
 }
+
+/// A parameter keeps the name its prototype gives it: reading one reads no
+/// memory, unless it is a reference.
+#[test]
+fn a_parameter_a_prototype_names_is_no_load() {
+    let lines = |header: &str| {
+        let text = [
+            header,
+            "    uint64_t v1;",
+            "    if ((uint32_t)kind > 5) {",
+            "        v1 = kind;",
+            "    } else {",
+            "        v1 = (uint64_t)g_18019554c[(uint64_t)(uint32_t)kind] + 0x180000000;",
+            "        switch ((uint32_t)kind) {",
+            "        }",
+            "    }",
+            "}",
+        ]
+        .map(str::to_owned);
+        unread_assignments(&text).into_iter().collect::<Vec<_>>()
+    };
+    assert_eq!(lines("void f(struct s *p, uint64_t kind) {"), [3, 5]);
+    assert_eq!(lines("void f(struct s *p, long long &kind) {"), [0; 0]);
+    assert_eq!(lines("void f(struct s *p) {"), [0; 0]);
+}
+
+/// The table of a `switch` in a code section prints by its distance from the
+/// image's header.
+#[test]
+fn a_jump_table_in_code_is_read_to_jump() {
+    let lines = |entry: &str| {
+        let text = [
+            "void f(uint64_t rcx) {",
+            "    uint64_t v1;",
+            entry,
+            "    switch ((uint32_t)rcx) {",
+            "    }",
+            "}",
+        ]
+        .map(str::to_owned);
+        unread_assignments(&text).into_iter().collect::<Vec<_>>()
+    };
+    let entry = "    v1 = (uint64_t)*(uint32_t*)(v2 * 4 + ((uint64_t)&__ImageBase + 0x1160) \
+                 /* 0x180001160 */) + (uint64_t)&__ImageBase /* 0x180000000 */;";
+    let selector = entry.replace("v2", "(uint64_t)(uint32_t)rcx");
+    assert_eq!(lines(&selector), [2]);
+    // Another value's entry, and memory that is no table of the image.
+    assert_eq!(lines(entry), [0; 0]);
+    let object = selector.replace("(uint64_t)&__ImageBase + 0x1160", "v3 + 0x1160");
+    assert_eq!(lines(&object), [0; 0]);
+}
