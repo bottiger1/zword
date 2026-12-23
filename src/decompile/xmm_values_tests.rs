@@ -928,6 +928,23 @@ fn scalar_float_operations_and_compares_keep_the_ir_values() {
             RET,
         ]),
     ));
+    // The conversions that round: addss xmm0, xmm0; cvtss2si eax, xmm0; mov [rcx], eax;
+    // cvtsd2si rax, xmm1; mov [rcx+8], rax; cvtss2si rax, [rdx];
+    // cvtsd2si edx, [rdx]; add rax, rdx; ret
+    cases.push((
+        "rounding".to_owned(),
+        block(&[
+            &[0xf3, 0x0f, 0x58, 0xc0],
+            &[0xf3, 0x0f, 0x2d, 0xc0],
+            &[0x89, 0x01],
+            &[0xf2, 0x48, 0x0f, 0x2d, 0xc1],
+            &[0x48, 0x89, 0x41, 0x08],
+            &[0xf3, 0x48, 0x0f, 0x2d, 0x02],
+            &[0xf2, 0x0f, 0x2d, 0x12],
+            &[0x48, 0x01, 0xd0],
+            RET,
+        ]),
+    ));
     // subsd xmm0, xmm1; divsd xmm0, xmm2; sqrtsd xmm0, xmm0;
     // cvtsd2ss xmm0, xmm0; cvtss2sd xmm1, xmm0; cvtsi2sd xmm2, ecx;
     // addsd xmm1, xmm2; movsd [rdx], xmm1; ret

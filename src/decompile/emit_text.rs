@@ -2062,7 +2062,7 @@ impl Printer<'_> {
     }
 
     /// Print `id` right after a cast to `intN_t` (N = `bits`) when it is
-    /// a truncating conversion to that type: `(int32_t)(uint32_t)(int32_t)f`
+    /// a conversion of a number to that type: `(int32_t)(uint32_t)(int32_t)f`
     /// is `(int32_t)f`, as the cast just printed is the conversion itself.
     /// False, printing nothing, otherwise. (A caller that leaves its cast
     /// out for an operand already of the type prints the conversion whole.)
@@ -2073,7 +2073,7 @@ impl Printer<'_> {
             && self.bits(id) == bits
             && matches!(
                 float::x86_float_op(self.function, id),
-                Some((crate::ir::X86FloatOp::ToSignedTruncate, _, Some(width))) if width == bits
+                Some((op, _, Some(width))) if op.to_integer() && width == bits
             ))
         {
             return false;
@@ -3567,7 +3567,8 @@ impl Printer<'_> {
             printer.token(line, &text, TokenKind::Operator, value.origin, value.basis);
         };
         // An access that needs no conversion, or one to the place's bits.
-        let direct = float.is_none() || (lane.is_some() && lane == declared);
+        let named = !matches!(place, Some(lanes::LanePlace::Frame(..)));
+        let direct = float.is_none() || (named && lane.is_some() && lane == declared);
         // The struct-types layer: a field of a frame object laid out as a
         // structure.
         if self.inferred()
