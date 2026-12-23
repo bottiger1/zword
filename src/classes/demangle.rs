@@ -2972,6 +2972,14 @@ pub struct CallShape {
     /// Declared parameters before any `...`. Each is an integer, a pointer
     /// or a reference: one integer register or stack slot.
     pub parameters: usize,
+    /// Declared `float` and `double` parameters: one SSE register each,
+    /// apart from the integer ones. 0 from [`itanium_call_shape`].
+    pub floats: usize,
+    /// Parameters whose types the symbol only names: a class or an
+    /// enumeration by value, a wider or longer number. Each takes at most
+    /// two integer and two SSE registers, or lies on the stack. 0 from
+    /// [`itanium_call_shape`].
+    pub by_value: usize,
     /// The parameter list ends with `...`.
     pub variadic: bool,
     /// Whether the function takes `this`. `Some(true)`: a constructor, a
@@ -3014,9 +3022,12 @@ enum Pass {
     Float,
     Void,
     Ellipsis,
-    /// A class, an enumeration (indistinguishable by name), `long double`,
-    /// `__int128`, a pointer to member function, or anything unresolved.
+    /// One parameter of a type the symbol does not say how to pass: a
+    /// class, an enumeration (indistinguishable by name), `long double`,
+    /// `__int128` or a pointer to member function.
     Other,
+    /// Anything unresolved, which may be several parameters (a pack).
+    Unknown,
 }
 
 fn pass_of(n: &N, args: Option<&[N]>) -> Pass {
@@ -3052,9 +3063,16 @@ fn pass_of(n: &N, args: Option<&[N]>) -> Pass {
             Some(arg) if !matches!(arg.kind, Kind::ArgList(_) | Kind::TemplateParam(_)) => {
                 pass_of(arg, None)
             }
-            _ => Pass::Other,
+            _ => Pass::Unknown,
         },
-        _ => Pass::Other,
+        Kind::Name(_)
+        | Kind::StdSub(_)
+        | Kind::Tagged(..)
+        | Kind::QualName(..)
+        | Kind::LocalName(..)
+        | Kind::Template(..)
+        | Kind::Complex(_) => Pass::Other,
+        _ => Pass::Unknown,
     }
 }
 
@@ -3073,6 +3091,13 @@ const NAMESPACE_SCOPES: &[&str] = &["std", "std::__1", "std::__cxx11", "__gnu_cx
 /// register, whose order against the integer ones the list would lose),
 /// `long double`, `__int128` or a pack.
 pub fn itanium_call_shape(mangled: &str) -> Option<CallShape> {
+    itanium_parameter_shape(mangled).filter(|shape| shape.floats == 0 && shape.by_value == 0)
+}
+
+/// As [`itanium_call_shape`], with the floating-point parameters and those
+/// passed by value counted apart; `None` still where the symbol does not
+/// say how many parameters there are.
+pub fn itanium_parameter_shape(mangled: &str) -> Option<CallShape> {
     begin_call();
     if mangled.len() > MAX_INPUT_BYTES || !mangled.is_ascii() {
         return None;
@@ -3099,11 +3124,13 @@ pub fn itanium_call_shape(mangled: &str) -> Option<CallShape> {
         },
         _ => None,
     };
-    let mut parameters = 0;
+    let (mut parameters, mut floats, mut by_value) = (0, 0, 0);
     let mut variadic = false;
     for (index, param) in params.iter().enumerate() {
         match pass_of(param, args) {
-            Pass::Integer if !variadic => parameters += 1,
+            Pass::Integer => parameters += 1,
+            Pass::Float => floats += 1,
+            Pass::Other => by_value += 1,
             // `(void)` is the empty list.
             Pass::Void if params.len() == 1 => {}
             Pass::Ellipsis if index + 1 == params.len() => variadic = true,
@@ -3159,7 +3186,12 @@ pub fn itanium_call_shape(mangled: &str) -> Option<CallShape> {
             }
         }
         Kind::Operator(op) if matches!(op.code, "aS" | "pt") => this = Some(true),
-        Kind::Operator(op) if matches!(op.code, "nw" | "na" | "dl" | "da") => this = Some(false),
+        // An allocation function returns a pointer, a deallocation function
+        // nothing (C++17, 6.7.4).
+        Kind::Operator(op) if matches!(op.code, "nw" | "na" | "dl" | "da") => {
+            this = Some(false);
+            hidden_result = Some(false);
+        }
         _ => {}
     }
     if qualified {
@@ -3188,6 +3220,8 @@ pub fn itanium_call_shape(mangled: &str) -> Option<CallShape> {
     }
     Some(CallShape {
         parameters,
+        floats,
+        by_value,
         variadic,
         this,
         hidden_result,
@@ -4380,7 +4414,8 @@ mod tests {
             // A scope that may be a class or a namespace.
             ("_ZN3zoo6Animal4walkEl", (1, false, None, None)),
             ("_ZN3zoo6AnimalaSERKS0_", (1, false, yes, None)),
-            ("_ZN3zoo6AnimalnwEm", (1, false, no, None)),
+            // An allocation function returns a pointer.
+            ("_ZN3zoo6AnimalnwEm", (1, false, no, no)),
             ("_ZN3zoo6AnimalcvlEv", (0, false, yes, no)),
             ("_Z5plainiPl", (2, false, no, None)),
             ("_Z1fv", (0, false, no, None)),

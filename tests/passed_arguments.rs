@@ -72,7 +72,7 @@ impl Drop for Fixture {
 #[test]
 fn a_number_a_callee_hands_on_is_an_argument() {
     for (file, argument) in [
-        ("passed_gcc.so", "/*xmm0*/ xmm0)"),
+        ("passed_gcc.so", "/*xmm0*/ xmm0 /* rsi? */)"),
         ("passed.dll", "/*xmm1*/ xmm1, "),
         ("passed_o1.dll", "/*xmm1*/ xmm1, "),
     ] {
@@ -154,10 +154,14 @@ fn the_exception_state_is_no_argument() {
 fn a_value_carried_over_a_call_is_a_doubtful_argument() {
     let text = Fixture::of("passed_arguments", "passed.dll").text("carried", &[]);
     assert!(text.contains("(rdx, r8, 7, "), "{text}");
-    assert!(text.contains(", /*?*/ 7"), "{text}");
+    assert!(text.contains("(rdx /* rdx=r8, r8=7, r9=rdx? */)"), "{text}");
     // The pointer called stays in RDI over `notes`: it is not its result.
     let gcc = Fixture::of("passed_arguments", "passed_gcc.so");
-    gcc.check("carried", &["return (*rdi)(rsi, "], &["(*rdi)(rsi, "]);
+    gcc.check(
+        "carried",
+        &["return (*rdi)(rsi /* rsi=rdx? */)"],
+        &["(*rdi)(rsi"],
+    );
 }
 
 /// Values the compiler keeps in argument registers over a call it knows to
@@ -290,8 +294,8 @@ fn a_library_function_takes_what_its_declaration_says() {
 /// the number passed beside them does not make them one.
 #[test]
 fn a_number_does_not_vouch_for_the_integers_before_it() {
-    let list = "doubled(v1, /*?*/ rsi, /*?*/ v1, /*float*/ ";
-    Fixture::of("passed_arguments", "numbers_o0.so").check("doubled_size", &[list], &[list]);
+    let list = ["doubled(v1, /*float*/ ", " /* rsi, rdx=v1? */)"];
+    Fixture::of("passed_arguments", "numbers_o0.so").check("doubled_size", &list, &list);
     // The MSVC callee's own code settles both positions.
     let settled = "(/*xmm0*/ v1, home_10)";
     Fixture::of("passed_arguments", "numbers_od.dll").check("doubled_size", &[settled], &[settled]);
@@ -304,9 +308,9 @@ fn a_number_does_not_vouch_for_the_integers_before_it() {
 /// function's address.
 #[test]
 fn a_number_read_before_a_call_through_a_pointer_may_be_its_argument() {
-    let list = "/*?*/ /*float*/ v1, ";
+    let list = "(? /* xmm0=v1, xmm1=v2? */)";
     Fixture::of("passed_arguments", "numbers_gcc.so").check("asked", &[list], &[list]);
-    let list = "(*v3)(rdi, rsi, /*?*/ v3, /*float*/ local_c, ";
+    let list = "(*v3)(rdi, /*float*/ local_c /* rsi, rdx=v3, xmm1=v1? */)";
     Fixture::of("passed_arguments", "numbers_o0.so").check("asked", &[list], &[list]);
 }
 
@@ -314,7 +318,7 @@ fn a_number_read_before_a_call_through_a_pointer_may_be_its_argument() {
 /// are still in RDI and RSI, and the callee's code uses neither.
 #[test]
 fn pointers_beside_a_number_are_marked_where_the_callee_ignores_them() {
-    let list = "halved(/*?*/ v4, /*?*/ v3, /*float*/ v5)";
+    let list = "halved(/*?*/ v4, /*float*/ v5 /* rsi=v3? */)";
     Fixture::of("passed_arguments", "numbers_gcc.so").check("kept_beside", &[list], &[]);
     let readable =
         Fixture::of("passed_arguments", "numbers_gcc.so").text("kept_beside", &["--readable"]);

@@ -358,8 +358,10 @@ fn declarations_take_parameter_types_from_the_own_symbol() {
                 "{plain}"
             );
         }
-        // A member function whose object the body never reads has fewer
-        // locations than the symbol has parameters: left as it is.
+        // The body never reads the object. In the ELF image the symbol says
+        // that the function takes one all the same: a `const` member
+        // function has no static form. The Mach-O image has the convention
+        // of another system, whose symbols the counts do not use.
         // virtual int Animal::speak() const { return 1; }
         let speak = if column == 0 {
             "_ZNK6Animal5speakEv"
@@ -367,8 +369,13 @@ fn declarations_take_parameter_types_from_the_own_symbol() {
             "__ZNK6Animal5speakEv"
         };
         let (header, signature) = declaration(&store, path, speak);
-        assert_eq!(header, "uint64_t Animal::speak() {", "{fixture_name}");
-        assert!(signature.is_null(), "{signature}");
+        if column == 0 {
+            assert_eq!(header, "uint64_t Animal::speak(Animal const* rdi) {");
+            assert!(!signature.is_null(), "{fixture_name}");
+        } else {
+            assert_eq!(header, "uint64_t Animal::speak() {", "{fixture_name}");
+            assert!(signature.is_null(), "{signature}");
+        }
     }
     // A deleting destructor is a member function: its object comes first.
     // It has no result (a destructor under the x86-64 Itanium ABI of a

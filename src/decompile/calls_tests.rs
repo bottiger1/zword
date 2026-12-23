@@ -2944,11 +2944,12 @@ fn a_slot_loaded_only_after_it_is_written_again_is_an_argument() {
     assert!(printed.contains("sub_9000(1, 2, 3, 4, 5)"), "{printed}");
     assert!(!dropped(&output), "{printed}");
     // The load may read the 5 the call's argument store left: the store
-    // is the function's own, and the call is flagged.
+    // stays, and the callee, which loads the slot, takes the 5 all the same.
     let output = decompiled(slot_reused_call(false));
     let printed = text(&output);
-    assert!(!printed.contains("sub_9000(1, 2, 3, 4, 5)"), "{printed}");
-    assert!(dropped(&output), "{printed}");
+    assert!(printed.contains("= 5;"), "{printed}");
+    assert!(printed.contains("sub_9000(1, 2, 3, 4, 5)"), "{printed}");
+    assert!(!dropped(&output), "{printed}");
 }
 
 /// Two System V calls `sub_9000(1, 2, 3, 4, 5, 6, 7)` whose seventh
@@ -3011,12 +3012,16 @@ fn a_pushed_stack_argument_popped_into_an_unused_register_is_shown() {
     );
     assert!(!dropped(&output), "{printed}");
     // The first popped slot is RCX at the second call, which takes it:
-    // that load reads the slot, so the store stays a store and the first
-    // call is flagged for the argument it does not show.
+    // that load reads the slot, so the store stays a store beside the
+    // argument it is for the first call.
     let output = decompiled(sysv_pushed_calls(true));
     let printed = text(&output);
     assert!(printed.contains("= 7;"), "{printed}");
-    assert!(dropped(&output), "{printed}");
+    assert!(
+        printed.contains("sub_9000(1, 2, 3, 4, 5, 6, 7)"),
+        "{printed}"
+    );
+    assert!(!dropped(&output), "{printed}");
 }
 
 /// 0x9000 is a PLT entry or import of a function the image does not

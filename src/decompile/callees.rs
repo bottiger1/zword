@@ -533,6 +533,9 @@ pub struct CalleeNames {
     /// structor (`structor_twin`): one body serves both, so it takes no
     /// VTT.
     structor_twins: std::collections::HashSet<Box<str>>,
+    /// The argument counts the C++ symbols of the functions the image
+    /// defines or imports allow ([`symbol_bounds`]), by address.
+    symbol_bounds: HashMap<u64, calls::DeclaredArguments>,
     /// ELF x86-64 starts, and import slots, whose every name is an Itanium
     /// symbol that says the function returns nothing
     /// (`classes::demangle::itanium_no_result`), with why: `Structor` when
@@ -1546,20 +1549,17 @@ impl CalleeNames {
         if self.format != "elf" || self.architecture != "x86_64" {
             return None;
         }
-        let symbol = raw.split_once('@').map_or(raw, |(base, _)| base);
-        let shape = crate::classes::demangle::itanium_call_shape(symbol)?;
-        let least = shape.parameters
-            + usize::from(shape.this == Some(true))
-            + usize::from(shape.in_charge)
-            + usize::from(shape.vtt == Some(true));
-        // A VTT the symbol leaves open counts as one more argument, unless
-        // the complete-object structor shares the body.
-        let vtt = shape
-            .vtt
-            .or_else(|| self.structor_twins.contains(symbol).then_some(false));
-        let more = usize::from(shape.this.is_none())
-            + usize::from(shape.hidden_result.is_none())
-            + usize::from(vtt.is_none());
+        let ItaniumCounts {
+            least,
+            more,
+            variadic,
+            floats: 0,
+            by_value: 0,
+            ..
+        } = itanium_counts(raw, &self.structor_twins)?
+        else {
+            return None;
+        };
         let row = match more {
             0 => calls::ITANIUM_EXACT_ROW,
             1 => calls::ITANIUM_ONE_MORE_ROW,
@@ -1567,12 +1567,12 @@ impl CalleeNames {
         };
         // An open count is bounded in the six argument registers, and
         // `...` would leave it open above.
-        if more > 0 && (shape.variadic || least + more > 6) {
+        if more > 0 && (variadic || least + more > 6) {
             return None;
         }
         Some(Prototype {
             parameters: u8::try_from(least).ok()?,
-            variadic: shape.variadic,
+            variadic,
             row,
         })
     }
@@ -2323,6 +2323,52 @@ impl CalleeSource for CalleeNames {
             .is_some_and(|reads| reads.hands_on_stack(address, convention))
     }
 
+    fn declared_arguments(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<calls::DeclaredArguments> {
+        let bound = self.bound_functions.get(&address).copied();
+        // An import's code is another image's.
+        let import = bound.is_none()
+            && (self.elf_slots.contains(&address)
+                || self.slots.contains_key(&address)
+                || self.import_stub(address));
+        let address = bound.unwrap_or(address);
+        let symbol = (convention == crate::ir::CallConvention::SysvAmd64)
+            .then(|| self.symbol_bounds.get(&address).copied())
+            .flatten();
+        let saved = match &self.reads {
+            Some(reads) if !import => reads.variadic_saves(address, convention),
+            _ => None,
+        };
+        // Variadic by its symbol, and its prologue is not known: it may
+        // save them all.
+        let saved = saved.unwrap_or(match symbol {
+            Some(symbol) if symbol.most.is_none() => {
+                (1 << calls::argument_registers(convention).len()) - 1
+            }
+            _ => 0,
+        });
+        let mut told = calls::DeclaredArguments {
+            saved: saved as u8,
+            ..symbol.unwrap_or_default()
+        };
+        // Its code shows that no hidden result pointer is one of them.
+        if told.hidden
+            && let Some(most) = told.most.filter(|&most| most > told.least)
+            && !import
+            && self
+                .reads
+                .as_ref()
+                .is_some_and(|reads| reads.returns_no_pointer(address, convention))
+        {
+            told.most = Some(most - 1);
+            told.hidden = false;
+        }
+        (told != calls::DeclaredArguments::default()).then_some(told)
+    }
+
     /// As for `hands_on_stack`: through a PLT entry or an import slot
     /// bound to a function the image defines, that function's.
     fn handed_unknown(&self, address: u64, convention: crate::ir::CallConvention) -> u32 {
@@ -2373,6 +2419,12 @@ impl CalleeSource for CalleeNames {
                 u32::from(prototype.parameters) + open
             }))
         };
+        // The most integer arguments a call's list shows for the function.
+        let most = |address: u64| {
+            let told = self.declared_arguments(address, convention)?;
+            let reads = self.argument_reads(address, convention).unwrap_or(0);
+            told.most.filter(|_| !told.passed_by(reads, convention))
+        };
         match import(address) {
             // No compiler sees into it: it may do with a register what the
             // convention lets it.
@@ -2389,7 +2441,7 @@ impl CalleeSource for CalleeNames {
                     .zip(self.reads.as_ref())
                     .map_or(0, |(&function, reads)| {
                         reads
-                            .argument_uses(function, convention, import, declared)
+                            .argument_uses(function, convention, import, declared, most)
                             .listed
                     }),
                 ..ArgumentUses::default()
@@ -2398,7 +2450,7 @@ impl CalleeSource for CalleeNames {
             None => self
                 .reads
                 .as_ref()
-                .map(|reads| reads.argument_uses(address, convention, import, declared))
+                .map(|reads| reads.argument_uses(address, convention, import, declared, most))
                 .unwrap_or_default(),
         }
     }
@@ -4581,6 +4633,23 @@ impl Builder {
         let bound_functions = self.bound_functions();
         let structor_twins = self.structor_twins();
         let itanium = self.format == "elf" && image.info.architecture == "x86_64";
+        // The loader binds an import stub or slot by its name.
+        let symbol_bounds = if itanium {
+            symbol_bounds(
+                self.candidates
+                    .iter()
+                    .filter(|(_, source, ..)| source.defines() || *source == NameSource::ImportStub)
+                    .map(|(address, _, raw, _)| (*address, raw.as_str()))
+                    .chain(
+                        self.slots
+                            .iter()
+                            .map(|(address, raw, _)| (*address, raw.as_str())),
+                    ),
+                &structor_twins,
+            )
+        } else {
+            HashMap::new()
+        };
         // Only an import stub's name is proof of what a call to it runs:
         // the loader binds it by that name. A function the image defines
         // may share its code with others (identical-code folding) whose
@@ -4694,6 +4763,7 @@ impl Builder {
             library_symbols: library_symbols(image),
             bound_functions,
             structor_twins,
+            symbol_bounds,
             no_result,
             slot_no_result,
             structors_void,
@@ -4721,6 +4791,113 @@ impl Builder {
             resemblances: HashMap::new(),
         }
     }
+}
+
+/// The arguments a System V x86-64 call to the function the Itanium symbol
+/// `raw` names passes. `None` where the symbol does not give a count
+/// (`classes::demangle::itanium_parameter_shape`). `twins` as
+/// `CalleeNames::structor_twins`; a symbol version is no part of the name.
+fn itanium_counts(raw: &str, twins: &HashSet<Box<str>>) -> Option<ItaniumCounts> {
+    let symbol = raw.split_once('@').map_or(raw, |(base, _)| base);
+    // The unwinder's entry a landing pad ends with (Itanium C++ ABI:
+    // Exception Handling, 1.6.4), its one argument the exception object.
+    if symbol == "_Unwind_Resume" {
+        return Some(ItaniumCounts {
+            least: 1,
+            more: 0,
+            hidden: false,
+            variadic: false,
+            floats: 0,
+            by_value: 0,
+            fixed: true,
+        });
+    }
+    let shape = crate::classes::demangle::itanium_parameter_shape(symbol)?;
+    let least = shape.parameters
+        + usize::from(shape.this == Some(true))
+        + usize::from(shape.in_charge)
+        + usize::from(shape.vtt == Some(true));
+    // A VTT the symbol leaves open counts as one more argument, unless
+    // the complete-object structor shares the body.
+    let vtt = shape
+        .vtt
+        .or_else(|| twins.contains(symbol).then_some(false));
+    let more = usize::from(shape.this.is_none())
+        + usize::from(shape.hidden_result.is_none())
+        + usize::from(vtt.is_none());
+    Some(ItaniumCounts {
+        least,
+        more,
+        hidden: shape.hidden_result.is_none(),
+        variadic: shape.variadic,
+        floats: shape.floats,
+        by_value: shape.by_value,
+        fixed: false,
+    })
+}
+
+/// The integer arguments an Itanium symbol says a call passes: `least`, at
+/// most `more` beside them (a `this`, a hidden result pointer, `hidden`, or
+/// a VTT the symbol leaves open), and any number after those when the
+/// function is variadic; `floats` in SSE registers, and `by_value` whose
+/// place the symbol does not say.
+struct ItaniumCounts {
+    least: usize,
+    more: usize,
+    hidden: bool,
+    variadic: bool,
+    floats: usize,
+    by_value: usize,
+    fixed: bool,
+}
+
+/// The least and the most arguments of each function the image
+/// defines or imports, as its C++ symbols allow (`(address, raw symbol)`, any order):
+/// no most for a variadic one. A function with several names (an alias,
+/// identical code folded) takes the bounds all of them allow; one with a
+/// name that gives no count has none.
+fn symbol_bounds<'a>(
+    names: impl Iterator<Item = (u64, &'a str)>,
+    twins: &HashSet<Box<str>>,
+) -> HashMap<u64, calls::DeclaredArguments> {
+    let mut found: HashMap<u64, Option<calls::DeclaredArguments>> = HashMap::new();
+    for (address, raw) in names {
+        let says = itanium_counts(raw, twins).map(|counts| {
+            let byte = |count: usize| u8::try_from(count).unwrap_or(u8::MAX);
+            // Each parameter by value takes up to two registers of a kind.
+            let more = counts.more + 2 * counts.by_value;
+            calls::DeclaredArguments {
+                least: byte(counts.least),
+                most: (!counts.variadic).then(|| byte(counts.least + more)),
+                hidden: counts.hidden,
+                by_value: counts.by_value != 0 || counts.floats > 8,
+                floats: byte(counts.floats).min(8),
+                floats_most: (!counts.variadic)
+                    .then(|| byte(counts.floats + 2 * counts.by_value).min(8)),
+                saved: 0,
+                fixed: counts.fixed,
+            }
+        });
+        found
+            .entry(address)
+            .and_modify(|known| {
+                *known = known.zip(says).map(|(a, b)| calls::DeclaredArguments {
+                    least: a.least.min(b.least),
+                    most: a.most.zip(b.most).map(|(a, b)| a.max(b)),
+                    hidden: a.hidden && b.hidden,
+                    by_value: a.by_value || b.by_value,
+                    floats: a.floats.min(b.floats),
+                    floats_most: a.floats_most.zip(b.floats_most).map(|(a, b)| a.max(b)),
+                    saved: 0,
+                    fixed: a.fixed && b.fixed,
+                });
+            })
+            .or_insert(says);
+    }
+    found
+        .into_iter()
+        .filter_map(|(address, says)| Some((address, says?)))
+        .collect()
 }
 
 /// The addresses whose every name (`(address, raw symbol)`, any order) is

@@ -3278,7 +3278,8 @@ mod callee_log {
     use crate::decompile::callee_reads::ArgumentUses;
     use crate::decompile::callee_reads::FloatResults;
     use crate::decompile::calls::{
-        Callee, CalleeSource, ObjcArcRegister, PartKind, PartOwner, Prototype, Start,
+        Callee, CalleeSource, DeclaredArguments, ObjcArcRegister, PartKind, PartOwner, Prototype,
+        Start,
     };
     use crate::decompile::library_types::BodySignature;
     use crate::decompile::return_uses::UnreadResult;
@@ -3429,6 +3430,42 @@ mod callee_log {
         /// Encoded last, only when not empty; the argument uses are then
         /// written even when empty.
         left_alone: BTreeMap<u64, u32>,
+        /// `CalleeSource::declared_arguments` answers, by address
+        /// ([`declared_word`]). Encoded last, only when not empty; the
+        /// registers left alone are then written even when empty.
+        declared_arguments: BTreeMap<u64, u32>,
+    }
+
+    /// [`DeclaredArguments`] as one number, from the low bit up: the least
+    /// (8 bits), one more than the most (8 bits, 0 when open), the saved
+    /// registers (6 bits), whether one of the most is a hidden result
+    /// pointer, whether one is passed by value, and the least and one more
+    /// than the most in XMM registers (4 bits each). Never 0: an answer
+    /// that says nothing is none.
+    fn declared_word(answer: DeclaredArguments) -> u32 {
+        let past = |most: Option<u8>| most.map_or(0, |most| u32::from(most.saturating_add(1)));
+        u32::from(answer.least.min(0x7f))
+            | u32::from(answer.fixed) << 7
+            | past(answer.most) << 8
+            | u32::from(answer.saved & 0x3f) << 16
+            | u32::from(answer.hidden) << 22
+            | u32::from(answer.by_value) << 23
+            | u32::from(answer.floats & 0xf) << 24
+            | past(answer.floats_most) << 28
+    }
+
+    fn declared_answer(word: u32) -> DeclaredArguments {
+        let [least, most, marks, floats] = word.to_le_bytes();
+        DeclaredArguments {
+            least: least & 0x7f,
+            fixed: least & 0x80 != 0,
+            most: most.checked_sub(1),
+            hidden: marks & 0x40 != 0,
+            by_value: marks & 0x80 != 0,
+            floats: floats & 0xf,
+            floats_most: (floats >> 4).checked_sub(1),
+            saved: marks & 0x3f,
+        }
     }
 
     impl Extension {
@@ -3459,6 +3496,7 @@ mod callee_log {
                 && self.register_hand_ons.is_empty()
                 && self.argument_uses.is_empty()
                 && self.left_alone.is_empty()
+                && self.declared_arguments.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3481,7 +3519,8 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let uses = !self.argument_uses.is_empty() || !self.left_alone.is_empty();
+            let left = !self.left_alone.is_empty() || !self.declared_arguments.is_empty();
+            let uses = !self.argument_uses.is_empty() || left;
             let registers = !self.register_hand_ons.is_empty() || uses;
             let call_used = self.clears_call_used || registers;
             let widths = !self.stack_widths.is_empty() || call_used;
@@ -3645,8 +3684,11 @@ mod callee_log {
             if uses {
                 push_masks(out, entry, &self.argument_uses);
             }
-            if !self.left_alone.is_empty() {
+            if left {
                 push_masks(out, entry, &self.left_alone);
+            }
+            if !self.declared_arguments.is_empty() {
+                push_masks(out, entry, &self.declared_arguments);
             }
         }
 
@@ -4015,6 +4057,7 @@ mod callee_log {
             } else {
                 read_masks(input, entry, "argument use")?
             };
+            let left_follows = !input.0.is_empty();
             let left_alone = if input.0.is_empty() {
                 ensure!(
                     !uses_follow || !argument_uses.is_empty(),
@@ -4022,12 +4065,21 @@ mod callee_log {
                 );
                 BTreeMap::new()
             } else {
-                let kept = read_masks(input, entry, "register left alone")?;
+                read_masks(input, entry, "register left alone")?
+            };
+            let declared_arguments = if input.0.is_empty() {
                 ensure!(
-                    !kept.is_empty(),
+                    !left_follows || !left_alone.is_empty(),
                     "callee answers have an empty section of registers left alone"
                 );
-                kept
+                BTreeMap::new()
+            } else {
+                let declared: BTreeMap<u64, u32> = read_masks(input, entry, "declared argument")?;
+                ensure!(
+                    !declared.is_empty() && declared.values().all(|&word| word != 0),
+                    "callee answers have an invalid declared argument section"
+                );
+                declared
             };
             let extension = Self {
                 defined_names,
@@ -4056,6 +4108,7 @@ mod callee_log {
                 register_hand_ons,
                 argument_uses,
                 left_alone,
+                declared_arguments,
             };
             ensure!(
                 !extension.is_empty(),
@@ -4583,6 +4636,18 @@ mod callee_log {
                 .unwrap_or(0)
         }
 
+        fn declared_arguments(
+            &self,
+            address: u64,
+            _convention: CallConvention,
+        ) -> Option<DeclaredArguments> {
+            self.extension
+                .declared_arguments
+                .get(&address)
+                .copied()
+                .map(declared_answer)
+        }
+
         fn argument_uses(&self, address: u64, _convention: CallConvention) -> ArgumentUses {
             let masks = self
                 .extension
@@ -5053,6 +5118,22 @@ mod callee_log {
             answer
         }
 
+        fn declared_arguments(
+            &self,
+            address: u64,
+            convention: CallConvention,
+        ) -> Option<DeclaredArguments> {
+            let answer = self.inner.declared_arguments(address, convention);
+            if let Some(answer) = answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .declared_arguments
+                    .insert(address, declared_word(answer));
+            }
+            answer
+        }
+
         fn argument_uses(&self, address: u64, convention: CallConvention) -> ArgumentUses {
             let answer = self.inner.argument_uses(address, convention);
             // At most six integer registers pass arguments.
@@ -5195,7 +5276,8 @@ pub(crate) fn artifact_contents(
 mod callee_log_tests {
     use super::*;
     use crate::decompile::calls::{
-        Callee, CalleeSource, ObjcArcRegister, PartKind, PartOwner, Prototype, Start,
+        Callee, CalleeSource, DeclaredArguments, ObjcArcRegister, PartKind, PartOwner, Prototype,
+        Start,
     };
 
     #[test]
@@ -5686,6 +5768,62 @@ mod callee_log_tests {
             invalid.push(0);
             assert!(CalleeLog::decode(&invalid, 0x1000).is_err());
         }
+        Ok(())
+    }
+
+    /// Declared argument counts replay from the log, after the sections
+    /// before them written empty; a trailing empty section is refused.
+    #[test]
+    fn declared_argument_answers_round_trip_after_empty_sections() -> Result<()> {
+        use crate::ir::CallConvention::SysvAmd64;
+        struct Declared;
+        impl CalleeSource for Declared {
+            fn declared_arguments(
+                &self,
+                address: u64,
+                _: crate::ir::CallConvention,
+            ) -> Option<DeclaredArguments> {
+                match address {
+                    0x6000 => Some(DeclaredArguments {
+                        most: Some(0),
+                        floats_most: Some(0),
+                        ..DeclaredArguments::default()
+                    }),
+                    0x7000 => Some(DeclaredArguments {
+                        least: 3,
+                        fixed: true,
+                        most: Some(7),
+                        hidden: true,
+                        by_value: true,
+                        floats: 6,
+                        floats_most: Some(8),
+                        saved: 0,
+                    }),
+                    0x9008 => Some(DeclaredArguments {
+                        least: 2,
+                        hidden: true,
+                        saved: 0b11_1100,
+                        ..DeclaredArguments::default()
+                    }),
+                    _ => None,
+                }
+            }
+        }
+        let recording = Recording::new(&Declared);
+        let ask = |source: &dyn CalleeSource| {
+            [0x6000, 0x1000, 0x7000, 0x9008]
+                .map(|address| source.declared_arguments(address, SysvAmd64))
+        };
+        let answers = ask(&recording);
+        assert_eq!(answers, ask(&Declared));
+        let log = recording.into_log();
+        let bytes = log.encode(0x1000)?;
+        let replay = CalleeLog::decode(&bytes, 0x1000)?;
+        assert_eq!(replay, log);
+        assert_eq!(ask(&replay), answers);
+        let mut invalid = bytes;
+        invalid.push(0);
+        assert!(CalleeLog::decode(&invalid, 0x1000).is_err());
         Ok(())
     }
 
