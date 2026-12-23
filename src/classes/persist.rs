@@ -67,13 +67,15 @@ const KINDS: [&str; 6] = [
     "multiple",
     "virtual",
 ];
-const ENDS: [&str; 8] = [
+const ENDS: [&str; 10] = [
     "non_code_word",
     "next_table",
     "slot_bound",
     "unreadable",
     "section_end",
     "symbol_end",
+    "zero_words",
+    "bound_word",
     "next_symbol",
     "referenced",
 ];
