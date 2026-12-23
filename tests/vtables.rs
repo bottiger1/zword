@@ -310,13 +310,17 @@ fn slots_at_the_end_with_long_names_and_of_foreign_classes_are_listed() {
     let cost = format!("Task::cost({shown} const*) const");
     let put = format!("Sink::put({shown} const*) const");
     let last = format!("_ZN6Middle4lastEPK{mangled}");
-    for (file, source, status) in [
-        ("slots.so", "itanium_rtti", "complete"),
-        ("slots-nortti.so", "symbol", "partial"),
-    ] {
+    for (file, source) in [("slots.so", "itanium_rtti"), ("slots-nortti.so", "symbol")] {
         let (all, comments, reply) = full_export(&scratch.0, &exported(file), &[]);
-        assert_eq!(reply["status"], status, "{file}: {reply}");
-        assert_eq!(comments.is_empty(), status == "complete", "{comments:?}");
+        // `Own` does not override `Root::root`: the offset for it, a zero
+        // after `Middle`'s last function, can also be a slot.
+        assert_eq!(reply["status"], "partial", "{file}: {reply}");
+        assert!(
+            comments
+                .iter()
+                .any(|line| line.contains("followed by zeros")),
+            "{comments:?}"
+        );
         let slots = |class: &str, offset: &str| read_back(table(&all, class, offset));
         assert_eq!(
             slots("Task", "0"),
@@ -351,7 +355,9 @@ fn slots_at_the_end_with_long_names_and_of_foreign_classes_are_listed() {
         assert_eq!(slots("Own", "16"), expected(&root));
         assert_eq!(all.len(), 4 + 3 + 3 + 1 + 4 + 1, "{file}");
         for row in &all {
-            assert_eq!((&*row.source, &*row.end), (source, "observed"), "{row:?}");
+            let zeros = matches!(&*row.class, "Middle" | "Own") && row.offset == "0";
+            let end = if zeros { "inferred" } else { "observed" };
+            assert_eq!((&*row.source, &*row.end), (source, end), "{row:?}");
         }
     }
 }
@@ -441,6 +447,92 @@ fn an_array_of_functions_is_no_vtable() {
             .collect();
         assert_eq!(certain, all);
     }
+}
+
+/// `zeros.cpp`: zeros before a function are offsets, the header or slots.
+/// The address in use tells where a table starts; without one the table is
+/// listed from its first function.
+#[test]
+fn a_table_after_zeros_starts_where_it_is_certain() {
+    let scratch = fixtures::Scratch::new("vtables-zeros");
+    let (all, comments, reply) = full_export(&scratch.0, &exported("zeros-nortti.so"), &[]);
+    assert_eq!(reply["status"], "partial");
+    for (class, function) in [
+        ("Root", "Root::first()"),
+        ("Used", "Used::first()"),
+        ("Kept", "Kept::first()"),
+    ] {
+        let rows = table(&all, class, "0");
+        assert_eq!(
+            read_back(rows.iter().copied()),
+            expected(&[("code", function)]),
+            "{class}"
+        );
+        assert_eq!(rows[0].entry, "observed", "{class}");
+    }
+    let bare = table(&all, "Bare", "0");
+    assert_eq!(
+        read_back(bare.iter().copied()),
+        expected(&[("pure", "__cxa_pure_virtual"), ("code", "Bare::given()")])
+    );
+    assert!(bare.iter().all(|row| row.entry == "inferred"));
+    assert!(
+        comments
+            .iter()
+            .any(|line| line.contains(" 1 tables are listed from their first certain slot")),
+        "{comments:?}"
+    );
+}
+
+/// `parts.cpp`: the tables of a part built without type information, beside
+/// a part with it, are counted, and `--inferred` lists them. No table takes
+/// words of the next one or of the loader's list of functions.
+#[test]
+fn tables_without_rtti_beside_others_are_counted() {
+    let scratch = fixtures::Scratch::new("vtables-parts");
+    for file in ["parts.so", "parts.dll"] {
+        let path = exported(file);
+        let (all, comments, reply) = full_export(&scratch.0, &path, &[]);
+        assert_eq!(reply["status"], "partial", "{file}");
+        assert_eq!(reply["left_out"], 2, "{file}");
+        assert!(comments.last().unwrap().contains("--inferred"));
+        assert_eq!(table(&all, "Typed", "0").len(), 2, "{file}");
+        let (more, _, _) = full_export(&scratch.0, &path, &["--inferred"]);
+        let mut sizes: BTreeMap<u64, usize> = BTreeMap::new();
+        for row in more.iter().filter(|row| row.source == "pointer_store") {
+            *sizes.entry(row.table).or_default() += 1;
+            assert_eq!(row.entry, "inferred");
+        }
+        let mut sizes: Vec<usize> = sizes.into_values().collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, [1, 2], "{file}");
+    }
+}
+
+/// `stream.cpp`: tables that hold only zeros are listed or counted. The
+/// zeros of the two `ostream` tables before their next header can be slots or
+/// offsets.
+#[test]
+fn construction_tables_of_zeros_are_not_dropped() {
+    let scratch = fixtures::Scratch::new("vtables-stream");
+    let (all, comments, reply) = full_export(&scratch.0, &exported("stream.so"), &[]);
+    assert_eq!(reply["status"], "partial");
+    assert!(
+        comments
+            .iter()
+            .any(|line| line.contains(" 4 tables are followed by zeros")),
+        "{comments:?}"
+    );
+    let own = table(&all, "Pipe", "0");
+    assert_eq!(own.len(), 3);
+    assert_eq!(own[2].name, "Pipe::kind()");
+    // The last table of each construction group ends with the group.
+    let zeros: BTreeSet<u64> = all
+        .iter()
+        .filter(|row| row.kind == "null")
+        .map(|row| row.table)
+        .collect();
+    assert_eq!(zeros.len(), 3);
 }
 
 /// A relocation whose symbol cannot be read is still a slot.
@@ -538,7 +630,6 @@ fn out_writes_a_new_file_and_query_selects_classes() {
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), printed);
     let reply: Value = serde_json::from_str(&reply).unwrap();
-    assert_eq!(reply["status"], "complete");
     assert_eq!(reply["slots"], rows(&printed).len());
     // An existing file is left as it is.
     std::fs::write(&file, "mine").unwrap();

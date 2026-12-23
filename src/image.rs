@@ -2919,6 +2919,41 @@ impl Image {
         Ok(false)
     }
 
+    /// `(start, end)` of the data that sized symbols of an ELF image name,
+    /// other than its vtables: at most `limit`.
+    pub(crate) fn elf_object_extents(&self, limit: usize) -> Result<Vec<(u64, u64)>> {
+        if !self.elf_metadata.linked_sections {
+            return Ok(Vec::new());
+        }
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("file lock poisoned"))?;
+        let cache = object::read::ReadCache::new(file.try_clone()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object = object::File::parse(&bounded)
+            .map_err(|error| anyhow!(error).context("reading the ELF symbol tables"))?;
+        Ok(object
+            .symbols()
+            .chain(object.dynamic_symbols())
+            .filter(|symbol| {
+                symbol.kind() == SymbolKind::Data && symbol.is_definition() && symbol.size() != 0
+            })
+            .filter(|symbol| {
+                symbol.name_bytes().is_ok_and(|name| {
+                    !name.is_empty() && !name.starts_with(b"_ZTV") && !name.starts_with(b"_ZTC")
+                })
+            })
+            .take(limit)
+            .map(|symbol| {
+                (
+                    symbol.address(),
+                    symbol.address().saturating_add(symbol.size()),
+                )
+            })
+            .collect())
+    }
+
     /// The names of ELF symbols, in full, of which `cut` has the first
     /// bytes: by address, up to `longest` bytes each and `total` together.
     pub(crate) fn elf_full_names(
@@ -4074,6 +4109,62 @@ impl Image {
             u64::from(directory_offset) + FIELD as u64,
             slot_file_offset,
         )))
+    }
+
+    /// The pointers to the control-flow guard's routines in a PE32+ image,
+    /// whose addresses its load configuration declares: the loader writes
+    /// them, and code calls through them.
+    pub(crate) fn pe_guard_pointers(&self) -> Vec<u64> {
+        self.read_pe_guard_pointers()
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    fn read_pe_guard_pointers(&self) -> Result<Option<Vec<u64>>> {
+        if self.info.format != "pe" {
+            return Ok(None);
+        }
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("image file lock poisoned"))?;
+        let cache = object::read::ReadCache::new(file.try_clone()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object::File::Pe64(image) = object::File::parse(&bounded)? else {
+            return Ok(None);
+        };
+        let endian = object::LittleEndian;
+        let Some(config) = image
+            .data_directories()
+            .get(pe::IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)
+            .filter(|config| config.virtual_address.get(endian) != 0)
+        else {
+            return Ok(None);
+        };
+        let bytes = image
+            .section_table()
+            .pe_data_at(&bounded, config.virtual_address.get(endian))
+            .context("PE load configuration outside section data")?;
+        let declared = bytes
+            .get(..4)
+            .and_then(|size| <[u8; 4]>::try_from(size).ok())
+            .map(u32::from_le_bytes)
+            .context("short PE load configuration")? as usize;
+        // GuardCFCheckFunctionPointer, GuardCFDispatchFunctionPointer,
+        // GuardXFGCheckFunctionPointer, GuardXFGDispatchFunctionPointer,
+        // GuardXFGTableDispatchFunctionPointer,
+        // CastGuardOsDeterminedFailureMode and GuardMemcpyFunctionPointer
+        // of `IMAGE_LOAD_CONFIG_DIRECTORY64` in `winnt.h`.
+        Ok(Some(
+            [112, 120, 280, 288, 296, 304, 312]
+                .into_iter()
+                .filter(|field| field + 8 <= declared.min(bytes.len()))
+                .filter_map(|field| <[u8; 8]>::try_from(&bytes[field..field + 8]).ok())
+                .map(u64::from_le_bytes)
+                .filter(|&address| address != 0)
+                .collect(),
+        ))
     }
 
     /// The address of the security cookie a PE32+ image's load
