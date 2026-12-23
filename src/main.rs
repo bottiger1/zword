@@ -4987,6 +4987,11 @@ struct DiffArgs {
     /// known or not proven stays.
     #[arg(long, requires = "except_same_change")]
     except_already_there: bool,
+    /// For --view changed: only the pairs that use named data (a table, a list of
+    /// fields) which holds something else in the new build's file. The rows
+    /// name it in changed_data; view pair compares it row by row.
+    #[arg(long)]
+    changed_data: bool,
     /// Leave out changed pairs whose only kind of change is runtime_binding:
     /// the code and data are the same but for how names of the C++ runtime
     /// (operator delete, __cxa_guard_acquire, the classes of type
@@ -5083,6 +5088,7 @@ impl DiffArgs {
             except_changed_in: self.except_changed_in.clone(),
             except_same_change: self.except_same_change,
             except_already_there: self.except_already_there,
+            changed_data: self.changed_data,
             except_runtime_binding: self.except_runtime_binding,
             show_runtime: self.show_runtime,
             except_names,

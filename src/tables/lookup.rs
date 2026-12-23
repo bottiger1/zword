@@ -3,7 +3,7 @@
 
 use std::{
     cell::{OnceCell, RefCell},
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Range,
     rc::Rc,
     sync::{Arc, Mutex},
@@ -37,6 +37,8 @@ const MAX_REFERENCES: usize = 1 << 12;
 const MAX_FUNCTIONS: usize = 8;
 /// Bytes of a function read for its loops.
 const MAX_CODE: u64 = 64 * 1024;
+/// Tables of one variable read for the record size of another.
+const MAX_SIBLINGS: usize = 24;
 /// Typedefs followed.
 const MAX_TYPEDEFS: usize = 16;
 
@@ -81,6 +83,52 @@ pub(crate) struct Reader {
     pub(super) values: RefCell<HashMap<(u64, u64), Rc<Values>>>,
     rows: RefCell<HashMap<u64, Rc<Vec<loops::Rows>>>>,
     evidence: RefCell<HashMap<u32, Rc<Evidence>>>,
+    /// The record size of the local variables of one name in the instances
+    /// of one function template (see [`instance_family`]).
+    siblings: RefCell<HashMap<String, Option<(u64, usize)>>>,
+}
+
+/// The function template and the variable's name of a symbol that is a
+/// local variable of one of its instances: such variables have one type but
+/// for what depends on the template's arguments, which the records are
+/// checked for. `None` for any other name.
+fn instance_family(symbol: &str) -> Option<(&str, &str)> {
+    if let Some(rest) = symbol.strip_prefix('?') {
+        // `?rows@?1???$list@VA@@@@YAX...`.
+        let (variable, rest) = rest.split_once('@')?;
+        let (_, template) = rest.split_once("??$")?;
+        let (function, _) = template.split_once('@')?;
+        return (!variable.is_empty() && !function.is_empty()).then_some((function, variable));
+    }
+    // `_ZZ4listI1AEvvE4rows`, `_ZZN2ns4listI1AEEvvE4rows`.
+    let body = symbol.strip_prefix("_ZZ")?;
+    let mut at = body.find(|letter: char| letter.is_ascii_digit())?;
+    if !matches!(&body[..at], "" | "N" | "L" | "NK") {
+        return None;
+    }
+    loop {
+        let digits = body[at..]
+            .find(|letter: char| !letter.is_ascii_digit())
+            .filter(|digits| *digits > 0)?;
+        let length: usize = body[at..at + digits].parse().ok()?;
+        at = at.checked_add(digits)?.checked_add(length)?;
+        match body.as_bytes().get(at)? {
+            b'I' => break,
+            b'0'..=b'9' => {}
+            _ => return None,
+        }
+    }
+    let function = body.get(..at)?;
+    // The variable's own name behind the last end of the function's.
+    let (end, _) = body
+        .match_indices('E')
+        .filter(|(end, _)| {
+            let name = &body[end + 1..];
+            let digits = name.len() - name.trim_start_matches(|l: char| l.is_ascii_digit()).len();
+            digits > 0 && name[..digits].parse() == Ok(name.len() - digits)
+        })
+        .last()?;
+    (end > at).then_some((function, &body[end + 1..]))
 }
 
 /// The data of the images read last, for a process that answers many calls.
@@ -134,6 +182,7 @@ impl Reader {
             values: RefCell::default(),
             rows: RefCell::default(),
             evidence: RefCell::default(),
+            siblings: RefCell::default(),
         })
     }
 
@@ -276,6 +325,68 @@ impl Reader {
     /// is read before that of others that name it; `asked` adds to what the
     /// code says.
     pub fn at(&self, address: u64, function: Option<u32>, asked: &Hints) -> Found {
+        let found = self.alone(address, function, asked);
+        if found.layout.is_ok()
+            || asked.record.is_some()
+            || found.record_type.is_some()
+            || matches!(*found.values, Values::Missing(_))
+        {
+            return found;
+        }
+        let start = self
+            .data
+            .object_at(address)
+            .map_or(address, |object| object.start);
+        let Some((record, tables)) = self.record_of_siblings(start) else {
+            return found;
+        };
+        let mut hints = asked.clone();
+        let said = format!(
+            "the record size of {tables} other tables of the same variable in other instances of its function template"
+        );
+        hints.record = Some((record, said));
+        let mut other = self.alone(address, function, &hints);
+        match &mut other.layout {
+            Ok(layout) if super::fits(&self.data, &layout.words, record).is_some() => {
+                layout.proven = false;
+                other
+            }
+            _ => found,
+        }
+    }
+
+    /// The record size of the tables that are the same local variable as the
+    /// one at `start`, in other instances of one function template, and how
+    /// many have it. `None` where fewer than three tell theirs or one tells
+    /// another that is no multiple.
+    fn record_of_siblings(&self, start: u64) -> Option<(u64, usize)> {
+        let family = instance_family(self.data.name_of(start).filter(|name| name.1 == 0)?.0)?;
+        let key = format!("{} {}", family.0, family.1);
+        if let Some(known) = self.siblings.borrow().get(&key) {
+            return *known;
+        }
+        // While they are read none is asked for its own siblings.
+        self.siblings.borrow_mut().insert(key.clone(), None);
+        let mut records: BTreeMap<u64, usize> = BTreeMap::new();
+        for address in self
+            .data
+            .named(&|name| instance_family(name) == Some(family))
+            .filter(|address| *address != start)
+            .take(MAX_SIBLINGS)
+        {
+            if let Ok(layout) = self.alone(address, None, &Hints::default()).layout {
+                *records.entry(layout.record).or_default() += 1;
+            }
+        }
+        let known = records.first_key_value().and_then(|(record, count)| {
+            (*count >= 3 && records.keys().all(|other| other.is_multiple_of(*record)))
+                .then_some((*record, *count))
+        });
+        self.siblings.borrow_mut().insert(key, known);
+        known
+    }
+
+    fn alone(&self, address: u64, function: Option<u32>, asked: &Hints) -> Found {
         let start = self
             .data
             .object_at(address)
@@ -524,6 +635,38 @@ impl Reader {
                 }
             }
             None => format!("{address:#x}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::instance_family;
+
+    #[test]
+    fn a_local_variable_of_a_template_instance_has_a_family() {
+        assert_eq!(
+            instance_family("_ZZ4listI1AEvPT_E4rows"),
+            Some(("4list", "4rows"))
+        );
+        assert_eq!(
+            instance_family("_ZZ4listI1AEvPT_E4rows"),
+            instance_family("_ZZ4listIN2ns1BEEvPT_E4rows")
+        );
+        assert_ne!(
+            instance_family("_ZZ4listI1AEvPT_E4rows"),
+            instance_family("_ZZ4listI1AEvPT_E5other")
+        );
+        assert_ne!(
+            instance_family("_ZZ4listI1AEvPT_E4rows"),
+            instance_family("_ZZ5list2I1AEvPT_E4rows")
+        );
+        assert_eq!(
+            instance_family("?rows@?1???$list@VA@@@@YAXPEAVA@@@Z@4PAUrow@@A"),
+            Some(("list", "rows"))
+        );
+        for other in ["rows", "_ZZ4listvE4rows", "_ZL4rows", "?rows@@3PAHA", "_ZZ"] {
+            assert_eq!(instance_family(other), None, "{other}");
         }
     }
 }

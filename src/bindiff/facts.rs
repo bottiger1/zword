@@ -29,7 +29,7 @@ use super::{
     clip_to,
     features::{Features, RefKind, Reference},
     matcher::{Resolver, Target, name_hash},
-    shifts::{hex, immediate_bits, instructions, is_stack, signed_immediate},
+    shifts::{self, hex, immediate_bits, instructions, is_stack, signed_immediate},
     weak::whole,
 };
 use crate::{
@@ -120,6 +120,9 @@ type Fact = (Kind, String, u64);
 #[derive(Debug, Default)]
 pub(super) struct Facts {
     counts: BTreeMap<Fact, usize>,
+    /// The named data whose contents were read: by name, where it lies and a
+    /// key of what it holds.
+    objects: BTreeMap<String, BTreeSet<(u64, u64, u64)>>,
     unread: BTreeSet<&'static str>,
 }
 
@@ -155,7 +158,7 @@ pub(super) struct Build<'a> {
 /// The name a called function is listed by: the two or three functions
 /// that a compiler makes of one constructor or destructor have one, for
 /// which of them is called is the compiler's choice.
-fn callee_label(symbol: &str) -> String {
+pub(super) fn callee_label(symbol: &str) -> String {
     let symbol = whole(symbol);
     if symbol.starts_with("_ZN") {
         for (other, one) in [("C2E", "C1E"), ("D2Ev", "D1Ev")] {
@@ -325,8 +328,15 @@ impl<'a> Build<'a> {
             if let Some(object) = self.data.object_at(address)
                 && self.data.in_this_file(object.start)
             {
-                match self.contents(object) {
-                    Some(contents) => facts.add(Kind::Contents, name, contents),
+                match self.contents(object.clone()) {
+                    Some(contents) => {
+                        facts.add(Kind::Contents, name, contents);
+                        facts.objects.entry(name.to_owned()).or_default().insert((
+                            object.start,
+                            object.end,
+                            contents,
+                        ));
+                    }
                     None => _ = facts.unread.insert("the contents of named data"),
                 }
             }
@@ -540,7 +550,8 @@ impl<'a> Build<'a> {
                 if matches!(
                     one.flow_control(),
                     FlowControl::IndirectCall | FlowControl::IndirectBranch
-                ) {
+                ) || shifts::loads_callee(code, at)
+                {
                     facts.add(Kind::Slot, hex(displacement), 0);
                 } else if displacement != 0 && one.mnemonic() != Mnemonic::Nop {
                     facts.add(Kind::Member, hex(displacement), 0);
@@ -714,6 +725,37 @@ fn constant(bytes: &[u8]) -> String {
         Some(number) => format!("{number} (0x{raw})"),
         None => format!("0x{raw}"),
     }
+}
+
+/// The named data both functions use that holds something else in the new
+/// build's file, by name; `sides` are the old and the new build. Data the
+/// program can write is told apart: only the two files are compared.
+pub(super) fn changed_data(old: &Facts, new: &Facts, sides: [&Build<'_>; 2]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (name, olds) in &old.objects {
+        // A name of several objects says not which is which.
+        let Some(news) = new.objects.get(name) else {
+            continue;
+        };
+        let (Some(left), Some(right)) = (olds.first(), news.first()) else {
+            continue;
+        };
+        if olds.len() != 1 || news.len() != 1 {
+            continue;
+        }
+        if left.2 == right.2 {
+            continue;
+        }
+        let place = |side: &(u64, u64, u64)| json!({ "address": hex(side.0 as i64), "size": side.1 - side.0 });
+        let writable = sides[0].data.writable(left.0) || sides[1].data.writable(right.0);
+        out.push(json!({
+            "name": name,
+            "status": if writable { "changed_in_file" } else { "changed" },
+            "old": place(left),
+            "new": place(right),
+        }));
+    }
+    out
 }
 
 /// What a change is to the third build.

@@ -14,6 +14,7 @@
 
 mod align;
 pub(crate) mod detail;
+mod edits;
 mod exceptions;
 mod facts;
 mod features;
@@ -22,6 +23,7 @@ mod matcher;
 mod result;
 mod runtime;
 mod shifts;
+mod slots;
 mod weak;
 
 use std::{
@@ -65,6 +67,7 @@ pub enum View {
     Unmatched,
     Pair,
     Shifts,
+    Edits,
 }
 
 impl std::str::FromStr for View {
@@ -81,8 +84,9 @@ impl std::str::FromStr for View {
             "unmatched" => Self::Unmatched,
             "pair" => Self::Pair,
             "shifts" => Self::Shifts,
+            "edits" => Self::Edits,
             _ => anyhow::bail!(
-                "view must be summary, changed, same_code, identical, added, removed, unmatched, pair or shifts"
+                "view must be summary, changed, same_code, identical, added, removed, unmatched, pair, shifts or edits"
             ),
         })
     }
@@ -100,6 +104,7 @@ impl View {
             Self::Unmatched => "unmatched",
             Self::Pair => "pair",
             Self::Shifts => "shifts",
+            Self::Edits => "edits",
         }
     }
 }
@@ -164,6 +169,9 @@ pub struct Request {
     /// With `except_same_change`: leave out the changed pairs whose change
     /// that diff's other build has already (see [`facts`]).
     pub except_already_there: bool,
+    /// For the changed view: only the pairs that use named data which holds
+    /// something else in the new build's file.
+    pub changed_data: bool,
     /// Leave out the changed pairs of which nothing differs but how names of
     /// the C++ runtime are bound (`runtime_binding`).
     pub except_runtime_binding: bool,
@@ -203,6 +211,7 @@ impl Default for Request {
             except_changed_in: None,
             except_same_change: false,
             except_already_there: false,
+            changed_data: false,
             except_runtime_binding: false,
             show_runtime: false,
             except_names: None,
@@ -488,6 +497,19 @@ impl<'a> Proof<'a> {
 /// One build of this diff: its session, index and features.
 type Here<'a, 's> = (&'a Session<'s>, &'a Arc<FunctionIndex>, &'a Features);
 
+/// `side` as [`facts`] reads it, compared with `other`; `None` where its
+/// image cannot be read for it.
+fn build_of<'a>(
+    side: Here<'a, '_>,
+    other: (&Features, &FunctionIndex),
+) -> Result<Option<facts::Build<'a>>> {
+    let Ok((snapshot, image)) = side.0.image()? else {
+        return Ok(None);
+    };
+    let data = crate::tables::Data::new(side.0.root, snapshot, image, side.1);
+    Ok(data.map(|data| facts::Build::new(side.1, side.2, image.clone(), data, other)))
+}
+
 impl Third {
     /// The three builds as [`facts`] reads them; `None` where one of the
     /// images cannot be read for it.
@@ -501,14 +523,7 @@ impl Third {
             Which::Old => (old, new),
             Which::New => (new, old),
         };
-        let own = |side: Here<'a, '_>| -> Result<Option<facts::Build<'a>>> {
-            let Ok((snapshot, image)) = side.0.image()? else {
-                return Ok(None);
-            };
-            let data = crate::tables::Data::new(side.0.root, snapshot, image, side.1);
-            let other = (&self.features, &*self.index);
-            Ok(data.map(|data| facts::Build::new(side.1, side.2, image.clone(), data, other)))
-        };
+        let own = |side| build_of(side, (&self.features, &*self.index));
         let Ok(snapshot) = crate::store::open_snapshot(old.0.root, &self.header.binary_id) else {
             return Ok(None);
         };
@@ -878,6 +893,10 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
         "except_already_there compares with the other build of except_changed_in, under except_same_change, which it needs"
     );
     ensure!(
+        !request.changed_data || request.view == View::Changed,
+        "changed_data is only used by the changed view"
+    );
+    ensure!(
         request.view == View::Pair || request.function.is_none(),
         "function is only used by the pair view"
     );
@@ -1045,16 +1064,31 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
         };
         *slot = Some(differs);
     }
+    let sides = [
+        (old, &old_index, &old_features),
+        (new, &new_index, &new_features),
+    ];
     let there = match &third {
-        Some(third) => third.there(
-            &diff,
-            (old, &old_index, &old_features),
-            (new, &new_index, &new_features),
-        )?,
+        Some(third) => third.there(&diff, sides[0], sides[1])?,
         None => None,
+    };
+    let builds = if request.changed_data && there.is_none() {
+        let build =
+            |own: usize, other: usize| build_of(sides[own], (sides[other].2, &**sides[other].1));
+        match (build(0, 1)?, build(1, 0)?) {
+            (Some(old), Some(new)) => Some([old, new]),
+            _ => {
+                return Ok(unsupported(
+                    "changed_data reads the data of x86-64 ELF and PE images that open".to_owned(),
+                ));
+            }
+        }
+    } else {
+        None
     };
     let context = Context {
         there,
+        builds,
         diff: &diff,
         old_index: &old_index,
         new_index: &new_index,
@@ -1066,12 +1100,16 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
         names_kept: Default::default(),
         weak: Default::default(),
         sessions: [old, new],
+        features: [&old_features, &new_features],
+        isa,
+        slots: Default::default(),
         bodies: [
             &old_features.header.runtime_bodies,
             &new_features.header.runtime_bodies,
         ],
     };
     let mut reply = match request.view {
+        View::Edits => context.edits()?,
         View::Pair => {
             let pair = PairRequest {
                 old,
@@ -1271,6 +1309,8 @@ const MAX_LOCATE_CANDIDATES: usize = 32;
 
 struct Context<'a> {
     there: Option<There<'a>>,
+    /// The two builds as [`facts`] reads them, where `there` has them not.
+    builds: Option<[facts::Build<'a>; 2]>,
     diff: &'a Diff,
     old_index: &'a FunctionIndex,
     new_index: &'a FunctionIndex,
@@ -1287,6 +1327,10 @@ struct Context<'a> {
     /// The pairs that no name supports (see [`weak`]), by index.
     weak: std::cell::OnceCell<HashSet<u32>>,
     sessions: [&'a Session<'a>; 2],
+    features: [&'a Features; 2],
+    isa: Isa,
+    /// The virtual functions the new build's classes have more.
+    slots: std::cell::OnceCell<Option<slots::Slots<'a>>>,
     /// Of the old, then the new build (see [`runtime::known_bodies`]).
     bodies: [&'a [u64]; 2],
 }
@@ -1482,7 +1526,7 @@ fn function_ref(index: &FunctionIndex, ordinal: u32, full: bool) -> Value {
     row
 }
 
-impl Context<'_> {
+impl<'a> Context<'a> {
     fn full(&self) -> bool {
         self.request.detail == onecall::Detail::Full
     }
@@ -1536,6 +1580,9 @@ impl Context<'_> {
                         && number(&row["old_to"]).is_some_and(|to| old <= to)
                 });
                 if let Some(row) = row {
+                    let added = (kind == "call_slot")
+                        .then(|| self.slots()?.of_move(old, new))
+                        .flatten();
                     out.push(json!({
                         "old": shifts::hex(old),
                         "new": shifts::hex(new),
@@ -1544,10 +1591,63 @@ impl Context<'_> {
                         "pairs": row["pairs"],
                         "note": "view shifts has this move",
                     }));
+                    if let (Some(added), Some(last)) = (added, out.last_mut()) {
+                        last["added_virtual_functions"] = added;
+                    }
                 }
             }
         }
         out
+    }
+
+    /// The changed pairs (within the filters) by what they lost and gained.
+    fn edits(&self) -> Result<Value> {
+        let images = (image_of(self.sessions[0])?, image_of(self.sessions[1])?);
+        let (old_image, new_image) = match images {
+            (Ok(old), Ok(new)) => (old, new),
+            (Err(reply), _) | (_, Err(reply)) => return Ok(reply),
+        };
+        let pairs: Vec<&Pair> = self
+            .diff
+            .changed
+            .iter()
+            .map(|at| &self.diff.pairs[*at as usize])
+            .filter(|pair| self.keep_pair(pair))
+            .collect();
+        let (indexes, features) = ([self.old_index, self.new_index], self.features);
+        let side = |own: usize, other: usize| edits::Side {
+            index: indexes[own],
+            features: features[own],
+            resolver: matcher::Resolver::new(
+                features[own],
+                indexes[own],
+                features[other],
+                indexes[other],
+            ),
+            pairs: self
+                .diff
+                .pairs
+                .iter()
+                .enumerate()
+                .map(|(at, pair)| (if own == 0 { pair.old } else { pair.new }, at))
+                .collect(),
+        };
+        let found = edits::groups(&pairs, &side(0, 1), &side(1, 0), (&old_image, &new_image));
+        let mut reply = self.page(found.rows, &[]);
+        reply["status"] = json!("complete");
+        reply["changed_pairs"] = json!(pairs.len());
+        reply["common_edits"] = json!(found.common);
+        reply["pairs_alone_in_their_edit"] = json!(found.single);
+        reply["pairs_without_edit"] = json!(found.without);
+        reply["pairs_not_read"] = json!(found.unread);
+        reply["note"] = json!(
+            "Each row is a set of changed pairs that lost (-) and gained (+) exactly the same calls, uses of a function's address and texts, counted, with the parts split off a function read as its own code. Calls go by name, however a build binds them. The same edit in many functions is often one change of a function that is compiled into all of them, or of how the compiler does so; what else differs in a pair is not said here, so a pair is not explained by its row. common_edits counts single edits over all the pairs, whatever else changed in them. pairs_without_edit differ in none of this; pairs_not_read have a call to what no name tells."
+        );
+        if self.filtered() {
+            reply["filters"] = self.filters_json(None);
+            reply["filters"]["changed_pairs_before_filters"] = json!(self.total_before_filters());
+        }
+        Ok(reply)
     }
 
     fn shifts(&self, request: &PairRequest<'_, '_>) -> Result<Value> {
@@ -1613,6 +1713,16 @@ impl Context<'_> {
             .into_iter()
             .map(|(mut row, pairs)| {
                 row["examples"] = examples(&pairs);
+                let number = |key: &str| shifts::number(row[key].as_str()?);
+                if row["kind"] == "call_slot"
+                    && let (Some(delta), Some(from), Some(to)) =
+                        (number("delta"), number("old_from"), number("old_to"))
+                    && let Some(added) = self
+                        .slots()
+                        .and_then(|slots| slots.of_shift(delta, from, to))
+                {
+                    row["added_virtual_functions"] = added;
+                }
                 row
             })
             .collect();
@@ -1636,13 +1746,90 @@ impl Context<'_> {
             reply["filters"]["changed_pairs_before_filters"] = json!(self.total_before_filters());
         }
         reply["note"] = json!(
-            "Each row is one change of an operand among changed pairs whose instructions are the same in kind and order (changes operands): a displacement from a register (member_offset, which includes an addend lea computes), the slot of a call or jump through memory (call_slot), a stack displacement (stack_offset) or an immediate (read as a signed value of its operand's width, whichever encoding gives it), moved by delta (an immediate's at that width). Every row is listed, most pairs first, paged by offset and limit. pairs counts the pairs with at least one such change; a pair can be in several rows. A member_offset or call_slot row with many pairs is usually one change to a structure or class; old_from and old_to bound the old values that moved. Pairs whose instruction counts differ are not read. The parts of a function's own code (a .cold or .part. piece, a chained unwind fragment), which the changed list shows in their owner's row, are read as their own pairs (changed_part_pairs counts them); a function whose own code is the same is not read. operand_pairs_unexplained counts the pairs read that are in no row (unexplained_examples names some): what differs in them is a register, an operand's kind or width, a memory operand's base, index, scale, size or segment, or a branch distance, which no row describes. operand_pairs_partly_explained counts the pairs in a row that also differ in a register, an operand's kind or width or a memory operand's base, index, scale, size or segment, RIP-relative and absolute ones included (the displacement of those is a data address, not compared) (partly_explained_examples names some). A pair whose only change is a call target or the data an address reaches is classed call_targets or data, not operands, and this view does not read it."
+            "Each row is one change of an operand among changed pairs whose instructions are the same in kind and order (changes operands): a displacement from a register (member_offset, which includes an addend lea computes), the slot of a call or jump through memory (call_slot), a stack displacement (stack_offset) or an immediate (read as a signed value of its operand's width, whichever encoding gives it), moved by delta (an immediate's at that width). Every row is listed, most pairs first, paged by offset and limit. pairs counts the pairs with at least one such change; a pair can be in several rows. A member_offset or call_slot row with many pairs is usually one change to a structure or class; old_from and old_to bound the old values that moved. added_virtual_functions of a call_slot row names functions the new build's classes have in slots the old build's lack, whose addition moves slots by delta there; which class a call goes to is not proven. Pairs whose instruction counts differ are not read. The parts of a function's own code (a .cold or .part. piece, a chained unwind fragment), which the changed list shows in their owner's row, are read as their own pairs (changed_part_pairs counts them); a function whose own code is the same is not read. operand_pairs_unexplained counts the pairs read that are in no row (unexplained_examples names some): what differs in them is a register, an operand's kind or width, a memory operand's base, index, scale, size or segment, or a branch distance, which no row describes. operand_pairs_partly_explained counts the pairs in a row that also differ in a register, an operand's kind or width or a memory operand's base, index, scale, size or segment, RIP-relative and absolute ones included (the displacement of those is a data address, not compared) (partly_explained_examples names some). A pair whose only change is a call target or the data an address reaches is classed call_targets or data, not operands, and this view does not read it."
         );
         Ok(reply)
     }
 
+    /// The virtual functions added to classes of the new build; `None` for
+    /// an instruction set their calls are not read in.
+    fn slots(&self) -> Option<&slots::Slots<'a>> {
+        let Isa::X86 { bits } = self.isa else {
+            return None;
+        };
+        self.slots
+            .get_or_init(|| {
+                let [old, new] = self.features;
+                let side = |index, features| slots::Side { index, features };
+                Some(slots::Slots::new(
+                    self.diff,
+                    side(self.old_index, old),
+                    side(self.new_index, new),
+                    i64::from(bits / 8),
+                ))
+            })
+            .as_ref()
+    }
+
+    /// The virtual functions whose addition explains all of a changed pair.
+    fn moved_slots(&self, pair: &Pair) -> Option<Value> {
+        let Isa::X86 { bits } = self.isa else {
+            return None;
+        };
+        if !slots::Slots::may_explain(pair) {
+            return None;
+        }
+        let slots = self.slots()?;
+        let (Ok((_, old)), Ok((_, new))) = (
+            self.sessions[0].image().ok()?,
+            self.sessions[1].image().ok()?,
+        ) else {
+            return None;
+        };
+        slots.explains(pair, (old, new), bits)
+    }
+
     /// Add to the row of a changed pair what is read for the rows shown alone.
     fn explain(&self, pair: &Pair, row: &mut Value) {
+        if let Some(moved) = self.moved_slots(pair) {
+            row["explained_by"] = moved;
+        }
+        let data = self.changed_data(pair);
+        if !data.is_empty() {
+            row["changed_data"] = json!(data);
+        }
+        if pair.changes & change::PART != 0 {
+            let parts: HashMap<u32, &Pair> = self
+                .diff
+                .pairs
+                .iter()
+                .filter(|pair| pair.part)
+                .map(|pair| (pair.old, pair))
+                .collect();
+            let parts: Vec<Value> =
+                edits::changed_parts(pair, &parts, self.old_index, self.features[0])
+                    .into_iter()
+                    .map(|part| {
+                        json!({
+                            "old": function_ref(self.old_index, part.old, false),
+                            "new": function_ref(self.new_index, part.new, false),
+                            "changes": change::names(part.changes),
+                        })
+                    })
+                    .collect();
+            if !parts.is_empty() {
+                row["changed_parts"] = json!(parts);
+                let functions = (
+                    self.features[0].functions.get(pair.old as usize),
+                    self.features[1].functions.get(pair.new as usize),
+                );
+                if let (Some(old), Some(new)) = functions
+                    && self.features[0].strict_of(old) == self.features[1].strict_of(new)
+                {
+                    row["own_code"] = json!("same_instructions");
+                }
+            }
+        }
         if let Some((_, told)) = self.told(pair) {
             row["in_third_build"] = told;
         }
@@ -1876,9 +2063,27 @@ impl Context<'_> {
                 && self
                     .told(pair)
                     .is_some_and(|told| told.0 == facts::Status::AlreadyThere))
+            && !(self.request.changed_data
+                && !pair.identical
+                && !pair.same_code
+                && !pair.part
+                && self.changed_data(pair).is_empty())
     }
 
     /// Whether the third build has this changed pair's change.
+    /// The named data the two functions use that holds something else.
+    fn changed_data(&self, pair: &Pair) -> Vec<Value> {
+        let [old, new] = match (&self.there, &self.builds) {
+            (Some(there), _) => match there.shared {
+                Which::Old => [&there.base, &there.changed],
+                Which::New => [&there.changed, &there.base],
+            },
+            (None, Some([old, new])) => [old, new],
+            (None, None) => return Vec::new(),
+        };
+        facts::changed_data(&old.facts(pair.old), &new.facts(pair.new), [old, new])
+    }
+
     fn told(&self, pair: &Pair) -> Option<(facts::Status, Value)> {
         Some(self.there.as_ref()?.tell(pair, self.is_weak(pair)))
     }
@@ -1989,7 +2194,9 @@ impl Context<'_> {
             names_left_out: Default::default(),
             names_kept: Default::default(),
             weak: Default::default(),
+            slots: Default::default(),
             there: None,
+            builds: None,
             ..*self
         };
         let kept = functions
@@ -2008,6 +2215,7 @@ impl Context<'_> {
         self.against.also.is_some()
             || self.against.except.is_some()
             || self.against.runtime
+            || self.request.changed_data
             || self.request.except_names.is_some()
     }
 
@@ -2036,6 +2244,9 @@ impl Context<'_> {
         }
         if self.against.runtime {
             filters["except_runtime_binding"] = json!(true);
+        }
+        if self.request.changed_data {
+            filters["changed_data"] = json!(true);
         }
         if let Some(total) = total_before {
             filters["total_before_filters"] = json!(total);
@@ -2188,8 +2399,13 @@ impl Context<'_> {
                 let rows = kept.iter().map(|pair| self.pair_json(pair)).collect();
                 let mut reply = self.page(rows, &[]);
                 let shown = kept.iter().skip(self.request.offset);
+                let mut moved = false;
                 for (row, pair) in reply["rows"].as_array_mut().into_iter().flatten().zip(shown) {
                     self.explain(pair, row);
+                    moved |= !row["explained_by"].is_null();
+                }
+                if moved {
+                    reply["explained_by_note"] = json!(slots::NOTE);
                 }
                 reply
             }
@@ -2228,7 +2444,9 @@ impl Context<'_> {
                     .collect(),
                 &[],
             ),
-            View::Pair | View::Shifts => unreachable!("the pair and shifts views have their own answer"),
+            View::Pair | View::Shifts | View::Edits => {
+                unreachable!("the pair, shifts and edits views have their own answer")
+            }
         };
         reply["status"] = json!("complete");
         if self.request.view != View::Summary {
@@ -2251,12 +2469,14 @@ impl Context<'_> {
             names_left_out: Default::default(),
             names_kept: Default::default(),
             weak: Default::default(),
+            slots: Default::default(),
             there: None,
+            builds: None,
             ..*self
         };
         let diff = self.diff;
         match self.request.view {
-            View::Changed | View::Shifts => diff
+            View::Changed | View::Shifts | View::Edits => diff
                 .changed
                 .iter()
                 .filter(|at| unfiltered.keep_pair(&diff.pairs[**at as usize]))
@@ -2585,6 +2805,9 @@ impl Context<'_> {
         let mut row = self.pair_json(&pair);
         if !pair.identical && !pair.same_code {
             self.explain(&pair, &mut row);
+            if !row["explained_by"].is_null() {
+                row["explained_by"]["note"] = json!(slots::NOTE);
+            }
         }
         let mut reply = json!({
             "status": "complete",

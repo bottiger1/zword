@@ -392,6 +392,14 @@ impl Data {
         Some((name, address - object.start))
     }
 
+    /// Where the names lie that `wanted` takes, by address.
+    pub fn named<'a>(&'a self, wanted: &'a dyn Fn(&str) -> bool) -> impl Iterator<Item = u64> + 'a {
+        self.names
+            .iter()
+            .filter(|(_, name)| wanted(name))
+            .map(|(address, _)| *address)
+    }
+
     /// Whether the image gives the name to one place only.
     pub fn one_place(&self, name: &str) -> bool {
         !self.shared.contains(name)

@@ -6,7 +6,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind, Register};
+use iced_x86::{
+    Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess,
+    OpKind, Register,
+};
 use serde_json::{Value, json};
 
 use super::{
@@ -20,9 +23,12 @@ const MAX_EXAMPLES: usize = 5;
 /// Bytes of one function decoded for its operands.
 const MAX_FUNCTION_BYTES: u64 = 1 << 20;
 
+/// Instructions read to find the call of a function that was loaded.
+const CALLEE_STEPS: usize = 64;
+
 /// The kind of operand that moved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Kind {
+pub(super) enum Kind {
     /// A displacement from a register other than the stack: a member.
     Member,
     /// The displacement of a call or jump through memory: a table slot.
@@ -119,7 +125,7 @@ fn at_width(value: i64, bits: u32) -> i64 {
 /// override, RIP-relative and base-less operands included. Branch targets
 /// and the displacements of RIP-relative and base-less operands are not
 /// compared: they move with the code and its data.
-fn moved(old: &Instruction, new: &Instruction) -> (Vec<(Kind, i64, i64)>, bool) {
+pub(super) fn moved(old: &Instruction, new: &Instruction) -> (Vec<(Kind, i64, i64)>, bool) {
     if old.mnemonic() != new.mnemonic() || old.op_count() != new.op_count() {
         return (Vec::new(), true);
     }
@@ -185,6 +191,61 @@ fn moved(old: &Instruction, new: &Instruction) -> (Vec<(Kind, i64, i64)>, bool) 
     (out, other)
 }
 
+/// Whether the instruction at `at` loads the address of a function that is
+/// then called, or jumped to, through the register it is loaded in. gcc
+/// writes a virtual call so where it first compares the function with the
+/// one it expects. Read on both sides of each branch, up to a call and to
+/// another write of the register.
+pub(super) fn loads_callee(code: &[Instruction], at: usize) -> bool {
+    let load = &code[at];
+    if load.mnemonic() != Mnemonic::Mov
+        || load.op0_kind() != OpKind::Register
+        || load.op1_kind() != OpKind::Memory
+        || load.memory_base() == Register::None
+        || load.is_ip_rel_memory_operand()
+        || is_stack(load.memory_base())
+        || load.memory_index() != Register::None
+        || load.op0_register().size() < 4
+    {
+        return false;
+    }
+    let held = load.op0_register();
+    let mut info = InstructionInfoFactory::new();
+    let mut seen = BTreeSet::new();
+    let mut ahead = vec![at + 1];
+    while let Some(at) = ahead.pop() {
+        let Some(one) = code.get(at) else { continue };
+        if seen.len() >= CALLEE_STEPS || !seen.insert(at) {
+            continue;
+        }
+        let place = |target: u64| code.binary_search_by_key(&target, |one| one.ip()).ok();
+        match one.flow_control() {
+            FlowControl::IndirectCall | FlowControl::IndirectBranch => {
+                if one.op0_kind() == OpKind::Register && one.op0_register() == held {
+                    return true;
+                }
+                continue;
+            }
+            FlowControl::Next => {
+                let writes = info.info(one).used_registers().iter().any(|used| {
+                    used.register().full_register() == held.full_register()
+                        && !matches!(used.access(), OpAccess::Read | OpAccess::CondRead)
+                });
+                if !writes {
+                    ahead.push(at + 1);
+                }
+            }
+            FlowControl::ConditionalBranch => {
+                ahead.push(at + 1);
+                ahead.extend(place(one.near_branch_target()));
+            }
+            FlowControl::UnconditionalBranch => ahead.extend(place(one.near_branch_target())),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// A signed number in hex.
 pub(crate) fn hex(value: i64) -> String {
     if value < 0 {
@@ -192,6 +253,16 @@ pub(crate) fn hex(value: i64) -> String {
     } else {
         format!("{value:#x}")
     }
+}
+
+/// The number [`hex`] wrote.
+pub(super) fn number(text: &str) -> Option<i64> {
+    let (sign, digits) = match text.strip_prefix('-') {
+        Some(digits) => (-1, digits),
+        None => (1, text),
+    };
+    let value = i64::from_str_radix(digits.strip_prefix("0x")?, 16).ok()?;
+    Some(sign * value)
 }
 
 /// One row per shift, with the pair indexes it names as examples.
