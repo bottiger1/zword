@@ -365,6 +365,7 @@ A line that holds more than the store, or whose slot another line names, stays. 
 With loaded types, an address the code computes from a typed pointer, a constant and scaled values reads as the element it reaches: `t->entries[i].serial`, `m->rows[i - 1][j].x`. The pointer is a parameter, a global of the set, a member, or a variable given once. The address is right whichever array it is written with, so the member is named only where it can be no other one:
 
 - The constant alone does not say which array is meant, since `a[i - 1]` starts in the member before `a`. An array that starts at the constant and is indexed by each value as it is, is taken. Otherwise all arrays the values may index are compared, by the sizes of what is read and whether it is computed with as a floating-point number, and where two are left the text keeps the address.
+- A stored 0 and a value that is only copied are of no kind. Compilers store an integer 0 from a floating-point register they cleared, so `= 0.0f` does not say that a `float` is stored.
 - `a[i * 8]` is taken only of the one array the structure has, and never where the multiple is the length or more. `b[i][i - 1]` adds up to one scale, so where such an array lies at the constant, none is named.
 - An address other members are read from as well is what several addresses have in common, not one of an element.
 - `(&p->x)[i]` over members that are no array stays an address.

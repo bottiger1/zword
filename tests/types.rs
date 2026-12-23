@@ -3016,3 +3016,22 @@ fn a_hidden_member_of_a_base_keeps_the_base() {
     );
     names_hold("gcc", &gcc, &[("plain_id", "p->__base_0.id", &[])]);
 }
+
+/// `typed_names`: the 0 stored into an integer comes from the register that
+/// is cleared to convert to a floating-point number: `0.0f` does not say
+/// that a `float` is stored.
+#[test]
+fn a_stored_zero_is_of_no_kind() {
+    let scratch = fixtures::Scratch::new("types-names-zero");
+    let [msvc, gcc] = both_images(&scratch.0, "names");
+    for (image, text) in [("msvc", &msvc), ("gcc", &gcc)] {
+        names_hold(
+            image,
+            text,
+            &[
+                ("clear_count", "m->at[j]", &["left"]),
+                ("clear_two", "m->at[j]", &["left"]),
+            ],
+        );
+    }
+}

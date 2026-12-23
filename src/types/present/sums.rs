@@ -68,13 +68,34 @@ fn shown(text: &str, (from, to): (usize, usize), edits: &[LineEdit]) -> Option<S
     Some(out)
 }
 
+/// Whether the place `start..end` is only set to 0 or copied from or to
+/// another place in memory.
+fn moved(code: &str, start: usize, end: usize) -> bool {
+    let memory = |text: &str| text.starts_with('*') || text.contains("->") || text.contains('[');
+    let after = code[end..].trim_start();
+    if let Some(value) = after
+        .strip_prefix("= ")
+        .and_then(|rest| rest.strip_suffix(';'))
+    {
+        let (from, to) = bare(value, 0, value.len(), &["(uint32_t)", "(uint64_t)"]);
+        let value = &value[from..to];
+        return matches!(value, "0" | "0.0" | "0.0f")
+            || memory(value) && operand::operators(value, 0, value.len()).is_empty();
+    }
+    after.starts_with(';')
+        && code[..start]
+            .strip_suffix(" = ")
+            .is_some_and(|place| memory(place.trim_start()))
+}
+
 /// `size` bytes at the address itself, read or written as `read`. Moved as
 /// an integer, bytes may still be a floating-point number.
-fn touched(size: u64, read: Read) -> Touched {
+fn touched(size: u64, read: Read, moved: bool) -> Touched {
     Touched {
         delta: 0,
         size,
-        float: read == Read::Float,
+        float: !moved && read == Read::Float,
+        moved,
     }
 }
 
@@ -576,13 +597,16 @@ impl Context<'_> {
             _ => None,
         };
         let spelled = element(&code[start..end])?;
-        let delta = if code[end..].starts_with('[') {
+        let (delta, from, to) = if code[end..].starts_with('[') {
             let access = linear::access(code, start, self, element)?;
             let [term] = access.sum.terms.as_slice() else {
                 return None;
             };
-            (term.scale == 1 && (term.start, term.end) == (start, end))
-                .then_some(access.sum.offset)?
+            (term.scale == 1 && (term.start, term.end) == (start, end)).then_some((
+                access.sum.offset,
+                start,
+                access.end,
+            ))?
         } else {
             // `*p`, and no product, no declaration and no member of `*p`.
             let before = code[..start].strip_suffix('*')?.trim_end();
@@ -592,12 +616,12 @@ impl Context<'_> {
             if !operand || code[end..].starts_with(['.', '(']) || code[end..].starts_with("->") {
                 return None;
             }
-            0
+            (0, before.len(), end)
         };
         let size = fields::spelling_bytes(&spelled)?;
         Some(Touched {
             delta,
-            ..touched(size, self.read_of(&spelled)?)
+            ..touched(size, self.read_of(&spelled)?, moved(code, from, to))
         })
     }
 
@@ -639,7 +663,7 @@ impl Context<'_> {
                     .and_then(|size| Some((size, self.read_of(&access.spelled)?)));
                 let one = read.map(|(size, read)| Touched {
                     delta: access.sum.offset,
-                    ..touched(size, read)
+                    ..touched(size, read, moved(code, access.start, access.end))
                 });
                 known += usize::from(one.is_some());
                 if let Some(one) = one.filter(|one| !out.contains(one)) {
@@ -830,7 +854,7 @@ impl Context<'_> {
             (text, code),
             &access.sum,
             Some(size),
-            (&[touched(size, read)], false),
+            (&[touched(size, read, moved(code, start, end))], false),
             edits,
         )?;
         if spelled.ends_with('*') && !matches!(self.strip(&ty), Ty::Pointer { .. }) {

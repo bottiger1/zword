@@ -618,6 +618,18 @@ pub struct Touched {
     pub delta: i64,
     pub size: u64,
     pub float: bool,
+    /// Set to 0 or copied, no more: compilers store an integer 0 from a
+    /// floating-point register they cleared, and do both to several members
+    /// at once, so neither the size nor the kind is known.
+    pub moved: bool,
+}
+
+/// Which members of a size start at a place, and whether smaller ones do.
+#[derive(Debug, Clone, Copy, Default)]
+struct Kinds {
+    float: bool,
+    other: bool,
+    smaller: bool,
 }
 
 /// What a pointer to `pointee` reaches at `offset` bytes and `scales` times
@@ -795,6 +807,46 @@ impl Reached {
         self.start < end(other) && other.start < end(self)
     }
 
+    /// The members the element has `at` bytes from where the arrays are
+    /// searched; None where the search is cut.
+    fn kinds(&self, at: i64, size: u64, abi: &Abi, r: &dyn Resolver) -> Option<Kinds> {
+        fn walk(
+            ty: &Ty,
+            rel: u64,
+            size: u64,
+            (abi, r): (&Abi, &dyn Resolver),
+            steps: &mut u32,
+            out: &mut Kinds,
+        ) -> Option<()> {
+            *steps = steps.checked_sub(1)?;
+            if let Some((of, count)) = array_of(ty, r) {
+                let (element, _) = size_align(&of, abi, r).filter(|(size, _)| *size > 0)?;
+                return match count.is_some_and(|count| rel / element >= count) {
+                    true => Some(()),
+                    false => walk(&of, rel % element, size, (abi, r), steps, out),
+                };
+            }
+            if let Some(def) = aggregate_of(ty, r) {
+                for field in def.fields.iter().filter(|field| field.bits.is_none()) {
+                    let (bytes, _) = size_align(&field.ty, abi, r)?;
+                    if field.offset <= rel && rel - field.offset < bytes {
+                        walk(&field.ty, rel - field.offset, size, (abi, r), steps, out)?;
+                    }
+                }
+            } else if rel == 0 {
+                let (bytes, _) = size_align(ty, abi, r)?;
+                out.float |= bytes == size && is_float(ty, r);
+                out.other |= bytes == size && !is_float(ty, r);
+                out.smaller |= bytes < size;
+            }
+            Some(())
+        }
+        let rel = u64::try_from((at - self.start).rem_euclid(self.step)).ok()?;
+        let mut out = Kinds::default();
+        walk(&self.element, rel, size, (abi, r), &mut 4096, &mut out)?;
+        Some(out)
+    }
+
     /// Whether the element has a member that can be `touched`, which is `at` bytes from where the arrays are searched.
     /// What the inner dimensions add is a whole number of their elements,
     /// so the place in the innermost one is the same.
@@ -810,8 +862,11 @@ impl Reached {
             bits: None,
         });
         if touched.float {
-            return member_at(&wrapper, rel, touched.size, abi, r)
-                .is_some_and(|(_, ty)| is_float(&ty, r));
+            return (self.kinds(at, touched.size, abi, r)).is_some_and(|kinds| kinds.float);
+        }
+        if touched.moved && (self.kinds(at, touched.size, abi, r)).is_none_or(|kinds| kinds.smaller)
+        {
+            return true;
         }
         // Compilers load only the bytes of a member that count: the low ones
         // for `(int)e->q`.
@@ -1358,6 +1413,7 @@ mod tests {
             delta: 0,
             size,
             float,
+            moved: false,
         })
     }
 
@@ -1440,6 +1496,7 @@ mod tests {
                 delta,
                 size: 8,
                 float: false,
+                moved: false,
             })
         };
         assert_eq!(scaled(text, 0, &[8], through(64)), None);
