@@ -1102,6 +1102,7 @@ impl Build<'_> {
             uses: 0,
             tainted: false,
             address: 0,
+            for_effect: false,
             rule: None,
         });
         id

@@ -155,6 +155,7 @@ impl Sketch {
             uses: 0,
             tainted: false,
             address: 0,
+            for_effect: false,
             rule: None,
         });
         (self.function.values.len() - 1) as ValueId

@@ -4648,6 +4648,7 @@ impl<'a> Builder<'a> {
             uses: 0,
             tainted: false,
             address: 0,
+            for_effect: false,
             rule: None,
         });
         Ok(id)

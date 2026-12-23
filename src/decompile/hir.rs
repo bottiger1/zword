@@ -998,6 +998,10 @@ pub struct Value {
     /// plus a number. A narrower constant has lane 0 only.
     #[serde(default, skip_serializing_if = "no_address")]
     pub address: u8,
+    /// A load no instruction reads: a compiler keeps one only for its
+    /// effect, as of a `volatile` object (`unread_loads`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_effect: bool,
     /// The simplification rule that gave the value its present form. The
     /// value's origin then also lists the instructions of every value the
     /// rule consumed.
@@ -1415,6 +1419,7 @@ impl Function {
             | Op::Aarch64DitWrite { .. }
             | Op::Call(_)
             | Op::OpaqueEffect { .. } => true,
+            Op::Load { .. } => self.value(id).for_effect,
             Op::Intrinsic { name, .. } => match self.intrinsics.get(*name as usize) {
                 // An effect that writes memory is kept like a store: until
                 // memory is partitioned nothing proves the write unread.
