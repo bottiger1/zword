@@ -707,18 +707,35 @@ fn an_edit_is_no_other_name_of_one_address() {
     .map(str::to_owned)
     .to_vec();
     let users = vec!["list_product".to_owned(), "list_sum".to_owned()];
+    let is_whole = |reply: &Value| {
+        let count = |name: &str| reply[name].as_u64().expect("a count");
+        let rows = reply["rows"].as_array().expect("rows");
+        let listed: u64 = rows.iter().filter_map(|row| row["pairs"].as_u64()).sum();
+        let others = [
+            "pairs_alone_in_their_edit",
+            "pairs_without_edit",
+            "pairs_not_read",
+            "pairs_with_unsure_names_alone",
+        ];
+        assert_eq!(
+            listed + others.map(count).iter().sum::<u64>(),
+            count("changed_pairs")
+        );
+    };
     for (builds, unsure) in [
         (["names_1.so", "names_2.so"], 3),
         (["names_folded_1.so", "names_folded_2.so"], 4),
     ] {
         let reply = edits(builds);
         assert_eq!(edit_groups(&reply), [(lists.clone(), users.clone())]);
+        is_whole(&reply);
         // They are counted where they are left out.
         assert_eq!(reply["pairs_with_unsure_names"], unsure, "{builds:?}");
     }
     // MSVC's linker folds them too.
     let reply = edits(["names_1.dll", "names_2.dll"]);
     assert_eq!(edit_groups(&reply), []);
+    is_whole(&reply);
     assert_eq!(reply["pairs_with_unsure_names"], 2);
 }
 
@@ -769,6 +786,56 @@ fn data_that_is_not_compared_is_counted() {
     let (pairs, reasons) = not_compared(&reply);
     assert_eq!((pairs, reasons.len()), (6, 1), "{reasons:?}");
     assert_eq!(with_data.count(), 6);
+}
+
+#[test]
+fn a_text_with_a_name_is_data() {
+    let scratch = Scratch::new("bindiff-releases-named-texts");
+    let store = scratch.0.join("store");
+    let args = ["--view", "changed", "--changed-data"];
+    let changed = |builds: [&str; 2]| {
+        let (reply, rows) = rows_of(&store, builds, &args);
+        let all = rows_of(&store, builds, &["--view", "changed"]).1;
+        // Every pair is a row or in one of the counts.
+        let rest = &reply["filters"]["pairs_without_changed_data"];
+        let rest = rest.as_u64().expect("a count");
+        assert_eq!(
+            rows.len() as u64 + not_compared(&reply).0 + rest,
+            all.len() as u64
+        );
+        (reply, rows, all)
+    };
+    let (reply, rows, all) = changed(["named_texts_1.so", "named_texts_2.so"]);
+    let expected = [
+        ("all_entries", "entries"),
+        ("greet", "greeting"),
+        ("greet_more", "greeting"),
+    ];
+    let found: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|(name, row)| {
+            let data = row["changed_data"].as_array().expect("the data");
+            assert_eq!(data.len(), 1, "{row}");
+            assert_eq!(data[0]["status"], "changed");
+            (name.as_str(), data[0]["name"].as_str().unwrap_or_default())
+        })
+        .collect();
+    assert_eq!(found, expected);
+    // show_other has another text, without a name; count and show_kept use
+    // nothing that changed.
+    assert_eq!(all.len(), 6);
+    let (pairs, reasons) = not_compared(&reply);
+    assert_eq!((pairs, reasons.len()), (1, 1), "{reasons:?}");
+    let of = &reply["filters"]["data_not_compared"][0]["examples"][0]["new"]["name"];
+    assert_eq!(of, "show_other");
+
+    // Without sizes and names of data the pairs with another text are counted.
+    let (reply, rows, all) = changed(["named_texts_1.dll", "named_texts_2.dll"]);
+    assert!(rows.is_empty());
+    for name in ["greet", "greet_more", "all_entries", "show_other"] {
+        assert!(all.contains_key(name), "{name}");
+    }
+    assert_eq!(not_compared(&reply).0, 4);
 }
 
 #[test]

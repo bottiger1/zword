@@ -1673,6 +1673,7 @@ impl<'a> Context<'a> {
         reply["pairs_without_edit"] = json!(found.without);
         reply["pairs_not_read"] = json!(found.unread);
         reply["pairs_with_unsure_names"] = json!(found.unsure);
+        reply["pairs_with_unsure_names_alone"] = json!(found.unsure_alone);
         reply["note"] = json!(edits::NOTE);
         if self.filtered() {
             reply["filters"] = self.filters_json(None);
@@ -2132,12 +2133,11 @@ impl<'a> Context<'a> {
         let [old, new] = contents.sides;
         let (left, right) = (old.uses(pair.old), new.uses(pair.new));
         let side = |build, facts| facts::Side { build, facts };
-        let differs = pair.changes & change::DATA != 0;
         Some(facts::changed_data(
             side(old, &left),
             side(new, &right),
             &contents,
-            differs,
+            pair.changes,
         ))
     }
 
@@ -2323,10 +2323,11 @@ impl<'a> Context<'a> {
         if self.request.changed_data {
             filters["changed_data"] = json!(true);
             filters["changed_data_note"] = json!(
-                "Listed are the changed pairs whose two functions both use data of one name that holds something else in the new build's file; the row names it in changed_data. With reached_from the functions use the table of that name, and a pointer in it goes to the data. pairs_with_data_not_compared counts the pairs that are left out though some of what they use was not compared, and data_not_compared says why, with the pairs of each reason and some of them (a pair may have several): their data may have changed too. All of them are rows of the view without changed_data, and view pair compares the tables of one. data_not_compared in a row says the same of that row. A table that changed while its functions stayed identical is in no row, for this is a list of changed functions."
+                "Listed are the changed pairs whose two functions both use data of one name that holds something else in the new build's file; the row names it in changed_data. With reached_from the functions use the table of that name, and a pointer in it goes to the data. pairs_with_data_not_compared counts the pairs that are left out though some of what they use was not compared, and data_not_compared says why, with the pairs of each reason and some of them (a pair may have several): their data may have changed too. pairs_without_changed_data counts the rest, whose data was compared and is the same; the rows and the two counts are all the pairs that the other filters leave. A text without a name is no named data: a pair in which one is another counts with the first of the two. All of them are rows of the view without changed_data, and view pair compares the tables of one. data_not_compared in a row says the same of that row. A table that changed while its functions stayed identical is in no row, for this is a list of changed functions."
             );
             let left_out = self.data_not_compared.borrow();
             filters["pairs_with_data_not_compared"] = json!(left_out.pairs.len());
+            filters["pairs_without_changed_data"] = json!(left_out.without.len());
             let mut why: Vec<_> = left_out.why.iter().collect();
             why.sort_by_key(|(_, pairs)| std::cmp::Reverse(pairs.len()));
             let why: Vec<Value> = why

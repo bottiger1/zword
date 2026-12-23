@@ -29,9 +29,10 @@ use super::{
     clip_to,
     contents::{self, Contents},
     features::{Features, RefKind, Reference},
-    matcher::{Resolver, Target, name_hash},
+    matcher::{Resolver, Target, change, name_hash},
     places::{Holders, Names, Taken},
     shifts::{self, hex, immediate_bits, instructions, is_stack, signed_immediate},
+    texts::{self, Texts},
     weak::whole,
 };
 use crate::{
@@ -156,17 +157,34 @@ impl Facts {
         });
     }
 
-    /// The uses of named data, by the start of its object.
+    /// The uses of named data, texts with a name among it, by the start of
+    /// its object.
     fn objects(&self, build: &Build<'_>) -> BTreeMap<u64, Vec<Use>> {
         let mut out: BTreeMap<u64, Vec<Use>> = BTreeMap::new();
         for (fact, uses) in &self.takes {
-            if fact.0 != Kind::Data {
+            if !matches!(fact.0, Kind::Data | Kind::Text) {
                 continue;
             }
             for one in uses {
                 if let Some(start) = build.start_of(one.reference.target) {
                     out.entry(start).or_default().push(*one);
                 }
+            }
+        }
+        out
+    }
+
+    /// Where the texts without a name are that the code uses, by what they
+    /// say.
+    fn nameless_texts(&self, build: &Build<'_>) -> BTreeMap<&Fact, BTreeSet<u64>> {
+        let mut out: BTreeMap<&Fact, BTreeSet<u64>> = BTreeMap::new();
+        for (fact, uses) in self.takes.iter().filter(|(fact, _)| fact.0 == Kind::Text) {
+            let targets = uses.iter().map(|one| one.reference.target);
+            let nameless: BTreeSet<u64> = targets
+                .filter(|target| build.start_of(*target).is_none())
+                .collect();
+            if !nameless.is_empty() {
+                out.insert(fact, nameless);
             }
         }
         out
@@ -987,6 +1005,7 @@ pub(super) fn is_virtual_table(name: &str) -> bool {
 }
 
 const ONE_SIDE: &str = "data that only one of the two functions uses";
+const OTHER_TEXT: &str = "a text without a name that is another, or that one of the two lacks";
 const UNKNOWN_DATA: &str =
     "data that the diff takes for changed, though none that was compared here is";
 
@@ -1001,12 +1020,12 @@ pub(super) struct ChangedData {
 }
 
 /// Data the program can write is told apart: only the two files are
-/// compared. `differs`: the diff has the data of the two for changed.
+/// compared. `changes`: the kinds of change ([`change`]) of the pair.
 pub(super) fn changed_data<'a>(
     left: Side<'_, 'a>,
     right: Side<'_, 'a>,
     contents: &Contents<'_, 'a>,
-    differs: bool,
+    changes: u16,
 ) -> ChangedData {
     let mut out = ChangedData::default();
     for facts in [left.facts, right.facts] {
@@ -1096,6 +1115,24 @@ pub(super) fn changed_data<'a>(
             }
         }
     }
+    let (olds, news) = (
+        left.facts.nameless_texts(left.build),
+        right.facts.nameless_texts(right.build),
+    );
+    if !olds.keys().eq(news.keys()) {
+        out.unread.insert(OTHER_TEXT);
+    }
+    for (text, olds) in &olds {
+        let Some(news) = news.get(text) else { continue };
+        let same = olds.iter().any(|old| {
+            let same = |new: &u64| texts::compare(contents.sides, [*old, *new]) == Texts::Same;
+            news.iter().any(same)
+        });
+        if !same {
+            out.unread.insert(contents::OPEN_TEXT);
+        }
+    }
+    let differs = changes & (change::DATA | change::STRINGS) != 0;
     if differs && out.rows.is_empty() && out.unread.is_empty() {
         out.unread.insert(UNKNOWN_DATA);
     }

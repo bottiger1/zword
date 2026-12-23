@@ -341,10 +341,15 @@ impl<'b> Contents<'b, '_> {
 pub(super) struct NotCompared {
     pub pairs: BTreeSet<u32>,
     pub why: BTreeMap<&'static str, BTreeSet<u32>>,
+    /// Pairs in no row of which nothing was found and nothing left out.
+    pub without: BTreeSet<u32>,
 }
 
 impl NotCompared {
     pub fn add(&mut self, pair: u32, why: &BTreeSet<&'static str>) {
+        if why.is_empty() {
+            self.without.insert(pair);
+        }
         for why in why {
             self.pairs.insert(pair);
             self.why.entry(why).or_default().insert(pair);

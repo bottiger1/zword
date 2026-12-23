@@ -31,6 +31,9 @@ if command -v cl > /dev/null; then
         cl /nologo /O2 /EHsc /MD /LD /w /DLEVEL=$level /Tp names.cpp \
             /Fo:names.obj /Fe:names_$level.dll /link /Brepro /OPT:ICF
         rm -f names.obj names_$level.lib names_$level.exp
+        cl /nologo /O2 /EHsc /MD /LD /w /DLEVEL=$level /Tp named_texts.cpp \
+            /Fo:names.obj /Fe:named_texts_$level.dll /link /Brepro
+        rm -f names.obj named_texts_$level.lib named_texts_$level.exp
     done
 fi
 # gcc splits functions that nothing can replace alone.
@@ -44,6 +47,7 @@ done
 for level in 1 2; do
     $CXX -O2 $link -DLEVEL=$level exchange.cpp -o exchange_$level.so
     $CXX -O2 $link -DLEVEL=$level texts.cpp -o texts_$level.so
+    $CXX -O2 $link -DLEVEL=$level named_texts.cpp -o named_texts_$level.so
     $CXX -O2 $link -DLEVEL=$level names.cpp -o names_$level.so
     $CXX -O2 -shared -fPIC -fcf-protection=none -nostdlib -ffunction-sections \
         -fuse-ld=gold -Wl,--icf=all -Wl,-Bsymbolic -Wl,--build-id=none \
