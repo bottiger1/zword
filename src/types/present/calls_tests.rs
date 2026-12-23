@@ -517,3 +517,97 @@ fn a_member_of_a_base_has_its_own_name() {
         assert!(shown[1].contains(wanted), "{offset}: {}", shown[1]);
     }
 }
+
+/// One callee whose code is not read whole, seen to read its first
+/// argument, and which positions (a bit each) hold what other work left at
+/// every call.
+struct Left(u32, bool);
+
+impl flow::World for Left {
+    fn text(&self, _entry: u64) -> Option<flow::Text> {
+        None
+    }
+
+    fn callers(&self, _entry: u64) -> Option<Vec<(u64, u64)>> {
+        None
+    }
+
+    fn readable(&self) -> bool {
+        self.1
+    }
+
+    fn parameters_read(
+        &self,
+        _entry: u64,
+        _abi: &str,
+        _extra: std::ops::Range<usize>,
+        _all: bool,
+    ) -> Option<flow::ParametersRead> {
+        Some(flow::ParametersRead {
+            count: 1,
+            whole: false,
+        })
+    }
+
+    fn left_over(
+        &self,
+        _entry: u64,
+        _sites: &[u64],
+        _callee: u64,
+        mut positions: std::ops::Range<usize>,
+    ) -> bool {
+        positions.all(|position| self.0 >> position & 1 != 0)
+    }
+}
+
+/// `?` after a call's list stands for any register after it: the readable
+/// view takes it for left over only where all of them are.
+#[test]
+fn what_a_callee_may_take_past_a_pdb_prototype_is_a_guess() {
+    let line = |code: &Left, flags: &[(&str, &str)], call: &str| {
+        flagged_texts(
+            Abi::WIN64,
+            &[("0x6000", "void step(long long i);")],
+            flags,
+            0x5000,
+            &[],
+            &[
+                "void sub_5000(uint64_t rcx) {",
+                "    uint64_t v4 = 7;",
+                call,
+                "}",
+            ],
+            Some(code),
+        )[2]
+        .trim()
+        .to_owned()
+    };
+    let pdb = [("0x6000", "one_prototype")];
+    let all = Left(0b1110, true);
+    for (call, wanted) in [
+        ("    sub_6000(v4, ?);", "step(v4 /*~ also rdx, r8, r9 */);"),
+        (
+            "    sub_6000(v4, /*?*/ v4, ?);",
+            "step(v4 /*~ also rdx, r8, r9 */);",
+        ),
+        ("    sub_6000(v4, rcx);", "step(v4 /*~ also rdx */);"),
+        // A load is work the source may name.
+        (
+            "    sub_6000(v4, *(uint64_t*)rcx, ?);",
+            "step(v4, *(uint64_t*)rcx, ?);",
+        ),
+    ] {
+        assert_eq!(line(&all, &pdb, call), wanted);
+        // The default text, and a prototype not known to be the only one.
+        let kept = call.trim().replace("sub_6000", "step");
+        assert_eq!(line(&Left(0b1110, false), &pdb, call), kept);
+        assert_eq!(line(&all, &[], call), kept);
+    }
+    // R9 is set for the call.
+    let set = Left(0b0110, true);
+    assert_eq!(line(&set, &pdb, "    sub_6000(v4, ?);"), "step(v4, ?);");
+    assert_eq!(
+        line(&set, &pdb, "    sub_6000(v4, rcx);"),
+        "step(v4 /*~ also rdx */);"
+    );
+}

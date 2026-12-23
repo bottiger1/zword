@@ -95,6 +95,7 @@ use crate::{
 mod bases;
 mod bytes;
 mod calls;
+pub(crate) use calls::BEYOND;
 mod own;
 mod references;
 mod stack;
@@ -396,6 +397,9 @@ struct Context<'a> {
     /// A call's arguments no parameter of its callee's prototype takes
     /// are not shown.
     extra_arguments_dropped: bool,
+    /// The arguments left out by a guess, by where they start in the line,
+    /// with the comment that names their registers ([`calls::BEYOND`]).
+    beyond_prototype: std::cell::RefCell<HashMap<usize, String>>,
     /// The lines that only give a value to a variable nothing reads once
     /// the arguments edited away are gone ([`calls::unread_lines`]).
     unread_lines: BTreeSet<usize>,
@@ -1206,6 +1210,7 @@ fn apply_under(
         header: kept,
         stored_params: HashMap::new(),
         extra_arguments_dropped: false,
+        beyond_prototype: Default::default(),
         unread_lines: unread.clone(),
         unnamed_params: unnamed.clone(),
         aliased_slots: HashSet::new(),
@@ -2057,7 +2062,7 @@ fn unread_registers(
                     return false;
                 }
                 let left_out = edits.iter().any(|edit| {
-                    edit.text.is_empty()
+                    (edit.text.is_empty() || edit.text.starts_with(BEYOND))
                         && edit.kind == "argument"
                         && edit.start <= at
                         && end <= edit.end
@@ -3462,6 +3467,7 @@ impl Context<'_> {
     fn line(&mut self, line: &SourceLine, edits: &mut Vec<LineEdit>) {
         let text = line.text.as_str();
         self.source = line.source.as_ref().map(|source| source.address);
+        self.beyond_prototype.borrow_mut().clear();
         self.float_reads.borrow_mut().clear();
         self.places.borrow_mut().clear();
         self.enum_arguments.borrow_mut().clear();
@@ -3689,7 +3695,7 @@ impl Context<'_> {
                             self.call_prototype(
                                 text,
                                 start + original.len(),
-                                callee,
+                                (callee, line),
                                 &signature,
                                 &mut prototyped,
                                 &mut removed,
@@ -3753,12 +3759,13 @@ impl Context<'_> {
             }) {
                 continue;
             }
-            self.extra_arguments_dropped = true;
+            let beyond = self.beyond_prototype.borrow_mut().remove(&from);
+            self.extra_arguments_dropped |= beyond.is_none();
             prototyped.push(LineEdit {
                 start: from,
                 end: to,
                 was: text[from..to].to_owned(),
-                text: String::new(),
+                text: beyond.unwrap_or_default(),
                 kind: "argument",
             });
         }
@@ -3933,6 +3940,12 @@ impl EnumValues {
 
 /// The enum a switch selects on and the bytes it reads of the value.
 type Selector = (EnumValues, Option<u64>);
+
+/// Whether `argument`, the last of a call's list, says that the callee may
+/// take more than the list shows.
+fn more(argument: &str) -> bool {
+    argument.trim() == "?"
+}
 
 /// Whether an argument's text computes its value without a load, a call
 /// or an assignment: variables, literals, casts and operators only (no
@@ -4690,7 +4703,7 @@ impl Context<'_> {
         &self,
         text: &str,
         after: usize,
-        callee: u64,
+        (callee, line): (u64, &SourceLine),
         signature: &Signature,
         out: &mut Vec<LineEdit>,
         removed: &mut Vec<(usize, usize)>,
@@ -4712,7 +4725,12 @@ impl Context<'_> {
         let passed = if removed.len() == kept_removed {
             parameters
         } else {
-            call_arguments(text, after).map_or(usize::MAX, |spans| spans.len())
+            call_arguments(text, after).map_or(usize::MAX, |spans| {
+                let open = spans
+                    .last()
+                    .is_some_and(|&(from, to)| more(&text[from..to]));
+                if open { usize::MAX } else { spans.len() }
+            })
         };
         let extra = parameters..passed;
         let mut reads = self.callee_reads(callee, extra.clone(), false);
@@ -4727,6 +4745,18 @@ impl Context<'_> {
             }
             reads.is_some_and(|reads| fits(&reads) && reads.whole)
         };
+        if !applies
+            && removed.len() > kept_removed
+            && reads.is_some_and(|reads| fits(&reads))
+            && let Some(beyond) = self.beyond((callee, line), after, signature)
+        {
+            for (from, _) in &removed[kept_removed..] {
+                self.beyond_prototype
+                    .borrow_mut()
+                    .insert(*from, beyond.clone());
+            }
+            return;
+        }
         if !applies {
             out.truncate(kept);
             removed.truncate(kept_removed);
@@ -4827,10 +4857,14 @@ impl Context<'_> {
             let extra = &spans[params.len()..];
             // Unread code is not asked about an XMM register
             // (`flow::World::parameters_read`).
-            if extra.iter().any(floats)
-                || !extra
-                    .iter()
-                    .all(|&(from, to)| pure_argument(&text[from..to]))
+            // The readable view also leaves out what the text says the
+            // callee may take, where the callee's code reads none of it or
+            // as a guess ([`Self::beyond`]).
+            let readable = self
+                .neighbours
+                .is_some_and(|neighbours| neighbours.readable());
+            let passed = |argument: &str| pure_argument(argument) || readable && more(argument);
+            if extra.iter().any(floats) || !extra.iter().all(|&(from, to)| passed(&text[from..to]))
             {
                 if self.abi.name == "win64" {
                     for (&(from, to), (_, float, _, ty)) in spans.iter().zip(&params) {
@@ -11988,6 +12022,11 @@ mod tests {
             .unwrap();
             let mut value = store::signature_to_json(Some(&name), &sig, store::DECLARED);
             for (_, flag) in flags.iter().filter(|(key, _)| key == entry_key) {
+                if *flag == "one_prototype" {
+                    value["source"] = json!(store::DEBUG_INFO);
+                    value[*flag] = json!(true);
+                    continue;
+                }
                 value["folded"] = json!(2);
                 if *flag == "pdb_record_without_flag" {
                     // From a PDB whose record a store written before the
