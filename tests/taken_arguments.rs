@@ -1,0 +1,172 @@
+//! Arguments a callee takes although its name, or the first instructions of
+//! its code, say otherwise, on `tests/fixtures/taken_arguments`: C built by
+//! MSVC and gcc, its source beside it. The expected lists are the source's
+//! calls, in the registers the calling convention gives their parameters.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+struct Fixture {
+    file: &'static str,
+    store: PathBuf,
+}
+
+impl Fixture {
+    fn of(file: &'static str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self {
+            file,
+            // The store refuses redirected roots.
+            store: std::env::temp_dir().canonicalize().unwrap().join(format!(
+                "zword-taken-arguments-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            )),
+        }
+    }
+
+    fn text(&self, function: &str, flags: &[&str]) -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+            .env("ZWORD_SYMBOL_PATH", "")
+            .arg("decompile")
+            .arg(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/taken_arguments")
+                    .join(self.file),
+            )
+            .args([function, "--text", "--no-pdb", "--store"])
+            .arg(&self.store)
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{function}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// The complete default text of `function` has each of `parts`.
+    fn check(&self, function: &str, parts: &[&str]) {
+        let text = self.text(function, &[]);
+        assert!(!text.contains("// partial"), "{}: {text}", self.file);
+        for part in parts {
+            assert!(text.contains(part), "{} {part}: {text}", self.file);
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.store);
+    }
+}
+
+/// The items of the list that opens at the end of the last `head` in `text`.
+fn list_after<'a>(text: &'a str, head: &str) -> Vec<&'a str> {
+    let start = text.rfind(head).unwrap_or_else(|| panic!("{head}: {text}")) + head.len();
+    let mut items = Vec::new();
+    let (mut depth, mut from) = (0, start);
+    for (at, byte) in text.bytes().enumerate().skip(start) {
+        match byte {
+            b'(' => depth += 1,
+            b')' if depth == 0 => {
+                items.push(text[from..at].trim());
+                return items;
+            }
+            b')' => depth -= 1,
+            b',' if depth == 0 => {
+                items.push(text[from..at].trim());
+                from = at + 1;
+            }
+            _ => {}
+        }
+    }
+    panic!("{head}: {text}")
+}
+
+/// `roundf(float, int)`, `trunc(const double *, double)` and
+/// `atol(const char *, long)` of a program's own library: the C library's
+/// functions of these names have one parameter, and the name alone does not
+/// say that these are they. The gcc image defines them itself, the MSVC one
+/// imports them from a library of the program.
+#[test]
+fn a_library_s_name_takes_no_argument_away() {
+    let gcc = Fixture::of("taken_gcc.so");
+    gcc.check("calls_roundf", &["rdi * 2), /*float*/ "]);
+    gcc.check("calls_trunc", &["trunc(rdi + 0x20, /*double*/ "]);
+    gcc.check("calls_atol", &["atol(rdi + 1, rsi * 2)"]);
+    for file in ["taken.dll", "taken_avx.dll"] {
+        let msvc = Fixture::of(file);
+        msvc.check("calls_roundf", &["roundf(/*float*/ ", "rdx * 2)"]);
+        msvc.check("calls_trunc", &["trunc(rcx + 0x20, /*double*/ "]);
+        msvc.check("calls_atol", &["atol(rcx + 1, rdx * 2)"]);
+        // The same through functions that only jump to the import.
+        msvc.check("linked_roundf", &["roundf(/*float*/ ", "rdx * 2)"]);
+        msvc.check("linked_trunc", &["trunc(rcx + 0x20, /*double*/ "]);
+        msvc.check("linked_atol", &["atol(rcx + 1, ", "rdx * 2)"]);
+    }
+}
+
+/// `late(sum, d, f * 2.0f, f)` calls a leaf that leaves the register of its
+/// last number alone, and only then reads it.
+#[test]
+fn a_number_read_after_a_call_that_keeps_it_is_an_argument() {
+    Fixture::of("taken_gcc.so").check("gives_late", &[", /*xmm2*/ xmm1) /* arguments"]);
+    Fixture::of("taken.dll").check("gives_late", &[", /*xmm3*/ xmm2) /* arguments"]);
+}
+
+/// `prepare(self, i, table)` calls a chain of three functions before it
+/// hands `table` on to the one that reads it.
+#[test]
+fn a_parameter_handed_on_after_a_chain_of_calls_is_an_argument() {
+    Fixture::of("taken.dll").check("hands_table", &["(rcx, rdx, r8);"]);
+    Fixture::of("taken_gcc.so").check("hands_table", &["prepare(rdi, rsi, rdx"]);
+}
+
+/// `above(x, 1.0f)`, whose code uses the three-operand AVX instructions.
+#[test]
+fn a_number_an_avx_instruction_reads_is_an_argument() {
+    for file in ["taken.dll", "taken_avx.dll"] {
+        Fixture::of(file).check("calls_above", &["(/*xmm0*/ xmm0, /*float*/ 1.0f "]);
+    }
+    let text = Fixture::of("taken_gcc.so").text("calls_above", &[]);
+    assert!(text.contains("/*xmm0*/ xmm0, /*float*/ 1.0f "), "{text}");
+}
+
+/// `many(p, n * 2, last)` reads `last` after more than 64 blocks.
+#[test]
+fn a_register_read_at_the_end_of_a_long_body_is_an_argument() {
+    Fixture::of("taken_gcc.so").check("calls_many", &["many(rdi, rsi * 2, rdx)"]);
+    for file in ["taken.dll", "taken_avx.dll"] {
+        Fixture::of(file).check("calls_many", &["(rcx, rdx * 2, r8)"]);
+    }
+}
+
+/// `handle(number + 1)` passes one argument. The text of `handle` lists
+/// more parameters: registers its own variables share with what it received
+/// where it calls a function that ignores them. Where a list is shorter
+/// than the parameters the callee's text has, it says that there may be more.
+#[test]
+fn a_list_shorter_than_the_callee_s_parameters_is_marked() {
+    for file in ["taken.dll", "taken_avx.dll", "taken_gcc.so"] {
+        let fixture = Fixture::of(file);
+        let text = fixture.text("calls_handle", &[]);
+        let before = text.find(" + 1").unwrap();
+        let open = text[..before].rfind(['(', ')']).unwrap();
+        let head = &text[..=open];
+        let name = head[..open]
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .next()
+            .unwrap();
+        let passed = list_after(&text, &format!("{name}("));
+        let callee = fixture.text(&name.replace("sub_", "0x"), &[]);
+        let parameters = list_after(&callee, &format!(" {name}("));
+        assert!(
+            passed.len() >= parameters.len() || passed.contains(&"?"),
+            "{file}: {passed:?} {parameters:?}\n{text}\n{callee}"
+        );
+    }
+}

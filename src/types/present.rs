@@ -3447,7 +3447,8 @@ impl Context<'_> {
                 continue;
             }
             let argument = text[from..to].trim();
-            if argument.is_empty()
+            // `?` is the mark of a list that may go on, not a value.
+            if matches!(argument, "" | "?")
                 || ["(uint8_t)", "(int8_t)", "(bool)", "(_Bool)"]
                     .iter()
                     .any(|cast| argument.starts_with(cast))

@@ -912,11 +912,11 @@ fn forwarding_is_followed_through_chains_without_looping() {
     assert_eq!(resolve_reads(0xa, table), Some(0b10));
     assert_eq!(resolve_reads(0xb, table), Some(0b10));
     assert_eq!(resolve_reads(0xc, table), None);
-    // F0 -> F1 -> F2 -> F3 -> F4 forward RCX, and only F4 reads it: four
-    // steps are past the depth, three are not.
+    // Each function hands RCX on to the next, and only the last reads it:
+    // read however far away, up to the bodies one answer looks at.
     let chain = |reader: u64| {
         move |address: u64| {
-            (address <= 4).then(|| {
+            (address <= reader).then(|| {
                 if address == reader {
                     body(1, Vec::new())
                 } else {
@@ -925,9 +925,36 @@ fn forwarding_is_followed_through_chains_without_looping() {
             })
         }
     };
-    assert_eq!(MAX_DEPTH, 3);
-    assert_eq!(resolve_reads(0, chain(4)), Some(0));
-    assert_eq!(resolve_reads(0, chain(3)), Some(1));
+    assert_eq!(resolve_reads(0, chain(4)), Some(1));
+    assert_eq!(resolve_reads(0, chain(63)), Some(1));
+    assert_eq!(resolve_reads(0, chain(64)), Some(0));
+}
+
+#[test]
+fn a_body_is_looked_at_once_for_all_the_registers_it_receives() {
+    // 0 hands eight registers to each of a chain of three functions that
+    // read none of them, and a ninth to 9, which reads it. Asked anew for
+    // every register, the chain alone would be 8 * 8 * 8 bodies.
+    let asked = std::cell::Cell::new(0);
+    let table = |address: u64| {
+        asked.set(asked.get() + 1);
+        let eight = |to: u64| (16..24).map(move |bit| (to, 1u32 << bit, 1u32 << bit));
+        Some(match address {
+            0..=2 => BodyReads {
+                moved: eight(address + 1)
+                    .chain((address == 0).then_some((9, 0b100, 0b1)))
+                    .collect(),
+                ..BodyReads::default()
+            },
+            9 => BodyReads {
+                direct: 0b1,
+                ..BodyReads::default()
+            },
+            _ => BodyReads::default(),
+        })
+    };
+    assert_eq!(resolve_reads(0, table), Some(0b100));
+    assert_eq!(asked.get(), 5);
 }
 
 #[test]
