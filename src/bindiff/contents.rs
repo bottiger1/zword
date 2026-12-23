@@ -16,6 +16,7 @@ use super::{
     facts::{Build, is_virtual_table},
     matcher::Pair,
     places::Taken,
+    texts::{self, Texts},
     weak::whole,
 };
 use crate::tables::{Kind, Pointer, Word};
@@ -31,6 +32,8 @@ pub(super) const UNREAD: &str = "data that could not be read";
 pub(super) const NO_SIZE: &str = "named data whose size is not known";
 pub(super) const NO_NAME: &str = "a pointer to a function or to data without a name";
 pub(super) const NAMES: &str = "a pointer that more than one name fits";
+pub(super) const OPEN_TEXT: &str =
+    "a text with other bytes behind its first zero byte, which may be of it";
 pub(super) const VIRTUAL: &str = "a table of virtual functions that holds something else";
 pub(super) const REACHED: &str = "what a pointer that the program can write goes to";
 
@@ -296,7 +299,11 @@ impl<'b> Contents<'b, '_> {
             if !is_text(0, left) || !is_text(1, right) {
                 return Err(NO_NAME);
             }
-            let same = self.sides[0].data.text(old) == self.sides[1].data.text(new);
+            let same = match texts::compare(self.sides, [old, new]) {
+                Texts::Same => true,
+                Texts::Differ => false,
+                Texts::Open => return Err(OPEN_TEXT),
+            };
             // The end of a table may be where a text begins.
             return if same || holders[0].1.is_disjoint(&holders[1].1) {
                 Ok(same)

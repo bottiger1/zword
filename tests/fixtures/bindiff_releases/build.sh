@@ -43,6 +43,7 @@ done
 # Data that lies side by side, and functions that gold folds into one.
 for level in 1 2; do
     $CXX -O2 $link -DLEVEL=$level exchange.cpp -o exchange_$level.so
+    $CXX -O2 $link -DLEVEL=$level texts.cpp -o texts_$level.so
     $CXX -O2 $link -DLEVEL=$level names.cpp -o names_$level.so
     $CXX -O2 -shared -fPIC -fcf-protection=none -nostdlib -ffunction-sections \
         -fuse-ld=gold -Wl,--icf=all -Wl,-Bsymbolic -Wl,--build-id=none \

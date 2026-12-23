@@ -27,6 +27,7 @@ mod result;
 mod runtime;
 mod shifts;
 mod slots;
+mod texts;
 mod weak;
 
 use std::{

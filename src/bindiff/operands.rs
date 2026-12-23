@@ -17,6 +17,7 @@ use super::{
     features::Reference,
     matcher::{Pair, Target, change},
     places::Taken,
+    texts::{self, Texts},
 };
 use crate::function_index::Containing;
 
@@ -171,16 +172,10 @@ fn compare<'a>(
             }
         }
         (Target::String(_), Target::String(_)) => {
-            let text = |side: usize, reference: &Reference| sides[side].data.text(reference.target);
-            match (text(0, old), text(1, new)) {
-                (Some(left), Some(right)) => {
-                    if left != right {
-                        out.differ |= change::STRINGS;
-                    } else if sides[0].ends(old.target) != sides[1].ends(new.target) {
-                        out.unproven.insert(TEXTS);
-                    }
-                }
-                _ => _ = out.unproven.insert(TEXTS),
+            match texts::compare(sides, [old.target, new.target]) {
+                Texts::Differ => out.differ |= change::STRINGS,
+                Texts::Same if sides[0].ends(old.target) == sides[1].ends(new.target) => {}
+                Texts::Same | Texts::Open => _ = out.unproven.insert(TEXTS),
             }
         }
         (Target::Other, Target::Other) if transfer => {
@@ -288,11 +283,6 @@ fn data<'a>(
     else {
         return;
     };
-    // What the program may write says nothing of the function; the kinds of
-    // change of the pair say where the files differ.
-    if contents.writable((old, new)) {
-        return;
-    }
     let found = contents.read((old, new));
     let is_table = left.iter().any(|(name, _)| is_virtual_table(name));
     if is_table && (found.changed || !found.unknown.is_empty()) {

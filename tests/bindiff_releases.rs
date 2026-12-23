@@ -631,6 +631,46 @@ fn a_moved_slot_is_all_that_changed_only_where_the_rest_is_the_same() {
     }
 }
 
+#[test]
+fn a_text_is_the_same_only_with_what_follows_its_first_zero_byte() {
+    let scratch = Scratch::new("bindiff-releases-texts");
+    let store = scratch.0.join("store");
+    let builds = ["texts_1.so", "texts_2.so"];
+    let (_, rows) = rows_of(&store, builds, &["--view", "changed"]);
+    let left_over = |name: &str| {
+        let explained = &rows[name]["explained_by"];
+        assert_eq!(explained["kind"], "virtual_slots_moved", "{}", rows[name]);
+        [&explained["all_but"], &explained["not_proven"]].map(|kinds| texts(kinds).len())
+    };
+    // The same source, up to the slot. A wide text whose end is that of
+    // another is compared to its own end.
+    for name in [
+        "same_text",
+        "same_wide",
+        "same_named",
+        "text_end",
+        "text_16_other",
+    ] {
+        assert_eq!(left_over(name), [0, 0], "{name}: {}", rows[name]);
+    }
+    for name in [
+        "text_16",
+        "text_32",
+        "text_16_end",
+        "zero_inside",
+        "text_list",
+        "zero_named",
+        "zero_open",
+        "in_table",
+        "in_open_table",
+    ] {
+        assert_ne!(left_over(name), [0, 0], "{name}: {}", rows[name]);
+    }
+    // Where the size is known, the difference is.
+    let named = &rows["zero_named"]["explained_by"]["all_but"];
+    assert_eq!(texts(named), ["strings"]);
+}
+
 /// How many pairs the reply counts as not compared, and for which reasons.
 fn not_compared(reply: &Value) -> (u64, Vec<&str>) {
     let filters = &reply["filters"];
