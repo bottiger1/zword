@@ -293,6 +293,11 @@ fn evidence(
     model: AddressModel,
     callees: &dyn CalleeSource,
 ) -> Evidence {
+    // Two digits a byte: an opcode and the four bytes of the field an
+    // address takes.
+    if hex.len() < 10 {
+        return Evidence::None;
+    }
     let mut buffer = [0; 15];
     let Some(size) = decode_hex_into(hex, &mut buffer).filter(|&size| size <= buffer.len()) else {
         return Evidence::None;

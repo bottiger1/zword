@@ -270,19 +270,25 @@ impl Constants {
         else {
             return;
         };
+        let unnamed: Vec<ValueId> = (0..function.values.len() as ValueId)
+            .filter(|&id| {
+                let value = function.value(id);
+                matches!(value.op, Op::Const(_))
+                    && matches!(value.bits, 32 | 64 | 128)
+                    && super::address_constants::moves(function, id)
+                    && !self.shown.contains_key(&id)
+                    && !self.places.contains_key(&id)
+            })
+            .collect();
+        if unnamed.is_empty() {
+            return;
+        }
         let users = users(function);
-        for id in users.keys().copied() {
+        for id in unnamed.into_iter().filter(|id| users.contains_key(id)) {
             let value = function.value(id);
             let Op::Const(constant) = value.op else {
                 continue;
             };
-            if !matches!(value.bits, 32 | 64 | 128)
-                || !super::address_constants::moves(function, id)
-                || self.shown.contains_key(&id)
-                || self.places.contains_key(&id)
-            {
-                continue;
-            }
             let uses = classify(function, &users, id);
             if uses.other {
                 continue;
