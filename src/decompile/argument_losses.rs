@@ -1,4 +1,5 @@
-//! Which argument registers a compiler counts as lost over a call.
+//! Which argument registers, and whether RAX, a compiler counts as lost over
+//! a call.
 //!
 //! The conventions of x86-64 keep no argument register over a call, but a
 //! compiler that sees the callee may rely on more: GCC (`-fipa-ra`) and MSVC
@@ -18,22 +19,24 @@
 //! function. No instruction shows by itself that it stands before the end.
 //!
 //! What is not certain is not counted: a function whose extent no table
-//! states, a cold part that stands elsewhere, a call through a register that holds
-//! the address of a known function (GCC's large code model), a call through
-//! a slot of the linker's that is no import's (a TLS descriptor's resolver
-//! keeps every register but RAX), a jump through a pointer, an import a compiler calls by a contract of its own
-//! ([`Image::calls_foreign_import`]), code that is not read, and a register
-//! a function saves and restores (a profiler's hook written in assembly).
+//! states, a cold part that stands elsewhere, a call through a register that
+//! holds the address of a known function (GCC's large code model), a call
+//! through a slot of the linker's that is no import's (a TLS descriptor's
+//! resolver keeps every register but RAX), a jump through a pointer other
+//! than Control Flow Guard's, an import a compiler calls by a contract of
+//! its own ([`Image::calls_foreign_import`]), code that is not read, and a
+//! register a function saves and restores (a profiler's hook written in
+//! assembly).
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::analysis::{FunctionGraph, Limits};
+use crate::analysis::{AnalysisStatus, FunctionGraph, Limits};
 use crate::callee_effects::pointer_slot;
 use crate::image::Image;
 use crate::ir::{
-    BinaryOp, CallConvention, ControlTarget, Effect, FunctionIr, Location, Value,
+    BinaryOp, CallConvention, ControlTarget, Effect, FunctionIr, IrBlock, Location, Value,
     lift_function_for_schema,
 };
 
@@ -43,8 +46,12 @@ use super::calls::argument_registers;
 use super::hir::{Function, Op, Target, ValueId};
 use super::ssa_build::{self, BuildOptions};
 
-/// Every argument register.
+/// Every argument register, and [`RESULT`].
 pub(crate) const ALL: u32 = u32::MAX;
+
+/// RAX, whether or not the function returns a value in it: a mask bit beside
+/// those of the [`argument_registers`].
+pub(crate) const RESULT: u32 = 1 << 16;
 
 const LIMITS: Limits = Limits {
     max_instructions: 512,
@@ -55,7 +62,7 @@ const WORK_BUDGET: u64 = 500_000;
 const MAX_FUNCTIONS: usize = 48;
 
 /// What one function's own code loses, as masks over
-/// [`argument_registers`].
+/// [`argument_registers`] and [`RESULT`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct OwnLosses {
     lost: u32,
@@ -65,9 +72,9 @@ pub(crate) struct OwnLosses {
     calls: Vec<u64>,
 }
 
-/// The argument registers of `convention` a compiler counts as lost over a
-/// call of `address`, a function of `image` or a fixed slot: a lower bound.
-/// The answer depends on the image alone.
+/// The argument registers of `convention`, and RAX, a compiler counts as lost
+/// over a call of `address`, a function of `image` or a fixed slot: a lower
+/// bound. The answer depends on the image alone.
 pub(crate) fn over_call(image: &Image, address: u64, convention: CallConvention) -> u32 {
     let mut lost = 0u32;
     let mut seen: HashMap<u64, u32> = HashMap::new();
@@ -82,7 +89,7 @@ pub(crate) fn over_call(image: &Image, address: u64, convention: CallConvention)
             break;
         }
         seen.insert(at, known | counted);
-        if image.calls_foreign_import(at) {
+        if image.calls_foreign_import(at) || dispatches_pointer(image, at) {
             lost |= counted;
         } else {
             let own = own_losses(image, at, convention);
@@ -95,6 +102,26 @@ pub(crate) fn over_call(image: &Image, address: u64, convention: CallConvention)
         }
     }
     lost
+}
+
+/// Whether `at` is what an image checked by Control Flow Guard calls and
+/// jumps to a pointer in RAX through: the loader's slot, a stub that jumps
+/// through it, or `jmp rax`, which the slot holds in the file. Its callers
+/// know nothing of the target.
+fn dispatches_pointer(image: &Image, at: u64) -> bool {
+    if image.info.format != "pe" {
+        return false;
+    }
+    if image.is_executable_address(at)
+        && image
+            .read_code(at, 2)
+            .is_ok_and(|code| code == [0xff, 0xe0])
+    {
+        return true;
+    }
+    image.pe_guard_dispatch_slot().is_some_and(|(slot, ..)| {
+        slot == at || crate::analysis::x86_64_stub_slot(image, at) == Some(slot)
+    })
 }
 
 fn own_losses(image: &Image, entry: u64, convention: CallConvention) -> Arc<OwnLosses> {
@@ -220,19 +247,29 @@ fn losses_of_code(
 ) -> OwnLosses {
     let registers = argument_registers(convention);
     let bit = |root: &str| {
+        if root == "rax" {
+            return RESULT;
+        }
         registers
             .iter()
             .position(|name| *name == root)
             .map_or(0, |index| 1u32 << index)
     };
     let mut own = OwnLosses::default();
-    // Registers whose value goes to memory or to another register as it is,
-    // and those a returning block takes from the stack or another register
-    // after its last call.
+    // Registers whose value goes to memory or to another register as it is
+    // before the block writes them (a value of its own is no save; in RAX
+    // also one from another block, or a call's result), and those a returning block takes from the stack or another register after
+    // its last call.
     let (mut saved, mut put_back) = (0, 0);
     let mut calls = HashSet::new();
+    let untouched = blocks_with_the_callers_rax(ir);
     for block in &ir.blocks {
         let mut last = 0;
+        let mut written = if untouched.contains(&block.start) {
+            0
+        } else {
+            RESULT
+        };
         let mut returns = false;
         for instruction in &block.instructions {
             let owned = extent.contains(&instruction.address);
@@ -245,7 +282,7 @@ fn losses_of_code(
                             && let Location::Register { slice } = location.as_ref()
                             && !matches!(destination, Location::Register { slice: to } if to.root == slice.root)
                         {
-                            saved |= bit(&slice.root);
+                            saved |= bit(&slice.root) & !written;
                         }
                         let Location::Register { slice } = destination else {
                             continue;
@@ -256,6 +293,7 @@ fn losses_of_code(
                         if owned {
                             own.lost |= bit(&slice.root);
                         }
+                        written |= bit(&slice.root);
                         let copied = matches!(value, Value::Read { location } if match location.as_ref() {
                             Location::Register { .. } => true,
                             Location::Memory { address, .. } => address
@@ -271,6 +309,7 @@ fn losses_of_code(
                     }
                     Effect::AbiCall { target, .. } => {
                         last = 0;
+                        written |= RESULT;
                         if let ControlTarget::Direct { address } = target
                             && owned
                         {
@@ -296,6 +335,55 @@ fn losses_of_code(
     own.calls = calls.into_iter().collect();
     own.calls.sort_unstable();
     own
+}
+
+/// The blocks of `ir` some path reaches without a write of RAX or a call: only
+/// there can a save of RAX keep the caller's value. All of them where such a
+/// path goes on to a place that is not known.
+fn blocks_with_the_callers_rax(ir: &FunctionIr) -> HashSet<u64> {
+    let blocks: HashMap<u64, &IrBlock> =
+        ir.blocks.iter().map(|block| (block.start, block)).collect();
+    let mut found = HashSet::new();
+    let mut work = vec![ir.entry];
+    let mut known = true;
+    while let Some(at) = work.pop() {
+        if !found.insert(at) {
+            continue;
+        }
+        let Some(block) = blocks.get(&at) else {
+            known = false;
+            break;
+        };
+        let effects = || {
+            block
+                .instructions
+                .iter()
+                .flat_map(|instruction| &instruction.effects)
+        };
+        let touched = effects().any(|effect| match effect {
+            Effect::Write {
+                destination: Location::Register { slice },
+                ..
+            } => slice.root == "rax" && slice.bits >= 32,
+            Effect::AbiCall { .. } => true,
+            _ => false,
+        });
+        if touched {
+            continue;
+        }
+        if block.successors.is_empty()
+            && !effects().any(|effect| matches!(effect, Effect::Return { .. }))
+        {
+            known = false;
+            break;
+        }
+        work.extend(&block.successors);
+    }
+    if known || ir.status == AnalysisStatus::Complete {
+        found
+    } else {
+        blocks.into_keys().collect()
+    }
 }
 
 /// Whether the function calls, in `extent`, through a pointer it was given or

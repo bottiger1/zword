@@ -53,7 +53,7 @@ use crate::{
     annotations::inferred_names::{bare, group, identifiers, statement_start, written},
     classes::fields::{self, Declared, LocalStructs, Use},
     decompile::{
-        SourceLine, callee_reads,
+        SourceLine, argument_losses, callee_reads,
         tokens::{EntityRef, Token, TokenKind},
     },
     ir::CallConvention,
@@ -1262,6 +1262,12 @@ pub(crate) trait World {
     ) -> Option<ParametersRead> {
         None
     }
+    /// The registers a compiler counts as lost over a call of the function
+    /// at `entry` under the ABI named `abi`, as `decompile::argument_losses`
+    /// has them: none when that is not shown.
+    fn lost_over_call(&self, _entry: u64, _abi: &str) -> u32 {
+        0
+    }
 }
 
 /// How many parameters a function's own code reads, up to the last one.
@@ -1797,6 +1803,19 @@ impl World for Stored<'_> {
             slots => count.max(registers + slots),
         };
         Some(ParametersRead { count, whole })
+    }
+
+    fn lost_over_call(&self, entry: u64, abi: &str) -> u32 {
+        let convention = match abi {
+            "win64" => CallConvention::MicrosoftX64,
+            "sysv-x86_64" => CallConvention::SysvAmd64,
+            _ => return 0,
+        };
+        let entry = self.bound(entry).unwrap_or(entry);
+        let Ok(Ok((_, image))) = self.session.image() else {
+            return 0;
+        };
+        argument_losses::over_call(image, entry, convention)
     }
 
     fn callers(&self, entry: u64) -> Option<Vec<(u64, u64)>> {

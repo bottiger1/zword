@@ -87,7 +87,7 @@ use crate::{
     annotations::{self, AnnotationSet},
     classes::fields,
     decompile::{
-        SourceLine,
+        SourceLine, argument_losses,
         tokens::{EntityRef, TokenKind},
     },
 };
@@ -746,6 +746,24 @@ fn called(token: &crate::decompile::tokens::Token) -> Option<u64> {
     }
 }
 
+/// The functions `line` calls directly, and where each callee is written: by
+/// its name, or as `(*0x1030)(3)`, which is how GCC's large code model calls
+/// (through a register that holds the address).
+fn direct_calls(line: &SourceLine) -> Vec<(u64, usize)> {
+    let named = line.tokens.iter().filter_map(|token| {
+        let start = token.start as usize;
+        let open = start + usize::from(token.len);
+        line.text.get(open..)?.starts_with('(').then_some(())?;
+        Some((called(token)?, start))
+    });
+    let numbered = line.text.match_indices("(*0x").filter_map(|(start, _)| {
+        let (address, rest) = line.text[start + "(*0x".len()..].split_once(')')?;
+        rest.starts_with('(').then_some(())?;
+        Some((u64::from_str_radix(address, 16).ok()?, start))
+    });
+    named.chain(numbered).collect()
+}
+
 /// The note on the register a `return` gives the value of (`/*double*/ `,
 /// `/*xmm0*/ `) at the start of `text`, and its bytes; none for RAX.
 fn returned_register(text: &str) -> (Option<&str>, usize) {
@@ -793,6 +811,13 @@ fn stored_float(lines: &[SourceLine]) -> Option<&'static str> {
     })
 }
 
+/// Whether `line` is the header of the function.
+fn is_header(line: &SourceLine) -> bool {
+    !line.text.starts_with(' ')
+        && !line.text.starts_with("//")
+        && line.text.trim_end().ends_with(") {")
+}
+
 /// Whether the header `line` declares a function that returns nothing.
 fn returns_nothing(line: &SourceLine) -> bool {
     line.tokens
@@ -800,7 +825,20 @@ fn returns_nothing(line: &SourceLine) -> bool {
         .find(|token| token.kind == TokenKind::Function)
         .and_then(|token| line.text.get(..token.start as usize))
         .and_then(operand::code)
-        .is_some_and(|head| head.split_whitespace().any(|word| word == "void"))
+        .is_some_and(|head| {
+            !head.contains('*') && head.split_whitespace().any(|word| word == "void")
+        })
+}
+
+/// Whether the header among `lines` is `auto f(...)`: the function returns
+/// what the call it ends in does, whatever that is.
+fn forwards(lines: &[SourceLine]) -> bool {
+    lines
+        .iter()
+        .find(|line| is_header(line))
+        .is_some_and(|line| {
+            operand::code(&line.text).is_some_and(|code| code.trim_start().starts_with("auto "))
+        })
 }
 
 /// A `float` or `double` prototype's result the text does not show.
@@ -819,10 +857,41 @@ pub const NOT_READ_WHOLE: &str = "the whole text could not be read to check its 
 const VOID_RESULT: &str = "a value is taken from a call of a function that returns none: its \
      caller may keep one in RAX over the call";
 
+/// Whether the function named `name` is one MSVC makes of the destructors an
+/// exception runs (`` `f'::`1'::dtor$0 ``, `f$dtor$0`) or of a `__finally` block
+/// (`f$fin$0`): the runtime calls it for what it does and takes no value. A
+/// PDB has no type for it, unlike for a function of the program whose name
+/// ends the same.
+fn is_cleanup(name: Option<&str>, signature: &Signature) -> bool {
+    matches!(signature.ret, Some(Ty::Unknown { .. }))
+        && name
+            .and_then(|name| name.rsplit_once('$'))
+            .is_some_and(|(kind, number)| {
+                !number.is_empty()
+                    && number.bytes().all(|byte| byte.is_ascii_digit())
+                    && ["::dtor", "$dtor", "::fin", "$fin"]
+                        .iter()
+                        .any(|end| kind.ends_with(end))
+            })
+}
+
+/// The value of a call of a function of which nothing says that it returns
+/// one, as of a copy GCC makes of a function without the result nobody uses
+/// (`f.isra.0`).
+const UNKNOWN_RESULT: &str = "a value is taken from a call of a function that is not shown to \
+     set RAX: its caller may keep one there over the call";
+
 /// What a call of a function that returns a `float` or `double` is not
 /// shown to leave in RAX.
 const RAX_KEPT: &str = "an integer is taken from a call of a function that returns a float: its \
      caller may keep one in RAX over the call";
+
+/// The second register of a result a call is not shown to return in two.
+const SECOND_KEPT: &str = "a value is taken from RDX after a call of a function that is not shown \
+     to set it: its caller may keep one there over the call";
+
+/// An integer or pointer the prototype returns where the text returns XMM0.
+const XMM0_SHOWN: &str = "the result of the prototype is not shown: the text returns XMM0";
 
 /// An integer or pointer the prototype returns and the text does not.
 const NO_RESULT_SHOWN: &str = "the result of the prototype is not shown: the text returns nothing";
@@ -1110,6 +1179,15 @@ fn apply_under(
     context.vars = loaded.vars.clone();
     context.slots = loaded.slots.clone();
     let signature = loaded.signature.clone();
+    let result = signature
+        .as_ref()
+        .map(|(name, sig, _)| match is_cleanup(name.as_deref(), sig) {
+            true => Signature {
+                ret: None,
+                ..sig.clone()
+            },
+            false => sig.clone(),
+        });
     if let Some((_, sig, _)) = &signature {
         context.typed_params = context
             .parameter_registers(sig)
@@ -1300,7 +1378,7 @@ fn apply_under(
             context.float_argument_values(line, &mut line_edits);
             context.void_result(
                 line,
-                signature.as_ref().map(|(_, sig, _)| sig.ret.is_some()),
+                result.as_ref(),
                 (function.len() == lines.len()).then_some((lines, index)),
             );
             context.bool_return(&line.text, &mut line_edits);
@@ -1329,17 +1407,9 @@ fn apply_under(
         && let Some((_, sig, _)) = &signature
         && let Some(size) = context.float_result(sig)
     {
-        let own = |line: &&SourceLine| {
-            !line.text.starts_with(' ')
-                && !line.text.starts_with("//")
-                && line.text.trim_end().ends_with(") {")
-        };
         let whole = if function.is_empty() { lines } else { function };
-        let header = whole.iter().find(own);
-        // `auto f(...)` returns what the call it ends in does.
-        let forwards = header.is_some_and(|line| {
-            operand::code(&line.text).is_some_and(|code| code.trim_start().starts_with("auto "))
-        });
+        let header = whole.iter().find(|line| is_header(line));
+        let forwards = forwards(whole);
         if header.is_some_and(returns_nothing)
             || whole.iter().any(|line| {
                 returns_no_float(&line.text, size, context.stored_float)
@@ -1351,11 +1421,19 @@ fn apply_under(
     }
     if context.unproven.get().is_none() {
         let whole = if function.is_empty() { lines } else { function };
-        context.unproven.set(
-            signature
-                .as_ref()
-                .and_then(|(_, sig, _)| context.result_missing(sig, whole)),
-        );
+        let missing = match &result {
+            Some(signature) => context.result_missing(signature, whole),
+            // The stored text returns a value elsewhere.
+            None => (!whole
+                .iter()
+                .find(|line| is_header(line))
+                .is_some_and(returns_nothing)
+                && context.leaves_kept_result(None, whole))
+            .then_some(NO_RESULT_SHOWN),
+        };
+        context
+            .unproven
+            .set(missing.or_else(|| context.second_kept(whole).then_some(SECOND_KEPT)));
     }
     // Constants compared with, switched on or returned as a value of an
     // enum the function states: the enumerator of exactly that value.
@@ -2468,6 +2546,24 @@ impl Context<'_> {
     fn result_missing(&self, signature: &Signature, whole: &[SourceLine]) -> Option<&'static str> {
         const UNKNOWN: &str = "// return type: unknown";
         let ret = signature.ret.as_ref()?;
+        if self.leaves_kept_result(Some(signature), whole) {
+            return Some(NO_RESULT_SHOWN);
+        }
+        if self.returns_in_rax(signature) == Some(true)
+            && whole.iter().any(|line| {
+                operand::code(&line.text).is_some_and(|code| {
+                    code.match_indices("return ").any(|(at, _)| {
+                        // The code has blanks for the comments.
+                        let value = line.text.get(at + "return ".len()..).unwrap_or_default();
+                        let value = value.strip_prefix("/*?*/ ").unwrap_or(value);
+                        // Under `double f(...) {` the value has no note.
+                        returned_register(value).0.or(self.stored_float).is_some()
+                    })
+                })
+            })
+        {
+            return Some(XMM0_SHOWN);
+        }
         let note = whole
             .iter()
             .find(|line| line.text.starts_with(UNKNOWN) && !line.text.contains("never returns"))?
@@ -2491,6 +2587,125 @@ impl Context<'_> {
             && self.size_of(ret).is_some_and(|size| size > 8)
             && note.contains("may hold a two-register result");
         two.then_some(HALF_RESULT)
+    }
+
+    /// Whether the text `whole` takes the second register of a result
+    /// (`f(3); v1 = __result_rdx();`) after a call of a function that has no
+    /// such result and may leave RDX alone: GCC keeps a value of the
+    /// caller's in it over the call.
+    fn second_kept(&self, whole: &[SourceLine]) -> bool {
+        let registers = match self.abi.name {
+            "sysv-x86_64" => 1 << 2,
+            "win64" => 1 << 1,
+            _ => return false,
+        };
+        let kept = |callee: u64| {
+            let pair = self.callee_signature(callee).is_some_and(|signature| {
+                self.hidden_return(&signature) == Ok(None)
+                    && signature
+                        .ret
+                        .as_ref()
+                        .and_then(|ret| self.size_of(ret))
+                        .is_some_and(|size| size > 8)
+            });
+            !pair && !self.loses(callee, registers)
+        };
+        let shows = |line: &SourceLine| line.text.contains("__result_rdx()");
+        whole.iter().enumerate().any(|(index, line)| {
+            if !shows(line) {
+                return false;
+            }
+            // The call stands right before, or it is not looked for.
+            let before = whole[..index]
+                .iter()
+                .rev()
+                .find(|line| !line.text.contains("__result_"))
+                .map(direct_calls)
+                .unwrap_or_default();
+            if before.is_empty() {
+                whole
+                    .iter()
+                    .flat_map(direct_calls)
+                    .any(|(callee, _)| kept(callee))
+            } else {
+                before.iter().any(|(callee, _)| kept(*callee))
+            }
+        })
+    }
+
+    /// Whether the function, which `signature`, or without one the stored
+    /// text, has return a value, leaves somewhere without one, though it may
+    /// have one: `int f(...) { int t = p->n; note(3); return t; }` ends in
+    /// `jmp note` under MSVC, or in a call under GCC, with `t` in RAX where
+    /// `note` leaves RAX alone, and the decompiler has the call overwrite it.
+    /// GCC also keeps `t` in another register that `note` leaves alone, to
+    /// move it to RAX after the call.
+    /// Where every function the text calls may overwrite any of them
+    /// ([`Self::loses`]) there is no such value: the source ends without one,
+    /// and RAX holds what a callee left. A call through a pointer overwrites
+    /// them as well.
+    fn leaves_kept_result(&self, signature: Option<&Signature>, whole: &[SourceLine]) -> bool {
+        if !matches!(self.abi.name, "sysv-x86_64" | "win64")
+            || signature.is_some_and(|signature| {
+                signature
+                    .ret
+                    .as_ref()
+                    .is_none_or(|ret| matches!(self.strip(ret), Ty::Void))
+                    || matches!(self.hidden_return(signature), Ok(Some(_)))
+            })
+            || whole.iter().any(|line| {
+                line.text.starts_with("// return type:") && line.text.contains("never returns")
+            })
+        {
+            return false;
+        }
+        let header = whole.iter().find(|line| is_header(line));
+        let bare = |line: &SourceLine| match operand::code(&line.text) {
+            Some(code) => code.match_indices("return;").any(|(at, _)| {
+                !code[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            }),
+            None => line.text.contains("return;"),
+        };
+        if !header.is_some_and(returns_nothing) && !whole.iter().any(bare) {
+            return false;
+        }
+        let in_rax = signature.is_none_or(|signature| self.returns_in_rax(signature) == Some(true));
+        whole
+            .iter()
+            .filter(|line| !header.is_some_and(|header| std::ptr::eq(header, *line)))
+            .flat_map(|line| {
+                let named = line.tokens.iter().filter_map(called);
+                named.chain(direct_calls(line).into_iter().map(|(callee, _)| callee))
+            })
+            .any(|callee| !in_rax || !self.loses(callee, argument_losses::ALL))
+    }
+
+    /// Whether RAX has the value a function with `signature` returns, or
+    /// the address of it; `None` where that is not decided.
+    fn returns_in_rax(&self, signature: &Signature) -> Option<bool> {
+        let Some(ret) = &signature.ret else {
+            return Some(false);
+        };
+        match self.strip(ret) {
+            Ty::Void
+            | Ty::Base {
+                encoding: Encoding::Float,
+                ..
+            } => Some(false),
+            Ty::Base { encoding, .. } if encoding != Encoding::Other => Some(true),
+            Ty::Pointer { .. }
+            | Ty::Named {
+                kind: DefKind::Enum,
+                ..
+            } => Some(true),
+            // Under System V a structure's floats are in XMM0, its other
+            // members in RAX; `__vectorcall` has some in XMM0.
+            _ if self.homogeneous(ret, 0).is_some() => (self.abi.name != "win64").then_some(false),
+            Ty::Named { name, .. } if self.abi.name == "win64" && !name.starts_with("__m") => {
+                Some(true)
+            }
+            _ => None,
+        }
     }
 
     /// The argument position of the hidden pointer a caller passes for a
@@ -4267,6 +4482,15 @@ impl Context<'_> {
             })
     }
 
+    /// Whether no caller of `callee` can keep a value of its own in
+    /// `registers` ([`argument_losses`]) over the call, so that what it finds
+    /// there is what the callee left.
+    fn loses(&self, callee: u64, registers: u32) -> bool {
+        self.neighbours.is_some_and(|world| {
+            world.lost_over_call(callee, self.abi.name) & registers == registers
+        })
+    }
+
     /// What the prototype of `callee` (the definition a direct call or a
     /// bound import reaches) changes of the call whose callee's name ends
     /// at `after` in `text`, under an x86-64 convention, where its
@@ -5337,30 +5561,29 @@ impl Context<'_> {
     }
 
     /// Note where `line` uses what a call of a function that returns `void`,
-    /// or a float in XMM0, left in RAX ([`Applied::unproven`]): GCC keeps a value there over a
-    /// call it knows leaves RAX alone, as [`Self::sets_xmm0`] says of XMM0.
-    /// `returns`: the function shown returns a value, or not, where that is
-    /// known. `whole`: every line of the function, and which one `line` is.
+    /// or a float in XMM0, left in RAX ([`Applied::unproven`]): GCC and MSVC
+    /// keep a value there over a call they know leaves RAX alone, as
+    /// [`Self::sets_xmm0`] says of XMM0. Over one of a `void` function that
+    /// overwrites RAX nothing is kept ([`Self::loses`]), and the text is
+    /// right: the value is what the callee left there, as `this` from a
+    /// constructor of MSVC, whose PDB says `void`. A float's call never is:
+    /// C converts the number. `own`: the prototype of the function shown.
+    /// `whole`: every line of the function, and which one `line` is.
     fn void_result(
         &self,
         line: &SourceLine,
-        returns: Option<bool>,
+        own: Option<&Signature>,
         whole: Option<(&[SourceLine], usize)>,
     ) {
-        for token in &line.tokens {
-            let start = token.start as usize;
-            let Some(address) = called(token) else {
-                continue;
-            };
-            let open = start + usize::from(token.len);
-            if !line.text[open..].starts_with('(') {
-                continue;
-            }
-            let Some(signature) = self.callee_signature(address) else {
-                continue;
-            };
-            let float = self.float_result(&signature).is_some();
-            if signature.ret.is_some() && !float || self.is_library_copy(address, &signature) {
+        let returns = own.map(|own| own.ret.is_some());
+        for (address, start) in direct_calls(line) {
+            let signature = self.callee_signature(address);
+            let float = signature
+                .as_ref()
+                .is_some_and(|signature| self.float_result(signature).is_some());
+            if signature.as_ref().is_some_and(|signature| {
+                signature.ret.is_some() && !float || self.is_library_copy(address, signature)
+            }) {
                 continue;
             }
             let Some(code) = operand::code(&line.text) else {
@@ -5370,13 +5593,25 @@ impl Context<'_> {
             let used = if float {
                 before.ends_with("_t)")
                     || before.ends_with("_t*)")
+                    || before.ends_with("return")
+                        && own.is_some_and(|own| self.returns_in_rax(own) != Some(false))
                     || before
                         .strip_suffix('=')
                         .and_then(|target| target.split_whitespace().next_back())
                         .and_then(|name| self.spellings.get(name.trim_start_matches('*')))
-                        .is_some_and(|spelling| value::spelled(spelling) == Kind::Integer)
+                        .is_some_and(|spelling| {
+                            // `auto`: what the call leaves in RAX, beside
+                            // `__result_xmm0()`.
+                            spelling == "auto" || value::spelled(spelling) == Kind::Integer
+                        })
             } else if before.ends_with("return") {
-                returns == Some(true)
+                // Without a prototype of its own the text says that the
+                // function returns what this one, known to return nothing,
+                // leaves; under `auto`, only that it ends in the call.
+                returns.unwrap_or_else(|| {
+                    signature.is_some() && !whole.is_some_and(|(lines, _)| forwards(lines))
+                }) && (signature.is_some()
+                    || own.is_none_or(|own| self.returns_in_rax(own) != Some(false)))
             } else {
                 before.ends_with([
                     '=', '+', '-', '*', '/', '%', '&', '|', '^', '<', '>', '?', ',',
@@ -5388,9 +5623,13 @@ impl Context<'_> {
                 && self.unproven.get().is_none()
                 && !(returns == Some(false)
                     && whole.is_some_and(|(lines, index)| only_returned(lines, index, start)))
+                && (float || !self.loses(address, argument_losses::RESULT))
             {
-                self.unproven
-                    .set(Some(if float { RAX_KEPT } else { VOID_RESULT }));
+                self.unproven.set(Some(match signature {
+                    None => UNKNOWN_RESULT,
+                    Some(_) if float => RAX_KEPT,
+                    Some(_) => VOID_RESULT,
+                }));
             }
         }
     }
@@ -13934,11 +14173,13 @@ mod tests {
             "    else sub_2700(3);",
             "    v1 = 3; sub_2700(3);",
             "    return sub_2800(3);",
-            "    v1 = sub_3000(3);",
         ] {
             let (_, unproven) = returned_as("int", &["    uint64_t v1;", body]);
             assert_eq!(unproven, None, "{body}");
         }
+        // No prototype says that this one returns anything (`f.isra.0`).
+        let taken = &["    uint64_t v1;", "    v1 = sub_3000(3);"];
+        assert_eq!(returned_as("int", taken).1, Some(UNKNOWN_RESULT));
         let (_, unproven) = returned_as("void", &["    return sub_2700(3); /* tail call */"]);
         assert_eq!(unproven, None);
         // Written in assembly, with no type in the debug information.
@@ -14003,6 +14244,204 @@ mod tests {
             );
             assert_eq!(applied.unproven, Some(VOID_RESULT), "{prototype} {read:?}");
         }
+    }
+
+    /// The registers a compiler counts as lost over a call of a function.
+    struct Losing(u32);
+
+    impl flow::World for Losing {
+        fn text(&self, _entry: u64) -> Option<flow::Text> {
+            None
+        }
+
+        fn callers(&self, _entry: u64) -> Option<Vec<(u64, u64)>> {
+            None
+        }
+
+        fn lost_over_call(&self, entry: u64, _abi: &str) -> u32 {
+            if entry == 0x2900 {
+                argument_losses::ALL
+            } else {
+                self.0
+            }
+        }
+    }
+
+    /// Why the text `body` of `own` is partial where a call of `callee`
+    /// (0x2700) loses `lost`. 0x2800 has no prototype.
+    fn unproven_where(
+        own: Option<&str>,
+        callee: Option<&str>,
+        lost: u32,
+        header: &str,
+        body: &[&str],
+    ) -> Option<&'static str> {
+        let mut prototypes = vec![("0x2900", "void loud(int n)")];
+        prototypes.extend(own.map(|own| ("0x1000", own)));
+        prototypes.extend(callee.map(|callee| ("0x2700", callee)));
+        let lines: Vec<SourceLine> = [header]
+            .iter()
+            .chain(body)
+            .chain(&["}"])
+            .map(|text| crate::types::flow::tests::stored(text, None))
+            .collect();
+        rec_applied_in(&prototypes, &lines, Some(&Losing(lost))).unproven
+    }
+
+    /// `int f(...) { int t = p->n; note(3); return t; }`: a compiler that
+    /// sees that `note` leaves RAX, or another register, alone keeps `t`
+    /// there, and the text has the call's value for it. Where `note`
+    /// overwrites them no caller does.
+    #[test]
+    fn a_call_that_loses_the_callers_registers_hides_no_result() {
+        const RDX: u32 = 1 << 2;
+        let all = argument_losses::ALL;
+        let rax = argument_losses::RESULT;
+        let int = Some("int own(struct rec *s)");
+        let header = "uint64_t sub_1000(uint64_t rdi) {";
+        let void = Some("void note(int n)");
+        let half = Some("double half(int n)");
+        let taken = &["    uint64_t v1 = sub_2700(3);", "    return v1;"][..];
+        let returned = &["    return /*?*/ sub_2700(3) /* arguments inferred */;"][..];
+        for (callee, lost, expected) in [
+            (void, 0, Some(VOID_RESULT)),
+            (void, all & !rax, Some(VOID_RESULT)),
+            (void, rax, None),
+            (void, all, None),
+            // A copy of a function GCC makes has no prototype.
+            (None, 0, Some(UNKNOWN_RESULT)),
+            (None, rax, None),
+            // The text shows the call's RAX, not the value: that it is lost
+            // does not say what the function returns.
+            (half, 0, Some(RAX_KEPT)),
+            (half, all, Some(RAX_KEPT)),
+            (Some("int note(int n)"), 0, None),
+        ] {
+            for body in [taken, returned] {
+                let found = unproven_where(int, callee, lost, header, body);
+                assert_eq!(found, expected, "{callee:?} {lost:#x} {body:?}");
+            }
+        }
+
+        // The text returns nothing after the call.
+        let bare = &[
+            "    if (rdi == 0) return 0;",
+            "    sub_2700(3);",
+            "    return;",
+        ][..];
+        let large = &[
+            "    if (rdi == 0) return 0;",
+            "    (*0x2700)(3);",
+            "    return;",
+        ][..];
+        for (own, header, callee, lost, expected) in [
+            (int, header, void, 0, Some(NO_RESULT_SHOWN)),
+            // GCC moves the value to RAX after the call.
+            (int, header, void, rax, Some(NO_RESULT_SHOWN)),
+            (int, header, half, rax, Some(NO_RESULT_SHOWN)),
+            (int, header, void, all, None),
+            // The stored text says that the function returns a value.
+            (None, header, void, rax, Some(NO_RESULT_SHOWN)),
+            (None, "void sub_1000(uint64_t rdi) {", void, 0, None),
+            (Some("void own(struct rec *s)"), header, void, 0, None),
+        ] {
+            for body in [bare, large] {
+                let found = unproven_where(own, callee, lost, header, body);
+                assert_eq!(found, expected, "{own:?} {callee:?} {lost:#x} {body:?}");
+            }
+        }
+        let void_header = "void sub_1000(uint64_t rdi) {";
+        let falls = &["    sub_2700(3);"][..];
+        for (lost, expected) in [(rax, Some(NO_RESULT_SHOWN)), (all, None)] {
+            let found = unproven_where(int, void, lost, void_header, falls);
+            assert_eq!(found, expected, "{lost:#x}");
+        }
+        // `void *` is a value, and the text returns it.
+        let pointer = "void *sub_1000(uint64_t rdi) {";
+        let body = &["    sub_2700(3);", "    return rdi;"][..];
+        let found = unproven_where(Some("char *own(struct rec *s)"), void, 0, pointer, body);
+        assert_eq!(found, None);
+        // Without a prototype the text says what the function returns, unless
+        // all it says is that it ends in the call (a linker's stub).
+        for (header, expected) in [
+            (header, Some(VOID_RESULT)),
+            ("/*?*/ auto sub_1000(uint64_t rdi) {", None),
+        ] {
+            let found = unproven_where(None, void, 0, header, returned);
+            assert_eq!(found, expected, "{header}");
+        }
+        // One call that may leave them alone is enough.
+        let two = &["    sub_2900(3);", "    sub_2700(3);"][..];
+        let found = unproven_where(int, void, 0, void_header, two);
+        assert_eq!(found, Some(NO_RESULT_SHOWN));
+
+        // The second register of a result.
+        let second = &[
+            "    sub_2700(3);",
+            "    uint64_t v1 = __result_rdx();",
+            "    return v1;",
+        ][..];
+        for (callee, lost, expected) in [
+            (void, 0, Some(SECOND_KEPT)),
+            (void, rax, Some(SECOND_KEPT)),
+            (Some("int note(int n)"), 0, Some(SECOND_KEPT)),
+            (None, 0, Some(SECOND_KEPT)),
+            (void, RDX, None),
+            (Some("struct val note(int n)"), 0, None),
+        ] {
+            let found = unproven_where(int, callee, lost, header, second);
+            assert_eq!(found, expected, "{callee:?} {lost:#x}");
+        }
+
+        // XMM0 where the prototype has the result in RAX.
+        let bits = &["    return /*double*/ __double_bits((double)(int32_t)rdi * 0.5);"][..];
+        let found = unproven_where(int, void, all, header, bits);
+        assert_eq!(found, Some(XMM0_SHOWN));
+        // `long own(double x) { dv = x * 2; }`: the stored header says that
+        // the text returns XMM0, and the value has no note. RAX is not `v1`.
+        for stored in ["double", "/*?*/ double", "float"] {
+            let body = &["    double v1 = 2.0;", "    return v1;"];
+            for (ret, expected) in [
+                ("int", Some(XMM0_SHOWN)),
+                ("struct rec *", Some(XMM0_SHOWN)),
+            ] {
+                let (_, found) = returned_from(stored, ret, body);
+                assert_eq!(found, expected, "{stored} {ret}");
+            }
+        }
+        let body = &["    double v1 = 2.0;", "    return v1;"];
+        assert_eq!(returned_from("double", "double", body).1, None);
+        let pointer = &["    return rdi;"];
+        assert_eq!(returned_from("double *", "struct rec *", pointer).1, None);
+    }
+
+    /// The names MSVC gives the code that cleans up after an exception, for
+    /// which a PDB has no type. A function of a program with such a name has
+    /// one.
+    #[test]
+    fn cleanup_code_of_msvc_returns_nothing() {
+        let returning = |ret: Ty| Signature {
+            ret: Some(ret),
+            ..Signature::default()
+        };
+        let unknown = returning(Ty::Unknown {
+            reason: String::new(),
+            size: None,
+        });
+        for (name, expected) in [
+            ("`f'::`1'::dtor$0", true),
+            ("f$dtor$12", true),
+            ("f$fin$0", true),
+            // A handler returns the address to go on at.
+            ("`f'::`1'::catch$0", false),
+            ("f$dtor$", false),
+            ("f$dtor$x", false),
+            ("dtor", false),
+        ] {
+            assert_eq!(is_cleanup(Some(name), &unknown), expected, "{name}");
+        }
+        assert!(!is_cleanup(None, &unknown));
+        assert!(!is_cleanup(Some("f$dtor$0"), &returning(Ty::Void)));
     }
 
     /// `void own(...) { ...; note(3); }`: the stored text returns RAX, which
@@ -14131,7 +14570,14 @@ mod tests {
             &["    return /*float*/ *(uint32_t*)(rdi + 0x28);"],
         ] {
             assert_eq!(own("double", rax, body), Some(NO_FLOAT_SHOWN), "{body:?}");
-            assert_eq!(own("long", rax, body), None, "{body:?}");
+            // A `long` is in RAX, which a function that returns a float
+            // does not set.
+            let long = match body {
+                [line] if line.contains("sub_2000") => Some(RAX_KEPT),
+                [.., line] if line.ends_with("v1;") => None,
+                _ => Some(XMM0_SHOWN),
+            };
+            assert_eq!(own("long", rax, body), long, "{body:?}");
         }
         // Its result is that of the call it ends in.
         let auto = "/*?*/ auto sub_1000(uint64_t rdi) {";

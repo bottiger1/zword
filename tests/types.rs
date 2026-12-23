@@ -2361,23 +2361,23 @@ fn a_sum_that_is_a_number_is_computed_as_one() {
 }
 
 /// `note` returns nothing and leaves RAX alone, and its callers keep a value
-/// there over the call (fixture `kept_result`). A parameter kept there is that
-/// parameter after the call, which the code of `note` proves, so both texts are
-/// complete. `kept` of the ELF file keeps its result there, and its text returns
-/// nothing, which only the prototype contradicts: partial with the types. A row
-/// of `sweep-export` says so as `decompile` does, in its status, its metadata
-/// and its first line, and without the types neither does.
+/// there over the call (fixtures `kept_result` and `lost_result`). A parameter
+/// kept there is that parameter after the call where the code of `note` proves
+/// it, so both texts are complete. Where the text returns nothing, which only
+/// the prototype contradicts, it is partial with the types. A row of
+/// `sweep-export` says so as `decompile` does, in its status, its metadata and
+/// its first line, and without the types neither does.
 #[test]
 fn an_exported_row_has_the_status_decompile_gives_the_function() {
     // By the source: `reset`, `plain` and `says` keep `p`, `kept` its result; MSVC
     // inlined `note` into `kept`. `done` keeps nothing.
     // Its address, and whether its text with the types is partial.
     type Function = (u64, bool);
-    let images: [(&str, &str, &[Function]); 4] = [
+    let images: [(&str, &str, &[Function]); 7] = [
         // -g1: every function is `void name(void)`. `kept` says that its
         // return type is unknown.
         (
-            "lines.so",
+            "kept_result/lines.so",
             "",
             &[
                 (0x1010, false),
@@ -2391,8 +2391,8 @@ fn an_exported_row_has_the_status_decompile_gives_the_function() {
         // definitions, `void (void)` in the PDB, `after_typed` one with a
         // prototype. All keep `p`; `done` keeps nothing.
         (
-            "old.dll",
-            "old.pdb",
+            "kept_result/old.dll",
+            "kept_result/old.pdb",
             &[
                 (0x1_8000_1050, false),
                 (0x1_8000_1070, false),
@@ -2401,7 +2401,7 @@ fn an_exported_row_has_the_status_decompile_gives_the_function() {
             ],
         ),
         (
-            "kept.so",
+            "kept_result/kept.so",
             "",
             &[
                 (0x1010, true),
@@ -2412,8 +2412,8 @@ fn an_exported_row_has_the_status_decompile_gives_the_function() {
             ],
         ),
         (
-            "kept.dll",
-            "kept.pdb",
+            "kept_result/kept.dll",
+            "kept_result/kept.pdb",
             &[
                 (0x1_8000_1010, false),
                 (0x1_8000_1030, false),
@@ -2422,16 +2422,69 @@ fn an_exported_row_has_the_status_decompile_gives_the_function() {
                 (0x1_8000_1090, false),
             ],
         ),
+        // Every `keep_...` returns what it read before the call: complete
+        // only where the text shows it, which is where the compiler had to
+        // save it. The other callees leave RAX alone. `after_...` returns
+        // what its callee left, which is no value of its own where the
+        // callee is known to write RAX.
+        (
+            "lost_result/lost.so",
+            "",
+            &[
+                (0x10e0, true),  // after_note
+                (0x10f0, false), // after_cold
+                (0x1100, false), // after_outer
+                (0x1110, false), // after_through
+                (0x1130, true),  // keep_note
+                (0x1150, false), // keep_spin: in RDX, which GCC moves to RAX
+                (0x1170, false), // keep_pool
+                (0x1180, false), // keep_cold
+                (0x11a0, false), // keep_outer
+                (0x11c0, false), // keep_through
+                (0x11e0, true),  // keep_early
+                (0x1200, true),  // keep_half
+                (0x1220, true),  // keep_unused
+            ],
+        ),
+        // `long after_double(double x)` leaves a `double` in XMM0 and nothing
+        // in RAX; `double twice(double x)` returns it.
+        (
+            "lost_result/float.so",
+            "",
+            &[(0x1000, true), (0x1010, false)],
+        ),
+        // MSVC ends most of them in a jump to the callee. The text of a jump
+        // to `note` has its code. `cold` has no unwind record that says
+        // where it ends, so what it writes is not counted.
+        (
+            "lost_result/lost.dll",
+            "lost_result/lost.pdb",
+            &[
+                (0x1_8000_10c0, false), // after_note
+                (0x1_8000_10d0, true),  // after_cold
+                (0x1_8000_10e0, true),  // after_outer
+                (0x1_8000_10f0, false), // after_through
+                (0x1_8000_1100, false), // keep_note
+                (0x1_8000_1120, true),  // keep_spin
+                (0x1_8000_1130, true),  // keep_pool
+                (0x1_8000_1140, false), // keep_cold
+                (0x1_8000_1160, false), // keep_outer
+                (0x1_8000_1180, false), // keep_through
+                (0x1_8000_11a0, false), // keep_early
+                (0x1_8000_11c0, true),  // keep_half
+                (0x1_8000_11e0, true),  // keep_unused
+            ],
+        ),
     ];
     for (file, debug, functions) in images {
-        let scratch = fixtures::Scratch::new(&format!("types-kept-{file}"));
+        let scratch = fixtures::Scratch::new(&format!("types-{}", file.replace('/', "-")));
         let input = scratch.0.join("in");
-        let path = fixture(&format!("../kept_result/{file}"), &input);
+        let path = fixture(&format!("../{file}"), &input);
         let path = path.to_str().unwrap();
         let store = scratch.0.join("store");
         let mut load = vec!["types-load".to_owned(), path.to_owned()];
         if !debug.is_empty() {
-            let debug = fixture(&format!("../kept_result/{debug}"), &input);
+            let debug = fixture(&format!("../{debug}"), &input);
             load.push(debug.to_str().unwrap().to_owned());
         }
         run(&store, &load.iter().map(String::as_str).collect::<Vec<_>>());

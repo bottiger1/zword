@@ -10,12 +10,9 @@ use crate::decompile::ssa_build::tests::{
 const SYSV: CallConvention = CallConvention::SysvAmd64;
 
 fn losses(effects: Vec<Effect>, tail_jumps: &[u64]) -> OwnLosses {
-    losses_of_code(
-        &function(vec![block(0x100, &[], effects)]),
-        &(0..u64::MAX),
-        SYSV,
-        tail_jumps,
-    )
+    let mut ir = function(vec![block(0x100, &[], effects)]);
+    ir.entry = 0x100;
+    losses_of_code(&ir, &(0..u64::MAX), SYSV, tail_jumps)
 }
 
 fn ret() -> Effect {
@@ -99,4 +96,120 @@ fn code_behind_the_stated_end_is_not_the_functions() {
     };
     assert_eq!(within(0x200), (0b1, vec![]));
     assert_eq!(within(0x300), (0b11, vec![0x9000]));
+}
+
+/// RAX is counted beside the arguments: written, by a function that returns
+/// nothing too, and not where it is put back.
+#[test]
+fn rax_is_lost_where_it_is_written() {
+    let own = losses(vec![write("rax", read("rdi")), ret()], &[]);
+    assert_eq!((own.lost, own.restored), (RESULT, 0));
+    assert_eq!(losses(vec![write("rbx", constant(1)), ret()], &[]).lost, 0);
+    let hook = vec![
+        store(based("rsp", -0x10), read("rax")),
+        write("rax", constant(3)),
+        write("rax", load(based("rsp", -0x10))),
+        ret(),
+    ];
+    assert_eq!(losses(hook, &[]).restored, RESULT);
+    // A constructor of MSVC stores its table's address and returns `this`:
+    // it saves nothing of its caller's.
+    let constructor = vec![
+        write("rbx", read("rcx")),
+        write("rax", constant(0x7000)),
+        store(based("rcx", 0), read("rax")),
+        write("rax", read("rbx")),
+        ret(),
+    ];
+    let own = losses(constructor, &[]);
+    assert_eq!((own.lost, own.restored), (RESULT, 0));
+}
+
+/// `r = f(); free(p); return r;`: the value a compiler keeps over the second
+/// call is the function's own, not its caller's, wherever the save stands.
+#[test]
+fn a_result_kept_over_a_call_is_no_save_of_the_callers_rax() {
+    let slot = || based("rsp", -0x10);
+    let last = |start| {
+        let effects = vec![write("rax", load(slot())), ret()];
+        block(start, &[], effects)
+    };
+    let restored = |blocks| {
+        let mut ir = function(blocks);
+        ir.entry = 0x100;
+        let own = losses_of_code(&ir, &(0..u64::MAX), SYSV, &[]);
+        assert_eq!(own.lost & RESULT, RESULT);
+        own.restored
+    };
+    // In the block after the write, and after the call.
+    let own = restored(vec![
+        block(0x100, &[0x200], vec![write("rax", load(based("rdi", 0)))]),
+        block(
+            0x200,
+            &[0x300],
+            vec![store(slot(), read("rax")), call(SYSV, None)],
+        ),
+        last(0x300),
+    ]);
+    assert_eq!(own, 0);
+    let own = restored(vec![
+        block(
+            0x100,
+            &[0x200],
+            vec![call(SYSV, None), store(slot(), read("rax"))],
+        ),
+        last(0x200),
+    ]);
+    assert_eq!(own, 0);
+    // A jump to an unknown place matters where the caller's value is still
+    // there: `after` is what stands before it.
+    let cut = |after| {
+        let mut ir = function(vec![
+            block(0x100, &[0x200, 0x300], vec![write("rbx", constant(1))]),
+            block(0x200, &[], vec![after]),
+            block(0x300, &[0x400], vec![write("rax", constant(3))]),
+            block(
+                0x400,
+                &[0x500],
+                vec![store(slot(), read("rax")), call(SYSV, None)],
+            ),
+            last(0x500),
+        ]);
+        ir.entry = 0x100;
+        ir.status = AnalysisStatus::Partial;
+        losses_of_code(&ir, &(0..u64::MAX), SYSV, &[]).restored
+    };
+    assert_eq!(cut(write("rax", constant(0x400))), 0);
+    assert_eq!(cut(write("rcx", constant(0x400))), RESULT);
+    // One path to the save comes from the entry without either: it may keep
+    // the caller's value.
+    let own = restored(vec![
+        block(0x100, &[0x180, 0x200], vec![write("rbx", constant(1))]),
+        block(0x180, &[0x200], vec![write("rax", constant(3))]),
+        block(
+            0x200,
+            &[0x300],
+            vec![store(slot(), read("rax")), call(SYSV, None)],
+        ),
+        last(0x300),
+    ]);
+    assert_eq!(own, RESULT);
+}
+
+/// An image checked by Control Flow Guard calls a pointer in RAX through a
+/// slot, or jumps to it through a stub: whatever stands there, its callers
+/// know nothing of the function that runs.
+#[test]
+fn a_guarded_call_through_a_pointer_loses_every_register() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/msvc_catch/catch.dll");
+    let image = Image::open(&path).unwrap();
+    let lost = |address| over_call(&image, address, CallConvention::MicrosoftX64);
+    // `GuardCFDispatchFunctionPointer`, the `jmp rax` it points at, and
+    // `jmp [slot]`.
+    for address in [0x1_8000_20c0, 0x1_8000_1bb0, 0x1_8000_1bd0] {
+        assert_eq!(lost(address), ALL, "{address:#x}");
+    }
+    // The padding between them is no function.
+    assert_eq!(lost(0x1_8000_1bb2), 0);
 }
