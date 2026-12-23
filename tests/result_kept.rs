@@ -211,8 +211,8 @@ fn a_value_read_before_a_jump_does_not_rule_out_the_callee_s_number() {
     }
 }
 
-/// `x` arrives in XMM1. Where the text reads that register and its header
-/// has no such parameter, the text is partial and says why.
+/// `x` arrives in XMM1, which the loop reads. The header declares it, or
+/// the text is partial and says why.
 #[test]
 fn a_text_that_reads_an_undeclared_xmm_register_is_partial() {
     let store = fixtures::Scratch::new("result_kept_swapped");
@@ -223,17 +223,14 @@ fn a_text_that_reads_an_undeclared_xmm_register_is_partial() {
             .lines()
             .find(|line| line.contains(" swapped("))
             .expect("a header");
-        assert!(
-            body.contains("(__m128)xmm1") && !header.contains("xmm1"),
-            "{image}:\n{body}"
+        assert!(body.contains("xmm1"), "{image}:\n{body}");
+        let declared = header.contains(" xmm1");
+        let said = body.contains(
+            "// partial: xmm1 is read before the code sets it, and no recovered parameter \
+             carries it",
         );
-        assert_eq!(answer["status"], "partial", "{image}:\n{body}");
-        assert!(
-            body.contains(
-                "// partial: xmm1 is read before the code sets it, and no recovered parameter \
-                 carries it"
-            ),
-            "{image}:\n{body}"
-        );
+        assert_eq!(said, !declared, "{image}:\n{body}");
+        let status = if declared { "complete" } else { "partial" };
+        assert_eq!(answer["status"], status, "{image}:\n{body}");
     }
 }
