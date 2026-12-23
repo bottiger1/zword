@@ -827,7 +827,7 @@ fn leftover_arguments(
                 .find(|(callee, _)| *callee == &line[start..open])
                 .map(|(_, registers)| registers);
             let shown = arguments(line, open, close, &ranges);
-            let last = |wanted: &dyn Fn(&str, &str) -> bool| {
+            let last = |wanted: &dyn Fn(&str, &str, &str) -> bool| {
                 shown
                     .iter()
                     .enumerate()
@@ -837,7 +837,7 @@ fn leftover_arguments(
                         let value = value.trim();
                         registers
                             .get(index)
-                            .is_some_and(|register| wanted(register, value))
+                            .is_some_and(|register| wanted(register, value, argument))
                             && !xmm_passed(argument)
                             && !value.is_empty()
                             && value != "?"
@@ -845,9 +845,18 @@ fn leftover_arguments(
                     })
                     .count()
             };
-            let unread =
-                last(&|register, _| named.is_some_and(|registers| registers.contains(&register)));
-            let base = last(&|_, value| bases.contains(&value));
+            let unread = last(&|register, _, _| {
+                named.is_some_and(|registers| registers.contains(&register))
+            });
+            // An image the loader moves names its base, with the address in a
+            // comment.
+            let base = last(&|_, value, argument| {
+                bases.contains(&value)
+                    || value == "(uint64_t)&__ImageBase"
+                        && bases
+                            .iter()
+                            .any(|base| argument.contains(&format!("/* {base} */")))
+            });
             let (count, reason) = if unread >= base {
                 (unread, "not read by the callee")
             } else {

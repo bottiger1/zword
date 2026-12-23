@@ -177,10 +177,10 @@ fn an_address_left_by_a_dispatch_is_no_argument_of_a_virtual_call_as_a_guess() {
     msvc.check(
         "switch_then_virtual",
         &[
-            "(rcx, rdx, /*?*/ 0x180000000)",
+            "(rcx, rdx, /*?*/ (uint64_t)&__ImageBase /* 0x180000000 */)",
             "listed arguments that may only be left over from reading a table by its base address: 0x180000000",
         ],
-        &["(rcx, rdx /*~ left over: r8 0x180000000 */)"],
+        &["(rcx, rdx /*~ left over: r8 (uint64_t)&__ImageBase */)"],
     );
     // `s->with(a, b, weights)`: the table is an argument.
     msvc.check("passes_table", &[", &g_180003140)"], &[", &g_180003140)"]);
