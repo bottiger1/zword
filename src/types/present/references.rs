@@ -14,13 +14,13 @@ use super::*;
 type Change = (usize, usize, String);
 
 /// The text of a line with its edits, and where each part comes from.
-struct Shown {
-    text: String,
+pub(super) struct Shown {
+    pub(super) text: String,
     /// Where each part starts, its edit, and where it starts in the line.
     parts: Vec<(usize, Option<usize>, usize)>,
 }
 
-fn shown(line: &SourceLine, edits: &[LineEdit]) -> Shown {
+pub(super) fn shown(line: &SourceLine, edits: &[LineEdit]) -> Shown {
     let mut out = Shown {
         text: String::new(),
         parts: Vec::new(),
@@ -40,7 +40,7 @@ fn shown(line: &SourceLine, edits: &[LineEdit]) -> Shown {
 
 impl Shown {
     /// Where the line's `at` stands in the text shown; None inside an edit.
-    fn place(&self, at: usize, line: &SourceLine) -> Option<usize> {
+    pub(super) fn place(&self, at: usize, line: &SourceLine) -> Option<usize> {
         self.parts
             .iter()
             .enumerate()
@@ -50,6 +50,34 @@ impl Shown {
                 (from <= at && at <= from + (end - start) && at <= line.text.len())
                     .then(|| start + at - from)
             })
+    }
+
+    /// Leaves out `from..to` of the text shown, where one part has it.
+    pub(super) fn remove(
+        &self,
+        line: &SourceLine,
+        edits: &mut Vec<LineEdit>,
+        from: usize,
+        to: usize,
+    ) {
+        let Some((start, edit, origin)) = self.part(from, to) else {
+            return;
+        };
+        match edit {
+            Some(index) => edits[index]
+                .text
+                .replace_range(from - start..to - start, ""),
+            None => {
+                let (from, to) = (origin + from - start, origin + to - start);
+                edits.push(LineEdit {
+                    start: from,
+                    end: to,
+                    text: String::new(),
+                    kind: "enumerator",
+                    was: line.text[from..to].to_owned(),
+                });
+            }
+        }
     }
 
     /// The part the range `from..to` is whole in.
@@ -353,10 +381,11 @@ impl Context<'_> {
             let Some(spans) = call_arguments(&line.text, *after) else {
                 continue;
             };
-            for (index, &(from, to)) in spans.iter().enumerate() {
-                if index < signature.params.len()
-                    && let Some(ty) = flow::Stated::param(self, signature, index, spans.len())
-                        .and_then(|ty| self.referred(&ty))
+            for (index, (_, ty)) in signature.params.iter().enumerate() {
+                if let Some(ty) = self.referred(ty)
+                    && let Some(&(from, to)) = self
+                        .printed_position(signature, index)
+                        .and_then(|position| spans.get(position))
                     && let Some(from) = shown.place(from, line)
                     && let Some(to) = shown.place(to, line)
                     && from < to
@@ -412,7 +441,7 @@ impl Context<'_> {
 
     /// The declared type of the variable or member `text` names in the text
     /// shown: `p`, `p->a.b[2]`.
-    fn place(&self, text: &str) -> Option<Ty> {
+    pub(super) fn place(&self, text: &str) -> Option<Ty> {
         let length = text.bytes().take_while(|&b| word(b.into())).count();
         let (name, mut rest) = text.split_at(length);
         let mut found = self

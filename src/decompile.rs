@@ -118,6 +118,7 @@ mod stack_locals_tests;
 pub mod stack_objects;
 #[cfg(test)]
 mod stack_objects_tests;
+pub mod stack_types;
 pub mod stmt;
 mod string_results;
 mod structure;
@@ -133,7 +134,7 @@ mod tail_inversion;
 pub mod tailcall;
 pub mod tokens;
 pub(crate) mod try_regions;
-mod unread_text;
+pub(crate) mod unread_text;
 #[cfg(test)]
 mod unread_text_tests;
 mod vector_lanes;

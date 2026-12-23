@@ -924,6 +924,9 @@ macro_rules! stage {
     };
 }
 
+/// Types of stack objects by their offset from the entry stack pointer.
+pub type StackTypes = std::collections::BTreeMap<i64, crate::decompile::stack_types::ObjectType>;
+
 /// One call's view of a binary: where the store is, how to open the image,
 /// and how much preparation the call may do.
 pub struct Session<'a> {
@@ -963,6 +966,12 @@ pub struct Session<'a> {
     /// type only then. False until a view says so, like
     /// `annotations_shown`.
     pub types_shown: Cell<bool>,
+    /// Whether this answer is the readable view, which shows guesses with
+    /// their mark. False until a view says so, like `annotations_shown`.
+    pub readable_shown: Cell<bool>,
+    /// The types the saved types give the stack objects of the function
+    /// shown last, for its readable view.
+    pub stack_types: RefCell<Option<(u64, StackTypes)>>,
 }
 
 /// The stored lines (with their tokens and call sites) that a
@@ -1081,6 +1090,8 @@ impl<'a> Session<'a> {
             sweep_texts: OnceCell::new(),
             annotations_shown: Cell::new(false),
             types_shown: Cell::new(false),
+            readable_shown: Cell::new(false),
+            stack_types: RefCell::new(None),
         }
     }
 
@@ -1154,6 +1165,11 @@ impl<'a> Session<'a> {
         text: impl Iterator<Item: AsRef<str>>,
     ) -> Option<crate::decompile::stack_floor::StackFacts> {
         let mut facts = facts?;
+        if let Some((entry, typed)) = self.stack_types.take()
+            && entry == facts.entry
+        {
+            facts.typed = typed;
+        }
         let (mut named, mut above) = (false, false);
         for line in text {
             for after in line
