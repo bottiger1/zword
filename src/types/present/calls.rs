@@ -306,6 +306,127 @@ impl Context<'_> {
         }
     }
 
+    /// Gives parameters and frame slots names of their own where the text
+    /// would name two things alike: a source variable of an inner scope
+    /// hides the outer one of its name, and two loops each have their `i`,
+    /// while the text declares every local at the function's start; and a
+    /// source name may be one the printer gives a value (`v1`), or that of a
+    /// function or global the text names. The parameters keep their names
+    /// first, then the slots in the order the text first names them; the
+    /// others are shown with a number (`i_2`).
+    pub(super) fn plan_names(&mut self, function: &[SourceLine]) {
+        self.parameter_names.clear();
+        self.slot_names.clear();
+        let mut parameters: Vec<(String, String)> = self
+            .typed_params
+            .iter()
+            .map(|&register| (register.to_owned(), self.stated_name(register)))
+            .filter(|(register, name)| register != name)
+            .collect();
+        parameters.sort();
+        if self.slots.is_empty() && parameters.is_empty() {
+            return;
+        }
+        let mut taken: HashSet<String> = HashSet::new();
+        // The slots the text names, in its order.
+        let mut present: Vec<i64> = Vec::new();
+        let mut known: HashSet<i64> = HashSet::new();
+        for line in function {
+            if line.text.starts_with("//") {
+                continue;
+            }
+            // The function's own name is outside of its variables' scope.
+            let header = own_header(line, self.entry);
+            for token in &line.tokens {
+                let at = token.start as usize;
+                let Some(name) = line.text.get(at..at + usize::from(token.len)) else {
+                    continue;
+                };
+                let name = name.trim_start_matches('&');
+                match token.kind {
+                    TokenKind::Function if header => {}
+                    TokenKind::Local
+                    | TokenKind::Param
+                    | TokenKind::Function
+                    | TokenKind::Import => {
+                        if let Some(offset) = slot_offset(name)
+                            && known.insert(offset)
+                        {
+                            present.push(offset);
+                        }
+                        if !taken.contains(name) {
+                            taken.insert(name.to_owned());
+                        }
+                    }
+                    TokenKind::Global => {
+                        let address = name
+                            .strip_prefix("g_")
+                            .and_then(|hex| u64::from_str_radix(hex, 16).ok());
+                        if let Some(address) = address
+                            && let Some((&start, global)) =
+                                self.globals.range(..=address).next_back()
+                            && address - start < global.size
+                            && let Some(shown) =
+                                self.set.global_name(start).or(global.name.as_deref())
+                        {
+                            taken.insert(shown.to_owned());
+                        }
+                        taken.insert(name.to_owned());
+                    }
+                    _ => {}
+                }
+            }
+            if !self.slots.is_empty()
+                && line.text.contains(self.stack_pointer)
+                && let Some(code) = operand::code(&line.text)
+            {
+                present.extend(
+                    stack_addresses(&code, self.stack_pointer)
+                        .into_iter()
+                        .map(|(_, _, offset)| offset)
+                        .filter(|offset| {
+                            !self.aliased_slots.contains(offset) && known.insert(*offset)
+                        }),
+                );
+            }
+        }
+        let slots: Vec<(i64, String)> = present
+            .iter()
+            .filter_map(|&offset| {
+                let var = self.slots.get(&offset)?;
+                (!self.names_a_parameter(var))
+                    .then(|| Some((offset, var.name.clone()?)))
+                    .flatten()
+            })
+            .collect();
+        // No number makes a name another variable has.
+        let stated: HashSet<String> = parameters
+            .iter()
+            .map(|(_, name)| name.clone())
+            .chain(slots.iter().map(|(_, name)| name.clone()))
+            .collect();
+        let mut give = |name: &str| -> Option<String> {
+            if taken.insert(name.to_owned()) {
+                return None;
+            }
+            let free = (2u32..)
+                .map(|number| format!("{name}_{number}"))
+                .find(|other| !taken.contains(other) && !stated.contains(other))?;
+            taken.insert(free.clone());
+            Some(free)
+        };
+        for (register, name) in &parameters {
+            if let Some(name) = give(name) {
+                self.parameter_names.insert(register.clone(), name);
+            }
+        }
+        for (offset, name) in &slots {
+            if let Some(name) = give(name) {
+                self.slot_names.insert(*offset, name);
+            }
+        }
+    }
+
     /// The `float` or `double` size of a parameter.
     pub(super) fn scalar(&self, ty: &Ty) -> Option<u64> {
         match self.strip(ty) {
