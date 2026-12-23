@@ -1,7 +1,7 @@
 #!/bin/sh
-# Builds ends.so, slots.so, slots-stripped.so, slots-nortti.so and arrays.so
-# (x86-64 ELF: g++ 13, gold), and arrays.dll and names.dll (x86-64 PE: MSVC
-# cl under Wine, CL_EXE).
+# Builds ends.so, slots.so, slots-stripped.so, slots-nortti.so, arrays.so,
+# zeros-nortti.so, parts.so and stream.so (x86-64 ELF: g++ 13, gold), and
+# arrays.dll, names.dll and parts.dll (x86-64 PE: MSVC cl under Wine, CL_EXE).
 # Usage: build.sh [outdir].
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -19,10 +19,22 @@ gcc slots.so slots.cpp
 gcc slots-stripped.so -s slots.cpp
 gcc slots-nortti.so -fno-rtti slots.cpp
 gcc arrays.so -fno-rtti -s arrays.cpp
+gcc zeros-nortti.so -fno-rtti zeros.cpp
+gcc stream.so stream.cpp
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-cp arrays.cpp names.cpp "$tmp/"
+for part in 1 2; do
+    rtti=$([ $part = 1 ] && echo -fno-rtti || echo -frtti)
+    "${CXX:-g++-13}" -O2 -fPIC -fvisibility=hidden $rtti -DPART=$part -c -o "$tmp/$part.o" parts.cpp
+done
+gcc parts.so -s "$tmp/1.o" "$tmp/2.o"
+cp arrays.cpp names.cpp parts.cpp "$tmp/"
 cd "$tmp"
 WINEDEBUG=-all "${CL_EXE:-cl}" /nologo /Od /GS- /GR- /MD /LD arrays.cpp >&2
 WINEDEBUG=-all "${CL_EXE:-cl}" /nologo /O2 /GS- /GR /MD /LD names.cpp >&2
-cp arrays.dll names.dll "$out/"
+for part in 1:- 2:; do
+    WINEDEBUG=-all "${CL_EXE:-cl}" /nologo /c /O2 /GS- "/GR${part#*:}" /MD "/DPART=${part%:*}" \
+        "/Foparts${part%:*}.obj" parts.cpp >&2
+done
+WINEDEBUG=-all "${CL_EXE:-cl}" /nologo /MD /LD parts1.obj parts2.obj /Feparts.dll >&2
+cp arrays.dll names.dll parts.dll "$out/"

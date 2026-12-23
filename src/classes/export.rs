@@ -21,6 +21,7 @@ use super::{
 use crate::{
     function_index::{FunctionIndex, MAX_NAME_BYTES},
     onecall::{Session, hex},
+    quick_refs::RefKind,
 };
 
 /// The first line.
@@ -70,10 +71,16 @@ struct Counts {
     without_slots: usize,
     /// Tables whose slots were read up to [`super::MAX_SLOTS`].
     cut: usize,
+    /// Tables after zeros that may be slots.
+    open: usize,
     /// Tables followed by zeros that may be slots.
     zeros: usize,
     /// Tables followed by a word bound to a symbol of an unknown kind.
     bound: usize,
+    /// Tables that end where the image's data could not be read.
+    unreadable: usize,
+    /// Tables of which no slot was read.
+    no_slot_read: usize,
     /// Slots whose symbol was not read.
     unread: usize,
     /// Slots whose function's name was not read to its end.
@@ -105,6 +112,9 @@ struct Tables {
     /// keeps, and the functions whose name was not read to its end.
     long: HashMap<u64, String>,
     cut: HashSet<u64>,
+    /// Tables listed from their first function: zeros before it may be
+    /// slots.
+    open: HashSet<u64>,
     reasons: Vec<String>,
 }
 
@@ -197,12 +207,14 @@ fn tables(
         reasons.push("the symbols of the vtables were not all read".to_owned());
     }
     // Tables whose typeinfo another module has.
-    let mut extra = if model.format == "elf" {
+    let mut extra = Vec::new();
+    let mut rejected = BTreeSet::new();
+    if model.format == "elf" {
         let mut scratch = ClassModel::empty(image);
-        itanium::read(image, &data, &symbols, &groups, &mut scratch)
-    } else {
-        Vec::new()
-    };
+        let rest = itanium::read(image, &data, &symbols, &groups, &mut scratch);
+        extra = rest.extra;
+        rejected = rest.rejected;
+    }
     let known: BTreeSet<u64> = model
         .vtables
         .iter()
@@ -211,22 +223,74 @@ fn tables(
         .chain(extra.iter().map(|extra| extra.table.address))
         .collect();
     extra.retain(|extra| !model.by_address.contains_key(&extra.table.address));
-    let (mut by_symbol, unread) = itanium::symbol_tables(&data, &names, &known);
-    let unread_groups = unread
-        + long_groups
-            .into_iter()
-            .collect::<BTreeSet<_>>()
+    let used = std::cell::OnceCell::new();
+    let referenced = |address: u64| {
+        let used: &HashSet<u64> = used.get_or_init(|| {
+            let code = (0..refs.len())
+                .map(|at| refs.row(at))
+                .filter(|row| matches!(row.kind, RefKind::DataAddress | RefKind::ImmediateAddress))
+                .map(|row| row.target);
+            data.words()
+                .filter_map(|word| data.pointer(word))
+                .chain(code)
+                .filter(|&target| groups.end_of(target).is_some())
+                .collect()
+        });
+        used.contains(&address)
+    };
+    let (mut by_symbol, mut unread) = itanium::symbol_tables(&data, &names, &known, &referenced);
+    unread.extend(
+        long_groups
             .into_iter()
             .filter(|&(start, end)| known.range(start..=end).next().is_none())
-            .count();
+            .map(|(start, _)| start),
+    );
+    let covered = evidence::Covered::new(
+        model
+            .vtables
+            .iter()
+            .filter(|table| table.source != Source::VtableStore)
+            .chain(extra.iter().chain(&by_symbol).map(|extra| &extra.table)),
+    );
+    unread.extend(itanium::unlisted_groups(&data, &groups, &|word| {
+        covered.holds(word)
+    }));
+    let unread_groups = unread.len();
+    let sections = evidence::ReadOnly::of(image);
+    let rejected = rejected
+        .into_iter()
+        .filter(|&word| {
+            groups.end_of(word).is_none() && sections.holds(word) && !covered.holds(word)
+        })
+        .count();
+    if rejected > 0 {
+        reasons.push(format!(
+            "{rejected} typeinfo addresses with what may be the header of a table before a table \
+             that was not read"
+        ));
+    }
+    let mut open: HashSet<u64> = by_symbol
+        .iter()
+        .filter(|extra| extra.open)
+        .map(|extra| extra.table.address)
+        .collect();
     if unread_groups > 0 {
         reasons.push(format!(
-            "{unread_groups} symbols of vtables name data that was not read as tables"
+            "{unread_groups} symbols of vtables name data that was not all read as tables"
         ));
     }
     let without_rtti = !by_symbol.is_empty();
     extra.append(&mut by_symbol);
-    let stores = evidence::tables(image, &data, &symbols, &groups, index, refs, model);
+    let stores = evidence::tables(
+        image, &data, &symbols, &groups, &covered, index, refs, model,
+    );
+    open.extend(&stores.open);
+    if stores.empty > 0 {
+        reasons.push(format!(
+            "{} addresses that may be those of tables have no function there that was read",
+            stores.empty
+        ));
+    }
     let mut listed: Vec<Listed> = model
         .vtables
         .iter()
@@ -341,6 +405,7 @@ fn tables(
         bound,
         long,
         cut,
+        open,
         reasons,
     })
 }
@@ -380,10 +445,22 @@ fn write_tables(
             counts.doubtful += 1;
             continue;
         }
+        counts.unreadable += usize::from(table.end == "unreadable");
         if table.slots.is_empty() {
             counts.without_slots += 1;
+            // Whether it has none is certain where a header or other data
+            // follows its own header.
+            match table.end {
+                "zero_words" => counts.zeros += 1,
+                "bound_word" => counts.bound += 1,
+                "next_table" | "symbol_end" | "non_code_word"
+                    if table.source != Source::MsvcRtti => {}
+                _ => counts.no_slot_read += 1,
+            }
             continue;
         }
+        let open = tables.open.contains(&table.address);
+        counts.open += usize::from(open);
         counts.tables += 1;
         let class_text = field(&listed.class);
         let address = hex(table.address);
@@ -461,7 +538,7 @@ fn write_tables(
                 table.offset,
                 hex(8 * slot as u64),
                 listed.source,
-                if slot < extent.known {
+                if slot < extent.known && !open {
                     "observed"
                 } else {
                     "inferred"
@@ -531,6 +608,25 @@ pub fn vtables(session: &Session<'_>, args: &VtablesArgs) -> Result<Value> {
                 "{} tables have more than the {} slots read",
                 counts.cut,
                 super::MAX_SLOTS
+            ));
+        }
+        if counts.open > 0 {
+            reasons.push(format!(
+                "{} tables are listed from their first certain slot: zeros before it may be slots \
+                 of theirs",
+                counts.open
+            ));
+        }
+        if counts.unreadable > 0 {
+            reasons.push(format!(
+                "{} tables end where the data could not be read",
+                counts.unreadable
+            ));
+        }
+        if counts.no_slot_read > 0 {
+            reasons.push(format!(
+                "{} tables have no slot that was read",
+                counts.no_slot_read
             ));
         }
         if counts.zeros > 0 {
