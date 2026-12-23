@@ -568,8 +568,8 @@ pub(crate) fn table(reader: &Reader, found: &Found, limit: usize, with_raw: bool
 /// gives a count with it and the loader puts pointers in it.
 pub(crate) fn worth_a_line(reader: &Reader, address: u64) -> bool {
     let Some(object) = reader.data.object_at(address) else {
-        // Nothing says how long it is: a text among its first words.
-        let end = address + 64;
+        // Nothing says how long it is: a text in one of its first two words.
+        let end = address + 16;
         return reader.data.words(address..end).is_some_and(|words| {
             words
                 .iter()
