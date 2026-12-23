@@ -1784,6 +1784,9 @@ impl Printer<'_> {
         // is read as a pointer the reader says so first (`pointer_ok`).
         if self.inferred_types {
             let pointer_ok = self.pointer_ok.take() == Some(id);
+            if pointer_ok && self.exact_casts && self.structure_bytes(line, id) {
+                return;
+            }
             if !pointer_ok && self.pointer_expression(id) {
                 self.cast(line, id, "uint64_t");
                 self.pointer_ok = Some(id);
@@ -3740,6 +3743,10 @@ impl Printer<'_> {
                 .types
                 .and_then(|types| types.buffer(address))
                 .is_some_and(|(_, offset)| offset == 0);
+        // Bytes of a recovered structure that are no field of this access.
+        if direct && self.exact_casts && self.structure_bytes(line, address) {
+            return;
+        }
         let simple = self.tree.var(address).is_some()
             || self.function.value(address).op.is_leaf()
             || buffer_start;

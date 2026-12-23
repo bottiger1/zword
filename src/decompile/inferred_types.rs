@@ -451,7 +451,7 @@ pub fn infer(
     // which then skips them. `structs` is the function's entry address,
     // which names them.
     if let Some(entry) = structs {
-        let typed = pass.structs(&nodes, entry, &mut inferred);
+        let typed = pass.structs(&nodes, entry, false, &mut inferred);
         for &(owner, index) in &typed {
             let decl = Decl::Struct(index as u16);
             match owner {
@@ -468,6 +468,22 @@ pub fn infer(
             Owner::Var(var) => vars[var as usize] = Some(Decl::Pointer(bits, group)),
             Owner::Param(register) => {
                 inferred.params.insert(register, Decl::Pointer(bits, group));
+            }
+        }
+    }
+    // Structures among what the pointer rule leaves (cast-types layer).
+    if let Some(entry) = structs.filter(|_| casts) {
+        nodes.retain(|(owner, _)| match owner {
+            Owner::Var(var) => vars[*var as usize].is_none(),
+            Owner::Param(register) => !inferred.params.contains_key(register),
+        });
+        for (owner, index) in pass.structs(&nodes, entry, true, &mut inferred) {
+            let decl = Decl::Struct(index as u16);
+            match owner {
+                Owner::Var(var) => vars[var as usize] = Some(decl),
+                Owner::Param(register) => {
+                    inferred.params.insert(register, decl);
+                }
             }
         }
     }

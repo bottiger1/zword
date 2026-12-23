@@ -24,7 +24,11 @@
 //! - the accesses are integers of 8, 16, 32 or 64 bits at two or more
 //!   distinct offsets from 0 to 0xffff, one width at each offset, each
 //!   offset a multiple of its width (C's natural alignment, so the layout
-//!   below needs no packing), and no two fields overlap;
+//!   below needs no packing), and no two fields overlap. Under the
+//!   cast-types layer other loads and stores at constant offsets (vectors, a
+//!   copy of two fields at once, one byte of a word) print through a cast of
+//!   the address (`*(uint128_t*)&p->field_10`), and of overlapping accesses
+//!   the fields are the ones most of them are;
 //! - the accesses save more casts than the reads and assignments cost.
 //!
 //! The layout declares a field `uintN_t field_<offset>` at each accessed
@@ -142,6 +146,14 @@ struct Access {
 #[derive(Debug, Default, Clone)]
 struct Evidence {
     accesses: Vec<Access>,
+    /// Accesses at constant offsets that no field can be: vectors.
+    wide: Vec<Access>,
+    /// Constant steps passed to calls: each costs a cast unless a field
+    /// starts there (`f(&p->field_10)`).
+    passed: Vec<Access>,
+    /// Joins that read a step, and steps variables hold, by node: a walk
+    /// over an array where it is one of the group.
+    walks: Vec<usize>,
     costs: usize,
     /// Assignments of a member from a load, each costing a cast unless
     /// the load is of a field that points to the group's structure.
@@ -171,6 +183,8 @@ fn debug(entry: u64, names: &[String], reason: &str) {
 struct Candidate {
     root: usize,
     fields: Vec<StructField>,
+    /// The accesses that print as one of the fields.
+    direct: usize,
     evidence: Evidence,
 }
 
@@ -206,6 +220,15 @@ impl Pass<'_> {
         (value.class == Class::Int && matches!(width, 8 | 16 | 32 | 64)).then_some(width)
     }
 
+    /// The width of a load or store at `address` by `access` that is no
+    /// field: the cast-types layer prints it through a cast of the address.
+    fn wide_access(&self, access: ValueId, address: ValueId) -> Option<u16> {
+        self.casts
+            .then(|| self.access_width(access, address))
+            .flatten()
+            .filter(|&bits| bits == 128)
+    }
+
     /// What one node's members say about a structure pointer.
     fn struct_evidence(
         &self,
@@ -214,6 +237,7 @@ impl Pass<'_> {
         index: usize,
         node_of: &HashMap<ValueId, usize>,
         links: &mut Vec<(usize, usize)>,
+        late: bool,
     ) -> Evidence {
         let function = self.function;
         let mut ev = Evidence::default();
@@ -241,7 +265,13 @@ impl Pass<'_> {
                     } => ev.costs += 1,
                     // A step of another node is pointer arithmetic.
                     Op::Bin(_, a, b) if node_of.contains_key(a) || node_of.contains_key(b) => {
-                        ev.refuse("assigned a step of another pointer");
+                        if late {
+                            ev.costs += 1;
+                            ev.walks
+                                .extend([a, b].into_iter().filter_map(|id| node_of.get(id)));
+                        } else {
+                            ev.refuse("assigned a step of another pointer");
+                        }
                     }
                     _ if self.integer(member) => ev.costs += 1,
                     _ => ev.refuse("assigned a value that is no integer"),
@@ -259,6 +289,16 @@ impl Pass<'_> {
                 };
                 if let Some(bits) = self.field_width(reader, member) {
                     ev.accesses.push(Access {
+                        offset: 0,
+                        bits,
+                        address: member,
+                        base: member,
+                        access: reader,
+                    });
+                    continue;
+                }
+                if let Some(bits) = self.wide_access(reader, member) {
+                    ev.wide.push(Access {
                         offset: 0,
                         bits,
                         address: member,
@@ -292,11 +332,21 @@ impl Pass<'_> {
                     Op::Bin(..) => {
                         let step = self.step_of(reader, member, node_of);
                         let Some(Stepped::Bytes(offset)) = step else {
-                            ev.refuse("in arithmetic other than a constant step");
+                            if late {
+                                ev.costs += 1;
+                                ev.walks.extend(node_of.get(&reader));
+                            } else {
+                                ev.refuse("in arithmetic other than a constant step");
+                            }
                             continue;
                         };
                         if node_of.contains_key(&reader) || self.tree.var(reader).is_some() {
-                            ev.refuse("a step kept in a variable");
+                            if late {
+                                ev.costs += 1;
+                                ev.walks.extend(node_of.get(&reader));
+                            } else {
+                                ev.refuse("a step kept in a variable");
+                            }
                             continue;
                         }
                         // Every reader of the step is the address of an
@@ -306,18 +356,40 @@ impl Pass<'_> {
                             ev.refuse("a step nothing reads");
                         }
                         for &next in readers {
-                            match next {
-                                User::Value(access) => match self.field_width(access, reader) {
-                                    Some(bits) => ev.accesses.push(Access {
-                                        offset,
-                                        bits,
-                                        address: reader,
-                                        base: member,
-                                        access,
-                                    }),
-                                    None => ev.refuse("a step read other than as an address"),
-                                },
-                                _ => ev.refuse("a step passed on whole"),
+                            let at = |bits, access| Access {
+                                offset,
+                                bits,
+                                address: reader,
+                                base: member,
+                                access,
+                            };
+                            let access = match next {
+                                User::Value(access) => access,
+                                User::Argument if self.casts => {
+                                    ev.passed.push(at(0, reader));
+                                    continue;
+                                }
+                                User::Whole(_) if self.casts => {
+                                    ev.costs += 1;
+                                    continue;
+                                }
+                                _ => {
+                                    ev.refuse("a step passed on whole");
+                                    continue;
+                                }
+                            };
+                            if let Some(bits) = self.field_width(access, reader) {
+                                ev.accesses.push(at(bits, access));
+                            } else if let Some(bits) = self.wide_access(access, reader) {
+                                ev.wide.push(at(bits, access));
+                            } else if !self.casts {
+                                ev.refuse("a step read other than as an address");
+                            } else if self.passes(access, reader) {
+                                // The argument of the call is counted.
+                            } else {
+                                // Read as an integer.
+                                ev.costs += 1;
+                                ev.walks.extend(node_of.get(&access));
                             }
                         }
                     }
@@ -329,51 +401,80 @@ impl Pass<'_> {
         ev
     }
 
-    /// The layout of a group's accesses, or why there is none.
-    fn layout(accesses: &[Access]) -> Result<Vec<StructField>, &'static str> {
-        let mut layout: BTreeMap<i64, u16> = BTreeMap::new();
+    /// The layout of a group's accesses, or why there is none. `mixed`
+    /// takes accesses that overlap (a copy of two numbers at once, one byte
+    /// of a word): the fields are those most accesses are, then the most
+    /// fields, then the most bytes, and the rest print through a cast of the
+    /// address.
+    fn layout(accesses: &[Access], mixed: bool) -> Result<Vec<StructField>, &'static str> {
+        let mut layout: BTreeMap<(i64, u16), usize> = BTreeMap::new();
         for access in accesses {
             let bytes = i64::from(access.bits / 8);
             if access.offset < 0 || access.offset + bytes > MAX_OFFSET || access.offset % bytes != 0
             {
+                if mixed {
+                    continue;
+                }
                 return Err("an offset out of range or not a multiple of its width");
             }
-            if layout
-                .insert(access.offset, access.bits)
-                .is_some_and(|bits| bits != access.bits)
-            {
-                return Err("two widths at one offset");
+            *layout.entry((access.offset, access.bits)).or_default() += 1;
+        }
+        // By their ends: the best choice among the first n is the best one
+        // without the last, or the last over the best that ends below it.
+        let mut spans: Vec<(i64, i64, u16, usize)> = layout
+            .iter()
+            .map(|(&(offset, bits), &count)| (offset + i64::from(bits / 8), offset, bits, count))
+            .collect();
+        spans.sort_unstable();
+        let mut best = vec![(0usize, 0usize, 0u32)];
+        let mut below = Vec::new();
+        for (index, &(_, start, bits, count)) in spans.iter().enumerate() {
+            let fits = spans[..index].partition_point(|&(end, ..)| end <= start);
+            let (accesses, fields, bytes) = best[fits];
+            let with = (accesses + count, fields + 1, bytes + u32::from(bits));
+            below.push((fits, with > best[index]));
+            best.push(with.max(best[index]));
+        }
+        let mut fields = Vec::new();
+        let mut at = spans.len();
+        while at > 0 {
+            let (fits, taken) = below[at - 1];
+            if taken {
+                let (_, start, bits, _) = spans[at - 1];
+                fields.push(StructField {
+                    offset: start as u64,
+                    bits,
+                    pointee: None,
+                });
+                at = fits;
+            } else {
+                at -= 1;
             }
         }
-        if layout.len() < 2 {
+        fields.reverse();
+        if !mixed && fields.len() < layout.len() {
+            return Err("fields overlap");
+        }
+        if fields.len() < 2 {
             return Err("fewer than two offsets");
         }
-        if layout.len() > MAX_FIELDS {
+        if fields.len() > MAX_FIELDS {
             return Err("too many fields");
-        }
-        let mut end = 0i64;
-        let mut fields = Vec::new();
-        for (&offset, &bits) in &layout {
-            if offset < end {
-                return Err("fields overlap");
-            }
-            end = offset + i64::from(bits / 8);
-            fields.push(StructField {
-                offset: offset as u64,
-                bits,
-                pointee: None,
-            });
         }
         Ok(fields)
     }
 
     /// The groups of `nodes` printed as pointers to structures; their
     /// structures, field addresses and declarations go to `inferred`. The
-    /// owners typed are returned so the pointer rule skips them.
+    /// owners typed are returned so the pointer rule skips them. `late` is
+    /// the second search, among what the pointer rule leaves: there the
+    /// pointer may be a step of another one, or be stepped by a variable, as
+    /// long as no step leads back into its group (a walk over an array).
     pub(super) fn structs(
         &self,
         nodes: &[(Owner, Vec<ValueId>)],
         entry: u64,
+        late: bool,
         inferred: &mut Inferred,
     ) -> Vec<(Owner, usize)> {
         let function = self.function;
@@ -388,7 +489,7 @@ impl Pass<'_> {
             .iter()
             .enumerate()
             .map(|(index, (owner, values))| {
-                self.struct_evidence(*owner, values, index, &node_of, &mut links)
+                self.struct_evidence(*owner, values, index, &node_of, &mut links, late)
             })
             .collect();
         let mut parent: Vec<usize> = (0..nodes.len()).collect();
@@ -408,6 +509,12 @@ impl Pass<'_> {
             }
             let group = groups.entry(root).or_default();
             group.accesses.extend(ev.accesses);
+            group.wide.extend(ev.wide);
+            group.passed.extend(ev.passed);
+            let walk = ev.walks.iter().any(|&node| find(&mut parent, node) == root);
+            if walk {
+                group.refuse("steps to its next element");
+            }
             group.loads.extend(ev.loads);
             group.stores.extend(ev.stores);
             group.costs += ev.costs;
@@ -428,19 +535,37 @@ impl Pass<'_> {
         // The groups whose accesses lay out as a structure.
         let mut candidates: Vec<Candidate> = Vec::new();
         for root in roots {
-            let Some(group) = groups.remove(&root) else {
+            let Some(mut group) = groups.remove(&root) else {
                 continue;
             };
             let laid = match group.refused {
                 Some(reason) => Err(reason),
-                None => Self::layout(&group.accesses),
+                None => Self::layout(&group.accesses, self.casts),
             };
             match laid {
-                Ok(fields) => candidates.push(Candidate {
-                    root,
-                    fields,
-                    evidence: group,
-                }),
+                Ok(fields) => {
+                    let steps = group.passed.iter().filter(|step| {
+                        !fields
+                            .iter()
+                            .any(|field| field.offset as i64 == step.offset)
+                    });
+                    group.costs += steps.count();
+                    candidates.push(Candidate {
+                        root,
+                        direct: group
+                            .accesses
+                            .iter()
+                            .filter(|access| {
+                                fields.iter().any(|field| {
+                                    field.offset as i64 == access.offset
+                                        && field.bits == access.bits
+                                })
+                            })
+                            .count(),
+                        fields,
+                        evidence: group,
+                    });
+                }
                 Err(reason) => {
                     if group.accesses.len() >= 2 {
                         debug(entry, &names(&parent, root), reason);
@@ -536,7 +661,7 @@ impl Pass<'_> {
                             _ => false,
                         })
                         .count();
-                if ev.accesses.len() + saved <= ev.costs {
+                if candidate.direct + saved <= ev.costs {
                     next[index] = false;
                     debug(
                         entry,
@@ -578,10 +703,19 @@ impl Pass<'_> {
             inferred.structs.push(StructDef {
                 name: format!("s_{entry:x}_{}", structure + 1),
                 fields,
-                accesses: candidate.evidence.accesses.len(),
+                accesses: candidate.direct,
                 size: None,
             });
-            for access in &candidate.evidence.accesses {
+            let evidence = &candidate.evidence;
+            for access in evidence
+                .accesses
+                .iter()
+                .chain(&evidence.wide)
+                .chain(&evidence.passed)
+            {
+                if !(0..MAX_OFFSET).contains(&access.offset) {
+                    continue;
+                }
                 inferred.fields.insert(
                     access.address,
                     (access.base, structure, access.offset as u64),
@@ -616,6 +750,18 @@ impl Inferred {
             .iter()
             .find(|field| field.offset == offset && field.bits == bits)?;
         Some((base, index, *field))
+    }
+
+    /// The bytes of a structure at `address`: the pointer they are relative
+    /// to, the structure, their offset and the field that starts there.
+    pub fn struct_bytes(
+        &self,
+        address: ValueId,
+    ) -> Option<(ValueId, usize, u64, Option<StructField>)> {
+        let &(base, index, offset) = self.fields.get(&address)?;
+        let structure = self.structs.get(index)?;
+        let field = structure.fields.iter().find(|field| field.offset == offset);
+        Some((base, index, offset, field.copied()))
     }
 
     /// The structure of a declaration, if it is one.

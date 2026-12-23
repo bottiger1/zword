@@ -4835,6 +4835,95 @@ fn a_pointer_to_floats_is_declared_as_one() {
     }
 }
 
+/// `tests/fixtures/float_moves` (see its README): a pointer whose fields are
+/// also copied several at a time, read by the byte or passed by address is one
+/// to a structure. The fields are what most accesses are; the others print
+/// through a cast of the address they read.
+#[test]
+fn a_structure_keeps_its_fields_beside_wider_and_narrower_accesses() {
+    for (file, p, q, cases) in [
+        (
+            "moves.dll",
+            "rcx",
+            "rdx",
+            ["0x1800010d0", "0x180001110", "0x180001030", "0x180001050"],
+        ),
+        (
+            "moves.so",
+            "rdi",
+            "rsi",
+            ["0x1000", "0x1040", "0x1080", "0x10d0"],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/float_moves")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-float-moves-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        let check = |address: &str, lines: &[String]| {
+            let text = complete_row(&rows, file, address);
+            for line in lines {
+                assert!(text.contains(line), "{file} {address}: {line:?} in {text}");
+            }
+            assert!(!text.contains("*(float*)"), "{file} {address}: {text}");
+        };
+        let [place, two, low, measure] = cases;
+        // d->at = s->to (16 bytes at 0x20); s->to.x and s->to.y are numbers.
+        check(
+            place,
+            &[
+                format!("= *(uint128_t*)&{q}->field_20;"),
+                "    float field_20;\n    float field_24;\n".to_owned(),
+                format!("{p}->field_30 = "),
+                format!("{q}->field_24;"),
+                format!("{q}->field_18 - {q}->field_30;"),
+                format!("{p}->field_34 = v1;"),
+            ],
+        );
+        // 8 bytes at 0x10 are at.x and at.y of the source, read as numbers;
+        // the destination's are only written.
+        check(
+            two,
+            &[
+                format!("{p}->field_10 = *(uint64_t*)&{q}->field_10;"),
+                "    float field_10;\n    float field_14;\n".to_owned(),
+                format!("{p}->field_0 = {q}->field_0;"),
+                format!("{p}->field_20 = "),
+            ],
+        );
+        // The byte 0x35 is in the integer at 0x34.
+        check(
+            low,
+            &[
+                "    uint32_t field_34;\n".to_owned(),
+                format!("{p}->field_0 = {p}->field_34 + 1;"),
+                format!("*(uint8_t*)((uint64_t){p} + 0x35)"),
+            ],
+        );
+        // No field is at 0x10 and 0x20: only their addresses are taken.
+        check(
+            measure,
+            &[
+                format!("length2((uint64_t){p} + 0x10)"),
+                format!("length2((uint64_t){p} + 0x20)"),
+                format!("{p}->field_0 + 1;"),
+                format!("{p}->field_30 = "),
+            ],
+        );
+        // A pointer that steps to the next structure is no pointer to one.
+        let walk = if file == "moves.dll" {
+            "0x180001150"
+        } else {
+            "0x1120"
+        };
+        let text = complete_row(&rows, file, walk);
+        assert!(!text.contains("struct"), "{file} {walk}: {text}");
+    }
+}
+
 /// `tests/fixtures/float_lanes` (see its README): lanes of an XMM register
 /// that are read, written or computed alone print as scalar floats; a loop
 /// over an array of vectors, fields of integers and a register that is

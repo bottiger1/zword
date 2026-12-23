@@ -574,7 +574,11 @@ impl Printer<'_> {
         }
         // The exact-casts layer: the address of a named frame slot and a
         // step of a typed pointer print as themselves.
-        if self.exact_casts && (self.decls.taken_slot(id).is_some() || self.step(id).is_some()) {
+        if self.exact_casts
+            && (self.decls.taken_slot(id).is_some()
+                || self.step(id).is_some()
+                || self.decls.struct_bytes(id).is_some())
+        {
             return plain;
         }
         match value.op {
@@ -984,6 +988,67 @@ impl Printer<'_> {
                 _ => None,
             },
         }
+    }
+
+    /// Print `address` as the address of a field or element of a structure
+    /// the struct-types layer declares, or as bytes past its pointer.
+    pub(super) fn structure_bytes(&mut self, line: &mut Line, address: ValueId) -> bool {
+        if !self.inferred() || self.tree.var(address).is_some() {
+            return false;
+        }
+        let Some((base, index, offset, field)) = self.decls.struct_bytes(address) else {
+            return false;
+        };
+        if base == address || offset == 0 || self.struct_pointer(base) != Some(index as u16) {
+            return false;
+        }
+        let element = self
+            .declared_lane(super::lanes::LanePlace::Elements(index))
+            .map(|bits| u64::from(bits / 8))
+            .filter(|&bytes| offset % bytes == 0);
+        if element.is_none() && field.is_none() {
+            return false;
+        }
+        let computed = self.function.value(address);
+        self.cite(line, address);
+        self.token(
+            line,
+            "&",
+            TokenKind::Operator,
+            computed.origin,
+            computed.basis,
+        );
+        self.pointer_ok = Some(base);
+        self.operand(line, base, PRIMARY);
+        self.pointer_ok = None;
+        if let Some(bytes) = element {
+            line.text.push('[');
+            let text = literal(u128::from(offset / bytes));
+            self.token(
+                line,
+                &text,
+                TokenKind::Literal,
+                computed.origin,
+                computed.basis,
+            );
+            line.text.push(']');
+        } else if let Some(field) = field {
+            self.token(
+                line,
+                "->",
+                TokenKind::Operator,
+                computed.origin,
+                computed.basis,
+            );
+            self.token(
+                line,
+                &field.name(),
+                TokenKind::Field,
+                computed.origin,
+                Basis::Assumed,
+            );
+        }
+        true
     }
 
     /// The structure a field access of `bits` at `address` points to, when
