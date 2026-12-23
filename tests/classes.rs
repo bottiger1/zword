@@ -1206,11 +1206,7 @@ fn the_type_of_a_symbol_fixes_the_unit_of_the_body() {
             "(Item const* rdi)",
             "*(uint8_t*)((uint64_t)rdi + 0x34)",
         ),
-        (
-            "_Z5tableP3Reg",
-            "*rdi /* Reg* */)",
-            "rdi->field_18",
-        ),
+        ("_Z5tableP3Reg", "*rdi /* Reg* */)", "rdi->field_18"),
         (
             "_Z6shortsPK5Smalli",
             "(Small const* rdi, int rsi)",
