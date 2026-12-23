@@ -322,8 +322,10 @@ fn a_store_that_is_not_found_is_not_denied() {
     assert_eq!(table["row_count"], 8, "{table}");
     assert_eq!(table["layout"], "likely", "{table}");
     // Relocated by a function of the image, which runs before that.
-    let table = shown(&store, "hidden_resolver.so", "use_fixed");
-    assert_eq!(table["values"], IN_FILE, "{table}");
+    for file in ["hidden_resolver.so", "hidden_exported.so"] {
+        let table = shown(&store, file, "use_fixed");
+        assert_eq!(table["values"], IN_FILE, "{file}: {table}");
+    }
 }
 
 /// Start-up code only reads the one, and the program may write the other

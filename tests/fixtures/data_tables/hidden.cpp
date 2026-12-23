@@ -1,7 +1,8 @@
 // Tables and start-up code no search of the image's own references finds.
 // Built by build.sh: hidden_0.so and hidden_1.so store different numbers at
 // start-up and hold the same rows; hidden_resolver.so has a function that
-// runs before the loader makes the constant data read-only.
+// runs before the loader makes the constant data read-only, and so has
+// hidden_exported.so, by the symbol of a function it exports.
 #define API extern "C" __attribute__((visibility("default"), noinline))
 struct Row {
     const char *name;
@@ -34,7 +35,11 @@ API int use_grouped(int at) { return grouped[at].limit; }
 extern "C" {
 static int plain() { return 1; }
 static int (*choose())() { return plain; }
+#ifdef EXPORTED
+int chosen() __attribute__((ifunc("choose"), visibility("default")));
+#else
 int chosen() __attribute__((ifunc("choose"), visibility("hidden")));
+#endif
 }
 API int use_chosen() { return chosen(); }
 #endif

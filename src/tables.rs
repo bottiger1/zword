@@ -219,7 +219,14 @@ impl Data {
             Default::default()
         };
         let (copied, resolvers) = if image.info.format == "elf" {
-            crate::classes::elf_loader_actions(image).unwrap_or((Vec::new(), true))
+            let (copied, resolvers) =
+                crate::classes::elf_loader_actions(image).unwrap_or((Vec::new(), true));
+            // An exported indirect function is bound by its symbol, by a
+            // relocation that does not say that the loader calls a resolver.
+            (
+                copied,
+                resolvers || !image.elf_indirect_functions(1).is_empty(),
+            )
         } else {
             Default::default()
         };
