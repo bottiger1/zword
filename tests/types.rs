@@ -2139,6 +2139,48 @@ fn a_reference_is_the_object() {
     assert!(gcc("same").contains("return &b == &a;"));
 }
 
+/// `typed_kinds`: `float &r` declares a number, so the bits the code reads or
+/// writes there go through an integer pointer or `__float_bits`, and the
+/// reverse for `uint32_t &r`. A plain `r` would convert the value.
+#[test]
+fn a_reference_of_another_kind_is_cast() {
+    let scratch = fixtures::Scratch::new("types-kinds");
+    let [msvc, gcc] = both_images(&scratch.0, "kinds");
+    for text in [&msvc, &gcc] {
+        for (name, header, holds) in [
+            ("bits", "float &r", "*(uint32_t*)&r;"),
+            ("bits_seventh", "float &r", "*(uint32_t*)&r"),
+            ("bits_below", "float &r", "return *(uint32_t*)&r <"),
+            ("put_bits", "float &r", "    *(uint32_t*)&r = n;"),
+            ("put_bits_third", "float &r", "    *(uint32_t*)&r = n / 3;"),
+            (
+                "add_bits",
+                "float &r",
+                "*(uint32_t*)&r = *(uint32_t*)&r + n;",
+            ),
+            ("move_bits", "float &r", "    *(uint32_t*)&r = v1;"),
+            ("number", " &r", "__float_from_bits(r);"),
+            ("number_twice", " &r", "float v1 = *(float*)&r;"),
+            ("number_below", " &r", "> *(float*)&r"),
+            ("put_number", " &r", "    r = __float_bits(v);"),
+            ("put_number_half", " &r", "    *(float*)&r = v"),
+            ("add_number", " &r", "v + *(float*)&r;"),
+            ("wide_bits", "double &r", "*(uint64_t*)&r / 7"),
+            ("put_wide_number", " &r", "    *(double*)&r = v"),
+            // The declared kind: the object itself.
+            ("same_number", "float &r", "float v1 = r;"),
+            ("put_same", "float &r", "    r = v"),
+        ] {
+            let text = text(name);
+            assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
+            let first = text.lines().find(|line| line.ends_with(") {")).unwrap();
+            assert!(first.contains(header), "{name}:\n{text}");
+        }
+    }
+    assert!(msvc("same_bits").contains("uint32_t v1 = r;"));
+    assert!(gcc("same_bits").contains("r / 7"));
+}
+
 /// `typed_refs`: C takes a sum that starts at a pointer as one that stays in
 /// its object, which is never null; one the code tests or compares as a
 /// number is computed as one.

@@ -10922,16 +10922,16 @@ mod tests {
         // instruction reads, never converted.
         assert_eq!(
             shown(&[
-                "uint64_t sub_1000(float *rdi, uint64_t rsi) {",
+                "uint64_t sub_1000(float *rdi) {",
                 "    v1 = rdi[1] * rdi[-3];",
                 "    rdi[1] = 2.0f;",
-                "    float *v2 = rdi + rsi;",
+                "    float *v2 = rdi + v4;",
                 "}",
             ]),
             [
-                "    v1 = ((float *)c)[1] * ((float *)c)[-3];",
-                "    ((float *)c)[1] = 2.0f;",
-                "    float *v2 = (float *)c + rsi;",
+                "    v1 = *(float*)&c->state * ((float *)c)[-3];",
+                "    *(float*)&c->state = 2.0f;",
+                "    float *v2 = (float *)c + v4;",
                 "}",
             ]
         );
@@ -11888,7 +11888,7 @@ mod tests {
                 "void put(int *p, unsigned long long k) {",
                 "    ((float *)p)[k] = 1.5f;",
                 "    ((float *)p)[k + 1] = ((float *)p)[k] * 2.0f;",
-                "    g_180001000 = &p[k];",
+                "    g_180001000 = &((float *)p)[k];",
                 "}",
             ],
             "{shown:#?}"
@@ -11908,10 +11908,10 @@ mod tests {
             shown,
             [
                 "void put(int *p, unsigned long long k) {",
-                "    p[k] = (uint32_t)p[k + 1] / 7;",
-                "    p[k] = (uint32_t)p[k + 1] + 7;",
+                "    p[k] = ((uint32_t *)p)[k + 1] / 7;",
+                "    p[k] = ((uint32_t *)p)[k + 1] + 7;",
                 "    ((uint32_t *)p)[k + 2] >>= 3;",
-                "    if ((uint32_t)p[k] < 9) return;",
+                "    if (((uint32_t *)p)[k] < 9) return;",
                 "}",
             ],
             "{shown:#?}"
@@ -11951,7 +11951,10 @@ mod tests {
         );
         assert_eq!(
             shown[1..3],
-            ["    p[k] = 1;", "    ((uint8_t *)p)[k + 1] = k;",],
+            [
+                "    ((uint8_t *)p)[k] = 1;",
+                "    ((uint8_t *)p)[k + 1] = k;"
+            ],
             "{shown:#?}"
         );
         // A star after a conversion reads through the pointer too.
