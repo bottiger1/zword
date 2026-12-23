@@ -45,7 +45,7 @@ pub(crate) struct ListTypesRequest {
     pub binary: BinaryRef,
     /// One definition, signature or global by name.
     pub name: Option<String>,
-    /// struct, union, enum, typedef, signature, variable, global or
+    /// struct, union, enum, typedef, signature, variable, global, public_function or
     /// debug_file.
     pub kind: Option<String>,
     /// Text the name must contain, any case.
