@@ -941,7 +941,82 @@ pub fn recover_with_refusals(
             }
         }
     }
+    for (&dispatch, switch) in &mut switches {
+        unbias(function, dispatch, switch);
+    }
     (switches, refusals)
+}
+
+/// Name the value a switch tests before the compiler moved its lowest case
+/// to row 0: `switch (x) { case 5: .. case 9: }` compiles to `sub x, 5; cmp
+/// x, 4`, and `x - 5` is row `r` exactly where `x` is `r + 5`, modulo the
+/// width. Only where nothing but the guard and the table lookup reads the
+/// difference; one the function computes with is a value of its own.
+fn unbias(function: &Function, dispatch: BlockId, switch: &mut Switch) {
+    let value = function.value(switch.sel);
+    let constant = |id: ValueId| super::address_constants::number(function, id);
+    let (origin, bias) = match value.op {
+        Op::Bin(BinaryOp::Subtract, x, by) => match constant(by) {
+            Some(by) => (x, by),
+            None => return,
+        },
+        Op::Bin(BinaryOp::Add, x, by) => match constant(by) {
+            Some(by) => (x, by.wrapping_neg()),
+            None => return,
+        },
+        _ => return,
+    };
+    if function.value(origin).bits != value.bits
+        || constant(origin).is_some()
+        || !read_for_dispatch_only(function, dispatch, switch)
+    {
+        return;
+    }
+    let mut cases = Vec::with_capacity(switch.cases.len());
+    for &(row, target) in &switch.cases {
+        let label = u128::from(row).wrapping_add(bias) & mask(value.bits);
+        let Ok(label) = u64::try_from(label) else {
+            return;
+        };
+        cases.push((label, target));
+    }
+    cases.sort_unstable();
+    switch.sel = origin;
+    switch.cases = cases;
+}
+
+/// Whether every read of the selector is part of the guard's test or of the
+/// target the dispatch computes.
+fn read_for_dispatch_only(function: &Function, dispatch: BlockId, switch: &Switch) -> bool {
+    let mut work = Vec::new();
+    if let Terminator::IndirectJump { target, .. } = &function.blocks[dispatch as usize].term {
+        work.push(*target);
+    }
+    if let Terminator::Branch { cond, .. } = &function.blocks[switch.guard as usize].term {
+        work.push(*cond);
+    }
+    let mut seen: Vec<ValueId> = Vec::new();
+    let mut reads = 0u32;
+    while let Some(id) = work.pop() {
+        if id == switch.sel || seen.contains(&id) {
+            continue;
+        }
+        if seen.len() > MAX_EXPRESSION_NODES {
+            return false;
+        }
+        seen.push(id);
+        let op = &function.value(id).op;
+        if matches!(op, Op::Phi { .. } | Op::Call(_) | Op::Store { .. }) {
+            continue;
+        }
+        op.for_each_operand(|operand| {
+            reads += u32::from(operand == switch.sel);
+            if function.value(operand).class != super::hir::Class::Mem {
+                work.push(operand);
+            }
+        });
+    }
+    reads == function.value(switch.sel).uses
 }
 
 #[cfg(test)]

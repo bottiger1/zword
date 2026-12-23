@@ -5802,14 +5802,11 @@ fn guarded_dispatches_in_compiler_shapes_print_as_switches() {
             text.contains("0x1c") && !text.contains("0x1d"),
             "{file}: {text}"
         );
-        // Arguments 3 to 7, whose rows are 0 to 4: the labels are the
-        // arguments.
+        // Arguments 3 to 7, which the code takes to the rows 0 to 4.
         let text = complete_row(&rows, file, o0);
         assert!(
-            text.contains("case 3:")
-                && text.contains("case 7:")
-                && !text.contains("case 2:")
-                && !text.contains("case 8:"),
+            (3..=7).all(|value| text.contains(&format!("case {value}:")))
+                && text.matches("case ").count() == 5,
             "{file} {o0}: {text}"
         );
         let text = complete_row(&rows, file, below);
