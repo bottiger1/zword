@@ -123,6 +123,8 @@ struct LaneUse {
     lanes: u32,
     /// Read otherwise, or as lanes of two widths.
     other: u32,
+    /// How many moved its bits unchanged.
+    moves: u32,
     /// How many low bits are moved unchanged to memory.
     moved: Vec<u16>,
     into: Vec<VarIx>,
@@ -163,6 +165,9 @@ impl LaneLog {
                 list.push(item);
             }
         }
+        if matches!(read, Some(LaneRead::Moved(_) | LaneRead::Into(_))) {
+            uses.moves += 1;
+        }
         match read {
             Some(LaneRead::Lane(bits)) if uses.lane.is_none_or(|own| own == bits) => {
                 uses.lane = Some(bits);
@@ -181,6 +186,9 @@ impl LaneLog {
 pub(super) struct LaneVars {
     pub(super) vars: Vec<Option<u16>>,
     pub(super) places: std::collections::BTreeMap<LanePlace, u16>,
+    /// Of the places, the elements some of which are read or written as
+    /// integers: the declaration proves nothing about bits that only move.
+    mixed: std::collections::BTreeSet<LanePlace>,
     /// Variables given up: a reader takes more of them than the lane.
     refused: Vec<bool>,
 }
@@ -319,7 +327,7 @@ impl Printer<'_> {
             Op::Load { addr, .. } => {
                 self.lanes.moves.push((id, read));
                 let place = self.lane_place(id, bits, addr);
-                (true, place.and_then(|place| self.declared_lane(place)))
+                (true, place.and_then(|place| self.moved_lane(place)))
             }
             Op::Extract { lo: 0, v } if self.bits(v) == 128 && self.tree.var(v).is_some() => {
                 self.lane_read_as(v, read);
@@ -449,6 +457,14 @@ impl Printer<'_> {
         self.vectors.lanes.as_ref()?.places.get(&place).copied()
     }
 
+    /// The lane bits moved unchanged from or to `place` are, by its
+    /// declaration.
+    pub(super) fn moved_lane(&self, place: LanePlace) -> Option<u16> {
+        let lanes = self.vectors.lanes.as_ref()?;
+        self.declared_lane(place)
+            .filter(|_| !lanes.mixed.contains(&place))
+    }
+
     /// The type of a pointer to elements of `bits` in `group`:
     /// `uint32_t *`, or `float *` where its accesses are lanes.
     pub(super) fn element_pointer(&self, bits: u16, group: u16) -> String {
@@ -558,7 +574,7 @@ impl Printer<'_> {
         let to = self.lane_place(id, bits, address);
         let node = to.and_then(|place| self.lane_place_node(place));
         let read = node.map_or(LaneRead::Moved(bits), LaneRead::Into);
-        let mut lane = to.and_then(|place| self.declared_lane(place));
+        let mut lane = to.and_then(|place| self.moved_lane(place));
         // The register whose low lane is stored.
         let source = match self.function.value(v).op {
             Op::Extract { lo: 0, v: register }
@@ -593,7 +609,7 @@ impl Printer<'_> {
                 Op::Load { addr, .. } if source == v => {
                     self.lanes.moves.push((source, read));
                     if let Some(from) = self.lane_place(source, bits, addr) {
-                        lane = lane.or(self.declared_lane(from));
+                        lane = lane.or(self.moved_lane(from));
                     }
                     true
                 }
@@ -604,7 +620,7 @@ impl Printer<'_> {
                     Op::Load { addr, .. } if self.tree.var(load).is_none() => {
                         self.lanes.moves.push((load, read));
                         if let Some(from) = self.lane_place(load, bits, addr) {
-                            lane = lane.or(self.declared_lane(from));
+                            lane = lane.or(self.moved_lane(from));
                         }
                         true
                     }
@@ -836,6 +852,20 @@ impl Printer<'_> {
                 lane[node].is_none() && eligible[node] && !refused[node] && uses[node].other == 0
             })
             .collect();
+        // Pointers to elements most of which are lanes by their own accesses
+        // point to lanes, and the others convert. They say nothing about
+        // what is moved from or to them.
+        let mixed: Vec<(LanePlace, u16)> = (vars..uses.len())
+            .filter_map(|node| {
+                let (place, bits) = self.lanes.places[node - vars];
+                let uses = &uses[node];
+                (matches!(place, LanePlace::Pointee(..))
+                    && uses.lane == Some(bits)
+                    && uses.other > 0
+                    && uses.lanes > uses.other + uses.moves)
+                    .then_some((place, bits))
+            })
+            .collect();
         // The lanes operations give.
         let stored = self.scalar_stores();
         let mut given: Vec<Option<u16>> = vec![None; uses.len()];
@@ -926,7 +956,7 @@ impl Printer<'_> {
                 refused[var] = true;
             }
         }
-        let mut places = self
+        let mut places: std::collections::BTreeMap<LanePlace, u16> = self
             .lanes
             .places
             .iter()
@@ -934,10 +964,12 @@ impl Printer<'_> {
             .filter_map(|(&(place, _), lane)| Some((place, (*lane)?)))
             .collect();
         self.element_structures(&mut places);
+        places.extend(mixed.iter().copied());
         lane.truncate(vars);
         let lanes = LaneVars {
             vars: lane,
             places,
+            mixed: mixed.into_iter().map(|(place, _)| place).collect(),
             refused,
         };
         let same = match &self.vectors.lanes {

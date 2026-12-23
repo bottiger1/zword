@@ -890,7 +890,7 @@ impl Printer<'_> {
                 && self.bits(v) == bits
                 && self
                     .lane_place(at as ValueId, bits, addr)
-                    .is_some_and(|place| self.declared_lane(place) == Some(bits))
+                    .is_some_and(|place| self.moved_lane(place) == Some(bits))
         })
     }
 

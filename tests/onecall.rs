@@ -4981,6 +4981,69 @@ fn a_pointer_to_floats_is_declared_as_one() {
     }
 }
 
+/// `tests/fixtures/float_mixed` (see its README): a pointer to words of which
+/// more are computed with as numbers than are read as integers or only copied
+/// points to floats, and the others are read through a cast. The copied word
+/// is no number: nothing in the code says so. A tie stays integers.
+#[test]
+fn a_pointer_to_mostly_floats_is_declared_as_one() {
+    // The registers of `p`, `i` and `out`, and the addresses of the functions.
+    for (file, [p, i, out], [most, tie, least, copied]) in [
+        (
+            "cells.dll",
+            ["rcx", "rdx", "r9"],
+            ["0x180001060", "0x180001080", "0x180001030", "0x180001000"],
+        ),
+        (
+            "cells.so",
+            ["rdi", "rsi", "rcx"],
+            ["0x1000", "0x1020", "0x1040", "0x1070"],
+        ),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/float_mixed")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-float-mixed-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        for (address, lines) in [
+            (
+                most,
+                vec![
+                    format!("(float *{p}, "),
+                    format!("*{out} = *(uint32_t*)({p} + {i}) >> 3;"),
+                    format!("float *v1 = {p} + "),
+                    " + v1[1];".to_owned(),
+                ],
+            ),
+            (
+                copied,
+                vec![
+                    format!("(float *{p}, "),
+                    format!("float *v1 = {p} + {i};"),
+                    "field_0 = *(uint32_t*)v1 >> 3;".to_owned(),
+                    "    uint32_t field_10;".to_owned(),
+                    "field_10 = *(uint32_t*)(v1 + 7 ".to_owned(),
+                    format!("v2[1] * {p}[1] + "),
+                ],
+            ),
+        ] {
+            let text = complete_row(&rows, file, address);
+            for line in lines {
+                assert!(text.contains(&line), "{file} {address}: {line:?} in {text}");
+            }
+            assert!(!text.contains("*(float*)"), "{file} {address}: {text}");
+        }
+        for address in [tie, least] {
+            let text = complete_row(&rows, file, address);
+            assert!(text.contains(&format!("(uint32_t *{p}, ")), "{text}");
+            assert!(!text.contains("(float *"), "{text}");
+        }
+    }
+}
+
 /// `tests/fixtures/float_moves` (see its README): a pointer whose fields are
 /// also copied several at a time, read by the byte or passed by address is one
 /// to a structure. The fields are what most accesses are; the others print
