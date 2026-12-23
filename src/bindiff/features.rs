@@ -79,9 +79,9 @@ const MAX_PIECES: usize = 1_000_000;
 /// data names (a virtual table's functions, the middle of a table read by
 /// signed index): the offset into the object, and a pointer to the whole of
 /// it, as code may read either side of the address. A reference in code has
-/// such a place only where it takes the address point of a virtual table for
-/// a pointer of the source (see [`super::source_pointers`]); an address in
-/// any other object may be computed from its neighbour's.
+/// such a place only where a constructor or destructor stores the address
+/// point of a virtual table in its object (see [`super::source_pointers`]);
+/// any other address in an object may be computed from its neighbour's.
 pub(crate) const INSIDE: u16 = u16::MAX;
 /// The view of the start of such an object where the place there is not all
 /// it holds, or is keyed by where it lies (see [`entire_target`]).
@@ -5184,8 +5184,7 @@ fn place_rows(
         hash.u64(address.checked_sub(from)?);
         Some(hash.finish().max(1))
     };
-    // The groups of virtual tables. No source names a place in one, or
-    // counts from one: only an address point of it is ever stored.
+    // The groups of virtual tables.
     let groups = {
         let extents = image.elf_vtable_extents(MAX_RELATIVE_RELOCATIONS);
         let mut groups: Vec<(u64, u64)> = extents
@@ -5225,6 +5224,78 @@ fn place_rows(
                 (_, Some(info), None) => !image.is_executable_address(info),
                 (value, None, None) => value == 0 && top == 0 && target == group.0 + 16,
             }
+    };
+    // Where an object of the class with the group of tables `name` has the
+    // pointers to them: each table says how far from the object's start.
+    // `None` where the image has no such group, or two of that name whose
+    // classes differ (each source file may have one of its own).
+    let class_tables: HashMap<String, Option<Vec<i64>>> = {
+        let mut class_tables: HashMap<String, Option<Vec<i64>>> = HashMap::new();
+        for name in (0..index.name_count()).map(|ordinal| index.name(ordinal)) {
+            if name.kind != crate::function_index::NameKind::Data
+                || name.inferred_from.is_some()
+                || !name.name.starts_with("_ZTV")
+                || groups.is_empty()
+            {
+                continue;
+            }
+            let Ok(at) = groups.binary_search_by_key(&name.address, |group| group.0) else {
+                continue;
+            };
+            let mut places: Vec<i64> = (groups[at].0..groups[at].1)
+                .step_by(8)
+                .filter(|slot| is_address_point(*slot))
+                .filter_map(|slot| {
+                    let top = mapped_bytes(image, slot - 16, slot - 8);
+                    Some(-i64::from_le_bytes(top.try_into().ok()?))
+                })
+                .collect();
+            places.sort_unstable();
+            class_tables
+                .entry(name.name.to_owned())
+                .and_modify(|known| {
+                    if known.as_ref() != Some(&places) {
+                        *known = None;
+                    }
+                })
+                .or_insert(Some(places));
+        }
+        class_tables
+    };
+    // Of the constructor or destructor at an address: where in the object its
+    // first argument points, and the places of the object's pointers to
+    // virtual tables.
+    let constructors: HashMap<u64, (i64, Vec<i64>)> = {
+        let mut constructors: HashMap<u64, Option<(i64, Vec<i64>)>> = HashMap::new();
+        for name in (0..index.name_count()).map(|ordinal| index.name(ordinal)) {
+            if name.kind != crate::function_index::NameKind::Function
+                || name.inferred_from.is_some()
+                || class_tables.is_empty()
+            {
+                continue;
+            }
+            let (at, names) = super::source_pointers::tables_of_constructor(name.name);
+            let places = names
+                .flatten()
+                .find_map(|table| class_tables.get(&table))
+                .cloned()
+                .flatten()
+                .map(|places| (at, places));
+            // Every name of the code there is of such a function.
+            constructors
+                .entry(name.address)
+                .and_modify(|known| {
+                    if *known != places {
+                        *known = None;
+                    }
+                })
+                .or_insert(places);
+        }
+        constructors
+            .into_iter()
+            .filter_map(|(address, places)| Some((address, places?)))
+            .filter(|(_, (_, places))| !places.is_empty())
+            .collect()
     };
     // How a pointer of the source compares at `target`, whose address alone
     // says too little. An address strictly inside any other object may be one
@@ -5270,6 +5341,14 @@ fn place_rows(
                 continue;
             }
             let (function_start, function_end) = (u64_at(row, 0), u64_at(row, 8));
+            let tables = constructors.get(&function_start);
+            let is_inside = |at: usize| source_views[&rows[at].target] == Some(INSIDE);
+            if tables.is_none() {
+                wanted.retain(|at| !is_inside(*at));
+                if wanted.is_empty() {
+                    continue;
+                }
+            }
             let bytes = mapped_bytes(image, function_start, function_end);
             if bytes.len() as u64 != function_end.saturating_sub(function_start) {
                 continue;
@@ -5289,6 +5368,18 @@ fn place_rows(
                     .is_ok()
             };
             let takes = code.takes(is_wanted);
+            let mut set = Vec::new();
+            if let Some((at, places)) = tables {
+                let mut taken: Vec<usize> = takes
+                    .iter()
+                    .filter(|take| source_views[&take.0] == Some(INSIDE))
+                    .map(|take| take.1)
+                    .collect();
+                taken.sort_unstable();
+                if !taken.is_empty() {
+                    set = code.tables_set(&taken, *at, places);
+                }
+            }
             // The other references of the function to these.
             let mut others: Vec<u64> = rows
                 .iter()
@@ -5310,7 +5401,10 @@ fn place_rows(
                     let proven = same.iter().zip(takes);
                     of_the_source.extend(
                         proven
-                            .filter(|(_, take)| code.is_of_the_source(take.1))
+                            .filter(|(at, take)| match is_inside(**at) {
+                                true => set.binary_search(&take.1).is_ok(),
+                                false => code.is_of_the_source(take.1),
+                            })
                             .map(|(at, _)| *at),
                     );
                 }

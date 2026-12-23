@@ -973,7 +973,7 @@ g++ $S -Wl,-Bsymbolic -o bound_direct.so bound.cc
 g++ $S -Wl,-Bsymbolic -o bound_direct_edit.so -DEDIT bound.cc
 gzip -9nf bound_*.so
 
-# neighbours.cc, by g++ 13: 1 to 4 without symbols; 5 to 7 with them, and
+# neighbours.cc, by g++ 13: 1 to 4 without symbols; 5 to 8 with them, and
 # with the runtime of another library (import) and the image's own (own).
 N='-O2 -w -fPIC -shared -fvisibility=hidden'
 for e in '' _edit; do
@@ -981,12 +981,19 @@ for e in '' _edit; do
   for c in 1 2 3; do g++ $N -s -DCASE=$c $D -o neighbours_$c$e.so neighbours.cc; done
   for p in 1 2; do g++ $N -c -DCASE=4 -DPART=$p $D -o neighbours_part$p.o neighbours.cc; done
   g++ $N -s -o neighbours_4$e.so neighbours_part1.o neighbours_part2.o
+  for p in 1 2; do g++ $N -c -DCASE=8 -DPART=$p $D -o neighbours_part$p.o neighbours.cc; done
+  g++ $N -o neighbours_8$e.so neighbours_part1.o neighbours_part2.o
   for c in 5 6 7; do g++ $N -DCASE=$c $D -o neighbours_$c$e.so neighbours.cc; done
 done
 for c in 5 6; do
   g++ $N -DRUNTIME -DCASE=$c -o neighbours_${c}_import.so neighbours.cc
   g++ $N -DRUNTIME -DCASE=$c -DEDIT -Wl,--exclude-libs,ALL -o neighbours_${c}_own_edit.so neighbours.cc $X
 done
+g++ $N -c -DRUNTIME -DCASE=8 -DPART=1 -o neighbours_part1.o neighbours.cc
+g++ $N -c -DRUNTIME -DCASE=8 -DPART=2 -o neighbours_part2.o neighbours.cc
+g++ $N -o neighbours_8_import.so neighbours_part1.o neighbours_part2.o
+g++ $N -c -DRUNTIME -DCASE=8 -DPART=1 -DEDIT -o neighbours_part1.o neighbours.cc
+g++ $N -Wl,--exclude-libs,ALL -o neighbours_8_own_edit.so neighbours_part1.o neighbours_part2.o $X
 gzip -9nf neighbours_*.so
 # Where cl is:
 #   for c in 1 2 3; do for e in '' _edit; do

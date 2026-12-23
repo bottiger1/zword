@@ -7578,10 +7578,11 @@ fn pointer_rows(builds: &RuntimeBuilds, edit: &str, suffix: &str) -> HashMap<Str
     found
 }
 
-/// A pointer of the source to a virtual table, and to text between the same
-/// neighbours, names its object, wherever it lies. What the object holds is
-/// compared to its end, on either side of the pointer. One into a table does
-/// not: see `an_address_that_may_be_of_another_object_proves_nothing`.
+/// A pointer of the source to text between the same neighbours names its
+/// object, wherever it lies. What the object holds is compared to its end, on
+/// either side of the pointer. One into a table, also a virtual one in an
+/// object made in place, does not: see
+/// `an_address_that_may_be_of_another_object_proves_nothing`.
 #[test]
 fn a_pointer_the_source_stores_compares_the_object_it_leads_into() {
     let builds = RuntimeBuilds::new("bindiff-data-pointers");
@@ -7591,13 +7592,13 @@ fn a_pointer_the_source_stores_compares_the_object_it_leads_into() {
         // table names the same functions.
         ("moved", &[][..]),
         ("body", &["_ZN6Square4areaEv"]),
-        ("grown_class", &["make_square"]),
+        ("grown_class", &[]),
         ("entry", &[]),
         ("grown_table", &[]),
         ("text", &["set_text"]),
     ] {
         let rows = pointer_rows(&builds, edit, ".so");
-        for function in ["make_square", "set_text", "_ZN6Square4areaEv"] {
+        for function in ["set_text", "_ZN6Square4areaEv"] {
             let row = &rows[function];
             let class = match differ.contains(&function) {
                 true => "changed",
@@ -7617,9 +7618,16 @@ fn a_pointer_the_source_stores_compares_the_object_it_leads_into() {
         }
         // The third row of a table: the address may as well be counted from
         // the start of the object behind it.
-        let row = &rows["set_step"];
-        assert_eq!(row["class"], "same_code", "{edit}: {row}");
-        assert_eq!(row["unproven"], json!(["data"]), "{edit}: {row}");
+        for function in ["set_step", "make_square"] {
+            let row = &rows[function];
+            // A table with one function more is another in any case.
+            if (edit, function) == ("grown_class", "make_square") {
+                assert_eq!(row["class"], "changed", "{row}");
+                continue;
+            }
+            assert_eq!(row["class"], "same_code", "{edit}: {row}");
+            assert_eq!(row["unproven"], json!(["data"]), "{edit}: {row}");
+        }
     }
     // The slot of an override that is gone holds another function, which has
     // a row.
@@ -7634,6 +7642,84 @@ fn a_pointer_the_source_stores_compares_the_object_it_leads_into() {
     for function in ["set_pair", "set_text"] {
         assert_eq!(rows[function]["class"], "same_code", "{rows:?}");
         assert_eq!(rows[function]["unproven"], serde_json::json!(["text_end"]));
+    }
+}
+
+/// The rows of a view of two builds of neighbours.cc, by the old name.
+fn neighbour_rows(
+    builds: &RuntimeBuilds,
+    old: &str,
+    new: &str,
+    view: &[&str],
+) -> HashMap<String, Value> {
+    let image = |name: &str| {
+        let path = builds.scratch.0.join(name);
+        if !path.exists() {
+            let packed = std::fs::File::open(fixture(&format!("neighbours_{name}.gz")));
+            let mut bytes = flate2::read::GzDecoder::new(packed.unwrap());
+            std::io::copy(&mut bytes, &mut std::fs::File::create(&path).unwrap()).unwrap();
+        }
+        path.to_string_lossy().into_owned()
+    };
+    let (old, new) = (image(old), image(new));
+    let mut args = vec!["diff", &old, &new, "--limit", "256", "--view"];
+    args.extend_from_slice(view);
+    let answer = zword(&builds.scratch.0.join("store"), &args);
+    let rows = answer["rows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{answer}"));
+    rows.iter()
+        .filter_map(|row| Some((row["old"]["name"].as_str()?.to_owned(), row.clone())))
+        .collect()
+}
+
+/// `names - 8` is the address of a class's virtual table where that lies
+/// before `names`: a number the source may store, which leads to another
+/// object. Only a constructor or destructor that stores it where its own
+/// object has the pointer to a table says that it is one.
+#[test]
+fn the_address_of_a_virtual_table_is_proven_by_where_a_constructor_stores_it() {
+    let builds = RuntimeBuilds::of("bindiff-data-neighbours-tables", "neighbours_");
+    let any = [
+        "set",
+        // The constructors of a class without virtual functions, and of one
+        // that keeps the number behind its own pointer.
+        "_ZN5PlainC1Ev",
+        "_ZN6KeeperC1Ev",
+        // The first bytes of an object it does not know the class of.
+        "copy_table",
+    ];
+    let proven = [
+        "_ZN4LeftD1Ev",
+        "_ZN5RightD0Ev",
+        // Two tables, the second counted from the first.
+        "_ZN4BothC1Ev",
+        "_ZN4BothD1Ev",
+        "_ZThn16_N4BothD1Ev",
+        "_ZThn16_N4BothD0Ev",
+    ];
+    let rows = |old, new, view: &[&str]| neighbour_rows(&builds, old, new, view);
+    let identical = rows("8.so", "8_edit.so", &["identical"]);
+    let same = rows("8.so", "8_edit.so", &["same_code"]);
+    for name in any {
+        assert_eq!(same[name]["unproven"], json!(["data"]), "{name}");
+    }
+    for name in proven {
+        assert!(identical.contains_key(name), "{name}: {:?}", same.get(name));
+    }
+    // The same where the names of the runtime are bound in another way.
+    let changed = rows("8_import.so", "8_own_edit.so", &["changed"]);
+    let same = rows("8_import.so", "8_own_edit.so", &["same_code"]);
+    let left = ["changed", "--except-runtime-binding"];
+    let left = rows("8_import.so", "8_own_edit.so", &left);
+    for name in any {
+        let row = left.get(name).or(same.get(name)).expect(name);
+        assert_eq!(row["unproven"], json!(["data"]), "{row}");
+    }
+    for name in proven {
+        let kinds = &changed[name]["changes"];
+        assert_eq!(*kinds, json!(["runtime_binding"]), "{name}");
+        assert!(!left.contains_key(name), "{name}");
     }
 }
 
@@ -7652,31 +7738,15 @@ fn an_address_that_may_be_of_another_object_proves_nothing() {
         ("5.so", "5_edit.so"),
         ("6.so", "6_edit.so"),
         ("7.so", "7_edit.so"),
+        ("8.so", "8_edit.so"),
         ("5_import.so", "5_own_edit.so"),
         ("6_import.so", "6_own_edit.so"),
+        ("8_import.so", "8_own_edit.so"),
         ("1.dll", "1_edit.dll"),
         ("2.dll", "2_edit.dll"),
         ("3.dll", "3_edit.dll"),
     ] {
-        let image = |name: &str| {
-            let path = builds.scratch.0.join(name);
-            if !path.exists() {
-                let packed = std::fs::File::open(fixture(&format!("neighbours_{name}.gz")));
-                let mut bytes = flate2::read::GzDecoder::new(packed.unwrap());
-                std::io::copy(&mut bytes, &mut std::fs::File::create(&path).unwrap()).unwrap();
-            }
-            path.to_string_lossy().into_owned()
-        };
-        let row = |view: &[&str]| {
-            let (old, new) = (image(old), image(new));
-            let mut args = vec!["diff", &old, &new, "--limit", "256", "--view"];
-            args.extend_from_slice(view);
-            let answer = zword(&builds.scratch.0.join("store"), &args);
-            let rows = answer["rows"]
-                .as_array()
-                .unwrap_or_else(|| panic!("{answer}"));
-            rows.iter().find(|row| row["old"]["name"] == "set").cloned()
-        };
+        let row = |view: &[&str]| neighbour_rows(&builds, old, new, view).remove("set");
         assert_eq!(row(&["identical"]), None, "{old} {new}");
         if old.contains("import") {
             let listed = row(&["changed", "--except-runtime-binding"]);

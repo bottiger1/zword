@@ -19,9 +19,15 @@
 //!
 //! Neither rule sees what the source itself computes. A program may keep the
 //! address of a table less the first index it holds, which may lie in another
-//! object. So the caller asks this only of addresses no such number is likely
-//! to be: a virtual table's address point and the start of a text (see
+//! object. So the caller asks this only of the start of a text (see
 //! `features::place_rows`), and a row that rests on it says what it assumes.
+//!
+//! The address point of a virtual table may be such a number too, `names - 8`
+//! where a table with one function lies before `names`. It is the table's only
+//! where the place says so: a constructor or destructor that stores it where
+//! its own object has the pointer to a virtual table (see
+//! [`Code::tables_set`]). What else becomes of the value is the compiler's
+//! doing then, and stays in the table.
 //!
 //! Anything not followed (a jump to code outside the extent that is no
 //! function, an indirect jump, bytes that are no instruction, a limit) proves
@@ -41,6 +47,8 @@ use iced_x86::{
 const MAX_STEPS: usize = 256;
 /// Most instructions looked at behind a call for one that reads a register.
 const MAX_READ_STEPS: usize = 4096;
+/// Most instructions looked at for what the registers hold.
+const MAX_KNOWN_STEPS: usize = 1 << 16;
 /// Most instructions of a function looked at.
 const MAX_INSTRUCTIONS: usize = 1 << 15;
 
@@ -567,6 +575,342 @@ impl<'a> Code<'a> {
     }
 }
 
+/// What a register is known to hold on every path that leads somewhere.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Known {
+    #[default]
+    Nothing,
+    /// The object of the constructor or destructor, and so many bytes more.
+    This(i64),
+    /// What the instruction at this number takes the address of.
+    Taken(usize),
+}
+
+/// What the registers are known to hold: general ones, and the two halves of
+/// those of vectors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Registers {
+    general: [Known; 16],
+    lanes: [[Known; 2]; 16],
+}
+
+impl Registers {
+    const NOTHING: Self = Self {
+        general: [Known::Nothing; 16],
+        lanes: [[Known::Nothing; 2]; 16],
+    };
+
+    fn general(&self, register: Register) -> Known {
+        match number(register) {
+            Some(number) if register.size() == 8 => self.general[number as usize],
+            _ => Known::Nothing,
+        }
+    }
+
+    /// Keep what both know. Whether that is less than before.
+    fn meet(&mut self, other: &Self) -> bool {
+        let mut less = false;
+        let mine = self.general.iter_mut().chain(self.lanes.as_flattened_mut());
+        let theirs = other.general.iter().chain(other.lanes.as_flattened());
+        for (mine, theirs) in mine.zip(theirs) {
+            if mine != theirs && *mine != Known::Nothing {
+                *mine = Known::Nothing;
+                less = true;
+            }
+        }
+        less
+    }
+}
+
+fn lane(register: Register) -> Option<usize> {
+    vector(register).map(|bit| bit.trailing_zeros() as usize)
+}
+
+impl Code<'_> {
+    /// Of the instructions `taken`, sorted, that take addresses: those whose
+    /// address this constructor or destructor stores at one of `places` of
+    /// its object, where the object has the pointer to a virtual table and
+    /// nothing else. The first argument (System V) is that object and `at` bytes
+    /// more.
+    ///
+    /// Both the address and the object are followed as what a register holds
+    /// on every path to the store, so that the store runs with this address
+    /// if it runs. Code nothing here leads to, as a landing pad, is taken to
+    /// be entered with nothing known.
+    pub fn tables_set(&self, taken: &[usize], at: i64, places: &[i64]) -> Vec<usize> {
+        let count = self.instructions.len();
+        let mut entered: Vec<Option<Box<Registers>>> = vec![None; count];
+        let mut first = Registers::NOTHING;
+        first.general[7] = Known::This(at);
+        let mut open = Vec::new();
+        if count != 0 {
+            entered[0] = Some(Box::new(first));
+            open.push(0);
+        }
+        let mut unseen = 0;
+        let mut steps = 0;
+        loop {
+            let Some(at) = open.pop() else {
+                // The next instruction no path leads to.
+                while unseen < count && entered[unseen].is_some() {
+                    unseen += 1;
+                }
+                if unseen == count {
+                    break;
+                }
+                entered[unseen] = Some(Box::new(Registers::NOTHING));
+                open.push(unseen);
+                continue;
+            };
+            steps += 1;
+            if steps > MAX_KNOWN_STEPS {
+                return Vec::new();
+            }
+            let Some(before) = entered[at].as_deref() else {
+                continue;
+            };
+            let after = self.after(at, before, taken);
+            let next = match self.leaves(at) {
+                Some(following) => [following, None],
+                None => match self.next(at) {
+                    Some(next) => next,
+                    // It goes where this does not follow, and may come back.
+                    None => return Vec::new(),
+                },
+            };
+            for next in next.into_iter().flatten() {
+                match &mut entered[next] {
+                    Some(known) => {
+                        if known.meet(&after) {
+                            open.push(next);
+                        }
+                    }
+                    none => {
+                        *none = Some(Box::new(after));
+                        open.push(next);
+                    }
+                }
+            }
+        }
+        let mut set = Vec::new();
+        for (at, known) in entered.iter().enumerate() {
+            if let Some(known) = known {
+                self.sets(at, known, taken, places, &mut set);
+            }
+        }
+        set.sort_unstable();
+        set.dedup();
+        set
+    }
+
+    /// Adds what the instruction at `at` stores of `taken` at one of `places`.
+    fn sets(
+        &self,
+        at: usize,
+        known: &Registers,
+        taken: &[usize],
+        places: &[i64],
+        set: &mut Vec<usize>,
+    ) {
+        let instruction = &self.instructions[at];
+        if instruction.op0_kind() != OpKind::Memory
+            || instruction.op_count() != 2
+            || instruction.memory_index() != Register::None
+            || instruction.has_segment_prefix()
+        {
+            return;
+        }
+        let Known::This(object) = known.general(instruction.memory_base()) else {
+            return;
+        };
+        let place = object.wrapping_add(instruction.memory_displacement64() as i64);
+        let from = match instruction.op1_kind() {
+            OpKind::Register => instruction.op1_register(),
+            _ => Register::None,
+        };
+        let halves = lane(from).map_or([Known::Nothing; 2], |lane| known.lanes[lane]);
+        let stored = match instruction.mnemonic() {
+            Mnemonic::Mov if from != Register::None => [known.general(from), Known::Nothing],
+            Mnemonic::Mov
+                if instruction.memory_size().size() == 8 && taken.binary_search(&at).is_ok() =>
+            {
+                [Known::Taken(at), Known::Nothing]
+            }
+            Mnemonic::Movq => [halves[0], Known::Nothing],
+            Mnemonic::Movhps | Mnemonic::Movhpd => [halves[1], Known::Nothing],
+            Mnemonic::Movaps
+            | Mnemonic::Movups
+            | Mnemonic::Movdqa
+            | Mnemonic::Movdqu
+            | Mnemonic::Movapd
+            | Mnemonic::Movupd => halves,
+            _ => return,
+        };
+        for (stored, place) in stored.into_iter().zip([place, place.wrapping_add(8)]) {
+            if let Known::Taken(take) = stored
+                && places.contains(&place)
+            {
+                set.push(take);
+            }
+        }
+    }
+
+    /// What the registers are known to hold behind the instruction at `at`.
+    fn after(&self, at: usize, before: &Registers, taken: &[usize]) -> Registers {
+        let instruction = &self.instructions[at];
+        let mut after = *before;
+        if matches!(
+            instruction.flow_control(),
+            FlowControl::Call | FlowControl::IndirectCall
+        ) {
+            after.lanes = Registers::NOTHING.lanes;
+            for (number, known) in after.general.iter_mut().enumerate() {
+                if self.convention.kept & 1 << number == 0 {
+                    *known = Known::Nothing;
+                }
+            }
+            return after;
+        }
+        // What an instruction writes holds nothing known, but for the few
+        // that are read below.
+        let changes = self.uses(at).changes;
+        for (number, known) in after.general.iter_mut().enumerate() {
+            if changes & 1 << number != 0 {
+                *known = Known::Nothing;
+            }
+        }
+        for used in self.factory.borrow_mut().info(instruction).used_registers() {
+            let register = used.register();
+            if register.is_vector_register() && !matches!(used.access(), OpAccess::Read) {
+                let number = register.full_register() as u32 - Register::ZMM0 as u32;
+                if let Some(lanes) = after.lanes.get_mut(number as usize) {
+                    *lanes = [Known::Nothing; 2];
+                }
+            }
+        }
+        if instruction.op0_kind() != OpKind::Register {
+            return after;
+        }
+        let to = instruction.op0_register();
+        let from = if instruction.op_count() >= 2 && instruction.op1_kind() == OpKind::Register {
+            instruction.op1_register()
+        } else {
+            Register::None
+        };
+        if let Some(number) = number(to) {
+            let size = to.size();
+            let moved = |known: Known, by: i64| match known {
+                Known::This(object) => Known::This(object.wrapping_add(by)),
+                _ => Known::Nothing,
+            };
+            after.general[number as usize] = match instruction.mnemonic() {
+                Mnemonic::Lea | Mnemonic::Mov if taken.binary_search(&at).is_ok() => {
+                    // Of a register of 32 bits the rest is zeroed: an address
+                    // above them is not taken so.
+                    if size == 8 || size == 4 && instruction.mnemonic() == Mnemonic::Mov {
+                        Known::Taken(at)
+                    } else {
+                        Known::Nothing
+                    }
+                }
+                Mnemonic::Mov if size == 8 && from != Register::None => before.general(from),
+                Mnemonic::Lea
+                    if size == 8
+                        && instruction.memory_index() == Register::None
+                        && instruction.memory_base().size() == 8 =>
+                {
+                    moved(
+                        before.general(instruction.memory_base()),
+                        instruction.memory_displacement64() as i64,
+                    )
+                }
+                Mnemonic::Add | Mnemonic::Sub
+                    if size == 8
+                        && matches!(
+                            instruction.op1_kind(),
+                            OpKind::Immediate8to64 | OpKind::Immediate32to64
+                        ) =>
+                {
+                    let by = instruction.immediate(1) as i64;
+                    let by = match instruction.mnemonic() {
+                        Mnemonic::Sub => by.wrapping_neg(),
+                        _ => by,
+                    };
+                    moved(before.general(to), by)
+                }
+                // Changed or not, as the loop above has it.
+                _ => after.general[number as usize],
+            };
+            return after;
+        }
+        let Some(to) = lane(to) else {
+            return after;
+        };
+        let (own, source) = (
+            before.lanes[to],
+            lane(from)
+                .map(|from| before.lanes[from])
+                .unwrap_or_default(),
+        );
+        after.lanes[to] = match instruction.mnemonic() {
+            Mnemonic::Movq if number(from).is_some() => [before.general(from), Known::Nothing],
+            Mnemonic::Movq => [source[0], Known::Nothing],
+            Mnemonic::Pinsrq if instruction.op2_kind() == OpKind::Immediate8 => {
+                let value = before.general(from);
+                match instruction.immediate8() & 1 {
+                    0 => [value, own[1]],
+                    _ => [own[0], value],
+                }
+            }
+            Mnemonic::Punpcklqdq => [own[0], source[0]],
+            Mnemonic::Movhps | Mnemonic::Movhpd => [own[0], Known::Nothing],
+            Mnemonic::Movaps
+            | Mnemonic::Movups
+            | Mnemonic::Movdqa
+            | Mnemonic::Movdqu
+            | Mnemonic::Movapd
+            | Mnemonic::Movupd => source,
+            _ => after.lanes[to],
+        };
+        after
+    }
+}
+
+/// Of `name`, a symbol as g++ writes it: the names the virtual table of the
+/// class would have that this is a constructor or destructor of. It is one
+/// of them if the image has that table: up to there both names read alike, so
+/// what stands behind the class is what the function is. And where in the
+/// object its first argument points: a thunk is given a base of it.
+pub(super) fn tables_of_constructor(name: &str) -> (i64, impl Iterator<Item = [String; 2]>) {
+    const KINDS: [&str; 5] = ["C1E", "C2E", "D0E", "D1E", "D2E"];
+    // What the compiler made of one, or a part of it, may take other
+    // arguments. And two source files may each have a class of one name, only
+    // one of them with virtual functions, where the name is the file's own:
+    // in a namespace without one, or by a lambda, a type or a static function
+    // or variable among the arguments of a template.
+    const OF_ONE_FILE: [&str; 6] = [".", "@", "_GLOBAL__N_", "Ul", "Ut", "ZL"];
+    let name = match OF_ONE_FILE.iter().any(|part| name.contains(part)) {
+        true => "",
+        false => name,
+    };
+    let thunk = || {
+        let (by, name) = name.strip_prefix("_ZThn")?.split_once('_')?;
+        Some((by.parse().ok()?, name.strip_prefix('N')?))
+    };
+    let (at, class) = match name.strip_prefix("_ZN") {
+        Some(class) => (0, class),
+        None => thunk().unwrap_or((0, "")),
+    };
+    let tables = class
+        .char_indices()
+        .map(|(at, _)| class.split_at(at))
+        .filter(|(class, kind)| {
+            !class.is_empty() && KINDS.iter().any(|known| kind.starts_with(known))
+        })
+        .map(|(class, _)| [format!("_ZTVN{class}E"), format!("_ZTV{class}")]);
+    (at, tables)
+}
+
 enum Step {
     /// The value is in memory other than a stack slot too.
     Stored,
@@ -578,7 +922,7 @@ enum Step {
 
 #[cfg(test)]
 mod tests {
-    use super::Code;
+    use super::{Code, tables_of_constructor};
 
     const START: u64 = 0x1000;
     const TABLE: u64 = START + 0x8000;
@@ -658,6 +1002,86 @@ mod tests {
             let takes = code.takes(|target| target == TABLE);
             assert_eq!(takes.len(), 1, "{name}");
             assert_eq!(code.is_of_the_source(takes[0].1), *expected, "{name}");
+        }
+    }
+
+    /// What each does, how many bytes of the object lie before its first
+    /// argument, where the object has pointers to virtual tables, whether the
+    /// address of `T` is then one, and its bytes.
+    #[rustfmt::skip]
+    const TABLES: &[(&str, i64, &[i64], bool, &str)] = &[
+        // lea rax,[rip+T]; mov [rdi],rax; ret
+        ("in_its_place", 0, &[0], true, "488d05f97f0000488907c3"),
+        ("no_place_of_one", 0, &[8], false, "488d05f97f0000488907c3"),
+        // lea rax,[rip+T]; mov [rdi-16],rax; ret
+        ("by_a_thunk", 16, &[0], true, "488d05f97f0000488947f0c3"),
+        ("before_the_object", 0, &[0], false, "488d05f97f0000488947f0c3"),
+        // push rbx; mov rbx,rdi; call _s+0x4000; lea rax,[rip+T]; mov [rbx],rax; pop rbx; ret
+        ("behind_a_call", 0, &[0], true, "534889fbe8f73f0000488d05f07f00004889035bc3"),
+        // call _s+0x4000; lea rax,[rip+T]; mov [rdi],rax; ret
+        ("the_object_is_not_known_behind_a_call", 0, &[0], false, "e8fb3f0000488d05f47f0000488907c3"),
+        // lea rax,[rip+T]; mov [rdi],rax; add rax,40; mov [rdi+8],rax; ret
+        ("the_next_table_by_the_same_register", 0, &[0], true, "488d05f97f00004889074883c02848894708c3"),
+        // lea rax,[rip+T]; mov rdi,rsi; mov [rdi],rax; ret
+        ("in_another_object", 0, &[0], false, "488d05f97f00004889f7488907c3"),
+        // lea rax,[rip+T]; add rax,8; mov [rdi],rax; ret
+        ("another_value", 0, &[0], false, "488d05f97f00004883c008488907c3"),
+        // lea rax,[rip+T]; mov [rdi],eax; ret
+        ("half_of_it", 0, &[0], false, "488d05f97f00008907c3"),
+        // lea rax,[rip+T]; test rsi,rsi; je 1f; xor eax,eax; 1: mov [rdi],rax; ret
+        ("one_of_two_values", 0, &[0], false, "488d05f97f00004885f6740231c0488907c3"),
+        // lea rax,[rip+T]; movq xmm0,rax; punpcklqdq xmm0,xmm0; movups [rdi],xmm0; ret
+        ("the_high_half_of_a_vector", 0, &[8], true, "488d05f97f000066480f6ec0660f6cc00f1107c3"),
+        // lea rax,[rip+T]; movq xmm0,rax; movups [rdi],xmm0; ret
+        ("the_other_half_of_a_vector", 0, &[8], false, "488d05f97f000066480f6ec00f1107c3"),
+        // lea rax,[rip+T]; movq xmm0,rax; paddq xmm0,xmm1; movups [rdi],xmm0; ret
+        ("a_vector_added_to", 0, &[0], false, "488d05f97f000066480f6ec0660fd4c10f1107c3"),
+        // lea rax,[rip+T]; 1: cmp dword [rdi],0; je 2f; mov [rdi],rax; 2: add rdi,8; add rax,4; dec rsi; jne 1b; ret
+        ("a_loop_stores_and_steps", 0, &[0, 8], false,
+         "488d05f97f0000833f0074034889074883c7084883c00448ffce75ebc3"),
+        // lea rax,[rip+T]; mov [rdi],rax; jmp _s+0x6000 (no function known); ret
+        ("goes_on_elsewhere", 0, &[0], false, "488d05f97f0000488907e9f15f0000"),
+    ];
+
+    #[test]
+    fn a_constructor_sets_a_table_where_its_object_has_one() {
+        for (name, at, places, expected, bytes) in TABLES {
+            let bytes: Vec<u8> = (0..bytes.len() / 2)
+                .map(|at| u8::from_str_radix(&bytes[2 * at..][..2], 16).unwrap())
+                .collect();
+            let code = Code::new(START, &bytes, false, &|at| at == START + 0x4000).unwrap();
+            let takes = code.takes(|target| target == TABLE);
+            assert_eq!(takes.len(), 1, "{name}");
+            let set = code.tables_set(&[takes[0].1], *at, places);
+            assert_eq!(set == [takes[0].1], *expected, "{name}: {set:?}");
+        }
+    }
+
+    #[test]
+    fn a_constructor_is_told_by_the_name_of_its_class() {
+        for (name, at, table) in [
+            ("_ZN4BothC1Ev", 0, Some("_ZTV4Both")),
+            ("_ZN2ns3BoxIiED0Ev", 0, Some("_ZTVN2ns3BoxIiEE")),
+            ("_ZNSt9exceptionD2Ev", 0, Some("_ZTVSt9exception")),
+            ("_ZThn16_N4BothD1Ev", 16, Some("_ZTV4Both")),
+            // Those the compiler split or made for some arguments.
+            ("_ZN4BothC2Ev.part.0", 0, None),
+            ("_ZN4BothC2Ev.constprop.0", 0, None),
+            ("_ZN4Both3setEv", 0, None),
+            // Of two source files each may have one.
+            ("_ZN12_GLOBAL__N_14BothC2Ev", 0, None),
+            ("_ZN3BoxIUlvE_EC2Ev", 0, None),
+            ("_ZN3BoxIZL4makevE1AEC2Ev", 0, None),
+            // Something inside one, and a function of that spelling.
+            ("_ZZN4BothC1EvE4made", 0, None),
+            ("_Z3C1Ev", 0, None),
+        ] {
+            let (where_to, mut tables) = tables_of_constructor(name);
+            assert_eq!(where_to, at, "{name}");
+            match table {
+                Some(table) => assert!(tables.flatten().any(|known| known == table), "{name}"),
+                None => assert_eq!(tables.next(), None, "{name}"),
+            }
         }
     }
 }

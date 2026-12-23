@@ -21,7 +21,7 @@ struct Holder {
 };
 
 // With RUNTIME: how the names of the C++ runtime are bound differs too.
-#ifdef RUNTIME
+#if defined RUNTIME && PART != 2
 #include <typeinfo>
 struct Polymorphic {
   virtual ~Polymorphic();
@@ -71,6 +71,82 @@ EXPORT const char *more(int i) {
 static const int table[] = {1, 2, 3, 5, 6, 7, 8, OF(4, 9)};
 EXPORT void set(Holder *to) { to->at = table + 8; }
 EXPORT int get(Holder *of) { return ((const int *)of->at)[-1]; }
+#endif
+#elif CASE == 8
+// Texts numbered from 1, by the address that number 0 would have, which is
+// where the virtual table of a class with one function starts that lies
+// before them. EDIT changes the third, and moves the code. The tables of the
+// other classes are in PART 2.
+#define NOINLINE __attribute__((noinline))
+struct Keeper {
+  virtual int kept();
+  unsigned long long base;
+  Keeper();
+};
+#if PART == 2
+int Keeper::kept() { return base != 0; }
+// Constructors and destructors that store nothing but tables.
+struct Left {
+  virtual int left();
+  virtual ~Left();
+  long a;
+};
+struct Right {
+  virtual int right();
+  virtual ~Right();
+  long b;
+};
+struct Both : Left, Right {
+  int left() override;
+  int right() override;
+  Both();
+  ~Both() override;
+};
+extern "C" void use(void *) noexcept;
+int Left::left() { return a; }
+int Right::right() { return b; }
+int Both::left() { return a + 1; }
+int Both::right() { return b + 1; }
+NOINLINE Left::~Left() { use(this); }
+NOINLINE Right::~Right() { use(this); }
+NOINLINE Both::Both() { use(this); }
+NOINLINE Both::~Both() { use(this); }
+#else
+struct First {
+  virtual int one();
+  int value;
+};
+int First::one() { return value * 3; }
+struct Before {
+  virtual int only();
+  int value;
+};
+int Before::only() { return value; }
+static const char *const names[] = {"one", "two", OF("three", "third")};
+EXPORT void copy_table(void *to) {
+  Before one;
+  First other;
+  *(void **)to = *(void **)&one;
+  ((void **)to)[1] = *(void **)&other;
+}
+#ifdef EDIT
+EXPORT int moved(int n) { return n * 77 + 5; }
+#endif
+static inline unsigned long long number_0() {
+  return (unsigned long long)names - sizeof *names;
+}
+EXPORT void set(Holder *to) { DROP(to->extra) to->base = number_0(); }
+EXPORT const char *get(Holder *of, int number) {
+  return *(const char *const *)(of->base + number * sizeof *names);
+}
+// A constructor that stores it where another class has its table.
+struct Plain {
+  unsigned long long base;
+  Plain();
+};
+NOINLINE Plain::Plain() : base(number_0()) {}
+// The same behind the pointer to a table.
+NOINLINE Keeper::Keeper() : base(number_0()) {}
 #endif
 #else
 static const int sizes[8] = {31, 32, 33, 34, 35, 36, 37, 38};
