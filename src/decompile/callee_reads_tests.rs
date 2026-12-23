@@ -1753,3 +1753,24 @@ fn the_registers_a_body_uses_or_passes_on_are_all_listed() {
     let found = uses(&ir, X64, &[0]).unwrap();
     assert_eq!((found.used, found.passed.len()), (0, 4));
 }
+
+#[test]
+fn setting_every_bit_of_a_register_is_not_a_read() {
+    let with = |op, root: &str, by: u64, bits: u16| crate::ir::Value::Binary {
+        op,
+        left: Box::new(read_bits(root, bits as u8)),
+        right: Box::new(crate::ir::Value::Constant { value: by, bits }),
+        bits,
+    };
+    let of = |value: crate::ir::Value| {
+        let ir = program(vec![write("r8", value), write("rax", read("r8")), ret()]);
+        reads(&ir, CallConvention::MicrosoftX64).direct
+    };
+    use crate::ir::BinaryOp::{And, Or};
+    // or r8, -1; and r8, 0
+    assert_eq!(of(with(Or, "r8", u64::MAX, 64)), 0);
+    assert_eq!(of(with(And, "r8", 0, 64)), 0);
+    // or r8, 0xff; and r8, 0xff: the other bits are what the caller passed.
+    assert_eq!(of(with(Or, "r8", 0xff, 64)), 0b100);
+    assert_eq!(of(with(And, "r8", 0xff, 64)), 0b100);
+}

@@ -520,6 +520,9 @@ pub fn body_reads(
                 // held: the idiom reads nothing.
                 Op::Bin(BinaryOp::Xor | BinaryOp::Subtract, a, b)
                     if same_bits(function, *a, *b) => {}
+                // `or r, -1` and `and r, 0` give every bit, as compilers
+                // write those constants.
+                Op::Bin(op, a, b) if fixes_every_bit(function, *op, *a, *b) => {}
                 Op::Flags {
                     op: BinaryOp::Xor | BinaryOp::Subtract,
                     a,
@@ -527,6 +530,9 @@ pub fn body_reads(
                     prev,
                     ..
                 } if same_bits(function, *a, *b) => operands.extend(*prev),
+                Op::Flags { op, a, b, prev, .. } if fixes_every_bit(function, *op, *a, *b) => {
+                    operands.extend(*prev);
+                }
                 Op::Store { mem_in, addr, v } => {
                     operands.push(*mem_in);
                     operands.push(*addr);
@@ -1140,6 +1146,9 @@ pub fn register_uses(
                 Op::OpaqueEffect { .. } => {}
                 Op::Bin(BinaryOp::Xor | BinaryOp::Subtract, a, b)
                     if same_bits(function, *a, *b) => {}
+                // `or r, -1` and `and r, 0` give every bit, as compilers
+                // write those constants.
+                Op::Bin(op, a, b) if fixes_every_bit(function, *op, *a, *b) => {}
                 Op::Flags {
                     op: BinaryOp::Xor | BinaryOp::Subtract,
                     a,
@@ -1147,6 +1156,9 @@ pub fn register_uses(
                     prev,
                     ..
                 } if same_bits(function, *a, *b) => {
+                    used |= prev.map_or(0, of);
+                }
+                Op::Flags { op, a, b, prev, .. } if fixes_every_bit(function, *op, *a, *b) => {
                     used |= prev.map_or(0, of);
                 }
                 Op::Call(site) => {
@@ -2843,6 +2855,25 @@ fn same_bits(function: &Function, a: ValueId, b: ValueId) -> bool {
     };
     let bits = |id: ValueId| function.values.get(id as usize).map(|value| value.bits);
     a == b || (bits(a) == bits(b) && slice(a) == slice(b))
+}
+
+/// Whether `a op b` is the same number whatever `a` is: `a | -1` and
+/// `a & 0`, at the width of `a`.
+fn fixes_every_bit(function: &Function, op: BinaryOp, a: ValueId, b: ValueId) -> bool {
+    let value = |id: ValueId| function.values.get(id as usize);
+    let (Some(a), Some(b)) = (value(a), value(b)) else {
+        return false;
+    };
+    let Op::Const(constant) = b.op else {
+        return false;
+    };
+    let every = u128::MAX >> (128 - u32::from(a.bits.clamp(1, 128)));
+    a.bits == b.bits
+        && match op {
+            BinaryOp::Or => constant.get() & every == every,
+            BinaryOp::And => constant.get() & every == 0,
+            _ => false,
+        }
 }
 
 /// Bounds of the graph of a callee whose own signature the callee-types
