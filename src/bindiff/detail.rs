@@ -18,13 +18,15 @@ use super::{
         string_at,
     },
     matcher::{
-        DataMap, DeepKeys, Identity, KeyContext, QUALIFIERS, READ_ONLY_VALUE, Resolver, Target,
-        UNPROVEN, align_copies, combined_tokens, dice, name_hash, observed_name, reference_keys,
-        thunk_import,
+        DataMap, DeepKeys, Identity, KeyContext, QUALIFIERS, READ_ONLY_VALUE, RUNTIME, Resolver,
+        Target, UNPROVEN, align_copies, combined_tokens, dice, name_hash, observed_name,
+        reference_keys, thunk_import,
     },
     result::Diff,
 };
 
+/// Bindings one note names.
+const MAX_NOTED: usize = 8;
 /// Rows of each block and reference list in a reply.
 const MAX_LISTED: usize = 64;
 /// Block pairs scored after equal blocks are paired.
@@ -520,46 +522,22 @@ fn references(
     resolver: &Resolver<'_>,
     labeller: &Labeller<'_>,
     keys: &[(u8, u64)],
+    bound_alike: &[(u8, u64)],
     is_new: bool,
 ) -> (Vec<(String, String)>, [Vec<String>; 2]) {
     let (mut calls, mut strings) = (Vec::new(), Vec::new());
     for (reference, key) in decoded.references.iter().zip(keys) {
         let target = resolver.target(reference.kind, reference.target, reference.width);
         if reference.kind.is_transfer() {
-            // An import at a version is named with it: `ext@VERS_1`. A
-            // slot bound to a function of the image's own says so, with
-            // the version that keys it.
-            let defined = resolver.defined_at(reference.kind, reference.target);
-            let import = |name: &str| match defined {
-                Some((own, "")) => format!("{own} (defined)"),
-                Some((own, version)) => format!("{own}@{version} (defined)"),
-                None => match resolver.import_version(reference.kind, reference.target) {
-                    Some(version) => format!("{name}@{version}"),
-                    None => name.to_owned(),
-                },
-            };
-            let label = match target {
-                Target::Function(ordinal) => resolver
-                    .resolver_label(ordinal as usize)
-                    .unwrap_or_else(|| labeller.function(is_new, ordinal, side.index)),
-                Target::Indirect(slot, _) => resolver.indirect_label(slot),
-                Target::Import(name) => import(name),
-                _ => format!("{} (no function or import)", hex(reference.target)),
-            };
-            let key = match target {
-                Target::Function(ordinal) => match labeller.pairs.of(is_new, ordinal) {
-                    Some(pair) => format!("pair {pair}"),
-                    None => format!("unmatched {is_new} {ordinal}"),
-                },
-                // By the resolver's pair: the function it returns.
-                Target::Indirect(_, resolver) => match labeller.pairs.of(is_new, resolver) {
-                    Some(pair) => format!("indirect {pair}"),
-                    None => format!("indirect unmatched {is_new} {resolver}"),
-                },
-                Target::Import(name) => format!("import {}", import(name)),
-                _ => format!("address {is_new} {}", reference.target),
-            };
-            calls.push((key, label));
+            let (callee, label) = called(reference, side, resolver, labeller, is_new);
+            // One bound in another way alone is the same callee: listed
+            // under `bindings`.
+            let known = unqualified(key);
+            if bound_alike.binary_search(&known).is_ok() {
+                calls.push((format!("bound {} {}", known.0, known.1), label));
+            } else {
+                calls.push((callee, label));
+            }
         } else if (matches!(target, Target::String(_)) || key.0 & !QUALIFIERS == TEXT_TAG)
             && let Some(text) = text_at(side.image, reference.target)
         {
@@ -570,6 +548,136 @@ fn references(
     }
     let constants = decoded.constants.iter().map(|value| hex(*value)).collect();
     (calls, [strings, constants])
+}
+
+/// What a call or jump calls (a pair, an import, an unmatched function or an
+/// address), and its display label.
+fn called(
+    reference: &super::features::Reference,
+    side: &PairSide<'_>,
+    resolver: &Resolver<'_>,
+    labeller: &Labeller<'_>,
+    is_new: bool,
+) -> (String, String) {
+    let target = resolver.target(reference.kind, reference.target, reference.width);
+    // An import at a version is named with it: `ext@VERS_1`. A
+    // slot bound to a function of the image's own says so, with
+    // the version that keys it.
+    let defined = resolver.defined_at(reference.kind, reference.target);
+    let import = |name: &str| match defined {
+        Some((own, "")) => format!("{own} (defined)"),
+        Some((own, version)) => format!("{own}@{version} (defined)"),
+        None => match resolver.import_version(reference.kind, reference.target) {
+            Some(version) => format!("{name}@{version}"),
+            None => name.to_owned(),
+        },
+    };
+    let label = match target {
+        Target::Function(ordinal) => resolver
+            .resolver_label(ordinal as usize)
+            .unwrap_or_else(|| labeller.function(is_new, ordinal, side.index)),
+        Target::Indirect(slot, _) => resolver.indirect_label(slot),
+        Target::Import(name) => import(name),
+        _ => format!("{} (no function or import)", hex(reference.target)),
+    };
+    let key = match target {
+        Target::Function(ordinal) => match labeller.pairs.of(is_new, ordinal) {
+            Some(pair) => format!("pair {pair}"),
+            None => format!("unmatched {is_new} {ordinal}"),
+        },
+        // By the resolver's pair: the function it returns.
+        Target::Indirect(_, resolver) => match labeller.pairs.of(is_new, resolver) {
+            Some(pair) => format!("indirect {pair}"),
+            None => format!("indirect unmatched {is_new} {resolver}"),
+        },
+        Target::Import(name) => format!("import {}", import(name)),
+        _ => format!("address {is_new} {}", reference.target),
+    };
+    (key, label)
+}
+
+/// What each read-only place a body reads holds, as wide as it is read at
+/// most: as numbers of four bytes, or of the width where that is less.
+/// Nothing for one that holds an address, or is read as text.
+fn held(decoded: &Decoded, side: &PairSide<'_>) -> HashMap<u64, String> {
+    let mut widths: HashMap<u64, u8> = HashMap::new();
+    for reference in &decoded.references {
+        if !reference.kind.is_transfer() && matches!(reference.width, 1 | 2 | 4 | 8 | 16) {
+            let width = widths.entry(reference.target).or_default();
+            *width = reference.width.max(*width);
+        }
+    }
+    let mut out = HashMap::new();
+    for (address, width) in widths {
+        let read_only = side.features.place_any(address).is_some_and(|place| {
+            !place.writable && !place.text && side.features.pointers_of(place).is_empty()
+        });
+        let width = usize::from(width);
+        let Ok(read) = side.image.read_mapped_prefix(address, width) else {
+            continue;
+        };
+        if !read_only || read.bytes.len() != width {
+            continue;
+        }
+        let numbers = read.bytes.chunks(width.min(4)).map(|bytes| {
+            let mut word = [0; 4];
+            word[..bytes.len()].copy_from_slice(bytes);
+            hex(u64::from(u32::from_le_bytes(word)))
+        });
+        out.insert(address, Vec::from_iter(numbers).join(", "));
+    }
+    out
+}
+
+/// Whether `text` ends with a number with a fraction, as the decompiler
+/// prints a constant of floating point: `100.0f`.
+fn is_float(text: &str) -> bool {
+    let text = text.strip_suffix('f').unwrap_or(text);
+    let start = text
+        .trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
+        .len();
+    let number = &text[start..];
+    number.starts_with(|c: char| c.is_ascii_digit())
+        && number.contains('.')
+        && !text[..start].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// What the two bodies refer to alike but for how a name is bound, with how
+/// each build refers to it, from the keys [`bind_alike`] gave.
+fn bindings(
+    bodies: [(&Keyed<'_>, &PairSide<'_>); 2],
+    labeller: &Labeller<'_>,
+    given: &[(u8, u64)],
+) -> Vec<Binding> {
+    let mut out: Vec<Binding> = Vec::with_capacity(given.len());
+    for key in given {
+        let mut labels: [BTreeSet<String>; 2] = Default::default();
+        let mut proven = true;
+        for (at, ((decoded, keys, resolver), side)) in bodies.iter().enumerate() {
+            for (reference, own) in decoded.references.iter().zip(*keys) {
+                if unqualified(own) != *key {
+                    continue;
+                }
+                proven &= own.0 & UNPROVEN == 0;
+                labels[at].insert(if reference.kind.is_transfer() {
+                    called(reference, side, resolver, labeller, at == 1).1
+                } else {
+                    resolver.data_label(reference.target)
+                });
+            }
+        }
+        let [old, new] = labels.map(|labels| Vec::from_iter(labels).join(", "));
+        out.push(Binding { old, new, proven });
+    }
+    out.sort_unstable();
+    out
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Binding {
+    old: String,
+    new: String,
+    proven: bool,
 }
 
 /// The labels of calls of `left` whose callee `right` does not call as
@@ -614,6 +722,54 @@ fn listed(items: Vec<String>) -> Value {
     })
 }
 
+/// A reference key without what qualifies it.
+fn unqualified(key: &(u8, u64)) -> (u8, u64) {
+    (key.0 & !QUALIFIERS, key.1)
+}
+
+/// Per body (old, then new): the references whose key no reference of the
+/// other body has.
+fn differing(keys: &[Vec<(u8, u64)>; 2]) -> [Vec<usize>; 2] {
+    let known = [&keys[0], &keys[1]]
+        .map(|keys| keys.iter().map(unqualified).collect::<HashSet<(u8, u64)>>());
+    [0, 1].map(|side| {
+        (0..keys[side].len())
+            .filter(|at| !known[1 - side].contains(&unqualified(&keys[side][*at])))
+            .collect()
+    })
+}
+
+/// Give the references that differ in nothing but how names of the C++
+/// runtime are bound the keys they have in `alike`, where those names are
+/// bound alike in both builds. What is unproven of such a key stays so.
+/// Returns the keys given.
+///
+/// Every reference that has such a key gets it, also one the other body has
+/// the like of as it is: a body may reach one name in two ways.
+fn bind_alike(keys: &mut [Vec<(u8, u64)>; 2], alike: &[Vec<(u8, u64)>; 2]) -> Vec<(u8, u64)> {
+    let known = [&alike[0], &alike[1]]
+        .map(|keys| keys.iter().map(unqualified).collect::<HashSet<(u8, u64)>>());
+    let mut given: Vec<(u8, u64)> = Vec::new();
+    for (side, differing) in differing(keys).into_iter().enumerate() {
+        given.extend(
+            differing
+                .into_iter()
+                .map(|at| unqualified(&alike[side][at]))
+                .filter(|key| known[0].contains(key) && known[1].contains(key)),
+        );
+    }
+    given.sort_unstable();
+    given.dedup();
+    for (keys, alike) in keys.iter_mut().zip(alike) {
+        for (key, alike) in keys.iter_mut().zip(alike) {
+            if given.binary_search(&unqualified(alike)).is_ok() {
+                *key = *alike;
+            }
+        }
+    }
+    given
+}
+
 /// Blocks and references of a pair, and the addresses of each side's
 /// data places the other side has nothing compared equal to (old, new).
 pub(crate) fn code(
@@ -654,38 +810,60 @@ pub(crate) fn code(
             .is_some_and(super::matcher::rests_on_callers)
     };
     let context = (use_names, &map);
-    let (old_keys, new_keys) = with_context(
-        &old_resolver,
-        pairs,
-        false,
-        context,
-        &slot_only,
-        &dependent,
-        |old_context| {
-            with_context(
-                &new_resolver,
-                pairs,
-                true,
-                context,
-                &slot_only,
-                &dependent,
-                |new_context| {
-                    let mut old_keys = body_keys(&old_decoded, old_context);
-                    let mut new_keys = body_keys(&new_decoded, new_context);
-                    align_copies(
-                        (&old_resolver, &old_decoded.references, &mut old_keys),
-                        (&new_resolver, &new_decoded.references, &mut new_keys),
-                    );
-                    super::matcher::unprove_apart(
-                        (old_context, &old_decoded.references, &mut old_keys),
-                        (new_context, &new_decoded.references, &mut new_keys),
-                        use_names,
-                    );
-                    (old_keys, new_keys)
-                },
-            )
-        },
-    );
+    let both_keys = |old_resolver: &Resolver<'_>, new_resolver: &Resolver<'_>| {
+        with_context(
+            old_resolver,
+            pairs,
+            false,
+            context,
+            &slot_only,
+            &dependent,
+            |old_context| {
+                with_context(
+                    new_resolver,
+                    pairs,
+                    true,
+                    context,
+                    &slot_only,
+                    &dependent,
+                    |new_context| {
+                        let mut old_keys = body_keys(&old_decoded, old_context);
+                        let mut new_keys = body_keys(&new_decoded, new_context);
+                        align_copies(
+                            (old_resolver, &old_decoded.references, &mut old_keys),
+                            (new_resolver, &new_decoded.references, &mut new_keys),
+                        );
+                        super::matcher::unprove_apart(
+                            (old_context, &old_decoded.references, &mut old_keys),
+                            (new_context, &new_decoded.references, &mut new_keys),
+                            use_names,
+                        );
+                        [old_keys, new_keys]
+                    },
+                )
+            },
+        )
+    };
+    let mut keys = both_keys(&old_resolver, &new_resolver);
+    // What differs is compared again as the list compares it: with the names
+    // of the C++ runtime bound alike in both builds.
+    let mut bound_alike = Vec::new();
+    if use_names
+        && !differing(&keys).iter().all(Vec::is_empty)
+        && let Some(names) =
+            super::matcher::BoundNames::of_every_function([&old_resolver, &new_resolver])
+    {
+        let features = [
+            names.features(0, old.features),
+            names.features(1, new.features),
+        ];
+        let alike = both_keys(
+            &names.resolver(0, &old_resolver, &features[0]),
+            &names.resolver(1, &new_resolver, &features[1]),
+        );
+        bound_alike = bind_alike(&mut keys, &alike);
+    }
+    let [old_keys, new_keys] = keys;
     let old_tokens = tokens(&old_decoded, &old_keys);
     let new_tokens = tokens(&new_decoded, &new_keys);
     let labeller = Labeller::new(diff, pairs, old, new);
@@ -695,10 +873,27 @@ pub(crate) fn code(
         &old_resolver,
         &labeller,
         &old_keys,
+        &bound_alike,
         false,
     );
-    let (new_calls, [new_strings, new_constants]) =
-        references(&new_decoded, new, &new_resolver, &labeller, &new_keys, true);
+    let (new_calls, [new_strings, new_constants]) = references(
+        &new_decoded,
+        new,
+        &new_resolver,
+        &labeller,
+        &new_keys,
+        &bound_alike,
+        true,
+    );
+    let bodies: [Keyed<'_>; 2] = [
+        (&old_decoded, &old_keys, &old_resolver),
+        (&new_decoded, &new_keys, &new_resolver),
+    ];
+    let bindings = bindings(
+        [(&bodies[0], old), (&bodies[1], new)],
+        &labeller,
+        &bound_alike,
+    );
     let value = json!({
         "blocks": blocks(&old_decoded, &old_tokens, &new_decoded, &new_tokens),
         "calls": {
@@ -717,19 +912,57 @@ pub(crate) fn code(
             "added": listed(data_places(&new_decoded, &new_resolver, &new_keys, &old_keys, &DATA_TAGS)),
             "removed": listed(data_places(&old_decoded, &old_resolver, &old_keys, &new_keys, &DATA_TAGS)),
         },
+        "bindings": listed(bindings.iter().map(|binding| format!("{} -> {}", binding.old, binding.new)).collect()),
         "unproven": {
             "old": listed(unproven_references(&old_decoded, old, &old_resolver, &old_keys)),
             "new": listed(unproven_references(&new_decoded, new, &new_resolver, &new_keys)),
         },
         "instructions": {"old": old_decoded.instructions.len(), "new": new_decoded.instructions.len()},
     });
-    let mut correspondence = Correspondence::new(
-        map,
-        [
-            (&old_decoded, &old_keys, &old_resolver),
-            (&new_decoded, &new_keys, &new_resolver),
-        ],
-    );
+    let mut correspondence = Correspondence::new(map, bodies);
+    for (bound, (decoded, keys, _)) in correspondence.bound.iter_mut().zip(&bodies) {
+        for (reference, key) in decoded.references.iter().zip(*keys) {
+            let known = unqualified(key);
+            if key.0 & UNPROVEN == 0 && bound_alike.binary_search(&known).is_ok() {
+                let mut hash = Hash::new(b'b');
+                hash.byte(known.0);
+                hash.u64(known.1);
+                bound.insert(reference.target, hash.finish());
+            }
+        }
+    }
+    for (holds, (decoded, side)) in correspondence
+        .holds
+        .iter_mut()
+        .zip([(&old_decoded, old), (&new_decoded, new)])
+    {
+        *holds = held(decoded, side);
+    }
+    for (proven, rest) in [
+        (true, "nothing else of them differs"),
+        (
+            false,
+            "nothing else of them is seen to differ, which is not proven",
+        ),
+    ] {
+        let rows: Vec<String> = bindings
+            .iter()
+            .filter(|binding| binding.proven == proven)
+            .map(|binding| format!("{} -> {}", binding.old, binding.new))
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        let more = rows.len().saturating_sub(MAX_NOTED);
+        let mut text = rows[..rows.len() - more].join("; ");
+        if more > 0 {
+            text.push_str(&format!("; {more} more under code.bindings"));
+        }
+        correspondence.notes.push(json!({
+            "kind": "binding",
+            "text": format!("only how names are bound differs (an import, a symbol of the build's own by its name, or its address), {rest}: {text}"),
+        }));
+    }
     correspondence.own = pairs.of(false, old.ordinal);
     correspondence.open = [
         ("old", &old_decoded, old, &old_resolver, &old_keys),
@@ -762,6 +995,12 @@ pub(crate) struct Correspondence {
     /// Per body: the places nothing the other body refers to is like, that
     /// no note names, with their labels.
     unlike: [BTreeMap<u64, String>; 2],
+    /// Per body: the functions and imports the other body refers to alike
+    /// but for how the name is bound, by address, with what says which.
+    bound: [HashMap<u64, u64>; 2],
+    /// Per body: what the read-only places that differ hold, as the code
+    /// reads them (see [`held`]).
+    holds: [HashMap<u64, String>; 2],
     /// References the comparison of the code could not prove to correspond.
     open: BTreeSet<String>,
 }
@@ -804,11 +1043,13 @@ impl Correspondence {
             next_id: Default::default(),
             notes: Vec::new(),
             unlike: Default::default(),
+            bound: Default::default(),
+            holds: Default::default(),
             open: BTreeSet::new(),
         };
         let place = |tag: u8| {
             let tag = tag & !QUALIFIERS;
-            PLACE_TAGS.contains(&tag) || tag == TEXT_TAG
+            PLACE_TAGS.contains(&tag) || matches!(tag, TEXT_TAG | RUNTIME)
         };
         let plain: [HashSet<(u8, u64)>; 2] = [bodies[0].1, bodies[1].1].map(|keys| {
             keys.iter()
@@ -1210,7 +1451,7 @@ pub(crate) struct Normaliser<'a> {
 
 /// What a name the decompiler gives by counting, or by an address or
 /// offset of this function, names: `v12`, `local_38`, `landing_pad_401080`,
-/// `s_401000_2`.
+/// `landing_pad_shared_401080`, `unknown_r11_401080`, `s_401000_2`.
 fn numbered(word: &str) -> Option<Class> {
     let hex = |text: &str| {
         !text.is_empty() && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -1219,8 +1460,16 @@ fn numbered(word: &str) -> Option<Class> {
     if word.strip_prefix('v').is_some_and(decimal) || word.strip_prefix("local_").is_some_and(hex) {
         return Some(Class::Variable);
     }
-    if word.strip_prefix("landing_pad_").is_some_and(hex) {
-        return Some(Class::Label);
+    if let Some(pad) = word.strip_prefix("landing_pad_") {
+        let pad = pad.strip_prefix("shared_").unwrap_or(pad);
+        return hex(pad).then_some(Class::Label);
+    }
+    if let Some((register, address)) = word
+        .strip_prefix("unknown_")
+        .and_then(|rest| rest.rsplit_once('_'))
+    {
+        // The address of the instruction it is unknown behind.
+        return hex(address).then(|| Class::Unknown(register.to_owned()));
     }
     let (address, number) = word.strip_prefix("s_")?.split_once('_')?;
     (hex(address) && decimal(number)).then_some(Class::Structure)
@@ -1313,6 +1562,9 @@ impl<'a> Normaliser<'a> {
             hash.finish()
         };
         let address = self.side.index.function(ordinal as usize).address;
+        let bound = self.places.bound[usize::from(self.is_new)]
+            .get(&address)
+            .copied();
         if let Some(pair) = self.labeller.pairs.of(self.is_new, ordinal) {
             let label = self.labeller.label(pair);
             let readable = self.labeller.readable(pair);
@@ -1332,7 +1584,7 @@ impl<'a> Normaliser<'a> {
             }
             let symbol = observed_name(self.side.index, ordinal as usize);
             let class = Class::Callee {
-                exact: hash(b'p', u64::from(pair)),
+                exact: bound.unwrap_or(hash(b'p', u64::from(pair))),
                 key: symbol.map_or(hash(b'p', u64::from(pair)), name_hash),
                 imported: symbol.is_some().then_some(false),
             };
@@ -1345,7 +1597,7 @@ impl<'a> Normaliser<'a> {
             .copied();
         let symbol = observed_name(self.side.index, ordinal as usize);
         let class = Class::Callee {
-            exact: hash(own, address),
+            exact: bound.unwrap_or(hash(own, address)),
             key: symbol.map_or_else(|| code.unwrap_or(hash(own, address)), name_hash),
             imported: symbol.is_some().then_some(false),
         };
@@ -1439,7 +1691,8 @@ impl<'a> Normaliser<'a> {
             // A place the data comparison found different (another field
             // or element, or one that holds other data) stays as decompile
             // prints it, so the text shows the difference.
-            let text = self.entity(Class::Differs, word.to_owned(), word);
+            let holds = self.places.holds[usize::from(self.is_new)].get(&value);
+            let text = self.entity(Class::Differs(holds.cloned()), word.to_owned(), word);
             self.differing.insert(self.entities.len() - 1, value);
             text
         } else {
@@ -1568,12 +1821,13 @@ impl<'a> Normaliser<'a> {
                     } else {
                         format!("{name}/{import}")
                     };
+                    let bound = self.places.bound[usize::from(self.is_new)].get(&address);
                     let class = Class::Callee {
-                        exact: {
+                        exact: bound.copied().unwrap_or_else(|| {
                             let mut hash = Hash::new(b'i');
                             hash.u64(name_hash(import));
                             hash.finish()
-                        },
+                        }),
                         key: name_hash(import),
                         imported: Some(true),
                     };
@@ -1632,6 +1886,11 @@ impl<'a> Normaliser<'a> {
                         .and_then(instructions_at)
                         .map(<[u64]>::to_vec);
                     if self.addresses.contains(value, from.as_deref())
+                        // A constant whose value is printed, from where the
+                        // function loads it.
+                        || is_float(&line[..before])
+                            && self.addresses.names(value)
+                            && !self.addresses.is_no_number(value)
                         || from.is_none() && self.layout.is_mapped(value)
                         || self.says_name_and_offset(&line[..before], value)
                     {
@@ -1672,6 +1931,23 @@ impl<'a> Normaliser<'a> {
                         self.address(word, value, label, named, from.as_deref())
                     })
                 }) {
+                    // `&g_401000` where text lies there is the text, and
+                    // `g_401000` what is read of it.
+                    Some(text)
+                        if text.starts_with(['"', 'u'])
+                            && text.ends_with('"')
+                            && matches!(parsed, Some((_, false, true)))
+                            && !line[at..].starts_with(['[', '.', '-'])
+                            && !line.trim_start().starts_with("extern ") =>
+                    {
+                        match out.strip_suffix('&') {
+                            Some(before) if !before.ends_with('&') => {
+                                out.truncate(before.len());
+                            }
+                            _ => out.push('*'),
+                        }
+                        out.push_str(&text);
+                    }
                     Some(text) => {
                         out.push_str(&text);
                         if !is_offset && let Some((value, false, _)) = parsed {
@@ -2297,7 +2573,14 @@ fn anchored_note(replaced: usize) -> String {
 pub(crate) fn moved_numbers(changed: &[(Vec<String>, Vec<String>)]) -> BTreeSet<(i64, i64)> {
     fn split(line: &str) -> (String, Vec<(i64, bool)>) {
         let (mut shape, mut numbers) = (String::new(), Vec::new());
-        let mut rest = line.trim_start();
+        // What a place holds is no number of the code.
+        let mut line = line.trim_start().to_owned();
+        while let Some(start) = line.find(", holds ")
+            && let Some(length) = line[start..].find(" */")
+        {
+            line.replace_range(start..start + length, "");
+        }
+        let mut rest = line.as_str();
         while let Some(first) = rest.chars().next() {
             let end = rest
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -2461,6 +2744,36 @@ mod tests {
             line_diff(&empty, &lines("a")).unwrap(),
             vec![Edit::Added(0)]
         );
+    }
+
+    #[test]
+    fn names_made_of_addresses_are_told_by_what_they_name() {
+        assert_eq!(numbered("landing_pad_401080"), Some(Class::Label));
+        assert_eq!(numbered("landing_pad_shared_401080"), Some(Class::Label));
+        assert_eq!(numbered("landing_pad_shared"), None);
+        assert_eq!(numbered("landing_pad_other"), None);
+        let unknown = |register: &str| Some(Class::Unknown(register.to_owned()));
+        assert_eq!(numbered("unknown_r11_401080"), unknown("r11"));
+        assert_eq!(numbered("unknown_effects"), None);
+        for (text, float) in [
+            ("v1 * 100.0f", true),
+            ("(1.5", true),
+            ("v1.0", false),
+            ("100", false),
+            ("a.b", false),
+        ] {
+            assert_eq!(is_float(text), float, "{text}");
+        }
+    }
+
+    #[test]
+    fn what_a_place_holds_is_no_number_that_moved() {
+        let changed = |old: &str, new: &str| [(vec![old.to_owned()], vec![new.to_owned()])];
+        let lines = changed(
+            "f(v1 + 8, g_1 /* differs, holds 0x6, 0x9 */);",
+            "f(v1 + 16, g_1 /* differs, holds 0x1a, 0x8 */);",
+        );
+        assert_eq!(moved_numbers(&lines), BTreeSet::from([(8, 16)]));
     }
 
     #[test]

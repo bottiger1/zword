@@ -140,6 +140,17 @@ pub(crate) mod change {
     /// whether it leaves the function at all (see [`super::exceptions`]).
     pub const EXCEPTION_TABLE: u16 = 1024;
 
+    /// As [`RUNTIME_IMPORT`], of a name that is not proven to be the
+    /// runtime's: nothing says that the definition the other build has does
+    /// what the import does.
+    pub const SYMBOL_IMPORT: u16 = 2048;
+    /// As [`RUNTIME_BY_NAME`], of a function that is not proven to be the
+    /// runtime's. Its own row says whether it changed.
+    pub const SYMBOL_BY_NAME: u16 = 4096;
+    /// A pair with one of these bits keeps its other kinds: they say what
+    /// the binding changes, and nothing else does.
+    pub const SYMBOL: u16 = SYMBOL_IMPORT | SYMBOL_BY_NAME;
+
     pub fn names(bits: u16) -> Vec<&'static str> {
         [
             (INSTRUCTIONS, "instructions"),
@@ -159,14 +170,22 @@ pub(crate) mod change {
         .collect()
     }
 
-    /// What each bit of [`RUNTIME`] says, as the rows and counts name it.
-    pub const RUNTIME_REASONS: [(u16, &str); 2] = [
-        (RUNTIME_IMPORT, "import_against_own_definition"),
-        (RUNTIME_BY_NAME, "bound_by_name_against_bound_directly"),
+    /// What each bit of [`RUNTIME`] and [`SYMBOL`] says, as the rows and
+    /// counts name it.
+    const REASONS: [(u16, &str); 2] = [
+        (
+            RUNTIME_IMPORT | SYMBOL_IMPORT,
+            "import_against_own_definition",
+        ),
+        (
+            RUNTIME_BY_NAME | SYMBOL_BY_NAME,
+            "bound_by_name_against_bound_directly",
+        ),
     ];
 
-    pub fn runtime_reasons(bits: u16) -> Vec<&'static str> {
-        RUNTIME_REASONS
+    /// How the names are bound that differ in nothing else.
+    pub fn binding_reasons(bits: u16) -> Vec<&'static str> {
+        REASONS
             .iter()
             .filter(|(bit, _)| bits & bit != 0)
             .map(|(_, name)| *name)
@@ -232,6 +251,56 @@ impl Pair {
     /// Whether nothing differs but how names of the C++ runtime are bound.
     pub fn is_runtime_binding(&self) -> bool {
         self.changes & change::RUNTIME != 0
+    }
+
+    /// Whether nothing differs but how names are bound, some of them not
+    /// proven to be the runtime's.
+    pub fn is_symbol_binding(&self) -> bool {
+        self.changes & change::SYMBOL != 0 && self.unproven == 0
+    }
+
+    fn is_binding(&self) -> bool {
+        self.changes & (change::RUNTIME | change::SYMBOL) != 0
+    }
+
+    /// What differs in a changed pair, as its row names it.
+    pub fn kinds(&self) -> Vec<&'static str> {
+        let mut kinds = change::names(self.changes);
+        if self.is_symbol_binding() {
+            kinds.push("symbol_binding");
+        }
+        kinds.extend(self.binding_unproven());
+        kinds
+    }
+
+    /// Where a changed pair stands in the list: first what may be a change
+    /// of the source, then what the build alone explains (another binding
+    /// of a name), the least proven and the least known name first.
+    pub fn rank(&self) -> u8 {
+        if self.is_runtime_binding() {
+            3
+        } else if self.is_symbol_binding() {
+            1
+        } else {
+            match self.binding_unproven() {
+                None => 0,
+                Some(_) if self.changes & change::SYMBOL != 0 => 1,
+                Some(_) => 2,
+            }
+        }
+    }
+
+    /// The kind of a changed pair of which nothing is seen to differ but
+    /// how names are bound, something of it being unproven
+    /// (`unproven`): the other kinds say what the binding changes.
+    pub fn binding_unproven(&self) -> Option<&'static str> {
+        if self.identical || self.same_code || self.unproven == 0 {
+            None
+        } else if self.changes & change::SYMBOL != 0 {
+            Some("symbol_binding_unproven")
+        } else {
+            Some("runtime_binding_unproven")
+        }
     }
 }
 
@@ -310,7 +379,7 @@ fn defined_function_key(name: &str, version: &str) -> u64 {
 
 /// Which bindings of the C++ runtime's names a comparison takes for no
 /// difference, each proven (see [`super::runtime`]): it says whether a pair
-/// differs in anything else (see [`runtime_bindings`]).
+/// differs in anything else (see [`bindings`]).
 #[derive(Debug, Clone, Default)]
 struct Rebound<'a> {
     /// The names one build imports and the other defines.
@@ -399,7 +468,7 @@ pub(crate) struct Resolver<'a> {
     /// Where the objects data symbols size end, by address: read for the
     /// pair view alone (see [`Self::read_object_ends`]).
     object_ends: HashMap<u64, u64>,
-    /// `None` but where [`runtime_bindings`] compares.
+    /// `None` but where [`bindings`] compares.
     rebound: Option<Rebound<'a>>,
 }
 
@@ -1359,7 +1428,7 @@ impl<'a> Resolver<'a> {
     pub fn identity(&self, kind: RefKind, target: u64, width: u8) -> Identity {
         let named = self.target(kind, target, width);
         if let Some(rebound) = &self.rebound
-            && let Some(identity) = self.rebound_identity(rebound, kind, target, named)
+            && let Some(identity) = self.rebound_identity(rebound, (kind, width), target, named)
         {
             return identity;
         }
@@ -1377,7 +1446,7 @@ impl<'a> Resolver<'a> {
     fn rebound_identity(
         &self,
         rebound: &Rebound<'_>,
-        kind: RefKind,
+        (kind, width): (RefKind, u8),
         target: u64,
         named: Target<'a>,
     ) -> Option<Identity> {
@@ -1405,6 +1474,9 @@ impl<'a> Resolver<'a> {
         }
         match named {
             Target::Import(name) if rebound.imported.contains(name) => runtime(name),
+            // What is read there is no address of it, as an import slot
+            // holds.
+            _ if width != 0 && !kind.is_transfer() => None,
             Target::Function(ordinal) => {
                 own(self.features.functions.get(ordinal as usize)?.address)
             }
@@ -2311,7 +2383,7 @@ const GROUP: u8 = 13;
 const INDIRECT: u8 = 14;
 
 /// The tag of [`Identity::Runtime`].
-const RUNTIME: u8 = 15;
+pub(crate) const RUNTIME: u8 = 15;
 
 /// How one build's references are keyed for comparison with the other's.
 pub(crate) struct KeyContext<'k, 'a> {
@@ -5697,16 +5769,19 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
         previous_groups = Some(groups);
     }
     if use_names {
-        runtime_bindings(
-            (old, new),
-            (&matching.old_pair, &matching.new_pair),
-            &outcome.groups,
-            (&slot_pairs, &dependent_pairs),
-            &map,
-            &graphs.borrow(),
-            &unclassified,
-            &mut pairs,
-        );
+        for runtime in [true, false] {
+            bindings(
+                runtime,
+                (old, new),
+                (&matching.old_pair, &matching.new_pair),
+                &outcome.groups,
+                (&slot_pairs, &dependent_pairs),
+                &map,
+                &graphs.borrow(),
+                &unclassified,
+                &mut pairs,
+            );
+        }
     }
     // A part pair whose owners are paired with each other is folded into
     // the owner pair, which compare_parts marked if the part differs.
@@ -5738,20 +5813,204 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
     outcome
 }
 
-/// Mark the pairs of which nothing differs but how names of the C++ runtime
-/// are bound ([`change::RUNTIME`]).
+/// Names that two builds bind in ways of their own (see [`bindings`]).
+#[derive(Clone)]
+pub(crate) struct BoundNames<'a> {
+    /// The names each build defines, and where.
+    definitions: [HashMap<&'a str, u64>; 2],
+    /// Those one build imports and the other defines.
+    imported: HashSet<&'a str>,
+    /// Those both define, and bind alike in all else.
+    defined: HashSet<&'a str>,
+}
+
+impl<'a> BoundNames<'a> {
+    /// The names whose definition is proven to be the C++ runtime's (see
+    /// [`super::runtime`]). `None` where neither build defines any.
+    pub fn of_the_runtime(resolvers: [&Resolver<'a>; 2]) -> Option<Self> {
+        let definitions = resolvers.map(|resolver| {
+            let bodies = &resolver.features.header.runtime_bodies;
+            super::runtime::definitions(resolver.index, bodies)
+        });
+        Self::of(resolvers, definitions, true)
+    }
+
+    /// Those, and every other function a slot of either build is bound to by
+    /// its name. That one build defines it and the other imports it says
+    /// nothing of whether the two do the same.
+    pub fn of_every_function(resolvers: [&Resolver<'a>; 2]) -> Option<Self> {
+        let mut bound: HashSet<&str> = HashSet::new();
+        for resolver in resolvers {
+            bound.extend(resolver.imports_at.values());
+            bound.extend(resolver.defined_slots.values().map(|slot| slot.name));
+        }
+        let definitions = resolvers.map(|resolver| {
+            let bodies = &resolver.features.header.runtime_bodies;
+            let mut definitions = super::runtime::definitions(resolver.index, bodies);
+            definitions.extend(
+                super::runtime::functions(resolver.index).filter(|(name, _)| bound.contains(name)),
+            );
+            definitions
+        });
+        Self::of(resolvers, definitions, false)
+    }
+
+    /// `runtime`: only what the runtime defines.
+    fn of(
+        resolvers: [&Resolver<'a>; 2],
+        definitions: [HashMap<&'a str, u64>; 2],
+        runtime: bool,
+    ) -> Option<Self> {
+        if definitions.iter().all(HashMap::is_empty) {
+            return None;
+        }
+        // What a build imports: the names no symbol of its own has. Of a name
+        // that a program may define in the runtime's place, only what the build
+        // was linked to find in the runtime's library, by the version its slot
+        // asks for, is the runtime's.
+        let imports = resolvers.map(|resolver| {
+            let slots = resolver.imports_at.iter();
+            let mut names: HashSet<&str> = slots
+                .filter(|(slot, _)| !resolver.defined_slots.contains_key(slot))
+                .map(|(_, name)| *name)
+                .collect();
+            for (_, name, version) in &resolver.features.header.import_versions {
+                if runtime
+                    && super::runtime::needs_body(name)
+                    && !super::runtime::is_version(version)
+                {
+                    names.remove(name.as_str());
+                }
+            }
+            names
+        });
+        let mut imported: HashSet<&str> = HashSet::new();
+        for (one, other) in [(0, 1), (1, 0)] {
+            let names = definitions[one].keys().copied();
+            imported.extend(
+                names.filter(|name| imports[other].contains(name) && !imports[one].contains(name)),
+            );
+        }
+        // How slots of code, and slots in data, are bound to what each build
+        // defines itself: where both builds bind a name so and not alike, that
+        // is another difference.
+        type Bound<'a> = HashMap<&'a str, BTreeSet<(Option<SlotLookup>, &'a str)>>;
+        let slots = resolvers.map(|resolver| {
+            let header = &resolver.features.header;
+            let mut code: Bound<'_> = HashMap::new();
+            for (_, name, version, _, lookup) in &header.defined_slots {
+                let how = (Some(*lookup), version.as_str());
+                code.entry(name).or_default().insert(how);
+            }
+            let mut data: Bound<'_> = HashMap::new();
+            for slot in header.runtime_places.iter().flat_map(|place| &place.slots) {
+                if slot.by_name
+                    && let Some(name) = resolver.features.runtime_name(slot.name)
+                {
+                    let version = slot
+                        .version
+                        .and_then(|at| resolver.features.runtime_name(at));
+                    let how = (None, version.unwrap_or_default());
+                    data.entry(name).or_default().insert(how);
+                }
+            }
+            [code, data]
+        });
+        let alike = |name: &str| {
+            slots[0].iter().zip(&slots[1]).all(|(one, other)| {
+                match (one.get(name), other.get(name)) {
+                    (Some(one), Some(other)) => one == other,
+                    _ => true,
+                }
+            })
+        };
+        let defined: HashSet<&str> = definitions[0]
+            .keys()
+            .copied()
+            .filter(|name| definitions[1].contains_key(name) && alike(name))
+            .collect();
+        Some(Self {
+            definitions,
+            imported,
+            defined,
+        })
+    }
+
+    /// Only the names one build imports, only those both define, or both.
+    fn only(&self, imported: bool, defined: bool) -> Self {
+        let mut out = self.clone();
+        if !imported {
+            out.imported.clear();
+        }
+        if !defined {
+            out.defined.clear();
+        }
+        out
+    }
+
+    /// The features of a build (`side`) with these names bound alike.
+    pub fn features(&self, side: usize, features: &Features) -> Features {
+        features.rebound(&|slot: &super::features::RuntimeSlot| {
+            let name = features.runtime_name(slot.name)?;
+            if self.imported.contains(name) {
+                // Of what this build defines, not of an address that
+                // carries the name in one place of several.
+                (slot.pointer.is_none() || self.definitions[side].contains_key(name))
+                    .then_some((100, false))
+            } else if self.defined.contains(name) && slot.pointer.is_some() {
+                Some((101, true))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn rebound(&self, side: usize) -> Rebound<'a> {
+        let mut own: HashMap<u64, &str> = HashMap::new();
+        for (name, address) in &self.definitions[side] {
+            if let Some(name) = self.imported.get(*name) {
+                own.entry(*address)
+                    .and_modify(|known| *known = (*known).min(name))
+                    .or_insert(name);
+            }
+        }
+        Rebound {
+            imported: self.imported.clone(),
+            defined: self.defined.clone(),
+            own,
+        }
+    }
+
+    /// The build `resolver` is of, with `features` of [`Self::features`].
+    pub fn resolver<'b>(
+        &self,
+        side: usize,
+        resolver: &Resolver<'a>,
+        features: &'b Features,
+    ) -> Resolver<'b>
+    where
+        'a: 'b,
+    {
+        resolver.rebound(features, self.rebound(side))
+    }
+}
+
+/// Mark the pairs of which nothing differs but how names are bound: of the
+/// C++ runtime ([`change::RUNTIME`]) where `runtime`, else of any function
+/// ([`change::SYMBOL`]).
 ///
 /// The pairs whose instructions are the same and that differ are compared
 /// again as before, with one thing changed in both builds: a name that one
 /// imports and the other defines is itself, whoever defines it, and a slot
 /// bound by the name of what the image defines holds its address, as one
-/// bound directly does. Only names whose definition is proven to be the
-/// runtime's take part (see [`super::runtime`]). A pair that is then proven
-/// identical differs in no more than that. Any other stays as it was found,
-/// with all its kinds: one that is then only the same code says what is
+/// bound directly does. Of the runtime, only names whose definition is proven
+/// to be the runtime's take part (see [`super::runtime`]). A pair that is then
+/// proven identical differs in no more than that. Any other stays as it was
+/// found, with all its kinds: one that is then only the same code says what is
 /// unproven of it. Each of the two alone then says which the pair needs.
 #[allow(clippy::too_many_arguments)]
-fn runtime_bindings(
+fn bindings(
+    runtime: bool,
     (old, new): (&Side<'_>, &Side<'_>),
     (old_pair, new_pair): (&[Option<u32>], &[Option<u32>]),
     groups: &[(Vec<u32>, Vec<u32>)],
@@ -5761,13 +6020,15 @@ fn runtime_bindings(
     unclassified: &[Pair],
     pairs: &mut [Pair],
 ) {
-    let definitions = [old, new].map(|side| {
-        let bodies = &side.features.header.runtime_bodies;
-        super::runtime::definitions(side.resolver.index, bodies)
-    });
-    if definitions.iter().all(HashMap::is_empty) {
+    let resolvers = [&old.resolver, &new.resolver];
+    let names = if runtime {
+        BoundNames::of_the_runtime(resolvers)
+    } else {
+        BoundNames::of_every_function(resolvers)
+    };
+    let Some(names) = names else {
         return;
-    }
+    };
     let differ: Vec<usize> = (0..pairs.len())
         .filter(|at| {
             let pair = &pairs[*at];
@@ -5775,7 +6036,7 @@ fn runtime_bindings(
                 &old.features.functions[pair.old as usize],
                 &new.features.functions[pair.new as usize],
             );
-            !(pair.identical || pair.same_code)
+            !(pair.identical || pair.same_code || pair.is_binding() || pair.unproven != 0)
                 && old.features.strict_of(of) == new.features.strict_of(nf)
                 && old.features.constants_of(of) == new.features.constants_of(nf)
         })
@@ -5783,112 +6044,14 @@ fn runtime_bindings(
     if differ.is_empty() {
         return;
     }
-    // What a build imports: the names no symbol of its own has. Of a name
-    // that a program may define in the runtime's place, only what the build
-    // was linked to find in the runtime's library, by the version its slot
-    // asks for, is the runtime's.
-    let imports = [old, new].map(|side| {
-        let resolver = &side.resolver;
-        let slots = resolver.imports_at.iter();
-        let mut names: HashSet<&str> = slots
-            .filter(|(slot, _)| !resolver.defined_slots.contains_key(slot))
-            .map(|(_, name)| *name)
-            .collect();
-        for (_, name, version) in &side.features.header.import_versions {
-            if super::runtime::needs_body(name) && !super::runtime::is_version(version) {
-                names.remove(name.as_str());
-            }
-        }
-        names
-    });
-    let mut imported: HashSet<&str> = HashSet::new();
-    for (one, other) in [(0, 1), (1, 0)] {
-        let names = definitions[one].keys().copied();
-        imported.extend(
-            names.filter(|name| imports[other].contains(name) && !imports[one].contains(name)),
-        );
-    }
-    // How slots of code, and slots in data, are bound to what each build
-    // defines itself: where both builds bind a name so and not alike, that
-    // is another difference.
-    type Bound<'a> = HashMap<&'a str, BTreeSet<(Option<SlotLookup>, &'a str)>>;
-    let slots = [old, new].map(|side| {
-        let header = &side.features.header;
-        let mut code: Bound<'_> = HashMap::new();
-        for (_, name, version, _, lookup) in &header.defined_slots {
-            let how = (Some(*lookup), version.as_str());
-            code.entry(name).or_default().insert(how);
-        }
-        let mut data: Bound<'_> = HashMap::new();
-        for slot in header.runtime_places.iter().flat_map(|place| &place.slots) {
-            if slot.by_name
-                && let Some(name) = side.features.runtime_name(slot.name)
-            {
-                let version = slot.version.and_then(|at| side.features.runtime_name(at));
-                let how = (None, version.unwrap_or_default());
-                data.entry(name).or_default().insert(how);
-            }
-        }
-        [code, data]
-    });
-    let alike = |name: &str| {
-        slots[0]
-            .iter()
-            .zip(&slots[1])
-            .all(|(one, other)| match (one.get(name), other.get(name)) {
-                (Some(one), Some(other)) => one == other,
-                _ => true,
-            })
-    };
-    let defined: HashSet<&str> = definitions[0]
-        .keys()
-        .copied()
-        .filter(|name| definitions[1].contains_key(name) && alike(name))
-        .collect();
     let compare = |import: bool, by_name: bool, which: &[usize], pairs: &[Pair]| -> Vec<Pair> {
-        let chosen = |names: &HashSet<&'_ str>, wanted: bool| -> HashSet<String> {
-            let names = names.iter().filter(|_| wanted);
-            names.map(|name| (*name).to_owned()).collect()
-        };
-        let (imported, defined) = (chosen(&imported, import), chosen(&defined, by_name));
-        let bound = |side: usize| {
-            let features = [old, new][side].features;
-            let (imported, defined) = (&imported, &defined);
-            let own = &definitions[side];
-            move |slot: &super::features::RuntimeSlot| {
-                let name = features.runtime_name(slot.name)?;
-                if imported.contains(name) {
-                    // Of what this build defines, not of an address that
-                    // carries the name in one place of several.
-                    (slot.pointer.is_none() || own.contains_key(name)).then_some((100, false))
-                } else if defined.contains(name) && slot.pointer.is_some() {
-                    Some((101, true))
-                } else {
-                    None
-                }
-            }
-        };
+        let names = names.only(import, by_name);
         let features = [
-            old.features.rebound(&bound(0)),
-            new.features.rebound(&bound(1)),
+            names.features(0, old.features),
+            names.features(1, new.features),
         ];
-        let rebound = |side: usize| {
-            let mut own: HashMap<u64, &str> = HashMap::new();
-            for (name, address) in &definitions[side] {
-                if let Some(name) = imported.get(*name) {
-                    own.entry(*address)
-                        .and_modify(|known| *known = (*known).min(name.as_str()))
-                        .or_insert(name.as_str());
-                }
-            }
-            Rebound {
-                imported: imported.iter().map(String::as_str).collect(),
-                defined: defined.iter().map(String::as_str).collect(),
-                own,
-            }
-        };
-        let old = &old.rebound(&features[0], rebound(0));
-        let new = &new.rebound(&features[1], rebound(1));
+        let old = &old.rebound(&features[0], names.rebound(0));
+        let new = &new.rebound(&features[1], names.rebound(1));
         let (old_deep, new_deep) = (DeepKeys::default(), DeepKeys::default());
         let (old_groups, new_groups) = &group_keys(
             old,
@@ -5949,26 +6112,47 @@ fn runtime_bindings(
         let differ = differ.iter().copied();
         differ.filter(|at| found[*at].identical).collect()
     };
+    let mut only = alone(&both);
     for at in &differ {
         if both[*at].same_code {
             pairs[*at].unproven = both[*at].unproven;
+            // Which bindings differ is said of these too.
+            if !runtime {
+                only.push(*at);
+            }
         }
     }
-    let only = alone(&both);
     if only.is_empty() {
         return;
     }
     let import = compare(true, false, &only, pairs);
     let by_name = compare(false, true, &only, pairs);
+    let [of_import, of_by_name] = if runtime {
+        [change::RUNTIME_IMPORT, change::RUNTIME_BY_NAME]
+    } else {
+        [change::SYMBOL_IMPORT, change::SYMBOL_BY_NAME]
+    };
     for at in only {
         let pair = &mut pairs[at];
-        pair.changes = if import[at].identical {
-            change::RUNTIME_IMPORT
-        } else if by_name[at].identical {
-            change::RUNTIME_BY_NAME
+        let suffices = |found: &Pair| found.identical || both[at].same_code && found.same_code;
+        let which = if suffices(&import[at]) {
+            of_import
+        } else if suffices(&by_name[at]) {
+            of_by_name
         } else {
-            change::RUNTIME
+            of_import | of_by_name
         };
+        if !runtime {
+            // With the other kinds: a definition another module may take
+            // the place of, or an import, may do something else.
+            pair.changes |= which;
+        }
+        if both[at].same_code {
+            continue;
+        }
+        if runtime {
+            pair.changes = which;
+        }
         pair.assumes = both[at].assumes;
         pair.enters_changed = false;
         pair.similarity = pair.similarity.min(999);

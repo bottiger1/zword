@@ -965,3 +965,10 @@ for e in base moved body slot grown_class entry grown_table text behind construc
   # cl /nologo /O2 /std:c++17 /EHsc /MD /LD /w /DEDIT_$e /Brepro /Tp pointers.cc /Fe:pointers_$e.dll /link /Brepro
 done
 gzip -9nf pointers_*.so
+
+# bound.cc, by g++ 13: calls bound by name, and by -Bsymbolic to the address.
+S="-O2 -g0 -fPIC -shared -nostdlib -Wl,--hash-style=gnu"
+g++ $S -o bound_name.so bound.cc
+g++ $S -Wl,-Bsymbolic -o bound_direct.so bound.cc
+g++ $S -Wl,-Bsymbolic -o bound_direct_edit.so -DEDIT bound.cc
+gzip -9nf bound_*.so
