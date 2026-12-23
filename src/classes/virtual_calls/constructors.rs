@@ -1,20 +1,27 @@
-//! What a function leaves in the object its first argument points to, for the
-//! functions that write the address of a virtual table.
+//! What a function does to the virtual table pointer of an object: one it
+//! builds itself, or one it is passed a pointer to.
 //!
-//! The class model lists such a function as a constructor of the table's
-//! class, which it need not be: it may build an object in its own frame or
-//! on the heap (a constructor the compiler inlined there), or build a member
-//! of the object it is given. A call to it says something about an object
-//! the caller passes only when
+//! The class model lists every function that writes the address of a table as
+//! a constructor of the table's class, which it need not be: it may build an
+//! object in its own frame or on the heap (a constructor the compiler inlined
+//! there), or a member of the object it is given. And an object may be built
+//! by a function that writes no table itself, or in the room of another
+//! object, through any pointer to it.
 //!
-//! - the function's symbol names it a constructor, or
-//! - its own code leaves a table's address at a constant offset from its
-//!   first argument on every path it returns on ([`Written`]).
+//! So there are three answers ([`State`]): an object of a class was built
+//! there last on every path, nothing was built there on any path, or it is
+//! not known. The last one is the answer wherever the code does not show one
+//! of the others: a table written through a pointer read from memory, a call
+//! that gets the object's address and is not read, paths that disagree. A
+//! class is named only where every step from the building of the object to
+//! its use is known.
 //!
-//! The second is read from the function's SSA values, built from the image
-//! when a caller is asked about, once per function.
+//! What a callee does is read from its SSA values, built from the image when
+//! a caller is asked about. One hole is left open: a callee that kept the
+//! address of the object it was given may build there in a later call that
+//! does not get the address.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::{Found, Op, Root, Target, ValueId, Walk};
@@ -28,40 +35,62 @@ const LIMITS: Limits = Limits {
     max_instructions: 8192,
     max_blocks: 1024,
 };
-/// Stores and calls looked at per place of one function.
+/// Stores and calls looked at in one function.
 const MAX_WALK: usize = 4096;
-/// Places in one object.
-const MAX_PLACES: usize = 64;
-/// Constructors inside constructors looked into.
+/// What a look behind a virtual call costs of these steps. Each is a walk
+/// inside the last, and in a loop the call comes before itself.
+const VIRTUAL_CALL_STEPS: usize = 64;
+/// Calls inside calls looked into.
 const MAX_DEPTH: u32 = 4;
+/// Classes derived from one looked at.
+const MAX_DERIVED: usize = 256;
 /// Images whose answers one process keeps.
 const MAX_IMAGES: usize = 4;
 
-/// What a function leaves in the object its first argument points to.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct Written {
-    /// The table whose address is at an offset from the argument on every
-    /// return, by offset.
-    pub tables: Vec<(i64, usize)>,
-    /// It may write a table's address into the object elsewhere, or on some
-    /// path only, or its code is not understood.
-    pub maybe: bool,
+/// What the code up to some point has done at the place of an object's
+/// virtual table pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum State {
+    /// This was built there last, on every path.
+    Built(Found),
+    /// No table's address was written there on any path.
+    Untouched,
+    Unknown,
 }
 
-impl Written {
-    fn unknown() -> Self {
-        Self {
-            tables: Vec::new(),
-            maybe: true,
-        }
-    }
+/// How much a look at the place takes into account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Look {
+    /// Writes and calls that are given the object itself, where the function
+    /// is known to write tables. It finds what shows; it proves nothing.
+    Near,
+    /// Also writes through pointers that may be to the object.
+    First,
+    /// Every call counts unless its code shows that it leaves the object
+    /// alone.
+    Sure,
+}
 
-    pub fn at(&self, offset: i64) -> Option<usize> {
-        self.tables
-            .iter()
-            .find(|&&(at, _)| at == offset)
-            .map(|&(_, table)| table)
-    }
+/// The place of a virtual table pointer, seen from one function.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Thing {
+    pub root: Root,
+    /// The offset from `root`; `None` stands for all of them, for a pointer
+    /// that may be one to the object.
+    pub offset: Option<i64>,
+    /// It lies in the frame of a caller.
+    pub framed: bool,
+}
+
+/// A question about a function: what it does to the object an argument
+/// points to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Asked {
+    function: u64,
+    /// The position of its argument register.
+    argument: usize,
+    offset: Option<i64>,
+    framed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,10 +105,10 @@ enum Kind {
 #[derive(Debug, Default)]
 pub(crate) struct Memo {
     kinds: HashMap<u64, Kind>,
-    /// By function and the depth still allowed: an answer that looked less
+    /// By question and the depth still allowed: an answer that looked less
     /// deep must not stand for one that may look deeper, or answers would
     /// depend on what was asked before.
-    written: Mutex<HashMap<(u64, u32), Arc<Written>>>,
+    states: Mutex<HashMap<(Asked, u32), State>>,
 }
 
 impl Memo {
@@ -118,7 +147,7 @@ impl Memo {
         }
         Self {
             kinds,
-            written: Mutex::default(),
+            states: Mutex::default(),
         }
     }
 
@@ -145,16 +174,6 @@ impl Memo {
     }
 }
 
-/// What a direct call says about the object passed as its first argument.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Effect {
-    /// The function writes no table's address that is known of.
-    None,
-    /// A constructor of the class.
-    Constructs(usize),
-    Writes(Arc<Written>),
-}
-
 /// The constructors of one image, as one resolution asks for them.
 #[derive(Clone, Copy)]
 pub(crate) struct Constructors<'a> {
@@ -172,40 +191,50 @@ impl<'a> Constructors<'a> {
         }
     }
 
-    pub(super) fn effect(&self, model: &ClassModel, function: u64) -> Effect {
-        match self.memo.kinds.get(&function) {
-            None => Effect::None,
-            Some(&Kind::Named(class)) => Effect::Constructs(class),
-            Some(Kind::Writer) => Effect::Writes(self.written(model, function)),
-        }
+    /// Whether the function is known to write a table's address.
+    fn writes(&self, function: u64) -> bool {
+        self.memo.kinds.contains_key(&function)
     }
 
-    fn written(&self, model: &ClassModel, function: u64) -> Arc<Written> {
+    fn state(&self, model: &ClassModel, asked: Asked) -> State {
+        if let (Some(&Kind::Named(class)), 0, Some(offset)) = (
+            self.memo.kinds.get(&asked.function),
+            asked.argument,
+            asked.offset,
+        ) {
+            let mut tables = model.classes[class]
+                .vtables
+                .iter()
+                .copied()
+                .filter(|&table| model.vtables[table].offset == offset);
+            let table = tables.next();
+            if table.is_some() || offset == 0 {
+                return State::Built(Found {
+                    class,
+                    offset,
+                    table: table.filter(|_| tables.next().is_none()),
+                });
+            }
+        }
         let (Some(image), Some(depth)) = (self.image, self.depth.checked_sub(1)) else {
-            return Arc::new(Written::unknown());
+            return State::Unknown;
         };
-        let key = (function, depth);
-        let known = |key| {
+        let states = || {
             self.memo
-                .written
+                .states
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .get(&key)
-                .cloned()
         };
-        if let Some(known) = known(key) {
+        let known = states().get(&(asked, depth)).copied();
+        if let Some(known) = known {
             return known;
         }
         let inner = Self { depth, ..*self };
-        let found = Arc::new(read(image, model, function, &inner).unwrap_or_else(Written::unknown));
+        let found = read(image, model, asked, &inner).unwrap_or(State::Unknown);
         // A failed read of the image may have shown an unreadable function
         // as a shorter one.
         if image.capture_failure().is_none() {
-            self.memo
-                .written
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .insert(key, found.clone());
+            states().insert((asked, depth), found);
         }
         found
     }
@@ -214,16 +243,16 @@ impl<'a> Constructors<'a> {
 fn read(
     image: &Image,
     model: &ClassModel,
-    function: u64,
+    asked: Asked,
     inner: &Constructors<'_>,
-) -> Option<Written> {
-    let graph = analysis::analyze_function(image, function, LIMITS).ok()?;
+) -> Option<State> {
+    let graph = analysis::analyze_function(image, asked.function, LIMITS).ok()?;
     if pipeline::has_unaccounted_gaps(&graph) || catches(&graph) {
         return None;
     }
     let (values, convention) = pipeline::values_of(&graph)?;
     drop(graph);
-    Walk::new(&values, convention, model).written(inner)
+    Walk::new(&values, convention, model).left_behind(asked, inner)
 }
 
 /// Whether a handler of the function may catch an exception: the function may
@@ -243,167 +272,464 @@ fn catches(graph: &FunctionGraph) -> bool {
     })
 }
 
-/// Where a write of a table's address goes, as seen from the object the
-/// first argument points to.
-pub(super) enum Place {
-    /// At this offset from it.
-    Inside(i64),
-    /// To the function's frame, a fixed address, a fresh object or what a
-    /// pointer read from memory points to: not that object, whose class no
-    /// such write changes.
-    Elsewhere,
-    Unknown,
-}
-
 impl Walk<'_> {
-    /// [`Written`] of this function; `None` when it does not return in a way
-    /// that is understood.
-    fn written(&self, ctors: &Constructors<'_>) -> Option<Written> {
-        let mut places = BTreeSet::new();
-        let mut maybe = false;
-        let mut object = None;
-        for value in &self.f.values {
-            let Op::Store { addr, v, .. } = &value.op else {
-                continue;
-            };
-            let Some(sure) = self.stores_table(*v) else {
-                continue;
-            };
-            let (root, offset) = self.object(*addr);
-            match self.place(root, offset) {
-                Place::Inside(offset) => {
-                    maybe |= !sure || object.is_some_and(|known| known != root);
-                    object = Some(root);
-                    places.insert(offset);
-                }
-                Place::Elsewhere => {}
-                Place::Unknown => maybe = true,
-            }
-        }
-        let mut ends = Vec::new();
+    /// What this function has done to the object an argument points to when
+    /// it returns; `None` when it does not return in a way that is
+    /// understood.
+    fn left_behind(&self, asked: Asked, ctors: &Constructors<'_>) -> Option<State> {
+        let var = *self.args.get(asked.argument)?;
+        // An argument the function never reads still points somewhere.
+        let root = var
+            .and_then(|var| {
+                let op = Op::LiveIn(var);
+                self.f.values.iter().position(|value| value.op == op)
+            })
+            .map_or(ValueId::MAX, |id| id as ValueId);
+        let thing = Thing {
+            root: Root::Value(root),
+            offset: asked.offset,
+            framed: asked.framed,
+        };
+        let mut left: Option<State> = None;
+        let mut budget = MAX_WALK;
         for block in &self.f.blocks {
-            match &block.term {
+            let (memory, last) = match &block.term {
                 hir::Terminator::Return { values, .. } => {
                     let memory = values.iter().find_map(|&(loc, value)| {
                         matches!(loc, hir::RetLoc::Memory(_)).then_some(value)
                     });
-                    ends.push((memory?, None));
+                    (memory?, None)
                 }
-                hir::Terminator::TailCall { site, .. } => ends.push((site.mem, Some(&**site))),
+                hir::Terminator::TailCall { site, .. } => (site.mem, Some(&**site)),
                 hir::Terminator::IndirectJump { targets, .. } if targets.is_empty() => return None,
                 hir::Terminator::Unrecovered { .. } => return None,
-                _ => {}
-            }
-        }
-        let mut tables = Vec::new();
-        if let Some(root) = object
-            && !ends.is_empty()
-        {
-            if places.len() > MAX_PLACES {
+                _ => continue,
+            };
+            let state = last
+                .and_then(|site| self.through_call(site, &thing, ctors, Look::Sure, &mut budget))
+                .unwrap_or_else(|| self.state(&thing, memory, ctors, Look::Sure, &mut budget));
+            if state == State::Unknown || *left.get_or_insert(state) != state {
                 return None;
             }
-            for offset in places {
-                let mut budget = MAX_WALK;
-                let mut found = None;
-                let same = ends.iter().all(|&(memory, last)| {
-                    let table = self
-                        .object_table_at_end(root, offset, memory, last, ctors, &mut budget)
-                        .and_then(|found| found.table);
-                    table.is_some() && *found.get_or_insert(table) == table
-                });
-                match found.flatten().filter(|_| same) {
-                    Some(table) => tables.push((offset, table)),
-                    None => maybe = true,
+        }
+        left.filter(|&state| !self.is_undone(state, &thing))
+    }
+
+    /// Whether the function ends the life of the object: a destructor puts
+    /// back the tables of the bases, which are written after the table of a
+    /// class derived from them. A constructor writes them in the other order.
+    fn is_undone(&self, state: State, thing: &Thing) -> bool {
+        let State::Built(found) = state else {
+            return false;
+        };
+        self.f.values.iter().any(|value| {
+            let Op::Store { addr, v, .. } = &value.op else {
+                return false;
+            };
+            let Some(derived) = self
+                .constant(*v, 4)
+                .and_then(|value| self.model.by_address.get(&value))
+                .and_then(|&table| self.model.vtables[table].class)
+            else {
+                return false;
+            };
+            let (root, at) = self.object(*addr);
+            derived != found.class
+                && self.is_same(root, thing.root)
+                && Some(at) == thing.offset
+                && self
+                    .model
+                    .descendants(found.class, MAX_DERIVED)
+                    .contains(&derived)
+        })
+    }
+
+    /// What was done at the place up to memory state `mem`, on every path.
+    pub(super) fn state(
+        &self,
+        thing: &Thing,
+        mem: hir::MemId,
+        ctors: &Constructors<'_>,
+        look: Look,
+        budget: &mut usize,
+    ) -> State {
+        let mut found: Option<State> = None;
+        let mut work = vec![mem];
+        // A state already looked at adds nothing: what reaches it was
+        // counted then, and a loop hands on what entered it.
+        let mut seen = HashSet::new();
+        while let Some(mut mem) = work.pop() {
+            let end = loop {
+                if !seen.insert(mem) {
+                    break None;
                 }
+                let Some(left) = budget.checked_sub(1) else {
+                    return State::Unknown;
+                };
+                *budget = left;
+                match self.op(mem) {
+                    Some(Op::LiveIn(_)) => break Some(State::Untouched),
+                    Some(Op::Store { mem_in, addr, v }) => {
+                        if let Some(end) = self.through_store(*addr, *v, thing, look) {
+                            break Some(end);
+                        }
+                        mem = *mem_in;
+                    }
+                    Some(Op::Phi { inputs, .. }) => {
+                        work.extend(inputs.iter().map(|&(_, input)| input));
+                        break None;
+                    }
+                    Some(Op::CallResult {
+                        call,
+                        loc: hir::RetLoc::Memory(_),
+                    }) => {
+                        let Some(Op::Call(site)) = self.op(*call) else {
+                            return State::Unknown;
+                        };
+                        if let Some(end) = self.through_call(site, thing, ctors, look, budget) {
+                            break Some(end);
+                        }
+                        mem = site.mem;
+                    }
+                    // An atomic operation or a copy.
+                    Some(Op::Result { of, .. }) if look == Look::Near => {
+                        let Some(before) = self.memory_before(*of) else {
+                            return State::Unknown;
+                        };
+                        mem = before;
+                    }
+                    _ => return State::Unknown,
+                }
+            };
+            if let Some(end) = end
+                && (end == State::Unknown || *found.get_or_insert(end) != end)
+            {
+                return State::Unknown;
             }
         }
-        Some(Written { tables, maybe })
+        found.unwrap_or(State::Unknown)
     }
 
-    fn object_table_at_end(
-        &self,
-        root: Root,
-        offset: i64,
-        memory: ValueId,
-        last: Option<&hir::CallSite>,
-        ctors: &Constructors<'_>,
-        budget: &mut usize,
-    ) -> Option<Found> {
-        if let Some(site) = last
-            && let Some(step) = self.through_call(site, root, offset, ctors)
-        {
-            return step;
-        }
-        self.object_class(root, offset, memory, ctors, budget)
-    }
-
-    /// Whether `value` is a table's address, for certain or on some path;
-    /// `None` when it is none.
-    fn stores_table(&self, value: ValueId) -> Option<bool> {
-        let table = |id| {
-            self.constant(id, 4)
-                .is_some_and(|value| self.model.by_address.contains_key(&value))
+    fn memory_before(&self, intrinsic: ValueId) -> Option<hir::MemId> {
+        let Some(Op::Intrinsic { args, .. }) = self.op(intrinsic) else {
+            return None;
         };
-        if table(value) {
-            return Some(true);
+        args.iter()
+            .copied()
+            .find(|&arg| self.f.value(arg).class == hir::Class::Mem)
+    }
+
+    /// What a store does at the place; `None` when nothing.
+    fn through_store(&self, addr: ValueId, v: ValueId, thing: &Thing, look: Look) -> Option<State> {
+        let (root, at) = self.object(addr);
+        if self.is_same(root, thing.root)
+            && let Some(offset) = thing.offset
+        {
+            let width = i64::from(self.bits(v).div_ceil(8)).max(1);
+            if at.saturating_add(width) <= offset || at >= offset.saturating_add(8) {
+                return None;
+            }
+            let table = (at == offset && self.bits(v) == 64)
+                .then(|| self.constant(v, 4))
+                .flatten()
+                .and_then(|value| self.model.by_address.get(&value))
+                .and_then(|&table| self.found(table));
+            return Some(table.map_or(State::Unknown, State::Built));
         }
+        // Any other value written where the pointer may be would leave no
+        // object there.
+        (look != Look::Near
+            && self.may_hold_table(v)
+            && !self.is_apart(root, thing, &mut HashSet::new()))
+        .then_some(State::Unknown)
+    }
+
+    /// Whether a table's address may be `value` or a part of it, by the
+    /// constants it is made from. A pointer read from memory is taken for
+    /// none: only an object's own table pointer is written so, in a
+    /// constructor that is passed its tables.
+    fn may_hold_table(&self, value: ValueId) -> bool {
         let mut seen = HashSet::from([value]);
         let mut work = vec![value];
         while let Some(id) = work.pop() {
-            let inputs: Vec<ValueId> = match self.op(id) {
-                Some(Op::Phi { inputs, .. }) => inputs.iter().map(|&(_, input)| input).collect(),
-                Some(Op::Select { t, f, .. }) => vec![*t, *f],
-                _ => continue,
-            };
-            for input in inputs {
-                if table(input) || seen.len() > 64 {
-                    return Some(false);
+            if self
+                .constant(id, 4)
+                .is_some_and(|value| self.model.by_address.contains_key(&value))
+                || seen.len() > 64
+            {
+                return true;
+            }
+            match self.op(id) {
+                Some(Op::Load { addr, .. }) => {
+                    // Two of them, kept in read-only data.
+                    if self.bits(id) > 64 && self.constant(*addr, 4).is_some() {
+                        return true;
+                    }
                 }
-                if seen.insert(input) {
-                    work.push(input);
-                }
+                Some(Op::CallResult { .. }) | None => {}
+                Some(op) => op.for_each_operand(|input| {
+                    if seen.insert(input) {
+                        work.push(input);
+                    }
+                }),
             }
         }
-        None
+        false
     }
 
-    pub(super) fn place(&self, root: Root, offset: i64) -> Place {
+    /// Whether both are the same pointer.
+    fn is_same(&self, a: Root, b: Root) -> bool {
+        a == b
+            || self
+                .param_of(a)
+                .is_some_and(|a| Some(a) == self.param_of(b))
+    }
+
+    /// Whether no pointer made from `root` points into the object: one is
+    /// to this function's frame and the other older than it, or one is a
+    /// fixed address and the other in a frame.
+    fn is_apart(&self, root: Root, thing: &Thing, seen: &mut HashSet<ValueId>) -> bool {
+        if self.is_same(root, thing.root) {
+            return false;
+        }
+        let older = |root: Root| match root {
+            Root::Sp => false,
+            Root::Value(id) => {
+                id == ValueId::MAX || matches!(self.op(id), Some(Op::LiveIn(_) | Op::Const(_)))
+            }
+        };
         let Root::Value(id) = root else {
-            return Place::Elsewhere;
+            return older(thing.root);
         };
         match self.op(id) {
-            Some(Op::Const(_)) => Place::Elsewhere,
-            Some(Op::LiveIn(_)) => match self.param_of(root) {
-                Some(1) => Place::Inside(offset),
-                Some(_) => Place::Elsewhere,
-                None => Place::Unknown,
-            },
-            // A pointer kept in the frame may be the argument itself.
-            Some(Op::Load { addr, .. }) => match self.parts(*addr) {
-                (Root::Sp, _) => Place::Unknown,
-                _ => Place::Elsewhere,
-            },
-            // A callee may hand back the pointer it was given, as an MSVC
-            // constructor does.
-            Some(Op::CallResult {
-                call,
-                loc: hir::RetLoc::Integer(_),
-            }) => {
-                let Some(Op::Call(site)) = self.op(*call) else {
-                    return Place::Unknown;
+            Some(Op::Const(_)) => thing.root == Root::Sp || thing.framed,
+            Some(Op::LiveIn(_)) => thing.root == Root::Sp,
+            Some(Op::Phi { .. } | Op::Select { .. }) => {
+                if !seen.insert(id) {
+                    // Around a loop: what enters it decides.
+                    return true;
+                }
+                let inputs: Vec<ValueId> = match self.op(id) {
+                    Some(Op::Phi { inputs, .. }) => {
+                        inputs.iter().map(|&(_, input)| input).collect()
+                    }
+                    Some(Op::Select { t, f, .. }) => vec![*t, *f],
+                    _ => return false,
                 };
-                let given = matches!(site.target, Target::Indirect { .. })
-                    || site.args.iter().any(|arg| {
-                        let (root, _) = self.object(arg.value);
-                        !matches!(self.place(root, 0), Place::Elsewhere)
-                    });
-                if given {
-                    Place::Unknown
+                seen.len() <= 64
+                    && inputs
+                        .iter()
+                        .all(|&input| self.is_apart(self.object(input).0, thing, seen))
+            }
+            _ => false,
+        }
+    }
+
+    /// What a call does at the place; `None` when nothing.
+    pub(super) fn through_call(
+        &self,
+        site: &hir::CallSite,
+        thing: &Thing,
+        ctors: &Constructors<'_>,
+        look: Look,
+        budget: &mut usize,
+    ) -> Option<State> {
+        let function = match site.target {
+            Target::Direct { address } => Some(address),
+            Target::Indirect { .. } => None,
+        };
+        if look != Look::Sure && function.is_none_or(|function| !ctors.writes(function)) {
+            return None;
+        }
+        // The arguments that point to the object or to what it is part of,
+        // and those that may.
+        let mut given: Option<(usize, i64)> = None;
+        let mut maybe = Vec::new();
+        for (argument, var) in self.args.iter().enumerate() {
+            let Some(arg) = var.and_then(|var| {
+                site.args
+                    .iter()
+                    .find(|arg| arg.loc == hir::ArgLoc::Register(var))
+            }) else {
+                continue;
+            };
+            let (root, at) = self.object(arg.value);
+            if self.is_same(root, thing.root) {
+                match thing.offset {
+                    // Further on in the object, or behind it.
+                    Some(offset) if at > offset => {}
+                    Some(_) if given.is_some_and(|(_, known)| known >= at) => {}
+                    Some(_) => given = Some((argument, at)),
+                    None => maybe.push(argument),
+                }
+            } else if self.may_be_pointer(arg.value)
+                && !self.is_apart(root, thing, &mut HashSet::new())
+            {
+                maybe.push(argument);
+            }
+        }
+        // A tail call's arguments on the stack are not asked about.
+        if look == Look::Sure
+            && site.stack.iter().any(|&value| {
+                let (root, at) = self.object(value);
+                if self.is_same(root, thing.root) {
+                    thing.offset.is_none_or(|offset| at <= offset)
                 } else {
-                    Place::Elsewhere
+                    self.may_be_pointer(value) && !self.is_apart(root, thing, &mut HashSet::new())
+                }
+            })
+        {
+            return Some(State::Unknown);
+        }
+        let ask = |argument, offset| {
+            function.map_or(State::Unknown, |function| {
+                let asked = Asked {
+                    function,
+                    argument,
+                    offset,
+                    framed: thing.framed || thing.root == Root::Sp,
+                };
+                ctors.state(self.model, asked)
+            })
+        };
+        // The answer for one argument covers the others: the callee's
+        // arguments may all point to the same object there.
+        if let (Some((argument, at)), Some(offset)) = (given, thing.offset) {
+            if let Target::Indirect { value } = site.target {
+                // A virtual function of the object itself, whose table is
+                // known.
+                let Some(left) = budget.checked_sub(VIRTUAL_CALL_STEPS) else {
+                    return Some(State::Unknown);
+                };
+                *budget = left;
+                let before = self.state(thing, site.mem, ctors, look, budget);
+                let Some(function) = self.virtual_target(value, thing, before, ctors, budget)
+                else {
+                    return Some(State::Unknown);
+                };
+                let asked = Asked {
+                    function,
+                    argument,
+                    offset: Some(offset - at),
+                    framed: thing.framed || thing.root == Root::Sp,
+                };
+                return Some(match ctors.state(self.model, asked) {
+                    State::Untouched => before,
+                    state => state,
+                });
+            }
+            return match ask(argument, Some(offset - at)) {
+                State::Untouched => None,
+                state => Some(state),
+            };
+        }
+        if look != Look::Near
+            && maybe
+                .into_iter()
+                .any(|argument| ask(argument, None) != State::Untouched)
+        {
+            return Some(State::Unknown);
+        }
+        (look == Look::Sure && self.is_shared(thing, site)).then_some(State::Unknown)
+    }
+
+    /// The function a virtual call with target `value` runs, where the call
+    /// is one of the object at `thing`, in state `before` there.
+    fn virtual_target(
+        &self,
+        value: ValueId,
+        thing: &Thing,
+        before: State,
+        ctors: &Constructors<'_>,
+        budget: &mut usize,
+    ) -> Option<u64> {
+        let State::Built(Found {
+            table: Some(table), ..
+        }) = before
+        else {
+            return None;
+        };
+        let load = self.vtable_shape(value)?;
+        if !self.is_same(load.root, thing.root)
+            || Some(load.offset) != thing.offset
+            || self.state(thing, load.mem, ctors, Look::Sure, budget) != before
+        {
+            return None;
+        }
+        match self.model.vtables[table].slots.get(load.slot)? {
+            SlotTarget::Code(function) => Some(*function),
+            _ => None,
+        }
+    }
+
+    fn may_be_pointer(&self, value: ValueId) -> bool {
+        self.bits(value) >= 64
+            && match self.op(self.follow(value)) {
+                Some(Op::Ext { v, .. }) => self.bits(*v) >= 64,
+                Some(Op::Cmp { .. } | Op::Cond { .. } | Op::FlagBit { .. }) => false,
+                _ => true,
+            }
+    }
+
+    /// Whether the function itself keeps the object's address where a call
+    /// that is not passed it in a register may find it: outside its frame,
+    /// in a part of the frame the call gets a pointer to, or in a slot it
+    /// never reads itself, as an argument on the stack.
+    fn is_shared(&self, thing: &Thing, site: &hir::CallSite) -> bool {
+        self.kept_addresses().iter().any(|&(held, at, to, slot)| {
+            self.is_same(held, thing.root)
+                && thing.offset.is_none_or(|offset| at <= offset)
+                && (to != Root::Sp
+                    || !self.reads_slot(slot)
+                    || site.args.iter().any(|arg| {
+                        let (root, at) = self.object(arg.value);
+                        root == Root::Sp && at <= slot
+                    }))
+        })
+    }
+
+    fn reads_slot(&self, slot: i64) -> bool {
+        self.f.values.iter().any(|value| {
+            matches!(&value.op, Op::Load { addr, .. } if self.parts(*addr) == (Root::Sp, slot))
+        })
+    }
+
+    /// The pointers the function stores: root and offset of the pointer, and
+    /// of where it is stored.
+    fn kept_addresses(&self) -> &[(Root, i64, Root, i64)] {
+        self.kept.get_or_init(|| {
+            let mut kept = Vec::new();
+            for value in &self.f.values {
+                let Op::Store { addr, v, .. } = &value.op else {
+                    continue;
+                };
+                if self.bits(*v) < 64 {
+                    continue;
+                }
+                let (to, slot) = self.object(*addr);
+                // Two pointers may be put together in one wide store.
+                let mut seen = HashSet::from([*v]);
+                let mut work = vec![*v];
+                while let Some(id) = work.pop() {
+                    let (held, at) = self.object(id);
+                    let is_pointer = self.bits(id) == 64;
+                    if is_pointer {
+                        kept.push((held, at, to, slot));
+                    }
+                    let joins = matches!(self.op(id), Some(Op::Phi { .. } | Op::Select { .. }));
+                    if (!is_pointer || joins)
+                        && !matches!(self.op(id), Some(Op::Load { .. } | Op::CallResult { .. }))
+                        && let Some(op) = self.op(id)
+                    {
+                        op.for_each_operand(|input| {
+                            if seen.len() <= 64 && seen.insert(input) {
+                                work.push(input);
+                            }
+                        });
+                    }
                 }
             }
-            _ => Place::Unknown,
-        }
+            kept
+        })
     }
 }

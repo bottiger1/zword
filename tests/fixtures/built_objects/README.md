@@ -14,10 +14,21 @@ the first kinds (it is no `Finder`); the `on_*` call one of an object that
 was built (`on_board` and `on_either` of a `Board`, the others of a
 `Finder`).
 
+`rebuilt.cpp` (`rebuilt-gcc-O1.so`, `rebuilt-gcc-O2.so`, stripped, and
+`rebuilt-msvc-O1.dll`, `rebuilt-msvc-O2.dll`, by the same compilers) builds a
+`Box` in the room of a `Round`: through a pointer read from memory, handed
+back by a call, kept in a global or a structure, chosen on two paths, in a
+loop, as an argument on the stack. The calls of the exported `box_*` are ones
+of the `Box`, that of `round_touched` one of the `Round`. `saw_then_paint`
+has objects of two scopes in one room. Built with `-DMAIN` it prints the
+class each call runs (1 Round, 2 Box, 3 Paint, 5 Saw).
+
 `typed.cpp` has virtual calls on parameters whose class is in the function's
 symbol: after the address of a result returned in memory (`Owner::ask`),
 after a floating-point parameter (`scaled`), and through a cast to a derived
-class, in a slot the declared class does not have (`hollow`).
+class, in a slot the declared class does not have (`hollow`); in a member of
+a class without a virtual function (`Kit::both`), which the symbol does not
+tell from a namespace's function; and in one that never returns (`endless`).
 
 | File | SHA-256 |
 |---|---|
@@ -25,5 +36,9 @@ class, in a slot the declared class does not have (`hollow`).
 | `gcc-O2.so` | `6b1caabca9f0387aa5d88a589298907e21a33f022cbe31a62bf91ff9c3de2351` |
 | `msvc-O2.dll` | `db13b46990ac852130ed328290a2aea741ba732c6baf410cb49a074b3b6fbd54` |
 | `msvc-Od.dll` | `4f648d6838fe7cc84cdaf5ed86360c687b8c7a42cec1a1b80151c6684c6b3a31` |
-| `typed-O0.so` | `591f9ad0f4688e3246020c042f88ef52466dfd644fd8080af21e9642f8a22daa` |
-| `typed-O2.so` | `96a4de54b97087e537792ac127f61b7f85a9be10a5dd4d93457ef230225c1d9c` |
+| `rebuilt-gcc-O1.so` | `9a124df4c32a0f4a51240348dbb1bf9468bcd0c4640c340e133b837d01b258fb` |
+| `rebuilt-gcc-O2.so` | `b34b410dad145cebccd79079861f13c93641c05122677b7965cce25413445bc5` |
+| `rebuilt-msvc-O1.dll` | `c5e1166089ef9ec0e99d6b92893d2f3da94a183b7486293dc879f4adfd6a22c9` |
+| `rebuilt-msvc-O2.dll` | `596aae520006832dd5e77939ea5d746d5b4f619c8e842dd378e21ee53e5f2487` |
+| `typed-O0.so` | `c0b09938d44b663da0e180f07f1de120fd4869e8dfbaf04fcb6d69cf17ee3006` |
+| `typed-O2.so` | `419e521839a053271f896ced6c91a93b22b90c1d93ae64ac095284f167583ed5` |

@@ -60,7 +60,7 @@ use crate::ssa::Variable;
 
 mod constructors;
 pub(crate) use constructors::{Constructors, Memo};
-use constructors::{Effect, Place};
+use constructors::{Look, State, Thing};
 
 /// Virtual call sites read per function.
 pub const MAX_SITES: usize = 4096;
@@ -560,6 +560,7 @@ struct Walk<'a> {
     model: &'a ClassModel,
     convention: Option<crate::ir::CallConvention>,
     aliasing: OnceCell<Aliasing>,
+    kept: OnceCell<Vec<(Root, i64, Root, i64)>>,
     sp: Option<VarId>,
     args: Vec<Option<VarId>>,
     /// x86-64 rax when it is not an argument register (CFG dispatch).
@@ -600,6 +601,7 @@ impl<'a> Walk<'a> {
             model,
             convention,
             aliasing: OnceCell::new(),
+            kept: OnceCell::new(),
             sp,
             args,
             rax,
@@ -912,26 +914,17 @@ impl<'a> Walk<'a> {
         let Target::Direct { address } = site.target else {
             return None;
         };
-        let (root, offset) = self.first_argument(site)?;
-        if root != load.root {
+        let thing = Thing {
+            root: load.root,
+            offset: Some(load.offset),
+            framed: false,
+        };
+        let mut budget = MAX_STORE_WALK;
+        let State::Built(Found {
+            table: Some(table), ..
+        }) = self.through_call(site, &thing, ctors, Look::Sure, &mut budget)?
+        else {
             return None;
-        }
-        let subobject = load.offset.checked_sub(offset)?;
-        let table = match ctors.effect(self.model, address) {
-            Effect::None => return None,
-            Effect::Constructs(class) => {
-                let mut tables = self.model.classes[class]
-                    .vtables
-                    .iter()
-                    .copied()
-                    .filter(|&table| self.model.vtables[table].offset == subobject);
-                let table = tables.next()?;
-                if tables.next().is_some() {
-                    return None;
-                }
-                table
-            }
-            Effect::Writes(written) => written.at(subobject)?,
         };
         Some((
             table,
@@ -940,16 +933,6 @@ impl<'a> Walk<'a> {
                 function: address,
             },
         ))
-    }
-
-    /// The object a call's first argument points to, and where in it.
-    fn first_argument(&self, site: &hir::CallSite) -> Option<(Root, i64)> {
-        let first = self.args.first().copied().flatten()?;
-        let arg = site
-            .args
-            .iter()
-            .find(|arg| arg.loc == hir::ArgLoc::Register(first))?;
-        Some(self.object(arg.value))
     }
 
     fn resolve(
@@ -1113,9 +1096,11 @@ impl<'a> Walk<'a> {
                 ));
             }
             // 6. What every caller passes in the parameter.
+            // The function may have built another object there itself.
             if found.is_none()
                 && let Some(index) = param
                 && let Some(passed) = from_callers(index)
+                && self.is_untouched(root, offset, mem, ctors)
             {
                 found = Some((
                     passed.class,
@@ -1129,9 +1114,7 @@ impl<'a> Walk<'a> {
             }
             // 7. An earlier vtable store or constructor call, through calls.
             if found.is_none()
-                && param.is_none()
-                && let Some(object) =
-                    self.object_class(root, offset, mem, ctors, &mut MAX_STORE_WALK.clone())
+                && let Some(object) = self.object_class(root, offset, mem, ctors)
             {
                 found = Some((object.class, object.offset, Basis::Constructed));
             }
@@ -1188,7 +1171,8 @@ impl<'a> Walk<'a> {
     /// as one that returns a class in memory does (System V x86-64 ABI,
     /// 3.2.3). A compiler sets RAX from its own copy of that pointer, not
     /// from what a callee returned, so a call's result is none; a tail call
-    /// that passes the pointer on may be one.
+    /// that passes the pointer on may be one, and so may a function that
+    /// never returns.
     fn hands_back_first(&self) -> bool {
         let Some(&Some(first)) = self.args.first() else {
             return true;
@@ -1197,7 +1181,6 @@ impl<'a> Walk<'a> {
             matches!(&self.f.vars[loc.var() as usize].variable,
                 Variable::Register { root } if root == "rax")
         };
-        let mut exits = 0;
         for block in &self.f.blocks {
             let back = match &block.term {
                 Terminator::Return { values, .. } => values
@@ -1214,9 +1197,8 @@ impl<'a> Walk<'a> {
             if !back {
                 return false;
             }
-            exits += 1;
         }
-        exits > 0
+        true
     }
 
     /// Whether `id` may be the entry value of `var`; at a join, on every
@@ -1244,8 +1226,9 @@ impl<'a> Walk<'a> {
     /// A member of a class takes `this` before the listed ones unless it is
     /// static, which only a structor, a cv-qualifier or a vtable holding
     /// the function (`held`) rules out. A function that returns a class in
-    /// memory takes a pointer to it first, which its symbol does not say, and a base-object structor of a class with a
-    /// virtual base takes a VTT after `this`. Outside the Microsoft
+    /// memory takes a pointer to it first, which its symbol does not say,
+    /// and a base-object structor of a class with a virtual base takes a VTT
+    /// after `this`. Outside the Microsoft
     /// convention a floating-point parameter takes none of these registers
     /// and one passed by value any number of them.
     fn declared_position(
@@ -1260,9 +1243,15 @@ impl<'a> Walk<'a> {
             .scope
             .as_deref()
             .and_then(|scope| self.model.class(scope));
+        // A scope that is no class of the model may be one without a table.
+        let is_free = symbol.scope.as_deref().is_none_or(|scope| {
+            scope
+                .split("::")
+                .all(|name| name == "(anonymous namespace)")
+        });
         let register = if symbol.structor.is_some() || symbol.is_const || held {
             index.checked_sub(2)?
-        } else if class.is_none() {
+        } else if is_free {
             index.checked_sub(1)?
         } else {
             return None;
@@ -1370,11 +1359,12 @@ impl<'a> Walk<'a> {
     /// What a call passes in one argument (see [`propagate`]).
     fn arg_fact(&self, value: ValueId, mem: hir::MemId, ctors: &Constructors<'_>) -> ArgFact {
         let (root, offset) = self.object(value);
-        if let Some(index) = self.param_of(root) {
+        if let Some(index) = self.param_of(root)
+            && self.is_untouched(root, offset, mem, ctors)
+        {
             return ArgFact::Param { index, offset };
         }
-        let mut budget = MAX_STORE_WALK;
-        match self.object_class(root, offset, mem, ctors, &mut budget) {
+        match self.object_class(root, offset, mem, ctors) {
             Some(found) => ArgFact::Object {
                 class: found.class,
                 offset: found.offset,
@@ -1383,151 +1373,51 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// The class of the object `root + offset` points into at memory state
-    /// `mem`: from the last vtable pointer stored there, or the last
-    /// constructor called on it, on every path. Calls, which do not change
-    /// an object's class, and stores of anything but a vtable address are
-    /// passed by; so are stores of one elsewhere in the same object, on
-    /// the other side of the frame boundary, or into another object than
-    /// the one the function's first argument points to.
+    /// The object `root + offset` points into at memory state `mem`: what
+    /// was built there last, on every path, by a store of a table's address
+    /// or a call. Everything after it is known to leave the object alone
+    /// ([`constructors`]).
     fn object_class(
         &self,
         root: Root,
         offset: i64,
         mem: hir::MemId,
         ctors: &Constructors<'_>,
-        budget: &mut usize,
     ) -> Option<Found> {
-        let mut found: Option<Found> = None;
-        let mut work = vec![mem];
-        // A state already looked at adds nothing: what reaches it was
-        // counted then, and a loop hands on what entered it.
-        let mut seen = HashSet::new();
-        while let Some(mut mem) = work.pop() {
-            let end = loop {
-                if !seen.insert(mem) {
-                    break None;
-                }
-                *budget = budget.checked_sub(1)?;
-                match self.op(mem)? {
-                    Op::Store { mem_in, addr, v } => {
-                        if let Some(end) = self.through_store(*addr, *v, root, offset) {
-                            break Some(end?);
-                        }
-                        mem = *mem_in;
-                    }
-                    Op::Phi { inputs, .. } => {
-                        work.extend(inputs.iter().map(|&(_, input)| input));
-                        break None;
-                    }
-                    Op::CallResult {
-                        call,
-                        loc: hir::RetLoc::Memory(_),
-                    } => {
-                        let Op::Call(site) = self.op(*call)? else {
-                            return None;
-                        };
-                        if let Some(end) = self.through_call(site, root, offset, ctors) {
-                            break Some(end?);
-                        }
-                        mem = site.mem;
-                    }
-                    _ => return None,
-                }
-            };
-            if let Some(end) = end
-                && *found.get_or_insert(end) != end
-            {
-                return None;
-            }
-        }
-        found
-    }
-
-    /// What a store says about the class of the object `root + offset`
-    /// points into: `None` when nothing, `Some(None)` when it may change it
-    /// in a way that is not known.
-    fn through_store(
-        &self,
-        addr: ValueId,
-        v: ValueId,
-        root: Root,
-        offset: i64,
-    ) -> Option<Option<Found>> {
-        let (at_root, at) = self.object(addr);
-        if at_root == root && at == offset {
-            if self.bits(v) != 64 {
-                return Some(None);
-            }
-            return Some(
-                self.constant(v, 4)
-                    .and_then(|value| self.model.by_address.get(&value))
-                    .and_then(|&table| self.found(table)),
-            );
-        }
-        // Only a vtable address stored where the object's vtable pointer
-        // may be changes its class: any other value there would leave no
-        // object.
-        let table = self
-            .constant(v, 4)
-            .is_some_and(|value| self.model.by_address.contains_key(&value));
-        if !table {
-            return None;
-        }
-        let width = i64::from(self.bits(v).div_ceil(8)).max(1);
-        let ends = |at: i64, size: i64| at.checked_add(size);
-        let apart = at_root == root
-            && (ends(at, width).is_some_and(|end| end <= offset)
-                || ends(offset, 8).is_some_and(|end| at >= end));
-        let other_side = (at_root == Root::Sp) != (root == Root::Sp);
-        let other_object =
-            self.param_of(root) == Some(1) && matches!(self.place(at_root, at), Place::Elsewhere);
-        (!apart && !other_side && !other_object).then_some(None)
-    }
-
-    /// What a call says about the class of the object `root + offset`
-    /// points into, as [`Self::through_store`].
-    fn through_call(
-        &self,
-        site: &hir::CallSite,
-        root: Root,
-        offset: i64,
-        ctors: &Constructors<'_>,
-    ) -> Option<Option<Found>> {
-        let Target::Direct { address } = site.target else {
-            return None;
+        let thing = Thing {
+            root,
+            offset: Some(offset),
+            framed: false,
         };
-        let (at_root, at) = self.first_argument(site)?;
-        if at_root != root {
-            return None;
-        }
-        // An object built further on in this one, a member, is another.
-        let inside = offset.checked_sub(at).filter(|&inside| inside >= 0)?;
-        match ctors.effect(self.model, address) {
-            Effect::None => None,
-            Effect::Constructs(class) => Some(Some(Found {
-                class,
-                offset: inside,
-                table: None,
-            })),
-            Effect::Writes(written) => match written.at(inside) {
-                Some(table) => Some(self.found(table)),
-                None if written.maybe => Some(None),
-                // An object of the class that starts where the argument
-                // points.
-                None => written
-                    .at(0)
-                    .and_then(|table| self.found(table))
-                    .filter(|start| start.offset == 0)
-                    .map(|start| {
-                        Some(Found {
-                            offset: inside,
-                            table: None,
-                            ..start
-                        })
-                    }),
-            },
-        }
+        [Look::First, Look::Sure]
+            .into_iter()
+            .try_fold(None, |_, look| {
+                let mut budget = MAX_STORE_WALK;
+                match self.state(&thing, mem, ctors, look, &mut budget) {
+                    State::Built(found) => Some(Some(found)),
+                    _ => None,
+                }
+            })?
+    }
+
+    /// Whether the object a parameter points to is still the one the caller
+    /// passed, as far as the code shows: nothing the function does to it up
+    /// to memory state `mem` builds another there. No proof: a call of a
+    /// function that writes no table itself is passed by.
+    fn is_untouched(
+        &self,
+        root: Root,
+        offset: i64,
+        mem: hir::MemId,
+        ctors: &Constructors<'_>,
+    ) -> bool {
+        let thing = Thing {
+            root,
+            offset: Some(offset),
+            framed: false,
+        };
+        let mut budget = MAX_STORE_WALK;
+        self.state(&thing, mem, ctors, Look::Near, &mut budget) == State::Untouched
     }
 
     /// The object whose vtable pointer holds the address of `table`; `None`

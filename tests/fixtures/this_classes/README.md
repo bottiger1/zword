@@ -20,3 +20,14 @@ sizes give the tables' extent, which a stripped image does not.
 
 None of `groom`, `poke` and `relay` is in a vtable or has its address taken,
 so the direct calls the image holds are all their callers.
+In `entry` all three objects lie in one room, and `poke` gets the first one
+before the others: what its virtual calls run may reach them.
+
+`apart.cpp` has a `poke` and a `relay` of the same kind, whose callers
+`with_dog`, `with_cat` and `with_puppy` (through `relay`) have one object
+each. `apart-gcc.so` (SHA-256
+`e15646f39691e3f8805296bb127c98fe365876a2a091649b49df031a22c4484c`,
+`poke` at 0x1000, only `_ZTV` symbols) and `apart-msvc.dll` (SHA-256
+`a252d8069c64bebbf97d82c39705073d6c79616f6c9f7be06918fcc7f488ce74`,
+`poke` at 0x180001010) are built by `build_apart.sh` with g++ 13.3.0 and
+cl 19.50.35741.

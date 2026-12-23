@@ -32,6 +32,9 @@ fn zword(store: &Path, args: &[&str]) -> Value {
         "{args:?} failed: {stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    // A sweep replaces a worker process that died and still succeeds.
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(!log.contains("overflowed its stack"), "{args:?}: {log}");
     serde_json::from_str(stdout.trim())
         .unwrap_or_else(|error| panic!("{args:?} printed invalid JSON ({error}): {stdout}"))
 }
@@ -1333,6 +1336,10 @@ fn a_declared_class_goes_with_the_register_of_its_parameter() {
             ("_ZNK5Owner5countEP5Shape", &[("Shape", 1)], 0),
             ("_Z6scaledfP5ShapeP4Tool", &[("Shape", 1), ("Tool", 1)], 0),
             ("_Z6hollowP5Shape", &[], 1),
+            // A member of a class without a virtual function, and a function
+            // that never returns the result it may have in memory.
+            ("_ZN3Kit4bothEP5ShapeP4Tool", &[], 2),
+            ("_Z7endlessP4ToolP5Shape", &[], 1),
         ] {
             let named: Vec<_> = named.iter().map(|&(c, s)| (c.to_owned(), s)).collect();
             assert_eq!(
@@ -1341,5 +1348,84 @@ fn a_declared_class_goes_with_the_register_of_its_parameter() {
                 "{file} {function}"
             );
         }
+    }
+}
+
+/// `built_objects`: a second object is built in the room of a first one, by
+/// a pointer read from memory, handed back by a call, kept in a global,
+/// chosen on two paths or in a loop. The class of the first one is not that
+/// of the call; what the code does not show stays unnamed.
+#[test]
+fn an_object_built_over_another_is_not_named_after_it() {
+    let scratch = fixtures::Scratch::new("classes-rebuilt-objects");
+    let store = scratch.0.join("store");
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/built_objects");
+    // The functions no table exports, by address: `rebuilds`, `passes_on`,
+    // `use` and `poke`. GCC -O2 leaves no virtual call in `passes_on`.
+    for (file, inner) in [
+        (
+            "rebuilt-gcc-O1.so",
+            ["0x1685", "0x16a7", "0x17fb", "0x180f"],
+        ),
+        ("rebuilt-gcc-O2.so", ["0x19e0", "", "0x1b90", "0x1bb0"]),
+        (
+            "rebuilt-msvc-O1.dll",
+            ["0x1800012c0", "0x180001270", "0x1800013f8", "0x180001280"],
+        ),
+        (
+            "rebuilt-msvc-O2.dll",
+            ["0x1800013a0", "0x180001330", "0x180001510", "0x180001340"],
+        ),
+    ] {
+        let [rebuilds, passes_on, uses, poke] = inner;
+        let image = folder.join(file);
+        let image = image.to_str().unwrap();
+        // What the callers pass is known only after every function was read.
+        let output = scratch.0.join(format!("{file}.tsv"));
+        let output = output.to_str().unwrap();
+        zword(&store, &["sweep-export", image, "--output", output]);
+        let mut wrong = Vec::new();
+        for (function, class) in [
+            ("box_held", "Box"),
+            ("box_restart", "Box"),
+            ("box_handed_back", "Box"),
+            ("box_global", "Box"),
+            ("box_from_global", "Box"),
+            ("box_struct", "Box"),
+            ("box_one_of", "Box"),
+            ("box_every", "Box"),
+            ("box_along", "Box"),
+            ("box_last_of", "Box"),
+            ("box_some_path", "Box"),
+            ("box_second", "Box"),
+            ("box_wrapped", "Box"),
+            ("box_asked", "Box"),
+            ("round_touched", "Round"),
+            (rebuilds, "Box"),
+            (passes_on, "Box"),
+            (uses, "Saw"),
+            (poke, "Paint"),
+        ] {
+            if function.is_empty() {
+                continue;
+            }
+            let (named, unnamed) = named_calls(&store, image, function);
+            let direct = function == "round_touched" && file.ends_with(".dll");
+            assert!(
+                !named.is_empty() || unnamed > 0 || direct,
+                "{file} {function}"
+            );
+            if named.iter().any(|(name, _)| name != class) {
+                wrong.push((function, named.clone()));
+            }
+            // Here every step is in code that is read. MSVC calls the
+            // function of `round_touched` directly.
+            if !direct
+                && ["box_second", "box_wrapped", "round_touched", rebuilds].contains(&function)
+            {
+                assert!(!named.is_empty(), "{file} {function}");
+            }
+        }
+        assert_eq!(wrong, [], "{file}");
     }
 }

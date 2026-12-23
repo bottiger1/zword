@@ -10777,51 +10777,19 @@ fn parameter_classes_come_from_vtables_and_callers() {
         // A slot Dog's base Animal has at its start: the static type may
         // be either, so the parameter is not typed.
         assert!(!shown.contains("struct Class_Dog *"), "{file}: {shown}");
-        // entry passes a Dog and a Cat, and relay hands on a Puppy: an
-        // Animal, whose slots its classes override. Animal has no base, so
-        // a call of its slots is made through an Animal. The callers in
-        // the image prove nothing: the default view notes the class only.
+        // entry makes its three objects in one room and hands on the first
+        // before the others. poke makes virtual calls on it, and what runs
+        // there may reach the next object: nothing shows what its later
+        // callers pass. `apart.cpp` has one object per function.
         let shown = text(poke);
-        assert!(
-            shown.contains(&format!(
-                "*{register} /* points to Animal (inferred: all 3 callers pass one, and it calls \
-                 slot "
-            )) && shown.contains(", which no base of Animal at its start has) */) {"),
-            "{file}: {shown}"
-        );
-        assert!(!shown.contains("Class_Animal"), "{file}: {shown}");
-        // Animal's table is not in the image (it is abstract). Its pure
-        // `sound` (slot 2): Dog and Cat each define one; Puppy inherits
-        // Dog's. Its `weight` (slot 3): Dog and Puppy override it, and Cat
-        // inherits Animal's, which is not an overrider.
-        // Both images are stripped: no symbol says whose member an entry
-        // is, and without Animal's table nothing shows which of Dog's and
-        // Cat's entries are Animal's own. Each is listed as an entry the
-        // call may run, never as an overrider; Puppy's `weight` differs
-        // from Dog's, the table it inherits, and is listed too.
-        assert!(
-            shown.contains(
-                " + 0x10))(?);  // virtual: Animal::slot_2, entries of Dog, Cat (whether each \
-                 overrides Animal's is not known)\n"
-            ),
-            "{file}: {shown}"
-        );
-        assert!(
-            shown.contains(
-                "// virtual: Animal::slot_3, entries of Dog, Cat, Puppy (whether each overrides \
-                 Animal's is not known)\n"
-            ),
-            "{file}: {shown}"
-        );
-        assert!(!shown.contains("overridden in"), "{file}: {shown}");
+        assert!(!shown.contains("points to"), "{file}: {shown}");
+        assert!(!shown.contains("// virtual"), "{file}: {shown}");
         // No indirect call: its parameter is not looked up.
         assert!(!text(relay).contains("/* points to"), "{file}");
-        // The Dog entry made, called after other calls.
-        // Constructed before other calls: the class is a static type, and
-        // the call stays indirect.
+        // The Dog entry made, called after calls that got it.
         let shown = text(entry);
         assert!(
-            shown.contains(" + 0x20))(") && shown.contains("  // virtual: Dog::slot_4"),
+            shown.contains(" + 0x20))(") && !shown.contains("// virtual"),
             "{file}: {shown}"
         );
         // Methods: `this` from the vtable that holds them, at the base's
@@ -10888,15 +10856,77 @@ fn parameter_classes_come_from_vtables_and_callers() {
         let (_, _, shown, _) = readable.iter().find(|row| row.0 == sound).unwrap();
         let declaration = shown.lines().find(|line| line.ends_with(") {")).unwrap();
         assert_eq!(declaration.contains("/*~"), !proves, "{file}: {shown}");
+        // Without the class layer, none of it.
+        let bare = sweep_export(&cold, "store", "bare.tsv", false);
+        assert!(
+            bare.iter().all(|row| !row.2.contains("inferred: ")),
+            "{file}"
+        );
+    }
+}
+
+/// `this_classes/apart.cpp`: one function passes a Dog, one a Cat, and relay
+/// hands on a Puppy: an Animal, whose slots its classes override. Animal has
+/// no base, so a call of its slots is made through an Animal. The callers in
+/// the image prove nothing: the default view notes the class only.
+#[test]
+fn a_parameter_class_comes_from_callers_with_one_object_each() {
+    for (file, poke, register, second) in [
+        ("apart-gcc.so", "0x1000", "rdi", " + 8))(rdi)"),
+        ("apart-msvc.dll", "0x180001010", "rcx", "field_8)(rcx)"),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/this_classes")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-apart-{file}"), &bytes);
+        let rows = sweep_export_with(&cold, "store", "rows.tsv", &[]);
+        let (_, status, shown, _) = rows.iter().find(|row| row.0 == poke).unwrap();
+        assert_eq!(status, "complete", "{file}: {shown}");
+        assert!(
+            shown.contains(&format!(
+                "*{register} /* points to Animal (inferred: all 3 callers pass one"
+            )),
+            "{file}: {shown}"
+        );
+        assert!(!shown.contains("Class_Animal"), "{file}: {shown}");
+        // Animal's table is not in the image: no object of it is made. Its
+        // `sound` (slot 0): Dog and Cat each define one; Puppy inherits
+        // Dog's. Its `weight` (slot 1): Dog and Puppy override it, and Cat
+        // inherits Animal's, which is not an overrider.
+        // Both images are stripped: no symbol says whose member an entry
+        // is, and without Animal's table nothing shows which of Dog's and
+        // Cat's entries are Animal's own. Each is listed as an entry the
+        // call may run, never as an overrider; Puppy's `weight` differs
+        // from Dog's, the table it inherits, and is listed too.
+        assert!(
+            shown.contains(
+                "(?);  // virtual: Animal::slot_0, entries of Dog, Cat (whether each overrides \
+                 Animal's is not known)\n"
+            ),
+            "{file}: {shown}"
+        );
+        assert!(
+            shown.contains(second)
+                && shown.contains(
+                    "// virtual: Animal::slot_1, entries of Dog, Cat, Puppy (whether each \
+                     overrides Animal's is not known)\n"
+                ),
+            "{file}: {shown}"
+        );
+        assert!(!shown.contains("overridden in"), "{file}: {shown}");
+        // In the readable view the parameter its callers give is a guess.
+        let readable = sweep_export_with(&cold, "store", "readable.tsv", &["--readable"]);
         let (_, _, shown, _) = readable.iter().find(|row| row.0 == poke).unwrap();
         assert!(
             shown.contains(&format!(
                 "(struct Class_Animal *{register} /*~*/ /* points to Animal (inferred: all 3 \
-                 callers pass one, and it calls slot "
+                 callers pass one"
             )),
             "{file}: {shown}"
         );
-        // Without the class layer, none of it.
         let bare = sweep_export(&cold, "store", "bare.tsv", false);
         assert!(
             bare.iter().all(|row| !row.2.contains("inferred: ")),

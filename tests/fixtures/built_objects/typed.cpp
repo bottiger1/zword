@@ -41,6 +41,22 @@ EXPORT int scaled(float by, Shape *shape, Tool *tool) {
 // The object is of a class derived from the declared one.
 EXPORT int hollow(Shape *shape) { return static_cast<Solid *>(shape)->volume() + 1; }
 
+// A member of a class without a virtual function takes `this` as well, and
+// the symbol does not say whether it is a member or a namespace's function.
+struct Kit {
+    long n;
+    int both(Shape *shape, Tool *tool);
+};
+EXPORT int Kit::both(Shape *shape, Tool *tool) {
+    n += tool->use();
+    return shape->sides() * 2;
+}
+// It never returns its result, so nothing shows whether it has one in memory.
+EXPORT Answer endless(Tool *tool, Shape *) {
+    int by = tool->wear();
+    for (;;) calls += by;
+}
+
 Shape shape;
 Solid solid;
 Tool tool;
