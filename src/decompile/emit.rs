@@ -8028,7 +8028,7 @@ pub fn build_structured(
 /// (`condense_loads`) may be read past plain stores that provably miss it.
 /// `riders` are the assignments the layout may count on in a test.
 #[allow(clippy::too_many_arguments)]
-pub fn build_declared(
+pub(crate) fn build_declared(
     function: &Function,
     calls: &CallTable,
     convention: Option<CallConvention>,
