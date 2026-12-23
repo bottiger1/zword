@@ -1084,6 +1084,27 @@ fn assumed_counts(diff: &Diff) -> Value {
     Value::Object(counts)
 }
 
+/// What the comparison of a pair's code found that the pseudocode need not
+/// show, as grounds against calling the texts equal.
+fn classed(pair: &Pair) -> Vec<String> {
+    let mut out: Vec<String> = change::names(pair.changes)
+        .into_iter()
+        .filter(|name| !matches!(*name, "instructions" | "operands" | "size"))
+        .map(|name| format!("the comparison of the code lists {name} under changes"))
+        .collect();
+    if pair.enters_changed {
+        out.push("the code may enter a part of another function that changed".to_owned());
+    }
+    if pair.same_code {
+        out.extend(
+            unproven::names(pair.unproven)
+                .into_iter()
+                .map(|name| format!("the comparison of the code leaves {name} unproven")),
+        );
+    }
+    out
+}
+
 /// A function of one build as a row: address and, when known, its name and
 /// whether the name is inferred.
 fn function_ref(index: &FunctionIndex, ordinal: u32, full: bool) -> Value {
@@ -1993,6 +2014,7 @@ impl Context<'_> {
                     &right,
                     &places,
                     [old_cut, new_cut],
+                    classed(&pair),
                     self.request.raw_lines,
                     self.request.offset,
                     self.limit,
@@ -2002,11 +2024,7 @@ impl Context<'_> {
                     lines["shared_shifts"] = json!(known);
                 }
                 if old_cut.is_some() || new_cut.is_some() {
-                    // Lines past a cut are not compared: equal is not known.
                     lines["status"] = json!("partial");
-                    if lines["equal"] == true {
-                        lines["equal"] = Value::Null;
-                    }
                     lines["texts_cut"] = json!({ "old": old_cut, "new": new_cut });
                     lines["cut_note"] = json!(
                         "The text of the side texts_cut names ends before the function does, so no line past the cut is compared: a difference there is not shown, and equal is null instead of true. That text ends with the line `// cut: <reason>`, so a cut on one side only shows as a changed line."
@@ -2027,7 +2045,7 @@ impl Context<'_> {
             "code": code,
             "pseudocode_diff": lines,
             "decompilation": { "old": status_of(&old_text), "new": status_of(&new_text) },
-            "normalised": "In pseudocode lines, a matched function reads as its name (old build first) or fn_<pair>, a string address as its quoted text, an address inside the function as L<n>, and an address the function's instructions use as data_<n> when both builds are proven to have the place (off_<n>: an offset from a name that makes such an address), as data_u<n> when nothing proves which place of the other build it is, and as decompile prints it, marked differs, when the other body names nothing like it; any other number stays as decompile prints it. The lines are compared under one one-to-one mapping of variables, labels, structures, frame offsets (all moved by one amount) and data_u places for the whole function, and shown with the old side's names; a name ending in _new has no counterpart in the old text. Indentation, the order of declarations and the place of a block that is entered and left only by jumps say nothing and are not compared; a variable's type is, once per variable. lines_equal_by_use counts equal lines whose place or callee only its use matches (listed in matched_by_use; never a place the rest of the code puts elsewhere), lines_equal_with_unknown those with a value decompile does not know (?): equal is null when nothing but such lines speaks against it. raw_lines gives the line by line diff with each side's own names.",
+            "normalised": "In pseudocode lines, a matched function reads as its name (old build first) or fn_<pair>, a string address as its quoted text, an address inside the function as L<n>, and an address the function's instructions use as data_<n> when both builds are proven to have the place (off_<n>: an offset from a name that makes such an address), as data_u<n> when nothing proves which place of the other build it is, and as decompile prints it, marked differs, when the other body names nothing like it; any other number stays as decompile prints it. The lines are compared under one one-to-one mapping of variables, labels, structures, frame offsets (all moved by one amount) and data_u places for the whole function, and shown with the old side's names; a name ending in _new has no counterpart in the old text. Indentation, the order of declarations and the place of a block that is entered and left only by jumps say nothing and are not compared; a variable's type is, once per variable. lines_equal_by_use counts equal lines whose place or callee only its use matches (listed in matched_by_use; never a place the rest of the code puts elsewhere), lines_equal_with_unknown those with a value decompile does not know (?). equal is false when a line or a place differs, true only when everything the lines name is proven to correspond, and null otherwise: summary.not_proven lists what is not (text whose end nothing gives, a match by use, a frame that moved as a whole). raw_lines gives the line by line diff with each side's own names; its equal follows the same rule.",
         });
         if reply["pseudocode_diff"]["status"] != "complete" {
             reply["status"] = json!("partial");

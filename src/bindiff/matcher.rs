@@ -1857,6 +1857,22 @@ impl DataMap {
         Some(target)
     }
 
+    /// Where a place lies in the other build when it keeps its distance from
+    /// the anchors next to it, and they agree.
+    fn beside_anchor(&self, is_new: bool, place: u64) -> Option<u64> {
+        let anchors = if is_new { &self.targets } else { &self.anchors };
+        let near = |(anchor, other): (&u64, &u64)| {
+            (anchor.abs_diff(place) < MAX_DATA_SPAN)
+                .then(|| other.wrapping_add(place.wrapping_sub(*anchor)))
+        };
+        let below = anchors.range(..place).next_back().and_then(near);
+        let above = anchors.range(place..).next().and_then(near);
+        match (below, above) {
+            (Some(below), Some(above)) if below != above => None,
+            (below, above) => below.or(above),
+        }
+    }
+
     /// Where the votes of the pairs other than `own` put a place in the
     /// other build, for one the mapping does not place: at the address more
     /// of them name than any other, or (`Some(None)`) at several alike.
@@ -1876,6 +1892,12 @@ impl DataMap {
             *counts.entry(*other).or_default() += 1;
         }
         let most = *counts.values().max()?;
+        // One pair against another: which of them changed, the layout says.
+        if most == 1
+            && let Some(near) = self.beside_anchor(is_new, place)
+        {
+            return Some(Some(near));
+        }
         let mut best = counts.iter().filter(|(_, count)| **count == most);
         let first = best.next().map(|(other, _)| *other);
         Some(first.filter(|_| best.next().is_none()))
@@ -7100,6 +7122,25 @@ mod tests {
         assert_eq!(map.elsewhere(false, 0x5100, Some(9)), Some(None));
         assert_eq!(map.elsewhere(false, 0x5200, Some(4)), Some(Some(0x9200)));
         assert_eq!(map.elsewhere(false, 0x5300, None), None);
+    }
+
+    /// An edited pair and an unedited one name a place, once each: the
+    /// places around it, which both builds keep in order, say which of the
+    /// two changed. Where those disagree, the other pair's vote stands.
+    #[test]
+    fn the_places_around_it_decide_between_two_votes() {
+        let around = |above: u64| {
+            let mut votes = vec![(0x5000, 0x9000, 1), (0x5000, 0x9100, 3)];
+            for pair in 5..8 {
+                votes.extend([(0x4f00, 0x8f00, pair), (0x5200, above, pair)]);
+            }
+            map(&votes)
+        };
+        let agree = around(0x9200);
+        assert_eq!(agree.elsewhere(false, 0x5000, Some(1)), Some(Some(0x9000)));
+        assert_eq!(agree.elsewhere(false, 0x5000, Some(3)), Some(Some(0x9000)));
+        let differ = around(0x9240);
+        assert_eq!(differ.elsewhere(false, 0x5000, Some(1)), Some(Some(0x9100)));
     }
 
     #[test]

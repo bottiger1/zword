@@ -13,7 +13,7 @@
 //! line. What only use matched (a place or callee that nothing else proves to
 //! correspond) is mapped too, but counted and listed apart.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::{Value, json};
 
@@ -33,7 +33,7 @@ const MAX_MOVE_LINES: usize = 6_000;
 /// Places in one text that one line of the other is looked for at.
 const MAX_CANDIDATES: usize = 48;
 /// Names listed in a reply.
-const MAX_LISTED: usize = 64;
+pub(crate) const MAX_LISTED: usize = 64;
 
 /// The removed and the added lines of each hunk.
 pub(crate) type Hunks = Vec<(Vec<String>, Vec<String>)>;
@@ -87,6 +87,12 @@ pub(crate) struct Text {
     /// Functions this side's lines show by the other build's name, with how
     /// decompile prints them.
     pub unnamed: BTreeMap<String, String>,
+    /// What the lines show alike without a proof that it is.
+    pub open: BTreeSet<String>,
+    /// The places the statements show as differing.
+    pub shown: HashSet<u64>,
+    /// The texts shown, by address.
+    pub texts: HashMap<u64, String>,
 }
 
 impl Text {
@@ -998,9 +1004,8 @@ pub(crate) struct Compared {
     pub removed: usize,
     pub added: usize,
     pub moved: usize,
-    /// Lines called equal rest on places or callees matched by use alone,
-    /// or hold a value the decompiler does not know.
-    pub doubtful: bool,
+    /// What the lines called equal rest on without proof.
+    pub open: BTreeSet<String>,
     pub method: &'static str,
     pub replaced: usize,
     pub summary: Value,
@@ -1354,7 +1359,27 @@ pub(crate) fn compare(old: &Text, new: &Text) -> Compared {
             format!("{}: {} -> {}", before.text, before.printed, after.printed)
         })
         .collect();
-    let doubtful = by_use > 0 || unknown > 0;
+    let mut open: BTreeSet<String> = by_use_list
+        .iter()
+        .map(|item| format!("matched by use: {item}"))
+        .collect();
+    if unknown > 0 {
+        open.insert(format!(
+            "{unknown} lines with a value the decompiler does not know (?)"
+        ));
+    }
+    if mapping.shift != 0 {
+        open.insert(format!(
+            "frame offsets: all taken as moved by {}",
+            -mapping.shift
+        ));
+    }
+    open.extend(
+        only_old
+            .iter()
+            .chain(&only_new)
+            .map(|item| format!("declared on one side: {item}")),
+    );
     let mut summary = json!({
         "hunks": hunk_count,
         "lines_equal": equal,
@@ -1388,7 +1413,7 @@ pub(crate) fn compare(old: &Text, new: &Text) -> Compared {
         removed,
         added,
         moved: moves.len(),
-        doubtful,
+        open,
         method: if replaced.is_some() {
             "anchored"
         } else {
@@ -1496,7 +1521,7 @@ mod tests {
             "int f(int a) {\n    int v4 = get(a);\n    int v1 = put(v4);\n    if (v1 == 0) goto L7;\n    set(v4, v1);\n    L7:\n    return v1;\n}",
         );
         assert_eq!((got.removed, got.added), (0, 0), "{:?}", got.lines);
-        assert!(!got.doubtful);
+        assert!(got.open.is_empty());
     }
 
     #[test]
@@ -1564,7 +1589,7 @@ mod tests {
             "void f(int a) {\n    *p30 = a;\n    done(a);\n}",
         );
         assert_eq!((got.removed, got.added), (0, 0));
-        assert!(got.doubtful);
+        assert_eq!(got.open.len(), 1);
         assert_eq!(got.summary["lines_equal_by_use"], 1);
     }
 

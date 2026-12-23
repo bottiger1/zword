@@ -6740,11 +6740,11 @@ fn a_change_read_in_data_a_limit_cuts_stays_a_change() {
     }
 }
 
-/// The pair view of one function of the pair_view fixtures (view.cpp built
-/// by GCC 13, GCC 14 and MSVC; `a` is the old build).
+/// The pair view of one function of the pair_view fixtures (view.cpp and
+/// proof.cpp built by GCC 13, GCC 14 and MSVC; `a` is the old build).
 fn viewed(store: &Path, build: &str, function: &str, more: &[&str]) -> (Vec<String>, Value) {
     let file = |side: &str| {
-        let end = if build == "msvc" { "dll" } else { "so" };
+        let end = if build.ends_with("msvc") { "dll" } else { "so" };
         fixture(&format!("../pair_view/{build}_{side}.{end}"))
     };
     let (old, new) = (file("a"), file("b"));
@@ -6878,28 +6878,82 @@ fn text_at_a_moved_address_is_no_change() {
     }
 }
 
-/// Rows added at a table's start move every place the function stores to:
-/// one line says so, and the constant that is another is the change.
+/// Rows added at a table's start move every place the function stores to.
+/// Nothing tells that from an edit of the function, so its lines stay
+/// changes, once each, and one line gives the amount they share.
 #[test]
-fn rows_added_to_a_table_are_one_line() {
+fn offsets_that_all_moved_alike_are_shown_with_one_note() {
     let scratch = Scratch::new("bindiff-data-view-5");
     let store = scratch.0.join("store");
     for build in ["gcc13", "gcc14"] {
         let (lines, reply) = viewed(&store, build, "fill", &[]);
-        assert_eq!(
-            lines
-                .iter()
-                .filter(|line| line.starts_with("moved_rows"))
-                .count(),
-            1,
-            "{build}: {lines:#?}"
-        );
-        let changed: Vec<_> = lines
+        let notes: Vec<_> = lines
             .iter()
-            .filter(|line| line.starts_with(['-', '+']))
+            .filter(|line| line.starts_with("moved_offsets"))
             .collect();
-        assert_eq!(changed.len(), 2, "{build}: {lines:#?}");
-        assert!(changed[0].contains("0x28") && changed[1].contains("0x2c"));
+        assert_eq!(notes.len(), 1, "{build}: {lines:#?}");
+        assert!(notes[0].contains("moved by +0x10"), "{build}: {notes:?}");
+        // Four stores: (5, 17, 26, 38 and four rows more) * 4.
+        for (sign, offsets) in [
+            ('-', ["0x14", "0x44", "0x68", "0x98"]),
+            ('+', ["0x24", "0x54", "0x78", "0xa8"]),
+        ] {
+            let changed: Vec<_> = lines.iter().filter(|line| line.starts_with(sign)).collect();
+            assert_eq!(changed.len(), 4, "{build}: {lines:#?}");
+            for offset in offsets {
+                let shown = format!("{offset})");
+                assert_eq!(
+                    changed.iter().filter(|line| line.contains(&shown)).count(),
+                    1,
+                    "{build} {offset}: {lines:#?}"
+                );
+            }
+        }
         assert_eq!(reply["pseudocode_diff"]["equal"], false);
+    }
+}
+
+/// `equal` is true only where everything is proven the same: an edit that
+/// leaves the instructions or the first bytes alike is shown, or `equal` is
+/// null and the summary names what is open, with and without raw lines.
+#[test]
+fn equal_is_true_only_for_what_is_proven_the_same() {
+    let scratch = Scratch::new("bindiff-data-view-6");
+    let store = scratch.0.join("store");
+    for build in ["proof_gcc13", "proof_gcc14", "proof_stripped", "proof_msvc"] {
+        for more in [&[][..], &["--raw-lines"]] {
+            for function in ["bump", "sum", "price", "show", "both", "name"] {
+                let (lines, reply) = viewed(&store, build, function, more);
+                let reply = &reply["pseudocode_diff"];
+                let said = format!(
+                    "{build} {function} {more:?}: {lines:#?} {}",
+                    reply["summary"]
+                );
+                let not_proven = &reply["summary"]["not_proven"];
+                match &reply["equal"] {
+                    Value::Bool(false) => assert!(!lines.is_empty(), "{said}"),
+                    Value::Null => {
+                        assert!(lines.is_empty(), "{said}");
+                        assert!(not_proven["total"].as_u64() > Some(0), "{said}");
+                    }
+                    other => panic!("{other} {said}"),
+                }
+                // Bytes both builds are known to hold differ here.
+                if ["bump", "sum", "price"].contains(&function) {
+                    assert_eq!(reply["equal"], false, "{said}");
+                }
+                if function == "bump" && more.is_empty() {
+                    for sign in ['-', '+'] {
+                        let count = lines.iter().filter(|line| line.starts_with(sign)).count();
+                        assert!(count >= 3, "{said}");
+                    }
+                }
+                // No reason is given: nothing proves one.
+                assert!(!said.contains("added or removed"), "{said}");
+            }
+            let (lines, reply) = viewed(&store, build, "plain", more);
+            assert!(lines.is_empty(), "{build}: {lines:#?}");
+            assert_eq!(reply["pseudocode_diff"]["equal"], true, "{build} {reply}");
+        }
     }
 }

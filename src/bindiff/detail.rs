@@ -731,6 +731,17 @@ pub(crate) fn code(
         ],
     );
     correspondence.own = pairs.of(false, old.ordinal);
+    correspondence.open = [
+        ("old", &old_decoded, old, &old_resolver, &old_keys),
+        ("new", &new_decoded, new, &new_resolver, &new_keys),
+    ]
+    .into_iter()
+    .flat_map(|(build, decoded, side, resolver, keys)| {
+        unproven_references(decoded, side, resolver, keys)
+            .into_iter()
+            .map(move |label| format!("{build} code: {label}"))
+    })
+    .collect();
     (value, correspondence)
 }
 
@@ -745,9 +756,14 @@ pub(crate) struct Correspondence {
     /// a reference key, or the new address the mapping of the builds gives.
     ids: std::cell::RefCell<HashMap<(u8, u64), u32>>,
     next_id: std::cell::Cell<u32>,
-    /// Tables whose rows moved, and places that hold other data, as lines of
-    /// the reply.
+    /// Offsets that all moved alike, and places that hold other data, as
+    /// lines of the reply.
     notes: Vec<Value>,
+    /// Per body: the places nothing the other body refers to is like, that
+    /// no note names, with their labels.
+    unlike: [BTreeMap<u64, String>; 2],
+    /// References the comparison of the code could not prove to correspond.
+    open: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -787,6 +803,8 @@ impl Correspondence {
             ids: Default::default(),
             next_id: Default::default(),
             notes: Vec::new(),
+            unlike: Default::default(),
+            open: BTreeSet::new(),
         };
         let place = |tag: u8| {
             let tag = tag & !QUALIFIERS;
@@ -851,8 +869,15 @@ impl Correspondence {
                 .filter(|address| !like.contains(address))
                 .collect();
         }
-        out.shifted_tables(&bodies);
+        out.moved_alike(&bodies);
         out.other_data(&bodies);
+        for (side, (_, _, resolver)) in bodies.iter().enumerate() {
+            out.unlike[side] = out.sides[side]
+                .differing
+                .iter()
+                .map(|address| (*address, resolver.data_label(*address)))
+                .collect();
+        }
         out
     }
 
@@ -895,6 +920,12 @@ impl Correspondence {
         }
         let new = self.new_address(is_new, address)?;
         Some(Known::Same(self.id(&[(MAPPED_TAG, new)])))
+    }
+
+    /// Whether the comparison of the code compared what the place holds: no
+    /// reference of the body names one that only [`Self::new_address`] gives.
+    fn compared(&self, is_new: bool, address: u64) -> bool {
+        self.sides[usize::from(is_new)].known.contains_key(&address)
     }
 
     fn differs(&self, is_new: bool, address: u64) -> bool {
@@ -947,11 +978,11 @@ impl Correspondence {
         }
     }
 
-    /// Tables (one data symbol of both builds, holding other data in each)
-    /// where every place the code names from some offset on lies the same
-    /// distance further in the new build: rows were added or removed. The
-    /// code is shown as naming the same places, and one line says so.
-    fn shifted_tables(&mut self, bodies: &[Keyed<'_>; 2]) {
+    /// Data symbols of both builds where every place the code names from some
+    /// offset on lies the same distance further in the new build. That can
+    /// be rows added before them or an edit of the function: nothing here
+    /// says which, so the lines stay changes and one note gives the amount.
+    fn moved_alike(&mut self, bodies: &[Keyed<'_>; 2]) {
         type Offsets = BTreeMap<u64, u64>;
         let mut tables: BTreeMap<&str, [Offsets; 2]> = BTreeMap::new();
         for (side, (decoded, keys, resolver)) in bodies.iter().enumerate() {
@@ -990,20 +1021,13 @@ impl Correspondence {
                 continue;
             }
             let sign = if by < 0 { "-" } else { "+" };
-            self.notes.push(json!({"kind": "moved_rows", "text": format!(
-                "{name}: the {} places named from +{:#x} to +{:#x} lie at {sign}{:#x} in the new build (rows added or removed before them); what the rows hold is not compared here",
+            self.notes.push(json!({"kind": "moved_offsets", "text": format!(
+                "{name}: the {} offsets the old code names from +{:#x} to +{:#x} all moved by {sign}{:#x}",
                 rows.len(),
                 first.0.0,
                 last.0.0,
                 by.unsigned_abs(),
             )}));
-            for ((_, old), (_, new)) in &rows {
-                let id = self.fresh();
-                for (side, address) in [(0, old), (1, new)] {
-                    self.sides[side].differing.remove(address);
-                    self.sides[side].known.insert(*address, Known::Same(id));
-                }
-            }
         }
     }
 }
@@ -1026,6 +1050,8 @@ pub(crate) struct OperandAddresses {
     by_instruction: HashMap<u64, (Vec<u64>, Vec<u64>)>,
     /// Every address an operand names.
     targets: Vec<u64>,
+    /// Immediates that are no address. `None` where they are not read.
+    numbers: Option<HashSet<u64>>,
 }
 
 /// Most displacements combined with the targets when a line's
@@ -1051,6 +1077,7 @@ impl OperandAddresses {
         if let Isa::X86 { bits } = isa {
             let function = &side.features.functions[side.ordinal as usize];
             let bytes = mapped_bytes(side.image, function.address, function.end);
+            let numbers = out.numbers.insert(HashSet::new());
             let mut decoder = iced_x86::Decoder::with_ip(
                 bits,
                 &bytes,
@@ -1059,6 +1086,14 @@ impl OperandAddresses {
             );
             for instruction in &mut decoder {
                 for operand in 0..instruction.op_count() {
+                    if let Ok(value) = instruction.try_immediate(operand)
+                        && !out
+                            .by_instruction
+                            .get(&instruction.ip())
+                            .is_some_and(|(named, _)| named.contains(&value))
+                    {
+                        numbers.insert(value);
+                    }
                     if instruction.op_kind(operand) == iced_x86::OpKind::Memory
                         && !instruction.is_ip_rel_memory_operand()
                         && (instruction.memory_base() != iced_x86::Register::None
@@ -1075,6 +1110,18 @@ impl OperandAddresses {
             }
         }
         out
+    }
+
+    /// Whether some operand of the function names `value` as an address.
+    fn names(&self, value: u64) -> bool {
+        self.targets.binary_search(&value).is_ok()
+    }
+
+    /// Whether no operand of the function has `value` as a number.
+    fn is_no_number(&self, value: u64) -> bool {
+        self.numbers
+            .as_ref()
+            .is_some_and(|numbers| !numbers.contains(&value))
     }
 
     /// Whether `value` is an address the operands of `instructions` use:
@@ -1149,6 +1196,14 @@ pub(crate) struct Normaliser<'a> {
     /// Functions shown by the other build's name, with how decompile
     /// prints them.
     unnamed: BTreeMap<String, String>,
+    /// What the text shows alike without a proof that it is.
+    open: BTreeSet<String>,
+    /// The addresses shown as differing, by entity, and those of them a
+    /// statement shows.
+    differing: HashMap<usize, u64>,
+    shown: HashSet<u64>,
+    /// The texts shown, by address.
+    texts: HashMap<u64, String>,
     next_label: usize,
     next_unproven: usize,
 }
@@ -1216,6 +1271,10 @@ impl<'a> Normaliser<'a> {
             last: None,
             next_label: 0,
             unnamed: BTreeMap::new(),
+            open: BTreeSet::new(),
+            differing: HashMap::new(),
+            shown: HashSet::new(),
+            texts: HashMap::new(),
             next_unproven: 0,
         }
     }
@@ -1346,7 +1405,20 @@ impl<'a> Normaliser<'a> {
         // A name the decompiler gave a value no operand uses as an address
         // (an immediate with no relocation) stays as printed.
         if !used && !label {
-            return self.bound_slot(value).filter(|_| named);
+            if let Some(text) = self.bound_slot(value).filter(|_| named) {
+                return Some(text);
+            }
+            // The instruction that names an address need not be among those
+            // a line was printed from (`lea` of a table, then a load).
+            if !self.addresses.names(value) || !self.layout.is_mapped(value) {
+                return None;
+            }
+            if !named || !self.addresses.is_no_number(value) {
+                self.open.insert(format!(
+                    "{word}: a number, or an address the function names"
+                ));
+                return None;
+            }
         }
         if let Some(known) = self.labels.get(&value) {
             return Some(known.clone());
@@ -1361,13 +1433,15 @@ impl<'a> Normaliser<'a> {
             self.callee(entry.ordinal as u32, None)
         } else if !(value >= 0x1000 && self.layout.is_mapped(value)) {
             return None;
-        } else if let Some(text) = string_at(self.side.image, value) {
-            format!("{:?}", unmarked(&text))
+        } else if let Some(text) = self.text(value) {
+            text
         } else if self.places.differs(self.is_new, value) {
             // A place the data comparison found different (another field
             // or element, or one that holds other data) stays as decompile
             // prints it, so the text shows the difference.
-            self.entity(Class::Differs, word.to_owned(), word)
+            let text = self.entity(Class::Differs, word.to_owned(), word);
+            self.differing.insert(self.entities.len() - 1, value);
+            text
         } else {
             self.place(value, "data", word)
         };
@@ -1375,10 +1449,40 @@ impl<'a> Normaliser<'a> {
         Some(text)
     }
 
+    /// Text at a read-only address. In writable data it is what a place
+    /// starts out holding and says nothing of which place it is.
+    fn text(&mut self, value: u64) -> Option<String> {
+        let features = self.side.features;
+        if features
+            .place_any(value)
+            .is_some_and(|place| place.writable)
+        {
+            return None;
+        }
+        let text = string_at(self.side.image, value)?;
+        let wide = self
+            .side
+            .image
+            .read_mapped_prefix(value, 2)
+            .is_ok_and(|read| read.bytes.get(1) == Some(&0));
+        let text = format!("{}{:?}", if wide { "u" } else { "" }, unmarked(&text));
+        if !self.addresses.names(value) {
+            self.open
+                .insert(format!("text {text} ({value:#x}): no reference names it"));
+        }
+        self.texts.insert(value, text.clone());
+        Some(text)
+    }
+
     fn place(&mut self, value: u64, kind: &str, word: &str) -> String {
         match self.places.known(self.is_new, value) {
             Some(Known::Same(id)) => {
                 let text = format!("{kind}_{}", self.number(id));
+                if !self.places.compared(self.is_new, value) {
+                    self.open.insert(format!(
+                        "{text} ({value:#x}): where it lies corresponds, what it holds is not compared"
+                    ));
+                }
                 let is_offset = u32::from(kind != "data");
                 self.entity(Class::Shared(id * 2 + is_offset), text, word)
             }
@@ -1580,6 +1684,14 @@ impl<'a> Normaliser<'a> {
                 let character = line[at..].chars().next().unwrap_or(' ');
                 out.push(character);
                 at += character.len_utf8();
+            }
+        }
+        // The place is what a line shows by; a declaration alone shows none.
+        if !line.trim_start().starts_with("extern ") {
+            for (entity, address) in &self.differing {
+                if out.contains(&mark(*entity)) {
+                    self.shown.insert(*address);
+                }
             }
         }
         out
@@ -1965,6 +2077,7 @@ pub(crate) fn pseudocode(
     new_text: &[SourceText],
     places: &Correspondence,
     cuts: [Option<&str>; 2],
+    classed: Vec<String>,
     raw: bool,
     offset: usize,
     limit: usize,
@@ -2006,6 +2119,9 @@ pub(crate) fn pseudocode(
             lines: lines.into_iter().take(MAX_DIFF_LINES).collect(),
             entities: normaliser.entities,
             unnamed: normaliser.unnamed,
+            open: normaliser.open,
+            shown: normaliser.shown,
+            texts: normaliser.texts,
         }
     };
     let mut old_lines = normalise(old_text, old, false, &old_addresses);
@@ -2017,21 +2133,119 @@ pub(crate) fn pseudocode(
             lines.lines.push(format!("// cut: {reason}"));
         }
     }
+    let raw_lines = if raw {
+        (old_lines.plain(), new_lines.plain())
+    } else {
+        Default::default()
+    };
     let mut reply = json!({
         "old_lines": old_lines.lines.len(),
         "new_lines": new_lines.lines.len(),
         "lines_cut_at": if cut { Some(MAX_DIFF_LINES) } else { None },
     });
-    if raw {
-        let (old, new) = (old_lines.plain(), new_lines.plain());
-        diff_reply(&mut reply, &old, &new, cut, offset, limit);
-        reply["compared"] = json!("raw_lines");
-        (reply, Vec::new())
+    let compared = align::compare(&old_lines, &new_lines);
+    let changed = if raw {
+        Vec::new()
     } else {
-        let compared = align::compare(&old_lines, &new_lines);
-        let changed = compared.changed.clone();
-        aligned_reply(&mut reply, compared, &places.notes, cut, offset, limit);
-        (reply, changed)
+        compared.changed.clone()
+    };
+    // Every place without a like in the other body has a line: a changed
+    // statement, or a note.
+    let mut notes = places.notes.clone();
+    let left =
+        [(0, &old_lines, &new_lines), (1, &new_lines, &old_lines)].map(|(side, text, other)| {
+            // Text the other body does not show makes its line a changed one.
+            let own_text = |address: &u64| {
+                text.texts
+                    .get(address)
+                    .is_some_and(|own| !other.texts.values().any(|text| text == own))
+            };
+            places.unlike[side]
+                .iter()
+                .filter(|(address, _)| !own_text(address) && (raw || !text.shown.contains(address)))
+                .map(|(_, label)| label.as_str())
+                .collect::<Vec<_>>()
+        });
+    if let ([old], [new]) = (left[0].as_slice(), left[1].as_slice()) {
+        notes.push(json!({"kind": "data", "text": format!(
+            "the old code refers to {old}, the new code to {new}: another place, or one that holds other data"
+        )}));
+    } else {
+        for (labels, own, other) in [(&left[0], "old", "new"), (&left[1], "new", "old")] {
+            notes.extend(labels.iter().map(|label| {
+                json!({"kind": "data", "text": format!(
+                    "the {own} code refers to {label}: the {other} code refers to nothing at that place that holds the same"
+                )})
+            }));
+        }
+    }
+    let mut grounds = Grounds {
+        changed: compared.removed + compared.added + compared.moved > 0,
+        differs: notes.len(),
+        open: compared.open.clone(),
+    };
+    grounds.open.extend(places.open.iter().cloned());
+    grounds.open.extend(old_lines.open);
+    grounds.open.extend(new_lines.open);
+    grounds.open.extend(classed);
+    if cut || cuts.iter().any(Option::is_some) {
+        grounds
+            .open
+            .insert("lines past the end of a text that is cut".to_owned());
+    }
+    if raw {
+        diff_reply(
+            &mut reply,
+            &raw_lines.0,
+            &raw_lines.1,
+            &compared,
+            notes,
+            grounds,
+            cut,
+            offset,
+            limit,
+        );
+    } else {
+        aligned_reply(&mut reply, compared, notes, grounds, cut, offset, limit);
+    }
+    (reply, changed)
+}
+
+/// What the comparison of two texts rests on, and so what `equal` may say.
+/// Every reply takes `equal` from here and nowhere else.
+#[derive(Default)]
+struct Grounds {
+    /// A line was removed, added or moved.
+    changed: bool,
+    /// Notes of places that lie elsewhere or hold other data.
+    differs: usize,
+    /// What was taken for the same without proof: a reference the
+    /// comparison of the code leaves unproven (text whose end nothing gives
+    /// among them), a place or callee only its use matches, a frame that
+    /// moved, a value the decompiler does not know, a text that is cut.
+    open: BTreeSet<String>,
+}
+
+impl Grounds {
+    /// `false` when something is known to differ, `true` only when every
+    /// line reads the same and nothing it names is open, else `null`.
+    fn equal(&self) -> Value {
+        if self.changed || self.differs > 0 {
+            json!(false)
+        } else if self.open.is_empty() {
+            json!(true)
+        } else {
+            Value::Null
+        }
+    }
+
+    /// `equal`, and what is open into the summary.
+    fn answer(&self, reply: &mut Value) {
+        reply["equal"] = self.equal();
+        if !self.open.is_empty() {
+            let items: Vec<_> = self.open.iter().take(align::MAX_LISTED).collect();
+            reply["summary"]["not_proven"] = json!({"total": self.open.len(), "items": items});
+        }
     }
 }
 
@@ -2039,23 +2253,20 @@ pub(crate) fn pseudocode(
 fn aligned_reply(
     reply: &mut Value,
     compared: align::Compared,
-    notes: &[Value],
+    notes: Vec<Value>,
+    grounds: Grounds,
     cut: bool,
     offset: usize,
     limit: usize,
 ) {
     let mut lines = compared.lines;
-    lines.extend(notes.iter().cloned());
-    let same = compared.removed + compared.added + compared.moved == 0 && notes.is_empty();
+    lines.extend(notes);
     reply["status"] = json!(if cut { "partial" } else { "complete" });
     reply["compared"] = json!("aligned");
-    reply["equal"] = match (same, compared.doubtful) {
-        (true, true) => Value::Null,
-        (same, _) => json!(same),
-    };
     reply["lines_added"] = json!(compared.added);
     reply["lines_removed"] = json!(compared.removed);
     reply["summary"] = compared.summary;
+    grounds.answer(reply);
     reply["method"] = json!(compared.method);
     if compared.method == "anchored" {
         reply["note"] = json!(anchored_note(compared.replaced));
@@ -2148,10 +2359,16 @@ fn without_address(line: &str) -> String {
 
 /// The line diff of two normalised texts into `reply`: the shortest when
 /// the texts are within [`MAX_EDITS`] of each other, else the anchored one.
+/// What `equal` says is what the aligned comparison (`compared`) proves:
+/// two builds can number unlike things alike.
+#[allow(clippy::too_many_arguments)]
 fn diff_reply(
     reply: &mut Value,
     old_lines: &[String],
     new_lines: &[String],
+    compared: &align::Compared,
+    notes: Vec<Value>,
+    mut grounds: Grounds,
     cut: bool,
     offset: usize,
     limit: usize,
@@ -2168,9 +2385,22 @@ fn diff_reply(
         .iter()
         .filter(|e| matches!(e, Edit::Removed(_)))
         .count();
-    let lines = hunk_lines(&edits, old_lines, new_lines);
+    let mut lines = hunk_lines(&edits, old_lines, new_lines);
+    lines.extend(notes);
+    if grounds.changed && added + removed == 0 {
+        lines.push(json!({"kind": "note", "text": format!(
+            "the lines read alike but name different things: without raw lines {} are removed and {} added",
+            compared.removed, compared.added,
+        )}));
+    }
+    grounds.changed |= added + removed > 0;
     reply["status"] = json!(if cut { "partial" } else { "complete" });
-    reply["equal"] = json!(added == 0 && removed == 0);
+    reply["compared"] = json!("raw_lines");
+    reply["summary"] = json!({});
+    if let Some(matched) = compared.summary.get("matched_by_use") {
+        reply["summary"]["matched_by_use"] = matched.clone();
+    }
+    grounds.answer(reply);
     reply["lines_added"] = json!(added);
     reply["lines_removed"] = json!(removed);
     page(reply, &lines, offset, limit);
@@ -2271,7 +2501,19 @@ mod tests {
         assert_eq!(same, 3_000);
         assert_eq!(replaced, 0);
         let mut reply = json!({});
-        diff_reply(&mut reply, &old, &new, false, 0, 8);
+        let compared = align::compare(&Default::default(), &Default::default());
+        let grounds = Grounds::default();
+        diff_reply(
+            &mut reply,
+            &old,
+            &new,
+            &compared,
+            Vec::new(),
+            grounds,
+            false,
+            0,
+            8,
+        );
         assert_eq!(reply["status"], "complete");
         assert_eq!(reply["method"], "anchored");
         assert_eq!(reply["lines_added"], 3_000);
