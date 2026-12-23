@@ -1237,6 +1237,10 @@ fn apply_under(
     let signature = loaded.signature.clone();
     let result = signature
         .as_ref()
+        .filter(|(_, sig, _)| {
+            !matches!(&sig.ret, Some(Ty::Unknown { reason, .. })
+                if reason == crate::types::model::WITHOUT_TYPES)
+        })
         .map(|(name, sig, _)| match is_cleanup(name.as_deref(), sig) {
             true => Signature {
                 ret: None,

@@ -2859,3 +2859,38 @@ fn a_rounding_conversion_stays_between_the_calls_around_it() {
         }
     }
 }
+
+/// `typed_lines`: with `-g1` GCC gives every function a name and no return
+/// type, as it does a `void` function with `-g`. The header says what the
+/// code shows, and no caller's text is partial for taking the result.
+#[test]
+fn functions_described_without_types_are_not_void() {
+    let scratch = fixtures::Scratch::new("types-lines");
+    for name in ["lines.so", "typed.so"] {
+        let image = fixture(&format!("../typed_lines/{name}"), &scratch.0.join(name));
+        let store = scratch.0.join(format!("{name}.store"));
+        let loaded = run(&store, &["types-load", image.to_str().unwrap()]);
+        let id = loaded["binary_id"].as_str().unwrap();
+        for (function, returned) in [
+            ("lone", "int"),
+            ("passed_on", "int"),
+            ("twice", "int"),
+            ("rate", "double"),
+            ("cleared", "void"),
+        ] {
+            let found = run(&store, &["decompile", id, function]);
+            let text = found["pseudocode"].as_str().unwrap();
+            let header = text
+                .lines()
+                .find(|line| line.ends_with(") {") && line.contains(function))
+                .unwrap_or_else(|| panic!("{text}"));
+            if name == "typed.so" {
+                assert!(header.starts_with(returned), "{text}");
+            } else if returned != "void" {
+                assert!(!header.starts_with("void "), "{text}");
+                assert!(text.contains("    return "), "{text}");
+                assert!(!text.starts_with("// partial"), "{text}");
+            }
+        }
+    }
+}
