@@ -153,6 +153,29 @@ fn a_temporary_joined_with_a_parameter_is_no_float_argument() {
     assert!(call.contains("/* r9="), "{call}");
 }
 
+/// A call of a variadic function says in AL how many XMM registers it uses.
+/// Where the list shows fewer, `?` stands for the rest: `hands_on` passes its
+/// own `d` on in XMM0. With AL = 0 there is no number.
+#[test]
+fn a_number_handed_on_to_a_variadic_function_is_marked() {
+    let gcc = Fixture::of("numbers_gcc.so");
+    let call = |name: &str| {
+        let text = gcc.text(name);
+        let line = text
+            .lines()
+            .find(|line| !line.starts_with("//") && line.contains("ns::va("));
+        line.unwrap_or_else(|| panic!("{text}")).trim().to_owned()
+    };
+    for name in ["hands_on", "hands_on_first"] {
+        let line = call(name);
+        assert!(line.contains(", ?") || line.contains("xmm0"), "{line}");
+    }
+    let line = call("no_number");
+    assert!(!line.contains(", ?") && !line.contains("xmm"), "{line}");
+    let line = call("one_number");
+    assert!(line.contains("2.5") && !line.contains(", ?"), "{line}");
+}
+
 /// `ignores(short, double, u64, short, double)` does not read its `double`
 /// in XMM1, and passes a `float` in XMM1 itself: RDX is a parameter of
 /// neither function, and no call of `ignores` has it.

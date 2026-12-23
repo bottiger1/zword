@@ -1843,6 +1843,51 @@ fn untouched_floats(function: &Function, site: &CallSite, callees: &dyn CalleeSo
     })
 }
 
+/// How many vector registers a System V call says in AL that its variable
+/// arguments use; `None` where the function sets no such number.
+fn vector_count(function: &Function, site: &CallSite) -> Option<u8> {
+    let var = register(function, "rax")?;
+    let arg = site
+        .args
+        .iter()
+        .find(|arg| arg.loc == ArgLoc::Register(var))?;
+    let mut value = arg.value;
+    while let Op::Ext { v, .. } | Op::Insert { lo: 0, v, .. } = &function.value(value).op {
+        value = *v;
+    }
+    match &function.value(value).op {
+        Op::Const(constant) => u8::try_from(constant.get())
+            .ok()
+            .filter(|&count| count <= 8),
+        _ => None,
+    }
+}
+
+/// Whether a System V call passes numbers the list `args` does not show: a
+/// variadic callee, or one nothing is known of, is told in AL of more than
+/// the list has. A variadic one where AL is not known may take any.
+fn numbers_left_out(
+    function: &Function,
+    site: &CallSite,
+    prototype: Option<Prototype>,
+    args: &[RecoveredArg],
+    callees: &dyn CalleeSource,
+) -> bool {
+    if site.convention != Some(CallConvention::SysvAmd64) {
+        return false;
+    }
+    let variadic = told_arguments(function, site, prototype, callees).saved != 0;
+    let unknown = prototype.is_none()
+        && reads_address(function, site, CallConvention::SysvAmd64).is_none_or(|address| {
+            callees
+                .argument_reads(address, CallConvention::SysvAmd64)
+                .is_none()
+        });
+    let shown = args.iter().filter(|arg| arg.float.is_some()).count();
+    (variadic || unknown)
+        && vector_count(function, site).map_or(variadic, |count| usize::from(count) > shown)
+}
+
 /// End the list `floats`, by XMM register, before the `untouched` ones that
 /// no other argument stands behind; `integers` positions are taken anyway.
 /// One before another argument keeps its place.
@@ -4799,7 +4844,12 @@ fn sysv_float_arguments(
         .and_then(|address| callees.argument_reads(address, CallConvention::SysvAmd64));
     let unfollowed = unfollowed_callee(site, callees) || (mask.is_none() && !declared);
     let mask = mask.unwrap_or(0);
-    let reads = mask >> super::callee_reads::FLOAT_READS_SHIFT | ((1u32 << told.floats.min(8)) - 1);
+    // A variadic callee is told in AL how many of them the call uses.
+    let used = vector_count(function, site)
+        .filter(|_| told.saved != 0)
+        .unwrap_or(0);
+    let reads = mask >> super::callee_reads::FLOAT_READS_SHIFT
+        | ((1u32 << told.floats.max(used).min(8)) - 1);
     let mut entries: Vec<Option<(&Arg, ValueId, FloatLane)>> =
         super::ssa_build::SYSV_FLOAT_ARGUMENTS
             .iter()
@@ -6935,6 +6985,8 @@ fn describe(
                 && prototype.is_none()
                 && declared_numbers.is_none()
                 && reads_past(function, site, &args, callees, after))
+            || (arity != Source::Prototype
+                && numbers_left_out(function, site, prototype, &args, callees))
             // Before a `...` the declared parameters are passed all the same.
             || (arity == Source::Heuristic
                 && prototype.is_some_and(|prototype| {
