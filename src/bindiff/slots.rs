@@ -34,7 +34,7 @@ use crate::function_index::FunctionIndex;
 /// Additions named for one pair or shift.
 const MAX_NAMED: usize = 4;
 
-pub(super) const NOTE: &str = "explained_by virtual_slots_moved: the two functions have the same instructions, padding aside, and every number in them that differs is the slot of a call through a table that an object points to. slots has each old slot and the new one. added names the functions that classes of the new build have in slots which the old build's lack (classes: in how many classes); with them each virtual function of slots that was at old is at new. More than one entry in added: any of them would do. all_but, where it is there, names the kinds of change that this says nothing of: those listed for the row, and what an instruction refers to other than in the old build (two arguments that changed places). not_proven names what of the functions could not be shown to be the same: texts where two are equal up to their first zero byte and other bytes follow, which may be of the text (one of 16-bit letters, a list of texts) or of something else. Only a row without all_but and without not_proven has nothing else that differs. It is likely and not proven: the code does not say of which class the called object is, nor that the table is one of a class and not a structure of function pointers, so a call that was changed to another function whose slot lies as far off would read the same.";
+pub(super) const NOTE: &str = "explained_by virtual_slots_moved: the two functions have the same instructions, padding aside, and every number in them that differs is the slot of a call through a table that an object points to. slots has each old slot and the new one. added names the functions that classes of the new build have in slots which the old build's lack (classes: in how many classes); with them each virtual function of slots that was at old is at new. More than one entry in added: any of them would do. all_but, where it is there, names the kinds of change that this says nothing of: those listed for the row, and what an instruction refers to other than in the old build (two arguments that changed places). not_proven names what of the functions could not be shown to be the same: data where an address lies inside an object and may be counted from another one that lies near, or texts where two are equal up to their first zero byte and other bytes follow, which may be of the text (one of 16-bit letters, a list of texts) or of something else. Only a row without all_but and without not_proven has nothing else that differs. It is likely and not proven: the code does not say of which class the called object is, nor that the table is one of a class and not a structure of function pointers, so a call that was changed to another function whose slot lies as far off would read the same.";
 
 /// One build's tables.
 #[derive(Clone, Copy)]
@@ -412,7 +412,11 @@ impl<'a> Slots<'a> {
         let rest = operands::rest(pair, sides, [&left, &right], contents);
         let differ = rest.differ | pair.changes & !(change::OPERANDS | change::SIZE);
         if differ != 0 {
-            out["all_but"] = json!(change::names(differ));
+            let mut kinds = change::names(differ);
+            // How a name is bound is a kind that no bit of these says.
+            let binding = pair.kinds().into_iter();
+            kinds.extend(binding.filter(|kind| kind.starts_with("symbol_binding")));
+            out["all_but"] = json!(kinds);
         }
         if !rest.unproven.is_empty() {
             out["not_proven"] = json!(rest.unproven);

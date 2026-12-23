@@ -664,6 +664,47 @@ fn a_moved_slot_is_all_that_changed_only_where_the_rest_is_the_same() {
     }
 }
 
+/// `names - 8` lies in the object before `names`, which holds the same: what
+/// changed is not seen there, and must be said to be unknown. A constructor
+/// that stores its class's table is proven to mean that table.
+#[test]
+fn an_address_inside_another_object_is_not_taken_for_that_object() {
+    let scratch = Scratch::new("bindiff-releases-inside");
+    let store = scratch.0.join("store");
+    let builds = ["inside_1.so", "inside_2.so"];
+    let (_, rows) = rows_of(&store, builds, &["--view", "changed"]);
+    let explained = &rows["from_one"]["explained_by"];
+    assert_eq!(texts(&explained["not_proven"]), ["data"], "{explained}");
+    let made = &rows["_ZN3BoxC1EP5Shape"]["explained_by"];
+    assert_eq!(made["kind"], "virtual_slots_moved", "{made}");
+    assert!(
+        made["all_but"].is_null() && made["not_proven"].is_null(),
+        "{made}"
+    );
+    let data = ["--view", "changed", "--changed-data"];
+    let (reply, listed) = rows_of(&store, builds, &data);
+    let filters = &reply["filters"];
+    let why = filters["data_not_compared"].as_array().expect("reasons");
+    let names = |why: &Value| -> Vec<String> {
+        let examples = why["examples"].as_array().expect("examples").iter();
+        examples
+            .map(|one| one["old"]["name"].as_str().expect("a name").to_owned())
+            .collect()
+    };
+    let inside = why
+        .iter()
+        .find(|why| names(why).contains(&"from_one".to_owned()));
+    let inside = inside.unwrap_or_else(|| panic!("{filters}"));
+    assert_eq!(names(inside), ["from_one"], "{filters}");
+    let counted = ["pairs_with_data_not_compared", "pairs_without_changed_data"]
+        .map(|count| filters[count].as_u64().expect("a count") as usize);
+    assert_eq!(
+        listed.len() + counted.iter().sum::<usize>(),
+        rows.len(),
+        "{filters}"
+    );
+}
+
 #[test]
 fn a_text_is_the_same_only_with_what_follows_its_first_zero_byte() {
     let scratch = Scratch::new("bindiff-releases-texts");

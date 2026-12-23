@@ -275,7 +275,7 @@ fn data<'a>(
         && one_place(1, new)
         && (sides[0].ends(old.target) == sides[1].ends(new.target)
             || used(0, pair.old, old) && used(1, pair.new, new));
-    if !same {
+    if !same || sides[0].is_unsure(pair.old, old) || sides[1].is_unsure(pair.new, new) {
         out.unproven.insert(DATA);
         return;
     }
