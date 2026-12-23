@@ -13,6 +13,7 @@
 //! match, similarity and classification, and the pseudocode.
 
 mod align;
+mod class_tables;
 mod contents;
 pub(crate) mod detail;
 mod edits;

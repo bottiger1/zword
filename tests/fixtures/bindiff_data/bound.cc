@@ -32,8 +32,8 @@ int other_callee(int n) { return OF(helper, edited_helper)(n + 4) * 5; }
 // A value of read-only memory.
 void reads(Pair *to) { *to = pair; }
 
-// An address the code makes up, as a program that stops itself writes to:
-// a number, whatever a library that lies there before it is loaded holds.
+// An address the code makes up, as a program that stops itself writes to. A
+// library linked at zero has its own headers and symbols there.
 void stops() { *(volatile int *)0x358 = -1; }
 void stops_edited() { *(volatile int *)OF(0x358, 0x360) = -1; }
 
