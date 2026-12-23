@@ -7177,9 +7177,13 @@ fn a_call_bound_by_name_and_one_bound_directly_are_a_kind_of_their_own() {
             "{answer}"
         );
         assert_eq!(answer["counts"]["symbol_binding"], 4, "{answer}");
-        // Read-only data and numbers the two links leave alone.
-        for function in ["_Z5readsP4Pair", "_Z5stopsv", "_Z12stops_editedv"] {
-            assert!(!changed.contains_key(function), "{function}: {changed:?}");
+        // Read-only data the two links leave alone.
+        assert!(!changed.contains_key("_Z5readsP4Pair"), "{changed:?}");
+        // The code names an address inside the library, and what the two
+        // builds have there differs: a row, though no source writes to it.
+        for function in ["_Z5stopsv", "_Z12stops_editedv"] {
+            let kinds = changed.get(function).map(|row| row.0.as_str());
+            assert_eq!(kinds, Some("constants"), "{function}: {changed:?}");
         }
     }
     for (old, new) in [("name", "direct_edit"), ("direct_edit", "name")] {
@@ -7196,7 +7200,6 @@ fn a_call_bound_by_name_and_one_bound_directly_are_a_kind_of_their_own() {
             let kinds = &changed[function].0;
             assert!(!kinds.contains("symbol_binding"), "{function}: {kinds}");
         }
-        assert!(!changed.contains_key("_Z5stopsv"), "{changed:?}");
         // Those come first.
         let answer = builds.answer(old, new, &["--view", "changed"]);
         let rows = answer["rows"].as_array().unwrap();
