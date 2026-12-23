@@ -5064,6 +5064,8 @@ enum Step<'a> {
 }
 
 struct Compiled<'a> {
+    /// Headers of the loops that print as `for` ([`Tree::for_loops`]).
+    for_loops: &'a [BlockId],
     steps: Vec<Step<'a>>,
     labels: HashMap<BlockId, usize>,
     landings: HashMap<(BlockId, BlockId), usize>,
@@ -5139,11 +5141,21 @@ fn compile<'a>(
                 }
             }
             Node::While {
+                header,
                 prelude,
                 cond,
                 body,
-                ..
             } => {
+                // `continue` in a `for` goes to its step, the last statement
+                // of the body here.
+                let step = match body.split_last() {
+                    Some((step @ Node::Stmt(_), rest))
+                        if compiled.for_loops.binary_search(header).is_ok() =>
+                    {
+                        Some((step, rest))
+                    }
+                    _ => None,
+                };
                 let top = compiled.steps.len();
                 compile(prelude, compiled, loops)?;
                 let test = compiled.steps.len();
@@ -5152,8 +5164,18 @@ fn compile<'a>(
                     when: false,
                     target: PATCH,
                 });
-                loops.push((Top::At(top), Vec::new()));
-                compile(body, compiled, loops)?;
+                if let Some((step, rest)) = step {
+                    let later = std::rc::Rc::default();
+                    loops.push((Top::Later(std::rc::Rc::clone(&later)), Vec::new()));
+                    compile(rest, compiled, loops)?;
+                    for at in later.take() {
+                        patch(compiled, at);
+                    }
+                    compile(std::slice::from_ref(step), compiled, loops)?;
+                } else {
+                    loops.push((Top::At(top), Vec::new()));
+                    compile(body, compiled, loops)?;
+                }
                 compiled.steps.push(Step::Jump(top));
                 patch(compiled, test);
                 close_loop(compiled, loops);
@@ -5299,9 +5321,52 @@ impl TreeRun<'_> {
         }
         self.scratch.push(operands);
         result?;
-        let value = self.run.compute(id)?;
-        self.run.values[id as usize] = Some(value);
+        // The test of a `while` whose text the code runs at the end of the
+        // body reads the memory the loop starts with the first time.
+        let early = match self.run.function.value(id).op {
+            Op::Load { mem, .. } if self.tree.early_loads.binary_search(&id).is_ok() => Some((
+                mem,
+                self.run.values[mem as usize].replace(V::Mem(self.run.machine.memory_version)),
+            )),
+            _ => None,
+        };
+        let function = self.run.function;
+        let mut state = None;
+        function.value(id).op.for_each_operand(|operand| {
+            if function.value(operand).class == Class::Mem {
+                state = Some(operand);
+            }
+        });
+        let value = self.with_memory(state, |run| run.compute(id));
+        if let Some((mem, state)) = early {
+            self.run.values[mem as usize] = state;
+        }
+        self.run.values[id as usize] = Some(value?);
         Ok(())
+    }
+
+    /// Run `step`, which reads the memory state `mem`. A join of memory
+    /// prints nothing, so the tree may have lost the one `mem` is (it stood
+    /// behind a jump, or a way to the step goes around it). Then the state
+    /// is the current one, for this step only: what the step reads there is
+    /// compared all the same.
+    fn with_memory<T>(
+        &mut self,
+        mem: Option<ValueId>,
+        step: impl FnOnce(&mut HirRun<'_>) -> T,
+    ) -> T {
+        let lost = mem.filter(|&mem| {
+            matches!(self.run.function.value(mem).op, Op::Phi { .. })
+                && self.run.values[mem as usize].is_none()
+        });
+        if let Some(phi) = lost {
+            self.run.values[phi as usize] = Some(V::Mem(self.run.machine.memory_version));
+        }
+        let result = step(&mut self.run);
+        if let Some(phi) = lost {
+            self.run.values[phi as usize] = None;
+        }
+        result
     }
 
     fn assign(&mut self, var: VarIx, id: ValueId) -> Result<(), HirError> {
@@ -5324,7 +5389,7 @@ impl TreeRun<'_> {
 
     fn call(&mut self, id: ValueId, site: &hir::CallSite) -> Result<(), HirError> {
         let function = self.run.function;
-        self.run.memory(site.mem)?;
+        self.with_memory(Some(site.mem), |run| run.memory(site.mem))?;
         let Some(call) = self.calls.of_value(id) else {
             return invalid(format!("call {id} was not recovered"));
         };
@@ -5417,6 +5482,7 @@ pub fn run_tree(
     max_steps: usize,
 ) -> Result<TreeTrace, HirError> {
     let mut compiled = Compiled {
+        for_loops: &tree.for_loops,
         steps: Vec::new(),
         labels: HashMap::new(),
         landings: HashMap::new(),
@@ -5573,7 +5639,7 @@ impl TreeRun<'_> {
                     }
                 }
                 Terminator::TailCall { site, .. } => {
-                    state.run.memory(site.mem)?;
+                    state.with_memory(Some(site.mem), |run| run.memory(site.mem))?;
                     let Some(call) = calls.of_block(block) else {
                         return invalid("tail call was not recovered");
                     };

@@ -867,3 +867,46 @@ fn two_constants_that_share_an_arm_share_a_case() {
     assert!(printed.contains("case 2: case 3:"), "{printed}");
     assert_eq!(printed.matches("= 2;").count(), 1, "{printed}");
 }
+
+/// ```c
+/// rcx &= 7;
+/// if (rcx == 1) { store(1); store(2); return; }  // and so for 2, 3, 5
+/// store(9); return;
+/// ```
+/// Each arm stores three values and returns.
+fn returning_chain() -> FunctionIr {
+    let leaving = |at: u64, value: u64| {
+        let mut body: Vec<_> = (0..3)
+            .map(|slot| store(absolute(0xa000 + (value * 8 + slot) * 8), constant(value)))
+            .collect();
+        body.push(ret());
+        block(at, &[], body)
+    };
+    let mut first = vec![masked("rcx", 7)];
+    let mut test = |at: u64, value: u64, next: u64| {
+        let mut body = std::mem::take(&mut first);
+        body.push(compare(read("rcx"), constant(value)));
+        body.push(branch(next, Some("ne")));
+        block(at, &[next, at + body.len() as u64], body)
+    };
+    function(vec![
+        test(0, 1, 7),
+        leaving(3, 1),
+        test(7, 2, 13),
+        leaving(9, 2),
+        test(13, 3, 19),
+        leaving(15, 3),
+        test(19, 5, 25),
+        leaving(21, 5),
+        leaving(25, 6),
+    ])
+}
+
+#[test]
+fn tests_in_a_row_whose_arms_leave_are_a_switch() {
+    let (printed, chains) = checked_current("returning_chain", &returning_chain());
+    assert_eq!(chains, 1, "{printed}");
+    for label in ["case 1:", "case 2:", "case 3:", "case 5:"] {
+        assert!(printed.contains(label), "{label}\n{printed}");
+    }
+}

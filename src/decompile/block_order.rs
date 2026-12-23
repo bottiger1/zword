@@ -47,7 +47,7 @@ use super::dom::{DomTree, NONE};
 use super::emit::{Node, Stmt};
 use super::hir::{BlockId, Function, Terminator, ValueId};
 use super::structure_merge::{
-    MAX_FOLD_DEPTH, Path, Silent, cost, count_gotos, escapes, find_goto, for_each_list,
+    Lines, MAX_FOLD_DEPTH, Path, cost, count_gotos, escapes, find_goto, for_each_list,
     goto_targets, lands, leaves, list_at, list_at_mut, names_labels, same_code, shown, text_cost,
 };
 
@@ -890,7 +890,7 @@ fn from_block(list: &[Node]) -> Option<BlockId> {
 /// Every `if` whose `else` jumps into its `then`, and not the other way,
 /// has its arms exchanged where that prints no more lines: `if (c) { A; L:
 /// T } else { B; if (d) goto L; C }`.
-pub(super) fn arms_swapped(list: &mut [Node], used: &[bool], silent: &Silent, depth: usize) {
+pub(super) fn arms_swapped(list: &mut [Node], used: &[bool], lines: &Lines, depth: usize) {
     if depth > MAX_FOLD_DEPTH {
         return;
     }
@@ -898,15 +898,13 @@ pub(super) fn arms_swapped(list: &mut [Node], used: &[bool], silent: &Silent, de
         if matches!(node, Node::If { then_, else_, .. }
             if !else_.is_empty() && reaches(else_, then_) && !reaches(then_, else_))
         {
-            let before = text_cost(std::slice::from_ref(node), used, silent);
+            let before = text_cost(std::slice::from_ref(node), used, lines);
             swap(node);
-            if text_cost(std::slice::from_ref(node), used, silent) > before {
+            if text_cost(std::slice::from_ref(node), used, lines) > before {
                 swap(node);
             }
         }
-        for_each_list(node, |_, inner| {
-            arms_swapped(inner, used, silent, depth + 1)
-        });
+        for_each_list(node, |_, inner| arms_swapped(inner, used, lines, depth + 1));
     }
 }
 

@@ -6,3 +6,7 @@
 The functions of `order.c` are about where code stands in the text: a tail
 several jumps share, code of a loop that leaves it, tests that go on with the
 next pass.
+
+`loops.dll` and `loops.so` are `loops.c` and `calls.c` built the same way: loops
+whose tests compilers move to the end of the body, a `for` with `continue`s, and
+loops that are no `while` in the source either.

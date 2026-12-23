@@ -345,6 +345,12 @@ pub struct Tree {
     /// statement before them and the last statement of their body
     /// (`loop_forms::counted`), which runs the same statements either way.
     pub for_loops: Vec<BlockId>,
+    /// Sorted loads the text reads in the test of a `while` the code tests
+    /// at the end of its body: first with the memory the loop starts with.
+    pub early_loads: Vec<ValueId>,
+    /// The loops of the function, for the passes that write them as `while`
+    /// and `for`.
+    shapes: std::rc::Rc<super::loop_forms::Shapes>,
     /// Jump table bytes the switches of the tree take as the image's
     /// read-only memory, and the bytes of `constant_loads`, by address.
     pub image: Vec<(u64, u8)>,
@@ -7994,15 +8000,29 @@ fn build_inner(
         }
     };
     // The layout is chosen as it is without the shortening passes; they
-    // then run on the layout chosen.
-    let (plain, (extended, unshared)) = choose_layout(function, calls, structured, layout(false))?;
-    if !plain.would_shorten {
+    // then run on the layout chosen, and on the one that copies its short
+    // tails, whose copies they may be able to join.
+    let (plain, (extended, unshared), shortens) =
+        choose_layout(function, calls, structured, layout(false))?;
+    if !shortens {
         return Ok(plain);
     }
-    let Ok((tree, _)) = layout(true)(extended, &unshared, &mut false) else {
+    let again = |unshared: &[bool]| {
+        let (tree, _) = layout(true)(extended, unshared, &mut false).ok()?;
+        Some(finish(function, calls, tree, structured))
+    };
+    let mut shortened = again(&unshared);
+    if unshared.contains(&true)
+        && let Some(copying) = again(&[])
+        && shortened
+            .as_ref()
+            .is_none_or(|tree| ranked(function, calls, &copying) < ranked(function, calls, tree))
+    {
+        shortened = Some(copying);
+    }
+    let Some(tree) = shortened else {
         return Ok(plain);
     };
-    let tree = finish(function, calls, tree, structured);
     // Cleanup-chain merges and inverted tails stay only where the finished
     // text is shorter, by more lines than they add jumps: either
     // can keep a later pass from joining arms (`or_chains`) or folding a
@@ -8046,22 +8066,133 @@ fn may_fold(function: &Function, statement: &Stmt) -> bool {
         )
 }
 
+/// The call results a branch tests and nothing else reads, through values
+/// that print in the test: calls the text most likely has in an `if`.
+fn tested_results(function: &Function, var_of: &[u32]) -> Vec<ValueId> {
+    let mut found = Vec::new();
+    for block in &function.blocks {
+        let Terminator::Branch { cond, .. } = block.term else {
+            continue;
+        };
+        let mut left = vec![cond];
+        for _ in 0..MAX_RETURN_READS {
+            let Some(id) = left.pop() else {
+                break;
+            };
+            let value = function.value(id);
+            if value.uses != 1 {
+                continue;
+            }
+            match value.op {
+                Op::CallResult { .. } => {
+                    // (A float is read out of its register first.)
+                    if value.class == Class::Int && value.bits <= 64 {
+                        found.push(id);
+                    }
+                }
+                Op::Load { addr, .. } if var_of.get(id as usize) == Some(&NONE) => left.push(addr),
+                _ if var_of.get(id as usize) == Some(&NONE) => {
+                    value.op.for_each_operand(|operand| left.push(operand));
+                }
+                _ => {}
+            }
+        }
+    }
+    found.sort_unstable();
+    found
+}
+
+/// Whether a statement is a call one of `tested` is the result of
+/// ([`tested_results`]).
+fn folds_in_test(function: &Function, tested: &[ValueId], statement: &Stmt) -> bool {
+    may_fold(function, statement)
+        && matches!(statement, Stmt::Effect { binds, .. }
+            if binds.iter().any(|bind| tested.binary_search(bind).is_ok()))
+}
+
 /// About the lines a tree prints, the arms printed once for several tests
 /// (`joined_tests`) counted once.
 fn text_cost(function: &Function, calls: &CallTable, tree: &Tree) -> u32 {
     let silent = |value| left_out_call(function, calls, value);
-    super::structure_merge::text_cost(&tree.nodes, &tree.label_used, &silent)
+    let tested = tested_results(function, &tree.var_of);
+    let folds = |statement: &Stmt| folds_in_test(function, &tested, statement);
+    let returned = |statement: &Stmt, block| {
+        returned_in_place(
+            function,
+            calls,
+            (&tree.var_of, &tree.kind),
+            statement,
+            block,
+        )
+    };
+    let lines = super::structure_merge::Lines {
+        silent: &silent,
+        folds: &folds,
+        returned: &returned,
+    };
+    super::structure_merge::text_cost(&tree.nodes, &tree.label_used, &lines)
 }
 
+/// Whether the return of `block`, right behind `statement`, prints what the
+/// statement assigns in the place of its variable (`Printer::returned_copy`),
+/// for how the values print: their variables and kinds.
+fn returned_in_place(
+    function: &Function,
+    calls: &CallTable,
+    (var_of, kind): (&[u32], &[Kind]),
+    statement: &Stmt,
+    block: BlockId,
+) -> bool {
+    let (Stmt::Copy { var, .. } | Stmt::Assign { var, .. }) = *statement else {
+        return false;
+    };
+    let Terminator::Return { target, values, .. } = &function.blocks[block as usize].term else {
+        return false;
+    };
+    if pac_lr_return_target(function, *target).is_some()
+        || target.is_none() && pair_returned(function, values).is_some()
+        || float_returned(function, values).is_some()
+    {
+        return false;
+    }
+    let Some(value) = returned(function, values) else {
+        return false;
+    };
+    let mut reads = 0;
+    let mut left = vec![value];
+    for _ in 0..MAX_RETURN_READS {
+        let Some(id) = left.pop() else {
+            return reads == 1;
+        };
+        match var_of.get(id as usize) {
+            Some(&of) if of == var => reads += 1,
+            Some(&NONE) if !matches!(kind.get(id as usize), Some(Kind::Leaf) | None) => {
+                let mut operands = Vec::new();
+                printed_operands(function, calls, id, &mut operands);
+                left.append(&mut operands);
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Values of a returned expression [`returned_in_place`] looks at.
+const MAX_RETURN_READS: usize = 64;
+
+/// What [`choose_layout`] returns.
+type Chosen = (Tree, (bool, Vec<bool>), bool);
+
 /// The layout [`build_inner`] chooses among those `layout` makes,
-/// finished, and how to make it again: whether it is the extended layout,
-/// and the tails it leaves copied.
+/// finished, how to make it again (whether it is the extended layout, and
+/// the tails it lays out once), and whether the shortening passes would
+/// change it or the layout that copies those tails.
 fn choose_layout(
     function: &Function,
     calls: &CallTable,
     structured: bool,
     layout: impl Fn(bool, &[bool], &mut bool) -> Result<(Tree, Vec<bool>), EmitError>,
-) -> Result<(Tree, (bool, Vec<bool>)), EmitError> {
+) -> Result<Chosen, EmitError> {
     let mut fired = false;
     let finished = |tree: Tree| finish(function, calls, tree, structured);
     let joined = layout(true, &[], &mut fired);
@@ -8092,6 +8223,10 @@ fn choose_layout(
         function, calls, structured, extended, base, copies, layout,
     ))
 }
+
+/// The lines a chain of tests that prints as a `switch` may cost more. Less
+/// than any `switch` prints, so that no copy of one pays.
+const SWITCH_WORTH: u32 = 8;
 
 /// Lines a jump up the text counts as, besides its own.
 const BACKWARD_COST: u32 = 2;
@@ -8147,12 +8282,42 @@ fn finish(function: &Function, calls: &CallTable, mut tree: Tree, structured: bo
     }
 }
 
+/// Write the loops of a finished tree as the source has them
+/// (`loop_forms`): the tests at the end of a body out of it, and `while` and
+/// `for` where the test holds on entry.
+fn loops_as_written(function: &Function, tree: &mut Tree) {
+    let shapes = std::rc::Rc::clone(&tree.shapes);
+    if shapes.loops.is_empty() {
+        return;
+    }
+    let mut facts = super::loop_forms::Facts {
+        function,
+        var_of: &tree.var_of,
+        kind: &tree.kind,
+        label_used: &tree.label_used,
+        shapes: &shapes,
+        early_loads: std::mem::take(&mut tree.early_loads),
+        repeated: Vec::new(),
+        budget: LOOP_FORM_STEPS,
+    };
+    facts.repeated = super::loop_forms::repeated(&facts, &tree.nodes);
+    super::loop_forms::exits_below(&mut facts, &mut tree.nodes, 0);
+    super::loop_forms::rotated(&mut facts, &mut tree.nodes, 0);
+    super::loop_forms::counted(&mut facts, &mut tree.nodes, &mut tree.for_loops, 0);
+    tree.early_loads = std::mem::take(&mut facts.early_loads);
+    tree.early_loads.sort_unstable();
+    tree.early_loads.dedup();
+    tree.for_loops.sort_unstable();
+}
+
 /// What a text costs its reader, about: its lines and its jumps
-/// ([`jump_cost`]), those into a construct counted more.
+/// ([`jump_cost`]), those into a construct counted more. Tests that print
+/// as one `switch` are worth more lines than the same in nested `if`s.
 fn reading_cost(function: &Function, calls: &CallTable, tree: &Tree) -> u32 {
-    text_cost(function, calls, tree)
+    (text_cost(function, calls, tree)
         + jump_cost(tree)
-        + INWARD_COST * super::block_order::inward(&tree.nodes)
+        + INWARD_COST * super::block_order::inward(&tree.nodes))
+    .saturating_sub(SWITCH_WORTH * tree.stats.chain_switches)
 }
 
 /// [`reading_cost`], then the tests printed the other way round than the
@@ -8193,25 +8358,77 @@ fn finish_in_order(
     }
     if structured {
         let kept = indirect_targets(function);
-        let joined = super::or_chains::joined(&mut tree.nodes, &mut tree.label_used, &kept);
+        // (Where the text cannot join the copies this makes, the jumps stay.)
+        let mut chained = tree.clone();
+        let mut joined =
+            super::or_chains::joined(&mut chained.nodes, &mut chained.label_used, &kept);
+        if joined > 0 {
+            if reading_cost(function, calls, &chained) <= reading_cost(function, calls, &tree) {
+                tree = chained;
+            } else {
+                joined = 0;
+            }
+        }
         let exits = super::exit_jumps::exits(&mut tree.nodes, &mut tree.label_used, &kept);
         tree.stats.gotos = tree.stats.gotos.saturating_sub(joined + exits);
         let silent = |value| left_out_call(function, calls, value);
-        super::block_order::arms_swapped(&mut tree.nodes, &tree.label_used, &silent, 0);
+        let tested = tested_results(function, &tree.var_of);
+        let folds = |statement: &Stmt| folds_in_test(function, &tested, statement);
+        let returned = |statement: &Stmt, block| {
+            returned_in_place(
+                function,
+                calls,
+                (&tree.var_of, &tree.kind),
+                statement,
+                block,
+            )
+        };
+        let lines = super::structure_merge::Lines {
+            silent: &silent,
+            folds: &folds,
+            returned: &returned,
+        };
+        // An arm in its place can take tests out of one `||` that prints
+        // their arms once.
+        let mut swapped = tree.nodes.clone();
+        super::block_order::arms_swapped(&mut swapped, &tree.label_used, &lines, 0);
+        let cost =
+            |nodes: &[Node]| super::structure_merge::text_cost(nodes, &tree.label_used, &lines);
+        if cost(&swapped) <= cost(&tree.nodes) {
+            tree.nodes = swapped;
+        }
     }
     super::loop_tests::tested(&mut tree.nodes, &tree.label_used);
+    loops_as_written(function, &mut tree);
     if structured {
-        tree.stats.chain_switches =
-            super::switch_chains::switches(function, &mut tree.nodes, &tree.label_used);
         let silent = |value| left_out_call(function, calls, value);
+        let tested = tested_results(function, &tree.var_of);
+        let folds = |statement: &Stmt| folds_in_test(function, &tested, statement);
+        let returned = |statement: &Stmt, block| {
+            returned_in_place(
+                function,
+                calls,
+                (&tree.var_of, &tree.kind),
+                statement,
+                block,
+            )
+        };
+        let lines = super::structure_merge::Lines {
+            silent: &silent,
+            folds: &folds,
+            returned: &returned,
+        };
+        tree.stats.chain_switches =
+            super::switch_chains::switches(function, &mut tree.nodes, &tree.label_used, &lines);
         let mut flat = tree.clone();
         if super::early_outs::flatten(
             &mut flat.nodes,
             &mut flat.label_used,
-            &silent,
+            &lines,
             &flat.for_loops,
         ) {
             super::loop_tests::tested(&mut flat.nodes, &flat.label_used);
+            loops_as_written(function, &mut flat);
             flat.stats.gotos = super::block_order::gotos(&flat.nodes);
             if super::block_order::jumps_hold(&flat.nodes)
                 && deep_cost(function, calls, &flat) < deep_cost(function, calls, &tree)
@@ -8252,11 +8469,12 @@ fn shared_layout(
     base: Tree,
     mut unshared: Vec<bool>,
     layout: impl Fn(bool, &[bool], &mut bool) -> Result<(Tree, Vec<bool>), EmitError>,
-) -> (Tree, (bool, Vec<bool>)) {
+) -> Chosen {
+    let shortens = base.would_shorten;
     let mut best = finish(function, calls, base, structured);
     let mut made = Vec::new();
     if !structured || !unshared.contains(&true) {
-        return (best, (extended, made));
+        return (best, (extended, made), shortens);
     }
     let mut lowest = ranked(function, calls, &best);
     for _ in 0..MAX_SHARING_ROUNDS {
@@ -8282,7 +8500,8 @@ fn shared_layout(
             break;
         }
     }
-    (best, (extended, made))
+    let shortens = shortens || best.would_shorten;
+    (best, (extended, made), shortens)
 }
 
 /// What every layout of one function shares: the graph, the plan of each
@@ -8293,6 +8512,7 @@ struct Prepared {
     aliasing: super::condense_alias::Aliasing,
     plan: Plan,
     joins: Vec<u32>,
+    shapes: std::rc::Rc<super::loop_forms::Shapes>,
     budget: Budget,
 }
 
@@ -8325,7 +8545,29 @@ fn prepare_layout(
     )?;
     let order = readable.then_some(graph.dom.rpo.as_slice());
     let joins = post_dominators(function, None, &[], &[], order, &mut budget)?;
+    let mut shapes = super::loop_forms::Shapes::default();
+    if readable && declared && graph.loops.iter().any(Option::is_some) {
+        shapes.block_of = vec![NONE; function.values.len()];
+        for (index, block) in function.blocks.iter().enumerate() {
+            for &id in block.phis.iter().chain(&block.body) {
+                shapes.block_of[id as usize] = index as u32;
+            }
+        }
+        shapes.loops = graph
+            .loops
+            .iter()
+            .enumerate()
+            .filter_map(|(header, info)| {
+                Some(super::loop_forms::LoopShape {
+                    header: header as BlockId,
+                    members: info.as_ref()?.members.clone(),
+                })
+            })
+            .collect();
+        shapes.idom = graph.dom.idom.clone();
+    }
     Ok(Prepared {
+        shapes: std::rc::Rc::new(shapes),
         graph,
         aliasing,
         plan,
@@ -8589,44 +8831,21 @@ fn build_layout(
         );
     }
     super::condense_layout::guard_clauses(function, &mut nodes, &label_used);
-    let mut for_loops = Vec::new();
-    if readable && declared {
-        let mut block_of = vec![NONE; function.values.len()];
-        for (index, block) in function.blocks.iter().enumerate() {
-            for &id in block.phis.iter().chain(&block.body) {
-                block_of[id as usize] = index as u32;
-            }
-        }
-        let loops = graph
-            .loops
-            .iter()
-            .enumerate()
-            .filter_map(|(header, info)| {
-                let info = info.as_ref()?;
-                match info.latches.as_slice() {
-                    &[latch] => Some((
-                        latch,
-                        super::loop_forms::LoopShape {
-                            header: header as BlockId,
-                            members: &info.members,
-                        },
-                    )),
-                    _ => None,
-                }
-            })
-            .collect();
+    let mut early_loads = Vec::new();
+    if !prepared.shapes.loops.is_empty() {
         let mut facts = super::loop_forms::Facts {
             function,
             var_of: &builder.plan.var_of,
             kind: &builder.plan.kind,
             label_used: &label_used,
-            loops,
-            block_of,
+            shapes: &prepared.shapes,
+            early_loads: Vec::new(),
+            repeated: Vec::new(),
             budget: LOOP_FORM_STEPS,
         };
         super::loop_forms::rotated(&mut facts, &mut nodes, 0);
-        super::loop_forms::counted(&mut facts, &mut nodes, &mut for_loops, 0);
-        for_loops.sort_unstable();
+        early_loads = facts.early_loads;
+        early_loads.sort_unstable();
     }
     stats.variables = builder.plan.vars.len() as u32;
     stats.join_variables = builder.plan.vars.iter().filter(|var| var.web).count() as u32;
@@ -8667,7 +8886,9 @@ fn build_layout(
         return_slot_stores: builder.plan.return_slot_stores,
         bounded_stores: builder.plan.bounded_stores,
         bounded_through_calls: builder.plan.bounded_through_calls,
-        for_loops,
+        for_loops: Vec::new(),
+        early_loads,
+        shapes: std::rc::Rc::clone(&prepared.shapes),
         homes: builder.plan.homes,
         variadic: builder.plan.variadic,
         constant_loads: builder.plan.constant_loads,

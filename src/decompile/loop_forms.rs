@@ -9,37 +9,61 @@
 //! if (c(init)) { p = init; do { body } while (c(p)); }
 //! ```
 //!
-//! [`rotated`] turns a `do`/`while` whose first test is proven to hold into
-//! `while`: the test is the guard on entry when, read where the loop
-//! starts, it reads the same values as the guard does. A variable the test
-//! reads that a join of the loop's header owns holds the join's input from
-//! outside the loop there; any other variable the test reads must hold a
-//! value defined before the loop, which the guard reads too; what the test
-//! computes in place must be the guard's computation on those values. No
-//! load is compared, so memory cannot differ. Then `do { B } while (c)` and
-//! `while (c) { B }` run the same statements.
+//! [`rotated`] and [`counted`] turn a `do`/`while` whose first test is
+//! proven to hold into `while` or `for`. The proof ([`Facts::entry_test`])
+//! reads the test where the loop starts: a variable a join of the loop's
+//! header owns holds the join's input from outside the loop there, any other
+//! variable must hold a value defined before the loop, a load reads the
+//! memory the loop starts with, and what the test computes in place is
+//! computed on those (`loop_entry`). A branch every way into the loop takes
+//! the same side of must give that condition, or one it follows from. Then
+//! `do { B } while (c)` and `while (c) { B }` run the same statements.
 //!
-//! The guard is either a guard clause before the loop (`if (!g) return;`,
-//! which leaves), or an `if (g)` whose arm is the loop after copies into
-//! the header's variables. In the second case the `if` goes too when the
-//! copies may run whether or not `g` holds: they read no memory and
-//! nothing outside the loop reads the variables they write.
+//! The guard goes too when it holds exactly where the test does, nothing
+//! else stands in its arm but copies into the header's variables, and these
+//! may run whether or not it holds: they read no memory and nothing outside
+//! the loop reads the variables they write. A test with a load is moved
+//! only then, when the text reads memory as often as the code does.
 
 use std::collections::HashMap;
 
+use super::block_order::quiet;
 use super::dom::NONE;
 use super::emit::{Cond, Kind, Node, Stmt};
-use super::hir::{BlockId, Function, Op, Pred, ValueId};
+use super::hir::{BlockId, Class, Function, Op, Terminator, ValueId};
+use super::loop_entry::{Form, Relation, implies};
+use super::loop_tests::{breaks, continues};
+use super::structure_merge::{
+    cost, escapes, for_each_list, lands, names_labels, never_falls_through, same_code,
+};
 use crate::ir::BinaryOp;
 
-/// Values compared per condition at most.
-const MAX_COMPARED: usize = 64;
+/// Values a condition's form holds at most.
+const MAX_FORM: usize = 64;
+/// Branches above a loop looked at for its guard.
+const MAX_GUARDS: usize = 32;
 
-/// One loop with a single latch.
-pub(super) struct LoopShape<'a> {
+/// The loops of one function and what holds where, for every layout of it.
+#[derive(Debug, Default)]
+pub(super) struct Shapes {
+    pub loops: Vec<LoopShape>,
+    /// Block of each value defined in a block.
+    pub block_of: Vec<u32>,
+    pub idom: Vec<u32>,
+}
+
+/// One natural loop.
+#[derive(Debug)]
+pub(super) struct LoopShape {
     pub header: BlockId,
     /// Sorted blocks of the loop, header included.
-    pub members: &'a [u32],
+    pub members: Vec<u32>,
+}
+
+impl LoopShape {
+    fn contains(&self, block: BlockId) -> bool {
+        self.members.binary_search(&block).is_ok()
+    }
 }
 
 pub(super) struct Facts<'a> {
@@ -47,15 +71,37 @@ pub(super) struct Facts<'a> {
     pub var_of: &'a [u32],
     pub kind: &'a [Kind],
     pub label_used: &'a [bool],
-    /// Loops by latch.
-    pub loops: HashMap<BlockId, LoopShape<'a>>,
-    /// Block of each value defined in a block.
-    pub block_of: Vec<u32>,
+    pub shapes: &'a Shapes,
+    /// The loads in the tests this moved to where a loop starts.
+    pub early_loads: Vec<ValueId>,
+    /// Headers of the loops the tree holds more than once: none becomes a
+    /// `for`, which is said of a header (`Tree::for_loops`).
+    pub repeated: Vec<BlockId>,
     /// Work left; at zero nothing more is rewritten.
     pub budget: u64,
 }
 
-impl Facts<'_> {
+/// Why a loop's test holds where the loop starts.
+#[derive(Clone, Copy)]
+struct Proof {
+    /// The block whose branch settles it; `NONE` when the variables hold
+    /// constants there.
+    guard: BlockId,
+    /// Whether the branch goes to the loop exactly where the test holds.
+    exact: bool,
+    /// Whether the test reads memory in place.
+    loads: bool,
+}
+
+/// What the variables and the memory hold where a loop starts.
+struct Entry {
+    vars: HashMap<u32, Option<ValueId>>,
+    /// The memory state: `None` when the loop does not change it, and an
+    /// inner `None` when it is not known.
+    memory: Option<Option<ValueId>>,
+}
+
+impl<'a> Facts<'a> {
     fn var(&self, id: ValueId) -> Option<u32> {
         self.var_of
             .get(id as usize)
@@ -72,278 +118,295 @@ impl Facts<'_> {
         true
     }
 
-    /// The input from outside the loop of each join of the header, by
-    /// variable; `None` for a join entered from two places outside.
-    fn entry_inputs(&self, shape: &LoopShape<'_>) -> HashMap<u32, Option<ValueId>> {
-        let mut inputs = HashMap::new();
+    /// The loop whose test block `latch` makes at the end of its body.
+    fn loop_of(&self, latch: BlockId) -> Option<&'a LoopShape> {
+        let shapes = self.shapes;
+        let shape = shapes
+            .loops
+            .iter()
+            .filter(|shape| shape.contains(latch))
+            .min_by_key(|shape| shape.members.len())?;
+        // The branch goes back to the header, over an edge block at most.
+        let succs = |block: BlockId| self.function.blocks[block as usize].succs.as_slice();
+        succs(latch)
+            .iter()
+            .any(|&next| next == shape.header || succs(next) == [shape.header])
+            .then_some(shape)
+    }
+
+    /// The inputs from outside the loop of the joins of its header.
+    fn entry(&self, shape: &LoopShape) -> Entry {
+        let mut vars = HashMap::new();
+        let mut memory = None;
         for &phi in &self.function.blocks[shape.header as usize].phis {
-            let Some(var) = self.var(phi) else {
+            let value = self.function.value(phi);
+            let Op::Phi { inputs, .. } = &value.op else {
                 continue;
             };
-            let Op::Phi { inputs: list, .. } = &self.function.value(phi).op else {
-                continue;
-            };
-            let mut outside = list
+            let mut outside = inputs
                 .iter()
-                .filter(|(pred, _)| shape.members.binary_search(pred).is_err())
+                .filter(|(pred, _)| !shape.contains(*pred))
                 .map(|&(_, input)| input);
-            let first = outside.next();
-            let entry = match (first, outside.next()) {
+            let input = match (outside.next(), outside.next()) {
                 (Some(input), None) => Some(input),
                 _ => None,
             };
-            inputs.insert(var, entry);
-        }
-        inputs
-    }
-
-    /// Whether the guard `g`, read where it is tested, and the loop's test
-    /// `c`, read where the loop starts, are the same value.
-    fn same_at_entry(&mut self, guard: Cond, test: Cond, shape: &LoopShape<'_>) -> bool {
-        let entry = self.entry_inputs(shape);
-        let mut count = 0;
-        if guard.negate == test.negate
-            && self.same(guard.value, test.value, shape, &entry, &mut count)
-        {
-            return true;
-        }
-        // Two integer comparisons: the same relation of the same operands
-        // once negations and operand order are taken out, or a test that
-        // two operands differ where the guard orders them strictly.
-        // The test is computed where it is printed.
-        if self.var(test.value).is_some() {
-            return false;
-        }
-        let (Some((p, a, b)), Some((q, c, d))) = (
-            self.comparison(guard, None),
-            self.comparison(test, Some(&entry)),
-        ) else {
-            return false;
-        };
-        for (q, c, d) in [(q, c, d), (swapped(q), d, c)] {
-            count = 0;
-            if p == q
-                && self.same(a, c, shape, &entry, &mut count)
-                && self.same(b, d, shape, &entry, &mut count)
-            {
-                return true;
+            if value.class == Class::Mem {
+                memory = Some(if memory.is_none() { input } else { None });
+            } else if let Some(var) = self.var(phi) {
+                vars.insert(var, input);
             }
         }
-        if q == Pred::Ne && matches!(p, Pred::Ne | Pred::Ult | Pred::Ugt | Pred::Slt | Pred::Sgt) {
-            for (c, d) in [(c, d), (d, c)] {
-                count = 0;
-                if self.same_injected(a, b, c, d, shape, &entry, &mut count) {
-                    return true;
-                }
-            }
-        }
-        false
+        Entry { vars, memory }
     }
 
-    /// An integer comparison with the condition's negation taken into its
-    /// relation.
-    /// `entry`, for the loop's test, gives what the header's variables
-    /// hold where the loop starts.
-    fn comparison(
-        &self,
-        cond: Cond,
-        entry: Option<&HashMap<u32, Option<ValueId>>>,
-    ) -> Option<(Pred, ValueId, ValueId)> {
-        let Op::Cmp { pred, a, b } = self.function.value(cond.value).op else {
+    /// The value as the operations that compute it: what it is wherever it
+    /// is defined.
+    fn value_form(&mut self, id: ValueId, left: &mut usize) -> Option<Form> {
+        if !self.spend(1) {
             return None;
-        };
-        let pred = if cond.negate { inverse(pred) } else { pred };
-        // `0 < x` and `x > 0` unsigned are `x != 0`.
-        let zero = |id: ValueId| {
-            let id = match (self.var(id), entry) {
-                (None, _) => id,
-                (Some(var), Some(entry)) => match entry.get(&var) {
-                    Some(Some(input)) => *input,
-                    _ => return false,
-                },
-                (Some(_), None) => return false,
-            };
-            matches!(self.function.value(id).op, Op::Const(c) if c.get() == 0)
-        };
-        Some(match pred {
-            Pred::Ult if zero(a) => (Pred::Ne, a, b),
-            Pred::Ugt if zero(b) => (Pred::Ne, a, b),
-            _ => (pred, a, b),
+        }
+        if *left == 0 {
+            return Some(Form::Value(id, self.function.value(id).bits));
+        }
+        *left -= 1;
+        self.form(id, left, &mut |this, operand, left| {
+            this.value_form(operand, left)
+        })
+        .or_else(|| {
+            let bits = self.function.value(id).bits;
+            (self.budget > 0).then_some(Form::Value(id, bits))
         })
     }
 
-    /// Whether the test's operands `c`, `d` are the guard's `a`, `b`
-    /// widened the same way (the same extension of both, or none): then
-    /// `a != b` gives `c != d`, extensions being one to one.
-    #[allow(clippy::too_many_arguments)]
-    fn same_injected(
+    /// The operation of `id` on the forms `of` gives its operands; `None`
+    /// for an operation without one.
+    fn form(
         &mut self,
-        a: ValueId,
-        b: ValueId,
-        c: ValueId,
-        d: ValueId,
-        shape: &LoopShape<'_>,
-        entry: &HashMap<u32, Option<ValueId>>,
-        count: &mut usize,
-    ) -> bool {
-        let function = self.function;
-        let (narrow, wide) = (function.value(a).bits, function.value(c).bits);
-        if function.value(b).bits != narrow || function.value(d).bits != wide {
-            return false;
-        }
-        if narrow == wide {
-            return self.same(a, c, shape, entry, count) && self.same(b, d, shape, entry, count);
-        }
-        if narrow > wide {
-            return false;
-        }
-        // The extension each test operand applies, if it is one read in
-        // place or a constant.
-        let widened = |this: &Self, wide_value: ValueId| -> Option<(Option<bool>, ValueId)> {
-            // A header variable holds its entry input where the loop
-            // starts: a constant there.
-            if let Some(var) = this.var(wide_value) {
-                let input = (*entry.get(&var)?)?;
-                return matches!(function.value(input).op, Op::Const(_)).then_some((None, input));
+        id: ValueId,
+        left: &mut usize,
+        of: &mut dyn FnMut(&mut Self, ValueId, &mut usize) -> Option<Form>,
+    ) -> Option<Form> {
+        let value = self.function.value(id);
+        let bits = value.bits;
+        Some(match value.op {
+            Op::Const(c) if !super::address_constants::moves(self.function, id) => {
+                Form::constant(c.get(), bits)
             }
-            match function.value(wide_value).op {
-                Op::Ext { signed, v } if function.value(v).bits == narrow => {
-                    Some((Some(signed), v))
-                }
-                Op::Const(_) => Some((None, wide_value)),
-                _ => None,
+            Op::Const(c) if bits == 64 => Form::Address(c.get() as u64),
+            // A part of an address, or two of them.
+            Op::Const(_) => Form::Value(id, bits),
+            Op::LiveIn(_) | Op::Unknown { .. } => Form::Value(id, bits),
+            Op::Bin(op, a, b) => Form::bin(op, bits, of(self, a, left)?, of(self, b, left)?),
+            Op::Not(v) => Form::Not(Box::new(of(self, v, left)?)),
+            Op::Neg(v) => Form::Neg(Box::new(of(self, v, left)?)),
+            Op::Ext { signed, v } => Form::extend(signed, bits, of(self, v, left)?),
+            Op::Extract { lo, v } if value.class == Class::Int => {
+                Form::extract(lo, bits, of(self, v, left)?)
             }
-        };
-        let (Some((kind_c, inner_c)), Some((kind_d, inner_d))) =
-            (widened(self, c), widened(self, d))
-        else {
-            return false;
-        };
-        let signed = match (kind_c, kind_d) {
-            (Some(x), Some(y)) if x == y => x,
-            (Some(x), None) | (None, Some(x)) => x,
-            _ => return false,
-        };
-        let mut matches = |guard: ValueId, kind: Option<bool>, inner: ValueId| match kind {
-            Some(_) => self.same(guard, inner, shape, entry, count),
-            None => {
-                // A constant of the test: the guard's constant extended.
-                let (Op::Const(small), Op::Const(large)) =
-                    (&function.value(guard).op, &function.value(inner).op)
-                else {
-                    return false;
-                };
-                if super::address_constants::moves(function, guard)
-                    || super::address_constants::moves(function, inner)
-                {
-                    return false;
-                }
-                let small = small.get() & ((1u128 << narrow) - 1);
-                let mask = if wide >= 128 {
-                    u128::MAX
-                } else {
-                    (1u128 << wide) - 1
-                };
-                let extended = if signed && small >> (narrow - 1) & 1 == 1 {
-                    small | (mask & !((1u128 << narrow) - 1))
-                } else {
-                    small
-                };
-                large.get() & mask == extended
-            }
-        };
-        matches(a, kind_c, inner_c) && matches(b, kind_d, inner_d)
+            Op::Cmp { pred, a, b } => Form::Cmp(
+                pred,
+                Box::new(of(self, a, left)?),
+                Box::new(of(self, b, left)?),
+            ),
+            Op::Flags {
+                rule,
+                op,
+                a,
+                b,
+                prev: None,
+            } => Form::Flags(
+                rule,
+                op,
+                Box::new(of(self, a, left)?),
+                Box::new(of(self, b, left)?),
+            ),
+            Op::Cond { cc, flags } => Form::Cond(cc, Box::new(of(self, flags, left)?)),
+            Op::FlagBit { which, flags } => Form::FlagBit(which, Box::new(of(self, flags, left)?)),
+            Op::Load { mem, addr } if value.class == Class::Int => Form::Load {
+                bits,
+                memory: mem,
+                address: Box::new(of(self, addr, left)?),
+            },
+            _ => return None,
+        })
     }
 
-    fn same(
+    /// What `id`, printed in the loop's test, reads as where the loop
+    /// starts; `loads` tells whether it reads memory there.
+    fn entry_form(
         &mut self,
-        guard: ValueId,
-        test: ValueId,
-        shape: &LoopShape<'_>,
-        entry: &HashMap<u32, Option<ValueId>>,
-        count: &mut usize,
-    ) -> bool {
-        *count += 1;
-        if *count > MAX_COMPARED || !self.spend(1) {
-            return false;
+        id: ValueId,
+        shape: &LoopShape,
+        entry: &Entry,
+        left: &mut usize,
+        loads: &mut bool,
+    ) -> Option<Form> {
+        if *left == 0 || !self.spend(1) {
+            return None;
         }
-        let function = self.function;
+        *left -= 1;
+        let block = self
+            .shapes
+            .block_of
+            .get(id as usize)
+            .copied()
+            .unwrap_or(NONE);
+        let inside = block != NONE && shape.contains(block);
         // Read from a variable where the loop starts.
-        if let Some(var) = self.var(test) {
-            return match entry.get(&var) {
-                Some(Some(input)) => *input == guard || self.equal_constants(*input, guard),
-                Some(None) => false,
-                None => {
-                    let block = self.block_of.get(test as usize).copied().unwrap_or(NONE);
-                    guard == test && (block == NONE || shape.members.binary_search(&block).is_err())
-                }
+        if let Some(var) = self.var(id) {
+            return match entry.vars.get(&var) {
+                Some(input) => self.value_form((*input)?, left),
+                None if inside => None,
+                None => self.value_form(id, left),
             };
         }
-        let value = function.value(test);
-        if value.op.is_leaf() {
-            return guard == test || self.equal_constants(guard, test);
+        if self.kind.get(id as usize) == Some(&Kind::Skip) {
+            return None;
         }
-        if self.kind.get(test as usize) == Some(&Kind::Skip) {
-            return false;
+        let value = self.function.value(id);
+        let mut memory = None;
+        if let Op::Load { mem, .. } = value.op {
+            *loads = true;
+            let from = self.shapes.block_of.get(mem as usize).copied();
+            let changed = from.is_some_and(|from| from != NONE && shape.contains(from));
+            memory = Some(match entry.memory {
+                Some(state) if changed || state == Some(mem) => state?,
+                None if !changed => mem,
+                _ => return None,
+            });
         }
-        // Computed in place: the guard's operation on the same operands.
-        let other = function.value(guard);
-        if other.bits != value.bits || other.class != value.class {
-            return false;
-        }
-        let pairs: Vec<(ValueId, ValueId)> = match (&other.op, &value.op) {
-            (Op::Bin(x, a, b), Op::Bin(y, c, d)) if x == y => vec![(*a, *c), (*b, *d)],
-            (
-                Op::Cmp { pred: x, a, b },
-                Op::Cmp {
-                    pred: y,
-                    a: c,
-                    b: d,
-                },
-            ) if x == y => {
-                vec![(*a, *c), (*b, *d)]
-            }
-            (Op::Not(a), Op::Not(c)) | (Op::Neg(a), Op::Neg(c)) => vec![(*a, *c)],
-            (Op::Ext { signed: x, v: a }, Op::Ext { signed: y, v: c }) if x == y => {
-                vec![(*a, *c)]
-            }
-            (Op::Extract { lo: x, v: a }, Op::Extract { lo: y, v: c }) if x == y => {
-                vec![(*a, *c)]
-            }
-            (
-                Op::Flags {
-                    rule: r1,
-                    op: o1,
-                    a,
-                    b,
-                    prev: None,
-                },
-                Op::Flags {
-                    rule: r2,
-                    op: o2,
-                    a: c,
-                    b: d,
-                    prev: None,
-                },
-            ) if r1 == r2 && o1 == o2 => vec![(*a, *c), (*b, *d)],
-            (Op::Cond { cc: x, flags: a }, Op::Cond { cc: y, flags: c }) if x == y => {
-                vec![(*a, *c)]
-            }
-            (Op::FlagBit { which: x, flags: a }, Op::FlagBit { which: y, flags: c }) if x == y => {
-                vec![(*a, *c)]
-            }
-            _ => return false,
-        };
-        pairs
-            .into_iter()
-            .all(|(a, b)| self.same(a, b, shape, entry, count))
+        let form = self.form(id, left, &mut |this, operand, left| {
+            this.entry_form(operand, shape, entry, left, loads)
+        })?;
+        Some(match (form, memory) {
+            (Form::Load { bits, address, .. }, Some(memory)) => Form::Load {
+                bits,
+                memory,
+                address,
+            },
+            (form, _) => form,
+        })
     }
 
-    fn equal_constants(&self, a: ValueId, b: ValueId) -> bool {
-        let (a, b) = (self.function.value(a), self.function.value(b));
-        matches!((&a.op, &b.op), (Op::Const(x), Op::Const(y)) if x == y)
-            && a.bits == b.bits
-            && a.address == b.address
+    /// Whether the test of the loop holds where the loop starts, and by
+    /// what branch: one that every way into the loop leaves by the same
+    /// side.
+    fn entry_test(&mut self, cond: Cond, shape: &LoopShape) -> Option<Proof> {
+        let entry = self.entry(shape);
+        let mut loads = false;
+        let form = self.entry_form(cond.value, shape, &entry, &mut { MAX_FORM }, &mut loads)?;
+        let test = Relation::of(form, cond.negate);
+        if test.always() {
+            return Some(Proof {
+                guard: NONE,
+                exact: false,
+                loads,
+            });
+        }
+        let function = self.function;
+        let mut below = shape.header;
+        for _ in 0..MAX_GUARDS {
+            let above = self.shapes.idom.get(below as usize).copied()?;
+            if above == NONE || above == below {
+                return None;
+            }
+            let preds = &function.blocks[below as usize].preds;
+            let from_above = |preds: &mut dyn Iterator<Item = &BlockId>| {
+                preds.next() == Some(&above) && preds.next().is_none()
+            };
+            let alone = if below == shape.header {
+                from_above(&mut preds.iter().filter(|&&pred| !shape.contains(pred)))
+            } else {
+                from_above(&mut preds.iter())
+            };
+            if let Terminator::Branch { cond, then_, else_ } = function.blocks[above as usize].term
+                && alone
+                && then_ != else_
+                && (below == then_ || below == else_)
+            {
+                let form = self.value_form(cond, &mut { MAX_FORM })?;
+                let guard = Relation::of(form, below == else_);
+                if implies(&guard, &test) {
+                    return Some(Proof {
+                        guard: above,
+                        exact: implies(&test, &guard),
+                        loads,
+                    });
+                }
+            }
+            below = above;
+        }
+        None
+    }
+
+    /// Whether the values of a variable are all joins of one block that is
+    /// not above `header`. Then nothing on a way through `header` reads the
+    /// variable before that block, whose ways in each write it: a reader is
+    /// below the block, and a way to `header` around the block, led on to
+    /// the reader, would go around the block too.
+    fn joins_of_one_block(&self, var: u32, header: BlockId) -> bool {
+        let mut join = NONE;
+        for (id, _) in self.var_of.iter().enumerate().filter(|&(_, &of)| of == var) {
+            let block = self.shapes.block_of.get(id).copied().unwrap_or(NONE);
+            let phi = matches!(self.function.values[id].op, Op::Phi { .. });
+            if !phi || block == NONE || (join != NONE && join != block) {
+                return false;
+            }
+            join = block;
+        }
+        let mut above = header;
+        while above != NONE {
+            if above == join {
+                return false;
+            }
+            let next = self
+                .shapes
+                .idom
+                .get(above as usize)
+                .copied()
+                .unwrap_or(NONE);
+            if next == above {
+                break;
+            }
+            above = next;
+        }
+        join != NONE
+    }
+
+    /// Note the loads of a test that now also runs where its loop starts.
+    fn note_loads(&mut self, id: ValueId, depth: usize) {
+        if depth > MAX_READ_DEPTH || !self.spend(1) || self.var(id).is_some() {
+            return;
+        }
+        let function = self.function;
+        let value = function.value(id);
+        if matches!(value.op, Op::Load { .. }) {
+            self.early_loads.push(id);
+        }
+        value.op.for_each_operand(|operand| {
+            if function.value(operand).class != Class::Mem {
+                self.note_loads(operand, depth + 1);
+            }
+        });
+    }
+
+    /// Whether every load of a condition is printed in it.
+    fn loads_in_place(&mut self, id: ValueId, depth: usize) -> bool {
+        if depth > MAX_READ_DEPTH || !self.spend(1) {
+            return false;
+        }
+        let value = self.function.value(id);
+        if self.var(id).is_some() {
+            return !matches!(value.op, Op::Load { .. });
+        }
+        let mut all = true;
+        value.op.for_each_operand(|operand| {
+            all = all
+                && (self.function.value(operand).class == Class::Mem
+                    || self.loads_in_place(operand, depth + 1));
+        });
+        all
     }
 
     /// Whether a value printed in place reads no memory (a constant,
@@ -372,7 +435,7 @@ impl Facts<'_> {
 
     /// Whether some value of the variables `written` is read outside the
     /// loop, other than by the header's joins on entering it.
-    fn read_outside(&mut self, written: &[u32], shape: &LoopShape<'_>) -> bool {
+    fn read_outside(&mut self, written: &[u32], shape: &LoopShape) -> bool {
         let function = self.function;
         let reads = |id: ValueId| {
             let var = self.var_of.get(id as usize).copied().unwrap_or(NONE);
@@ -382,7 +445,7 @@ impl Facts<'_> {
         let mut read = false;
         for (index, block) in function.blocks.iter().enumerate() {
             let index = index as BlockId;
-            if shape.members.binary_search(&index).is_ok() {
+            if shape.contains(index) {
                 continue;
             }
             steps += 1 + block.body.len() as u64;
@@ -450,21 +513,252 @@ fn leaves(nodes: &[Node]) -> bool {
     }
 }
 
-/// The `while` a `do`/`while` node is when `guard` holds on entering it.
-fn as_while(facts: &mut Facts<'_>, node: &Node, guard: Cond) -> Option<Node> {
-    let Node::DoWhile { latch, body, cond } = node else {
-        return None;
+/// The `while` a `do`/`while` is whose test holds on entering it.
+fn as_while(node: &Node, header: BlockId) -> Node {
+    let Node::DoWhile { body, cond, .. } = node else {
+        unreachable!("a `do`/`while`");
     };
-    let shape = facts.loops.remove(latch)?;
-    let same = facts.same_at_entry(guard, *cond, &shape);
-    let header = shape.header;
-    facts.loops.insert(*latch, shape);
-    same.then(|| Node::While {
+    Node::While {
         header,
         prelude: Vec::new(),
         cond: *cond,
         body: body.clone(),
-    })
+    }
+}
+
+/// Lines of the code behind a loop that move into the arm that goes there.
+const MAX_LED: u32 = 6;
+
+/// Rewrite the `while (true)` loops whose body ends with a test that leaves
+/// by more than a `break` (`loop_tests` takes those that only do that):
+///
+/// ```c
+/// while (true) { B; if (c) { S; leave; } }            // do { B } while (!c); S; leave;
+/// while (true) { B; if (c) { v = 0; break; } }        // v = 0; do { B } while (!c);
+/// while (true) { B; if (c) return; } R                // do { B' } while (!c); return;
+/// ```
+///
+/// The first where `B` has no `break`, which would run `S` too. The second
+/// where every `break` of `B` comes after a copy into `v`, and `v` is only
+/// the join of what the loop's ways out leave in it. In the third `R`, a
+/// few lines that leave the function, stands in `B'` for the one `break` of
+/// `B`.
+pub(super) fn exits_below(facts: &mut Facts<'_>, nodes: &mut Vec<Node>, depth: usize) {
+    if depth > super::emit::MAX_NESTING {
+        return;
+    }
+    let mut index = 0;
+    while index < nodes.len() {
+        if !facts.spend(1) {
+            return;
+        }
+        if let Some((loop_, before, after, taken)) = exit_below(facts, &nodes[index..]) {
+            let count = before.len();
+            let place = before.into_iter().chain([loop_]).chain(after);
+            nodes.splice(index..=index + taken, place);
+            index += count;
+        }
+        for_each_list(&mut nodes[index], |_, inner| {
+            exits_below(facts, inner, depth + 1)
+        });
+        index += 1;
+    }
+}
+
+/// What the loop at the start of `nodes` becomes ([`exits_below`]): the
+/// `do`/`while`, what stands before and behind it, and how many nodes after
+/// the loop it takes.
+fn exit_below(facts: &Facts<'_>, nodes: &[Node]) -> Option<(Node, Vec<Node>, Vec<Node>, usize)> {
+    let Node::Loop { header, body } = &nodes[0] else {
+        return None;
+    };
+    let at = body
+        .iter()
+        .rposition(|node| !quiet(node, facts.label_used))?;
+    let Node::If {
+        block,
+        cond,
+        then_,
+        else_,
+    } = &body[at]
+    else {
+        return None;
+    };
+    let silent = |list: &[Node]| list.iter().all(|node| quiet(node, facts.label_used));
+    let (exit, negate) = if silent(else_) {
+        (then_, !cond.negate)
+    } else if silent(then_) {
+        (else_, cond.negate)
+    } else {
+        return None;
+    };
+    // The other arm is empty but for what prints nothing.
+    let rest = &body[..at];
+    if !leaves(exit) || continues(rest) || facts.loop_of(*block)?.header != *header {
+        return None;
+    }
+    let (code, broken) = match exit.split_last() {
+        Some((Node::Break { .. }, code)) => (code, true),
+        _ => (exit.as_slice(), false),
+    };
+    if escapes(code, true, true) {
+        return None;
+    }
+    let mut inner: Vec<Node> = rest.to_vec();
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    let mut taken = 0;
+    if !breaks(rest) {
+        after = code.to_vec();
+    } else if broken {
+        // (No jump goes into the loop past those copies.)
+        if names_labels(body, facts.label_used) || !starts_with(facts, code, rest, *header) {
+            return None;
+        }
+        before = code.to_vec();
+    } else {
+        let led = &nodes[1..];
+        if !never_falls_through(led)
+            || cost(led) > MAX_LED
+            || names_labels(led, facts.label_used)
+            || lands(led)
+            || escapes(led, true, true)
+            || !lead(&mut inner, led)
+        {
+            return None;
+        }
+        after = code.to_vec();
+        taken = led.len();
+    }
+    // What stands around the test and prints nothing runs before it.
+    let other = if negate == cond.negate { then_ } else { else_ };
+    inner.extend(other.iter().chain(&body[at + 1..]).cloned());
+    let loop_ = Node::DoWhile {
+        latch: *block,
+        body: inner,
+        cond: Cond {
+            value: cond.value,
+            negate,
+        },
+    };
+    Some((loop_, before, after, taken))
+}
+
+/// Put `code` in the place of the only `break` of the loop whose body is
+/// `nodes`.
+fn lead(nodes: &mut Vec<Node>, code: &[Node]) -> bool {
+    fn count(nodes: &[Node]) -> usize {
+        nodes
+            .iter()
+            .map(|node| match node {
+                Node::Break { .. } => 1,
+                Node::If { then_, else_, .. } => count(then_) + count(else_),
+                _ => 0,
+            })
+            .sum()
+    }
+    fn put(nodes: &mut Vec<Node>, code: &[Node]) {
+        if let Some(at) = nodes
+            .iter()
+            .position(|node| matches!(node, Node::Break { .. }))
+        {
+            nodes.splice(at..=at, code.iter().cloned());
+            return;
+        }
+        for node in nodes {
+            if let Node::If { then_, else_, .. } = node {
+                put(then_, code);
+                put(else_, code);
+            }
+        }
+    }
+    let once = count(nodes) == 1;
+    if once {
+        put(nodes, code);
+    }
+    once
+}
+
+/// Whether the copies a loop's last test leaves with may run before the
+/// loop: constants into variables that are only the joins of one block the
+/// loop's ways out lead to, and that every `break` in `rest` copies into.
+fn starts_with(facts: &Facts<'_>, code: &[Node], rest: &[Node], header: BlockId) -> bool {
+    // Whether a copy into `var` stands before each `break`, in its list.
+    fn copied(nodes: &[Node], var: u32) -> bool {
+        let mut written = false;
+        nodes.iter().all(|node| match node {
+            Node::Stmt(Stmt::Copy { var: to, .. } | Stmt::Move { dst: to, .. }) => {
+                written |= *to == var;
+                true
+            }
+            Node::Break { .. } => written,
+            Node::If { then_, else_, .. } => copied(then_, var) && copied(else_, var),
+            _ => true,
+        })
+    }
+    let mut any = false;
+    code.iter().all(|node| {
+        if quiet(node, facts.label_used) {
+            return true;
+        }
+        let Node::Stmt(Stmt::Copy { var, source }) = *node else {
+            return false;
+        };
+        any = true;
+        let constant =
+            facts.var(source).is_none() && matches!(facts.function.value(source).op, Op::Const(_));
+        constant && copied(rest, var) && facts.joins_of_one_block(var, header)
+    }) && any
+}
+
+/// The headers of the loops `nodes` hold more than once.
+pub(super) fn repeated(facts: &Facts<'_>, nodes: &[Node]) -> Vec<BlockId> {
+    fn walk(facts: &Facts<'_>, nodes: &[Node], seen: &mut Vec<BlockId>) {
+        for node in nodes {
+            match node {
+                Node::If { then_, else_, .. } => {
+                    walk(facts, then_, seen);
+                    walk(facts, else_, seen);
+                }
+                Node::While {
+                    header,
+                    prelude,
+                    body,
+                    ..
+                } => {
+                    seen.push(*header);
+                    walk(facts, prelude, seen);
+                    walk(facts, body, seen);
+                }
+                Node::Loop { header, body } => {
+                    seen.push(*header);
+                    walk(facts, body, seen);
+                }
+                Node::DoWhile { latch, body, .. } => {
+                    seen.extend(facts.loop_of(*latch).map(|shape| shape.header));
+                    walk(facts, body, seen);
+                }
+                Node::Once { body } => walk(facts, body, seen),
+                Node::Switch { cases, default, .. } => {
+                    for case in cases {
+                        walk(facts, &case.body, seen);
+                    }
+                    walk(facts, default.as_deref().unwrap_or(&[]), seen);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut seen = Vec::new();
+    walk(facts, nodes, &mut seen);
+    seen.sort_unstable();
+    let mut twice: Vec<BlockId> = seen
+        .windows(2)
+        .filter(|pair| pair[0] == pair[1])
+        .map(|pair| pair[0])
+        .collect();
+    twice.dedup();
+    twice
 }
 
 /// Rewrite the rotated loops of `nodes` (see the module documentation).
@@ -478,133 +772,371 @@ pub(super) fn rotated(facts: &mut Facts<'_>, nodes: &mut Vec<Node>, depth: usize
             return;
         }
         // Nested constructs first.
-        match &mut nodes[index] {
-            Node::If { then_, else_, .. } => {
-                rotated(facts, then_, depth + 1);
-                rotated(facts, else_, depth + 1);
-            }
-            Node::While { prelude, body, .. } => {
-                rotated(facts, prelude, depth + 1);
-                rotated(facts, body, depth + 1);
-            }
-            Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
-                rotated(facts, body, depth + 1)
-            }
-            Node::Switch { cases, default, .. } => {
-                for case in cases {
-                    rotated(facts, &mut case.body, depth + 1);
-                }
-                if let Some(default) = default {
-                    rotated(facts, default, depth + 1);
-                }
-            }
-            _ => {}
-        }
+        for_each_list(&mut nodes[index], |_, inner| {
+            rotated(facts, inner, depth + 1)
+        });
         // `if (g) { copies; do { } while (c); }`.
-        if let Node::If {
-            cond, then_, else_, ..
-        } = &nodes[index]
-            && else_.is_empty()
-            && let Some((last, prefix)) = then_.split_last()
-            && matches!(last, Node::DoWhile { .. })
-            && prefix.iter().all(|node| between(node, facts.label_used))
-            && let Some(replaced) = as_while(facts, last, *cond)
-            && hoistable(facts, prefix, last)
-        {
-            let mut spliced: Vec<Node> = prefix.to_vec();
-            spliced.push(replaced);
+        if let Some(spliced) = guarded(facts, &nodes[index]) {
             let count = spliced.len();
             nodes.splice(index..=index, spliced);
             index += count;
             continue;
         }
+        // `if (!g) leave; else { copies; } do { } while (c);`: the text has
+        // no `else` there either.
+        unfold_clause(facts, nodes, index);
         // `if (!g) leave; copies; do { } while (c);`.
-        if matches!(nodes[index], Node::DoWhile { .. }) {
-            let mut at = index;
-            while at > 0 && passes(&nodes[at - 1], facts.label_used) {
-                at -= 1;
-            }
-            if at > 0
-                && let Node::If {
-                    cond, then_, else_, ..
-                } = &nodes[at - 1]
-                && else_.is_empty()
-                && leaves(then_)
-            {
-                let guard = Cond {
-                    value: cond.value,
-                    negate: !cond.negate,
-                };
-                if let Some(replaced) = as_while(facts, &nodes[index], guard) {
-                    nodes[index] = replaced;
-                }
+        if matches!(nodes[index], Node::DoWhile { .. })
+            && let Some(at) = clause(nodes, index, facts.label_used)
+        {
+            let (before, rest) = nodes.split_at_mut(at + 1);
+            let Node::If {
+                block, cond, then_, ..
+            } = &before[at]
+            else {
+                unreachable!("an `if` stands here");
+            };
+            if after_clause(facts, *block, *cond, then_, rest, index - at - 1) {
+                nodes.remove(at);
+                continue;
             }
         }
         index += 1;
     }
 }
 
-/// Whether the copies before a guarded loop may run when the guard does
-/// not hold: they read no memory, and nothing outside the loop reads the
-/// variables they write.
-fn hoistable(facts: &mut Facts<'_>, prefix: &[Node], loop_: &Node) -> bool {
-    let Node::DoWhile { latch, .. } = loop_ else {
+/// Where the `if` at `index` has one arm that leaves and is the guard of the
+/// first loop behind it, put the other arm behind the `if`.
+fn unfold_clause(facts: &mut Facts<'_>, nodes: &mut Vec<Node>, index: usize) {
+    let Node::If {
+        block,
+        then_,
+        else_,
+        ..
+    } = &nodes[index]
+    else {
+        return;
+    };
+    let (block, first) = (*block, leaves(then_));
+    let arm = if first { else_ } else { then_ };
+    if arm.is_empty() || !first && !leaves(else_) {
+        return;
+    }
+    let next = arm
+        .iter()
+        .chain(&nodes[index + 1..])
+        .find(|node| !passes(node, facts.label_used));
+    let Some(&Node::DoWhile { latch, cond, .. }) = next else {
+        return;
+    };
+    let guards = facts
+        .loop_of(latch)
+        .and_then(|shape| facts.entry_test(cond, shape))
+        .is_some_and(|proof| proof.guard == block);
+    if !guards {
+        return;
+    }
+    let Node::If {
+        cond, then_, else_, ..
+    } = &mut nodes[index]
+    else {
+        unreachable!("an `if` stands here");
+    };
+    if !first {
+        std::mem::swap(then_, else_);
+        cond.negate = !cond.negate;
+    }
+    let arm = std::mem::take(else_);
+    nodes.splice(index + 1..index + 1, arm);
+}
+
+/// Write the first loop of `rest` that is a `do`/`while`, at `from` or
+/// behind it, as a `while` when `clause`, which runs instead of `rest` when
+/// `guard` holds the other way, proves its test on entry. Whether the
+/// clause is only the loop's own test failing at once: it runs what follows
+/// the loop.
+fn after_clause(
+    facts: &mut Facts<'_>,
+    block: BlockId,
+    guard: Cond,
+    clause: &[Node],
+    rest: &mut [Node],
+    from: usize,
+) -> bool {
+    let Some(at) = (from..rest.len()).find(|&at| matches!(rest[at], Node::DoWhile { .. })) else {
         return false;
     };
+    let Node::DoWhile { latch, cond, .. } = rest[at] else {
+        return false;
+    };
+    let Some(shape) = facts.loop_of(latch) else {
+        return false;
+    };
+    let Some(proof) = facts.entry_test(cond, shape) else {
+        return false;
+    };
+    if proof.guard != block {
+        return false;
+    }
+    let (before, after) = (&rest[..at], &rest[at + 1..]);
+    let own = proof.exact
+        && before.iter().all(|node| between(node, facts.label_used))
+        && !names_labels(clause, facts.label_used)
+        && (!proof.loads || facts.loads_in_place(guard.value, 0))
+        && way_out(facts, clause, before, after)
+            .is_some_and(|other| hoistable(facts, before, &other, shape));
+    if own || !proof.loads {
+        if proof.loads {
+            facts.note_loads(cond.value, 0);
+        }
+        rest[at] = as_while(&rest[at], shape.header);
+    }
+    own
+}
+
+/// Whether what runs `then_` may run `prefix` and `after` instead, for all
+/// that `prefix` writes of what is read later: the copies of `prefix` that
+/// it needs for that. `then_` may start with some of them, or give a
+/// constant where `after` gives the variable `prefix` puts it into
+/// (`return 0;` and `return n;`).
+fn way_out(
+    facts: &Facts<'_>,
+    then_: &[Node],
+    prefix: &[Node],
+    after: &[Node],
+) -> Option<Vec<Node>> {
+    let shown = |nodes: &[Node]| -> Vec<Node> {
+        nodes
+            .iter()
+            .filter(|node| !quiet(node, facts.label_used))
+            .cloned()
+            .collect()
+    };
+    let (mut then_, mut after) = (shown(then_), shown(after));
+    if same_code(&then_, &after) {
+        return Some(Vec::new());
+    }
+    let function = facts.function;
+    let constant = |id: ValueId| match function.value(id).op {
+        Op::Const(c) if facts.var(id).is_none() => {
+            let value = function.value(id);
+            Some((c.get(), value.bits, value.address))
+        }
+        _ => None,
+    };
+    // Two copies of one constant may be two values.
+    let same_copy = |a: &Node, b: &Node| match (a, b) {
+        (
+            &Node::Stmt(Stmt::Copy { var, source }),
+            &Node::Stmt(Stmt::Copy {
+                var: to,
+                source: other,
+            }),
+        ) => {
+            var == to
+                && (source == other
+                    || constant(source).is_some() && constant(source) == constant(other))
+        }
+        _ => false,
+    };
+    let mut needed = Vec::new();
+    while let Some(first) = then_.first()
+        && after.first().is_none_or(|next| !same_copy(first, next))
+        && let Some(copy) = prefix.iter().find(|copy| same_copy(first, copy))
+    {
+        needed.push(copy.clone());
+        then_.remove(0);
+    }
+    if same_code(&then_, &after) {
+        return Some(needed);
+    }
+    // What follows only leaves the function: nothing else reads the
+    // variables there.
+    // The copy of `prefix` that puts what `given` is into the variable
+    // `read` reads.
+    let starts = |given: ValueId, read: ValueId| {
+        let var = facts.var(read)?;
+        let given = constant(given)?;
+        let mut copies = prefix.iter().filter(|node| {
+            matches!(node, Node::Stmt(Stmt::Copy { var: to, .. } | Stmt::Move { dst: to, .. }) if *to == var)
+        });
+        let copy = copies.next()?;
+        let Node::Stmt(Stmt::Copy { source, .. }) = copy else {
+            return None;
+        };
+        (copies.next().is_none()
+            && constant(*source) == Some(given)
+            && function.value(read).bits == given.1)
+            .then(|| copy.clone())
+    };
     let mut written = Vec::new();
-    for node in prefix {
-        match node {
-            Node::Stmt(Stmt::Copy { var, source }) => {
-                if !facts.reads_no_memory(*source, 0) {
+    while let (
+        Some(&Node::Stmt(Stmt::Copy { var, source })),
+        Some(&Node::Stmt(Stmt::Copy {
+            var: to,
+            source: read,
+        })),
+    ) = (then_.first(), after.first())
+        && var == to
+        && facts.var(read).is_some_and(|read| !written.contains(&read))
+        && let Some(copy) = starts(source, read)
+    {
+        written.push(var);
+        needed.push(copy);
+        then_.remove(0);
+        after.remove(0);
+    }
+    if let ([Node::Exit { block: a }], [Node::Exit { block: b }]) = (&then_[..], &after[..]) {
+        if a == b {
+            return Some(needed);
+        }
+        let of = |block: BlockId| match &function.blocks[block as usize].term {
+            Terminator::Return {
+                target,
+                values,
+                stack_pop_bytes,
+                ..
+            } if super::emit::pac_lr_return_target(function, *target).is_none()
+                && super::emit::pair_returned(function, values).is_none()
+                && super::emit::float_returned(function, values).is_none() =>
+            {
+                let (place, value) = super::emit::returned_at(function, values)?;
+                Some(((*stack_pop_bytes, place), value))
+            }
+            _ => None,
+        };
+        let ((left, given), (left_with, read)) = (of(*a)?, of(*b)?);
+        if left == left_with
+            && facts.var(read).is_some_and(|read| !written.contains(&read))
+            && let Some(copy) = starts(given, read)
+        {
+            needed.push(copy);
+            return Some(needed);
+        }
+    }
+    None
+}
+
+/// The guard clause before the loop at `index`, with only statements
+/// between them.
+fn clause(nodes: &[Node], index: usize, label_used: &[bool]) -> Option<usize> {
+    let passed = nodes[..index]
+        .iter()
+        .rev()
+        .take_while(|node| passes(node, label_used))
+        .count();
+    let at = (index - passed).checked_sub(1)?;
+    matches!(&nodes[at], Node::If { then_, else_, .. } if else_.is_empty() && leaves(then_))
+        .then_some(at)
+}
+
+/// What stands for an `if` that only guards a loop: the copies before the
+/// loop, and the loop as `while`. The other arm may hold some of the same
+/// copies.
+fn guarded(facts: &mut Facts<'_>, node: &Node) -> Option<Vec<Node>> {
+    let Node::If {
+        block,
+        cond: guard,
+        then_,
+        else_,
+    } = node
+    else {
+        return None;
+    };
+    for (arm, other) in [(then_, else_), (else_, then_)] {
+        if !other.iter().all(|node| between(node, facts.label_used)) {
+            continue;
+        }
+        let at = arm.iter().position(|node| !between(node, facts.label_used));
+        let Some(at) = at else {
+            continue;
+        };
+        let Node::DoWhile { latch, cond, .. } = arm[at] else {
+            continue;
+        };
+        if !arm[at + 1..]
+            .iter()
+            .all(|node| quiet(node, facts.label_used))
+        {
+            continue;
+        }
+        if let Some(shape) = facts.loop_of(latch)
+            && let Some(proof) = facts.entry_test(cond, shape)
+            && proof.guard == *block
+            && proof.exact
+            && (!proof.loads || facts.loads_in_place(guard.value, 0))
+            && hoistable(facts, &arm[..at], other, shape)
+        {
+            if proof.loads {
+                facts.note_loads(cond.value, 0);
+            }
+            let mut spliced: Vec<Node> = arm[..at].to_vec();
+            spliced.push(as_while(&arm[at], shape.header));
+            spliced.extend_from_slice(&arm[at + 1..]);
+            return Some(spliced);
+        }
+    }
+    None
+}
+
+/// Whether the copies before a guarded loop may run when the guard does
+/// not hold and `other` runs: they read no memory, and nothing outside the
+/// loop reads the variables they write that `other` does not write the same
+/// way.
+fn hoistable(facts: &mut Facts<'_>, prefix: &[Node], other: &[Node], shape: &LoopShape) -> bool {
+    let copies = |nodes: &[Node]| -> Vec<Stmt> {
+        nodes
+            .iter()
+            .filter_map(|node| match node {
+                Node::Stmt(statement @ (Stmt::Copy { .. } | Stmt::Move { .. })) => {
+                    Some(statement.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let (prefix, other) = (copies(prefix), copies(other));
+    let mut written = Vec::new();
+    for statement in &prefix {
+        match *statement {
+            Stmt::Copy { var, source } => {
+                if !facts.reads_no_memory(source, 0) {
                     return false;
                 }
-                written.push(*var);
+                written.push(var);
             }
-            Node::Stmt(Stmt::Move { dst, .. }) => written.push(*dst),
+            Stmt::Move { dst, .. } => written.push(dst),
             _ => {}
         }
     }
-    if written.is_empty() {
-        return true;
+    // What the other arm copies must be the same copies, each of a value
+    // no copy here changes.
+    for statement in &other {
+        let Stmt::Copy { var, source } = *statement else {
+            return false;
+        };
+        let twice = |list: &[Stmt]| {
+            list.iter()
+                .filter(|other| matches!(other, Stmt::Copy { var: v, .. } | Stmt::Move { dst: v, .. } if *v == var))
+                .count()
+                != 1
+        };
+        if !prefix.contains(statement)
+            || twice(&prefix)
+            || twice(&other)
+            || written
+                .iter()
+                .any(|&written| reads_var(facts, source, written, 0) != Some(false))
+        {
+            return false;
+        }
     }
-    let Some(shape) = facts.loops.remove(latch) else {
-        return false;
-    };
-    let read = facts.read_outside(&written, &shape);
-    facts.loops.insert(*latch, shape);
-    !read
-}
-
-/// The relation that holds exactly when `pred` does not.
-fn inverse(pred: Pred) -> Pred {
-    match pred {
-        Pred::Eq => Pred::Ne,
-        Pred::Ne => Pred::Eq,
-        Pred::Ult => Pred::Uge,
-        Pred::Ule => Pred::Ugt,
-        Pred::Ugt => Pred::Ule,
-        Pred::Uge => Pred::Ult,
-        Pred::Slt => Pred::Sge,
-        Pred::Sle => Pred::Sgt,
-        Pred::Sgt => Pred::Sle,
-        Pred::Sge => Pred::Slt,
-    }
-}
-
-/// The relation of the operands in the other order.
-fn swapped(pred: Pred) -> Pred {
-    match pred {
-        Pred::Eq => Pred::Eq,
-        Pred::Ne => Pred::Ne,
-        Pred::Ult => Pred::Ugt,
-        Pred::Ule => Pred::Uge,
-        Pred::Ugt => Pred::Ult,
-        Pred::Uge => Pred::Ule,
-        Pred::Slt => Pred::Sgt,
-        Pred::Sle => Pred::Sge,
-        Pred::Sgt => Pred::Slt,
-        Pred::Sge => Pred::Sle,
-    }
+    written.retain(|var| {
+        !other
+            .iter()
+            .any(|statement| matches!(statement, Stmt::Copy { var: v, .. } if v == var))
+    });
+    written.is_empty() || !facts.read_outside(&written, shape)
 }
 
 /// The variable a `for` loop's step writes: `v = v + c` or `v = v - c` of
@@ -632,14 +1164,29 @@ const MAX_PASSED: usize = 8;
 /// Depth of the expressions [`reads_var`] follows.
 const MAX_READ_DEPTH: usize = 16;
 
+/// Values one walk of a printed expression visits at most: one that shares
+/// operands is visited once per way to it.
+const MAX_READS: usize = 1024;
+
 /// Whether the value, printed in place, reads `var`: `None` when the
-/// expression is deeper than [`MAX_READ_DEPTH`] and the answer is not
-/// known. A caller that would move code past the read takes that as a
-/// read.
+/// expression is deeper than [`MAX_READ_DEPTH`] or larger than
+/// [`MAX_READS`] and the answer is not known. A caller that would move code
+/// past the read takes that as a read.
 fn reads_var(facts: &Facts<'_>, id: ValueId, var: u32, depth: usize) -> Option<bool> {
-    if depth > MAX_READ_DEPTH {
+    reads_var_in(facts, id, var, depth, &mut { MAX_READS })
+}
+
+fn reads_var_in(
+    facts: &Facts<'_>,
+    id: ValueId,
+    var: u32,
+    depth: usize,
+    left: &mut usize,
+) -> Option<bool> {
+    if depth > MAX_READ_DEPTH || *left == 0 {
         return None;
     }
+    *left -= 1;
     if let Some(read) = facts.var(id) {
         return Some(read == var);
     }
@@ -652,26 +1199,13 @@ fn reads_var(facts: &Facts<'_>, id: ValueId, var: u32, depth: usize) -> Option<b
         if found == Some(true) {
             return;
         }
-        match reads_var(facts, operand, var, depth + 1) {
+        match reads_var_in(facts, operand, var, depth + 1, left) {
             Some(true) => found = Some(true),
             Some(false) => {}
             None => found = None,
         }
     });
     found
-}
-
-/// Whether `nodes` hold a `continue` of the loop they are the body of.
-fn continues(nodes: &[Node]) -> bool {
-    nodes.iter().any(|node| match node {
-        Node::Continue { .. } => true,
-        Node::If { then_, else_, .. } => continues(then_) || continues(else_),
-        Node::Switch { cases, default, .. } => {
-            cases.iter().any(|case| continues(&case.body))
-                || default.as_deref().is_some_and(continues)
-        }
-        _ => false,
-    })
 }
 
 /// The variable a statement writes and whether what it computes reads
@@ -699,11 +1233,14 @@ fn assigns(facts: &Facts<'_>, statement: &Stmt, var: u32) -> Option<(u32, bool)>
 /// Mark the `while` loops of `nodes` that print as `for` loops: a
 /// statement before the loop writes a variable the condition reads, and
 /// the body ends with a step of that variable by a constant that every
-/// pass through the body reaches (the body has no `continue` of its own).
+/// pass through the body runs: a `continue` of the loop stands right behind
+/// the same step, which is then left out before it (a `for` runs it there).
+/// A `do`/`while` whose test holds on entry becomes a `while` for it.
 /// When other assignments stand between that statement and the loop, it
 /// moves past them if none reads the variable and it reads none of theirs.
 /// So does the step past the assignments that end the body after it, if
-/// none reads or writes the variable. The text regroups those statements; what runs is unchanged.
+/// none reads or writes the variable. The text regroups those statements;
+/// what runs is unchanged.
 pub(super) fn counted(
     facts: &mut Facts<'_>,
     nodes: &mut Vec<Node>,
@@ -724,9 +1261,7 @@ pub(super) fn counted(
                 counted(facts, then_, out, depth + 1);
                 counted(facts, else_, out, depth + 1);
             }
-            Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
-                counted(facts, body, out, depth + 1)
-            }
+            Node::Loop { body, .. } | Node::Once { body } => counted(facts, body, out, depth + 1),
             Node::Switch { cases, default, .. } => {
                 for case in cases {
                     counted(facts, &mut case.body, out, depth + 1);
@@ -743,36 +1278,132 @@ pub(super) fn counted(
             } => {
                 counted(facts, prelude, out, depth + 1);
                 counted(facts, body, out, depth + 1);
-                if let Some((step, var)) = last_step(facts, body, cond.value)
+                if !out.contains(header)
+                    && let Some((step, var)) = last_step(facts, body, cond.value)
                     && prelude.iter().all(|node| match node {
                         Node::Stmt(Stmt::MemJoin { .. }) => true,
                         Node::Label(block) => !facts.label_used[*block as usize],
                         _ => false,
                     })
-                    && reads_var(facts, cond.value, var, 0) == Some(true)
-                    && !continues(body)
                 {
-                    candidate = Some((*header, var, step));
+                    candidate = Some((*header, var, step, None));
+                }
+            }
+            Node::DoWhile { latch, body, cond } => {
+                counted(facts, body, out, depth + 1);
+                // The test a loop starts with, where nothing else needs it.
+                if let Some((step, var)) = last_step(facts, body, cond.value)
+                    && let Some(shape) = facts.loop_of(*latch)
+                {
+                    candidate = Some((shape.header, var, step, Some((*cond, shape))));
                 }
             }
             _ => {}
         }
-        if let Some((header, var, step)) = candidate
+        if let Some((header, var, step, first)) = candidate
+            && !facts.repeated.contains(&header)
             && let Some(init) = initialiser(facts, nodes, index, var)
+            && steps_before_continues(facts, &nodes[index], step)
+            && first.is_none_or(|(cond, shape)| {
+                facts
+                    .entry_test(cond, shape)
+                    .is_some_and(|proof| !proof.loads)
+            })
         {
+            if first.is_some() {
+                nodes[index] = as_while(&nodes[index], header);
+            }
             if init + 1 < index {
                 let moved = nodes.remove(init);
                 nodes.insert(index - 1, moved);
             }
-            if let Node::While { body, .. } = &mut nodes[index]
-                && step + 1 < body.len()
-            {
+            if let Node::While { body, .. } = &mut nodes[index] {
                 let moved = body.remove(step);
+                drop_steps(body);
                 body.push(moved);
             }
             out.push(header);
         }
         index += 1;
+    }
+}
+
+/// Whether every `continue` of the loop comes right after the loop's step,
+/// the statement at `step` of its body: `for` runs it there.
+fn steps_before_continues(facts: &Facts<'_>, node: &Node, step: usize) -> bool {
+    let (Node::While { body, .. } | Node::DoWhile { body, .. }) = node else {
+        return false;
+    };
+    let Node::Stmt(step) = &body[step] else {
+        return false;
+    };
+    fn all(facts: &Facts<'_>, nodes: &[Node], step: &Stmt) -> bool {
+        nodes.iter().enumerate().all(|(at, node)| match node {
+            Node::Continue { .. } => {
+                at > 0
+                    && matches!(&nodes[at - 1], Node::Stmt(before) if same_step(facts, before, step))
+            }
+            Node::If { then_, else_, .. } => all(facts, then_, step) && all(facts, else_, step),
+            Node::Switch { cases, default, .. } => {
+                cases.iter().all(|case| all(facts, &case.body, step))
+                    && default.as_deref().is_none_or(|body| all(facts, body, step))
+            }
+            Node::Once { body } => !continues(body),
+            _ => true,
+        })
+    }
+    all(facts, body, step)
+}
+
+/// Whether two steps add the same constant to the same variable.
+fn same_step(facts: &Facts<'_>, a: &Stmt, b: &Stmt) -> bool {
+    let value = |statement: &Stmt| match *statement {
+        Stmt::Assign { value, .. } => Some(value),
+        Stmt::Copy { source, .. } => Some(source),
+        _ => None,
+    };
+    let (Some(x), Some(y)) = (value(a), value(b)) else {
+        return false;
+    };
+    let (x, y) = (facts.function.value(x), facts.function.value(y));
+    let (Op::Bin(p, _, c), Op::Bin(q, _, d)) = (&x.op, &y.op) else {
+        return false;
+    };
+    step_var(facts, a).is_some()
+        && step_var(facts, a) == step_var(facts, b)
+        && p == q
+        && x.bits == y.bits
+        && matches!(
+            (&facts.function.value(*c).op, &facts.function.value(*d).op),
+            (Op::Const(c), Op::Const(d)) if c.get() == d.get()
+        )
+        && facts.function.value(*c).address == facts.function.value(*d).address
+}
+
+/// Take out the statement before each `continue` of the loop.
+fn drop_steps(nodes: &mut Vec<Node>) {
+    let mut at = 0;
+    while at < nodes.len() {
+        match &mut nodes[at] {
+            Node::Continue { .. } if at > 0 => {
+                nodes.remove(at - 1);
+                continue;
+            }
+            Node::If { then_, else_, .. } => {
+                drop_steps(then_);
+                drop_steps(else_);
+            }
+            Node::Switch { cases, default, .. } => {
+                for case in cases {
+                    drop_steps(&mut case.body);
+                }
+                if let Some(body) = default {
+                    drop_steps(body);
+                }
+            }
+            _ => {}
+        }
+        at += 1;
     }
 }
 
@@ -782,6 +1413,9 @@ pub(super) fn counted(
 fn last_step(facts: &Facts<'_>, body: &[Node], cond: ValueId) -> Option<(usize, u32)> {
     let mut passed: Vec<&Stmt> = Vec::new();
     for (index, node) in body.iter().enumerate().rev().take(MAX_PASSED) {
+        if quiet(node, facts.label_used) {
+            continue;
+        }
         let Node::Stmt(statement) = node else {
             return None;
         };
@@ -839,14 +1473,15 @@ mod tests {
     use crate::decompile::rules::tests::Sketch;
 
     /// The facts of `function`, whose values print as `var_of` says.
-    fn facts<'a>(function: &'a Function, var_of: &'a [u32]) -> Facts<'a> {
+    fn facts<'a>(function: &'a Function, var_of: &'a [u32], shapes: &'a Shapes) -> Facts<'a> {
         Facts {
             function,
             var_of,
             kind: &[],
             label_used: &[],
-            loops: HashMap::new(),
-            block_of: Vec::new(),
+            shapes,
+            early_loads: Vec::new(),
+            repeated: Vec::new(),
             budget: 1000,
         }
     }
@@ -869,7 +1504,8 @@ mod tests {
         let mut var_of = vec![NONE; function.values.len()];
         var_of[x as usize] = 7;
         var_of[other as usize] = 8;
-        let facts = facts(&function, &var_of);
+        let shapes = Shapes::default();
+        let facts = facts(&function, &var_of, &shapes);
         assert_eq!(reads_var(&facts, shallow, 7, 0), Some(true));
         assert_eq!(reads_var(&facts, other, 7, 0), Some(false));
         // Given up: not known, and an initialiser is not moved past it.
@@ -881,5 +1517,23 @@ mod tests {
         assert_eq!(assigns(&facts, &statement, 7), Some((3, true)));
         // The same expression reads no other variable either way.
         assert_eq!(reads_var(&facts, deep, 9, 0), None);
+    }
+
+    /// Each value reads the one before twice: a walk along every way to `x`
+    /// would take 2^15 steps.
+    #[test]
+    fn a_walk_ends_where_an_expression_shares_its_operands() {
+        let mut sketch = Sketch::new();
+        let x = sketch.int(64);
+        let mut twice = x;
+        for _ in 0..(MAX_READ_DEPTH - 1) {
+            twice = sketch.bin(BinaryOp::Add, twice, twice, 64);
+        }
+        let function = sketch.finish();
+        let mut var_of = vec![NONE; function.values.len()];
+        var_of[x as usize] = 7;
+        let shapes = Shapes::default();
+        let facts = facts(&function, &var_of, &shapes);
+        assert_eq!(reads_var(&facts, twice, 9, 0), None);
     }
 }

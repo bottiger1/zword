@@ -6,6 +6,7 @@ use super::block_order::{self, arms_swapped, backward, gotos, inward, jumps_hold
 use super::early_outs::{deep, flatten};
 use super::emit::{Cond, Node, Stmt, SwitchCase};
 use super::hir::BlockId;
+use super::structure_merge::Lines;
 
 fn effect(value: u32) -> Node {
     Node::Stmt(Stmt::Effect {
@@ -42,6 +43,12 @@ fn loop_(header: BlockId, body: Vec<Node>) -> Node {
     Node::Loop { header, body }
 }
 
+const LINES: Lines<'static> = Lines {
+    silent: &|_| false,
+    folds: &|_| false,
+    returned: &|_, _| true,
+};
+
 /// One step of a tree read as C.
 #[derive(Clone, Debug)]
 enum Op {
@@ -62,6 +69,9 @@ struct Code {
     blocks: std::collections::HashMap<BlockId, usize>,
     /// Labels that stand in several places: no jump may name one.
     copied: Vec<usize>,
+    /// Headers of the `while` loops whose last statement is a step their
+    /// `continue`s run.
+    for_loops: Vec<BlockId>,
 }
 
 impl Code {
@@ -128,16 +138,23 @@ impl Code {
                 self.bind(end);
             }
             Node::While {
+                header,
                 prelude,
                 cond,
                 body,
-                ..
             } => {
-                let (top, end) = (self.label(), self.label());
+                let (top, step, end) = (self.label(), self.label(), self.label());
                 self.bind(top);
                 self.list(prelude, None, None);
                 self.ops.push(Op::Test(cond.value, cond.negate, end));
-                self.list(body, Some(end), Some(top));
+                if self.for_loops.contains(header) {
+                    let (last, rest) = body.split_last().expect("a step");
+                    self.list(rest, Some(end), Some(step));
+                    self.bind(step);
+                    self.node(last, None, None);
+                } else {
+                    self.list(body, Some(end), Some(top));
+                }
                 self.ops.push(Op::Jump(top));
                 self.bind(end);
             }
@@ -185,8 +202,11 @@ impl Code {
 
 /// What a tree does, for tests that come out as `seed` says: each statement
 /// and test it runs, up to a number of steps.
-fn trace(nodes: &[Node], seed: u64) -> Vec<(char, u32)> {
-    let mut code = Code::default();
+fn trace(nodes: &[Node], for_loops: &[BlockId], seed: u64) -> Vec<(char, u32)> {
+    let mut code = Code {
+        for_loops: for_loops.to_vec(),
+        ..Code::default()
+    };
     code.list(nodes, None, None);
     code.ops.push(Op::Exit(u32::MAX));
     let mut random = Random(seed);
@@ -364,11 +384,15 @@ fn tree(seed: u64) -> Vec<Node> {
 }
 
 fn same(before: &[Node], after: &[Node], what: &str) {
+    same_with(before, after, &[], what);
+}
+
+fn same_with(before: &[Node], after: &[Node], for_loops: &[BlockId], what: &str) {
     assert!(jumps_hold(after), "{what}:\n{after:#?}");
     for seed in 0..12 {
         assert_eq!(
-            trace(before, seed),
-            trace(after, seed),
+            trace(before, for_loops, seed),
+            trace(after, for_loops, seed),
             "{what}, tests {seed}:\n{before:#?}\n--- is now\n{after:#?}"
         );
     }
@@ -391,7 +415,7 @@ fn moved_code_runs_as_before() {
         let mut label_used = used(&mut nodes);
         moved += u32::from(ordered(&mut nodes, &mut label_used, &kept));
         same(&before, &nodes, &format!("ordered, tree {seed}"));
-        arms_swapped(&mut nodes, &label_used, &|_| false, 0);
+        arms_swapped(&mut nodes, &label_used, &LINES, 0);
         same(&before, &nodes, &format!("arms swapped, tree {seed}"));
     }
     assert!(moved > 2000, "{moved}");
@@ -404,7 +428,7 @@ fn flattened_code_runs_as_before() {
         let before = tree(seed);
         let mut nodes = before.clone();
         let mut label_used = used(&mut nodes);
-        changed += u32::from(flatten(&mut nodes, &mut label_used, &|_| false, &[]));
+        changed += u32::from(flatten(&mut nodes, &mut label_used, &LINES, &[]));
         same(&before, &nodes, &format!("tree {seed}"));
     }
     assert!(changed > 1000, "{changed}");
@@ -520,8 +544,8 @@ fn flat(nodes: Vec<Node>, for_loops: &[BlockId]) -> Vec<Node> {
     let before = nodes.clone();
     let mut nodes = nodes;
     let mut label_used = used(&mut nodes);
-    flatten(&mut nodes, &mut label_used, &|_| false, for_loops);
-    same(&before, &nodes, "flattened");
+    flatten(&mut nodes, &mut label_used, &LINES, for_loops);
+    same_with(&before, &nodes, for_loops, "flattened");
     nodes
 }
 
@@ -560,8 +584,9 @@ fn an_arm_that_leaves_goes_first() {
     assert_eq!(nodes, expected);
 }
 
-/// The rest of a loop's body under an `if` is behind a `continue`, but not
-/// in a `for`, whose step is a statement of the body here.
+/// The rest of a loop's body under an `if` is behind a `continue`. In a
+/// `for`, whose step is the last statement of the body here, that is what
+/// stands before the step: `continue` runs it.
 #[test]
 fn the_rest_of_a_loop_is_behind_a_continue() {
     let while_ = |body| Node::While {
@@ -579,10 +604,22 @@ fn the_rest_of_a_loop_is_behind_a_continue() {
         panic!("{nodes:#?}");
     };
     assert!(cond.negate && matches!(then_[..], [Node::Continue { .. }]));
+    let mut stepped = body;
+    stepped.push(effect(9));
+    // As a `while`, the `continue` would miss what follows the `if`.
     assert_eq!(
-        flat(vec![while_(body.clone()), exit(4)], &[20]),
-        [while_(body), exit(4)]
+        flat(vec![while_(stepped.clone()), exit(4)], &[]),
+        [while_(stepped.clone()), exit(4)]
     );
+    let nodes = flat(vec![while_(stepped), exit(4)], &[20]);
+    let Node::While { body: flat_, .. } = &nodes[0] else {
+        panic!("{nodes:#?}");
+    };
+    let Node::If { cond, then_, .. } = &flat_[1] else {
+        panic!("{nodes:#?}");
+    };
+    assert!(cond.negate && matches!(then_[..], [Node::Continue { .. }]));
+    assert_eq!(flat_.last(), Some(&effect(9)));
 }
 
 /// What a search loop does with what it found stands behind the loop; the
