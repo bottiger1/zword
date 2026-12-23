@@ -454,7 +454,7 @@ fn summary_of(
     {
         return (Some(graph), Some(summary));
     }
-    let Ok(found) = super::virtual_calls::summary_of(session, model, entry, &graph) else {
+    let Ok(found) = super::virtual_calls::summary_of(session, index, model, entry, &graph) else {
         return (None, None);
     };
     let found = found.map(Arc::new);

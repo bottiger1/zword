@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use super::ClassModel;
 use super::propagate::Summary;
-use super::virtual_calls::Resolution;
+use super::virtual_calls::{Memo, Resolution};
 use crate::function_index::FunctionIndex;
 use crate::lookup::OpenedImage;
 
@@ -48,7 +48,7 @@ pub(crate) struct SweepClasses {
     pub binary_id: String,
     pub index: Arc<FunctionIndex>,
     pub model: Arc<ClassModel>,
-    pub ctors: HashMap<u64, Option<usize>>,
+    pub memo: Memo,
     kept: Mutex<HashMap<u64, Kept>>,
     summaries: Mutex<HashMap<u64, (String, Arc<Summary>)>>,
 }
@@ -75,14 +75,14 @@ pub(crate) fn begin(
     if model.is_empty() {
         return;
     }
-    let ctors = super::virtual_calls::constructors(&model);
+    let memo = Memo::new(&model);
     *active_slot()
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(SweepClasses {
         binary_id: binary_id.to_ascii_lowercase(),
         index,
         model,
-        ctors,
+        memo,
         kept: Mutex::default(),
         summaries: Mutex::default(),
     }));

@@ -291,7 +291,9 @@ fn handled_frame(graph: &FunctionGraph) -> bool {
     })
 }
 
-fn has_unaccounted_gaps(graph: &FunctionGraph) -> bool {
+/// Whether the graph lacks code of the function that none of its other parts
+/// shows or names.
+pub(crate) fn has_unaccounted_gaps(graph: &FunctionGraph) -> bool {
     warnings_leave_gaps(graph.status, &graph.warnings)
 }
 
@@ -1470,6 +1472,22 @@ fn run_lifted(
     let mut output = native(ir, side, profile, &options, callees);
     super::resource_calls::annotate(&mut output, callees);
     output
+}
+
+/// The SSA values of the code of `graph` and its calling convention, without
+/// names, structure or text: for a reader that follows what the function
+/// stores.
+pub(crate) fn values_of(graph: &FunctionGraph) -> Option<(hir::Function, Option<CallConvention>)> {
+    let ir = lift_function_for_schema(graph, profile::native().ir_schema);
+    let side = GraphSideInfo::from_graph(graph);
+    let options = BuildOptions {
+        call_results: true,
+        ..BuildOptions::default()
+    };
+    let mut function = ssa_build::build(&ir, &options).ok()?.function;
+    simplify::run(&mut function, &simplify::Options::default());
+    let convention = calls::function_convention(&ir, Some(&side));
+    Some((function, convention))
 }
 
 fn ssa_status(status: Status) -> SsaStatus {

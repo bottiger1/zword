@@ -3098,6 +3098,7 @@ fn analyze_candidate(
                                 &graph_id,
                                 &output,
                                 callees.as_ref(),
+                                image,
                             );
                             if !semantic_profile.has_call_site_evidence() {
                                 for line in &mut output.decompilation.lines {

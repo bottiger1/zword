@@ -1244,3 +1244,102 @@ fn the_type_of_a_symbol_fixes_the_unit_of_the_body() {
     );
     assert!(!text.contains("Item const* rdi"), "{text}");
 }
+
+/// The named virtual calls of a function, as class and slot, and how many
+/// calls through a virtual table it leaves unnamed.
+fn named_calls(store: &Path, image: &str, function: &str) -> (Vec<(String, u64)>, usize) {
+    let answer = zword(store, &["decompile", image, function]);
+    let classes = &answer["classes"];
+    let mut named: Vec<_> = classes["virtual_calls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|call| {
+            let class = call["class"].as_str().unwrap_or("?").to_owned();
+            (class, call["slot"].as_u64().unwrap())
+        })
+        .collect();
+    named.sort();
+    let unnamed = classes["unresolved"].as_array();
+    (named, unnamed.map_or(0, Vec::len))
+}
+
+/// `built_objects`: a function that writes the address of a virtual table
+/// builds its first argument only where it writes it there. One with an
+/// object in its own frame says nothing of the class of what it is passed.
+#[test]
+fn a_function_with_an_object_of_its_own_builds_no_argument() {
+    let scratch = fixtures::Scratch::new("classes-built-objects");
+    let store = scratch.0.join("store");
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/built_objects");
+    for (file, optimised) in [
+        ("gcc-O0.so", false),
+        ("gcc-O2.so", true),
+        ("msvc-Od.dll", false),
+        ("msvc-O2.dll", true),
+    ] {
+        let image = folder.join(file);
+        let image = image.to_str().unwrap();
+        for function in [
+            "after_scan",
+            "after_probe",
+            "after_own",
+            "after_second",
+            "after_fill",
+            "after_adopt",
+            "after_refit",
+        ] {
+            let (named, unnamed) = named_calls(&store, image, function);
+            assert_eq!(named, [], "{file} {function}");
+            assert!(unnamed > 0, "{file} {function}");
+        }
+        // The object the function itself or its callee has built. Without
+        // optimisation each `put_` calls a constructor that returns its
+        // argument; with it the call of `on_own` is a direct one.
+        let built: &[(&str, &str, u64)] = if optimised {
+            &[
+                ("on_finder", "Finder", 2),
+                ("on_finder_later", "Finder", 3),
+                ("on_board", "Board", 2),
+                ("on_either", "Board", 2),
+                ("on_member", "Finder", 2),
+            ]
+        } else {
+            &[("on_own", "Finder", 2)]
+        };
+        for &(function, class, slot) in built {
+            let (named, unnamed) = named_calls(&store, image, function);
+            assert_eq!(named, [(class.to_owned(), slot)], "{file} {function}");
+            assert_eq!(unnamed, 0, "{file} {function}");
+        }
+    }
+}
+
+/// `built_objects`: the class a symbol gives a parameter belongs to the
+/// register that parameter arrives in, after the address of a result
+/// returned in memory and not counting floating-point ones; and a class
+/// without the slot is not named for it.
+#[test]
+fn a_declared_class_goes_with_the_register_of_its_parameter() {
+    let scratch = fixtures::Scratch::new("classes-typed-parameters");
+    let store = scratch.0.join("store");
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/built_objects");
+    for file in ["typed-O0.so", "typed-O2.so"] {
+        let image = folder.join(file);
+        let image = image.to_str().unwrap();
+        for (function, named, unnamed) in [
+            ("_ZNK5Owner3askEP4ToolP5Shape", &[][..], 1),
+            ("_ZNK5Owner7measureEP5Shape", &[("Shape", 1)], 0),
+            ("_ZNK5Owner5countEP5Shape", &[("Shape", 1)], 0),
+            ("_Z6scaledfP5ShapeP4Tool", &[("Shape", 1), ("Tool", 1)], 0),
+            ("_Z6hollowP5Shape", &[], 1),
+        ] {
+            let named: Vec<_> = named.iter().map(|&(c, s)| (c.to_owned(), s)).collect();
+            assert_eq!(
+                named_calls(&store, image, function),
+                (named, unnamed),
+                "{file} {function}"
+            );
+        }
+    }
+}
