@@ -5041,6 +5041,19 @@ pub struct TreeTrace {
     /// returned or passed in an XMM register, whose other lanes the type
     /// leaves undefined.
     pub observed_lanes: Vec<(usize, u16)>,
+    /// Frame bytes whose stores the output leaves out with every load of
+    /// them (`Function::forwarded_slots`): first address and size.
+    pub left_out: Vec<(u64, u64)>,
+}
+
+/// The addresses of the slots `function` keeps no stores of.
+fn left_out(function: &hir::Function, seed: u64) -> Vec<(u64, u64)> {
+    let entry = initial_register(seed, "rsp") as u64;
+    function
+        .forwarded_slots
+        .iter()
+        .map(|&(at, bytes)| (entry.wrapping_add_signed(at), bytes as u64))
+        .collect()
 }
 
 enum Step<'a> {
@@ -5588,6 +5601,7 @@ pub fn run_tree(
         exit_named,
         observed,
         observed_lanes,
+        left_out: left_out(function, seed),
     })
 }
 
@@ -5787,6 +5801,7 @@ impl<'a> TreeDriver<'a> {
             exit_named: self.exit_named,
             observed: self.observed,
             observed_lanes: self.observed_lanes,
+            left_out: left_out(self.state.run.function, self.state.run.seed),
         }
     }
 }
@@ -5815,13 +5830,25 @@ pub fn check_refines_tree(ir: &IrTrace, tree: &TreeTrace) -> Result<(), String> 
             ir.events.len()
         ));
     }
-    let compared = if step_limited {
-        ir.events.len().min(tree.events.len())
-    } else {
-        ir.events.len()
+    // Neither side's stores to a slot whose values the output names itself.
+    let shown = |event: &Event| {
+        !matches!(event, Event::Store { address, .. }
+            if tree.left_out.iter().any(|&(at, bytes)| address.wrapping_sub(at) < bytes))
     };
-    if tree.events.len() < compared
-        || (!step_limited && !stopped_on_poison && tree.events.len() != compared)
+    let ir_events: Vec<&Event> = ir.events.iter().filter(|event| shown(event)).collect();
+    let tree_events: Vec<(usize, &Event)> = tree
+        .events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| shown(event))
+        .collect();
+    let compared = if step_limited {
+        ir_events.len().min(tree_events.len())
+    } else {
+        ir_events.len()
+    };
+    if tree_events.len() < compared
+        || (!step_limited && !stopped_on_poison && tree_events.len() != compared)
     {
         return Err(format!(
             "event counts differ: IR {} and tree {}\nIR: {:?}\ntree: {:?}",
@@ -5831,13 +5858,7 @@ pub fn check_refines_tree(ir: &IrTrace, tree: &TreeTrace) -> Result<(), String> 
             tree.events
         ));
     }
-    for (index, (expected, actual)) in ir
-        .events
-        .iter()
-        .zip(&tree.events)
-        .take(compared)
-        .enumerate()
-    {
+    for (expected, &(index, actual)) in ir_events.into_iter().zip(&tree_events).take(compared) {
         let matches = match (expected, actual) {
             (
                 Event::Call {

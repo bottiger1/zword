@@ -1,0 +1,1068 @@
+//! Values the compiler only parks on the stack, as the values.
+//!
+//! An optimising compiler that runs out of registers stores a value in a
+//! slot of its frame (Microsoft x64 also in the home space above the return
+//! address) and loads it back where it is needed. No object of the source
+//! lies there. Printed as memory, every such value is a variable of its own
+//! with an assignment to it and a copy from it.
+//!
+//! A load is replaced by the value the slot holds where that is proven: on
+//! every path from the entry to the load the last store to the slot is
+//! known, nothing between the two can write the slot, and all these stores
+//! store one value, or the values one register joins at the same place. The
+//! stores of the slot that only replaced loads read are left out.
+//!
+//! What can write a slot below the return address:
+//!
+//! * a store through a known frame address, where the bytes overlap;
+//! * a store through a computed address that may be one of the stack
+//!   (`condense_alias`), when the slot is not below every frame address the
+//!   function uses as a value;
+//! * a call, once any frame address below the return address was used as a
+//!   value: the callee may step down from the member of an object it is given
+//!   to the object (`static_cast` to a derived class), so a slot below the
+//!   address is no safer than one above. The bytes below the stack pointer of
+//!   the call, and the home space above it, belong to the callee.
+//!
+//! A home slot of this function is reached by neither: the return address
+//! lies between it and every object of the frame. It is left alone when an
+//! address from the return address up to its end is used as a value.
+//!
+//! A store stays, and with it every load that may read it, when the slot is
+//! read before it is written on some path, when loads or stores name parts of
+//! it that overlap in another way, or when a register's entry value is stored
+//! that the function has to restore. A constant is no parked value: a
+//! compiler loads it again instead, so a stored one is a variable of the
+//! source (`volatile int x = 1`). Nor is what `pop` loads after a call: that
+//! gives back the stack of an argument, which its callee may have changed.
+//! A slot that may be a stack argument of a call is one unless its loads tell
+//! otherwise, so those of one read only before the call stay
+//! (`mark_arguments`); so do loads that other rules go by (`told_by_loads`).
+//!
+//! When a frame address is used as a value, code that holds it may read any
+//! slot: the loads are replaced, and the stores below the return address stay
+//! in the text (`Function::parked_stores`). The readable view leaves them out
+//! and says so (`private_stores`).
+//!
+//! Functions left as they are: one with an exception table (a handler reads
+//! and writes the frame), a part of another function, one that calls a
+//! function that returns twice (`setjmp`: a variable changed after it holds
+//! the new value at the second return, which no path of the code shows), and
+//! one with an instruction whose effect on memory is not modeled.
+
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+
+use super::calls::{CalleeSource, entry_stack_offset_through as entry_stack_offset};
+use super::condense_alias::Aliasing;
+use super::hir::{
+    ArgLoc, CallSite, Class, Function, Insn, Op, RetLoc, Target, Terminator, ValueId, VarId,
+};
+use crate::ir::{BinaryOp, CallConvention, FunctionIr};
+
+/// Memory states followed in one function, over all slots.
+const MAX_STEPS: usize = 400_000;
+/// Loads looked at in one slot.
+const MAX_LOADS: usize = 512;
+
+/// The end of the home space, from the entry stack pointer.
+const HOME_END: i64 = 0x28;
+
+/// A load or store of a slot.
+#[derive(Debug, Clone, Copy)]
+struct Access {
+    id: ValueId,
+    at: i64,
+    bytes: i64,
+    store: bool,
+}
+
+/// Bytes that some accesses name, apart from all others.
+struct Slot {
+    at: i64,
+    end: i64,
+    accesses: Vec<Access>,
+    /// The calls it may be a stack argument of.
+    argument_of: Vec<(ValueId, Taken)>,
+}
+
+/// Whether a callee takes a stack argument slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taken {
+    /// Its code loads it.
+    Read,
+    Unknown,
+}
+
+/// What a memory state is to a slot.
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    /// A store to a known frame address, and the state before it.
+    Frame(ValueId, i64, i64),
+    /// A store elsewhere: the state before it.
+    Past(ValueId),
+    /// A store through a computed address that may be one of the frame.
+    MayWrite(ValueId),
+    /// A call: the state before it, the call, and the stack pointer it is
+    /// made with.
+    Call(ValueId, ValueId, Option<i64>),
+    Join,
+    /// The entry.
+    Entry,
+    /// An effect that is not followed: what it reads is not known.
+    Lost,
+}
+
+/// What a slot holds at a place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Value(ValueId),
+    /// What the join of memory states joins.
+    Joined(ValueId),
+}
+
+/// The names of functions that return more than once.
+fn returns_twice(name: &str) -> bool {
+    let name = name.rsplit(['!', ':']).next().unwrap_or(name);
+    let name = name.split('@').next().unwrap_or(name).trim_matches('_');
+    matches!(
+        name.trim_start_matches("imp_").trim_start_matches('_'),
+        "setjmp"
+            | "sigsetjmp"
+            | "setjmpex"
+            | "intrinsic_setjmp"
+            | "intrinsic_setjmpex"
+            | "savectx"
+            | "vfork"
+            | "getcontext"
+    )
+}
+
+/// Whether RDX is the stack pointer of the call `site`, where the callee's own
+/// home space is and so no object of the caller: what MSVC gives `setjmp` for
+/// the unwinder, and nothing else. An image may not name the function.
+fn handed_its_frame(function: &Function, site: &CallSite, sp: VarId) -> bool {
+    let at = |root: &str| {
+        site.args
+            .iter()
+            .find(|arg| matches!(arg.loc, ArgLoc::Register(var) if function.var_name(var) == root))
+            .and_then(|arg| entry_stack_offset(function, arg.value, sp))
+    };
+    at("rdx").is_some_and(|rdx| at("rsp") == Some(rdx))
+}
+
+struct Search<'a> {
+    function: &'a Function,
+    sp: VarId,
+    convention: CallConvention,
+    /// The lowest frame address below the return address used as a value.
+    lowest: Option<i64>,
+    /// Addresses from the return address up used as a value.
+    above: Vec<i64>,
+    aliasing: Aliasing,
+    /// The state each memory state follows, past those that are nothing to
+    /// any slot below the return address, and past those to a home slot.
+    steps: HashMap<ValueId, Step>,
+    spent: usize,
+    /// A call was met since this was cleared.
+    called: bool,
+    /// A state that is not followed was met since this was cleared: which
+    /// stores the load reads is not known.
+    lost: bool,
+    /// Loads that stay, and those that stay where they read a register's
+    /// entry value (`told_by_loads`).
+    kept: HashSet<ValueId>,
+    passed: HashSet<ValueId>,
+    popped: HashSet<ValueId>,
+}
+
+/// The loads whose being loads tells other rules something: what a function
+/// stores as a stack argument, passes through a pointer or in a tail call, or
+/// leaves in XMM0, is untouched unless it loaded it; and
+/// what it loaded into RAX for other work is no result beside a number in
+/// XMM0. First those left in result registers, then those handed on.
+fn told_by_loads(function: &Function, sp: VarId) -> (HashSet<ValueId>, HashSet<ValueId>) {
+    let mut stored: Vec<ValueId> = Vec::new();
+    let mut returned: Vec<ValueId> = Vec::new();
+    for value in &function.values {
+        if let Op::Store { addr, v, .. } = value.op
+            && entry_stack_offset(function, addr, sp).is_some()
+        {
+            stored.push(v);
+        }
+        if let Op::Call(site) = &value.op
+            && matches!(site.target, Target::Indirect { .. })
+        {
+            stored.extend(
+                site.args
+                    .iter()
+                    .filter(|arg| arg.loc != ArgLoc::Register(sp))
+                    .map(|arg| arg.value),
+            );
+        }
+    }
+    let number = |value: ValueId| {
+        !matches!(
+            function.value(value).op,
+            Op::LiveIn(_) | Op::Unknown { .. } | Op::CallResult { .. }
+        )
+    };
+    for block in &function.blocks {
+        if let Terminator::TailCall { site, .. } = &block.term {
+            stored.extend(
+                site.args
+                    .iter()
+                    .filter(|arg| arg.loc != ArgLoc::Register(sp))
+                    .map(|arg| arg.value),
+            );
+        }
+        if let Terminator::Return { values, .. } | Terminator::TailCall { values, .. } = &block.term
+        {
+            let beside = values
+                .iter()
+                .any(|&(at, value)| matches!(at, RetLoc::Vector(_)) && number(value));
+            returned.extend(
+                values
+                    .iter()
+                    .filter(|(at, _)| match at {
+                        RetLoc::Vector(_) => true,
+                        RetLoc::Integer(_) => beside,
+                        _ => false,
+                    })
+                    .map(|&(_, value)| value),
+            );
+        }
+    }
+    (loads_in(function, returned), loads_in(function, stored))
+}
+
+/// The loads the values `work` are, or are made of by moves and joins.
+fn loads_in(function: &Function, mut work: Vec<ValueId>) -> HashSet<ValueId> {
+    let mut seen = HashSet::new();
+    let mut loads = HashSet::new();
+    while let Some(id) = work.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match &function.value(id).op {
+            Op::Load { .. } => {
+                loads.insert(id);
+            }
+            Op::Ext { v, .. } | Op::Extract { v, .. } => work.push(*v),
+            Op::Insert { into, v, .. } => work.extend([*into, *v]),
+            Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+            _ => {}
+        }
+    }
+    loads
+}
+
+/// The frame addresses `function` uses as values: anything but the address
+/// of a load or store, or a part of another constant frame address.
+fn used_addresses(function: &Function, sp: VarId) -> (Option<i64>, Vec<i64>) {
+    let mut lowest: Option<i64> = None;
+    let mut above = Vec::new();
+    let mut escape = |id: ValueId| {
+        if let Some(offset) = entry_stack_offset(function, id, sp) {
+            if offset < 0 {
+                lowest = Some(lowest.map_or(offset, |low| low.min(offset)));
+            } else if !above.contains(&offset) {
+                above.push(offset);
+            }
+        }
+    };
+    let site_uses = |site: &CallSite, escape: &mut dyn FnMut(ValueId)| {
+        for arg in &site.args {
+            if arg.loc != ArgLoc::Register(sp) {
+                escape(arg.value);
+            }
+        }
+        site.stack.iter().for_each(|&value| escape(value));
+        if let Target::Indirect { value } = site.target {
+            escape(value);
+        }
+    };
+    for value in &function.values {
+        match &value.op {
+            Op::Load { .. } => {}
+            Op::Store { v, .. } => escape(*v),
+            Op::Call(site) => site_uses(site, &mut escape),
+            Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b)
+                if matches!(function.value(*b).op, Op::Const(_))
+                    || matches!(function.value(*a).op, Op::Const(_)) => {}
+            op => op.for_each_operand(&mut escape),
+        }
+    }
+    for block in &function.blocks {
+        match &block.term {
+            Terminator::TailCall { site, .. } => site_uses(site, &mut escape),
+            // The registers an exit observes hold what the caller finds.
+            Terminator::Return { .. } => {}
+            term => term.for_each_operand(&mut escape),
+        }
+    }
+    (lowest, above)
+}
+
+/// The slots `accesses` name, each with those of its bytes.
+fn slots(mut accesses: Vec<Access>) -> Vec<Slot> {
+    accesses.sort_by_key(|access| (access.at, access.id));
+    let mut slots: Vec<Slot> = Vec::new();
+    for access in accesses {
+        let end = access.at + access.bytes;
+        match slots.last_mut() {
+            Some(slot) if access.at < slot.end => {
+                slot.end = slot.end.max(end);
+                slot.accesses.push(access);
+            }
+            _ => slots.push(Slot {
+                at: access.at,
+                end,
+                accesses: vec![access],
+                argument_of: Vec::new(),
+            }),
+        }
+    }
+    slots
+}
+
+impl Search<'_> {
+    fn step(&mut self, memory: ValueId) -> Step {
+        if let Some(&step) = self.steps.get(&memory) {
+            return step;
+        }
+        let function = self.function;
+        let step = match &function.value(memory).op {
+            Op::Store { mem_in, addr, v } => {
+                let bytes = i64::from(function.value(*v).bits.div_ceil(8));
+                match entry_stack_offset(function, *addr, self.sp) {
+                    Some(at) => Step::Frame(*mem_in, at, bytes),
+                    None if self.aliasing.may_reach_frame(function, *addr) => {
+                        Step::MayWrite(*mem_in)
+                    }
+                    None => Step::Past(*mem_in),
+                }
+            }
+            Op::CallResult { call, .. } => match &function.value(*call).op {
+                Op::Call(site) => Step::Call(site.mem, *call, self.stack_at(site)),
+                _ => Step::Lost,
+            },
+            Op::Phi { .. } => Step::Join,
+            Op::LiveIn(_) => Step::Entry,
+            _ => Step::Lost,
+        };
+        self.steps.insert(memory, step);
+        step
+    }
+
+    fn stack_at(&self, site: &CallSite) -> Option<i64> {
+        let sp = site
+            .args
+            .iter()
+            .find(|arg| arg.loc == ArgLoc::Register(self.sp))?;
+        entry_stack_offset(self.function, sp.value, self.sp)
+    }
+
+    /// The store or join that decides what `slot` holds in `memory`, and
+    /// whether something between may have written it. `None` for the entry
+    /// or a state that is not followed (`Search::lost`).
+    fn decided(&mut self, slot: &Slot, mut memory: ValueId, crossed: &mut bool) -> Option<ValueId> {
+        let home = slot.at >= 0;
+        loop {
+            self.spent += 1;
+            if self.spent > MAX_STEPS {
+                return None;
+            }
+            memory = match self.step(memory) {
+                Step::Frame(_, at, bytes) if at < slot.end && slot.at < at + bytes => {
+                    return Some(memory);
+                }
+                Step::Join => return Some(memory),
+                Step::Frame(before, ..) | Step::Past(before) => before,
+                Step::MayWrite(before) => {
+                    // The return address lies between a home slot and every
+                    // object of the frame.
+                    *crossed |= !home;
+                    before
+                }
+                Step::Call(before, call, sp) => {
+                    self.called = true;
+                    let callee_owned = match self.convention {
+                        CallConvention::MicrosoftX64 => 0x20,
+                        _ => 0,
+                    };
+                    *crossed |= sp.is_none_or(|sp| slot.at < sp + callee_owned)
+                        || (!home && self.lowest.is_some())
+                        || slot.argument_of.contains(&(call, Taken::Read));
+                    before
+                }
+                Step::Entry => return None,
+                Step::Lost => {
+                    self.lost = true;
+                    return None;
+                }
+            };
+        }
+    }
+
+    /// Whether the slot may be the compiler's own.
+    fn eligible(&self, slot: &Slot) -> bool {
+        if slot.at < 0 {
+            slot.end <= 0 && self.lowest.is_none_or(|lowest| slot.end <= lowest)
+        } else {
+            self.convention == CallConvention::MicrosoftX64
+                && slot.at >= 8
+                && slot.end <= HOME_END
+                && !self.above.iter().any(|&at| at <= slot.end)
+        }
+    }
+}
+
+/// The value `v` as `bits` bits from bit `low`, when it is one already.
+fn part(function: &Function, v: ValueId, low: i64, bits: u16) -> Option<ValueId> {
+    let value = function.value(v);
+    if low == 0 && value.bits == bits {
+        return Some(v);
+    }
+    match value.op {
+        Op::Ext { v: inner, .. } if low == 0 && function.value(inner).bits == bits => Some(inner),
+        _ => None,
+    }
+}
+
+/// The preserved register or stack pointer whose entry value `v` is.
+fn restored_register(function: &Function, convention: CallConvention, v: ValueId) -> bool {
+    let var = match function.value(v).op {
+        Op::LiveIn(var) => var,
+        Op::Extract { v, .. } => match function.value(v).op {
+            Op::LiveIn(var) => var,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let root = function.var_name(var);
+    let root = root.as_str();
+    convention.preserves_register(root)
+        || root == "rsp"
+        || root == "rbp"
+        || (convention == CallConvention::MicrosoftX64
+            && root
+                .strip_prefix("xmm")
+                .and_then(|number| number.parse::<u8>().ok())
+                .is_some_and(|number| (6..16).contains(&number)))
+}
+
+/// Whether `v` is a register's entry value or a part of one.
+fn of_entry(function: &Function, mut v: ValueId) -> bool {
+    loop {
+        match function.value(v).op {
+            Op::LiveIn(_) => return true,
+            Op::Ext { v: inner, .. } | Op::Extract { v: inner, .. } => v = inner,
+            _ => return false,
+        }
+    }
+}
+
+/// What one slot's loads read.
+struct Web {
+    /// The stores a load may read, by load.
+    reached: Vec<(Access, Vec<ValueId>, Option<Held>)>,
+    /// The inputs of each join of memory states met.
+    joins: HashMap<ValueId, Vec<(ValueId, Option<ValueId>)>>,
+}
+
+impl Search<'_> {
+    fn web(&mut self, slot: &Slot) -> Option<Web> {
+        let mut web = Web {
+            reached: Vec::new(),
+            joins: HashMap::new(),
+        };
+        let loads: Vec<Access> = slot.accesses.iter().filter(|a| !a.store).copied().collect();
+        if loads.len() > MAX_LOADS {
+            return None;
+        }
+        // Joins past which something may have written the slot.
+        let mut spoiled: HashSet<ValueId> = HashSet::new();
+        for load in loads {
+            let Op::Load { mem, .. } = self.function.value(load.id).op else {
+                return None;
+            };
+            let mut crossed = false;
+            let first = self.decided(slot, mem, &mut crossed);
+            let mut stores = Vec::new();
+            let mut seen = HashSet::new();
+            let mut work = Vec::new();
+            let mut known = !crossed && first.is_some();
+            work.extend(first);
+            while let Some(at) = work.pop() {
+                if !seen.insert(at) {
+                    continue;
+                }
+                let Op::Phi { inputs, .. } = &self.function.value(at).op else {
+                    stores.push(at);
+                    continue;
+                };
+                if let Entry::Vacant(join) = web.joins.entry(at) {
+                    let inputs = inputs.clone();
+                    let mut crossed = false;
+                    let mut from = Vec::with_capacity(inputs.len());
+                    for &(pred, memory) in &inputs {
+                        let input = self.decided(slot, memory, &mut crossed);
+                        crossed |= input.is_none();
+                        from.push((pred, input));
+                    }
+                    if crossed {
+                        spoiled.insert(at);
+                    }
+                    join.insert(from);
+                }
+                known &= !spoiled.contains(&at);
+                work.extend(web.joins[&at].iter().filter_map(|input| input.1));
+            }
+            if self.spent > MAX_STEPS || self.lost {
+                return None;
+            }
+            web.reached.push((
+                load,
+                stores,
+                known.then_some(()).and(first.map(Held::Joined)),
+            ));
+        }
+        self.settle(&mut web);
+        Some(web)
+    }
+
+    fn stored(&self, store: ValueId) -> Option<ValueId> {
+        match self.function.value(store).op {
+            Op::Store { v, .. } => Some(v),
+            _ => None,
+        }
+    }
+
+    /// What each join holds: one value, or what it joins itself. A join
+    /// whose inputs, itself and joins found to hold the same aside, are one
+    /// value holds that value.
+    fn settle(&self, web: &mut Web) {
+        let mut held: HashMap<ValueId, Held> = HashMap::new();
+        let mut order: Vec<ValueId> = web.joins.keys().copied().collect();
+        order.sort_unstable();
+        let look = |held: &HashMap<ValueId, Held>, at: ValueId| match self.stored(at) {
+            Some(v) => Some(Held::Value(v)),
+            None => held.get(&at).copied(),
+        };
+        loop {
+            let mut changed = false;
+            for &join in &order {
+                if held.get(&join) == Some(&Held::Joined(join)) {
+                    continue;
+                }
+                let mut one: Option<Held> = None;
+                for input in web.joins[&join].iter().filter_map(|input| input.1) {
+                    let Some(input) = look(&held, input) else {
+                        continue;
+                    };
+                    match one {
+                        None => one = Some(input),
+                        Some(other) if other == input => {}
+                        Some(_) => {
+                            one = Some(Held::Joined(join));
+                            break;
+                        }
+                    }
+                }
+                let Some(one) = one else {
+                    continue;
+                };
+                match held.get(&join) {
+                    Some(&before) if before == one => {}
+                    before => {
+                        // One value first and another now: two paths differ.
+                        let next = if before.is_some() {
+                            Held::Joined(join)
+                        } else {
+                            one
+                        };
+                        held.insert(join, next);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (_, _, first) in &mut web.reached {
+            if let Some(Held::Joined(at)) = *first {
+                *first = look(&held, at);
+            }
+        }
+        // The joins that stay joins, by what their inputs hold.
+        for join in order {
+            let Some(inputs) = web.joins.get_mut(&join) else {
+                continue;
+            };
+            for input in inputs.iter_mut() {
+                input.1 = input.1.and_then(|at| match look(&held, at) {
+                    Some(Held::Value(v) | Held::Joined(v)) => Some(v),
+                    None => None,
+                });
+            }
+        }
+    }
+
+    /// For each join of the slot, a register's join at the same place that
+    /// joins the same values, itself for itself and one join for another.
+    fn register_joins(&self, web: &Web, bits: u16) -> HashMap<ValueId, ValueId> {
+        let function = self.function;
+        let mut home: HashMap<ValueId, usize> = HashMap::new();
+        for (index, block) in function.blocks.iter().enumerate() {
+            for &phi in &block.phis {
+                if web.joins.contains_key(&phi) {
+                    home.insert(phi, index);
+                }
+            }
+        }
+        let loaded: HashMap<ValueId, ValueId> = web
+            .reached
+            .iter()
+            .filter(|(load, ..)| function.value(load.id).bits == bits)
+            .filter_map(|(load, _, first)| match first {
+                Some(Held::Value(v) | Held::Joined(v)) => Some((load.id, *v)),
+                None => None,
+            })
+            .collect();
+        let mut pairs: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+        for (&join, &block) in &home {
+            let same: Vec<ValueId> = function.blocks[block]
+                .phis
+                .iter()
+                .copied()
+                .filter(|&phi| {
+                    let value = function.value(phi);
+                    value.class == Class::Int && value.bits == bits
+                })
+                .collect();
+            pairs.insert(join, same);
+        }
+        // What is left once no pair has inputs that differ holds the same
+        // values: each step round a loop starts from equal ones.
+        loop {
+            let mut dropped = false;
+            for &join in home.keys() {
+                let inputs = &web.joins[&join];
+                let left: Vec<ValueId> = pairs[&join]
+                    .iter()
+                    .copied()
+                    .filter(|&phi| {
+                        let Op::Phi { inputs: own, .. } = &function.value(phi).op else {
+                            return false;
+                        };
+                        own.len() == inputs.len()
+                            && inputs.iter().all(|&(pred, input)| {
+                                let Some(input) = input else {
+                                    return false;
+                                };
+                                own.iter()
+                                    .filter(|(from, _)| *from == pred)
+                                    .all(|&(_, own)| {
+                                        own == input
+                                            || loaded.get(&own) == Some(&input)
+                                            || pairs
+                                                .get(&input)
+                                                .is_some_and(|same| same.contains(&own))
+                                    })
+                            })
+                    })
+                    .collect();
+                if left.len() != pairs[&join].len() {
+                    pairs.insert(join, left);
+                    dropped = true;
+                }
+            }
+            if !dropped {
+                break;
+            }
+        }
+        pairs
+            .into_iter()
+            .filter_map(|(join, same)| Some((join, *same.iter().min()?)))
+            .collect()
+    }
+}
+
+/// What [`run`] found.
+#[derive(Debug, Default)]
+struct Found {
+    /// Each load, with the value it reads.
+    loads: HashMap<ValueId, ValueId>,
+    /// The stores only those loads read, with the state before each.
+    stores: HashMap<ValueId, ValueId>,
+}
+
+fn find(search: &mut Search, slots: &[Slot]) -> Found {
+    let function = search.function;
+    let mut found = Found::default();
+    for slot in slots {
+        let mut stores = slot.accesses.iter().filter(|access| access.store);
+        let Some(first) = stores.next().copied() else {
+            continue;
+        };
+        // One width for all stores, and every load inside one.
+        if stores.any(|store| (store.at, store.bytes) != (first.at, first.bytes))
+            || (first.at, first.at + first.bytes) != (slot.at, slot.end)
+            || slot.accesses.iter().all(|access| access.store)
+            || !search.eligible(slot)
+            || own_home(function, slot)
+            || slot
+                .accesses
+                .iter()
+                .any(|access| super::x86_atomic::made(function, access.id))
+        {
+            continue;
+        }
+        search.called = false;
+        search.lost = false;
+        let Some(web) = search.web(slot) else {
+            continue;
+        };
+        // A slot next to a call's stack arguments may be one. Nothing is
+        // read back from those after the call, whose callee owns them, but
+        // to give the stack back (`pop rdx`). One read before the call is a
+        // variable, which only its loads tell.
+        if !search.called && !slot.argument_of.is_empty() {
+            continue;
+        }
+        let bits = (first.bytes * 8) as u16;
+        let joins = if web
+            .reached
+            .iter()
+            .any(|(_, _, held)| matches!(held, Some(Held::Joined(_))))
+        {
+            search.register_joins(&web, bits)
+        } else {
+            HashMap::new()
+        };
+        // The value of each load, and the loads that share a store.
+        let values: Vec<Option<ValueId>> = web
+            .reached
+            .iter()
+            .map(|(load, stores, held)| {
+                let plain = stores.iter().all(|&store| {
+                    search.stored(store).is_some_and(|v| {
+                        !matches!(function.value(v).op, Op::Const(_) | Op::Unknown { .. })
+                            && !restored_register(function, search.convention, v)
+                    })
+                });
+                let v = match (*held)? {
+                    Held::Value(v) => v,
+                    Held::Joined(join) => *joins.get(&join)?,
+                };
+                (plain
+                    && !stores.is_empty()
+                    && !function.value(load.id).for_effect
+                    && !search.popped.contains(&load.id)
+                    && !search.kept.contains(&load.id)
+                    && !(search.passed.contains(&load.id) && of_entry(function, v)))
+                .then(|| {
+                    part(
+                        function,
+                        v,
+                        8 * (load.at - slot.at),
+                        function.value(load.id).bits,
+                    )
+                })?
+            })
+            .collect();
+        // Stores a load that stays may read stay, and so do the loads that
+        // share one: a slot is a variable or it is not.
+        let mut kept: HashSet<ValueId> = HashSet::new();
+        loop {
+            let before = kept.len();
+            for ((_, stores, _), value) in web.reached.iter().zip(&values) {
+                if value.is_none() || stores.iter().any(|store| kept.contains(store)) {
+                    kept.extend(stores);
+                }
+            }
+            if kept.len() == before {
+                break;
+            }
+        }
+        for ((load, stores, _), value) in web.reached.iter().zip(&values) {
+            if let Some(value) = value.filter(|_| !stores.iter().any(|store| kept.contains(store)))
+            {
+                found.loads.insert(load.id, value);
+                for &store in stores {
+                    if let Op::Store { mem_in, .. } = function.value(store).op {
+                        found.stores.insert(store, mem_in);
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Note at each slot below the return address the calls that may take it as
+/// a stack argument: the function stores in every slot from the call's first
+/// to it. Not one of a direct call whose callee's code is known and does not
+/// load it.
+fn mark_arguments(search: &Search, slots: &mut [Slot], callees: &dyn CalleeSource) {
+    let function = search.function;
+    let Some(base) = super::calls::outgoing_stack_base(search.convention) else {
+        return;
+    };
+    let stored: HashSet<i64> = slots
+        .iter()
+        .filter(|slot| slot.at < 0 && slot.accesses.iter().any(|access| access.store))
+        .flat_map(|slot| slot.at.div_euclid(8)..=(slot.end - 1).div_euclid(8))
+        .collect();
+    for (id, value) in function.values.iter().enumerate() {
+        let Op::Call(site) = &value.op else {
+            continue;
+        };
+        let Some(first) = search
+            .stack_at(site)
+            .map(|sp| sp + base)
+            .filter(|first| first % 8 == 0)
+        else {
+            continue;
+        };
+        let cells = (first / 8..)
+            .take_while(|cell| stored.contains(cell))
+            .count() as i64;
+        if cells == 0 {
+            continue;
+        }
+        let reads = match site.target {
+            Target::Direct { address } => callees
+                .stack_argument_reads(address, search.convention)
+                .map(|reads| (reads, callees.hands_on_stack(address, search.convention))),
+            Target::Indirect { .. } => None,
+        };
+        for slot in slots.iter_mut() {
+            if slot.at < first || slot.at >= first + 8 * cells {
+                continue;
+            }
+            let index = ((slot.at - first) / 8) as u32;
+            let taken = match reads {
+                Some((reads, _)) if index < 32 && reads & (1 << index) != 0 => Taken::Read,
+                Some((_, false)) if index < 32 => continue,
+                _ => Taken::Unknown,
+            };
+            slot.argument_of.push((id as ValueId, taken));
+        }
+    }
+}
+
+/// The loads of the instructions that pop them.
+fn popped(function: &Function, ir: &FunctionIr) -> HashSet<ValueId> {
+    let pops = |insn: &Insn| {
+        ir.blocks
+            .get(insn.ir_block as usize)
+            .and_then(|block| block.instructions.get(insn.ir_index as usize))
+            .is_some_and(|instruction| {
+                let bytes = instruction.bytes.as_str().as_bytes();
+                let code = match bytes {
+                    [b'4', _, rest @ ..] => rest,
+                    bytes => bytes,
+                };
+                matches!(code, [b'5', b'8'..=b'9' | b'a'..=b'f'] | [b'8', b'f', ..])
+            })
+    };
+    function
+        .values
+        .iter()
+        .enumerate()
+        .filter(|(_, value)| {
+            matches!(value.op, Op::Load { .. })
+                && function
+                    .origins
+                    .members(value.origin)
+                    .iter()
+                    .filter_map(|&insn| function.insns.get(insn as usize))
+                    .any(pops)
+        })
+        .map(|(id, _)| id as ValueId)
+        .collect()
+}
+
+/// Whether all a home slot holds is its own register's entry value, which
+/// `home_space` leaves out and says so.
+fn own_home(function: &Function, slot: &Slot) -> bool {
+    let root = match slot.at {
+        8 => "rcx",
+        0x10 => "rdx",
+        0x18 => "r8",
+        0x20 => "r9",
+        _ => return false,
+    };
+    slot.accesses.iter().all(|access| {
+        !access.store
+            || matches!(function.value(access.id).op, Op::Store { v, .. }
+                if matches!(function.value(v).op, Op::LiveIn(var) if function.var_name(var) == root))
+    })
+}
+
+/// Replace the loads of parked values. Whether any was.
+pub(crate) fn run(
+    function: &mut Function,
+    convention: Option<CallConvention>,
+    ir: &FunctionIr,
+    callees: &dyn CalleeSource,
+) -> bool {
+    let Some(convention @ (CallConvention::SysvAmd64 | CallConvention::MicrosoftX64)) = convention
+    else {
+        return false;
+    };
+    let Some(sp) = (0..function.vars.len() as VarId).find(|&var| function.var_name(var) == "rsp")
+    else {
+        return false;
+    };
+    let mut accesses = Vec::new();
+    let (mut loads, mut stores) = (false, false);
+    let mut unplaced = Vec::new();
+    for block in &function.blocks {
+        for &id in &block.body {
+            let value = function.value(id);
+            let (addr, bits, store) = match &value.op {
+                Op::Load { addr, .. } => (*addr, value.bits, false),
+                Op::Store { addr, v, .. } => (*addr, function.value(*v).bits, true),
+                Op::SlotAddr(_) | Op::OpaqueEffect { memory: true, .. } => return false,
+                _ => continue,
+            };
+            if let Some(at) = entry_stack_offset(function, addr, sp) {
+                loads |= !store;
+                stores |= store;
+                accesses.push(Access {
+                    id,
+                    at,
+                    bytes: i64::from(bits.div_ceil(8)),
+                    store,
+                });
+            } else if !store {
+                unplaced.push(addr);
+            }
+        }
+        // Code past such an exit runs in the frame.
+        if matches!(
+            block.term,
+            Terminator::Unrecovered { .. } | Terminator::IndirectJump { .. }
+        ) {
+            return false;
+        }
+    }
+    if !loads || !stores {
+        return false;
+    }
+    let mut slots = slots(accesses);
+    // Slots worth the analysis: something but a saved register is stored.
+    let worth = slots.iter().any(|slot| {
+        slot.accesses.iter().any(|access| !access.store)
+            && slot.accesses.iter().any(|access| {
+                matches!(function.value(access.id).op, Op::Store { v, .. }
+                    if !restored_register(function, convention, v)
+                        && !matches!(function.value(v).op, Op::Const(_)))
+            })
+    });
+    if !worth {
+        return false;
+    }
+    let twice = function.values.iter().any(|value| match &value.op {
+        Op::Call(site) => {
+            let name = match site.target {
+                Target::Direct { address } => callees.name(address),
+                Target::Indirect { value } => super::calls::loaded_slot(function, value)
+                    .and_then(|slot| callees.slot_name(slot)),
+            };
+            name.is_some_and(|name| returns_twice(&name))
+                || (convention == CallConvention::MicrosoftX64
+                    && handed_its_frame(function, site, sp))
+        }
+        _ => false,
+    });
+    if twice {
+        return false;
+    }
+    let (lowest, above) = used_addresses(function, sp);
+    let aliasing = Aliasing::new(function, Some(convention));
+    // A load that may read any byte of the frame may read the slots.
+    let lowest = if unplaced
+        .iter()
+        .any(|&addr| aliasing.may_reach_frame(function, addr))
+    {
+        Some(i64::MIN)
+    } else {
+        lowest
+    };
+    let (kept, passed) = told_by_loads(function, sp);
+    let mut search = Search {
+        function,
+        sp,
+        convention,
+        lowest,
+        above,
+        aliasing,
+        steps: HashMap::new(),
+        spent: 0,
+        called: false,
+        lost: false,
+        kept,
+        passed,
+        popped: popped(function, ir),
+    };
+    // With an address of the frame handed on, the slots may be read there.
+    let handed = lowest.is_some();
+    mark_arguments(&search, &mut slots, callees);
+    let found = find(&mut search, &slots);
+    if found.loads.is_empty() {
+        return false;
+    }
+    // A callee handed an address of the frame may still read a slot below the
+    // return address: the store stays, and the text says what it is.
+    let removed: HashMap<ValueId, ValueId> = found
+        .stores
+        .iter()
+        .filter(|&(&store, _)| {
+            !handed
+                || matches!(function.value(store).op, Op::Store { addr, .. }
+                    if entry_stack_offset(function, addr, sp).is_some_and(|at| at >= 0))
+        })
+        .map(|(&store, &before)| (store, before))
+        .collect();
+    let mut stays: Vec<ValueId> = found
+        .stores
+        .keys()
+        .copied()
+        .filter(|store| !removed.contains_key(store))
+        .collect();
+    stays.sort_unstable();
+    let target = |mut id: ValueId| {
+        while let Some(&value) = found.loads.get(&id).or_else(|| removed.get(&id)) {
+            id = value;
+        }
+        id
+    };
+    for value in &mut function.values {
+        value.op.map_operands(target);
+    }
+    for block in &mut function.blocks {
+        block.term.map_operands(target);
+        block
+            .body
+            .retain(|id| !found.loads.contains_key(id) && !removed.contains_key(id));
+    }
+    let slots: Vec<(i64, i64)> = removed
+        .keys()
+        .filter_map(|&store| {
+            let Op::Store { addr, v, .. } = function.value(store).op else {
+                return None;
+            };
+            let at = entry_stack_offset(function, addr, sp)?;
+            Some((at, i64::from(function.value(v).bits.div_ceil(8))))
+        })
+        .collect();
+    function.forwarded_slots.extend(slots);
+    function.parked_stores.extend(stays);
+    function.recount();
+    true
+}

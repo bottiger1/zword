@@ -6168,8 +6168,8 @@ impl Printer<'_> {
             .private_stores
             .iter()
             .find(|private| private.store == id)
-            .and_then(|private| match &private.register {
-                Some(register) => {
+            .and_then(|private| match &private.kind {
+                super::emit::PrivateKind::Register(register) => {
                     // The unwind data is asked about one instruction.
                     let &[store] = self.function.origins.members(value.origin) else {
                         return None;
@@ -6180,7 +6180,10 @@ impl Printer<'_> {
                         store: self.function.insns.get(store as usize)?.address,
                     })
                 }
-                None => Some(FrameStore::ExceptionState {
+                super::emit::PrivateKind::ExceptionState => Some(FrameStore::ExceptionState {
+                    offset: private.offset,
+                }),
+                super::emit::PrivateKind::Parked => Some(FrameStore::Parked {
                     offset: private.offset,
                 }),
             });

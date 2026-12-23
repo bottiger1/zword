@@ -396,6 +396,12 @@ impl Aliasing {
         }
     }
 
+    /// Whether an access through `addr` may be one of this function's frame
+    /// at or below a frame address it uses as a value, or anywhere in it.
+    pub(crate) fn may_reach_frame(&self, function: &Function, addr: ValueId) -> bool {
+        split(function, addr).is_none_or(|(base, at)| self.may_be_stack(base, at))
+    }
+
     fn is_rmw(&self, id: ValueId) -> bool {
         self.rmw.get(id as usize).copied().unwrap_or(true)
     }

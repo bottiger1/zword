@@ -2411,12 +2411,7 @@ fn an_argument_a_callee_hands_on_stays() {
     };
     let (fast, plain) = (lines("rooms_lines.so"), lines("rooms_lines0.so"));
     // `f(a + 1, b * 2)`: both values, written there or in a variable.
-    let texts = [
-        (&msvc, "a"),
-        (&gcc, "a"),
-        (&fast, "rdi"),
-        (&plain, "local_10"),
-    ];
+    let texts = [(&msvc, "a"), (&gcc, "a"), (&fast, "rdi"), (&plain, "rdi")];
     for (text, a) in texts {
         for (name, callee) in [("passed", "passes("), ("hooked", "call_hook(")] {
             let text = text(name);

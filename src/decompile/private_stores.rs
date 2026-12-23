@@ -43,6 +43,9 @@ pub enum FrameStore {
     },
     /// The state `__CxxFrameHandler3` keeps, set to -2 at entry.
     ExceptionState { offset: i64 },
+    /// A value kept in the frame for want of a register, which the text
+    /// names itself wherever the function loads it back.
+    Parked { offset: i64 },
 }
 
 /// A text of which stores were left out.
@@ -111,6 +114,7 @@ fn routine(
         return Vec::new();
     };
     let (mut registers, mut slots, mut states) = (Vec::<&str>::new(), Vec::new(), Vec::new());
+    let mut parked = false;
     // The members of a local the lines left out write.
     let mut members: Vec<(String, String)> = Vec::new();
     for (at, line) in stored.iter().enumerate() {
@@ -129,11 +133,27 @@ fn routine(
         let Some(slot) = shown[at].as_deref().and_then(assigned) else {
             continue;
         };
+        let is_parked = matches!(private, FrameStore::Parked { .. });
         match slot {
             Slot::Local(name) => {
                 let name = name.to_owned();
-                if !forget_local(shown, declaration, at, &name) {
+                // A slot several values were parked in, one after the other.
+                let written: Vec<usize> = if is_parked {
+                    (0..stored.len())
+                        .filter(|&other| {
+                            matches!(stored[other].frame_store, Some(FrameStore::Parked { .. }))
+                                && matches!(shown[other].as_deref().and_then(assigned),
+                                    Some(Slot::Local(local)) if local == name)
+                        })
+                        .collect()
+                } else {
+                    vec![at]
+                };
+                if !forget_local(shown, declaration, &written, &name) {
                     continue;
+                }
+                for other in written {
+                    shown[other] = None;
                 }
             }
             Slot::Memory(member) => {
@@ -154,10 +174,21 @@ fn routine(
                 slots.push(*offset);
                 states.push(*offset);
             }
+            FrameStore::Parked { offset } => {
+                slots.push(*offset);
+                parked = true;
+            }
         }
     }
     forget_members(shown, declaration, &members);
     let mut clauses = Vec::new();
+    if parked {
+        clauses.push(
+            "stores of values the function keeps in stack slots, which the text names where it \
+             loads them back, not shown, assuming each call reaches only the objects it is handed"
+                .to_owned(),
+        );
+    }
     if !registers.is_empty() {
         clauses.push(format!(
             "saves of {} not shown, as the unwind data names these stores and assuming each \
@@ -232,12 +263,17 @@ fn names(text: &str, word: &str) -> bool {
         .any(|part| part == word)
 }
 
-/// Take the local `name`, which the line `at` writes, out of its
+/// Take the local `name`, which the lines `written` write, out of its
 /// declaration. False, with nothing changed, when another line names it.
-fn forget_local(shown: &mut [Option<String>], declaration: usize, at: usize, name: &str) -> bool {
+fn forget_local(
+    shown: &mut [Option<String>],
+    declaration: usize,
+    written: &[usize],
+    name: &str,
+) -> bool {
     let mut declared = None;
     for (index, line) in shown.iter().enumerate().skip(declaration + 1) {
-        let Some(line) = line.as_deref().filter(|_| index != at) else {
+        let Some(line) = line.as_deref().filter(|_| !written.contains(&index)) else {
             continue;
         };
         if !names(line, name) {

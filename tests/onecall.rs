@@ -4435,10 +4435,7 @@ fn rotated_loops_print_as_the_loops_they_compile_from() {
             "loops-O0.so",
             vec![],
             // Counters in memory stay `while` loops.
-            vec![(
-                "0x1430",
-                "    while ((int32_t)local_1c < (int32_t)local_14) {",
-            )],
+            vec![("0x1430", "    while ((int32_t)local_1c < (int32_t)rsi) {")],
         ),
         (
             "loops-O0.dll",
@@ -5076,13 +5073,25 @@ fn a_spilled_number_is_a_number_of_the_frame() {
         ] {
             assert!(text.contains(line.as_str()), "{file}: {line:?} in {text}");
         }
-        // Two reads as an integer and one as a number.
+        // Two reads as an integer and one as a number. The call between is
+        // given no address of the frame, so they are of what was loaded; but
+        // GCC leaves the number in XMM0 at the return, which only its load
+        // tells from a result, and the slot stays.
         let text = complete_row(&rows, file, counted);
-        for line in [
-            &format!("    local_18 = *{p};"),
-            "*(float*)&local_18 > 1.0f",
-            "local_18 / 3",
-        ] {
+        let lines = if file == "slots.dll" {
+            [
+                "    uint32_t v1 = *rcx;",
+                "__float_from_bits(v1) > 1.0f",
+                "v1 / 3",
+            ]
+        } else {
+            [
+                "    local_18 = *rdi;",
+                "*(float*)&local_18 > 1.0f",
+                "local_18 / 3",
+            ]
+        };
+        for line in lines {
             assert!(text.contains(line), "{file}: {line:?} in {text}");
         }
         assert!(!text.contains("    float "), "{file}: {text}");
@@ -5533,16 +5542,17 @@ fn places_that_hold_a_scalar_float_are_declared_float() {
             &["    uint32_t field_c;\n", "    float field_4;\n"],
             &["float field_c"],
         );
-        // The product is of the float's bits, read back from the slot.
+        // The product is of the float's bits, which the code moves through
+        // the slot.
         check(
             &rows,
             file,
             "0x1800010c0",
             &[
-                "    float home_8;\n",
-                "return *(uint32_t*)&home_8 * 0x9e3779b1;\n",
+                "    float v1 = rcx[1] + 1.0f",
+                "return __float_bits(v1) * 0x9e3779b1;\n",
             ],
-            &["(uint32_t)home_8"],
+            &["home_8", "(uint32_t)v1"],
         );
         // Both change places, and one is added to.
         check(
@@ -13485,7 +13495,8 @@ fn the_readable_view_names_the_saves_and_the_exception_state_it_leaves_out() {
             "total",
             &["rbp", "rsi", "rdi", "r14", "rbx"],
             true,
-            &["= rdx;"],
+            // `n` is only parked in its home slot.
+            &["(int32_t)rdx; i = i + 1"],
         ),
         expected("caught", &["rdi", "rbx", "rsi"], true, &["= rdx;"]),
         expected("filtered", &["rbx", "rsi", "rdi"], true, &[]),
@@ -13801,7 +13812,11 @@ fn the_readable_view_names_stack_slots_as_variables() {
             ],
             false,
         ),
-        ("variable_frame", &["*(uint64_t*)(rsp + 8) = rbx;"], true),
+        (
+            "variable_frame",
+            &["home_8 = rbx;", "= rsp - 0x28 - ("],
+            true,
+        ),
         (
             "stack_argument",
             &[

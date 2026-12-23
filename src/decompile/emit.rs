@@ -2953,7 +2953,9 @@ fn hide_saves(
                 _ => None,
             })
             .collect();
-        within_locals = local_origins(function, calls, &frame, &memory, &stored, &saved, &accesses);
+        within_locals = local_origins(
+            function, calls, convention, &frame, &memory, &stored, &saved, &accesses,
+        );
         for &Access { store, addr, reach } in &accesses {
             if !store || !reach.is_none_or(|(low, high)| low < 8 && 0 < high) {
                 continue;
@@ -3167,7 +3169,7 @@ fn hide_saves(
                     private.push(PrivateStore {
                         store: id,
                         offset,
-                        register: Some(root.clone()),
+                        kind: PrivateKind::Register(root.clone()),
                     });
                 }
                 continue;
@@ -3217,6 +3219,20 @@ fn hide_saves(
         }
     }
     private.extend(exception_state(function, sp, &frame, &read, kind));
+    private.extend(function.parked_stores.iter().filter_map(|&store| {
+        let Op::Store { addr, v, .. } = function.value(store).op else {
+            return None;
+        };
+        let offset = entry_stack_offset_through(function, addr, sp)?;
+        let end = offset + i64::from(function.value(v).bits.div_ceil(8));
+        read.iter()
+            .all(|&(start, bytes)| start >= end || offset >= start.saturating_add(bytes))
+            .then_some(PrivateStore {
+                store,
+                offset,
+                kind: PrivateKind::Parked,
+            })
+    }));
     Saves {
         hidden,
         private,
@@ -3242,9 +3258,19 @@ pub struct PrivateStore {
     pub store: ValueId,
     /// The slot's offset from the entry stack pointer.
     pub offset: i64,
-    /// The preserved register the store saves; `None` for the exception
-    /// state of `__CxxFrameHandler3`.
-    pub register: Option<String>,
+    pub kind: PrivateKind,
+}
+
+/// What a private store keeps in its slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrivateKind {
+    /// The entry value of this preserved register.
+    Register(String),
+    /// The exception state of `__CxxFrameHandler3`.
+    ExceptionState,
+    /// A value the text names wherever the function loads the slot
+    /// (`parked_values`).
+    Parked,
 }
 
 /// Whether every access of `accesses` starts from objects of the frame, none
@@ -3254,10 +3280,13 @@ pub struct PrivateStore {
 /// it (`*++p`), or one in the first element from such an address. Any other stack address (`fp - 2` of
 /// `__builtin_frame_address(0)`, one only stored or only indexed) is not
 /// known to be one of an object, and code may well use it to reach the
-/// saves.
+/// saves; under Microsoft x64 it is, as that compiler has no such builtin.
+/// So are the stack arguments of a call, at the stack pointer it is made with.
+#[allow(clippy::too_many_arguments)]
 fn local_origins(
     function: &Function,
     calls: &CallTable,
+    convention: CallConvention,
     frame: &Frame,
     memory: &FrameMemory,
     stored: &[ValueId],
@@ -3270,6 +3299,9 @@ fn local_origins(
     let sp = frame.sp;
     // Where each known object address is, with the bytes accessed there.
     let mut objects: BTreeMap<i64, i64> = BTreeMap::new();
+    // Stack pointers at calls: the arguments of the call lie there, up to
+    // the next object.
+    let mut open: HashSet<i64> = HashSet::new();
     let mut object = |addr: ValueId, bytes: i64| {
         if let Some(offset) = entry_stack_offset(function, addr, sp) {
             let known = objects.entry(offset).or_default();
@@ -3290,11 +3322,12 @@ fn local_origins(
             }
             Op::Call(site) => {
                 for arg in &site.args {
-                    let ArgLoc::Register(var) = arg.loc;
-                    if var != sp {
-                        object(arg.value, 1);
-                    }
+                    object(arg.value, 1);
                 }
+                open.extend(site.args.iter().filter_map(|arg| {
+                    let ArgLoc::Register(var) = arg.loc;
+                    (var == sp).then(|| entry_stack_offset(function, arg.value, sp))?
+                }));
             }
             _ => {}
         }
@@ -3322,11 +3355,16 @@ fn local_origins(
     accesses.iter().all(|access| {
         object_origins(function, calls, access.addr, sp, memory, &stored).is_some_and(|origins| {
             origins.iter().all(|&(origin, element)| {
+                // The compiler of the Microsoft x64 convention has no way to
+                // name a place of the frame but by an object there.
                 !kept(origin)
-                    && objects
-                        .range(..=origin)
-                        .next_back()
-                        .is_some_and(|(&object, &bytes)| origin - object <= bytes.max(element))
+                    && (convention == CallConvention::MicrosoftX64
+                        || objects
+                            .range(..=origin)
+                            .next_back()
+                            .is_some_and(|(&object, &bytes)| {
+                                open.contains(&object) || origin - object <= bytes.max(element)
+                            }))
             })
         })
     })
@@ -3340,7 +3378,8 @@ fn local_origins(
 /// to another one is what the readable view's assumption says of the
 /// address; [`frame_origins`] is the walk that takes nothing for granted.
 /// Empty for an address no stack address is found in. `None` for one made of two
-/// or of the negative of one, or one past [`MAX_ORIGIN_VALUES`] values.
+/// or of the negative of one (but the distance `q - p` added to a pointer that
+/// starts at `p`), or one past [`MAX_ORIGIN_VALUES`] values.
 fn object_origins(
     function: &Function,
     calls: &CallTable,
@@ -3348,6 +3387,20 @@ fn object_origins(
     sp: VarId,
     memory: &FrameMemory,
     stored: &[ValueId],
+) -> Option<Vec<(i64, i64)>> {
+    origins_in(function, calls, addr, sp, memory, stored, false)
+}
+
+/// [`object_origins`]; `inside` when it is asked of a term of a sum with a
+/// distance, where no other distance is followed.
+fn origins_in(
+    function: &Function,
+    calls: &CallTable,
+    addr: ValueId,
+    sp: VarId,
+    memory: &FrameMemory,
+    stored: &[ValueId],
+    inside: bool,
 ) -> Option<Vec<(i64, i64)>> {
     let constant = |id: ValueId| match function.value(id) {
         value if value.bits != 64 => None,
@@ -3365,6 +3418,8 @@ fn object_origins(
             continue;
         }
         let mut base: Option<i64> = None;
+        // A frame address taken off, `q - p` of two pointers.
+        let mut minus: Option<i64> = None;
         let mut total: i64 = 0;
         let mut element: i64 = 1;
         let mut inner = Vec::new();
@@ -3375,10 +3430,10 @@ fn object_origins(
                 return None;
             }
             if let Some(offset) = entry_stack_offset(function, id, sp) {
-                if negated || base.is_some() {
+                let place = if negated { &mut minus } else { &mut base };
+                if place.replace(offset).is_some() {
                     return None;
                 }
-                base = Some(offset);
                 continue;
             }
             if let Some(constant) = constant(id) {
@@ -3409,6 +3464,32 @@ fn object_origins(
                 }
                 _ => inner.push((id, negated)),
             }
+        }
+        // `p + (q - p)`, two arrays walked by one pointer and the distance
+        // between them: the pointer that starts where `q - p` counts from
+        // goes with it, and the address is made from `q`.
+        if let Some(minus) = minus {
+            if inside {
+                return None;
+            }
+            let from_there = |id: ValueId| {
+                origins_in(function, calls, id, sp, memory, stored, true).is_some_and(|origins| {
+                    !origins.is_empty() && origins.iter().all(|&(origin, _)| origin == minus)
+                })
+            };
+            let walked: Vec<usize> = (0..inner.len())
+                .filter(|&at| {
+                    let (id, negated) = inner[at];
+                    !negated && !points_nowhere(function, calls, id, sp, memory) && from_there(id)
+                })
+                .collect();
+            let &[walked] = walked.as_slice() else {
+                return None;
+            };
+            if base.is_some() {
+                return None;
+            }
+            inner.remove(walked);
         }
         if let Some(base) = base {
             for (id, _) in inner {
@@ -3588,7 +3669,7 @@ fn exception_state(
     .then_some(PrivateStore {
         store: id as ValueId,
         offset,
-        register: None,
+        kind: PrivateKind::ExceptionState,
     })
 }
 

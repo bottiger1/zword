@@ -93,6 +93,7 @@ pub mod origin;
 pub mod pac;
 mod packed_shifts;
 pub(crate) mod pad_entry;
+mod parked_values;
 #[cfg(test)]
 mod partial_causes_tests;
 pub(crate) mod pe_catch;

@@ -236,7 +236,7 @@ fn a_library_function_takes_what_its_declaration_says() {
         (
             "numbers_o0.so",
             "scaled",
-            &["ldexpf(/*float*/ local_c, (uint64_t)local_10)"],
+            &["ldexpf(/*float*/ _mm_cvtss_f32((__m128)xmm0), (uint64_t)rdi)"],
         ),
         (
             "numbers.dll",
@@ -298,7 +298,7 @@ fn a_number_does_not_vouch_for_the_integers_before_it() {
     let list = ["doubled(v1, /*float*/ ", " /* rsi, rdx=v1? */)"];
     Fixture::of("passed_arguments", "numbers_o0.so").check("doubled_size", &list, &list);
     // The MSVC callee's own code settles both positions.
-    let settled = "(/*xmm0*/ v1, home_10)";
+    let settled = "(/*xmm0*/ v1, rdx)";
     Fixture::of("passed_arguments", "numbers_od.dll").check("doubled_size", &[settled], &[settled]);
 }
 
@@ -311,7 +311,7 @@ fn a_number_does_not_vouch_for_the_integers_before_it() {
 fn a_number_read_before_a_call_through_a_pointer_may_be_its_argument() {
     let list = "(? /* xmm0=v1, xmm1=v2? */)";
     Fixture::of("passed_arguments", "numbers_gcc.so").check("asked", &[list], &[list]);
-    let list = "(*v3)(rdi, /*float*/ local_c /* rsi, rdx=v3, xmm1=v1? */)";
+    let list = "(*v3)(rdi, /*float*/ v2 /* rsi, rdx=v3, xmm1=v1? */)";
     Fixture::of("passed_arguments", "numbers_o0.so").check("asked", &[list], &[list]);
 }
 

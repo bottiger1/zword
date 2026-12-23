@@ -147,6 +147,11 @@ pub struct GraphSideInfo {
     /// provenance warning). Not stored.
     #[serde(skip)]
     pub(crate) handler_by_data: Option<(u64, super::hir::RuntimeHandler)>,
+    /// Code only an exception reaches may run in the function's frame: a
+    /// landing pad, a handler of a Windows exception table, or a table that
+    /// was not read. Not stored.
+    #[serde(skip)]
+    pub(crate) handled_frame: bool,
     /// Where the function's FH3 `FuncInfo` keeps the runtime's exception
     /// state, from the entry stack pointer. Not stored.
     #[serde(skip)]
@@ -262,6 +267,26 @@ const ACCOUNTED_GRAPH_WARNINGS: [&str; 14] = [
     // routine: the text names it there.
     pe_catch::ROUTINE_EXIT_WARNING_PREFIX,
 ];
+
+/// Whether code only an exception reaches may run in the function's frame, as
+/// far as the exception tables read say.
+fn handled_frame(graph: &FunctionGraph) -> bool {
+    graph.exception_cleanup.as_ref().is_some_and(|cleanup| {
+        let evidence = &cleanup.evidence;
+        evidence
+            .call_sites
+            .iter()
+            .any(|site| site.landing_pad.is_some())
+            || evidence.go_recovery.is_some()
+            || evidence
+                .pe_scope_table
+                .as_ref()
+                .is_some_and(|scope| !scope.termination_callbacks.is_empty() || scope.fh4.is_some())
+    }) || graph
+        .warnings
+        .iter()
+        .any(|warning| warning.starts_with("Windows ") || unread_exception_directory(warning))
+}
 
 fn has_unaccounted_gaps(graph: &FunctionGraph) -> bool {
     warnings_leave_gaps(graph.status, &graph.warnings)
@@ -391,6 +416,7 @@ impl GraphSideInfo {
             continuation: false,
             pad_entry: None,
             handler_by_data: handler_by_data(&graph.warnings),
+            handled_frame: handled_frame(graph),
             exception_state: exception_state(graph),
         }
     }
@@ -4794,6 +4820,17 @@ pub(crate) fn native(
                 let system_v = calls::function_convention(&ir, side.as_ref())
                     == Some(crate::ir::CallConvention::SysvAmd64);
                 if simplify.is_some() && super::frame_lanes::run(&mut function, system_v) {
+                    let records = simplify::records_of(&function);
+                    super::dce::run(&mut function, &records);
+                    super::literals::read_only_loads(&mut function, callees);
+                }
+                // Values a compiler kept in the frame for want of a register.
+                if simplify.is_some()
+                    && !in_frame
+                    && !function.entry_registers_declared
+                    && side.as_ref().is_some_and(|side| !side.handled_frame)
+                    && super::parked_values::run(&mut function, entry_convention, &ir, callees)
+                {
                     let records = simplify::records_of(&function);
                     super::dce::run(&mut function, &records);
                     super::literals::read_only_loads(&mut function, callees);

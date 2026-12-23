@@ -1286,6 +1286,16 @@ pub struct Function {
     /// does not.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub split_reads: Vec<ValueId>,
+    /// Stores of a value into a frame slot whose every load was replaced by
+    /// the value, where a callee handed another address of the frame might
+    /// still read the slot (`parked_values`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parked_stores: Vec<ValueId>,
+    /// The frame bytes whose stores were left out with every load of them
+    /// (`parked_values`): offset from the entry stack pointer and size. The
+    /// trace comparisons (`eval`) leave them out too. Not stored.
+    #[serde(skip)]
+    pub forwarded_slots: Vec<(i64, i64)>,
     /// What loads of 4, 8 or 16 bytes at a constant address in a section
     /// that is neither writable nor executable read, by load: the bytes
     /// cannot change at run time (`literals::read_only_loads`). Filled

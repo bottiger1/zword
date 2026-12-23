@@ -325,17 +325,56 @@ fn a_parameter_spilled_to_its_home_slot_reads_as_the_parameter() {
 
 #[test]
 fn a_home_slot_holding_another_value_is_a_local() {
-    // mov [rsp+0x10], rcx; mov rax, [rsp+0x10]; ret: RCX in RDX's slot.
+    // mov qword [rsp+0x10], 5; mov rax, [rsp+0x10]; ret: a variable of the
+    // source in RDX's slot.
     let graph = block(&[
-        &[0x48, 0x89, 0x4c, 0x24, 0x10],
+        &[0x48, 0xc7, 0x44, 0x24, 0x10, 5, 0, 0, 0],
         &[0x48, 0x8b, 0x44, 0x24, 0x10],
         RET,
     ]);
     let after = run_with(&graph, profile::current()).decompilation.text();
     assert!(!after.contains("rsp + 0x10"), "{after}");
     has(&after, "uint64_t home_10;");
-    has(&after, "home_10 = rcx;");
+    has(&after, "home_10 = 5;");
     has(&after, "return home_10;");
+    // mov [rsp+0x10], rcx; mov rax, [rsp+0x10]; ret: RCX parked there.
+    let graph = block(&[
+        &[0x48, 0x89, 0x4c, 0x24, 0x10],
+        &[0x48, 0x8b, 0x44, 0x24, 0x10],
+        RET,
+    ]);
+    let after = run_with(&graph, profile::current()).decompilation.text();
+    assert!(!after.contains("home_10"), "{after}");
+    has(&after, "return /*?*/ rcx;");
+}
+
+#[test]
+fn a_home_slot_is_read_again_after_a_call_that_may_return_twice() {
+    // sub rsp, 0x28; mov [rsp+0x30], edx; <rdx = ...>; call; mov eax,
+    // [rsp+0x30]; add rsp, 0x28; ret
+    let after = |rdx: &'static [u8]| {
+        let graph = block(&[
+            &[0x48, 0x83, 0xec, 0x28],
+            &[0x89, 0x54, 0x24, 0x30],
+            rdx,
+            CALL,
+            &[0x8b, 0x44, 0x24, 0x30],
+            &[0x48, 0x83, 0xc4, 0x28],
+            RET,
+        ]);
+        run_with(&graph, profile::current()).decompilation.text()
+    };
+    // xor edx, edx
+    let once = after(&[0x33, 0xd2]);
+    assert!(
+        !once.contains("home_8") && !once.contains("rsp + 8"),
+        "{once}"
+    );
+    // mov rdx, rsp: what MSVC hands `setjmp`, which an image need not name.
+    // The code between its two returns may have changed the slot.
+    let twice = after(&[0x48, 0x8b, 0xd4]);
+    has(&twice, "*(uint32_t*)(rsp + 8) = rdx;");
+    has(&twice, "return /*?*/ *(uint32_t*)(rsp + 8);");
 }
 
 #[test]
@@ -1030,10 +1069,10 @@ fn a_masked_frame_address_leaves_the_whole_frame_memory() {
 
 #[test]
 fn an_unmodelled_instruction_without_memory_effects_keeps_the_frame_named() {
-    // mov [rsp-8], rcx; (an instruction whose effects are bounded to no
+    // mov qword [rsp-8], 5; (an instruction whose effects are bounded to no
     // tracked state); mov rax, [rsp-8]; ret
     let graph = block(&[
-        &[0x48, 0x89, 0x4c, 0x24, 0xf8],
+        &[0x48, 0xc7, 0x44, 0x24, 0xf8, 5, 0, 0, 0],
         &[0xf3, 0x0f, 0x1e, 0xfb],
         &[0x48, 0x8b, 0x44, 0x24, 0xf8],
         RET,

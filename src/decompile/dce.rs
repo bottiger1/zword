@@ -92,6 +92,10 @@ pub fn run(function: &mut Function, records: &Records) -> Outcome {
         for id in &mut function.split_reads {
             *id = remap[*id as usize];
         }
+        function.parked_stores.retain(|&id| live[id as usize]);
+        for id in &mut function.parked_stores {
+            *id = remap[*id as usize];
+        }
     }
 
     // Keep only the origin sets a surviving value names, and the set of

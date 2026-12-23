@@ -1,0 +1,183 @@
+//! Values a compiler keeps in the frame for want of a register print as the
+//! values, and slots that something else may write keep their loads, on
+//! `tests/fixtures/parked_values`. What the texts compute is checked on
+//! `tests/fixtures/difftest/parked.c` (`tests/differential.rs`).
+
+#[path = "common/named_exports.rs"]
+mod exports;
+#[path = "common/native_fixtures.rs"]
+mod fixtures;
+
+const IMAGES: [&str; 4] = ["gcc_o2.so", "gcc_o0.so", "msvc_o2.dll", "msvc_od.dll"];
+
+fn text(store: &std::path::Path, image: &str, function: &str, more: &[&str]) -> String {
+    let image = format!("parked_values/{image}");
+    exports::body(&exports::decompile(store, &image, function, more))
+}
+
+/// The statements of the function's own routine.
+fn statements(text: &str) -> Vec<&str> {
+    text.lines()
+        .skip_while(|line| !(line.contains('(') && line.ends_with('{') && !line.starts_with("//")))
+        .skip(1)
+        .take_while(|line| *line != "}")
+        .collect()
+}
+
+fn names_stack(line: &str) -> bool {
+    ["local_", "home_", "slot_", "rsp"]
+        .iter()
+        .any(|name| line.contains(name))
+}
+
+/// Eighteen floats read before nine are written: the compilers keep some in
+/// the frame, the source has no variable there.
+#[test]
+fn a_parked_number_is_the_number() {
+    let store = fixtures::Scratch::new("parked_numbers");
+    for (image, more) in [
+        ("gcc_o2.so", &[][..]),
+        ("msvc_o2.dll", &[][..]),
+        ("msvc_o2.dll", &["--readable"][..]),
+        ("msvc_od.dll", &["--readable"][..]),
+    ] {
+        let text = text(&store.0, image, "product", more);
+        let body = statements(&text);
+        assert!(
+            !body.iter().any(|line| names_stack(line)),
+            "{image}:\n{text}"
+        );
+        // Each input is read once.
+        let reads = body
+            .iter()
+            .map(|line| line.matches("rdx[").count() + line.matches("rsi[").count())
+            .sum::<usize>();
+        assert!(reads <= 9, "{image}: {reads}\n{text}");
+    }
+}
+
+/// What a callee, an indexed store, another path or a store of a part wrote
+/// into the slot is what the function returns, so its text reads the slot
+/// after that.
+#[test]
+fn a_slot_something_else_may_write_is_read_again() {
+    let store = fixtures::Scratch::new("parked_misses");
+    for image in IMAGES {
+        for (function, last_write) in [
+            ("changed_by_callee", "(*"),
+            ("changed_below", "(*"),
+            ("changed_by_index", " & 3) * 4"),
+            ("changed_on_a_path", " > 3) "),
+            ("changed_in_part", " + 1) = "),
+        ] {
+            let text = text(&store.0, image, function, &["--readable"]);
+            let body = statements(&text);
+            let at = body
+                .iter()
+                .rposition(|line| line.contains(last_write) && !line.contains("return"))
+                .unwrap_or_else(|| panic!("{image} {function}: no {last_write}\n{text}"));
+            assert!(
+                body[at + 1..].iter().any(|line| line.contains("return")
+                    && (names_stack(line) || line.contains("frame."))),
+                "{image} {function}: the slot is not read again\n{text}"
+            );
+        }
+    }
+}
+
+/// `setjmp` returns again after the variable was changed, and a handler runs
+/// after the guarded code changed it: both stores stay, and what is returned
+/// is the variable.
+#[test]
+fn a_slot_read_after_a_jump_back_keeps_its_stores() {
+    let store = fixtures::Scratch::new("parked_jumps");
+    for (image, function) in [
+        ("gcc_o2.so", "changed_before_longjmp"),
+        ("gcc_o0.so", "changed_before_longjmp"),
+        ("msvc_o2.dll", "changed_before_longjmp"),
+        ("msvc_od.dll", "changed_before_longjmp"),
+        ("msvc_o2.dll", "read_by_handler"),
+        ("msvc_od.dll", "read_by_handler"),
+    ] {
+        let text = text(&store.0, image, function, &["--readable"]);
+        let body = statements(&text);
+        let slot = body
+            .iter()
+            .filter_map(|line| line.trim().split_once(" = "))
+            .find(|(slot, value)| names_stack(slot) && value.ends_with(" * 3;"))
+            .unwrap_or_else(|| panic!("{image} {function}: no first store\n{text}"))
+            .0;
+        assert!(
+            body.iter()
+                .filter(|line| line.contains(&format!("{slot} = ")))
+                .count()
+                >= 2,
+            "{image} {function}: a store is missing\n{text}"
+        );
+        assert!(
+            body.iter()
+                .any(|line| line.contains("return") && line.contains(slot)),
+            "{image} {function}: {slot} is not returned\n{text}"
+        );
+    }
+}
+
+/// The saves of preserved registers beside an array the function indexes: the
+/// source has no such stores.
+#[test]
+fn saves_beside_an_indexed_array_are_not_shown() {
+    let store = fixtures::Scratch::new("parked_saves");
+    let both = ["rbx", "rbp", "r12", "r13", "r14", "r15"];
+    let microsoft = [&both[..], &["rsi", "rdi"]].concat();
+    for (image, saved) in [("gcc_o2.so", &both[..]), ("msvc_o2.dll", &microsoft[..])] {
+        let text = text(&store.0, image, "saved_beside_array", &["--readable"]);
+        for line in statements(&text) {
+            let register = line
+                .trim()
+                .strip_suffix(';')
+                .and_then(|line| line.split_once(" = "))
+                .map(|(_, value)| value);
+            assert!(
+                !register.is_some_and(|register| saved.contains(&register)),
+                "{image}: {line}\n{text}"
+            );
+        }
+        assert!(text.contains("saves of "), "{image}\n{text}");
+    }
+}
+
+/// `int head[4]` above a computed allocation is an object of the frame, and
+/// the allocation is still taken off the stack pointer.
+#[test]
+fn an_object_above_a_computed_allocation_has_a_name() {
+    let store = fixtures::Scratch::new("parked_alloca");
+    for image in ["gcc_o2.so", "msvc_o2.dll", "msvc_od.dll"] {
+        let text = text(&store.0, image, "allocated", &["--readable"]);
+        let body = statements(&text);
+        assert!(
+            body.iter().any(|line| line.contains("(&frame.obj_")),
+            "{image}: head is not named\n{text}"
+        );
+        assert!(
+            body.iter()
+                .any(|line| line.contains("rsp - ") && line.contains(" - ")),
+            "{image}: no allocation\n{text}"
+        );
+    }
+}
+
+/// The seventh argument is on the stack, and a `pop` after the call only gives
+/// the stack back: the call shows it.
+#[test]
+fn an_argument_popped_after_the_call_is_the_calls() {
+    let store = fixtures::Scratch::new("parked_argument");
+    for image in IMAGES {
+        let text = text(&store.0, image, "pops_argument", &[]);
+        let call = statements(&text)
+            .into_iter()
+            .find(|line| line.contains("seven("))
+            .unwrap_or_else(|| panic!("{image}\n{text}"));
+        assert!(!call.contains('?'), "{image}: {call}\n{text}");
+        assert_eq!(call.matches(", ").count(), 6, "{image}: {call}\n{text}");
+    }
+}

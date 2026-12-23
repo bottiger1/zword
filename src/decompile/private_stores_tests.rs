@@ -13,7 +13,8 @@ fn save(register: &str, offset: i64) -> Option<FrameStore> {
 
 /// The view of `text` and its private slots, where a line that ends with
 /// `// save REG` is the save of that register and one with `// state` the
-/// exception state, both 8 bytes below the entry stack pointer. The unwind
+/// exception state and `// parked` a value kept for want of a register, all 8
+/// bytes below the entry stack pointer. The unwind
 /// data names every save but those of R12.
 fn view(text: &str) -> (String, Vec<i64>) {
     let stored: Vec<SourceLine> = text
@@ -21,9 +22,12 @@ fn view(text: &str) -> (String, Vec<i64>) {
         .map(|line| {
             let (text, frame_store) = match line.split_once(" // save ") {
                 Some((text, register)) => (text, save(register, -8)),
-                None => match line.strip_suffix(" // state") {
-                    Some(text) => (text, Some(FrameStore::ExceptionState { offset: -8 })),
-                    None => (line, None),
+                None => match line.split_once(" // ") {
+                    Some((text, "state")) => {
+                        (text, Some(FrameStore::ExceptionState { offset: -8 }))
+                    }
+                    Some((text, "parked")) => (text, Some(FrameStore::Parked { offset: -8 })),
+                    _ => (line, None),
                 },
             };
             SourceLine {
@@ -149,4 +153,36 @@ fn a_store_the_unwind_data_does_not_name_stays() {
         )),
         "{text}"
     );
+}
+
+/// A slot two values were parked in is one variable, which goes with both
+/// stores; one the text still reads keeps them.
+#[test]
+fn stores_of_parked_values_go_with_their_variable() {
+    let (text, slots) = view(
+        "void f(uint64_t rdi) {\n    \
+             float local_8, local_10;\n    \
+             local_8 = v1; // parked\n    \
+             g(v1);\n    \
+             local_8 = v2; // parked\n    \
+             local_10 = v2; // parked\n    \
+             h(local_10);\n    \
+             frame.slot_20 = v2; // parked\n    \
+             frame.slot_24 = i(v2); // parked\n\
+         }",
+    );
+    assert_eq!(
+        text,
+        "// assumes: stores of values the function keeps in stack slots, which the text names \
+         where it loads them back, not shown, assuming each call reaches only the objects it is \
+         handed\n\
+         void f(uint64_t rdi) {\n    \
+             float local_10;\n    \
+             g(v1);\n    \
+             local_10 = v2;\n    \
+             h(local_10);\n    \
+             frame.slot_24 = i(v2);\n\
+         }"
+    );
+    assert_eq!(slots, [-8, -8]);
 }

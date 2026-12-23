@@ -4088,6 +4088,8 @@ impl<'a> Builder<'a> {
                 entry_held: None,
                 forwarded_returns: Vec::new(),
                 ambiguous_returns: Vec::new(),
+                parked_stores: Vec::new(),
+                forwarded_slots: Vec::new(),
                 prologue_copy_returned: false,
                 return_claim: None,
             },
