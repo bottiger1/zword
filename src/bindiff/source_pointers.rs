@@ -3,22 +3,29 @@
 //! A compiler may put the constant part of an index into the address a loop
 //! starts from: `for (i = 1; i <= n; i++) use(tab[i - 1])` may hold `tab - 8`
 //! in a register, which lies in the object before `tab`. So the address of an
-//! instruction does not say which object the code reads. A pointer of the
-//! source does: it points into its object, or right behind it, and the
-//! language gives no other meaning to one that does not.
+//! instruction does not say which object the code reads. A pointer the program
+//! hands on does: it points into its object, or right behind it.
 //!
-//! What a compiler makes up for itself it keeps for itself. It is in
-//! registers and in stack slots, and in the operands of the code. So an
-//! address is the source's where the very value
+//! What a compiler makes up for itself it reads itself, or changes: it keeps
+//! it in registers, in stack slots and in the operands of the code. So an
+//! address is taken for the source's only where no instruction, on any path
+//! from the one that takes it, reads or changes the value, and
 //!
-//! - is stored, all eight bytes, to memory that is no stack slot, on some
-//!   path from the instruction that takes it, or
-//! - is read by nothing but the functions it is passed to, or returned to: it
-//!   is in an argument's register at every call it reaches, no instruction
-//!   reads it, and none may after the call.
+//! - it is stored, all eight bytes, to memory that is no stack slot, or
+//! - it is in an argument's register at a call, or returned.
 //!
-//! Anything not followed (a jump to code outside the extent, an indirect
-//! jump, bytes that are no instruction, a limit) proves nothing.
+//! That a path in the graph leads to a store says less: the first value of a
+//! loop's own pointer may reach one on a path the program never takes.
+//!
+//! Neither rule sees what the source itself computes. A program may keep the
+//! address of a table less the first index it holds, which may lie in another
+//! object. So the caller asks this only of addresses no such number is likely
+//! to be: a virtual table's address point and the start of a text (see
+//! `features::place_rows`), and a row that rests on it says what it assumes.
+//!
+//! Anything not followed (a jump to code outside the extent that is no
+//! function, an indirect jump, bytes that are no instruction, a limit) proves
+//! nothing.
 
 use std::{
     cell::{Cell, RefCell},
@@ -109,7 +116,10 @@ fn is_conditional_move(instruction: &Instruction) -> bool {
 }
 
 /// The code of one function.
-pub(super) struct Code {
+pub(super) struct Code<'a> {
+    /// Whether a function the image names starts at an address, one that is
+    /// called as any other: no part of another.
+    is_function: &'a dyn Fn(u64) -> bool,
     instructions: Vec<Instruction>,
     /// Read as they are asked for: most are not.
     uses: Vec<Cell<Option<Use>>>,
@@ -119,9 +129,14 @@ pub(super) struct Code {
     convention: &'static Convention,
 }
 
-impl Code {
+impl<'a> Code<'a> {
     /// `None` for code not read to its end.
-    pub fn new(start: u64, bytes: &[u8], windows: bool) -> Option<Self> {
+    pub fn new(
+        start: u64,
+        bytes: &[u8],
+        windows: bool,
+        is_function: &'a dyn Fn(u64) -> bool,
+    ) -> Option<Self> {
         let mut decoder = Decoder::with_ip(64, bytes, start, DecoderOptions::NONE);
         let mut instructions = Vec::new();
         while decoder.can_decode() {
@@ -156,6 +171,7 @@ impl Code {
             }
         }
         Some(Self {
+            is_function,
             uses: vec![Cell::new(None); instructions.len()],
             factory: RefCell::new(InstructionInfoFactory::new()),
             instructions,
@@ -241,16 +257,37 @@ impl Code {
         }
     }
 
+    /// The function a jump leaves the code for, and where it goes on when it
+    /// does not jump. What it finds in the registers is what a call passes.
+    fn leaves(&self, at: usize) -> Option<Option<usize>> {
+        let instruction = &self.instructions[at];
+        let conditional = match instruction.flow_control() {
+            FlowControl::ConditionalBranch => true,
+            FlowControl::UnconditionalBranch => false,
+            _ => return None,
+        };
+        let target = instruction.near_branch_target();
+        let following = (at + 1 < self.instructions.len()).then_some(at + 1);
+        (self.at(target).is_none()
+            && (self.is_function)(target)
+            && (!conditional || following.is_some()))
+        .then_some(following.filter(|_| conditional))
+    }
+
     /// Whether an instruction some path behind `from` leads to may read one of
-    /// `registers` before it is written. What a function returns, the source
-    /// gives away: no more is asked of it.
+    /// `registers` before it is written. What a function returns or passes on,
+    /// the source gives away: no more is asked of it.
     fn may_read_after(&self, from: usize, registers: u16) -> bool {
         let mut open = vec![(from, registers)];
         let mut seen: HashMap<usize, u16> = HashMap::new();
         let mut steps = 0;
         while let Some((at, held)) = open.pop() {
-            let Some(next) = self.next(at) else {
-                return true;
+            let next = match self.leaves(at) {
+                Some(following) => [following, None],
+                None => match self.next(at) {
+                    Some(next) => next,
+                    None => return true,
+                },
             };
             for next in next.into_iter().flatten() {
                 let known = seen.entry(next).or_default();
@@ -333,8 +370,8 @@ impl Code {
         let mut open: Vec<(usize, Held)> =
             next.into_iter().flatten().map(|at| (at, held)).collect();
         let mut seen: Vec<(usize, Held)> = Vec::new();
-        // Whether no instruction reads it so far, and some function gets it.
-        let (mut unread, mut given) = (true, false);
+        // Whether something other than the code itself gets it.
+        let mut given = false;
         while let Some((at, mut held)) = open.pop() {
             if seen.contains(&(at, held)) {
                 continue;
@@ -343,35 +380,37 @@ impl Code {
                 return false;
             }
             seen.push((at, held));
-            let instruction = &self.instructions[at];
-            match instruction.flow_control() {
+            let is_passed = held.general & self.convention.arguments != 0
+                && held.general & self.convention.kept == 0
+                && held.low | held.high == 0;
+            if let Some(following) = self.leaves(at) {
+                given |= is_passed;
+                open.extend(following.map(|at| (at, held)));
+                continue;
+            }
+            match self.instructions[at].flow_control() {
                 FlowControl::Call | FlowControl::IndirectCall => {
-                    // An indirect call reads its operand.
+                    // An indirect call reads its operand. A compiler that
+                    // knows the function may read a register behind the call
+                    // that calls need not keep, a vector register too, which
+                    // is followed as if the call kept it.
+                    let lost = held.general & !self.convention.kept;
                     if self.uses(at).reads & !RSP & held.general != 0
-                        || held.general & self.convention.kept != 0
-                        || held.low | held.high != 0
-                        || held.general & self.convention.arguments == 0
-                        || self.may_read_after(at, held.general)
+                        || lost != 0 && self.may_read_after(at, lost)
                     {
-                        unread = false;
-                    } else {
-                        given = true;
+                        return false;
                     }
-                    // What follows may still store it, where the call keeps
-                    // the register.
+                    given |= is_passed;
                     held.general &= self.convention.kept;
-                    (held.low, held.high) = (0, 0);
                 }
                 FlowControl::Return => {
                     given |= held.general & RAX != 0;
                     continue;
                 }
                 _ => match self.step(at, held) {
-                    Step::Stored => return true,
-                    Step::Holds(next, read) => {
-                        held = next;
-                        unread &= !read;
-                    }
+                    Step::Read => return false,
+                    Step::Stored => given = true,
+                    Step::Holds(next) => held = next,
                 },
             }
             if held == Held::default() {
@@ -379,10 +418,30 @@ impl Code {
             }
             match self.next(at) {
                 Some(next) => open.extend(next.into_iter().flatten().map(|at| (at, held))),
-                None => unread = false,
+                None => return false,
             }
         }
-        unread && given
+        given
+    }
+
+    /// Whether an instruction reads one of the vector registers of `lanes`.
+    fn reads_vector(&self, at: usize, lanes: u16) -> bool {
+        self.factory
+            .borrow_mut()
+            .info(&self.instructions[at])
+            .used_registers()
+            .iter()
+            .any(|used| {
+                used.register().is_vector_register()
+                    && used.access() != OpAccess::Write
+                    // Of a register of more bytes, its first 16.
+                    && match (used.register().full_register() as u32)
+                        .checked_sub(Register::ZMM0 as u32)
+                    {
+                        Some(number) if number < 16 => lanes & 1 << number != 0,
+                        _ => false,
+                    }
+            })
     }
 
     /// What holds the value behind an instruction that is no call.
@@ -394,46 +453,73 @@ impl Code {
             ..held
         };
         let mnemonic = instruction.mnemonic();
-        let registers = instruction.op0_kind() == OpKind::Register
-            && instruction.op1_kind() == OpKind::Register;
-        let (to, by) = (instruction.op0_register(), instruction.op1_register());
+        let has_memory = (0..instruction.op_count())
+            .any(|operand| instruction.op_kind(operand) == OpKind::Memory);
+        if has_memory
+            && (bit(instruction.memory_base()) | bit(instruction.memory_index())) & held.general
+                != 0
+        {
+            return Step::Read;
+        }
+        let to_register = instruction.op0_kind() == OpKind::Register;
+        let to = instruction.op0_register();
         let from = if instruction.op_count() >= 2 && instruction.op1_kind() == OpKind::Register {
-            by
+            instruction.op1_register()
         } else {
             Register::None
         };
         let whole = from.size() == 8 && bit(from) & held.general != 0;
         if mnemonic == Mnemonic::Mov && whole {
-            if registers && to.size() == 8 {
+            if to_register && to.size() == 8 {
                 after.general |= bit(to);
-                return Step::Holds(after, false);
+                return Step::Holds(after);
             }
-            if self.stores_away(instruction) {
-                return Step::Stored;
-            }
+            return if self.stores_away(instruction) {
+                Step::Stored
+            } else {
+                Step::Read
+            };
         }
         // One of two values: the paths that choose this one hold it.
-        if is_conditional_move(instruction) && registers && to.size() == 8 {
+        if is_conditional_move(instruction)
+            && to_register
+            && to.size() == 8
+            && from != Register::None
+        {
             after.general |= held.general & bit(to);
             if whole {
                 after.general |= bit(to);
             }
-            return Step::Holds(after, false);
+            return Step::Holds(after);
         }
-        if let Some(to) = vector(to).filter(|_| instruction.op0_kind() == OpKind::Register) {
-            let (source, more) = (vector(from), instruction.op_count() > 2);
+        let vectors = held.low | held.high;
+        if let Some(to) = vector(to).filter(|_| to_register) {
+            let source = vector(from);
             let has = |lanes: u16| source.is_some_and(|source| lanes & source != 0);
             let set = |lanes: u16, holds: bool| if holds { lanes | to } else { lanes & !to };
-            match mnemonic {
+            // A copy of what is followed: no more is read of it.
+            let copies = match mnemonic {
                 Mnemonic::Movq => {
                     after.low = set(after.low, whole || has(held.low));
                     after.high &= !to;
+                    true
                 }
-                Mnemonic::Pinsrq if more && instruction.immediate8() & 1 == 1 => {
-                    after.high = set(after.high, whole);
+                Mnemonic::Pinsrq if instruction.op2_kind() == OpKind::Immediate8 => {
+                    if instruction.immediate8() & 1 == 1 {
+                        after.high = set(after.high, whole);
+                    } else {
+                        after.low = set(after.low, whole);
+                    }
+                    true
                 }
-                Mnemonic::Punpcklqdq => after.high = set(after.high, has(held.low)),
-                Mnemonic::Movhps | Mnemonic::Movhpd => after.high &= !to,
+                Mnemonic::Punpcklqdq => {
+                    after.high = set(after.high, has(held.low));
+                    true
+                }
+                Mnemonic::Movhps | Mnemonic::Movhpd => {
+                    after.high &= !to;
+                    true
+                }
                 Mnemonic::Movaps
                 | Mnemonic::Movups
                 | Mnemonic::Movdqa
@@ -442,42 +528,52 @@ impl Code {
                 | Mnemonic::Movupd => {
                     after.low = set(after.low, has(held.low));
                     after.high = set(after.high, has(held.high));
+                    true
                 }
                 _ => {
                     after.low &= !to;
                     after.high &= !to;
+                    false
                 }
+            };
+            if copies {
+                return Step::Holds(after);
             }
         }
         if instruction.op0_kind() == OpKind::Memory
             && let Some(from) = vector(from)
         {
             let stored = match mnemonic {
-                Mnemonic::Movq => held.low & from != 0,
-                Mnemonic::Movhps | Mnemonic::Movhpd => held.high & from != 0,
+                Mnemonic::Movq => Some(held.low & from != 0),
+                Mnemonic::Movhps | Mnemonic::Movhpd => Some(held.high & from != 0),
                 Mnemonic::Movaps
                 | Mnemonic::Movups
                 | Mnemonic::Movdqa
                 | Mnemonic::Movdqu
                 | Mnemonic::Movapd
-                | Mnemonic::Movupd => (held.low | held.high) & from != 0,
-                _ => false,
+                | Mnemonic::Movupd => Some(vectors & from != 0),
+                _ => None,
             };
-            if stored && self.stores_away(instruction) {
-                return Step::Stored;
+            match stored {
+                Some(false) => return Step::Holds(after),
+                Some(true) if self.stores_away(instruction) => return Step::Stored,
+                _ => {}
             }
         }
-        // What the vector registers hold is given to no function here.
-        let read = used.reads & held.general != 0 || after.low | after.high != 0;
-        Step::Holds(after, read)
+        if used.reads & held.general != 0 || vectors != 0 && self.reads_vector(at, vectors) {
+            return Step::Read;
+        }
+        Step::Holds(after)
     }
 }
 
 enum Step {
-    /// The value is in memory other than a stack slot.
+    /// The value is in memory other than a stack slot too.
     Stored,
-    /// What holds it now, and whether something read it otherwise.
-    Holds(Held, bool),
+    /// What holds it now.
+    Holds(Held),
+    /// Something reads it, or makes another value of it.
+    Read,
 }
 
 #[cfg(test)]
@@ -495,10 +591,10 @@ mod tests {
         ("stored_in_an_object", false, true, "488d05f97f0000488907c3"),
         // lea rax,[rip+T]; movq xmm1,rax; movq xmm0,rcx; punpcklqdq xmm0,xmm1; movups [rdi],xmm0; ret
         ("stored_in_a_vector", false, true, "488d05f97f000066480f6ec866480f6ec1660f6cc10f1107c3"),
-        // lea rax,[rip+T]; movq xmm1,rax; punpcklqdq xmm0,xmm1; movq [rdi],xmm0; ret
-        ("the_other_half_is_stored", false, false, "488d05f97f000066480f6ec8660f6cc1660fd607c3"),
-        // lea rax,[rip+T]; movq xmm1,rax; movq xmm1,rcx; movups [rdi],xmm1; ret
-        ("the_vector_is_overwritten", false, false, "488d05f97f000066480f6ec866480f6ec90f110fc3"),
+        // lea rax,[rip+T]; movq xmm1,rax; punpcklqdq xmm0,xmm1; movq [rdi],xmm0; xor eax,eax; ret
+        ("the_other_half_is_stored", false, false, "488d05f97f000066480f6ec8660f6cc1660fd60731c0c3"),
+        // lea rax,[rip+T]; movq xmm1,rax; movq xmm1,rcx; movups [rdi],xmm1; xor eax,eax; ret
+        ("the_vector_is_overwritten", false, false, "488d05f97f000066480f6ec866480f6ec90f110f31c0c3"),
         // lea rax,[rip+T]; mov [rdi],eax; ret
         ("half_of_it_is_stored", false, false, "488d05f97f00008907c3"),
         // lea rax,[rip+T]; add rax,8; mov [rdi],rax; ret
@@ -525,6 +621,23 @@ mod tests {
         ("read_behind_the_call", false, false, "488d15f97f0000e8f43f00008b0482c3"),
         // lea rdx,[rip+T]; call _s+0x4000; test eax,eax; jne 1f; ret; 1: mov eax,[rdx+4]; ret
         ("read_behind_the_call_and_a_branch", false, false, "488d15f97f0000e8f43f000085c07501c38b4204c3"),
+        // lea rax,[rip+T]; mov [rdi],rax; jmp _s+0x4000 (a function); ret
+        ("stored_before_a_tail_call", false, true, "488d05f97f0000488907e9f13f0000"),
+        // lea rax,[rip+T]; mov [rdi],rax; jmp _s+0x6000 (no function known); ret
+        ("stored_before_another_part", false, false, "488d05f97f0000488907e9f15f0000"),
+        // lea rax,[rip+T]; 1: cmp dword [rdi],0; je 2f; mov [rdi],rax; 2: add rdi,8; add rax,4; dec rsi; jne 1b; ret
+        ("a_loop_stores_and_steps", false, false,
+         "488d05f97f0000833f0074034889074883c7084883c00448ffce75ebc3"),
+        // lea rax,[rip+T]; mov [rdi],rax; mov eax,[rax+4]; ret
+        ("stored_and_read", false, false, "488d05f97f00004889078b4004c3"),
+        // lea rax,[rip+T]; movq xmm1,rax; paddq xmm1,xmm2; movups [rdi],xmm1; ret
+        // lea rax,[rip+T]; movq xmm1,rax; movups [rdi],xmm1; call _s+0x4000; ret
+        ("the_vector_is_stored_before_a_call", false, true,
+         "488d05f97f000066480f6ec80f110fe8ec3f0000c3"),
+        ("the_vector_is_added_to", false, false, "488d05f97f000066480f6ec8660fd4ca0f110fc3"),
+        // lea rax,[rip+T]; movq xmm1,rax; movups [rdi],xmm1; paddq xmm1,xmm2; movups [rsi],xmm1; ret
+        ("the_vector_is_stored_and_added_to", false, false,
+         "488d05f97f000066480f6ec80f110f660fd4ca0f110ec3"),
         // lea rdx,[rip+T]; call _s+0x4000; test eax,eax; jne _s+0x6000; ret
         ("leaves_behind_the_call", false, false, "488d15f97f0000e8f43f000085c00f85ec5f0000c3"),
         // lea rdi,[rip+T]; call _s+0x4000; ret
@@ -541,7 +654,7 @@ mod tests {
             let bytes: Vec<u8> = (0..bytes.len() / 2)
                 .map(|at| u8::from_str_radix(&bytes[2 * at..][..2], 16).unwrap())
                 .collect();
-            let code = Code::new(START, &bytes, *windows).unwrap();
+            let code = Code::new(START, &bytes, *windows, &|at| at == START + 0x4000).unwrap();
             let takes = code.takes(|target| target == TABLE);
             assert_eq!(takes.len(), 1, "{name}");
             assert_eq!(code.is_of_the_source(takes[0].1), *expected, "{name}");
