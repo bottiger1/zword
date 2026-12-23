@@ -29,7 +29,6 @@ use std::sync::OnceLock;
 use crate::ir::{BinaryOp, FlagRule};
 use crate::ssa::Variable;
 
-use super::address_constants::AddressModel;
 use super::dce;
 use super::hir::{
     Class, CondCode, Flag, FloatPred, Function, IntrinsicDef, IntrinsicId, Issue, IssueKind,
