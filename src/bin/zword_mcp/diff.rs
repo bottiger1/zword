@@ -90,6 +90,15 @@ pub(crate) struct DiffRequest {
     /// stays.
     #[serde(default)]
     pub except_same_change: bool,
+    /// With except_same_change: leave out the changed pairs whose change that
+    /// other diff's other build has already (in_third_build says
+    /// already_there): every function called by name, text, constant, limit
+    /// and piece of named data that differs here is as here in that build, and
+    /// its function has no other difference in what is read. What is only
+    /// partly there, new or not known stays. Defaults to
+    /// false.
+    #[serde(default)]
+    pub except_already_there: bool,
     /// Leave out changed pairs whose only kind of change is
     /// runtime_binding: the code and data are the same but for how names of
     /// the C++ runtime (operator delete, __cxa_guard_acquire, the classes
@@ -102,6 +111,12 @@ pub(crate) struct DiffRequest {
     /// say how many of both there are.
     #[serde(default)]
     pub except_runtime_binding: bool,
+    /// For view added and removed: list the functions of the C++ runtime
+    /// and standard library and the import thunks too. Without it they are
+    /// only counted (runtime_and_thunks), so that the program's own functions
+    /// stand out. Defaults to false.
+    #[serde(default)]
+    pub show_runtime: bool,
     /// Leave out rows whose name on either side is one of these (names a
     /// reply with names true listed, recorded from an earlier diff). A name
     /// several functions of a build carry leaves none of them out; the
@@ -177,7 +192,9 @@ impl DiffRequest {
             also_changed_in: self.also_changed_in.clone(),
             except_changed_in: self.except_changed_in.clone(),
             except_same_change: self.except_same_change,
+            except_already_there: self.except_already_there,
             except_runtime_binding: self.except_runtime_binding,
+            show_runtime: self.show_runtime,
             except_names: self.except_names.clone(),
             except_names_notes: 0,
             names: self.names,
@@ -204,7 +221,9 @@ impl DiffRequest {
                 "also_changed_in": self.also_changed_in,
                 "except_changed_in": self.except_changed_in,
                 "except_same_change": self.except_same_change,
+                "except_already_there": self.except_already_there,
                 "except_runtime_binding": self.except_runtime_binding,
+                "show_runtime": self.show_runtime,
                 "except_names": self.except_names,
                 "names": self.names,
                 "demangle": self.demangle,
