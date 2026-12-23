@@ -553,8 +553,8 @@ fn pe_x64_float_result_is_rendered_or_partial_with_its_reason() {
         text,
         [
             "// assumes: XMM0's result read as its low double; its upper lane is not shown; default MXCSR (round to nearest, exceptions masked); NaN payloads unspecified",
-            "/*double*/ uint64_t sub_140001000(uint32_t rcx) {",
-            "    return /*double*/ __double_bits((double)(int32_t)rcx);",
+            "double sub_140001000(uint32_t rcx) {",
+            "    return (double)(int32_t)rcx;",
             "}",
         ]
     );

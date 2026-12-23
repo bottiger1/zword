@@ -1916,6 +1916,34 @@ impl Printer<'_> {
         }
     }
 
+    /// The lane of a floating-point value as the number it is: what a
+    /// `float` or `double` parameter, or the result of a function declared
+    /// one, is given. A register no scalar instruction wrote is printed
+    /// whole, as the integer it is ([`Self::float_operand`]).
+    fn number_operand(&mut self, line: &mut Line, id: ValueId, lane: FloatLane, min: u8) {
+        let bits = lane.bits();
+        if !self.floats || lane == FloatLane::Register {
+            self.float_operand(line, id, lane, min);
+        } else if self.bits(id) == bits {
+            self.lane_operand(line, id, bits, min);
+        } else if self.bits(id) == 128 {
+            self.low_lane(line, id, bits, min);
+        } else if self.float_bits(id) == Some(bits) {
+            self.float_operand(line, id, lane, min);
+        } else {
+            let value = self.function.value(id);
+            let name = if lane == FloatLane::Float {
+                "__float_from_bits"
+            } else {
+                "__double_from_bits"
+            };
+            self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
+            line.text.push('(');
+            self.float_operand(line, id, lane, TOP);
+            line.text.push(')');
+        }
+    }
+
     fn float_operand_in(&mut self, line: &mut Line, id: ValueId, lane: FloatLane, min: u8) {
         // A sign idiom or a packed conversion on a register: the bits of
         // `-x`, `fabsf(x)` or `(float)(int32_t)x`.
@@ -4119,7 +4147,7 @@ impl Printer<'_> {
                 };
                 let origin = function.value(arg.value).origin;
                 self.float_label(line, lane, &register, origin, call.assumption);
-                self.float_operand(line, arg.value, lane, TERNARY + 1);
+                self.number_operand(line, arg.value, lane, TERNARY + 1);
                 continue;
             }
             // An Objective-C send prints its selector argument as the
@@ -6231,17 +6259,13 @@ impl Printer<'_> {
                     }
                     let header = self.header_lane.filter(|_| self.floats);
                     match header {
-                        // A vector where the header returns a lane: that
-                        // lane of it (C converts no vector to an integer).
+                        // The number the header declares, also of a value
+                        // that fills the register: C converts an integer
+                        // to a `float` by its value, not by its bits.
                         Some((scalar @ (FloatLane::Float | FloatLane::Double), _))
-                            if lane == FloatLane::Register
-                                && matches!(
-                                    self.shown_vector(value, false),
-                                    vector::Shown::Vector(_)
-                                ) =>
+                            if lane == scalar || lane == FloatLane::Register =>
                         {
-                            self.float_label(line, scalar, "xmm0", origin, None);
-                            self.float_operand(line, value, scalar, TOP);
+                            self.number_operand(line, value, scalar, TOP);
                         }
                         // The whole register, as the header declares it.
                         Some((FloatLane::Register, Some(domain)))
@@ -6392,10 +6416,12 @@ impl Printer<'_> {
                     if self.header_uncertain {
                         line.text.push_str("/*?*/ ");
                     }
-                    self.float_label(line, lane, "xmm0", origin, None);
+                    if lane == FloatLane::Register {
+                        self.float_label(line, lane, "xmm0", origin, None);
+                    }
                     line.text.push_str(match lane {
-                        FloatLane::Float => "(uint32_t)__result_xmm0()",
-                        FloatLane::Double => "(uint64_t)__result_xmm0()",
+                        FloatLane::Float => "_mm_cvtss_f32((__m128)__result_xmm0())",
+                        FloatLane::Double => "_mm_cvtsd_f64((__m128d)__result_xmm0())",
                         FloatLane::Register => "__result_xmm0()",
                     });
                 }
@@ -8071,9 +8097,15 @@ impl Printer<'_> {
                     line.text.push_str("/*?*/ ");
                 }
                 self.header_uncertain = uncertain;
-                self.float_label(&mut line, lane, "xmm0", EMPTY_ORIGIN, None);
+                // The lane is the result: the function returns a number.
+                let number = self.floats && lane != FloatLane::Register;
+                if !number {
+                    self.float_label(&mut line, lane, "xmm0", EMPTY_ORIGIN, None);
+                }
                 self.header_lane = Some((lane, vector_returns.flatten()));
                 match lane {
+                    FloatLane::Float if number => "float",
+                    FloatLane::Double if number => "double",
                     FloatLane::Float => "uint32_t",
                     FloatLane::Double => "uint64_t",
                     FloatLane::Register => vector_returns

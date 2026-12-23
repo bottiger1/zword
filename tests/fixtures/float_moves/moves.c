@@ -55,3 +55,10 @@ X void pick(struct node *a, int i, float v) {
     p->at.y = v + p->at.z;
     p->n = p->kind;
 }
+/* a double handed to a function and returned by one */
+N double half(double x) { return x * 0.5; }
+X double twice(double *p, float k) {
+    double r = half(p[0] + p[1]);
+    p[2] = r;
+    return half(r * k);
+}

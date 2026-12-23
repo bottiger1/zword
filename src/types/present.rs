@@ -342,6 +342,9 @@ struct Context<'a> {
     /// The bytes of the `float` or `double` the signature returns in XMM0,
     /// once the header shows the prototype.
     float_result: Option<u64>,
+    /// `float` or `double` where the stored header returns one: what the
+    /// text returns is that lane of XMM0, whatever the signature says.
+    stored_float: Option<&'static str>,
     /// Whether the prototype returns a `bool` in AL under an x86-64
     /// convention.
     bool_result: bool,
@@ -759,18 +762,31 @@ fn returned_register(text: &str) -> (Option<&str>, usize) {
 
 /// Whether the stored `line` returns something else than the `size` bytes
 /// of a float in XMM0: RAX, a float of another size or nothing.
-fn returns_no_float(line: &str, size: u64) -> bool {
+fn returns_no_float(line: &str, size: u64, stored: Option<&str>) -> bool {
     let Some(keyword) = operand::code(line).as_deref().and_then(return_keyword) else {
         return false;
     };
     let value = line[keyword + "return".len()..].trim_start();
     let value = value.strip_prefix("/*?*/ ").unwrap_or(value);
-    match returned_register(value).0 {
+    match returned_register(value).0.or(stored) {
         Some("float") => size != 4,
         Some("double") => size != 8,
         Some(register) => register != "xmm0",
         None => true,
     }
+}
+
+/// The `float` or `double` the header of the stored function `lines` returns
+/// in XMM0 (`float f(...) {`).
+fn stored_float(lines: &[SourceLine]) -> Option<&'static str> {
+    let text = lines.iter().find_map(|line| {
+        let text = line.text.strip_prefix("/*?*/ ").unwrap_or(&line.text);
+        (!text.starts_with([' ', '/', '}']) && text.trim_end().ends_with(") {")).then_some(text)
+    })?;
+    ["float", "double"].into_iter().find(|scalar| {
+        text.strip_prefix(scalar)
+            .is_some_and(|rest| rest.starts_with(' ') && !rest.starts_with(" *"))
+    })
 }
 
 /// Whether the header `line` declares a function that returns nothing.
@@ -1057,6 +1073,7 @@ fn apply_under(
         ),
         unproven: std::cell::Cell::new(None),
         float_result: None,
+        stored_float: stored_float(if function.is_empty() { lines } else { function }),
         bool_result: false,
         integer_result: None,
         extension_assumed: std::cell::Cell::new(false),
@@ -1321,7 +1338,7 @@ fn apply_under(
         });
         if header.is_some_and(returns_nothing)
             || whole.iter().any(|line| {
-                returns_no_float(&line.text, size)
+                returns_no_float(&line.text, size, context.stored_float)
                     && !(forwards && context.returns_float_call(line, size))
             })
         {
@@ -4888,6 +4905,7 @@ impl Context<'_> {
         }
         let notes = at;
         let (noted, length) = returned_register(&text[at..]);
+        let noted = noted.or(self.stored_float);
         at += length;
         let end = at + code[at.min(semi)..semi].trim_end().len();
         if end <= at {
@@ -13531,7 +13549,17 @@ mod tests {
 
     /// `return` of a function returning `ret`, over parameters `s` and `n`.
     fn returned_as(ret: &str, body: &[&str]) -> (Vec<String>, Option<&'static str>) {
-        let mut texts = vec!["uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {"];
+        returned_from("uint64_t", ret, body)
+    }
+
+    /// `returned_as` of a text whose header returns `stored`.
+    fn returned_from(
+        stored: &str,
+        ret: &str,
+        body: &[&str],
+    ) -> (Vec<String>, Option<&'static str>) {
+        let header = format!("{stored} sub_1000(uint64_t rdi, uint64_t rsi) {{");
+        let mut texts = vec![header.as_str()];
         texts.extend(body);
         texts.push("}");
         let own = format!("{ret} own(struct rec *s, struct rec *n)");
@@ -13734,6 +13762,31 @@ mod tests {
             let (_, unproven) = returned_as("double", &[stored]);
             assert_eq!(unproven, Some(KEPT_OVER_CALL), "{stored}");
         }
+    }
+
+    /// A stored header that returns the number says what each `return` of the
+    /// text gives, with no note at the value: the number stays, a load is
+    /// read as the member, and XMM0 after a call is the result only of a
+    /// callee that returns one there.
+    #[test]
+    fn a_stored_header_that_returns_a_number_needs_no_note_at_the_value() {
+        let after = |call: &str| {
+            format!("    {call}; return _mm_cvtsd_f64((__m128d)__result_xmm0()); /* tail call */")
+        };
+        let (shown, unproven) = returned_from("double", "double", &[&after("sub_2000(rdi)")]);
+        assert_eq!(unproven, None, "{shown:?}");
+        assert!(shown[0].contains("get(s)"), "{shown:?}");
+        for call in ["sub_2700(3)", "sub_2a00(rdi)"] {
+            let (shown, unproven) = returned_from("double", "double", &[&after(call)]);
+            assert_eq!(unproven, Some(KEPT_OVER_CALL), "{shown:?}");
+        }
+        let (shown, unproven) =
+            returned_from("float", "float", &["    return *(float*)(rdi + 0x28);"]);
+        assert_eq!((shown[0].as_str(), unproven), ("    return s->f;", None));
+        // A float where the prototype returns a double is not its value.
+        let (_, unproven) =
+            returned_from("float", "double", &["    return *(float*)(rdi + 0x28);"]);
+        assert!(unproven.is_some());
     }
 
     /// Where the text returns something that is not the prototype's result,

@@ -773,7 +773,9 @@ impl Parser<'_> {
                 // returns XMM0, `return` then gives what the call left there.
                 let void_tail_call = text.ends_with("; /* tail call */")
                     && (text.contains("; return; ")
-                        || text.contains("__result_xmm0(); /* tail call */"));
+                        || text.contains("__result_xmm0(); /* tail call */")
+                        // The lane a `float` or `double` header returns.
+                        || text.contains(")__result_xmm0()); /* tail call */"));
                 if !(text.starts_with("return") || text.starts_with("__") || void_tail_call) {
                     return err(line, format!("an exit that does not print as one: {text}"));
                 }

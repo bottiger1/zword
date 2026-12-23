@@ -2207,7 +2207,7 @@ fn a_reference_of_another_kind_is_cast() {
                 "*(uint32_t*)&r = *(uint32_t*)&r + n;",
             ),
             ("move_bits", "float &r", "    *(uint32_t*)&r = v1;"),
-            ("number", " &r", "__float_from_bits(r);"),
+            ("number", " &r", "*(float*)&r;"),
             ("number_twice", " &r", "float v1 = *(float*)&r;"),
             ("number_below", " &r", "> *(float*)&r"),
             ("put_number", " &r", "    r = __float_bits(v);"),

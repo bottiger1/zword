@@ -7,8 +7,8 @@ image is ever run.
 
 | File | Compiler | SHA-256 |
 |---|---|---|
-| `moves.dll` | MSVC 19.50 `/O2` | `84b26393a95b286d75cd43ea7d4952ada0dc88d381c511c8c534736a85e78d35` |
-| `moves.so` | gcc 13 `-O2` | `7876e68ad834d26b44a238d6b6cb21c420a22de1b164d7b4d662152e6699f19c` |
+| `moves.dll` | MSVC 19.50 `/O2` | `6522d24c2178e5799b82d4a7f183054971b9f94b20419dba54960abf04e118ae` |
+| `moves.so` | gcc 13 `-O2` | `80e2ea69f7144dfc0cad9d8626c536600df45870f71d1908ac9db5130ad7bbe4` |
 
 | Function | Code |
 |---|---|
@@ -18,3 +18,4 @@ image is ever run.
 | `measure` | the addresses of two fields passed to `length2` |
 | `walk` | a loop over an array of the structures: the pointer is no single one |
 | `pick` | an element at a variable distance |
+| `half`, `twice` | a `double` handed over, and returned by the function called |

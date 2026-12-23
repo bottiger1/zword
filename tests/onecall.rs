@@ -916,10 +916,7 @@ fn a_direct_callee_decides_a_position_both_its_registers_claim() {
             "    sub_140001030(2, /*float*/ rcx->field_20, v1);\n",
         ),
         ("0x1400010c0", "    sub_140001050(2, v1, v1);\n"),
-        (
-            "0x140001150",
-            "    sub_140001070(rcx, /*float*/ __float_bits(",
-        ),
+        ("0x140001150", "    sub_140001070(rcx, /*float*/ "),
     ] {
         let (status, text) = answer(caller);
         assert_eq!(status, "complete", "{caller}: {text}");
@@ -969,7 +966,7 @@ fn a_call_s_floating_point_result_is_handed_to_a_callee_that_reads_it() {
     assert_eq!(status, "complete", "{text}");
     assert!(
         text.contains(
-            "    uint128_t v1 = __result_xmm0();\n    sub_140001030(/*xmm0*/ v1, rcx + 4 /* 0x10 bytes */);\n"
+            "    uint128_t v1 = __result_xmm0();\n    float v2 = sub_140001030(/*xmm0*/ v1, rcx + 4 /* 0x10 bytes */);\n    rcx[1] = v2;\n"
         ),
         "{text}"
     );
@@ -985,9 +982,9 @@ fn a_call_s_floating_point_result_is_handed_to_a_callee_that_reads_it() {
     assert_eq!(status, "complete", "{text}");
     for line in [
         "    float v1;\n",
-        "        v1 = *(float*)(rcx + 1 /* 4 bytes */);\n",
-        "        v1 = sub_140001030(/*float*/ *rcx, rcx + 2 /* 8 bytes */);\n",
-        "    sub_140001030(/*float*/ __float_bits(v1), rcx + 4 /* 0x10 bytes */);\n",
+        "        v1 = rcx[1];\n",
+        "        v1 = sub_140001030(/*float*/ rcx[0], &rcx[2]);\n",
+        "    float v2 = sub_140001030(/*float*/ v1, &rcx[4]);\n    rcx[1] = v2;\n",
     ] {
         assert!(text.contains(line), "{text}");
     }
@@ -995,7 +992,7 @@ fn a_call_s_floating_point_result_is_handed_to_a_callee_that_reads_it() {
     let (status, text) = answer(&pe, "0x140001120");
     assert_eq!(status, "complete", "{text}");
     assert!(
-        text.contains(" = sub_140001030(/*float*/ __float_bits(v2), rcx + 2 /* 8 bytes */);\n"),
+        text.contains(" = sub_140001030(/*float*/ v2, &rcx[2]);\n"),
         "{text}"
     );
     // pass_pair: both of get_pair's results go on to sum_pair.
@@ -1017,7 +1014,7 @@ fn a_call_s_floating_point_result_is_handed_to_a_callee_that_reads_it() {
         "{text}"
     );
     assert!(
-        text.contains("(rdi, /*double*/ __double_bits((double)rdi->field_4));\n"),
+        text.contains("(rdi, /*double*/ (double)rdi->field_4);\n"),
         "{text}"
     );
     assert!(!text.contains("xmm1"), "{text}");
@@ -1026,10 +1023,7 @@ fn a_call_s_floating_point_result_is_handed_to_a_callee_that_reads_it() {
     // keeps it), which the call does not show: partial.
     let (status, text) = answer(&elf, "0x13a0");
     assert_eq!(status, "partial", "{text}");
-    assert!(
-        text.contains("(?, /*float*/ __float_bits(v1));\n"),
-        "{text}"
-    );
+    assert!(text.contains("(?, /*float*/ v1);\n"), "{text}");
     assert!(
         text.contains("floating-point call argument is not rendered (at 0x13b4)"),
         "{text}"
@@ -1090,7 +1084,7 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         "complete",
         &[
             "    double v1 = sub_1400010e0(/*xmm0*/ xmm0, rsp - 0x2008);\n",
-            "    return /*double*/ __double_bits(v1 + 1.0 /* 0x140002000 */);\n",
+            "    return v1 + 1.0 /* 0x140002000 */;\n",
         ],
         &["__result_xmm0()"],
     );
@@ -1100,7 +1094,7 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         "complete",
         &[
             "    double v1 = sub_1400010c0(/*xmm0*/ xmm0, rdx, r8);\n",
-            "    return /*double*/ __double_bits(v1 + 1.0 /* 0x140002000 */);\n",
+            "    return v1 + 1.0 /* 0x140002000 */;\n",
         ],
         &["__result_xmm0()"],
     );
@@ -1157,7 +1151,7 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         "0x140001230",
         "partial",
         &["    return /*?*/ (uint32_t)r8 + 1;\n"],
-        &["/*double*/"],
+        &["/*double*/", "double sub_"],
     );
     // A double on one return, nothing on the other.
     expect(
@@ -1240,13 +1234,13 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         "0x16c0",
         "complete",
         &["    return /*?*/ sub_15a0(rdi, /*xmm0*/ v1);\n"],
-        &["/*float*/"],
+        &["/*float*/", "float sub_"],
     );
     expect(
         &elf,
         "0x16e0",
         "complete",
-        &["    return /*?*/ sub_15b0(rdi, /*float*/ __float_bits(v1));\n"],
+        &["    return /*?*/ sub_15b0(rdi, /*float*/ v1);\n"],
         &[],
     );
 }
@@ -1802,8 +1796,8 @@ fn stack_pops_and_kept_xmm0_exits_leave_the_return_unclaimed() {
         "after_call2",
         "complete",
         &[
-            "// return type: unknown (XMM0 may hold a double result)\n/*?*/ /*double*/ uint64_t after_call2(uint64_t rdi) {\n",
-            "    return /*?*/ /*double*/ ",
+            "// return type: unknown (XMM0 may hold a double result)\n/*?*/ double after_call2(uint64_t rdi) {\n",
+            "    return /*?*/ ",
         ],
         &["auto "],
     );
@@ -1969,10 +1963,7 @@ fn a_value_a_split_store_read_is_no_result_made_for_the_return() {
         scale["decompilation"]["return_type"]["status"], "proven",
         "{scale}"
     );
-    assert!(
-        text.contains("return /*double*/ __double_bits(xmm0 * xmm0);"),
-        "{text}"
-    );
+    assert!(text.contains("return xmm0 * xmm0;"), "{text}");
 }
 
 /// `tests/fixtures/float_result_proofs/kept.so` (see its README): a
@@ -4211,7 +4202,7 @@ fn scalar_float_code_prints_as_c_operators() {
         // whole register there.
         if file == "float.so" {
             let lerp = text("0x1920");
-            assert!(lerp.contains("/*float*/ uint32_t lerp("), "{lerp}");
+            assert!(lerp.contains("float lerp("), "{lerp}");
             let negate = text("0x1ab0");
             assert!(negate.contains("/*xmm0*/ uint128_t negate("), "{negate}");
         }
@@ -4279,10 +4270,10 @@ fn system_v_functions_show_a_float_result_and_are_void_only_without_one() {
     // shown as such; the type stays unknown (marked) where nothing
     // decides it.
     let get_x = text("0x14d0");
-    assert!(get_x.contains("/*float*/ uint32_t sub_14d0("), "{get_x}");
-    assert!(get_x.contains("return /*?*/ /*float*/ "), "{get_x}");
+    assert!(get_x.contains("float sub_14d0("), "{get_x}");
+    assert!(get_x.contains("return /*?*/ "), "{get_x}");
     let twice = text("0x14e0");
-    assert!(twice.contains("/*double*/ uint64_t sub_14e0("), "{twice}");
+    assert!(twice.contains("double sub_14e0("), "{twice}");
     // The parameter in XMM0 reaches the return: void or the parameter.
     let set_x = text("0x14f0");
     assert!(
@@ -4297,10 +4288,7 @@ fn system_v_functions_show_a_float_result_and_are_void_only_without_one() {
     // A product that a jump out of the function may pass on as an
     // argument is no certain result.
     let forward = text("0x14c0");
-    assert!(
-        forward.contains("/*?*/ /*float*/ uint32_t sub_14c0("),
-        "{forward}"
-    );
+    assert!(forward.contains("/*?*/ float sub_14c0("), "{forward}");
     for row in &rows {
         assert!(!row.2.contains("void "), "{}: {}", row.0, row.2);
     }
@@ -4323,32 +4311,29 @@ fn system_v_calls_list_floating_point_arguments_after_integer_ones() {
         // mix(int, double, const char *, float)
         (
             "0x1530",
-            "uint64_t sub_1530(uint32_t rdi, uint64_t rsi, double xmm0, float xmm1)",
+            "double sub_1530(uint32_t rdi, uint64_t rsi, double xmm0, float xmm1)",
         ),
-        ("0x1520", "uint32_t sub_1520(float xmm0, float xmm1)"),
+        ("0x1520", "float sub_1520(float xmm0, float xmm1)"),
         // use_calls: two constants, then a constant and a conversion.
         (
             "0x1560",
-            "sub_1530(rdi, rsi, /*double*/ *(uint64_t*)0x270, /*float*/ *(uint32_t*)0x28c)",
+            "sub_1530(rdi, rsi, /*double*/ *(double*)0x270, /*float*/ *(float*)0x28c)",
         ),
         (
             "0x1560",
-            "/*float*/ *(uint32_t*)0x288, /*float*/ __float_bits((float)(int32_t)(uint32_t)rdi))",
+            "/*float*/ *(float*)0x288, /*float*/ (float)(int32_t)(uint32_t)rdi)",
         ),
         // apply and use_hyp hand their parameter on in XMM0 below a
         // constant in XMM1; their integer arguments are not known.
         (
             "0x15b0",
-            "return ((*rdi)(?, /*xmm0*/ xmm0, /*double*/ *(uint64_t*)0x278)",
+            "return ((*rdi)(?, /*xmm0*/ xmm0, /*double*/ *(double*)0x278)",
         ),
         (
             "0x15e0",
-            "sub_15c0(?, /*xmm0*/ xmm0, /*double*/ *(uint64_t*)0x280)",
+            "sub_15c0(?, /*xmm0*/ xmm0, /*double*/ *(double*)0x280)",
         ),
-        (
-            "0x1600",
-            "return sub_14c0(rdi, /*float*/ *(uint32_t*)0x28c)",
-        ),
+        ("0x1600", "return sub_14c0(rdi, /*float*/ *(float*)0x28c)"),
     ] {
         let found = text(address);
         assert!(found.contains(line), "{address}: {found}");
@@ -4484,14 +4469,11 @@ fn float_idioms_print_as_the_c_they_compile_from() {
         (
             "idioms.so",
             vec![
-                (
-                    "0x2080",
-                    "return /*float*/ __float_bits((float)(int32_t)rdi);",
-                ),
-                ("0x2090", "__double_bits((double)*rdi)"),
-                ("0x20a0", "__float_bits((float)*rdi)"),
-                ("0x20b0", "return /*float*/ __float_bits(-xmm0);"),
-                ("0x20c0", "return /*double*/ __double_bits(fabs(xmm0));"),
+                ("0x2080", "return (float)(int32_t)rdi;"),
+                ("0x2090", "(double)*rdi"),
+                ("0x20a0", "(float)*rdi"),
+                ("0x20b0", "return -xmm0;"),
+                ("0x20c0", "return fabs(xmm0);"),
                 ("0x20d0", "xmm0 * 0.1f /* 0x1020 */"),
                 ("0x20e0", "!islessgreater(xmm0, xmm1)"),
                 // The converted value is also what RAX holds at the return
@@ -4505,17 +4487,11 @@ fn float_idioms_print_as_the_c_they_compile_from() {
         (
             "idioms.dll",
             vec![
-                (
-                    "0x180001000",
-                    "return /*float*/ __float_bits((float)(int32_t)rcx);",
-                ),
-                ("0x180001010", "__double_bits((double)*rcx)"),
-                ("0x180001020", "__float_bits((float)*rcx)"),
-                ("0x180001030", "return /*float*/ __float_bits(-xmm0);"),
-                (
-                    "0x180001040",
-                    "return /*double*/ __double_bits(fabs(xmm0));",
-                ),
+                ("0x180001000", "return (float)(int32_t)rcx;"),
+                ("0x180001010", "(double)*rcx"),
+                ("0x180001020", "(float)*rcx"),
+                ("0x180001030", "return -xmm0;"),
+                ("0x180001040", "return fabs(xmm0);"),
                 ("0x180001050", "xmm0 * 0.1f /* 0x180002020 */"),
                 ("0x180001060", "!islessgreater(xmm0, xmm1)"),
                 (
@@ -4564,14 +4540,14 @@ fn a_value_read_after_a_join_as_argument_or_result_keeps_its_variable() {
                     "0x180001000",
                     "float v1 = rdx->field_4 * rdx->field_0;",
                     "rcx[0xa] = v2;",
-                    "(/*float*/ __float_bits(v1))",
+                    "(/*float*/ v1)",
                 ),
                 // return 2.0f
                 (
                     "0x1800010d4",
                     "float v1 = 2.0f",
                     "rcx[0xa] = v2;",
-                    "return /*?*/ /*float*/ __float_bits(v1);",
+                    "return /*?*/ v1;",
                 ),
             ][..],
         ),
@@ -4582,14 +4558,14 @@ fn a_value_read_after_a_join_as_argument_or_result_keeps_its_variable() {
                     "0x1080",
                     "float v1 = 2.0f",
                     "rdi[0xa] = v2;",
-                    "return /*?*/ /*float*/ __float_bits(v1);",
+                    "return /*?*/ v1;",
                 ),
                 // return s->x
                 (
                     "0x10af",
                     "float v1 = rdi[8];",
                     "rdi[0xa] = v2;",
-                    "return /*?*/ /*float*/ __float_bits(v1);",
+                    "return /*?*/ v1;",
                 ),
             ][..],
         ),
@@ -4846,7 +4822,7 @@ fn a_structure_keeps_its_fields_beside_wider_and_narrower_accesses() {
             "moves.dll",
             "rcx",
             "rdx",
-            ["0x1800010d0", "0x180001110", "0x180001030", "0x180001050"],
+            ["0x1800010e0", "0x180001170", "0x180001040", "0x180001060"],
         ),
         (
             "moves.so",
@@ -4915,12 +4891,81 @@ fn a_structure_keeps_its_fields_beside_wider_and_narrower_accesses() {
         );
         // A pointer that steps to the next structure is no pointer to one.
         let walk = if file == "moves.dll" {
-            "0x180001150"
+            "0x1800011b0"
         } else {
             "0x1120"
         };
         let text = complete_row(&rows, file, walk);
         assert!(!text.contains("struct"), "{file} {walk}: {text}");
+    }
+}
+
+/// `tests/fixtures/float_moves`: a function whose result is the low lane of
+/// XMM0 is declared to return the `float` or `double` and returns the
+/// number, and a call is handed the number, not the bits of one. The zero
+/// that fills the register is the number 0.
+#[test]
+fn a_float_or_double_result_is_declared_and_returned_as_the_number() {
+    for (file, two, length, walk, half, twice) in [
+        (
+            "moves.dll",
+            "0x180001170",
+            "0x180001010",
+            "0x1800011b0",
+            "0x180001000",
+            "0x180001120",
+        ),
+        ("moves.so", "0x1040", "0x10a0", "0x1120", "0x11b0", "0x11c0"),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/float_moves")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-float-results-{file}"), &bytes);
+        let rows = sweep_export(&cold, "store", "rows.tsv", true);
+        let returned = |address: &str, header: &str| {
+            let text = complete_row(&rows, file, address);
+            assert!(text.contains(header), "{file} {address}: {text}");
+            assert!(!text.contains("_bits("), "{file} {address}: {text}");
+            text.lines()
+                .filter_map(|line| line.split_once("return "))
+                .map(|(_, value)| value.trim_end_matches(';').to_owned())
+                .collect::<Vec<_>>()
+        };
+        // return s->at.y - s->k;
+        let [value] = &returned(two, "\nfloat two(")[..] else {
+            panic!("{file}: two");
+        };
+        assert!(value.contains(" - ") && !value.contains("/*"), "{value}");
+        // return v->x * v->x + v->y * v->y + v->z * v->z;
+        let [value] = &returned(length, "\nfloat length2(")[..] else {
+            panic!("{file}: length2");
+        };
+        assert_eq!(value.matches(" * ").count(), 3, "{value}");
+        // s = 0; no trip of the loop returns it.
+        let [zero, _] = &returned(walk, "\nfloat walk(")[..] else {
+            panic!("{file}: walk");
+        };
+        assert_eq!(zero, "0.0f");
+        // return x * 0.5;
+        let [value] = &returned(half, "\ndouble half(double xmm0)")[..] else {
+            panic!("{file}: half");
+        };
+        assert!(value.starts_with("xmm0 * 0.5"), "{value}");
+        // half(p[0] + p[1]), half(r * k)
+        let text = complete_row(&rows, file, twice);
+        let handed = text
+            .lines()
+            .filter(|line| line.contains("half(") && !line.starts_with("//"))
+            .collect::<Vec<_>>();
+        assert_eq!(handed.len(), 2, "{text}");
+        for (line, operation) in handed.iter().zip([" + ", " * "]) {
+            assert!(line.contains("/*double*/ "), "{text}");
+            assert!(line.contains(operation), "{text}");
+        }
+        assert!(!text.contains("_bits("), "{file}: {text}");
     }
 }
 
@@ -5134,11 +5179,7 @@ fn places_that_hold_a_scalar_float_are_declared_float() {
             &rows,
             file,
             "0x180001100",
-            &[
-                " steps(float xmm0, float xmm1, ",
-                turn,
-                "__float_bits(v1 - v3);\n",
-            ],
+            &[" steps(float xmm0, float xmm1, ", turn, "v1 - v3;\n"],
             &HELPERS,
         );
         check(
@@ -5163,7 +5204,7 @@ fn places_that_hold_a_scalar_float_are_declared_float() {
             } else {
                 "0x180001220"
             },
-            &["__float_bits(-rcx[1])"],
+            &["-rcx[1]"],
             &["uint128_t", " ^ "],
         );
         // MINSS picks the second operand where either is a NaN.
@@ -5171,7 +5212,7 @@ fn places_that_hold_a_scalar_float_are_declared_float() {
             &rows,
             file,
             "0x1800010b0",
-            &["v1 = *rcx;", "v2 = *rdx;", "(v1 < v2 ? v1 : v2)"],
+            &["v1 = *rcx;", "v2 = *rdx;", "return v1 < v2 ? v1 : v2;\n"],
             &["!("],
         );
         // The upper lanes are returned: the whole register.
@@ -5255,7 +5296,7 @@ fn places_that_hold_a_scalar_float_are_declared_float() {
             &rows,
             file,
             "0x1150",
-            &[lower[0], lower[1], "(v1 < v2 ? v1 : v2)"],
+            &[lower[0], lower[1], "return v1 < v2 ? v1 : v2;\n"],
             &["!("],
         );
         check(
@@ -6359,14 +6400,11 @@ fn tail_calls_pass_floating_point_and_stack_arguments_and_return_xmm0() {
         assert!(text.contains(call), "{file}: {text}");
         // The other arm returns a double: so does the tail call, in XMM0.
         let text = complete_row(&rows, file, fcond);
-        assert!(
-            text.contains("/*double*/ uint64_t fcond("),
-            "{file}: {text}"
-        );
+        assert!(text.contains("double fcond("), "{file}: {text}");
         let call = if elf {
-            "td(rdi, /*xmm0*/ xmm0); return /*double*/ (uint64_t)__result_xmm0(); /* tail call */"
+            "td(rdi, /*xmm0*/ xmm0); return _mm_cvtsd_f64((__m128d)__result_xmm0()); /* tail call */"
         } else {
-            "td(/*xmm0*/ xmm0, rdx) /* arguments inferred */; return /*double*/ (uint64_t)__result_xmm0(); /* tail call */"
+            "td(/*xmm0*/ xmm0, rdx) /* arguments inferred */; return _mm_cvtsd_f64((__m128d)__result_xmm0()); /* tail call */"
         };
         assert!(text.contains(call), "{file}: {text}");
         assert!(!text.contains("return td("), "{file}: {text}");
@@ -6744,10 +6782,7 @@ fn sse_packed_operations_print_as_their_intrinsics() {
                 ),
                 ("0x19a0", "return /*xmm0*/ _mm_rsqrt_ps(xmm0);"),
                 ("0x19b0", "return /*xmm0*/ _mm_rcp_ps(xmm0);"),
-                (
-                    "0x19c0",
-                    "return /*float*/ __float_bits(_mm_cvtss_f32(_mm_rsqrt_ss(xmm0)));",
-                ),
+                ("0x19c0", "return _mm_cvtss_f32(_mm_rsqrt_ss(xmm0));"),
                 ("0x19e0", "return /*xmm0*/ _mm_cmpunord_pd(xmm0, xmm1);"),
                 ("0x19f0", "return /*xmm0*/ _mm_cmpnlt_ss(xmm0, xmm1);"),
                 ("0x1a00", "return /*xmm0*/ _mm_hadd_ps(xmm0, xmm1);"),
@@ -6844,15 +6879,12 @@ fn sse4_rounding_and_extensions_print_as_their_functions() {
         (
             "round.so",
             vec![
-                ("0x16d0", "return /*float*/ __float_bits(floorf(xmm0));"),
-                ("0x16e0", "return /*double*/ __double_bits(ceil(xmm0));"),
-                ("0x16f0", "return /*float*/ __float_bits(truncf(xmm0));"),
-                ("0x1700", "return /*double*/ __double_bits(rint(xmm0));"),
-                (
-                    "0x1710",
-                    "return /*double*/ __double_bits(nearbyint(xmm0));",
-                ),
-                ("0x1720", "return /*float*/ __float_bits(roundevenf(xmm0));"),
+                ("0x16d0", "return floorf(xmm0);"),
+                ("0x16e0", "return ceil(xmm0);"),
+                ("0x16f0", "return truncf(xmm0);"),
+                ("0x1700", "return rint(xmm0);"),
+                ("0x1710", "return nearbyint(xmm0);"),
+                ("0x1720", "return roundevenf(xmm0);"),
                 ("0x1730", "floor(xmm0 + xmm1) * "),
                 ("0x1750", "return /*xmm0*/ _mm_cvtepi8_epi16(xmm0);"),
                 ("0x1760", "return /*xmm0*/ _mm_cvtepu16_epi32(xmm0);"),
@@ -6866,10 +6898,7 @@ fn sse4_rounding_and_extensions_print_as_their_functions() {
         (
             "round.dll",
             vec![
-                (
-                    "0x180001000",
-                    "return /*float*/ __float_bits(floorf(xmm0));",
-                ),
+                ("0x180001000", "return floorf(xmm0);"),
                 ("0x180001060", "floor(xmm0 + xmm1) * 0.5"),
                 (
                     "0x180001080",
@@ -7027,7 +7056,7 @@ fn simd_scalars_print_as_the_c_they_compile_from() {
                 ("0x180001020", "return (uint64_t)_mm_cvtsi128_si64(v1) & 3;"),
                 ("0x180001060", "uint64_t truncate_sse(double xmm0) {"),
                 ("0x180001070", "uint64_t truncate_vex(double xmm0) {"),
-                ("0x180001090", "uint64_t widen_vex(float xmm0) {"),
+                ("0x180001090", "double widen_vex(float xmm0) {"),
                 (
                     "0x1800010b0",
                     "_mm_movemask_epi8(_mm_cmpeq_epi8(*(__m128i*)rcx, *(__m128i*)rdx))",
@@ -7068,11 +7097,11 @@ fn win64_packed_conversion_returns_follow_their_callers() {
         vec![
             (
                 "0x1800013a0",
-                "/*?*/ /*float*/ uint32_t convert_for_lane(uint64_t rcx) {",
+                "/*?*/ float convert_for_lane(uint64_t rcx) {",
             ),
             (
                 "0x1800013a0",
-                "return /*?*/ /*float*/ __float_bits(_mm_cvtss_f32(_mm_cvtepi32_ps(*(__m128i*)(rcx))));",
+                "return /*?*/ _mm_cvtss_f32(_mm_cvtepi32_ps(*(__m128i*)(rcx)));",
             ),
             (
                 "0x1800013b0",
@@ -7264,10 +7293,7 @@ fn avx_and_fma_forms_print_as_c() {
                 ("0x19f0", "fma(-xmm1, xmm0, -xmm2)"),
                 ("0x1a40", "(xmm0 - xmm2) / (xmm1 - xmm2)"),
                 ("0x1a60", "xmm1 + (float)xmm0"),
-                (
-                    "0x1a70",
-                    "/*double*/ uint64_t widen_sum(uint32_t rdi, float xmm0) {",
-                ),
+                ("0x1a70", "double widen_sum(uint32_t rdi, float xmm0) {"),
                 ("0x1ae0", "return /*xmm0*/ _mm_fmadd_pd(xmm1, xmm0, xmm2);"),
                 ("0x1af0", "return /*xmm0*/ _mm_fnmsub_ps(xmm1, xmm0, xmm2);"),
                 ("0x1b00", "return /*xmm0*/ _mm_add_epi32(xmm1, xmm0);"),
@@ -12414,7 +12440,7 @@ fn call_float_results_pass_on_as_arguments_and_returns() {
     assert!(wrap.contains("+ -360.0f"), "{wrap}");
     assert!(!wrap.contains("return /*?*/ rax"), "{wrap}");
     let (_, minc) = text("fm_minc");
-    assert!(minc.contains("/*float*/ uint32_t fm_minc("), "{minc}");
+    assert!(minc.contains("float fm_minc("), "{minc}");
 }
 
 /// `tests/fixtures/difftest/fltret.c` on System V: a call's float result
@@ -12441,11 +12467,12 @@ fn a_call_float_result_handed_on_is_returned_where_the_code_shows_a_float() {
     };
     let (status, wrap) = text("fr_wrap");
     assert_eq!(status, "complete", "{wrap}");
-    assert!(wrap.contains("/*float*/ uint32_t fr_wrap("), "{wrap}");
+    assert!(wrap.contains("float fr_wrap("), "{wrap}");
     assert!(wrap.contains("+ 360.0f"), "{wrap}");
     assert!(wrap.contains("+ -360.0f"), "{wrap}");
     let (status, left) = text("fr_left");
     assert_eq!(status, "complete", "{left}");
+    assert!(!returns_a_number(&left), "{left}");
     assert!(!left.contains("/*float*/"), "{left}");
     assert!(left.contains("return rdi * 3 + 5;"), "{left}");
 }
@@ -12601,10 +12628,11 @@ fn a_scalar_returned_over_lanes_packed_code_made_is_the_whole_register() {
             assert!(text.contains("_mm_mul_p"), "{compiler}: {text}");
         }
         // Stored, and under System V possibly returned: never the low lane.
+        assert!(!returns_a_number(store), "{compiler}: {store}");
         assert!(!store.contains("/*float*/"), "{compiler}: {store}");
         // Scalar: the float, saying the lanes above it are not shown.
         for text in [narrow, after_call] {
-            assert!(text.contains("/*float*/ uint32_t"), "{compiler}: {text}");
+            assert!(returns_a_number(&text), "{compiler}: {text}");
             assert!(text.contains(CLAUSE), "{compiler}: {text}");
         }
         // Whatever a text shows of a lane alone, it says so.
@@ -12617,13 +12645,23 @@ fn a_scalar_returned_over_lanes_packed_code_made_is_the_whole_register() {
             after_call,
             store,
         ] {
-            let alone = text.contains("/*float*/") || text.contains("/*double*/");
+            let alone =
+                returns_a_number(text) || text.contains("/*float*/") || text.contains("/*double*/");
             assert!(
                 !alone || text.contains("/*?*/") || text.contains("its upper lane"),
                 "{compiler}: {text}"
             );
         }
     }
+}
+
+/// Whether the function of `text` is declared to return a `float` or a
+/// `double`: the low lane of XMM0.
+fn returns_a_number(text: &str) -> bool {
+    text.lines()
+        .filter(|line| line.ends_with(") {"))
+        .map(|line| line.strip_prefix("/*?*/ ").unwrap_or(line))
+        .any(|line| line.starts_with("float ") || line.starts_with("double "))
 }
 
 /// A tail the layout printed twice is printed once where inverting an
@@ -12785,10 +12823,7 @@ fn complements_of_zero_lanes_and_returned_vectors_are_the_whole_register() {
             assert!(!text.contains(LOW), "{compiler} {address}: {text}");
         }
         let text = text(scalar);
-        assert!(
-            header(&text).contains("/*float*/ uint32_t"),
-            "{compiler} {scalar}: {text}"
-        );
+        assert!(returns_a_number(&text), "{compiler} {scalar}: {text}");
     }
 }
 
@@ -12835,7 +12870,7 @@ fn a_vector_reloaded_or_loaded_through_a_pointer_is_the_whole_register() {
             assert!(header.contains("/*xmm0*/"), "{compiler}: {text}");
             assert!(!text.contains(CLAUSE), "{compiler}: {text}");
         }
-        assert!(pool.contains("/*float*/ uint32_t"), "{compiler}: {pool}");
+        assert!(returns_a_number(&pool), "{compiler}: {pool}");
         assert!(pool.contains(CLAUSE), "{compiler}: {pool}");
     }
 }
@@ -12928,10 +12963,7 @@ fn lanes_not_proven_scalar_show_the_whole_register() {
         }
         for address in scalars {
             let text = text(address);
-            assert!(
-                header(&text).contains("/*float*/ uint32_t"),
-                "{compiler} {address}: {text}"
-            );
+            assert!(returns_a_number(&text), "{compiler} {address}: {text}");
             assert!(text.contains(CLAUSE), "{compiler} {address}: {text}");
         }
     }
@@ -13014,7 +13046,7 @@ fn half_loads_and_repeated_constants_under_a_float_are_the_whole_register() {
             let text = text(address);
             let header = header(&text);
             assert!(
-                header.contains("/*float*/ uint32_t") || header.contains("/*double*/ uint64_t"),
+                returns_a_number(&header) || header.contains("/*double*/ uint64_t"),
                 "{compiler} {address}: {text}"
             );
         }

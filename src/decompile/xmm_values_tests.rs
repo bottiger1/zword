@@ -261,15 +261,15 @@ fn a_floating_point_return_is_shown_with_the_lane_its_writer_gives() {
     rendered(
         &block(&[&[0xf2, 0x0f, 0x2a, 0xc1], RET]),
         (Return, ENTRY),
-        "/*double*/ uint64_t sub_140001000(uint64_t rcx)",
-        &["return /*double*/ __double_bits((double)(int32_t)(uint32_t)rcx);"],
+        "double sub_140001000(uint64_t rcx)",
+        &["return (double)(int32_t)(uint32_t)rcx;"],
     );
     // movss xmm0, [rcx]; ret: the load is the lane.
     rendered(
         &block(&[&[0xf3, 0x0f, 0x10, 0x01], RET]),
         (Return, ENTRY),
-        "/*float*/ uint32_t sub_140001000(uint64_t rcx)",
-        &["return /*float*/ *(uint32_t*)rcx;"],
+        "float sub_140001000(uint64_t rcx)",
+        &["return *(float*)rcx;"],
     );
     // movss xmm0, [rcx]; addss xmm0, xmm1; ret: the second parameter
     // arrives in XMM1, which the text reads only for its low lane: a
@@ -277,8 +277,8 @@ fn a_floating_point_return_is_shown_with_the_lane_its_writer_gives() {
     rendered(
         &block(&[&[0xf3, 0x0f, 0x10, 0x01], &[0xf3, 0x0f, 0x58, 0xc1], RET]),
         (Return, ENTRY + 4),
-        "/*float*/ uint32_t sub_140001000(uint64_t rcx, float xmm1)",
-        &["return /*float*/ __float_bits(*(float*)rcx + xmm1);"],
+        "float sub_140001000(uint64_t rcx, float xmm1)",
+        &["return *(float*)rcx + xmm1;"],
     );
     // mov rax, [rcx]; movss xmm0, [rax+8]; ret: the load reads RAX, so
     // what RAX holds at the return is a leftover and XMM0 is the result.
@@ -288,8 +288,8 @@ fn a_floating_point_return_is_shown_with_the_lane_its_writer_gives() {
     rendered(
         &graph,
         (Return, ENTRY + 3),
-        "/*float*/ uint32_t sub_140001000(uint64_t rcx)",
-        &["return /*float*/ *(uint32_t*)(*(uint64_t*)rcx + 8);"],
+        "float sub_140001000(uint64_t rcx)",
+        &["return *(float*)(*(uint64_t*)rcx + 8);"],
     );
     // movss xmm0, [rcx]; xorps xmm0, [rdx]; ret: what RDX points to is
     // no constant the image holds, so nothing proves it a sign mask: its
@@ -323,9 +323,7 @@ fn a_double_in_the_third_position_stands_between_the_integer_arguments() {
         &graph,
         (Argument, ENTRY + 10),
         "/*?*/ uint64_t sub_140001000(uint64_t rcx, uint64_t rdx, uint64_t r8)",
-        &[
-            "return /*?*/ sub_14000201a(1, 2, /*double*/ *(uint64_t*)r8, 4) /* arguments inferred */;",
-        ],
+        &["return /*?*/ sub_14000201a(1, 2, /*double*/ *(double*)r8, 4) /* arguments inferred */;"],
     );
     let function = after.function();
     let [call] = after
@@ -366,9 +364,7 @@ fn a_float_widened_to_a_double_is_the_argument_of_the_call() {
         &block(&[&[0xf3, 0x0f, 0x5a, 0xc0], CALL, RET]),
         (Argument, ENTRY),
         "/*?*/ uint64_t sub_140001000(float xmm0)",
-        &[
-            "return /*?*/ sub_140002009(/*double*/ __double_bits((double)xmm0)) /* arguments inferred */;",
-        ],
+        &["return /*?*/ sub_140002009(/*double*/ (double)xmm0) /* arguments inferred */;"],
     );
     // cvtss2sd xmm1, xmm0; call; ret: the double is the second argument.
     // The first position holds what the function received there; RCX is
@@ -380,7 +376,7 @@ fn a_float_widened_to_a_double_is_the_argument_of_the_call() {
         (Argument, ENTRY),
         "/*?*/ uint64_t sub_140001000(uint64_t rcx)",
         &[
-            "return /*?*/ sub_140002009(rcx, /*double*/ __double_bits((double)_mm_cvtss_f32((__m128)xmm0))) /* arguments inferred */;",
+            "return /*?*/ sub_140002009(rcx, /*double*/ (double)_mm_cvtss_f32((__m128)xmm0)) /* arguments inferred */;",
         ],
     );
 }
@@ -513,8 +509,8 @@ fn a_value_that_cannot_be_placed_stays_partial_with_its_reason() {
     rendered(
         &block(&[&[0xf3, 0x0f, 0xe6, 0xc0], RET]),
         (Return, ENTRY),
-        "/*?*/ /*double*/ uint64_t sub_140001000(__m128i xmm0)",
-        &["return /*?*/ /*double*/ __double_bits((double)(int32_t)xmm0);"],
+        "/*?*/ double sub_140001000(__m128i xmm0)",
+        &["return /*?*/ (double)(int32_t)xmm0;"],
     );
     // movups xmm0, [rcx]; ret: sixteen bytes, of no known lane.
     kept(&block(&[&[0x0f, 0x10, 0x01], RET]), (Return, ENTRY));
@@ -585,7 +581,7 @@ fn a_register_an_instruction_read_is_an_argument_or_a_temporary() {
     assert_eq!(
         after.body(),
         [
-            "return /*?*/ sub_140002011(/*float*/ __float_bits(*(float*)rdx + *(float*)rcx)) /* arguments inferred */;",
+            "return /*?*/ sub_140002011(/*float*/ *(float*)rdx + *(float*)rcx) /* arguments inferred */;",
         ]
     );
     // movss xmm3, [rcx]; movaps xmm0, xmm3; call; ret: the same with a
@@ -604,7 +600,7 @@ fn a_register_an_instruction_read_is_an_argument_or_a_temporary() {
     );
     assert_eq!(
         after.body(),
-        ["return /*?*/ sub_14000200c(/*float*/ *(uint32_t*)rcx) /* arguments inferred */;"]
+        ["return /*?*/ sub_14000200c(/*float*/ *(float*)rcx) /* arguments inferred */;"]
     );
     // movss xmm0, [rcx]; movaps xmm1, xmm0; mulss xmm1, [rdx]; call; ret:
     // XMM1 is the second argument, so the call has a first one. XMM0 was
@@ -628,7 +624,7 @@ fn a_register_an_instruction_read_is_an_argument_or_a_temporary() {
     assert_eq!(
         after.body(),
         [
-            "return /*?*/ sub_140002010(rcx, /*float*/ __float_bits(*(float*)rcx * *(float*)rdx)) /* arguments inferred */;",
+            "return /*?*/ sub_140002010(rcx, /*float*/ *(float*)rcx * *(float*)rdx) /* arguments inferred */;",
         ]
     );
     // call; movss xmm0, [rbx]; movaps xmm1, xmm0; mulss xmm1, [rdi]; call;
@@ -655,7 +651,7 @@ fn a_register_an_instruction_read_is_an_argument_or_a_temporary() {
         [
             "sub_140002005(?);",
             "float v1 = *(float*)rbx;",
-            "return /*?*/ sub_140002015(/*?*/ /*float*/ __float_bits(v1), /*float*/ __float_bits(v1 * *(float*)rdi)) /* arguments inferred */;",
+            "return /*?*/ sub_140002015(/*?*/ /*float*/ v1, /*float*/ v1 * *(float*)rdi) /* arguments inferred */;",
         ]
     );
 }
@@ -748,16 +744,16 @@ fn a_value_that_is_an_argument_on_one_path_and_returned_on_the_other() {
     assert_eq!(after.float_issues(), []);
     assert_eq!(
         after.signature(),
-        "/*float*/ uint32_t sub_140001000(uint64_t rcx, uint64_t rdx)"
+        "float sub_140001000(uint64_t rcx, uint64_t rdx)"
     );
     assert_eq!(
         after.body(),
         [
             "float v1 = *(float*)rcx;",
             "float v2 = v1;",
-            "if ((uint32_t)rdx == 0) return /*float*/ __float_bits(v2);",
-            "v2 = sub_14000200d(/*float*/ __float_bits(v1)) /* arguments inferred */;",
-            "return /*float*/ __float_bits(v2);",
+            "if ((uint32_t)rdx == 0) return v2;",
+            "v2 = sub_14000200d(/*float*/ v1) /* arguments inferred */;",
+            "return v2;",
         ]
     );
 }
