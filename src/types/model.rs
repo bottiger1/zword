@@ -433,6 +433,10 @@ pub struct Function {
     /// artificial): the copy may take its values otherwise than the
     /// prototype says.
     pub clone: bool,
+    /// The debug information describes no types where it describes the
+    /// function (GCC's `-g1`): the signature's absent result and parameters
+    /// are not known to be none.
+    pub untyped: bool,
     /// The parameter records could not be paired with the prototype's
     /// positions (a PDB of link-time code generation, whose records need
     /// not come in order): the prototype's names and types are not known
