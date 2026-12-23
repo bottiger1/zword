@@ -1947,10 +1947,43 @@ fn number_put_there(function: &Function, site: &CallSite, index: usize) -> bool 
     let integer = argument_registers(CallConvention::MicrosoftX64)
         .get(index)
         .and_then(|root| argument(root));
-    number.is_some_and(|arg| !arg.spare && float_held(function, arg) == Held::Set)
-        && integer.is_none_or(|arg| {
-            held(function, arg) != Held::Set || arg.spare || leftover(function, arg.value, false)
-        })
+    number.is_some_and(|arg| {
+        !arg.spare && float_held(function, arg) == Held::Set && !temporary_on_a_path(function, arg)
+    }) && integer.is_none_or(|arg| {
+        held(function, arg) != Held::Set || arg.spare || leftover(function, arg.value, false)
+    })
+}
+
+/// Whether the XMM register of `arg` holds at the call what the function
+/// received on one path and on every other a number an instruction read:
+/// `if (c) n = (int)(x += x);` leaves the parameter `x` or a temporary, and
+/// neither was put there for the call. A tail jump does not say so by
+/// `Arg::spare` where the register is one the callee may take
+/// (`Sites::results`).
+fn temporary_on_a_path(function: &Function, arg: &Arg) -> bool {
+    let ArgLoc::Register(var) = arg.loc;
+    let (mut entry, mut temporary) = (false, false);
+    let mut seen: Vec<ValueId> = Vec::new();
+    let mut work = vec![arg.value];
+    while let Some(id) = work.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        match &function.value(id).op {
+            Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+            Op::LiveIn(same) if *same == var => entry = true,
+            // The scalar written over the low lane.
+            Op::Ext { v, .. } | Op::Insert { lo: 0, v, .. }
+                if read_by_another(function, *v, id) =>
+            {
+                temporary = true;
+            }
+            _ if read_by_an_instruction(function, id) => temporary = true,
+            _ => return false,
+        }
+    }
+    entry && temporary
 }
 
 /// Whether the callee of `site` takes XMM register `var` as an argument,

@@ -139,6 +139,20 @@ fn a_callee_is_named_by_its_address_where_another_has_its_name() {
     assert!(after.starts_with("1200 rsi\n"), "{text}");
 }
 
+/// `asks(unsigned char, u64, short)` takes three integers. What `joined`
+/// leaves in the registers of a fourth place is its own float parameter on
+/// one path and a temporary on the other (XMM3), and a leftover (R9): no
+/// argument, only possible ones.
+#[test]
+fn a_temporary_joined_with_a_parameter_is_no_float_argument() {
+    let text = Fixture::of("joined.dll").text("joined");
+    let call = text.lines().find(|line| line.contains("return asks("));
+    let call = call.unwrap_or_else(|| panic!("{text}"));
+    assert!(!call.contains("/*float*/"), "{call}");
+    assert!(!call.contains("/*xmm3*/"), "{call}");
+    assert!(call.contains("/* r9="), "{call}");
+}
+
 /// `ignores(short, double, u64, short, double)` does not read its `double`
 /// in XMM1, and passes a `float` in XMM1 itself: RDX is a parameter of
 /// neither function, and no call of `ignores` has it.
