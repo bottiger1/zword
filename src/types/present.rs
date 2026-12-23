@@ -385,13 +385,6 @@ struct Context<'a> {
     /// A call's arguments no parameter of its callee's prototype takes
     /// are not shown.
     extra_arguments_dropped: bool,
-    /// The readable view, of the whole function: arguments past a callee's
-    /// prototype that its code is not proven to leave alone are named in a
-    /// marked comment ([`calls::BEYOND`]).
-    readable: bool,
-    /// Where an argument list was cut to its prototype by a guess, with the
-    /// comment that says so.
-    beyond_prototype: std::cell::RefCell<HashMap<usize, String>>,
     /// The lines that only give a value to a variable nothing reads once
     /// the arguments edited away are gone ([`calls::unread_lines`]).
     unread_lines: BTreeSet<usize>,
@@ -1184,9 +1177,6 @@ fn apply_under(
         header: kept,
         stored_params: HashMap::new(),
         extra_arguments_dropped: false,
-        readable: function.len() == lines.len()
-            && neighbours.is_some_and(|neighbours| neighbours.readable()),
-        beyond_prototype: Default::default(),
         unread_lines: unread.clone(),
         unnamed_params: unnamed.clone(),
         aliased_slots: HashSet::new(),
@@ -1399,7 +1389,7 @@ fn apply_under(
         let void = kept == Header::Prototype
             && signature
                 .as_ref()
-                .is_some_and(|(_, sig, _)| matches!(sig.ret, None | Some(Ty::Void)));
+                .is_some_and(|(_, sig, _)| context.gives_nothing(sig));
         context.plan_void_results(function, void);
         if let Some(neighbours) = neighbours.filter(|neighbours| neighbours.readable()) {
             neighbours.keep_stack_types(entry, context.stack_types(function));
@@ -1527,11 +1517,20 @@ fn apply_under(
         context.enum_return(line, returned.as_ref(), edits);
     }
     if header_done
-        && signature
-            .as_ref()
-            .is_some_and(|(_, sig, _)| matches!(sig.ret, None | Some(Ty::Void)))
+        && let Some((_, sig, _)) = &signature
+        && matches!(sig.ret, None | Some(Ty::Void))
     {
+        let known = context.gives_nothing(sig);
         for (index, (line, edits)) in lines.iter().zip(&mut edits).enumerate() {
+            let nothing = known
+                || line.tokens.iter().filter_map(called).any(|callee| {
+                    context
+                        .callee_signature(callee)
+                        .is_some_and(|signature| context.gives_nothing(&signature))
+                });
+            if !nothing {
+                continue;
+            }
             let last = lines.get(index + 1).is_some_and(|next| next.text == "}");
             calls::void_return(line, last, edits);
         }
@@ -2000,7 +1999,7 @@ fn unread_registers(
                     return false;
                 }
                 let left_out = edits.iter().any(|edit| {
-                    (edit.text.is_empty() || edit.text.starts_with(calls::BEYOND))
+                    edit.text.is_empty()
                         && edit.kind == "argument"
                         && edit.start <= at
                         && end <= edit.end
@@ -3405,7 +3404,6 @@ impl Context<'_> {
         self.float_reads.borrow_mut().clear();
         self.places.borrow_mut().clear();
         self.enum_arguments.borrow_mut().clear();
-        self.beyond_prototype.borrow_mut().clear();
         let mut tokens: Vec<_> = line.tokens.iter().collect();
         tokens.sort_by_key(|token| token.start);
         let mut covered = 0usize;
@@ -3691,13 +3689,12 @@ impl Context<'_> {
             }) {
                 continue;
             }
-            let beyond = self.beyond_prototype.borrow_mut().remove(&from);
-            self.extra_arguments_dropped |= beyond.is_none();
+            self.extra_arguments_dropped = true;
             prototyped.push(LineEdit {
                 start: from,
                 end: to,
                 was: text[from..to].to_owned(),
-                text: beyond.unwrap_or_default(),
+                text: String::new(),
                 kind: "argument",
             });
         }
@@ -4664,21 +4661,6 @@ impl Context<'_> {
             }
             reads.is_some_and(|reads| fits(&reads) && reads.whole)
         };
-        // The callee's own code takes no more; code it leaves to may, which
-        // the comment of the readable view says.
-        if !applies
-            && self.readable
-            && removed.len() > kept_removed
-            && reads.is_some_and(|reads| fits(&reads))
-            && let Some(beyond) = self.beyond(parameters..passed)
-        {
-            for (from, _) in &removed[kept_removed..] {
-                self.beyond_prototype
-                    .borrow_mut()
-                    .insert(*from, beyond.clone());
-            }
-            return;
-        }
         if !applies {
             out.truncate(kept);
             removed.truncate(kept_removed);

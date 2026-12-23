@@ -5,10 +5,6 @@
 use super::*;
 use crate::decompile::guesses;
 
-/// Starts the comment of the readable view that names the registers a call
-/// may pass past its prototype's parameters: ` /*~ also rdx, r8 */`.
-pub(crate) const BEYOND: &str = " /*~ also ";
-
 /// How a call's argument stands for the one byte a parameter reads.
 #[derive(Debug, PartialEq, Eq)]
 struct LowByte {
@@ -127,7 +123,17 @@ pub(super) fn unread_lines(lines: &[SourceLine], edits: &[Vec<LineEdit>]) -> BTr
     let texts: Vec<String> = lines
         .iter()
         .zip(edits)
-        .map(|(line, edits)| edited_line(line, edits))
+        .map(|(line, edits)| {
+            let mut text = edited_line(line, edits);
+            // The assumptions a header without an `// assumes:` line has
+            // after it: `uint64_t f(uint64_t a) { // assumes: ...`.
+            if line.text.ends_with(") {")
+                && let Some(end) = text.find(") { // ")
+            {
+                text.truncate(end + ") {".len());
+            }
+            text
+        })
         .collect();
     crate::decompile::unread_text::unread_assignments(&texts)
 }
@@ -694,20 +700,12 @@ impl Context<'_> {
         edits.sort_by_key(|edit| (edit.start, edit.end));
     }
 
-    /// The registers of the arguments `positions`, as the comment of the
-    /// readable view names them; None where one is on the stack.
-    pub(super) fn beyond(&self, positions: std::ops::Range<usize>) -> Option<String> {
-        let registers = store::argument_registers(&self.abi);
-        let count = if self.abi.name == "win64" { 4 } else { 6 };
-        let names: Vec<&str> = positions
-            .map(|position| {
-                registers
-                    .get(position)
-                    .copied()
-                    .filter(|_| position < count)
-            })
-            .collect::<Option<_>>()?;
-        (!names.is_empty()).then(|| format!("{BEYOND}{} */", names.join(", ")))
+    /// Whether `signature` is one of a function that returns nothing. DWARF
+    /// written without types (`-g1`) says `void f(void)` of every function,
+    /// so there one without parameters is no word on the result.
+    pub(super) fn gives_nothing(&self, signature: &Signature) -> bool {
+        matches!(signature.ret, None | Some(Ty::Void))
+            && (self.abi.name == "win64" || !signature.params.is_empty())
     }
 
     /// The lines of `function` that give a variable what a function
@@ -780,8 +778,19 @@ impl Context<'_> {
                 })
                 .collect()
         };
-        // The call is given what the variable held.
-        if named(code).len() != 1 {
+        // The call is given what the variable held, or its address is
+        // known: `v` may be read without its name.
+        let address = format!("&{name}");
+        if named(code).len() != 1
+            || codes.iter().flatten().any(|code| {
+                code.match_indices(&address).any(|(at, _)| {
+                    !code
+                        .as_bytes()
+                        .get(at + address.len())
+                        .is_some_and(|&b| word(b))
+                })
+            })
+        {
             return None;
         }
         // How a line names it: not at all or without reading it, as the

@@ -2364,6 +2364,78 @@ fn a_frame_object_has_the_type_its_callee_takes() {
     }
 }
 
+/// `typed_rooms`: `post` fills the 0x40 bytes of an object that starts with a
+/// `Head` of 8, and the constructor `plant` calls is the one of a base: no
+/// variable has fewer bytes than the functions called write.
+#[test]
+fn a_frame_object_is_as_large_as_its_callees_use() {
+    let scratch = fixtures::Scratch::new("types-rooms");
+    let [msvc, gcc] = both_images_as(&scratch.0, "rooms", true);
+    for text in [&msvc, &gcc] {
+        let post = text("post");
+        assert!(!post.contains("struct Head local_"), "{post}");
+        assert!(post.contains("    struct Head obj"), "{post}");
+        assert!(post.contains("    uint8_t pad_8[0x40];"), "{post}");
+        assert!(post.contains(".length = 0x40;"), "{post}");
+        let plant = text("plant");
+        assert!(!plant.contains("struct Plant "), "{plant}");
+        assert!(plant.contains("struct Tree "), "{plant}");
+    }
+}
+
+/// `typed_rooms`: a prototype without parameters (`-g1`, `int64_t (*)()`) and
+/// one with `...` do not say that a call passes nothing. The callees hand
+/// their registers on, so the values stay, and with them the caller's own
+/// parameters.
+#[test]
+fn an_argument_a_callee_hands_on_stays() {
+    let scratch = fixtures::Scratch::new("types-handed-on");
+    let [msvc, gcc] = both_images_as(&scratch.0, "rooms", true);
+    let lines = |name: &str| {
+        let input = scratch.0.join(name);
+        let store = scratch.0.join(format!("{name}.store"));
+        let so = fixture(&format!("../typed_rooms/{name}"), &input);
+        let loaded = run(&store, &["types-load", so.to_str().unwrap()]);
+        let id = loaded["binary_id"].as_str().unwrap().to_owned();
+        Box::new(move |function: &str| {
+            run(&store, &["decompile", &id, function, "--readable"])["pseudocode"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }) as TextOf
+    };
+    let (fast, plain) = (lines("rooms_lines.so"), lines("rooms_lines0.so"));
+    // `f(a + 1, b * 2)`: both values, written there or in a variable.
+    let texts = [
+        (&msvc, "a"),
+        (&gcc, "a"),
+        (&fast, "rdi"),
+        (&plain, "local_10"),
+    ];
+    for (text, a) in texts {
+        for (name, callee) in [("passed", "passes("), ("hooked", "call_hook(")] {
+            let text = text(name);
+            let call = text
+                .lines()
+                .find(|line| line.starts_with("    return ") && line.contains(callee))
+                .unwrap_or_else(|| panic!("{name}:\n{text}"));
+            assert!(
+                call.contains(&format!("{a} + 1, ")) && text.contains(" * 2"),
+                "{name}:\n{text}"
+            );
+            let header = text.lines().find(|line| line.ends_with(") {")).unwrap();
+            assert_eq!(header.matches(", ").count(), 1, "{name}:\n{text}");
+        }
+    }
+    for text in [&fast, &plain] {
+        let summed = text("summed");
+        assert!(summed.contains("sum(3, "), "{summed}");
+        // Nor do they say that nothing is returned.
+        let post = text("post");
+        assert!(post.contains("return /*?*/ mail("), "{post}");
+    }
+}
+
 /// `typed_given`: `bare` and `bare_step` have no prototype of their own, but
 /// a call types their parameter: the header declares what the body reads.
 #[test]
