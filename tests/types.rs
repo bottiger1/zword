@@ -2516,6 +2516,25 @@ fn a_computed_index_names_the_element() {
     assert!(walk.contains("extern struct List *g_list;"), "{walk}");
 }
 
+/// `pair_number`: a member of a two-register result holds the bits of its
+/// register (`include/zword.h`), so a number stands in it as its bits: C
+/// would convert `1.5` to the integer 1.
+#[test]
+fn a_number_in_a_two_register_result_is_its_bits() {
+    let scratch = fixtures::Scratch::new("types-pair-number");
+    let so = fixture("../pair_number/pair.so", &scratch.0);
+    let store = scratch.0.join("store");
+    for (name, member) in [
+        ("fixed_rate", "/*double*/ __double_bits(1.5"),
+        ("bounds", "/*double*/ __double_bits(2.5"),
+        ("scaled", "/*double*/ __double_bits("),
+    ] {
+        let found = run(&store, &["decompile", so.to_str().unwrap(), name]);
+        let text = found["pseudocode"].as_str().unwrap();
+        assert!(text.contains(member), "{name}: {text}");
+    }
+}
+
 /// `typed_given`: `bare` and `bare_step` have no prototype of their own, but
 /// a call types their parameter: the header declares what the body reads.
 #[test]
