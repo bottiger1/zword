@@ -202,7 +202,7 @@ pub(crate) fn unread_assignments(lines: &[String]) -> std::collections::BTreeSet
                         condition, value, ..
                     } = use_of(line, &name)
                     && condition.is_empty()
-                    && pure(uncast(&value))
+                    && computes(uncast(&value))
                 {
                     line.clear();
                     out.insert(at + 1 + index);
@@ -227,17 +227,58 @@ fn jump_target(body: &[String], at: usize, value: &str, own: &[String]) -> bool 
     else {
         return false;
     };
-    let value = without_notes(value);
+    let Some((rest, index)) = table_entry(&without_notes(value)) else {
+        return false;
+    };
+    let index_loads = loads(&index, own);
+    let index = variables(&index);
+    let selected = variables(selector);
+    let variable = |word: &&String| numbered(word) || own.contains(word) && !integer_type(word);
+    !loads(&rest, own)
+        && !index_loads
+        && index
+            .iter()
+            .filter(variable)
+            .all(|word| selected.contains(word))
+        && index.iter().any(|word| variable(&word))
+}
+
+/// Whether `word` is of an integer type's name, as in a cast.
+fn integer_type(word: &str) -> bool {
+    word.ends_with("_t")
+        || matches!(
+            word,
+            "int" | "unsigned" | "signed" | "char" | "short" | "long" | "bool" | "_Bool"
+        )
+}
+
+/// `value` with 0 for its only read of a table, and the index read:
+/// `g_table[index]`, or, of a table in a code section, whose address prints
+/// by its distance from the image's header,
+/// `*(uint32_t*)(index * 4 + ((uint64_t)&__ImageBase + 0x1160))`.
+fn table_entry(value: &str) -> Option<(String, String)> {
+    const BASE: &str = "(uint64_t)&__ImageBase";
+    let ranges = code_ranges(value);
+    if let Some((before, _)) = value.split_once("*(uint32_t*)(") {
+        let open = before.len() + "*(uint32_t*)".len();
+        let close = closing(value, open, &ranges)?;
+        let (index, table) = value[open + 1..close].rsplit_once(" * 4 + ")?;
+        let offset = table
+            .strip_prefix(&format!("({BASE} + 0x"))?
+            .strip_suffix(')')?;
+        if offset.is_empty() || !offset.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let rest = format!("{before}0{}", &value[close + 1..]).replace(BASE, "0");
+        return Some((rest, index.to_owned()));
+    }
     let mut tables = value.match_indices("g_");
     let (Some((from, _)), None) = (tables.next(), tables.next()) else {
-        return false;
+        return None;
     };
-    let ranges = code_ranges(&value);
-    let Some(open) = value[from..].find('[').map(|open| from + open) else {
-        return false;
-    };
+    let open = value[from..].find('[').map(|open| from + open)?;
     if !identifier(&value[from..open]) {
-        return false;
+        return None;
     }
     let mut depth = 0usize;
     let close = value[open..]
@@ -250,20 +291,11 @@ fn jump_target(body: &[String], at: usize, value: &str, own: &[String]) -> bool 
                 _ => {}
             }
             (depth == 0).then_some(open + offset)
-        });
-    let Some(close) = close else {
-        return false;
-    };
-    let rest = format!("{}0{}", &value[..from], &value[close + 1..]);
-    let index = variables(&value[open + 1..close]);
-    let selected = variables(selector);
-    !loads(&rest, own)
-        && !loads(&value[open + 1..close], own)
-        && index
-            .iter()
-            .filter(|word| numbered(word))
-            .all(|word| selected.contains(word))
-        && index.iter().any(|word| numbered(word))
+        })?;
+    Some((
+        format!("{}0{}", &value[..from], &value[close + 1..]),
+        value[open + 1..close].to_owned(),
+    ))
 }
 
 /// Whether `text` is a name the printer makes for a value, `v12`.
@@ -403,7 +435,8 @@ fn never_read(body: &[String], own: &[String]) -> Vec<String> {
                 // A call is made without its result; a helper's (`_mm_`,
                 // `__`) says what the register holds.
                 Use::Assigned { value, .. } => {
-                    (pure(&value) && (!loads(&value, own) || jump_target(body, at, &value, own)))
+                    (computes(&value)
+                        && (!loads(&value, own) || jump_target(body, at, &value, own)))
                         || (single_call(uncast(&value)) && !uncast(&value).starts_with('_'))
                 }
             })
@@ -529,11 +562,16 @@ fn name_end(text: &str, at: usize) -> usize {
     }
 }
 
-/// The words of the parameter list of the declaration `header`.
+/// The words of the parameter list of the declaration `header`, but of the
+/// parameters that are references: reading one reads memory.
 fn parameters(header: &str) -> Vec<String> {
     let header = without_notes(header);
     let list = header.split_once('(').map_or("", |(_, list)| list);
-    words(list).map(|(_, word)| word.to_owned()).collect()
+    list.split(',')
+        .filter(|parameter| !parameter.contains('&'))
+        .flat_map(words)
+        .map(|(_, word)| word.to_owned())
+        .collect()
 }
 
 /// Whether an `operator` of `value` may stand before its one operand, as a
@@ -594,7 +632,7 @@ fn drop_unread(body: &mut Vec<String>, mut work: Vec<String>, own: &[String]) {
                     condition, value, ..
                 } => {
                     let only = uncast(value);
-                    ((pure(only) && (!loads(value, own) || jump_target(body, *at, value, own)))
+                    ((computes(only) && (!loads(value, own) || jump_target(body, *at, value, own)))
                         || single_call(only))
                         && (condition.is_empty() || guard(condition))
                 }
@@ -618,7 +656,7 @@ fn drop_unread(body: &mut Vec<String>, mut work: Vec<String>, own: &[String]) {
                     condition, value, ..
                 } => {
                     let value = uncast(&value);
-                    if pure(value) {
+                    if computes(value) {
                         if condition.is_empty() || idle(&condition["if ".len()..], own) {
                             remove_statement(body, at, own);
                         } else {
@@ -888,6 +926,14 @@ fn identifier(text: &str) -> bool {
         .is_some_and(|byte| !byte.is_ascii_digit())
         && text.bytes().all(ident_byte)
         && !text.is_empty()
+}
+
+/// [`pure`], or an entry of a table of the image ([`table_entry`]), whose
+/// address `pure` would take for a call's argument.
+fn computes(value: &str) -> bool {
+    pure(value)
+        || table_entry(&without_notes(value))
+            .is_some_and(|(rest, index)| pure(&rest) && pure(&index))
 }
 
 /// Whether `text` computes a value and does nothing else: it calls nothing
