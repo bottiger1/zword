@@ -148,6 +148,13 @@ fn declared(code: &str, first: usize) -> Option<Vec<(String, String)>> {
         .collect()
 }
 
+/// Whether `code` is a declaration that lists `name` and gives no value.
+pub(super) fn declares(code: &str, name: &str) -> bool {
+    declaration(code)
+        .and_then(|first| declared(code, first))
+        .is_some_and(|names| names.iter().any(|(_, declared)| declared == name))
+}
+
 /// An assignment that is a statement of its own.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Move {
@@ -1272,7 +1279,7 @@ impl Context<'_> {
 /// The integer casts and parentheses around all of `from..to` that a value
 /// under 2^31 comes through unchanged (casts to 4 bytes or more), as the
 /// range between them.
-fn uncast(code: &str, from: usize, to: usize) -> (usize, usize) {
+pub(super) fn uncast(code: &str, from: usize, to: usize) -> (usize, usize) {
     let (mut from, mut to) = (from, to);
     loop {
         to = from + code[from..to].trim_end().len();
@@ -1690,7 +1697,7 @@ impl Context<'_> {
 
 /// The C literal of the number whose bits an integer literal gives: a zero
 /// or a normal number, which its shortest digits read back to.
-fn float_literal(bits: u64, size: u64) -> Option<String> {
+pub(super) fn float_literal(bits: u64, size: u64) -> Option<String> {
     if size == 4 {
         let number = f32::from_bits(u32::try_from(bits).ok()?);
         (number == 0.0 || number.is_normal()).then(|| format!("{number:?}f"))

@@ -1,0 +1,287 @@
+use super::super::tests::flagged_texts;
+use super::*;
+
+/// Callees by address: how many parameters their code reads, and whether
+/// all of it was read. Every text is one of the readable view, or none is.
+struct Code(&'static [(u64, usize, bool)], bool);
+
+impl flow::World for Code {
+    fn text(&self, _entry: u64) -> Option<flow::Text> {
+        None
+    }
+
+    fn callers(&self, _entry: u64) -> Option<Vec<(u64, u64)>> {
+        None
+    }
+
+    fn readable(&self) -> bool {
+        self.1
+    }
+
+    fn parameters_read(
+        &self,
+        entry: u64,
+        _abi: &str,
+        _extra: std::ops::Range<usize>,
+        _all: bool,
+    ) -> Option<flow::ParametersRead> {
+        self.0
+            .iter()
+            .find(|(at, ..)| *at == entry)
+            .map(|&(_, count, whole)| flow::ParametersRead { count, whole })
+    }
+}
+
+fn shown(abi: Abi, prototypes: &[(&str, &str)], code: &Code, texts: &[&str]) -> Vec<String> {
+    flagged_texts(abi, prototypes, &[], 0x5000, &[], texts, Some(code))
+}
+
+/// The line `call` of a function of one parameter, shown.
+fn call(abi: Abi, prototype: &str, call: &str) -> String {
+    let code = Code(&[(0x6000, 0, true)], false);
+    let header = if abi.name == "win64" {
+        "void sub_5000(uint64_t rcx) {"
+    } else {
+        "void sub_5000(uint64_t rdi) {"
+    };
+    shown(
+        abi,
+        &[("0x6000", prototype)],
+        &code,
+        &[
+            header,
+            "    uint64_t v4 = 7;",
+            "    uint8_t v5 = 2;",
+            call,
+            "}",
+        ],
+    )[3]
+    .trim()
+    .to_owned()
+}
+
+/// A `bool` parameter reads the low byte of its register: 1 is `true`, the
+/// bits a caller leaves above it are none of it. A byte that is neither 0
+/// nor 1 keeps its value.
+#[test]
+fn a_bool_parameter_takes_the_byte_alone() {
+    for abi in [Abi::WIN64, Abi::SYSV_X86_64] {
+        for (given, wanted) in [
+            ("1", "true"),
+            ("0", "false"),
+            ("/*low 8*/ 1", "true"),
+            ("(v4 & 0xffffffffffffff00) | 1", "true"),
+            ("(v4 & 0xffffffffffffff00) | 0", "false"),
+            ("(v4 & 0xffffffffffffff00) | v5", "v5"),
+            ("(v4 & 0xffffffffffffff00) | (uint8_t)v4", "(uint8_t)v4"),
+            ("v5", "v5"),
+            ("v4", "(uint8_t)v4"),
+            ("v4 + 1", "(uint8_t)(v4 + 1)"),
+            ("2", "(uint8_t)(2)"),
+            // The bits above come of a call, which is made.
+            (
+                "(sub_7000() & 0xffffffffffffff00) | 1",
+                "(uint8_t)((sub_7000() & 0xffffffffffffff00) | 1)",
+            ),
+            // Not one byte: the sum is.
+            (
+                "(v4 & 0xffffffffffffff00) | v4 + 1",
+                "(uint8_t)((v4 & 0xffffffffffffff00) | v4 + 1)",
+            ),
+        ] {
+            assert_eq!(
+                call(abi, "void set(bool on)", &format!("    sub_6000({given});")),
+                format!("set({wanted});"),
+                "{given}"
+            );
+        }
+    }
+}
+
+/// The fifth argument of Microsoft x64 is a stack slot: the text has the
+/// bits of a `float` there, which C would convert as an integer.
+#[test]
+fn a_stack_slot_of_a_float_is_the_number() {
+    let line = |given: &str| {
+        call(
+            Abi::WIN64,
+            "void line(int a, int b, int c, int d, float t, double u)",
+            &format!("    sub_6000(1, 2, 3, 4, {given});"),
+        )
+    };
+    assert_eq!(
+        line("/*low 32*/ 0x3f800000, 0x4000000000000000"),
+        "line(1, 2, 3, 4, 1.0f, 2.0);"
+    );
+    assert_eq!(line("/*low 32*/ 0, 0"), "line(1, 2, 3, 4, 0.0f, 0.0);");
+    assert_eq!(
+        line("/*low 32*/ __float_bits(v7), __double_bits(v8)"),
+        "line(1, 2, 3, 4, v7, v8);"
+    );
+    assert_eq!(
+        line("/*low 32*/ v5, v4"),
+        "line(1, 2, 3, 4, __float_from_bits(v5), __double_from_bits(v4));"
+    );
+    // A NaN and a subnormal have no literal.
+    assert_eq!(
+        line("/*low 32*/ 0x7fc00000, 1"),
+        "line(1, 2, 3, 4, __float_from_bits(0x7fc00000), __double_from_bits(1));"
+    );
+    // The upper half of the slot is not the float's.
+    assert_eq!(
+        line("v4, v4"),
+        "line(1, 2, 3, 4, __float_from_bits((uint32_t)(v4)), __double_from_bits(v4));"
+    );
+}
+
+/// The place of an argument says that a prototype's `float` is passed in an
+/// XMM register; a value the text has as bits, or of the other width, keeps
+/// its note.
+#[test]
+fn an_argument_in_its_float_s_place_needs_no_note() {
+    let win = |given: &str| {
+        call(
+            Abi::WIN64,
+            "void scale(int a, float f, double d)",
+            &format!("    sub_6000(1, {given});"),
+        )
+    };
+    assert_eq!(
+        win("/*float*/ 1.5f, /*double*/ 2.5"),
+        "scale(1, 1.5f, 2.5);"
+    );
+    assert_eq!(
+        win("/*double*/ 1.5, /*double*/ 2.5"),
+        "scale(1, /*double*/ 1.5, /*double*/ 2.5);"
+    );
+    // System V lists it after the integers, wherever the prototype has it.
+    let sysv = |prototype: &str| {
+        call(
+            Abi::SYSV_X86_64,
+            prototype,
+            "    sub_6000(1, 2, /*float*/ 1.5f);",
+        )
+    };
+    assert_eq!(sysv("void f(int a, int b, float c)"), "f(1, 2, 1.5f);");
+    assert_eq!(
+        sysv("void f(int a, float c, int b)"),
+        "f(1, 2, /*float*/ 1.5f);"
+    );
+}
+
+/// Arguments past the prototype that code nobody read may take stay in the
+/// default text; the readable view shows the prototype's list and names the
+/// registers in a marked comment. A callee that reads them itself keeps
+/// them in both.
+#[test]
+fn registers_past_the_prototype_are_a_marked_guess() {
+    let prototypes = &[
+        ("0x6000", "uint64_t one(uint64_t a)"),
+        ("0x6100", "uint64_t two(uint64_t a)"),
+    ];
+    let texts = [
+        "uint64_t sub_5000(uint64_t rcx, uint64_t rdx) {",
+        "    sub_6000(rcx, rdx, 5);",
+        "    return sub_6100(rcx, rdx);",
+        "}",
+    ];
+    for (readable, first) in [
+        (false, "    one(rcx, rdx, 5);"),
+        (true, "    one(rcx /*~ also rdx, r8 */);"),
+    ] {
+        let code = Code(&[(0x6000, 1, false), (0x6100, 2, true)], readable);
+        let shown = shown(Abi::WIN64, prototypes, &code, &texts);
+        assert_eq!(shown[1], first);
+        assert_eq!(shown[2], "    return two(rcx, rdx);");
+    }
+    // Code that was not read at all may read them itself.
+    let shown = shown(Abi::WIN64, prototypes, &Code(&[], true), &texts);
+    assert_eq!(shown[1], "    one(rcx, rdx, 5);");
+}
+
+/// A register the prototype does not have, which only a call's guessed
+/// arguments and a value nothing else reads name, is no parameter.
+#[test]
+fn a_register_read_for_nothing_is_no_parameter() {
+    let prototypes = &[
+        ("0x5000", "void top(uint64_t a)"),
+        ("0x6000", "uint64_t one(uint64_t a)"),
+    ];
+    let code = Code(&[(0x6000, 1, false)], true);
+    let texts = |last: &'static str| {
+        [
+            "uint64_t sub_5000(uint64_t rcx, uint64_t rdx) {",
+            "    uint64_t v1 = rdx;",
+            "    sub_6000(rcx, v1);",
+            last,
+            "}",
+        ]
+    };
+    let dropped = shown(Abi::WIN64, prototypes, &code, &texts("    return;"));
+    assert_eq!(dropped[0], "void top(uint64_t a) {");
+    assert_eq!(dropped[2], "    one(a /*~ also rdx */);");
+    let read = shown(Abi::WIN64, prototypes, &code, &texts("    g_10 = v1;"));
+    assert!(read[0].contains("rdx"), "{read:?}");
+}
+
+/// The result of a function that returns nothing: the call stands alone
+/// where nothing reads the variable before its next value. Where something
+/// does, RAX has what the code left there, and the text keeps saying so.
+#[test]
+fn a_call_that_returns_nothing_gives_no_value() {
+    let prototypes = &[("0x6000", "void put(uint64_t a)")];
+    let code = Code(&[(0x6000, 1, true)], false);
+    let run = |body: &[&str]| {
+        let mut texts = vec!["uint64_t sub_5000(uint64_t rcx) {"];
+        texts.extend(body);
+        texts.push("}");
+        shown(Abi::WIN64, prototypes, &code, &texts)
+    };
+    let joined = [
+        "    uint64_t v1 = 5;",
+        "    if (rcx != 0) {",
+        "        v1 = sub_6000(rcx);",
+        "    }",
+        "    v1 = rcx + 1;",
+        "    return v1;",
+    ];
+    assert_eq!(run(&joined)[3], "        put(rcx);");
+    // Read before it gets another value.
+    let mut read = joined;
+    read[4] = "    v1 = v1 + 1;";
+    assert_eq!(run(&read)[3], "        v1 = put(rcx);");
+    // Another value on one way only.
+    let mut one = joined;
+    one[4] = "    if (rcx == 9) v1 = rcx + 1;";
+    assert_eq!(run(&one)[3], "        v1 = put(rcx);");
+    // The way round a loop reads it.
+    let looped = [
+        "    uint64_t v1 = 5;",
+        "    while (rcx != 0) {",
+        "        rcx = rcx - v1;",
+        "        v1 = sub_6000(rcx);",
+        "    }",
+        "    v1 = 3;",
+        "    return v1;",
+    ];
+    assert_eq!(run(&looped)[4], "        v1 = put(rcx);");
+    // A way out of the loop passes the next value by.
+    let left = [
+        "    uint64_t v1 = 5;",
+        "    while (rcx != 0) {",
+        "        if (rcx == 4) {",
+        "            v1 = sub_6000(rcx);",
+        "            break;",
+        "        }",
+        "        v1 = 3;",
+        "        rcx = v1;",
+        "    }",
+        "    return v1;",
+    ];
+    assert_eq!(run(&left)[4], "            v1 = put(rcx);");
+    // Declared with it and named nowhere else.
+    assert_eq!(
+        run(&["    uint64_t v2 = sub_6000(rcx);", "    return 1;"])[1],
+        "    put(rcx);"
+    );
+}

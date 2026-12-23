@@ -364,11 +364,15 @@ pub fn apply_framed_with(
 ) -> Guesses {
     let mut guesses = prior.clone();
     if whole {
-        if let (Some(at), Some(stack)) = (declaration(lines), stack) {
-            guesses.add(
-                Candidate::StackFrame,
-                super::stack_objects::apply(lines, at, stack, private_slots),
-            );
+        if let Some(mut stack) = stack.cloned() {
+            let typed;
+            (stack.typed, typed) = super::stack_types::retype_locals(lines, &stack.typed);
+            if let Some(at) = declaration(lines) {
+                guesses.add(
+                    Candidate::StackFrame,
+                    typed + super::stack_objects::apply(lines, at, &stack, private_slots),
+                );
+            }
         }
         let unordered = unordered_operands(lines);
         let mut compares = 0;
@@ -404,6 +408,7 @@ pub fn apply_framed_with(
         guesses.add(Candidate::ByteArgument, byte_arguments(lines));
         guesses.add(Candidate::FloatResult, float_results(lines));
         super::unread_text::drop_unread_values(lines);
+        super::unread_text::drop_last_return(lines);
         guesses.add(Candidate::NoIntegerArguments, no_integer_arguments(lines));
         guesses.add(
             Candidate::PositionRegister,
@@ -2096,7 +2101,7 @@ fn likely_void(lines: &mut Vec<String>) -> usize {
 
 /// `expression` as RAX with only its low byte written,
 /// `(upper & 0xffffffffffffff00) | low`: (upper, low).
-pub(super) fn byte_merge(expression: &str) -> Option<(&str, &str)> {
+pub(crate) fn byte_merge(expression: &str) -> Option<(&str, &str)> {
     if !expression.starts_with('(') {
         return None;
     }

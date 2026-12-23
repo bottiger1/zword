@@ -86,6 +86,10 @@ pub struct StackFacts {
     /// parameter or a local, never an unnamed argument, which a program has
     /// no name to write by.
     pub rewritten: BTreeSet<i64>,
+    /// The types of its stack objects, by their offset from the entry stack
+    /// pointer, that the prototypes of its callees give
+    /// (`super::stack_types`).
+    pub typed: std::collections::BTreeMap<i64, super::stack_types::ObjectType>,
     /// The slots it may have stored in when it jumps out of its graph: they
     /// are the arguments of a tail call then, which the target reads. The
     /// home space is the target's own.

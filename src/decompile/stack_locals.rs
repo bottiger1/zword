@@ -77,7 +77,7 @@ fn unsigned(bytes: i64) -> Option<&'static str> {
     })
 }
 
-fn integral(spelling: &str) -> bool {
+pub(super) fn integral(spelling: &str) -> bool {
     matches!(
         spelling,
         "uint8_t"
@@ -304,9 +304,20 @@ pub(super) fn stored(before: &str, after: &str) -> bool {
         || address_taken(before)
 }
 
+/// Whether the access at `span` of `line` has to name the bytes: it is
+/// written, has its address taken, or is what a callee takes by reference,
+/// `f(*(int64_t *)(rsp - 0x10))` as the prototype has it spelled
+/// (`types::present::references`): of a cast the callee would change a copy.
+pub(super) fn needs_place(line: &str, span: &std::ops::Range<usize>) -> bool {
+    stored(&line[..span.start], &line[span.end..])
+        || line[span.clone()].starts_with("*(")
+            && line[span.clone()].contains(" *)")
+            && call_argument(line, span.start, span.end)
+}
+
 /// `&` right before an access: the unary operator, as the printer puts a
 /// space after the binary ones.
-fn address_taken(before: &str) -> bool {
+pub(super) fn address_taken(before: &str) -> bool {
     before.ends_with('&')
 }
 
@@ -425,8 +436,7 @@ fn typed(occurrences: &[&Occurrence]) -> Option<Vec<(i64, String, i64)>> {
 }
 
 fn is_stored(lines: &[String], occurrence: &Occurrence) -> bool {
-    let line = &lines[occurrence.line];
-    stored(&line[..occurrence.span.start], &line[occurrence.span.end..])
+    needs_place(&lines[occurrence.line], &occurrence.span)
 }
 
 /// The frame bytes `below` (every use of one in the text) as locals: `None`

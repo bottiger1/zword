@@ -92,8 +92,10 @@ use crate::{
     },
 };
 
+mod calls;
 mod own;
 mod references;
+mod stack;
 
 /// One replacement of a byte range of a stored line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -383,6 +385,25 @@ struct Context<'a> {
     /// A call's arguments no parameter of its callee's prototype takes
     /// are not shown.
     extra_arguments_dropped: bool,
+    /// The readable view, of the whole function: arguments past a callee's
+    /// prototype that its code is not proven to leave alone are named in a
+    /// marked comment ([`calls::BEYOND`]).
+    readable: bool,
+    /// Where an argument list was cut to its prototype by a guess, with the
+    /// comment that says so.
+    beyond_prototype: std::cell::RefCell<HashMap<usize, String>>,
+    /// The lines that only give a value to a variable nothing reads once
+    /// the arguments edited away are gone ([`calls::unread_lines`]).
+    unread_lines: BTreeSet<usize>,
+    /// The parameters of the stored header the text names nowhere once
+    /// those arguments are gone ([`calls::unnamed_params`]).
+    unnamed_params: BTreeSet<String>,
+    /// The frame slots the text also reaches by their address
+    /// ([`Self::plan_slots`]): their name would stand beside it.
+    aliased_slots: HashSet<i64>,
+    /// By line, the `v1 = ` before a call that returns nothing, where
+    /// nothing reads the variable ([`Self::plan_void_results`]).
+    void_calls: HashMap<usize, (usize, usize)>,
     /// The variables whose one value is the result of a direct call, by
     /// the callee.
     result_vars: HashMap<String, u64>,
@@ -1010,7 +1031,10 @@ pub(crate) fn apply(
     neighbours: Option<&dyn flow::World>,
     held: Option<&str>,
 ) -> Option<Applied> {
-    let shown = |lines: &[SourceLine], header: Header, prototype: Option<(bool, bool)>| {
+    let shown_with = |lines: &[SourceLine],
+                      header: Header,
+                      prototype: Option<(bool, bool)>,
+                      unread: &(BTreeSet<usize>, BTreeSet<String>)| {
         apply_under(
             set,
             binary_id,
@@ -1023,7 +1047,11 @@ pub(crate) fn apply(
             held,
             header,
             prototype,
+            unread,
         )
+    };
+    let shown = |lines: &[SourceLine], header: Header, prototype: Option<(bool, bool)>| {
+        shown_with(lines, header, prototype, &Default::default())
     };
     // Every page shows the header, or none does.
     let paged = !function.is_empty() && function.len() != lines.len();
@@ -1032,6 +1060,30 @@ pub(crate) fn apply(
         Header::Prototype,
         None,
     )?;
+    // The readable view leaves out what nothing reads
+    // (`decompile::unread_text`): a register only such a line names is none
+    // the prototype has to declare. Nor is one that only arguments named
+    // whose callee does not read it, and which the text no longer shows.
+    if !(whole.declares && whole.prototype.0)
+        && !paged
+        && set
+            .get(store::SIGNATURE, &annotations::address_key(entry))
+            .is_some()
+    {
+        let unread = if neighbours.is_some_and(|neighbours| neighbours.readable()) {
+            calls::unread_lines(lines, &whole.edits)
+        } else {
+            BTreeSet::new()
+        };
+        let unnamed = calls::unnamed_params(lines, &whole.edits, &unread, entry);
+        if !(unread.is_empty() && unnamed.is_empty())
+            && let Some(again) = shown_with(lines, Header::Prototype, None, &(unread, unnamed))
+            && again.declares
+            && again.prototype.0
+        {
+            return Some(again);
+        }
+    }
     match (whole.declares, paged) {
         (true, false) => Some(whole),
         (true, true) => shown(lines, Header::Prototype, Some(whole.prototype)),
@@ -1067,6 +1119,7 @@ fn apply_under(
     held: Option<&str>,
     kept: Header,
     prototype: Option<(bool, bool)>,
+    (unread, unnamed): &(BTreeSet<usize>, BTreeSet<String>),
 ) -> Option<Applied> {
     if !has_types(set) {
         return None;
@@ -1131,6 +1184,13 @@ fn apply_under(
         header: kept,
         stored_params: HashMap::new(),
         extra_arguments_dropped: false,
+        readable: function.len() == lines.len()
+            && neighbours.is_some_and(|neighbours| neighbours.readable()),
+        beyond_prototype: Default::default(),
+        unread_lines: unread.clone(),
+        unnamed_params: unnamed.clone(),
+        aliased_slots: HashSet::new(),
+        void_calls: HashMap::new(),
         result_vars: HashMap::new(),
         bools: std::cell::RefCell::new(Vec::new()),
         plain: std::cell::RefCell::new(Vec::new()),
@@ -1178,6 +1238,7 @@ fn apply_under(
     });
     context.vars = loaded.vars.clone();
     context.slots = loaded.slots.clone();
+    context.plan_slots(if function.is_empty() { lines } else { function });
     let signature = loaded.signature.clone();
     let result = signature
         .as_ref()
@@ -1306,8 +1367,11 @@ fn apply_under(
             }
         }
     }
-    for line in lines {
-        if line.text.ends_with(") {") || line.text.starts_with("//") {
+    for (at, line) in lines.iter().enumerate() {
+        if line.text.ends_with(") {")
+            || line.text.starts_with("//")
+            || context.unread_lines.contains(&at)
+        {
             continue;
         }
         for (index, token) in line.tokens.iter().enumerate() {
@@ -1331,6 +1395,16 @@ fn apply_under(
         }
     }
     context.plan_locals(function, &body, held);
+    if function.len() == lines.len() {
+        let void = kept == Header::Prototype
+            && signature
+                .as_ref()
+                .is_some_and(|(_, sig, _)| matches!(sig.ret, None | Some(Ty::Void)));
+        context.plan_void_results(function, void);
+        if let Some(neighbours) = neighbours.filter(|neighbours| neighbours.readable()) {
+            neighbours.keep_stack_types(entry, context.stack_types(function));
+        }
+    }
     let mut places = Vec::with_capacity(lines.len());
     let mut arguments = Vec::with_capacity(lines.len());
     let mut edits = Vec::with_capacity(lines.len());
@@ -1376,11 +1450,16 @@ fn apply_under(
             context.line(line, &mut line_edits);
             context.float_return(line, &mut line_edits);
             context.float_argument_values(line, &mut line_edits);
-            context.void_result(
-                line,
-                result.as_ref(),
-                (function.len() == lines.len()).then_some((lines, index)),
-            );
+            context.placed_floats(line, &mut line_edits);
+            if context.void_calls.contains_key(&edits.len()) {
+                context.void_call(line, edits.len(), &mut line_edits);
+            } else {
+                context.void_result(
+                    line,
+                    result.as_ref(),
+                    (function.len() == lines.len()).then_some((lines, index)),
+                );
+            }
             context.bool_return(&line.text, &mut line_edits);
             context.own_types(line, &mut line_edits);
             context.carried_params(line, &mut line_edits);
@@ -1444,6 +1523,23 @@ fn apply_under(
         .and_then(|ret| context.enum_of_type(ret));
     context.enumerators(lines, &places, &mut edits, returned.as_ref());
     context.enum_variables(lines, function, &arguments, &mut edits, returned.as_ref());
+    for (line, edits) in lines.iter().zip(&mut edits) {
+        context.enum_return(line, returned.as_ref(), edits);
+    }
+    if header_done
+        && signature
+            .as_ref()
+            .is_some_and(|(_, sig, _)| matches!(sig.ret, None | Some(Ty::Void)))
+    {
+        for (index, (line, edits)) in lines.iter().zip(&mut edits).enumerate() {
+            let last = lines.get(index + 1).is_some_and(|next| next.text == "}");
+            calls::void_return(line, last, edits);
+        }
+    }
+    let labels = function.len() == lines.len() && calls::plain_labels(lines, &edits);
+    for (line, edits) in lines.iter().zip(&mut edits) {
+        context.enum_conversions(line, labels, edits);
+    }
     // A `float` or `double` parameter every read of which shows it is no
     // register the caller left: the `// assumes:` line no longer says so,
     // nor of a register read only in arguments the text leaves out.
@@ -1904,7 +2000,7 @@ fn unread_registers(
                     return false;
                 }
                 let left_out = edits.iter().any(|edit| {
-                    edit.text.is_empty()
+                    (edit.text.is_empty() || edit.text.starts_with(calls::BEYOND))
                         && edit.kind == "argument"
                         && edit.start <= at
                         && end <= edit.end
@@ -3142,7 +3238,9 @@ impl Context<'_> {
             })
             .collect();
         (header + 1..lines.len())
-            .filter(|&index| !lines[index].text.starts_with("//"))
+            .filter(|index| {
+                !lines[*index].text.starts_with("//") && !self.unread_lines.contains(index)
+            })
             .all(|index| {
                 let body = code(index);
                 let used = names_of(&body);
@@ -3307,6 +3405,7 @@ impl Context<'_> {
         self.float_reads.borrow_mut().clear();
         self.places.borrow_mut().clear();
         self.enum_arguments.borrow_mut().clear();
+        self.beyond_prototype.borrow_mut().clear();
         let mut tokens: Vec<_> = line.tokens.iter().collect();
         tokens.sort_by_key(|token| token.start);
         let mut covered = 0usize;
@@ -3318,6 +3417,8 @@ impl Context<'_> {
         // the arguments of the line no parameter takes.
         let mut prototyped: Vec<LineEdit> = Vec::new();
         let mut removed: Vec<(usize, usize)> = Vec::new();
+        // The parts of arguments a parameter's type leaves out or respells.
+        let mut cut: Vec<LineEdit> = Vec::new();
         for (index, token) in tokens.iter().enumerate() {
             let start = token.start as usize;
             if start < covered {
@@ -3514,6 +3615,7 @@ impl Context<'_> {
                             start + original.len(),
                             &signature,
                             &mut arguments,
+                            &mut cut,
                         );
                         self.float_arguments(
                             text,
@@ -3589,18 +3691,29 @@ impl Context<'_> {
             }) {
                 continue;
             }
-            self.extra_arguments_dropped = true;
+            let beyond = self.beyond_prototype.borrow_mut().remove(&from);
+            self.extra_arguments_dropped |= beyond.is_none();
             prototyped.push(LineEdit {
                 start: from,
                 end: to,
                 was: text[from..to].to_owned(),
-                text: String::new(),
+                text: beyond.unwrap_or_default(),
                 kind: "argument",
             });
         }
         if !prototyped.is_empty() {
             edits.extend(prototyped);
             edits.sort_by_key(|edit| (edit.start, edit.end));
+        }
+        for change in cut {
+            own::replace(
+                edits,
+                text,
+                change.start,
+                change.end,
+                change.text,
+                change.kind,
+            );
         }
         self.settle_sums(text, edits);
     }
@@ -3621,6 +3734,7 @@ impl Context<'_> {
         after: usize,
         signature: &Signature,
         out: &mut Vec<LineEdit>,
+        cut: &mut Vec<LineEdit>,
     ) {
         if !matches!(self.abi.name, "sysv-x86_64" | "win64") {
             return;
@@ -3698,19 +3812,7 @@ impl Context<'_> {
             }
             let start = from + (text[from..to].len() - text[from..to].trim_start().len());
             let end = start + argument.len();
-            let insert = |at: usize, new: &str| LineEdit {
-                start: at,
-                end: at,
-                text: new.to_owned(),
-                kind: "argument",
-                was: String::new(),
-            };
-            if is_identifier(argument) {
-                out.push(insert(start, "(uint8_t)"));
-            } else {
-                out.push(insert(start, "(uint8_t)("));
-                out.push(insert(end, ")"));
-            }
+            self.bool_argument(text, (start, end), out, cut);
         }
     }
 }
@@ -3855,7 +3957,7 @@ fn returned_literals(code: &str) -> Vec<(usize, usize, Option<u64>)> {
         let Some(semi) = code[search..].find(';').map(|at| search + at) else {
             break;
         };
-        let mut at = search;
+        let mut at = search + code[search..].len() - code[search..].trim_start().len();
         let mut width: Option<u64> = None;
         // Integer casts.
         while let Some(close) = code[at..semi]
@@ -4104,8 +4206,9 @@ impl Context<'_> {
                     (start, start + usize::from(token.len))
                 })
                 .collect();
+            // `return /*?*/ 3;`: the note stays in front of the name.
             let returned_spans = if returned.is_some() {
-                returned_literals(code)
+                returned_literals(operand::code(code).as_deref().unwrap_or(code))
             } else {
                 Vec::new()
             };
@@ -4381,9 +4484,10 @@ impl Context<'_> {
         if folded || imported && dropped.is_empty() {
             return None;
         }
-        let forwarded = dropped
-            .iter()
-            .all(|name| self.forwarded_only.get(name).is_none_or(|whole| *whole));
+        let forwarded = dropped.iter().all(|name| {
+            self.unnamed_params.contains(name)
+                || self.forwarded_only.get(name).is_none_or(|whole| *whole)
+        });
         let undeclared = placed.iter().all(|(register, index)| {
             stored.contains(register)
                 || !self.caller_left_reads.contains(*register)
@@ -4560,6 +4664,21 @@ impl Context<'_> {
             }
             reads.is_some_and(|reads| fits(&reads) && reads.whole)
         };
+        // The callee's own code takes no more; code it leaves to may, which
+        // the comment of the readable view says.
+        if !applies
+            && self.readable
+            && removed.len() > kept_removed
+            && reads.is_some_and(|reads| fits(&reads))
+            && let Some(beyond) = self.beyond(parameters..passed)
+        {
+            for (from, _) in &removed[kept_removed..] {
+                self.beyond_prototype
+                    .borrow_mut()
+                    .insert(*from, beyond.clone());
+            }
+            return;
+        }
         if !applies {
             out.truncate(kept);
             removed.truncate(kept_removed);
@@ -4594,11 +4713,7 @@ impl Context<'_> {
         {
             return;
         }
-        let folded = self
-            .set
-            .get(store::SIGNATURE, &annotations::address_key(callee))
-            .is_some_and(|entry| store::unpack(&entry.value)["folded_passing_differs"] == true);
-        if folded {
+        if self.folded(callee) {
             return;
         }
         // Each parameter: its bytes, whether floating-point, its enum.
@@ -4648,7 +4763,11 @@ impl Context<'_> {
             if spans
                 .iter()
                 .zip(&params)
-                .any(|(span, (_, float, _, _))| floats(span) != *float)
+                .enumerate()
+                .any(|(index, (span, (_, float, _, _)))| {
+                    // A stack slot holds the number's bits.
+                    floats(span) != *float && !(*float && index >= 4)
+                })
             {
                 return;
             }
@@ -4704,12 +4823,15 @@ impl Context<'_> {
             return;
         }
         for (&(from, to), (size, float, pointer, ty)) in spans.iter().zip(&params) {
-            if *float || *pointer {
-                continue;
-            }
             let lead = text[from..to].len() - text[from..to].trim_start().len();
             let mut at = from + lead;
             let end = from + text[from..to].trim_end().len();
+            if *float && !floats(&(from, to)) {
+                self.stack_number(text, (at, end), *size, out);
+            }
+            if *float || *pointer {
+                continue;
+            }
             // `/*low 32*/ `: the bits the caller wrote.
             let mut written = None;
             if let Some(rest) = text[at..end].strip_prefix("/*low ")
@@ -5055,6 +5177,9 @@ impl Context<'_> {
             return;
         }
         let expression = &text[at..semi];
+        if self.bool_byte(text, (at, semi), edits) {
+            return;
+        }
         if ["(uint8_t)", "(int8_t)", "(bool)", "(_Bool)"]
             .iter()
             .any(|cast| expression.starts_with(cast))
@@ -10375,7 +10500,8 @@ impl Context<'_> {
                     && ident == self.stack_pointer
                 {
                     let var = self.slots.get(&offset)?.clone();
-                    if self.size_of(&var.ty) != Some(*size)
+                    if self.aliased_slots.contains(&offset)
+                        || self.size_of(&var.ty) != Some(*size)
                         || self.floating(&var.ty) != *float
                         || self.names_a_parameter(&var)
                     {
@@ -11675,7 +11801,7 @@ mod tests {
 
     /// [`folded_texts`] with the flags `flags` (entry, member) set on the
     /// stored signatures and the other functions' texts `world` gives.
-    fn flagged_texts(
+    pub(super) fn flagged_texts(
         abi: Abi,
         prototypes: &[(&str, &str)],
         flags: &[(&str, &str)],
@@ -14159,7 +14285,7 @@ mod tests {
     fn a_void_or_float_call_gives_no_integer() {
         for body in [
             "    return sub_2700(3);",
-            "    v1 = sub_2700(3);",
+            "    v1 = sub_2700(3); *(uint64_t*)rsi = v1;",
             "    if ((int32_t)sub_2700(3) > 3) v1 = 2;",
             "    if (rsi == 0) return /*?*/ sub_2700(3) /* arguments inferred */;",
             "    sub_2800(sub_2700(3));",
@@ -14172,6 +14298,8 @@ mod tests {
             "    if (rsi == 0) sub_2700(3);",
             "    else sub_2700(3);",
             "    v1 = 3; sub_2700(3);",
+            // Nothing reads what RAX holds.
+            "    v1 = sub_2700(3);",
             "    return sub_2800(3);",
         ] {
             let (_, unproven) = returned_as("int", &["    uint64_t v1;", body]);

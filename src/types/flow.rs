@@ -1248,6 +1248,14 @@ pub(crate) trait World {
     fn bound(&self, _address: u64) -> Option<u64> {
         None
     }
+    /// Whether the text is shown in the readable view, which marks its
+    /// guesses (`crate::decompile::guesses`).
+    fn readable(&self) -> bool {
+        false
+    }
+    /// Keeps the types of the stack objects of the function at `entry` for
+    /// the readable view of it (`crate::decompile::stack_types`).
+    fn keep_stack_types(&self, _entry: u64, _types: crate::onecall::StackTypes) {}
     /// The parameters the code of the function at `entry` reads under the
     /// ABI named `abi`, whether or not [`World::text`] gives its text. Of a
     /// long function only the first part is read, unless `all` asks for it.
@@ -1697,6 +1705,14 @@ impl<'s> Stored<'s> {
 }
 
 impl World for Stored<'_> {
+    fn readable(&self) -> bool {
+        self.session.readable_shown.get()
+    }
+
+    fn keep_stack_types(&self, entry: u64, types: crate::onecall::StackTypes) {
+        self.session.stack_types.replace(Some((entry, types)));
+    }
+
     fn bound(&self, address: u64) -> Option<u64> {
         type Slots = std::sync::Mutex<Vec<(String, Arc<HashMap<u64, u64>>)>>;
         static SLOTS: std::sync::OnceLock<Slots> = std::sync::OnceLock::new();

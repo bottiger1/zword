@@ -163,6 +163,107 @@ pub(super) fn drop_unread_values(lines: &mut Vec<String>) {
     }
 }
 
+/// Leaves out the `return;` a function declared `void` ends with.
+pub(super) fn drop_last_return(lines: &mut Vec<String>) {
+    let Some(at) = super::guesses::declaration(lines) else {
+        return;
+    };
+    let void = lines[at].starts_with("void ");
+    let Some(end) = lines[at..].iter().position(|line| line == "}") else {
+        return;
+    };
+    let last = at + end - 1;
+    // A label needs a statement after it.
+    if void && last > at + 1 && lines[last] == "    return;" && !lines[last - 1].ends_with(':') {
+        lines.remove(last);
+    }
+}
+
+/// The lines of the function `lines` that [`drop_unread_values`] leaves out
+/// whole: assignments of a value that does nothing else to a variable
+/// nothing reads, or only such lines do.
+pub(crate) fn unread_assignments(lines: &[String]) -> std::collections::BTreeSet<usize> {
+    let mut out = std::collections::BTreeSet::new();
+    let Some(at) = super::guesses::declaration(lines) else {
+        return out;
+    };
+    let Some(end) = lines[at + 1..].iter().position(|line| line == "}") else {
+        return out;
+    };
+    let mut body = lines[at + 1..at + 1 + end].to_vec();
+    loop {
+        let before = out.len();
+        for name in never_read(&body) {
+            for (index, line) in body.iter_mut().enumerate() {
+                if mentions(line, &name)
+                    && let Use::Assigned {
+                        condition, value, ..
+                    } = use_of(line, &name)
+                    && condition.is_empty()
+                    && pure(uncast(&value))
+                {
+                    line.clear();
+                    out.insert(at + 1 + index);
+                }
+            }
+        }
+        if out.len() == before {
+            return out;
+        }
+    }
+}
+
+/// Whether `value`, given to a variable on line `at` of `body`, is the
+/// target a jump table gives for the `switch` on the next line: the table's
+/// entry for the selector is read to jump there, and by nothing else where
+/// the variable is not read.
+fn jump_target(body: &[String], at: usize, value: &str) -> bool {
+    let Some(selector) = body
+        .get(at + 1)
+        .and_then(|next| next.trim().strip_prefix("switch ("))
+        .and_then(|rest| rest.strip_suffix(") {"))
+    else {
+        return false;
+    };
+    let value = without_notes(value);
+    let mut tables = value.match_indices("g_");
+    let (Some((from, _)), None) = (tables.next(), tables.next()) else {
+        return false;
+    };
+    let ranges = code_ranges(&value);
+    let Some(open) = value[from..].find('[').map(|open| from + open) else {
+        return false;
+    };
+    if !identifier(&value[from..open]) {
+        return false;
+    }
+    let mut depth = 0usize;
+    let close = value[open..]
+        .bytes()
+        .enumerate()
+        .find_map(|(offset, byte)| {
+            match byte {
+                b'[' if in_code(&ranges, open + offset) => depth += 1,
+                b']' if in_code(&ranges, open + offset) => depth -= 1,
+                _ => {}
+            }
+            (depth == 0).then_some(open + offset)
+        });
+    let Some(close) = close else {
+        return false;
+    };
+    let rest = format!("{}0{}", &value[..from], &value[close + 1..]);
+    let index = variables(&value[open + 1..close]);
+    let selected = variables(selector);
+    !loads(&rest)
+        && !loads(&value[open + 1..close])
+        && index
+            .iter()
+            .filter(|word| numbered(word))
+            .all(|word| selected.contains(word))
+        && index.iter().any(|word| numbered(word))
+}
+
 /// Whether `text` is a name the printer makes for a value, `v12`.
 fn numbered(text: &str) -> bool {
     text.strip_prefix('v')
@@ -291,14 +392,15 @@ fn never_read(body: &[String]) -> Vec<String> {
     unread.sort_unstable();
     unread.retain(|name| {
         body.iter()
-            .filter(|line| mentions(line, name))
-            .all(|line| match use_of(line, name) {
+            .enumerate()
+            .filter(|(_, line)| mentions(line, name))
+            .all(|(at, line)| match use_of(line, name) {
                 Use::Read => false,
                 Use::Declared | Use::Noted => true,
                 // A call is made without its result; a helper's (`_mm_`,
                 // `__`) says what the register holds.
                 Use::Assigned { value, .. } => {
-                    (pure(&value) && !loads(&value))
+                    (pure(&value) && (!loads(&value) || jump_target(body, at, &value)))
                         || (single_call(uncast(&value)) && !uncast(&value).starts_with('_'))
                 }
             })
@@ -321,6 +423,11 @@ fn loads(value: &str) -> bool {
         || dereferences(&value)
         || variables(&value).iter().any(|word| {
             !(numbered(word)
+                // What the function received in a register.
+                || matches!(
+                    word.as_str(),
+                    "rcx" | "rdx" | "r8" | "r9" | "rdi" | "rsi"
+                )
                 || word.starts_with("unknown_")
                 || word.starts_with("_mm_")
                 || word.ends_with("_t")
@@ -507,6 +614,11 @@ fn guard(text: &str) -> bool {
 }
 
 /// Whether `line` names `name`, in code or in a comment.
+/// Where the code of `line` names `name`.
+pub(super) fn places(line: &str, name: &str) -> Vec<usize> {
+    identifier_places(line, name, &code_ranges(line))
+}
+
 fn mentions(line: &str, name: &str) -> bool {
     line.match_indices(name).any(|(at, _)| {
         !line[..at].bytes().next_back().is_some_and(ident_byte)
