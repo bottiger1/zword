@@ -16,23 +16,25 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
 };
 
-use iced_x86::{Instruction, Mnemonic, OpKind};
+use iced_x86::{Instruction, OpKind};
 use serde_json::{Value, json};
 
 use super::{
     Diff,
+    contents::Contents,
     features::{Features, VTable},
     function_ref,
     matcher::{Pair, change, observed_name, thunk_import},
+    operands, places,
     shifts::{self, Kind, hex},
     weak::whole,
 };
-use crate::{function_index::FunctionIndex, image::Image};
+use crate::function_index::FunctionIndex;
 
 /// Additions named for one pair or shift.
 const MAX_NAMED: usize = 4;
 
-pub(super) const NOTE: &str = "explained_by virtual_slots_moved: the two functions have the same instructions, padding aside, and every operand that differs is the slot of a call through a table that an object points to. slots has each old slot and the new one. added names the functions that classes of the new build have in slots which the old build's lack (classes: in how many classes); with them each virtual function of slots that was at old is at new. More than one entry in added: any of them would do. all_but, where it is there, names the kinds of change listed for the row that this says nothing of. It is likely and not proven: the code does not say of which class the called object is, so a call that was changed to another function whose slot lies as far off would read the same.";
+pub(super) const NOTE: &str = "explained_by virtual_slots_moved: the two functions have the same instructions, padding aside, and every number in them that differs is the slot of a call through a table that an object points to. slots has each old slot and the new one. added names the functions that classes of the new build have in slots which the old build's lack (classes: in how many classes); with them each virtual function of slots that was at old is at new. More than one entry in added: any of them would do. all_but, where it is there, names the kinds of change that this says nothing of: those listed for the row, and what an instruction refers to other than in the old build (two arguments that changed places). not_proven names what of the functions could not be shown to be the same. Only a row without all_but and without not_proven has nothing else that differs. It is likely and not proven: the code does not say of which class the called object is, nor that the table is one of a class and not a structure of function pointers, so a call that was changed to another function whose slot lies as far off would read the same.";
 
 /// One build's tables.
 #[derive(Clone, Copy)]
@@ -51,7 +53,6 @@ struct Added {
 }
 
 pub(super) struct Slots<'a> {
-    old: Side<'a>,
     new: Side<'a>,
     added: Vec<Added>,
 }
@@ -144,20 +145,30 @@ fn inserted(left: usize, right: usize, same: &dyn Fn(usize, usize) -> bool) -> O
     (out.len() == more).then_some(out)
 }
 
+/// What an instruction has beside its operands.
+fn prefixes(one: &Instruction) -> [u32; 7] {
+    [
+        u32::from(one.has_lock_prefix()),
+        u32::from(one.has_rep_prefix()),
+        u32::from(one.has_repne_prefix()),
+        u32::from(one.is_broadcast()),
+        u32::from(one.zeroing_masking()),
+        one.op_mask() as u32,
+        one.rounding_control() as u32 | u32::from(one.suppress_all_exceptions()) << 8,
+    ]
+}
+
 /// The slots of virtual calls that moved between two functions, old and new,
 /// where nothing else differs in their instructions; `None` where something
 /// does or none moved. Where the code goes to outside, and what data it
-/// takes, is not compared here: the kinds of change of the pair say that.
-fn moves(mut left: Vec<Instruction>, mut right: Vec<Instruction>) -> Option<BTreeSet<(i64, i64)>> {
-    // A slot that takes more bytes moves the padding.
-    for code in [&mut left, &mut right] {
-        code.retain(|one| one.mnemonic() != Mnemonic::Nop);
-    }
+/// takes, is not compared here (see [`operands::rest`]). The listings are
+/// without padding: a slot that takes more bytes moves it.
+fn moves(left: &[Instruction], right: &[Instruction]) -> Option<BTreeSet<(i64, i64)>> {
     if left.len() != right.len() {
         return None;
     }
     let mut moves = BTreeSet::new();
-    for (at, (old, new)) in left.iter().zip(&right).enumerate() {
+    for (at, (old, new)) in left.iter().zip(right).enumerate() {
         let (changes, other) = shifts::moved(old, new);
         let near = |one: &Instruction| {
             matches!(
@@ -166,14 +177,15 @@ fn moves(mut left: Vec<Instruction>, mut right: Vec<Instruction>) -> Option<BTre
             )
         };
         if other
+            || prefixes(old) != prefixes(new)
             || near(old)
-                && shifts::place_of(&left, old.near_branch_target())
-                    != shifts::place_of(&right, new.near_branch_target())
+                && shifts::place_of(left, old.near_branch_target())
+                    != shifts::place_of(right, new.near_branch_target())
         {
             return None;
         }
         for (kind, from, delta) in changes {
-            let slot = [&left, &right].iter().all(|code| {
+            let slot = [left, right].iter().all(|code| {
                 (kind == Kind::Slot || kind == Kind::Member && shifts::loads_callee(code, at))
                     && shifts::is_in_table(code, at)
             });
@@ -296,7 +308,7 @@ impl<'a> Slots<'a> {
             })
             .collect();
         added.sort_by_key(|added| std::cmp::Reverse(added.classes));
-        Self { old, new, added }
+        Self { new, added }
     }
 
     fn json(&self, added: &[&Added]) -> Value {
@@ -355,21 +367,33 @@ impl<'a> Slots<'a> {
         (!added.is_empty()).then(|| self.json(&added))
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty()
+    }
+
     /// Whether the kinds of a pair's changes are those of a moved slot, whose
     /// instruction may take more bytes.
     pub fn may_explain(pair: &Pair) -> bool {
         pair.changes & change::OPERANDS != 0 && pair.changes & change::INSTRUCTIONS == 0
     }
 
-    /// Whether every operand that differs in a changed pair is a slot that one
-    /// set of additions moves, and which; and the other kinds of change.
-    pub fn explains(&self, pair: &Pair, images: (&Image, &Image), bits: u32) -> Option<Value> {
+    /// Whether every number that differs in a changed pair is a slot that one
+    /// set of additions moves, and which; and what else differs or may.
+    pub fn explains(&self, pair: &Pair, contents: &Contents<'_, '_>) -> Option<Value> {
         if self.added.is_empty() || !Self::may_explain(pair) {
             return None;
         }
-        let left = shifts::instructions(images.0, self.old.features, pair.old, bits)?;
-        let right = shifts::instructions(images.1, self.new.features, pair.new, bits)?;
-        let moves = moves(left, right)?;
+        let sides = contents.sides;
+        let code = |side: usize, ordinal: u32| {
+            let build = sides[side];
+            let code = shifts::instructions(&build.image, build.features, ordinal, 64)?;
+            let code = places::unpadded(code);
+            // All of it, as the references count it.
+            let function = &build.features.functions[ordinal as usize];
+            (code.len() == function.token_count as usize).then_some(code)
+        };
+        let (left, right) = (code(0, pair.old)?, code(1, pair.new)?);
+        let moves = moves(&left, &right)?;
         let added = self.that_move(&moves);
         if added.is_empty() {
             return None;
@@ -385,9 +409,13 @@ impl<'a> Slots<'a> {
             "slots": slots,
             "added": self.json(&added),
         });
-        let left = pair.changes & !(change::OPERANDS | change::SIZE);
-        if left != 0 {
-            out["all_but"] = json!(change::names(left));
+        let rest = operands::rest(pair, sides, [&left, &right], contents);
+        let differ = rest.differ | pair.changes & !(change::OPERANDS | change::SIZE);
+        if differ != 0 {
+            out["all_but"] = json!(change::names(differ));
+        }
+        if !rest.unproven.is_empty() {
+            out["not_proven"] = json!(rest.unproven);
         }
         Some(out)
     }
@@ -403,9 +431,8 @@ mod tests {
     }
 
     fn code(bytes: &[u8]) -> Vec<Instruction> {
-        iced_x86::Decoder::with_ip(64, bytes, 0x1000, 0)
-            .iter()
-            .collect()
+        let code = iced_x86::Decoder::with_ip(64, bytes, 0x1000, 0);
+        places::unpadded(code.into_iter().collect())
     }
 
     #[test]
@@ -414,21 +441,21 @@ mod tests {
         let old = [0x48, 0x8b, 0x07, 0xff, 0x50, 0x08, 0xc3];
         let new = [0x48, 0x8b, 0x07, 0xff, 0x50, 0x10, 0xc3];
         let slot = Some(BTreeSet::from([(8, 16)]));
-        assert_eq!(moves(code(&old), code(&new)), slot);
-        assert_eq!(moves(code(&old), code(&old)), None);
+        assert_eq!(moves(&code(&old), &code(&new)), slot);
+        assert_eq!(moves(&code(&old), &code(&old)), None);
         // The same with a slot that takes four bytes, and padding.
         let far = [0x48, 0x8b, 0x07, 0xff, 0x90, 0x80, 0, 0, 0, 0x90, 0xc3];
         assert_eq!(
-            moves(code(&old), code(&far)),
+            moves(&code(&old), &code(&far)),
             Some(BTreeSet::from([(8, 128)]))
         );
         // call [rdi+8]: a pointer in a structure the function was given.
         let (old, new) = ([0xff, 0x57, 0x08, 0xc3], [0xff, 0x57, 0x10, 0xc3]);
-        assert_eq!(moves(code(&old), code(&new)), None);
+        assert_eq!(moves(&code(&old), &code(&new)), None);
         // mov rax,[rdi]; mov rax,[rax+8]; ret: read and not called.
         let old = [0x48, 0x8b, 0x07, 0x48, 0x8b, 0x40, 0x08, 0xc3];
         let new = [0x48, 0x8b, 0x07, 0x48, 0x8b, 0x40, 0x10, 0xc3];
-        assert_eq!(moves(code(&old), code(&new)), None);
+        assert_eq!(moves(&code(&old), &code(&new)), None);
     }
 
     #[test]
@@ -439,8 +466,8 @@ mod tests {
                 0x48, 0x8b, 0x07, 0x85, 0xf6, 0x74, over, 0xff, 0x50, slot, 0xff, 0xc0, 0xc3,
             ])
         };
-        assert!(moves(build(8, 3), build(16, 3)).is_some());
-        assert_eq!(moves(build(8, 3), build(16, 5)), None);
+        assert!(moves(&build(8, 3), &build(16, 3)).is_some());
+        assert_eq!(moves(&build(8, 3), &build(16, 5)), None);
     }
 
     #[test]

@@ -107,8 +107,9 @@ pub(crate) struct DiffRequest {
     pub except_already_there: bool,
     /// For view changed: only the pairs that use named data (a table, a list of
     /// fields) which holds something else in the new build's file. The rows
-    /// name it in changed_data; view pair compares it row by row. Defaults to
-    /// false.
+    /// name it in changed_data; view pair compares it row by row.
+    /// filters.data_not_compared counts the pairs whose data was not compared,
+    /// and says why. Defaults to false.
     #[serde(default)]
     pub changed_data: bool,
     /// Leave out changed pairs whose only kind of change is

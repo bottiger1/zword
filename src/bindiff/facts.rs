@@ -16,7 +16,7 @@
 //! Not read are which values go into a call, a comparison or a sum.
 
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap},
     ops::Range,
     sync::Arc,
@@ -27,8 +27,10 @@ use serde_json::{Value, json};
 
 use super::{
     clip_to,
+    contents::{self, Contents},
     features::{Features, RefKind, Reference},
     matcher::{Resolver, Target, name_hash},
+    places::{Holders, Names, Taken},
     shifts::{self, hex, immediate_bits, instructions, is_stack, signed_immediate},
     weak::whole,
 };
@@ -54,6 +56,7 @@ const UNREAD_TEXT: &str = "a text that could not be read";
 const UNREAD_CONTENTS: &str = "the contents of named data";
 const UNNAMED_DATA: &str = "data without a name";
 const UNNAMED_POINTER: &str = "a pointer without a name";
+const UNSURE_NAME: &str = "a name that may be another's";
 /// Instructions after a comparison in which its use is looked for.
 const FLAG_WINDOW: usize = 8;
 /// Instructions passed over to the next call or branch.
@@ -126,15 +129,49 @@ type Fact = (Kind, String, u64);
 #[derive(Debug, Default)]
 pub(super) struct Facts {
     counts: BTreeMap<Fact, usize>,
-    /// The named data whose contents were read: by name, where it lies and a
-    /// key of what it holds.
-    objects: BTreeMap<String, BTreeSet<(u64, u64, u64)>>,
+    /// The uses of named data and of texts, by where they are.
+    takes: BTreeMap<Fact, Vec<Use>>,
+    /// The functions called or taken as data, by ordinal.
+    callees: BTreeMap<Fact, BTreeSet<u32>>,
+    /// Data of other modules is used.
+    outside: bool,
     /// The names in [`Kind::Data`] that are those of functions of the build.
     functions: BTreeSet<String>,
     unread: BTreeSet<&'static str>,
 }
 
+/// A use of an address: the function it is in, and its reference.
+#[derive(Debug, Clone, Copy)]
+struct Use {
+    function: u32,
+    reference: Reference,
+}
+
 impl Facts {
+    fn takes(&mut self, kind: Kind, label: &str, own: u64, function: u32, reference: &Reference) {
+        let uses = self.takes.entry((kind, label.to_owned(), own)).or_default();
+        uses.push(Use {
+            function,
+            reference: *reference,
+        });
+    }
+
+    /// The uses of named data, by the start of its object.
+    fn objects(&self, build: &Build<'_>) -> BTreeMap<u64, Vec<Use>> {
+        let mut out: BTreeMap<u64, Vec<Use>> = BTreeMap::new();
+        for (fact, uses) in &self.takes {
+            if fact.0 != Kind::Data {
+                continue;
+            }
+            for one in uses {
+                if let Some(start) = build.start_of(one.reference.target) {
+                    out.entry(start).or_default().push(*one);
+                }
+            }
+        }
+        out
+    }
+
     fn add(&mut self, kind: Kind, label: impl Into<String>, own: u64) {
         *self.counts.entry((kind, label.into(), own)).or_default() += 1;
     }
@@ -157,12 +194,15 @@ pub(super) struct Build<'a> {
     pub features: &'a Features,
     pub image: Arc<Image>,
     pub data: Data,
-    resolver: Resolver<'a>,
+    pub(super) resolver: Resolver<'a>,
+    pub(super) names: OnceCell<Names<'a>>,
+    /// The function whose uses of addresses were read last.
+    pub(super) listing: RefCell<(Option<u32>, Vec<Instruction>)>,
     /// Where the image has its named data.
     places: HashMap<&'a str, u64>,
-    /// What [`Self::uses`] calls the functions without a name that have a
-    /// pair.
-    pub nameless: HashMap<u32, String>,
+    /// The pair, and where it lies in both builds, of the functions that
+    /// have one and no name in either.
+    pub nameless: HashMap<u32, (usize, u64, u64)>,
     contents: RefCell<HashMap<u64, Option<u64>>>,
 }
 
@@ -206,8 +246,14 @@ impl<'a> Build<'a> {
             places,
             resolver: Resolver::new(features, index, other.0, other.1),
             nameless: HashMap::new(),
+            names: OnceCell::new(),
+            listing: RefCell::default(),
             contents: RefCell::default(),
         }
+    }
+
+    pub fn thunk(&self, ordinal: usize) -> Option<&'a str> {
+        self.resolver.thunk(ordinal)
     }
 
     /// The name of the function at `ordinal`, without what a compiler adds.
@@ -276,11 +322,17 @@ impl<'a> Build<'a> {
                                 if kind == Kind::Data {
                                     facts.functions.insert(label.clone());
                                 }
+                                let fact = (kind, label.clone(), 0);
+                                facts.callees.entry(fact).or_default().insert(callee);
                                 facts.add(kind, label, 0);
                             }
                             None if callee == ordinal => facts.add(kind, "itself", 0),
                             None if !operands && self.nameless.contains_key(&callee) => {
-                                facts.add(kind, self.nameless[&callee].as_str(), 0);
+                                let (pair, old, new) = self.nameless[&callee];
+                                let label = format!(
+                                    "a function without a name (pair {pair}: old {old:#x}, new {new:#x})"
+                                );
+                                facts.add(kind, label, 0);
                             }
                             None => _ = facts.unread.insert(UNNAMED_CALL),
                         }
@@ -291,17 +343,22 @@ impl<'a> Build<'a> {
                             let own = Reference {
                                 target: *place,
                                 width: 0,
+                                through: true,
+                                indexed: false,
                                 ..*reference
                             };
-                            self.data(&own, &mut facts);
+                            self.data(part, &own, operands, &mut facts);
                         }
-                        _ => facts.add(kind, callee_label(name), 0),
+                        _ => {
+                            facts.outside |= !reference.kind.is_transfer();
+                            facts.add(kind, callee_label(name), 0);
+                        }
                     },
                     Target::Indirect(_, resolver) => match self.name(resolver) {
                         Some(name) => facts.add(kind, callee_label(name), 0),
                         None => _ = facts.unread.insert(UNNAMED_CALL),
                     },
-                    Target::String(_) => self.text(reference.target, &mut facts),
+                    Target::String(_) => self.text(part, reference, &mut facts),
                     Target::Other if reference.kind.is_transfer() => {
                         // From one part of the function into another.
                         let inside = (function.address..function.end).contains(&reference.target)
@@ -316,15 +373,15 @@ impl<'a> Build<'a> {
                             facts.unread.insert(UNREAD_JUMP);
                         }
                     }
-                    Target::Other => self.data(reference, &mut facts),
+                    Target::Other => self.data(part, reference, operands, &mut facts),
                 }
             }
         }
         facts
     }
 
-    fn text(&self, address: u64, facts: &mut Facts) {
-        match self.data.text(address) {
+    fn text(&self, function: u32, reference: &Reference, facts: &mut Facts) {
+        match self.data.text(reference.target) {
             Some(text) => {
                 // Where the compiler found a source file is not the source's.
                 let text = match source_file(&text) {
@@ -332,20 +389,23 @@ impl<'a> Build<'a> {
                     None => text,
                 };
                 let label = clip_to(&text, MAX_TEXT);
-                facts.add(Kind::Text, label, name_hash(&text));
+                let key = name_hash(&text);
+                facts.takes(Kind::Text, &label, key, function, reference);
+                facts.add(Kind::Text, label, key);
             }
             None => _ = facts.unread.insert(UNREAD_TEXT),
         }
     }
 
-    fn data(&self, reference: &Reference, facts: &mut Facts) {
+    /// `contents`: what the file has in the data is read too.
+    fn data(&self, function: u32, reference: &Reference, contents: bool, facts: &mut Facts) {
         let (address, width) = (reference.target, u64::from(reference.width));
         let place = self.features.place_at(address, reference.access());
         if place.is_some_and(|place| place.jump_table) {
             return;
         }
         if place.is_some_and(|place| place.text && !place.writable) {
-            return self.text(address, facts);
+            return self.text(function, reference, facts);
         }
         if let Some((name, offset)) = self.data.name_of(address) {
             let name = whole(name);
@@ -356,20 +416,15 @@ impl<'a> Build<'a> {
             } else {
                 format!("{name}+{offset:#x}")
             };
+            facts.takes(Kind::Data, &label, 0, function, reference);
             facts.add(Kind::Data, label, 0);
             // What a program fills when it runs has no contents in the file.
-            if let Some(object) = self.data.object_at(address)
+            if contents
+                && let Some(object) = self.data.object_at(address)
                 && self.data.in_this_file(object.start)
             {
                 match self.contents(object.clone()) {
-                    Some(contents) => {
-                        facts.add(Kind::Contents, name, contents);
-                        facts.objects.entry(name.to_owned()).or_default().insert((
-                            object.start,
-                            object.end,
-                            contents,
-                        ));
-                    }
+                    Some(contents) => facts.add(Kind::Contents, name, contents),
                     None => _ = facts.unread.insert(UNREAD_CONTENTS),
                 }
             }
@@ -396,7 +451,7 @@ impl<'a> Build<'a> {
 
     /// Whether the loader writes an address in the bytes, or they cannot be
     /// read as words.
-    fn holds_pointer(&self, address: u64, width: u64) -> bool {
+    pub fn holds_pointer(&self, address: u64, width: u64) -> bool {
         let end = (address + width).next_multiple_of(8);
         self.data
             .words(address & !7..end)
@@ -760,6 +815,100 @@ fn constant(bytes: &[u8]) -> String {
     }
 }
 
+/// One build's function.
+#[derive(Clone, Copy)]
+pub(super) struct Side<'x, 'a> {
+    pub build: &'x Build<'a>,
+    pub facts: &'x Facts,
+}
+
+impl<'a> Side<'_, 'a> {
+    /// Every name the fact may be a use of; `near` with those the code may
+    /// add something to first.
+    fn holders(&self, fact: &Fact, near: bool) -> Holders {
+        let mut out = Holders::new();
+        for callee in self.facts.callees.get(fact).into_iter().flatten() {
+            let names = self.build.function_names(*callee);
+            out.extend(names.into_iter().map(|name| (callee_label(name), 0)));
+        }
+        for one in self.facts.takes.get(fact).into_iter().flatten() {
+            let address = one.reference.target;
+            if fact.0 == Kind::Text {
+                out.extend(self.build.ends(address));
+            } else {
+                out.extend(self.build.holders(address, self.taken(one, near)));
+            }
+        }
+        out
+    }
+
+    fn taken(&self, one: &Use, near: bool) -> Taken {
+        if near {
+            Taken::Unknown
+        } else {
+            self.build.taken(one.function, &one.reference)
+        }
+    }
+
+    /// Whether the other function has a fact of another name that may be the
+    /// same use: two names of one address, or the end of an object, at which
+    /// other data lies in the two builds.
+    fn has_other_name(&self, fact: &Fact, other: Side<'_, 'a>) -> bool {
+        let mine = self.holders(fact, true);
+        if mine.is_empty() {
+            return false;
+        }
+        let call = fact.0 == Kind::Call;
+        let others = other.facts.takes.keys().chain(other.facts.callees.keys());
+        others
+            .filter(|theirs| *theirs != fact && (theirs.0 == Kind::Call) == call)
+            .any(|theirs| {
+                !mine.is_disjoint(&other.holders(theirs, true))
+                    && !self
+                        .holders(fact, false)
+                        .is_disjoint(&other.holders(theirs, false))
+            })
+    }
+
+    /// What else the fact may be, as an answer says it behind its name.
+    fn otherwise(&self, fact: &Fact) -> String {
+        let mut same = BTreeSet::new();
+        for callee in self.facts.callees.get(fact).into_iter().flatten() {
+            let names = self.build.function_names(*callee);
+            same.extend(names.into_iter().map(callee_label));
+        }
+        let mut ends = BTreeSet::new();
+        for one in self.facts.takes.get(fact).into_iter().flatten() {
+            let address = one.reference.target;
+            if fact.0 == Kind::Data {
+                let others = self.build.inside(address).into_iter();
+                same.extend(others.filter(|name| name.1 == 0).map(|name| name.0));
+            }
+            let found = self.build.ends(address);
+            if !found.is_empty() && self.taken(one, false) != Taken::Used {
+                ends.extend(found.into_iter().map(|name| name.0));
+            }
+        }
+        same.remove(&fact.1);
+        let some = |names: BTreeSet<String>| {
+            let more = names.len().saturating_sub(1);
+            let first = names.into_iter().next().unwrap_or_default();
+            match more {
+                0 => first,
+                more => format!("{first} and {more} more"),
+            }
+        };
+        let mut out = String::new();
+        if !same.is_empty() {
+            out.push_str(&format!(" (one address with {})", some(same)));
+        }
+        if !ends.is_empty() {
+            out.push_str(&format!(" (or the end of {})", some(ends)));
+        }
+        out
+    }
+}
+
 /// One more or one less of something a function calls, says or uses, as an
 /// answer prints it. The key tells two of one print apart.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -768,11 +917,20 @@ pub(super) struct Edit {
     key: u64,
 }
 
+/// What [`edits`] finds of two functions.
+#[derive(Default)]
+pub(super) struct Edits {
+    pub lines: Vec<Edit>,
+    /// A name differs that may be another name of the same.
+    pub unsure: bool,
+}
+
 /// The calls, texts and names of data that one function has more often than
 /// the other; `None` where a call or a text of either is not known, or a
 /// name that one of them lacks may be that of data which has no name in its
 /// build. Other data without a name is not among them.
-pub(super) fn edits(old: &Facts, new: &Facts) -> Option<Vec<Edit>> {
+pub(super) fn edits<'a>(left: Side<'_, 'a>, right: Side<'_, 'a>) -> Option<Edits> {
+    let (old, new) = (left.facts, right.facts);
     let unread = |facts: &Facts| {
         [UNNAMED_CALL, UNREAD_JUMP, UNREAD_PARTS, UNREAD_TEXT]
             .iter()
@@ -781,25 +939,23 @@ pub(super) fn edits(old: &Facts, new: &Facts) -> Option<Vec<Edit>> {
     if unread(old) || unread(new) {
         return None;
     }
-    let mut out = Vec::new();
+    let mut out = Edits::default();
     // Data without a name that `more` has beyond what `less` has: a number
     // read from it, or what [`Build::data`] could not say.
     let nameless = |more: &Facts, less: &Facts| {
-        let count = |facts: &Facts, fact: &Fact| facts.counts.get(fact).copied().unwrap_or(0);
         more.unread.contains(UNNAMED_DATA)
             || more.unread.contains(UNNAMED_POINTER)
             || (more.counts.iter())
-                .any(|(fact, held)| fact.0 == Kind::Constant && *held > count(less, fact))
+                .any(|(fact, held)| fact.0 == Kind::Constant && *held > less.count(fact))
     };
     let hidden = [nameless(old, new), nameless(new, old)];
     let named = |fact: &&Fact| matches!(fact.0, Kind::Call | Kind::Text | Kind::Data);
     let all: BTreeSet<&Fact> = old.counts.keys().chain(new.counts.keys()).collect();
     for fact in all.into_iter().filter(named) {
-        let count = |facts: &Facts| facts.counts.get(fact).copied().unwrap_or(0);
-        let sign = match count(new).cmp(&count(old)) {
+        let (sign, more, less) = match new.count(fact).cmp(&old.count(fact)) {
             std::cmp::Ordering::Equal => continue,
-            std::cmp::Ordering::Less => '-',
-            std::cmp::Ordering::Greater => '+',
+            std::cmp::Ordering::Less => ('-', left, right),
+            std::cmp::Ordering::Greater => ('+', right, left),
         };
         let is_function = [old, new]
             .iter()
@@ -807,79 +963,181 @@ pub(super) fn edits(old: &Facts, new: &Facts) -> Option<Vec<Edit>> {
         if fact.0 == Kind::Data && !is_function && hidden[usize::from(sign == '-')] {
             return None;
         }
-        out.push(Edit {
-            text: format!("{sign}{} {}", fact.0.name(), fact.1),
+        if more.has_other_name(fact, less) {
+            out.unsure = true;
+            continue;
+        }
+        let otherwise = more.otherwise(fact);
+        out.lines.push(Edit {
+            text: format!("{sign}{} {}{otherwise}", fact.0.name(), fact.1),
             key: fact.2,
         });
     }
-    out.sort();
+    out.lines.sort();
     Some(out)
 }
 
 /// Whether the symbol is that of a table of virtual functions, or of such
 /// tables: the compiler lays them out, and what they hold changes with each
 /// virtual function of the class.
-fn is_virtual_table(name: &str) -> bool {
+pub(super) fn is_virtual_table(name: &str) -> bool {
     ["_ZTV", "_ZTC", "_ZTT", "??_7", "??_8"]
         .iter()
         .any(|start| name.starts_with(start))
 }
 
-/// The named data both functions use that holds something else in the new
-/// build's file.
+const ONE_SIDE: &str = "data that only one of the two functions uses";
+const UNKNOWN_DATA: &str =
+    "data that the diff takes for changed, though none that was compared here is";
+
+/// The named data both functions use, themselves or through the pointers of
+/// such data, that holds something else in the new build's file.
 #[derive(Debug, Default)]
 pub(super) struct ChangedData {
     /// By name; virtual tables are not among them.
     pub rows: Vec<Value>,
-    /// Whether either function uses data that was not compared.
-    pub unread: bool,
+    /// Why data that the functions use was not compared.
+    pub unread: BTreeSet<&'static str>,
 }
 
-/// `sides` are the old and the new build. Data the program can write is told
-/// apart: only the two files are compared.
-pub(super) fn changed_data(old: &Facts, new: &Facts, sides: [&Build<'_>; 2]) -> ChangedData {
-    let mut out = ChangedData {
-        unread: [old, new].iter().any(|facts| {
-            [
-                UNREAD_CODE,
-                UNREAD_PARTS,
-                UNREAD_CONTENTS,
-                UNNAMED_DATA,
-                UNNAMED_POINTER,
-            ]
-            .iter()
-            .any(|what| facts.unread.contains(what))
-        }),
-        ..ChangedData::default()
+/// Data the program can write is told apart: only the two files are
+/// compared. `differs`: the diff has the data of the two for changed.
+pub(super) fn changed_data<'a>(
+    left: Side<'_, 'a>,
+    right: Side<'_, 'a>,
+    contents: &Contents<'_, 'a>,
+    differs: bool,
+) -> ChangedData {
+    let mut out = ChangedData::default();
+    for facts in [left.facts, right.facts] {
+        for what in [
+            UNREAD_CODE,
+            UNREAD_PARTS,
+            UNREAD_TEXT,
+            UNNAMED_DATA,
+            UNNAMED_POINTER,
+        ] {
+            if facts.unread.contains(what) {
+                out.unread.insert(what);
+            }
+        }
+        if facts.outside {
+            out.unread.insert(contents::OUTSIDE);
+        }
+    }
+    let name = |side: Side<'_, 'a>, start: u64| {
+        let name = side.build.data.name_of(start);
+        name.map(|(name, _)| whole(name).to_owned())
     };
-    for (name, olds) in &old.objects {
-        let Some(news) = new.objects.get(name) else {
-            continue;
+    let by_name = |side: Side<'_, 'a>, objects: &BTreeMap<u64, Vec<Use>>| {
+        let mut out: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        for start in objects.keys() {
+            if let Some(name) = name(side, *start) {
+                out.entry(name).or_default().push(*start);
+            }
+        }
+        out
+    };
+    let (olds, news) = (
+        left.facts.objects(left.build),
+        right.facts.objects(right.build),
+    );
+    let (old_names, new_names) = (by_name(left, &olds), by_name(right, &news));
+    if !old_names.keys().eq(new_names.keys()) {
+        out.unread.insert(ONE_SIDE);
+    }
+    let row = |old: u64, new: u64| {
+        let place = |side: Side<'_, 'a>, start: u64| {
+            let object = side.build.data.object_at(start);
+            let size = object.map_or(0, |object| object.end - object.start);
+            json!({ "address": hex(start as i64), "size": size })
         };
-        let (Some(left), Some(right)) = (olds.first(), news.first()) else {
-            continue;
-        };
-        if is_virtual_table(name) || olds == news {
-            continue;
-        }
-        // A name of several objects says not which is which.
-        if olds.len() != 1 || news.len() != 1 {
-            out.unread = true;
-            continue;
-        }
-        if left.2 == right.2 {
-            continue;
-        }
-        let place = |side: &(u64, u64, u64)| json!({ "address": hex(side.0 as i64), "size": side.1 - side.0 });
-        let writable = sides[0].data.writable(left.0) || sides[1].data.writable(right.0);
-        out.rows.push(json!({
-            "name": name,
+        let writable = contents.writable((old, new));
+        json!({
+            "name": name(left, old).unwrap_or_default(),
             "status": if writable { "changed_in_file" } else { "changed" },
-            "old": place(left),
-            "new": place(right),
-        }));
+            "old": place(left, old),
+            "new": place(right, new),
+        })
+    };
+    let mut said = BTreeSet::new();
+    for (name, starts) in &old_names {
+        let Some(others) = new_names.get(name) else {
+            continue;
+        };
+        // A name of several objects says not which is which.
+        let ([old], [new]) = (starts.as_slice(), others.as_slice()) else {
+            out.unread.insert(contents::NAMES);
+            continue;
+        };
+        let found = contents.read((*old, *new));
+        if is_virtual_table(name) {
+            if found.changed || !found.unknown.is_empty() {
+                out.unread.insert(contents::VIRTUAL);
+            }
+            continue;
+        }
+        out.unread.extend(&found.unknown);
+        if !found.changed && found.reached.is_empty() {
+            continue;
+        }
+        if !both_use(left, right, &olds[old], &news[new]) {
+            out.unread.insert(contents::NAMES);
+            continue;
+        }
+        if found.changed && said.insert((*old, *new)) {
+            out.rows.push(row(*old, *new));
+        }
+        for (old, new) in &found.reached {
+            if said.insert((*old, *new)) {
+                let mut row = row(*old, *new);
+                row["reached_from"] = json!(name);
+                out.rows.push(row);
+            }
+        }
+    }
+    if differs && out.rows.is_empty() && out.unread.is_empty() {
+        out.unread.insert(UNKNOWN_DATA);
     }
     out
+}
+
+/// Whether the two functions use the object of the name for certain.
+fn both_use_name<'a>(left: Side<'_, 'a>, right: Side<'_, 'a>, name: &str) -> bool {
+    let uses = |side: Side<'_, 'a>| -> Vec<Use> {
+        let named = |start: u64| {
+            let found = side.build.data.name_of(start);
+            found.is_some_and(|found| whole(found.0) == name)
+        };
+        let objects = side.facts.objects(side.build);
+        let uses = objects.into_iter().filter(|(start, _)| named(*start));
+        uses.flat_map(|(_, uses)| uses).collect()
+    };
+    let (olds, news) = (uses(left), uses(right));
+    both_use(left, right, &olds, &news)
+}
+
+/// Whether the two functions use the object for certain: what it is named by
+/// is the only name that a use of each may have.
+fn both_use<'a>(left: Side<'_, 'a>, right: Side<'_, 'a>, olds: &[Use], news: &[Use]) -> bool {
+    let holders =
+        |side: Side<'_, 'a>, one: &Use, taken| side.build.holders(one.reference.target, taken);
+    olds.iter().any(|old| {
+        let own = left.build.inside(old.reference.target);
+        news.iter().any(|new| {
+            let theirs = right.build.inside(new.reference.target);
+            let alone = |one: Taken, other: Taken| {
+                let (one, other) = (holders(left, old, one), holders(right, new, other));
+                let mut shared = one.intersection(&other).peekable();
+                shared.peek().is_some()
+                    && shared.all(|name| own.contains(name) && theirs.contains(name))
+            };
+            alone(Taken::Unknown, Taken::Unknown) || {
+                let (one, other) = (left.taken(old, false), right.taken(new, false));
+                one == Taken::Used && other == Taken::Used || alone(one, other)
+            }
+        })
+    })
 }
 
 /// What a change is to the third build.
@@ -904,7 +1162,8 @@ impl Status {
 
 /// The facts as text: `+` for what the build with the change has more of,
 /// `-` for what it has less of, `~` for what holds something else in it.
-fn listed(facts: &[(&Fact, bool)]) -> Value {
+/// `otherwise` says what else a name may be, by whether there is more of it.
+fn listed(facts: &[(&Fact, bool)], otherwise: &dyn Fn(&Fact, bool) -> String) -> Value {
     let mut items: Vec<String> = Vec::new();
     for (fact, more) in facts {
         let (kind, label, _) = fact;
@@ -917,7 +1176,7 @@ fn listed(facts: &[(&Fact, bool)]) -> Value {
             false => '-',
         };
         let text = format!("{sign}{} {label}", kind.name());
-        let text = text.trim_end().to_owned();
+        let text = format!("{}{}", text.trim_end(), otherwise(fact, *more));
         if !items.contains(&text) {
             items.push(text);
         }
@@ -934,12 +1193,9 @@ fn listed(facts: &[(&Fact, bool)]) -> Value {
 /// lacks what only `base` has. Facts are a selection of what a function
 /// does, so they never prove it: `proof` says whether the third build's
 /// function is proven to have the code of the changed one, or why not.
-pub(super) fn compare(
-    base: &Facts,
-    changed: &Facts,
-    third: &Facts,
-    proof: &Result<(), String>,
-) -> (Status, Value) {
+pub(super) fn compare<'a>(sides: [Side<'_, 'a>; 3], proof: &Result<(), String>) -> (Status, Value) {
+    let [base, changed, third] = sides.map(|side| side.facts);
+    let mut unsure = false;
     let (mut there, mut new) = (Vec::new(), Vec::new());
     let mut apart = Vec::new();
     let all: BTreeSet<&Fact> = base
@@ -975,12 +1231,36 @@ pub(super) fn compare(
         } else {
             counts.2 <= counts.1
         };
+        // A name that may be another's says neither that the change is one
+        // nor that the third build has it not.
+        let [base, changed, third] = sides;
+        let other_name = match fact.0 {
+            Kind::Contents => !both_use_name(base, changed, &fact.1),
+            Kind::Call | Kind::Data | Kind::Text if more => {
+                changed.has_other_name(fact, base) || !has && changed.has_other_name(fact, third)
+            }
+            Kind::Call | Kind::Data | Kind::Text => {
+                base.has_other_name(fact, changed) || !has && third.has_other_name(fact, changed)
+            }
+            _ => false,
+        };
+        if other_name {
+            unsure = true;
+            continue;
+        }
         if has { &mut there } else { &mut new }.push((fact, more));
     }
-    let unread: BTreeSet<&str> = [base, changed, third]
+    let mut unread: BTreeSet<&str> = [base, changed, third]
         .iter()
         .flat_map(|facts| facts.unread.iter().copied())
         .collect();
+    if unsure {
+        unread.insert(UNSURE_NAME);
+    }
+    let otherwise = |fact: &Fact, more: bool| {
+        let side = if more { sides[1] } else { sides[0] };
+        side.otherwise(fact)
+    };
     let mut value = json!({});
     if !unread.is_empty() {
         value["not_read"] = json!(unread);
@@ -995,7 +1275,11 @@ pub(super) fn compare(
         value.as_object_mut().map(|value| value.remove("not_read"));
         Status::AlreadyThere
     } else if there.is_empty() && new.is_empty() {
-        value["why"] = json!("nothing of the kinds compared differs between the two builds");
+        value["why"] = json!(if unsure {
+            "of the kinds compared only names differ between the two builds that may be another's"
+        } else {
+            "nothing of the kinds compared differs between the two builds"
+        });
         Status::NotKnown
     } else if hidden {
         Status::NotKnown
@@ -1009,7 +1293,7 @@ pub(super) fn compare(
         value["why"] = json!(
             "the third build has all that is listed, but its function still differs from the one with the change"
         );
-        value["still_differs"] = listed(&apart);
+        value["still_differs"] = listed(&apart, &otherwise);
         Status::NotKnown
     } else {
         Status::Partly
@@ -1021,10 +1305,10 @@ pub(super) fn compare(
     }
     value["status"] = json!(status.name());
     if !there.is_empty() {
-        value["already_there"] = listed(&there);
+        value["already_there"] = listed(&there, &otherwise);
     }
     if !new.is_empty() {
-        value["new"] = listed(&new);
+        value["new"] = listed(&new, &otherwise);
     }
     (status, value)
 }

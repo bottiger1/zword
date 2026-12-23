@@ -556,9 +556,26 @@ fn functions_whose_table_holds_something_else_are_a_list() {
     let (reply, rows) = rows_of(&store, builds, &args);
     // Lamp has another text in its code, and the same table.
     assert!(all.contains_key(&list("Lamp")));
-    let mut expected = ["Bird", "Door", "Fish", "Frog", "Wall"].map(list);
-    expected.sort();
+    let expected = ["Bird", "Door", "Frog"].map(list);
     assert_eq!(rows.keys().cloned().collect::<Vec<_>>(), expected);
+    // The tables of Fish and Wall begin where another one ends, in both
+    // builds, and the code only stores the address, which may be either: they
+    // are counted.
+    let unsure = reply["filters"]["data_not_compared"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| row["why"] == "a pointer that more than one name fits")
+        .expect("a reason");
+    assert_eq!(unsure["pairs"], 2, "{unsure}");
+    let mut names: Vec<&str> = unsure["examples"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|pair| pair["new"]["name"].as_str())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, [list("Fish"), list("Wall")]);
     assert_eq!(reply["filters"]["changed_data"], true);
     assert_eq!(reply["filters"]["total_before_filters"], all.len());
     let data = &rows[&list("Door")]["changed_data"];
@@ -590,6 +607,128 @@ fn functions_whose_table_holds_something_else_are_a_list() {
         assert_eq!(table["layout"], "uncertain", "{table}");
         assert!(table["record_size"].is_null());
     }
+}
+
+#[test]
+fn a_moved_slot_is_all_that_changed_only_where_the_rest_is_the_same() {
+    let scratch = Scratch::new("bindiff-releases-exchange");
+    let store = scratch.0.join("store");
+    let builds = ["exchange_1.so", "exchange_2.so"];
+    let (_, rows) = rows_of(&store, builds, &["--view", "changed"]);
+    // area is at 0x10 where it was at 0x8, and nothing else changed.
+    let explained = &rows["only_slot"]["explained_by"];
+    let expected = json!([{ "old": "0x8", "new": "0x10" }]);
+    assert_eq!(explained["slots"], expected, "{explained}");
+    assert!(explained["all_but"].is_null(), "{explained}");
+    assert!(explained["not_proven"].is_null(), "{explained}");
+    // The same operands go elsewhere: to the other arm, the other argument.
+    for name in ["other_way", "swapped", "swapped_data", "swapped_function"] {
+        let explained = &rows[name]["explained_by"];
+        assert!(
+            explained.is_null() || !texts(&explained["all_but"]).is_empty(),
+            "{name}: {explained}"
+        );
+    }
+}
+
+/// How many pairs the reply counts as not compared, and for which reasons.
+fn not_compared(reply: &Value) -> (u64, Vec<&str>) {
+    let filters = &reply["filters"];
+    let reasons = filters["data_not_compared"].as_array();
+    (
+        filters["pairs_with_data_not_compared"]
+            .as_u64()
+            .expect("a count"),
+        reasons
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["why"].as_str())
+            .collect(),
+    )
+}
+
+#[test]
+fn an_edit_is_no_other_name_of_one_address() {
+    let scratch = Scratch::new("bindiff-releases-names");
+    let store = scratch.0.join("store");
+    let edits = |builds: [&str; 2]| {
+        let [old, new] = builds.map(fixture);
+        zword(&store, &["diff", &old, &new, "--view", "edits"])
+    };
+    // The one edit that both of its functions have in the source. That many
+    // ends where another variable begins is none, nor is that the linker
+    // folds two functions in one build only.
+    let lists: Vec<String> = [
+        "+uses second_list",
+        "+uses second_list+0x4",
+        "-uses first_list",
+        "-uses first_list+0x4",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let users = vec!["list_product".to_owned(), "list_sum".to_owned()];
+    for (builds, unsure) in [
+        (["names_1.so", "names_2.so"], 3),
+        (["names_folded_1.so", "names_folded_2.so"], 4),
+    ] {
+        let reply = edits(builds);
+        assert_eq!(edit_groups(&reply), [(lists.clone(), users.clone())]);
+        // They are counted where they are left out.
+        assert_eq!(reply["pairs_with_unsure_names"], unsure, "{builds:?}");
+    }
+    // MSVC's linker folds them too.
+    let reply = edits(["names_1.dll", "names_2.dll"]);
+    assert_eq!(edit_groups(&reply), []);
+    assert_eq!(reply["pairs_with_unsure_names"], 2);
+}
+
+#[test]
+fn data_that_is_not_compared_is_counted() {
+    let scratch = Scratch::new("bindiff-releases-names-data");
+    let store = scratch.0.join("store");
+    let args = ["--view", "changed", "--changed-data"];
+    let (reply, rows) = rows_of(&store, ["names_1.so", "names_2.so"], &args);
+    // order_body goes to the end of body, where tail begins, and does not
+    // read tail.
+    assert_eq!(rows.keys().collect::<Vec<_>>(), ["row_value", "tail_entry"]);
+    let data = &rows["tail_entry"]["changed_data"];
+    assert_eq!(data.as_array().map(Vec::len), Some(1), "{data}");
+    assert_eq!(data[0]["name"], "tail");
+    assert!(data[0]["reached_from"].is_null(), "{data}");
+    // rows is the same in both; what it points to is not.
+    let data = &rows["row_value"]["changed_data"];
+    assert_eq!(data.as_array().map(Vec::len), Some(1), "{data}");
+    assert_eq!(data[0]["name"], "listed");
+    assert_eq!(data[0]["reached_from"], "rows");
+    // The program may write other pointers into open_rows, order_body may
+    // read tail, and the rest use another variable or its end.
+    let (pairs, reasons) = not_compared(&reply);
+    assert_eq!(pairs, 7, "{reasons:?}");
+    let written = "what a pointer that the program can write goes to";
+    assert!(reasons.contains(&written), "{reasons:?}");
+    let [old, new] = ["names_1.so", "names_2.so"].map(fixture);
+    let all = zword(&store, &["diff", &old, &new, "--view", "changed"]);
+    let changed = all["rows"].as_array().map(Vec::len);
+    // Nothing that has changed data is in neither.
+    let with_data = all["rows"].as_array().into_iter().flatten();
+    let with_data = with_data.filter(|row| texts(&row["changes"]).contains(&"data"));
+    assert_eq!(
+        with_data.count(),
+        rows.len() + pairs as usize,
+        "{changed:?}"
+    );
+
+    // A PE file gives no sizes of its data: none is compared, and it says so.
+    let builds = ["names_1.dll", "names_2.dll"];
+    let (reply, rows) = rows_of(&store, builds, &args);
+    assert!(rows.is_empty());
+    let [old, new] = builds.map(fixture);
+    let all = zword(&store, &["diff", &old, &new, "--view", "changed"]);
+    let with_data = all["rows"].as_array().into_iter().flatten();
+    let with_data = with_data.filter(|row| texts(&row["changes"]).contains(&"data"));
+    let (pairs, reasons) = not_compared(&reply);
+    assert_eq!((pairs, reasons.len()), (6, 1), "{reasons:?}");
+    assert_eq!(with_data.count(), 6);
 }
 
 #[test]

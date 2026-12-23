@@ -26,6 +26,12 @@ if command -v cl > /dev/null; then
             /Fo:kinds.obj /Fe:kinds_$level.dll /link /Brepro
         rm -f kinds.obj kinds_$level.lib kinds_$level.exp
     done
+    # The linker folds equal functions. The data has names and no sizes.
+    for level in 1 2; do
+        cl /nologo /O2 /EHsc /MD /LD /w /DLEVEL=$level /Tp names.cpp \
+            /Fo:names.obj /Fe:names_$level.dll /link /Brepro /OPT:ICF
+        rm -f names.obj names_$level.lib names_$level.exp
+    done
 fi
 # gcc splits functions that nothing can replace alone.
 for level in 1 2; do
@@ -33,6 +39,14 @@ for level in 1 2; do
     $CXX -O2 $link -DLEVEL=$level fields.cpp -o fields_$level.so
     $CXX -O2 $link -fno-semantic-interposition -DLEVEL=$level edits.cpp -o edits_$level.so
     strip -s edits_$level.so -o edits_${level}_stripped.so
+done
+# Data that lies side by side, and functions that gold folds into one.
+for level in 1 2; do
+    $CXX -O2 $link -DLEVEL=$level exchange.cpp -o exchange_$level.so
+    $CXX -O2 $link -DLEVEL=$level names.cpp -o names_$level.so
+    $CXX -O2 -shared -fPIC -fcf-protection=none -nostdlib -ffunction-sections \
+        -fuse-ld=gold -Wl,--icf=all -Wl,-Bsymbolic -Wl,--build-id=none \
+        -DLEVEL=$level names.cpp -o names_folded_$level.so
 done
 # Records of one size in four instances and of another in the fifth.
 $CXX -O2 $link sizes.cpp -o sizes.so

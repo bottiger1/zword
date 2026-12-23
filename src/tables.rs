@@ -385,6 +385,21 @@ impl Data {
             .map(|object| object.0..object.1)
     }
 
+    /// The sized data symbols that `address` lies in, or no more than `reach`
+    /// bytes before or behind.
+    pub fn objects_near(&self, address: u64, reach: u64) -> impl Iterator<Item = Range<u64>> + '_ {
+        let past = self
+            .objects
+            .partition_point(|object| object.0 <= address.saturating_add(reach));
+        // As many as there can be of a byte each in the reach, and more.
+        self.objects[..past]
+            .iter()
+            .rev()
+            .take(64 + 2 * reach as usize)
+            .filter(move |object| object.1.saturating_add(reach) >= address)
+            .map(|object| object.0..object.1)
+    }
+
     /// The name at `address`, or that of the object it lies in, and the
     /// offset from it.
     pub fn name_of(&self, address: u64) -> Option<(&str, u64)> {
