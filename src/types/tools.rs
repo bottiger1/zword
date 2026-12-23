@@ -505,6 +505,7 @@ fn row(
                     "slots",
                     "linkage_name",
                     "debug_file",
+                    "untyped",
                     "params_unpaired",
                     "param_records",
                 ] {

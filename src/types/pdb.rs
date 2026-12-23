@@ -2227,6 +2227,7 @@ impl<'a> Ctx<'a> {
                             locals: Vec::new(),
                             external,
                             clone: false,
+                            untyped: false,
                             params_unpaired: false,
                             param_records: None,
                             publics: Some(0),
