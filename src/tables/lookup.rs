@@ -4,6 +4,7 @@
 use std::{
     cell::{OnceCell, RefCell},
     collections::{BTreeSet, HashMap, HashSet},
+    ops::Range,
     rc::Rc,
     sync::{Arc, Mutex},
 };
@@ -11,16 +12,16 @@ use std::{
 use serde_json::Value as Json;
 
 use super::{
-    Data, Hints, Kind, Layout, Pointer, Word, compiler_made,
-    evidence::Evidence,
-    initialiser::{self, Walk},
-    table,
+    Data, Hints, Kind, Layout, Pointer, compiler_made,
+    evidence::{Evidence, code_bytes},
+    initialiser, loops, table,
+    writers::Values,
 };
 use crate::{
     annotations::{self, AnnotationSet},
     function_index::FunctionIndex,
     onecall::Session,
-    quick_refs::{QuickRefs, RefKind, ReferenceSource as _, Row},
+    quick_refs::{QuickRefs, RefKind, ReferenceSource as _},
     types::{
         builtin::Platform,
         c::Resolver as _,
@@ -34,6 +35,8 @@ use crate::{
 const MAX_REFERENCES: usize = 1 << 12;
 /// Functions whose code is read for the count of one table.
 const MAX_FUNCTIONS: usize = 8;
+/// Bytes of a function read for its loops.
+const MAX_CODE: u64 = 64 * 1024;
 /// Typedefs followed.
 const MAX_TYPEDEFS: usize = 16;
 
@@ -51,7 +54,6 @@ pub(crate) struct Ref {
     pub target: u64,
     pub source: u64,
     pub function: u32,
-    pub stores: bool,
 }
 
 /// One table, or why its records are not certain.
@@ -60,22 +62,25 @@ pub(crate) struct Found {
     pub address: u64,
     pub layout: Result<Layout, String>,
     pub record_type: Option<RecordType>,
-    /// Places in it that functions store to as the program runs: the offset
-    /// from the table's start and the function.
-    pub stores: Vec<(u64, u64)>,
+    /// What is known of the values in the file.
+    pub values: Rc<Values>,
 }
 
 /// The tables of one image.
 pub(crate) struct Reader {
     pub data: Arc<Data>,
     pub index: Arc<FunctionIndex>,
-    refs: Arc<QuickRefs>,
+    pub(super) refs: Arc<QuickRefs>,
     pub annotated: Option<Arc<AnnotationSet>>,
     first: OnceCell<HashSet<u64>>,
     zero_filled: OnceCell<Vec<Ref>>,
     /// Import slots and the ordinals of their names.
-    slots: OnceCell<HashMap<u64, usize>>,
-    walks: RefCell<HashMap<u64, Rc<Walk>>>,
+    pub(super) slots: OnceCell<HashMap<u64, usize>>,
+    pub(super) based: OnceCell<Vec<(u64, u32)>>,
+    pub(super) at_start: OnceCell<Option<HashSet<u32>>>,
+    pub(super) zero_references: OnceCell<Vec<(u64, u64)>>,
+    pub(super) values: RefCell<HashMap<(u64, u64), Rc<Values>>>,
+    rows: RefCell<HashMap<u64, Rc<Vec<loops::Rows>>>>,
     evidence: RefCell<HashMap<u32, Rc<Evidence>>>,
 }
 
@@ -125,7 +130,11 @@ impl Reader {
             first: OnceCell::new(),
             zero_filled: OnceCell::new(),
             slots: OnceCell::new(),
-            walks: RefCell::default(),
+            based: OnceCell::new(),
+            at_start: OnceCell::new(),
+            zero_references: OnceCell::new(),
+            values: RefCell::default(),
+            rows: RefCell::default(),
             evidence: RefCell::default(),
         })
     }
@@ -135,21 +144,50 @@ impl Reader {
             return Rc::clone(known);
         }
         let place = self.index.function(function as usize);
-        let read = Rc::new(Evidence::read(&self.data, place.address, place.end));
+        let read = Rc::new(Evidence::read(
+            &self.data,
+            place.address,
+            place.end,
+            &|address| self.callee(address),
+            &|entry| self.rows_of(entry),
+        ));
         self.evidence
             .borrow_mut()
             .insert(function, Rc::clone(&read));
         read
     }
 
-    fn initialisers(&self) -> &HashSet<u64> {
+    /// The parameters of the function at `entry` that are an array and the
+    /// number of its rows.
+    fn rows_of(&self, entry: u64) -> Rc<Vec<loops::Rows>> {
+        if let Some(known) = self.rows.borrow().get(&entry) {
+            return Rc::clone(known);
+        }
+        let rows = self
+            .index
+            .at_entry(entry)
+            .and_then(|function| {
+                let length = function.end.checked_sub(entry)?;
+                if length > MAX_CODE {
+                    return None;
+                }
+                code_bytes(&self.data, entry, length)
+            })
+            .map(|code| loops::rows(&code, entry, self.data.image.info.format == "pe"))
+            .unwrap_or_default();
+        let rows = Rc::new(rows);
+        self.rows.borrow_mut().insert(entry, Rc::clone(&rows));
+        rows
+    }
+
+    pub(super) fn initialisers(&self) -> &HashSet<u64> {
         self.first
             .get_or_init(|| initialiser::initialisers(&self.data, &self.index, &self.refs))
     }
 
     /// What the initialisers' code names of the data the file holds no bytes
     /// of: the reference index has no rows for it.
-    fn zero_filled(&self) -> &[Ref] {
+    pub(super) fn zero_filled(&self) -> &[Ref] {
         self.zero_filled.get_or_init(|| {
             let mut out: Vec<Ref> = self
                 .initialisers()
@@ -159,108 +197,16 @@ impl Reader {
                     initialiser::named_places(&self.data, function.address, function.end)
                         .into_iter()
                         .filter(|place| !self.data.in_file(place.0))
-                        .map(move |(target, source, stores)| Ref {
+                        .map(move |(target, source, _)| Ref {
                             target,
                             source,
                             function: function.ordinal as u32,
-                            stores,
                         })
                 })
                 .collect();
             out.sort_unstable_by_key(|place| (place.target, place.source));
             out
         })
-    }
-
-    /// Where the code stores in `[start, end)` or takes an address in it,
-    /// through the global offset table too. For data the file holds no
-    /// bytes of, only what the initialisers do is known. `None` where there
-    /// are too many.
-    fn named_in(&self, start: u64, end: u64) -> Option<Vec<Ref>> {
-        let (total, rows) = self.refs.references_to(start, end, 0, MAX_REFERENCES);
-        if total > rows.len() {
-            return None;
-        }
-        let mut out: Vec<Ref> = Vec::new();
-        let mut push = |row: &Row, target: u64, stores: bool| {
-            if let Some(function) = row.function {
-                out.push(Ref {
-                    target,
-                    source: row.source,
-                    function,
-                    stores,
-                });
-            }
-        };
-        for row in &rows {
-            match row.kind {
-                RefKind::DataWrite | RefKind::DataReadWrite => push(row, row.target, true),
-                RefKind::DataAddress | RefKind::ImmediateAddress => push(row, row.target, false),
-                _ => {}
-            }
-        }
-        for slot in self.data.slots_to(&(start..end)) {
-            for row in self.refs.references_to(slot, slot + 8, 0, MAX_REFERENCES).1 {
-                push(&row, start, false);
-            }
-        }
-        if !self.data.in_file(end - 1) {
-            let zero = self.zero_filled();
-            let first = zero.partition_point(|place| place.target < start);
-            out.extend(
-                zero[first..]
-                    .iter()
-                    .take_while(|place| place.target < end)
-                    .take(MAX_REFERENCES),
-            );
-        }
-        out.sort_unstable_by_key(|place| (place.target, place.source));
-        out.dedup();
-        Some(out)
-    }
-
-    /// Put in what a static initialiser stores: see [`super::Fill`].
-    pub(super) fn fill(&self, start: u64, words: &mut [Word]) -> Result<Option<u64>, String> {
-        let end = start + 8 * words.len() as u64;
-        if !self.data.writable(start) {
-            return Ok(None);
-        }
-        let named = self
-            .named_in(start, end)
-            .ok_or("too many places in the code name it to tell what is stored")?;
-        // The initialisers that name it, by the first place each names, and
-        // whether each stores there by address.
-        let mut by: Vec<(u32, bool)> = Vec::new();
-        for place in &named {
-            let entry = self.index.function(place.function as usize).address;
-            if !self.initialisers().contains(&entry) {
-                continue;
-            }
-            match by.iter_mut().find(|known| known.0 == place.function) {
-                Some(known) => known.1 |= place.stores,
-                None => by.push((place.function, place.stores)),
-            }
-        }
-        if self.data.object_at(start).is_some() && by.iter().filter(|by| by.1).count() > 1 {
-            return Err("more than one static initialiser stores in it".to_owned());
-        }
-        let Some(&(function, stores)) = by.iter().find(|by| by.1).or(by.first()) else {
-            return Ok(None);
-        };
-        let entry = self.index.function(function as usize).address;
-        let walk = Rc::clone(self.walks.borrow_mut().entry(entry).or_insert_with(|| {
-            Rc::new(initialiser::walk(&self.data, entry, &|address| {
-                let slots = self.slots.get_or_init(|| self.index.import_slots());
-                initialiser::import_name(&self.data, &self.index, slots, address)
-            }))
-        }));
-        match walk.fill(&self.data, &named, function, start, words) {
-            Some(true) => Ok(Some(entry)),
-            Some(false) if !stores => Ok(None),
-            _ => Err(format!(
-                "the static initialiser at {entry:#x} stores in it, and its code does not show all it stores"
-            )),
-        }
     }
 
     /// The type a saved type gives the records of the object at `start`.
@@ -345,48 +291,73 @@ impl Reader {
         }
         let mut functions: Vec<u32> = function.into_iter().collect();
         let mut layout = Err(String::new());
+        // Data the file has no bytes of reads as zero, which says nothing.
+        if !self.data.in_file(start) && self.data.is_data(start) {
+            let range = self.object(start).unwrap_or(start..start + 8);
+            let values = self.values(&range);
+            if let Values::Unknown(reason) = &*values {
+                return Found {
+                    address,
+                    layout: Err(reason.clone()),
+                    record_type,
+                    values,
+                };
+            }
+        }
         for others in [false, true] {
             if others {
-                functions = self.functions_naming(address, function);
+                functions = self.functions_naming(
+                    &self.object(start).unwrap_or(address..address + 1),
+                    function,
+                );
             }
             for function in functions.drain(..) {
                 let evidence = self.evidence_of(function);
                 let said = evidence.hints(address);
-                // The code that names it, not that of others, steps by its
-                // records.
-                if evidence.taken.contains(&address) {
-                    hints.steps.extend(said.steps);
-                }
                 hints.counts.extend(said.counts);
+                hints.numbers.extend(said.numbers);
+                if let Some(object) = self.object(start) {
+                    hints.inside.extend(evidence.inside(&object));
+                }
             }
             hints.counts.sort();
             hints.counts.dedup();
+            hints.numbers.sort_unstable();
+            hints.numbers.dedup();
             layout = table(
                 &self.data,
                 address,
                 &hints,
                 &|address| self.starts(address),
                 &|from, to, record| self.cut(from, to, record),
-                &|start, words| self.fill(start, words),
             );
             if layout.as_ref().is_ok_and(|layout| layout.proven) {
                 break;
             }
         }
-        let stores = match &layout {
-            Ok(layout) => self.run_time_stores(layout),
-            Err(_) => Vec::new(),
+        let values = match &layout {
+            Ok(layout) => {
+                self.values(&(layout.start..layout.start + 8 * layout.words.len() as u64))
+            }
+            Err(_) => Rc::new(Values::Constant),
         };
+        match (&*values, &mut layout) {
+            (Values::Unknown(reason), _) => layout = Err(reason.clone()),
+            (Values::Initial { filled, .. }, Ok(layout)) => {
+                super::forget(layout.start, &mut layout.words, filled);
+            }
+            _ => {}
+        }
         Found {
             address,
             layout,
             record_type,
-            stores,
+            values,
         }
     }
 
     /// Whether something else is known to start at `address`.
-    fn starts(&self, address: u64) -> bool {
+    pub(super) fn starts(&self, address: u64) -> bool {
         self.data.starts(address)
             || self.data.region_end(address).is_none()
             || self
@@ -431,12 +402,38 @@ impl Reader {
         [named, referred].into_iter().flatten().min().unwrap_or(end)
     }
 
-    fn functions_naming(&self, address: u64, besides: Option<u32>) -> Vec<u32> {
+    /// Whether the function's code gives a number with the address.
+    pub fn is_counted(&self, function: u32, address: u64) -> bool {
+        self.evidence_of(function).counted(address)
+    }
+
+    /// The object that starts at or holds `address`, where a symbol gives it.
+    pub fn object(&self, address: u64) -> Option<Range<u64>> {
+        self.data.object_at(address)
+    }
+
+    /// Whether the data at `address`, which is in no file, is named by a
+    /// function that runs at start-up.
+    pub fn filled_at_start(&self, address: u64) -> bool {
+        let range = self.object(address).unwrap_or(address..address + 8);
+        !self.data.in_file(range.start)
+            && self
+                .zero_filled()
+                .iter()
+                .any(|place| range.contains(&place.target))
+    }
+
+    fn functions_naming(&self, range: &Range<u64>, besides: Option<u32>) -> Vec<u32> {
         let mut out = BTreeSet::new();
-        let mut places = vec![address];
-        places.extend(self.data.slots_to(&(address..address + 1)));
+        let mut places = vec![range.clone()];
+        places.extend(
+            self.data
+                .slots_to(range)
+                .into_iter()
+                .map(|slot| slot..slot + 1),
+        );
         for place in places {
-            for row in self.refs.references_to(place, place + 1, 0, 256).1 {
+            for row in self.refs.references_to(place.start, place.end, 0, 256).1 {
                 if out.len() < MAX_FUNCTIONS
                     && let Some(function) = row.function
                     && Some(function) != besides
@@ -446,25 +443,6 @@ impl Reader {
             }
         }
         out.into_iter().collect()
-    }
-
-    /// Where functions other than the initialiser store in the table.
-    fn run_time_stores(&self, layout: &Layout) -> Vec<(u64, u64)> {
-        let end = layout.start + 8 * layout.words.len() as u64;
-        let mut out: Vec<(u64, u64)> = self
-            .named_in(layout.start, end)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|place| place.stores)
-            .filter_map(|place| {
-                let function = self.index.function(place.function as usize).address;
-                (Some(function) != layout.filled_by)
-                    .then_some((place.target - layout.start, function))
-            })
-            .collect();
-        out.sort_unstable();
-        out.dedup();
-        out
     }
 
     /// The data addresses the function takes that may be tables: not text,

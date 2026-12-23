@@ -2,30 +2,31 @@
 //!
 //! A table is a data object (a symbol with a size, or an address a function
 //! hands on with a count) made of equal records. Nothing in the file says
-//! where one record ends, so the record size is worked out from evidence:
-//! the count the code stores or passes beside the address, the size of the
-//! object, and where the loader puts pointers. A size is taken only when it
-//! fits every word of the table (no column holds pointers in one row and
-//! numbers in another, and one column holds a pointer in every row) and no
-//! smaller one does. Anything less is reported as uncertain, without rows.
+//! where one record ends. It is certain where a function walks the records
+//! with a count it is given ([`loops`]) or the C library is told their size.
+//! Without that, the size is likely where one size alone fits the data: no
+//! column holds pointers in one row and numbers in another, and one column
+//! holds a pointer in every row. Where two sizes fit, no rows are shown.
 //!
 //! Words are read as the loader leaves them: a relative relocation's target,
-//! not the zero the file stores. Rows of a table that a static initialiser
-//! fills come from that initialiser's stores ([`initialiser`]), where its
-//! code runs in one line and says every byte; a byte it does not say is
-//! unknown, not zero.
+//! not the zero the file stores. In writable memory these are the values the
+//! program starts with, and only where no code that runs at start-up may
+//! change them ([`writers`]).
 
 pub(crate) mod compare;
 pub(crate) mod evidence;
+mod flow;
 pub(crate) mod initialiser;
 pub(crate) mod lookup;
+mod loops;
 pub mod show;
+pub(crate) mod writers;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use crate::{
@@ -63,9 +64,10 @@ const MIN_TEXT: usize = 4;
 pub(crate) enum Pointer {
     /// An address of this image.
     To(u64),
-    /// A symbol this image does not define, by name; empty where the
-    /// relocation is of a kind not read here.
-    Import(String),
+    /// A symbol this image does not define, by name, and what is added to
+    /// its address; the name is empty where the relocation is of a kind not
+    /// read here.
+    Import(String, u64),
 }
 
 /// Eight bytes of a table.
@@ -73,7 +75,7 @@ pub(crate) enum Pointer {
 pub(crate) struct Word {
     pub bytes: [u8; 8],
     pub pointer: Option<Pointer>,
-    /// Bytes (by bit) whose value is not known.
+    /// Bytes (by bit) that code stores at start-up: not known.
     pub unknown: u8,
 }
 
@@ -82,10 +84,33 @@ impl Word {
         self.pointer.is_none() && self.unknown == 0 && self.bytes == [0; 8]
     }
 
-    /// Not a pointer, and some byte is known not to be zero.
+    /// Not a pointer, and not zero.
     fn is_number(&self) -> bool {
-        self.pointer.is_none()
-            && (0..8).any(|at| self.unknown & (1 << at) == 0 && self.bytes[at] != 0)
+        self.pointer.is_none() && self.bytes != [0; 8]
+    }
+}
+
+/// Mark the bytes of `words`, read at `start`, that lie in one of `filled`.
+pub(crate) fn forget(start: u64, words: &mut [Word], filled: &[Range<u64>]) {
+    for range in filled {
+        for at in range.clone() {
+            if let Some(at) = at.checked_sub(start)
+                && let Some(word) = words.get_mut((at / 8) as usize)
+            {
+                word.unknown |= 1 << (at % 8);
+            }
+        }
+    }
+    for word in words.iter_mut().filter(|word| word.unknown != 0) {
+        // No part of a pointer is one.
+        if word.pointer.take().is_some() {
+            word.unknown = 0xff;
+        }
+        for at in 0..8 {
+            if word.unknown & (1 << at) != 0 {
+                word.bytes[at] = 0;
+            }
+        }
     }
 }
 
@@ -115,6 +140,12 @@ pub(crate) struct Data {
     /// Slots bound to a symbol, and those of symbols defined here.
     bound: HashMap<u64, String>,
     defined: HashMap<u64, u64>,
+    /// What is added to the address of a symbol not defined here, by slot.
+    addends: HashMap<u64, u64>,
+    /// What the loader makes read-only before any code of the image runs.
+    relro: Range<u64>,
+    /// Every pointer the data holds, as target and slot, sorted.
+    pointers: OnceLock<Vec<(u64, u64)>>,
     /// Every relocation of the image was read.
     complete: bool,
     /// Sized data symbols: start and end, sorted.
@@ -183,11 +214,11 @@ impl Data {
         };
         let loader = data_refs::relocations(image, Some(&mut source));
         let mut complete = loader.filter != Filter::Incomplete;
-        let (bound, defined) = if image.info.format == "elf" {
-            match crate::classes::elf_symbol_relocations(image) {
-                Some((bound, defined, all)) => {
+        let (bound, defined, addends) = if image.info.format == "elf" {
+            match crate::classes::elf_symbol_relocations_with_addends(image) {
+                Some((bound, defined, addends, all)) => {
                     complete &= all;
-                    (bound, defined)
+                    (bound, defined, addends)
                 }
                 None => {
                     complete = false;
@@ -216,6 +247,13 @@ impl Data {
             loader,
             bound,
             defined,
+            addends,
+            // The loader protects whole pages: what shares the last one with
+            // other data stays writable.
+            relro: image
+                .elf_relro_range()
+                .map_or(0..0, |range| range.start..range.end & !(PAGE - 1)),
+            pointers: OnceLock::new(),
             complete,
             objects: image.data_objects(MAX_OBJECTS),
             regions,
@@ -252,21 +290,58 @@ impl Data {
         self.region(address).map(|region| region.end)
     }
 
-    /// Whether a running program may write the byte: its segment is
-    /// writable, and it lies in no section that is read-only once relocated.
+    /// Whether code of the image may write the byte: its segment is
+    /// writable, and it lies in no page the loader makes read-only once it
+    /// has relocated it, which it does before any initialiser runs.
     pub fn writable(&self, address: u64) -> bool {
         let segment = self.image.info.segments.iter().any(|segment| {
             segment.writable
                 && segment.address <= address
                 && address - segment.address < segment.memory_size
         });
-        segment
-            && !self.region(address).is_some_and(|region| {
-                matches!(
-                    region.name.as_str(),
-                    ".data.rel.ro" | ".init_array" | ".fini_array"
-                )
-            })
+        segment && !self.relro.contains(&address)
+    }
+
+    /// The pointers of the image's data to an address in `range`: target and
+    /// slot.
+    pub fn pointers_to(&self, range: &Range<u64>) -> &[(u64, u64)] {
+        let all = self.pointers.get_or_init(|| {
+            let mut out = Vec::new();
+            for region in self.regions.iter().filter(|region| !region.executable) {
+                let mut at = region.start.next_multiple_of(8);
+                while at + 8 <= region.end && self.in_file(at) {
+                    let end = (at + 64 * PAGE).min(region.end & !7);
+                    for (word, slot) in self
+                        .words(at..end)
+                        .into_iter()
+                        .flatten()
+                        .zip((at..end).step_by(8))
+                    {
+                        if let Some(Pointer::To(target)) = word.pointer {
+                            out.push((target, slot));
+                        }
+                    }
+                    at = end;
+                }
+            }
+            out.sort_unstable();
+            out
+        });
+        let first = all.partition_point(|pointer| pointer.0 < range.start);
+        let past = all.partition_point(|pointer| pointer.0 < range.end);
+        &all[first..past]
+    }
+
+    /// Whether `address` lies in the global offset table.
+    pub fn in_got(&self, address: u64) -> bool {
+        self.region(address)
+            .is_some_and(|region| region.name.starts_with(".got"))
+    }
+
+    /// Whether `address` lies in the stubs that jump through that table.
+    pub fn in_stubs(&self, address: u64) -> bool {
+        self.region(address)
+            .is_some_and(|region| region.name.starts_with(".plt"))
     }
 
     /// Whether the file holds the byte (the loader zero-fills the others).
@@ -381,7 +456,10 @@ impl Data {
         if let Some(name) = self.bound.get(&slot) {
             return Word {
                 bytes,
-                pointer: Some(Pointer::Import(name.clone())),
+                pointer: Some(Pointer::Import(
+                    name.clone(),
+                    self.addends.get(&slot).copied().unwrap_or(0),
+                )),
                 unknown: 0,
             };
         }
@@ -390,7 +468,7 @@ impl Data {
             (Some(_), Some(target)) => to(target),
             (Some(_), None) => Word {
                 bytes,
-                pointer: Some(Pointer::Import(String::new())),
+                pointer: Some(Pointer::Import(String::new(), 0)),
                 unknown: 0,
             },
             // An image at a fixed address has no relocations: a number that
@@ -523,39 +601,42 @@ fn printable(bytes: &[u8]) -> bool {
         .all(|&byte| byte >= 0x20 && byte != 0x7f || matches!(byte, b'\t' | b'\n' | b'\r'))
 }
 
-/// A count the code gives with an address, and how.
+/// A count of the rows at an address, and how it is known.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Count {
     pub rows: u64,
+    pub record: u64,
     pub how: How,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// What says that a number counts rows, and of which size.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum How {
-    /// Given by the caller of the command.
-    Asked,
-    /// Stored within 16 bytes of where the address is stored.
-    Stored,
-    /// Passed to the same call as the address.
-    Passed,
+    /// The function at this address walks them.
+    Loop(u64),
+    /// The declaration of this function of the C library.
+    Library(String),
 }
 
 impl How {
-    fn text(self) -> &'static str {
+    fn text(&self) -> String {
         match self {
-            Self::Asked => "given",
-            Self::Stored => "stored beside the address",
-            Self::Passed => "passed with the address",
+            Self::Loop(entry) => format!("the function at {entry:#x} walks them"),
+            Self::Library(name) => format!("passed to {name}"),
         }
     }
 }
 
-/// What the code says of the table at one address.
+/// What the code and the caller say of the table at one address.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Hints {
     pub counts: Vec<Count>,
-    /// Constants the code adds to a register.
-    pub steps: Vec<u64>,
+    /// Numbers seen with the address, which may be anything.
+    pub numbers: Vec<u64>,
+    /// Places inside the object and the numbers seen with each.
+    pub inside: Vec<(u64, u64)>,
+    /// The number of rows the caller of the command states.
+    pub asked: Option<u64>,
     /// The record size the caller or a saved type states.
     pub record: Option<(u64, String)>,
 }
@@ -573,8 +654,6 @@ pub(crate) struct Layout {
     pub basis: String,
     /// They rest on more than the repeat of pointers.
     pub proven: bool,
-    /// The static initialiser the words come from.
-    pub filled_by: Option<u64>,
 }
 
 impl Layout {
@@ -649,6 +728,49 @@ fn fits(data: &Data, words: &[Word], record: u64) -> Option<usize> {
     Some(rows.len())
 }
 
+/// The proof among `counts` that fits `room` bytes of records behind an
+/// address, or an error where two of them disagree.
+fn proof(counts: &[Count], room: u64) -> Result<Option<&Count>, String> {
+    let mut fitting = counts
+        .iter()
+        .filter(|count| count.record.saturating_mul(count.rows) <= room);
+    let Some(first) = fitting.next() else {
+        return match counts.first() {
+            Some(count) => Err(format!(
+                "{} rows of {:#x} bytes ({}) are more than the data holds",
+                count.rows,
+                count.record,
+                count.how.text()
+            )),
+            None => Ok(None),
+        };
+    };
+    if let Some(other) = fitting.find(|other| other.record != first.record) {
+        return Err(format!(
+            "the code reads it as records of {:#x} bytes and of {:#x} bytes",
+            first.record, other.record
+        ));
+    }
+    let most = counts
+        .iter()
+        .filter(|count| count.record == first.record)
+        .filter(|count| count.record.saturating_mul(count.rows) <= room)
+        .max_by_key(|count| count.rows);
+    Ok(most.or(Some(first)))
+}
+
+fn sizes(records: &[u64]) -> String {
+    let mut out: Vec<String> = records
+        .iter()
+        .take(6)
+        .map(|record| format!("{record:#x}"))
+        .collect();
+    if records.len() > 6 {
+        out.push("more".to_owned());
+    }
+    out.join(", ")
+}
+
 /// The records of `words`, the object `object` that holds `address`, or why
 /// they are not certain.
 fn whole_object(
@@ -669,7 +791,6 @@ fn whole_object(
         first: (lead / record) as usize,
         basis,
         proven,
-        filled_by: None,
     };
     if let Some((record, said)) = &hints.record {
         if !divides(*record) || !record.is_multiple_of(8) {
@@ -677,79 +798,100 @@ fn whole_object(
                 "records of {record:#x} bytes ({said}) do not divide the object of {size:#x} bytes"
             ));
         }
+        if let Some(rows) = hints.asked
+            && lead + record * rows > size
+        {
+            return Err(format!(
+                "{rows} records of {record:#x} bytes do not fit the object of {size:#x} bytes"
+            ));
+        }
         return Ok(layout(*record, words, said.clone(), true));
     }
     if !words.iter().any(|word| word.pointer.is_some()) {
         return Err("no pointer in it shows where one record ends".to_owned());
     }
-    let fitting: Vec<(u64, usize)> = (1..=(size / 8).min(MAX_RECORD / 8))
+    if let Some(count) = proof(&hints.counts, size - lead)? {
+        if !divides(count.record) || !count.record.is_multiple_of(8) {
+            return Err(format!(
+                "records of {:#x} bytes ({}) do not divide the object of {size:#x} bytes",
+                count.record,
+                count.how.text()
+            ));
+        }
+        let basis = format!(
+            "{} rows of {:#x} bytes from {address:#x} ({}) in the object of {size:#x} bytes",
+            count.rows,
+            count.record,
+            count.how.text()
+        );
+        return Ok(layout(count.record, words, basis, true));
+    }
+    let mut fitting: Vec<(u64, usize)> = (1..=(size / 8).min(MAX_RECORD / 8))
         .map(|width| width * 8)
-        .filter(|record| divides(*record))
+        .filter(|record| size.is_multiple_of(*record))
         .filter_map(|record| Some((record, fits(data, &words, record)?)))
         .collect();
+    if let Some(rows) = hints.asked {
+        fitting.retain(|(record, _)| divides(*record));
+        fitting.retain(|(record, _)| {
+            (size - lead).is_multiple_of(*record) && (size - lead) / record == rows
+        });
+        let Some(&(record, _)) = fitting.first() else {
+            return Err(format!(
+                "{rows} rows do not fit its size of {size:#x} bytes and its pointers"
+            ));
+        };
+        let basis = format!("{rows} rows as asked, in the object of {size:#x} bytes");
+        return Ok(layout(record, words, basis, false));
+    }
     let Some(&(least, filled)) = fitting.first() else {
         return Err("no record size fits its pointers".to_owned());
     };
-    // A count holds for a record size when the records it leaves out are
-    // empty.
-    let counted = |record: u64| {
-        let width = (record / 8) as usize;
-        let first = (lead / record) as usize;
-        let rows = words.len() / width;
-        let used = words
-            .chunks_exact(width)
-            .filter(|row| !row.iter().all(Word::is_zero))
-            .count();
-        hints.counts.iter().find(|count| {
-            usize::try_from(count.rows).is_ok_and(|count| {
-                // Rows that fill the object give the record size by
-                // themselves; one row alone, or empty space behind a few,
-                // gives nothing.
-                let told = if first + count == rows {
-                    rows > 1
-                } else {
-                    used >= MIN_PERIOD_ROWS
-                };
-                count > 0
-                    && told
-                    && first + count <= rows
-                    && words[(first + count) * width..].iter().all(Word::is_zero)
-            })
-        })
-    };
-    if let Some(count) = counted(least) {
-        let basis = format!(
-            "{} rows ({}) fill the object of {size:#x} bytes, and its pointers repeat every {least:#x} bytes",
-            count.rows,
-            count.how.text()
-        );
-        return Ok(layout(least, words, basis, true));
-    }
-    // A larger record that the count fits is two or more of the least one:
-    // which is meant, only a step of that size in the code tells.
-    let larger = fitting[1..]
-        .iter()
-        .find_map(|(record, _)| Some((*record, counted(*record)?)));
-    if let Some((record, count)) = larger {
-        if hints.steps.contains(&record) {
-            let basis = format!(
-                "{} rows ({}) fill the object of {size:#x} bytes, and the code steps by {record:#x} bytes",
-                count.rows,
-                count.how.text()
-            );
-            return Ok(layout(record, words, basis, true));
-        }
-        return Err(format!(
-            "it reads as {} records of {record:#x} bytes or as records of {least:#x} bytes",
-            count.rows
-        ));
-    }
     if least == 8 {
         return Err("it is a row of pointers with nothing to tell records apart".to_owned());
     }
     if filled < MIN_PERIOD_ROWS {
         return Err(format!(
-            "too few rows ({filled}) to tell the record size, and no count was seen with its address"
+            "too few rows ({filled}) to tell the record size, and no code was seen that walks them with a count"
+        ));
+    }
+    // A whole object of three and more equal parts is no single record; any
+    // other multiple may be what the program calls one.
+    let mut candidates: Vec<u64> = fitting
+        .iter()
+        .map(|(record, _)| *record)
+        .filter(|record| *record != size)
+        .collect();
+    // The code names a row behind the first, with the number of rows from it
+    // to the end: a place inside a record gives no such number.
+    let told: Vec<u64> = candidates
+        .iter()
+        .copied()
+        .filter(|record| {
+            hints.inside.iter().any(|(place, number)| {
+                let lead = place - object.start;
+                lead != 0
+                    && lead.is_multiple_of(*record)
+                    && (size - lead).is_multiple_of(*record)
+                    && (size - lead) / record == *number
+            })
+        })
+        .collect();
+    if let [record] = told[..]
+        && record == least
+    {
+        candidates = told;
+    }
+    if !candidates.iter().all(|record| divides(*record)) {
+        return Err(format!(
+            "records of {} bytes fit it, but the address is inside of one",
+            sizes(&candidates)
+        ));
+    }
+    if candidates.len() > 1 {
+        return Err(format!(
+            "records of {} bytes all fit it, and no code was seen that walks them with a count (a record size can be given with --record)",
+            sizes(&candidates)
         ));
     }
     // A smaller size may fit but for empty records between others.
@@ -769,7 +911,9 @@ fn whole_object(
             "it reads as records of {least:#x} bytes, or of {record:#x} bytes with empty ones between"
         ));
     }
-    let basis = format!("likely: its pointers repeat every {least:#x} bytes; no count was seen");
+    let basis = format!(
+        "likely: {least:#x} bytes is the one record size that fits its pointers and its size of {size:#x} bytes"
+    );
     Ok(layout(least, words, basis, false))
 }
 
@@ -795,102 +939,42 @@ fn has_texts(data: &Data, words: &[Word], record: u64) -> bool {
     })
 }
 
-/// The records at `address` where nothing says where the object ends: a
-/// count, and the one record size that fits it. `cut` says whether something
-/// is known to start between two addresses and not where a record does.
+/// The records at `address` where no symbol says where the object ends: the
+/// count and the size have to come from the code or the caller. `is_start`
+/// says whether something is known to start at an address, `cut` whether
+/// something is between two and not where a record does.
 fn counted_from(
     data: &Data,
     address: u64,
     hints: &Hints,
     is_start: &dyn Fn(u64) -> bool,
     cut: &dyn Fn(u64, u64, u64) -> bool,
-    fill: &Fill<'_>,
 ) -> Result<Layout, String> {
     let end = data
         .region_end(address)
         .ok_or("no section holds the address")?;
-    let mut found: Vec<(u64, &Count, Vec<Word>, Option<u64>)> = Vec::new();
-    let records: Vec<u64> = match &hints.record {
-        Some((record, _)) => vec![*record],
-        None => (1..=MAX_LONE_RECORD / 8).map(|width| width * 8).collect(),
-    };
-    // The first bytes rule out nearly every size, so little is read of what
-    // is no table.
-    let length = HEAD_BYTES.min(end - address) & !7;
-    let mut head = data
-        .words(address..address + length)
-        .ok_or("its bytes could not be read")?;
-    fill(address, &mut head)?;
-    let text = head
-        .iter()
-        .take((MAX_LONE_RECORD / 8) as usize)
-        .filter_map(|word| word.pointer.as_ref())
-        .any(|pointer| data.kind(pointer) == Kind::Text);
-    if hints.record.is_none() && !text {
-        return Err(NO_TEXTS.to_owned());
-    }
-    for count in &hints.counts {
-        for &record in &records {
-            let size = record.saturating_mul(count.rows);
-            if size == 0 || size > (end - address).min(MAX_TABLE_BYTES) || !record.is_multiple_of(8)
-            {
-                continue;
-            }
-            let good = |words: &[Word], rows: u64| {
-                hints.record.is_some()
-                    || fits(data, words, record).is_some_and(|fitting| fitting as u64 == rows)
-            };
-            let sample = count.rows.min(length / record);
-            if sample != 0 && !good(&head[..(sample * record / 8) as usize], sample) {
-                continue;
-            }
-            let Some(mut words) = data.words(address..address + size) else {
-                continue;
-            };
-            let by = fill(address, &mut words)?;
-            if good(&words, count.rows)
-                && !found
-                    .iter()
-                    .any(|other| other.0 == record && other.1.rows == count.rows)
-            {
-                found.push((record, count, words, by));
-            }
-        }
-    }
-    if hints.counts.is_empty() {
-        return Err("no symbol gives its size and no count was seen with its address".to_owned());
-    }
-    if hints.record.is_none() && !found.is_empty() {
-        // A constructor stores a table of virtual functions with a small
-        // number beside it as well: only names in the rows tell a table of
-        // records from one.
-        found.retain(|(record, _, words, _)| has_texts(data, words, *record));
-        if found.is_empty() {
-            return Err(NO_TEXTS.to_owned());
-        }
-    }
-    if found.len() > 1 {
-        let stepped: Vec<_> = found
-            .iter()
-            .filter(|found| hints.steps.contains(&found.0))
-            .cloned()
-            .collect();
-        if stepped.len() == 1 {
-            found = stepped;
-        }
-    }
-    let (record, count, words, filled_by) = match found.len() {
-        0 => return Err("no record size fits its pointers and the count seen with it".to_owned()),
-        1 => found.remove(0),
-        _ => {
+    let room = (end - address).min(MAX_TABLE_BYTES);
+    let read = |record: u64, rows: u64| -> Result<Vec<Word>, String> {
+        let size = record.saturating_mul(rows);
+        if size > room {
             return Err(format!(
-                "records of {:#x} and of {:#x} bytes both fit its pointers and count",
-                found[0].0, found[1].0
+                "{rows} records of {record:#x} bytes do not fit the data"
             ));
         }
+        data.words(address..address + size)
+            .ok_or_else(|| "its bytes could not be read".to_owned())
     };
-    if hints.record.is_none() {
-        let after = address + record * count.rows;
+    let layout = |record: u64, words: Vec<Word>, basis: String, proven: bool| Layout {
+        start: address,
+        record,
+        words,
+        first: 0,
+        basis,
+        proven,
+    };
+    // Nothing the image names by itself lies in one of the records.
+    let whole = |record: u64, words: &[Word]| -> Result<(), String> {
+        let after = address + 8 * words.len() as u64;
         let within = words.iter().any(|word| match word.pointer {
             Some(Pointer::To(target)) => {
                 address < target && target < after && !(target - address).is_multiple_of(record)
@@ -902,55 +986,137 @@ fn counted_from(
                 "records of {record:#x} bytes would run over data that the image names by itself"
             ));
         }
-    }
-    if hints.record.is_none() && count.rows < 2 {
-        return Err("one row does not show where a record ends".to_owned());
-    }
-    let after = address + record * count.rows;
-    // Rows of the same form behind the last one, with nothing to say that
-    // another object starts there: the count may be of something else.
-    let goes_on = hints.record.is_none()
-        && !is_start(after)
-        && after + record <= end
-        && data.words(after..after + record).is_some_and(|next| {
-            let mut all = words.clone();
-            all.extend(next.iter().cloned());
-            !next.iter().all(Word::is_zero)
-                && fits(data, &all, record).is_some_and(|rows| rows as u64 == count.rows + 1)
-        });
-    if goes_on {
-        return Err(format!(
-            "{} rows ({}) fit, but the data goes on in the same form after them",
-            count.rows,
-            count.how.text()
+        Ok(())
+    };
+    let proven = proof(&hints.counts, room)?;
+    if let Some((record, said)) = &hints.record {
+        let (rows, how) = match (hints.asked, proven) {
+            (Some(rows), _) => (rows, "as asked".to_owned()),
+            (None, Some(count)) if count.record == *record => (count.rows, count.how.text()),
+            _ => {
+                return Err(
+                    "no symbol gives its size and no code was seen that walks it with a count (the number of rows can be given with --count)"
+                        .to_owned(),
+                );
+            }
+        };
+        let words = read(*record, rows)?;
+        return Ok(layout(
+            *record,
+            words,
+            format!("{said}, {rows} rows ({how})"),
+            true,
         ));
     }
-    let basis = match &hints.record {
-        Some((_, said)) => format!("{said}, {} rows {}", count.rows, count.how.text()),
-        None => format!(
-            "{} rows ({}), and {record:#x} bytes is the one record size that fits their pointers",
+    if hints.asked.is_none()
+        && let Some(count) = proven
+    {
+        if !count.record.is_multiple_of(8) {
+            return Err("its records are no multiple of a pointer's size".to_owned());
+        }
+        let words = read(count.record, count.rows)?;
+        if !words.iter().any(|word| word.pointer.is_some()) {
+            return Err("no pointer is in it".to_owned());
+        }
+        whole(count.record, &words)?;
+        let basis = format!(
+            "{} rows of {:#x} bytes ({})",
             count.rows,
+            count.record,
             count.how.text()
-        ),
+        );
+        return Ok(layout(count.record, words, basis, true));
+    }
+    let numbers: Vec<u64> = match hints.asked {
+        Some(rows) => vec![rows],
+        None => hints
+            .numbers
+            .iter()
+            .copied()
+            .filter(|rows| *rows >= MIN_PERIOD_ROWS as u64)
+            .collect(),
     };
-    // Two rows of some size always fit a pointer or two that lie apart.
-    let proven = hints.record.is_some()
-        || hints.steps.contains(&record)
-        || (count.rows >= 3 && is_start(after));
-    let basis = if proven {
-        basis
+    if numbers.is_empty() {
+        return Err("no symbol gives its size and no count was seen with its address".to_owned());
+    }
+    // The first bytes rule out nearly every size, so little is read of what
+    // is no table.
+    let length = HEAD_BYTES.min(end - address) & !7;
+    let head = data
+        .words(address..address + length)
+        .ok_or("its bytes could not be read")?;
+    let text = head
+        .iter()
+        .take((MAX_LONE_RECORD / 8) as usize)
+        .filter_map(|word| word.pointer.as_ref())
+        .any(|pointer| data.kind(pointer) == Kind::Text);
+    if !text {
+        return Err(NO_TEXTS.to_owned());
+    }
+    let mut found: Vec<(u64, u64, Vec<Word>)> = Vec::new();
+    for &rows in &numbers {
+        for record in (1..=MAX_LONE_RECORD / 8).map(|width| width * 8) {
+            let size = record.saturating_mul(rows);
+            if size == 0 || size > room {
+                break;
+            }
+            let good = |words: &[Word], rows: u64| {
+                fits(data, words, record).is_some_and(|fitting| fitting as u64 == rows)
+            };
+            let sample = rows.min(length / record);
+            if sample != 0 && !good(&head[..(sample * record / 8) as usize], sample) {
+                continue;
+            }
+            if let Ok(words) = read(record, rows)
+                && good(&words, rows)
+                && has_texts(data, &words, record)
+                && (hints.asked.is_some() || is_start(address + size))
+            {
+                found.push((record, rows, words));
+            }
+        }
+    }
+    let (record, rows, words) = match found.len() {
+        0 => {
+            return Err(
+                "no code was seen that walks it with a count, and no record size fits its pointers, the numbers seen with it and the start of what follows"
+                    .to_owned(),
+            );
+        }
+        1 => found.remove(0),
+        _ => {
+            let records: Vec<u64> = found.iter().map(|found| found.0).collect();
+            return Err(format!(
+                "records of {} bytes all fit its pointers and the numbers seen with it",
+                sizes(&records)
+            ));
+        }
+    };
+    whole(record, &words)?;
+    // The number may be of something else. What lies between the address and
+    // the next start then says the size only where no other one divides it.
+    let size = record * rows;
+    let others: Vec<u64> = (1..=MAX_LONE_RECORD / 8)
+        .map(|width| width * 8)
+        .filter(|other| *other < size && size.is_multiple_of(*other))
+        .filter(|other| fits(data, &words, *other).is_some())
+        .collect();
+    if hints.asked.is_none() && others.len() > 1 {
+        return Err(format!(
+            "records of {} bytes all fit it, and no code was seen that walks them with a count",
+            sizes(&others)
+        ));
+    }
+    let basis = if hints.asked.is_some() {
+        format!(
+            "{rows} rows as asked, and {record:#x} bytes is the one record size that fits their pointers"
+        )
     } else {
-        format!("likely: {basis}")
+        format!(
+            "likely: {rows} rows of {record:#x} bytes (the number is seen with the address) end where something else starts, and no other size fits their pointers"
+        )
     };
-    Ok(Layout {
-        start: address,
-        record,
-        words,
-        first: 0,
-        basis,
-        proven,
-        filled_by,
-    })
+    Ok(layout(record, words, basis, false))
 }
 
 /// Names that are the compiler's own tables, shown elsewhere.
@@ -972,11 +1138,6 @@ fn compiler_made(name: &str) -> bool {
     .any(|prefix| name.starts_with(prefix))
 }
 
-/// Puts what a static initialiser stores (see [`initialiser`]) into words read
-/// at an address, and gives the initialiser. An error where one stores there
-/// and what it leaves is not known.
-pub(crate) type Fill<'f> = dyn Fn(u64, &mut [Word]) -> Result<Option<u64>, String> + 'f;
-
 /// The table at `address`.
 pub(crate) fn table(
     data: &Data,
@@ -984,7 +1145,6 @@ pub(crate) fn table(
     hints: &Hints,
     is_start: &dyn Fn(u64) -> bool,
     cut: &dyn Fn(u64, u64, u64) -> bool,
-    fill: &Fill<'_>,
 ) -> Result<Layout, String> {
     if !data.complete() {
         return Err("the image's relocations were not read in full".to_owned());
@@ -996,7 +1156,7 @@ pub(crate) fn table(
         return Err("the address is not aligned as a record with pointers is".to_owned());
     }
     let Some(object) = data.object_at(address) else {
-        return counted_from(data, address, hints, is_start, cut, fill);
+        return counted_from(data, address, hints, is_start, cut);
     };
     if data
         .name_of(object.start)
@@ -1011,11 +1171,8 @@ pub(crate) fn table(
     if size > MAX_TABLE_BYTES {
         return Err(format!("it is larger than {MAX_TABLE_BYTES:#x} bytes"));
     }
-    let mut words = data
+    let words = data
         .words(object.clone())
         .ok_or("its bytes could not be read")?;
-    let filled_by = fill(object.start, &mut words)?;
-    let mut layout = whole_object(data, object, words, address, hints)?;
-    layout.filled_by = filled_by;
-    Ok(layout)
+    whole_object(data, object, words, address, hints)
 }

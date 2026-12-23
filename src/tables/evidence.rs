@@ -1,9 +1,11 @@
-//! What a function's code says of the tables it names: the counts stored or
-//! passed with an address, and the sizes it steps by.
+//! What a function's code says of the tables it names.
 //!
-//! This is evidence only. A count is taken when it also fits the object (see
-//! [`super::table`]), so the walk may be simple: instructions in address
-//! order, values forgotten wherever another path may join.
+//! A number passed or stored with an address is a count of rows only where
+//! that is its role: the called function walks as many records with it (see
+//! [`super::loops`]), or it is an argument the C library's own declaration
+//! calls a count. Any other number is kept as a number: it proves nothing.
+//! The walk is simple: instructions in address order, values forgotten
+//! wherever another path may join.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -12,7 +14,7 @@ use iced_x86::{
     OpKind, Register,
 };
 
-use super::{Count, Data, Hints, How, Pointer};
+use super::{Count, Data, Hints, How, Pointer, loops};
 
 /// Bytes of one function read.
 const MAX_CODE_BYTES: u64 = 256 * 1024;
@@ -244,7 +246,27 @@ pub(crate) struct Evidence {
     /// The data addresses the code takes, in the order it does.
     pub taken: Vec<u64>,
     counts: BTreeMap<u64, BTreeSet<Count>>,
-    steps: BTreeSet<u64>,
+    /// Numbers stored beside the address or passed with it.
+    numbers: BTreeMap<u64, BTreeSet<u64>>,
+}
+
+/// What a call reaches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Callee {
+    /// Code of this image.
+    Own(u64),
+    Import(String),
+    Unknown,
+}
+
+/// The arguments the C library calls the array, the count and the size of one
+/// element.
+fn declared(name: &str) -> Option<(usize, usize, usize)> {
+    match name.split('@').next().unwrap_or(name) {
+        "qsort" | "qsort_s" | "qsort_r" => Some((0, 1, 2)),
+        "bsearch" | "bsearch_s" => Some((1, 2, 3)),
+        _ => None,
+    }
 }
 
 impl Evidence {
@@ -255,18 +277,40 @@ impl Evidence {
                 .get(&address)
                 .map(|counts| counts.iter().cloned().collect())
                 .unwrap_or_default(),
-            steps: self.steps.iter().copied().collect(),
+            numbers: self
+                .numbers
+                .get(&address)
+                .map(|numbers| numbers.iter().copied().collect())
+                .unwrap_or_default(),
+            inside: Vec::new(),
+            asked: None,
             record: None,
         }
     }
 
-    /// Whether the code gives a count with the address.
-    pub fn counted(&self, address: u64) -> bool {
-        self.counts.contains_key(&address)
+    /// The numbers seen with addresses in `range`.
+    pub fn inside(&self, range: &std::ops::Range<u64>) -> Vec<(u64, u64)> {
+        self.numbers
+            .range(range.clone())
+            .flat_map(|(address, numbers)| numbers.iter().map(|number| (*address, *number)))
+            .collect()
     }
 
-    /// Read the code of `[start, end)`.
-    pub fn read(data: &Data, start: u64, end: u64) -> Self {
+    /// Whether the code gives a number with the address, a count or not.
+    pub fn counted(&self, address: u64) -> bool {
+        self.counts.contains_key(&address) || self.numbers.contains_key(&address)
+    }
+
+    /// Read the code of `[start, end)`. `callee` says what a call or jump
+    /// target, or the slot it goes through, reaches, and `rows` which
+    /// parameters of a function are an array and its count.
+    pub fn read(
+        data: &Data,
+        start: u64,
+        end: u64,
+        callee: &dyn Fn(u64) -> Callee,
+        rows: &dyn Fn(u64) -> std::rc::Rc<Vec<loops::Rows>>,
+    ) -> Self {
         let mut out = Self::default();
         let length = end.saturating_sub(start).min(MAX_CODE_BYTES);
         let Some(code) = code_bytes(data, start, length) else {
@@ -314,40 +358,46 @@ impl Evidence {
                 addresses.clear();
                 numbers.clear();
             }
-            match instruction.mnemonic() {
-                Mnemonic::Add
-                    if instruction.op0_kind() == OpKind::Register
-                        && instruction.op0_register().full_register() != Register::RSP =>
-                {
-                    out.steps.extend(immediate(instruction, 1));
+            // A jump out of the function is a call as its last act.
+            let leaves = match instruction.flow_control() {
+                FlowControl::UnconditionalBranch => {
+                    !(start..end).contains(&instruction.near_branch_target())
                 }
-                Mnemonic::Imul if instruction.op_count() == 3 => {
-                    out.steps.extend(immediate(instruction, 2));
-                }
-                Mnemonic::Lea
-                    if instruction.memory_base().full_register()
-                        == instruction.op0_register().full_register()
-                        && instruction.op0_register() != Register::RSP
-                        && instruction.memory_index() == Register::None =>
-                {
-                    out.steps.insert(instruction.memory_displacement64());
-                }
-                _ => {}
-            }
+                FlowControl::IndirectBranch => instruction.is_ip_rel_memory_operand(),
+                _ => false,
+            };
             match instruction.flow_control() {
                 FlowControl::Next => {}
-                FlowControl::Call | FlowControl::IndirectCall => {
+                flow if leaves || matches!(flow, FlowControl::Call | FlowControl::IndirectCall) => {
                     let given: Vec<Value> = arguments
                         .iter()
-                        .filter(|register| set.contains(register))
                         .map(|register| registers.get(*register))
                         .collect();
-                    for address in given.iter().filter(|value| value.base == Base::Image) {
-                        for count in given.iter().filter(|value| value.base == Base::Number) {
-                            out.count(address.offset, count.offset & 0xffff_ffff, How::Passed);
+                    let target = match flow {
+                        FlowControl::Call | FlowControl::UnconditionalBranch => {
+                            callee(instruction.near_branch_target())
+                        }
+                        _ if instruction.is_ip_rel_memory_operand() => {
+                            callee(instruction.ip_rel_memory_address())
+                        }
+                        _ => Callee::Unknown,
+                    };
+                    out.call(&given, &target, rows);
+                    for (at, address) in given.iter().enumerate() {
+                        if address.base != Base::Image || !set.contains(&arguments[at]) {
+                            continue;
+                        }
+                        for (at, number) in given.iter().enumerate() {
+                            if number.base == Base::Number && set.contains(&arguments[at]) {
+                                out.number(address.offset, number.offset & 0xffff_ffff);
+                            }
                         }
                     }
-                    registers.forget_volatile(windows);
+                    if leaves {
+                        registers.forget_all();
+                    } else {
+                        registers.forget_volatile(windows);
+                    }
                     set.clear();
                     continue;
                 }
@@ -415,7 +465,7 @@ impl Evidence {
                             && apart != 0
                             && (-NEAR..=NEAR).contains(&apart)
                         {
-                            out.count(*address, *number, How::Stored);
+                            out.number(*address, *number);
                         }
                     }
                 }
@@ -428,10 +478,54 @@ impl Evidence {
         out
     }
 
-    fn count(&mut self, address: u64, rows: u64, how: How) {
-        if (1..=MAX_ROWS).contains(&rows) {
-            let count = Count { rows, how };
-            self.counts.entry(address).or_default().insert(count);
+    fn number(&mut self, address: u64, number: u64) {
+        if (1..=MAX_ROWS).contains(&number) {
+            self.numbers.entry(address).or_default().insert(number);
+        }
+    }
+
+    /// The counts whose role the callee proves.
+    fn call(
+        &mut self,
+        given: &[Value],
+        target: &Callee,
+        rows: &dyn Fn(u64) -> std::rc::Rc<Vec<loops::Rows>>,
+    ) {
+        let number = |at: usize| {
+            given
+                .get(at)
+                .filter(|value| value.base == Base::Number)
+                .map(|value| value.offset)
+        };
+        let mut found = Vec::new();
+        match target {
+            Callee::Import(name) => {
+                if let Some((array, count, size)) = declared(name)
+                    && let (Some(count), Some(size)) = (number(count), number(size))
+                {
+                    let name = name.split('@').next().unwrap_or(name).to_owned();
+                    found.push((array, count, size, How::Library(name)));
+                }
+            }
+            Callee::Own(entry) if given.iter().any(|value| value.base == Base::Image) => {
+                for row in rows(*entry).iter() {
+                    if let Some(count) = number(row.count) {
+                        let count = count & 0xffff_ffff;
+                        found.push((row.pointer, count, row.record, How::Loop(*entry)));
+                    }
+                }
+            }
+            _ => {}
+        }
+        for (array, rows, record, how) in found {
+            if let Some(array) = given.get(array)
+                && array.base == Base::Image
+                && (1..=MAX_ROWS).contains(&rows)
+                && record != 0
+            {
+                let count = Count { rows, record, how };
+                self.counts.entry(array.offset).or_default().insert(count);
+            }
         }
     }
 }
@@ -461,17 +555,14 @@ impl Data {
         self.loader.filter == crate::data_refs::Filter::NotApplicable
     }
 
-    /// The address in this image a global offset table slot at `slot` holds.
+    /// The address in this image that a global offset table slot holds.
     pub(super) fn bound_target(&self, slot: u64) -> Option<u64> {
-        let got = self
-            .region(slot)
-            .is_some_and(|region| region.name.starts_with(".got"));
-        if !got {
+        if !self.in_got(slot) {
             return None;
         }
         match self.word(slot)?.pointer? {
             Pointer::To(target) => Some(target),
-            Pointer::Import(_) => None,
+            Pointer::Import(..) => None,
         }
     }
 }

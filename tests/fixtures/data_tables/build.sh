@@ -23,3 +23,8 @@ for edit in PLAIN NUMBER TEXT MOVED; do
     strip -o short_${name}_stripped.so short_$name.so
     strip --strip-debug short_$name.so
 done
+for edit in 0 1; do
+    g++ -O2 -fPIC -shared -fno-stack-protector -fcf-protection=none -DEDIT=$edit \
+        -Wl,--build-id=none -o known_$edit.so known.cpp
+    strip --strip-debug known_$edit.so
+done

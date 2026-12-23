@@ -678,7 +678,23 @@ pub(crate) fn elf_symbol_relocations(
 ) -> Option<(HashMap<u64, String>, HashMap<u64, u64>, bool)> {
     // x86-64 R_X86_64_64 and GLOB_DAT; AArch64 R_AARCH64_ABS64 and
     // GLOB_DAT.
-    elf_symbol_relocations_of(image, &[1, 6], &[257, 1025])
+    let (bound, defined, _, complete) = elf_symbol_relocations_of(image, &[1, 6], &[257, 1025])?;
+    Some((bound, defined, complete))
+}
+
+/// [`elf_symbol_relocations`] of an x86-64 image, `JUMP_SLOT` included, and
+/// what is added to a symbol this image does not define, by slot, where that
+/// is not zero.
+#[allow(clippy::type_complexity)]
+pub(crate) fn elf_symbol_relocations_with_addends(
+    image: &Image,
+) -> Option<(
+    HashMap<u64, String>,
+    HashMap<u64, u64>,
+    HashMap<u64, u64>,
+    bool,
+)> {
+    elf_symbol_relocations_of(image, &[1, 6, 7], &[])
 }
 
 /// [`elf_symbol_relocations`] for the relocation types `x86_64` (or
@@ -688,22 +704,28 @@ fn elf_symbol_relocations_of(
     image: &Image,
     x86_64: &[u64],
     aarch64: &[u64],
-) -> Option<(HashMap<u64, String>, HashMap<u64, u64>, bool)> {
+) -> Option<(
+    HashMap<u64, String>,
+    HashMap<u64, u64>,
+    HashMap<u64, u64>,
+    bool,
+)> {
     const RELA: u64 = 24;
     const SYMBOL: u64 = 24;
     const MAX_NAME: usize = 512;
     let mut bound = HashMap::new();
     let mut defined = HashMap::new();
+    let mut addends = HashMap::new();
     let Ok(dynamic) = image.elf_dynamic_bytes() else {
         return None;
     };
     let Some((dynamic, _)) = dynamic else {
-        return Some((bound, defined, true));
+        return Some((bound, defined, addends, true));
     };
     let wanted: &[u64] = match image.info.architecture.as_str() {
         "x86_64" => x86_64,
         "aarch64" => aarch64,
-        _ => return Some((bound, defined, true)),
+        _ => return Some((bound, defined, addends, true)),
     };
     let word = |bytes: &[u8], at: usize| -> Option<u64> {
         Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
@@ -721,7 +743,7 @@ fn elf_symbol_relocations_of(
     let (Some(&symbols), Some(&strings), Some(&strings_size)) =
         (tags.get(&6), tags.get(&5), tags.get(&10))
     else {
-        return Some((bound, defined, true));
+        return Some((bound, defined, addends, true));
     };
     let mut names: HashMap<u64, Option<(String, u64)>> = HashMap::new();
     let mut complete = true;
@@ -783,16 +805,18 @@ fn elf_symbol_relocations_of(
                 });
                 if let Some((name, value)) = name {
                     bound.insert(slot, name.clone());
+                    let addend = word(entry, 16).unwrap_or(0);
                     if *value != 0 {
-                        let addend = word(entry, 16).unwrap_or(0);
                         defined.insert(slot, value.wrapping_add(addend));
+                    } else if addend != 0 {
+                        addends.insert(slot, addend);
                     }
                 }
             }
             row += batch;
         }
     }
-    Some((bound, defined, complete))
+    Some((bound, defined, addends, complete))
 }
 
 /// Names of the index, read once: data symbols, imports, functions.
@@ -1167,7 +1191,7 @@ fn entered_elsewhere(
     // ELF slots the loader writes with a symbol's address (absolute, GOT
     // and PLT slots), for a symbol this image defines.
     let defined = if elf {
-        let (_, defined, complete) = elf_symbol_relocations_of(image, &[1, 6, 7], &[])?;
+        let (_, defined, _, complete) = elf_symbol_relocations_of(image, &[1, 6, 7], &[])?;
         // Relocations in a table the model does not read (`DT_REL`,
         // `DT_RELR`, Android's packed tables) may write any address.
         let other_tables = image.elf_dynamic_bytes().ok()?.is_some_and(|(dynamic, _)| {

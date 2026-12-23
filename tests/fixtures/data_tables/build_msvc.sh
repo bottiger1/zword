@@ -10,4 +10,8 @@ for edit in BASE SHIFT VALUE GROW MOVE HANDLER NESTED SUM RUNTIME; do
     cl /nologo /c /O2 /GS- /EHsc /MD /DEDIT_$edit /Fotables.obj tables.cpp
     link /nologo /DLL /INCREMENTAL:NO /Brepro /OUT:tables_$name.dll tables.obj
 done
-rm -f tables.obj tables_*.lib tables_*.exp
+for edit in 0 1; do
+    cl /nologo /c /O2 /GS- /EHsc /MD /DEDIT=$edit /Foknown.obj known.cpp
+    link /nologo /DLL /INCREMENTAL:NO /Brepro /OUT:known_$edit.dll known.obj
+done
+rm -f tables.obj tables_*.lib tables_*.exp known.obj known_*.lib known_*.exp
