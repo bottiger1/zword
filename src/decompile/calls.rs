@@ -4636,12 +4636,31 @@ fn sysv_float_arguments(
         .map(|(index, _)| index + 1)
         .max()
         .unwrap_or(0);
+    let pairs = reads_address(function, site, CallConvention::SysvAmd64)
+        .filter(|_| {
+            entries
+                .iter()
+                .flatten()
+                .any(|(.., lane)| *lane == FloatLane::Float)
+        })
+        .map_or(0, |address| {
+            callees
+                .argument_uses(address, CallConvention::SysvAmd64)
+                .pairs
+        });
     let mut args = Vec::new();
     for (index, entry) in entries.iter().take(count).enumerate() {
         let Some((arg, value, lane)) = *entry else {
             break;
         };
         let (value, lane) = against_read(arg, value, lane, mask, index);
+        // The callee reads more than the low number: a structure of two
+        // `float`s is passed in one register.
+        let (value, lane) = if lane == FloatLane::Float && pairs & (1 << index) != 0 {
+            (arg.value, FloatLane::Register)
+        } else {
+            (value, lane)
+        };
         let ArgLoc::Register(var) = arg.loc;
         args.push(RecoveredArg {
             place: ArgPlace::Register(var),
@@ -5109,6 +5128,7 @@ fn reads_past(
     site: &CallSite,
     args: &[RecoveredArg],
     callees: &dyn CalleeSource,
+    after: &dyn Fn() -> Option<super::register_flow::AfterCalls>,
 ) -> bool {
     let Some(convention) = site.convention else {
         return false;
@@ -5146,11 +5166,16 @@ fn reads_past(
                 && (arg.float.is_none() || convention == CallConvention::MicrosoftX64)
         })
         .count();
-    let listed = callees.argument_uses(address, convention).listed;
+    let mut listed = callees.argument_uses(address, convention).listed;
     let whole = (1 << registers.len()) - 1;
     // Nothing says which stack slots a function not read whole takes.
     if listed & 0xffff == whole | 0xff00 && stacked == 0 && shown >= registers.len() {
         return true;
+    }
+    // A register only named there that an earlier call destroyed holds no
+    // argument: nothing this function relies on is left in it.
+    if listed & !(reads | numbers << 8) != 0 {
+        listed &= !after().map_or(0, |after| after.lost);
     }
     reads |= listed & 0xff;
     numbers |= listed >> 8 & 0xff;
@@ -5174,6 +5199,104 @@ fn reads_past(
         (u32::BITS - numbers.leading_zeros()) as usize > shown
     };
     numbers_past || (u32::BITS - reads.leading_zeros()) as usize > shown
+}
+
+/// Integer registers among `args` that nothing but an earlier call's leaving
+/// them alone puts there (GCC's `-fipa-ra`, MSVC within one unit): they hold
+/// what they held before that call, and a direct callee that is not shown to
+/// take them may find them there by chance. The list ends before one that
+/// only holds what this function received where the callee is proven to use
+/// neither it nor anything behind it: it is no parameter of this function
+/// either. Any other is marked and stays, with what stands behind it.
+fn carried_over(
+    function: &Function,
+    site: &CallSite,
+    args: &mut Vec<RecoveredArg>,
+    callees: &dyn CalleeSource,
+    after: &dyn Fn() -> Option<super::register_flow::AfterCalls>,
+) {
+    let Some(convention) = site.convention.filter(|convention| {
+        matches!(
+            convention,
+            CallConvention::MicrosoftX64 | CallConvention::SysvAmd64
+        )
+    }) else {
+        return;
+    };
+    let Some(address) = reads_address(function, site, convention) else {
+        return;
+    };
+    let registers = argument_registers(convention);
+    // Position in the list, register, and what it holds.
+    let integers: Vec<(usize, usize, Held)> = args
+        .iter()
+        .enumerate()
+        .filter(|(_, arg)| arg.float.is_none())
+        .filter_map(|(at, arg)| {
+            let ArgPlace::Register(var) = arg.place else {
+                return None;
+            };
+            let index = registers
+                .iter()
+                .position(|root| register(function, root) == Some(var))?;
+            let raw = site
+                .args
+                .iter()
+                .find(|raw| raw.loc == ArgLoc::Register(var))?;
+            // What an earlier call left alone stands there as if written.
+            let kept = Arg {
+                written: false,
+                ..raw.clone()
+            };
+            Some((at, index, held(function, &kept)))
+        })
+        .collect();
+    if !integers.iter().any(|&(_, index, _)| index > 0) {
+        return;
+    }
+    let over = after().map_or(0, |after| after.over);
+    if !integers
+        .iter()
+        .any(|&(_, index, _)| index > 0 && over & (1 << index) != 0)
+    {
+        return;
+    }
+    let every = (1u32 << registers.len()) - 1;
+    let uses = callees.argument_uses(address, convention);
+    let reads = callees.argument_reads(address, convention).unwrap_or(0);
+    // A callee without an answer of its own lists all of them, which marks a
+    // register here, but shows none unread.
+    let named = if uses.listed & every == every {
+        0
+    } else {
+        uses.listed
+    };
+    let taken = (reads | uses.used | uses.late | named) & every;
+    // Something other than these registers stands behind them.
+    let behind = args.iter().any(|arg| match arg.place {
+        ArgPlace::Stack { .. } => true,
+        _ => convention == CallConvention::MicrosoftX64 && arg.float.is_some(),
+    });
+    for (place, &(at, index, held)) in integers.iter().enumerate() {
+        if index == 0 || over & (1 << index) == 0 || taken & (1 << index) != 0 {
+            continue;
+        }
+        // RDX behind an unread register: that it may still be there when the
+        // callee returns makes it no argument.
+        let unread = match index {
+            1 => uses.unread | u32::from(uses.high_result) << 2,
+            _ => uses.unread,
+        };
+        let rest = integers[place..]
+            .iter()
+            .fold(0, |all, &(_, index, _)| all | 1 << index);
+        if held == Held::Entry && !behind && rest & (taken | uses.listed | !unread) == 0 {
+            let last = integers.last().map_or(at, |&(last, ..)| last);
+            args.drain(at..=last);
+            return;
+        }
+        args[at].confidence = Confidence::Low;
+    }
 }
 
 /// Whether a jump (System V or Microsoft x64) to a destination whose reads
@@ -5768,6 +5891,7 @@ fn describe(
     arc_contracts: bool,
     guard_dispatch: bool,
     since: Option<&[[super::register_flow::Since; 2]; 4]>,
+    after: &dyn Fn() -> Option<super::register_flow::AfterCalls>,
 ) -> RecoveredCall {
     let import = function
         .insns
@@ -6020,6 +6144,13 @@ fn describe(
             function, site, frame, prototype, callees, further, calls_at, tail,
         )
     };
+    if explicit_call_arguments
+        && arity == Source::Heuristic
+        && prototype.is_none()
+        && declared_numbers.is_none()
+    {
+        carried_over(function, site, &mut args, callees, after);
+    }
     // Keep the candidate ABI inputs for use analysis and the recovered
     // caller signature. The selector stub does not establish the argument
     // list of the dynamically dispatched method.
@@ -6091,7 +6222,7 @@ fn describe(
             || (arity != Source::Prototype
                 && prototype.is_none()
                 && declared_numbers.is_none()
-                && reads_past(function, site, &args, callees))
+                && reads_past(function, site, &args, callees, after))
             // Before a `...` the declared parameters are passed all the same.
             || (arity == Source::Heuristic
                 && prototype.is_some_and(|prototype| {
@@ -6474,6 +6605,7 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
         false,
         false,
         &BTreeMap::new(),
+        &|_| None,
     )
 }
 
@@ -6539,6 +6671,7 @@ pub(super) fn recover_with_objc_arc(
     carry_through_loads: bool,
     guard_dispatch: bool,
     since_written: &BTreeMap<u64, [[super::register_flow::Since; 2]; 4]>,
+    after_calls: &dyn Fn(u64) -> Option<super::register_flow::AfterCalls>,
 ) -> CallTable {
     let mut frames: Vec<(VarId, Frame)> = Vec::new();
     let mut frame_for = |convention: Option<CallConvention>| -> Option<usize> {
@@ -6607,6 +6740,12 @@ pub(super) fn recover_with_objc_arc(
                     .insns
                     .get(instruction as usize)
                     .and_then(|insn| since_written.get(&insn.address)),
+                &|| {
+                    function
+                        .insns
+                        .get(instruction as usize)
+                        .and_then(|insn| after_calls(insn.address))
+                },
             );
             let index = table.calls.len() as u32;
             match value {

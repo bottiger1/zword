@@ -1609,7 +1609,7 @@ fn calls_hand_on_results_through_chains_tail_calls_and_return_thunks() {
         &[
             "// return type: unknown (RAX from sub_1b90(), or XMM0 from sub_1c10())\n/*?*/ uint64_t sub_1c20(",
             // The value `edi` had, kept in R8 over w1, which writes RDI only.
-            "    return /*?*/ sub_1b90(v1, ",
+            "    return /*?*/ sub_1b90(v1)",
         ],
         &["// partial"],
     );
@@ -1723,7 +1723,7 @@ fn a_return_whose_rax_and_xmm0_may_each_be_the_result_is_unclaimed() {
         "complete",
         &[
             "uint64_t k_int_arr(uint32_t rdi) {\n",
-            "    return (uint32_t)(sub_16a0((uint32_t)(int8_t)*(uint8_t*)(rsp - 0x28 + v1), v1) * 3);\n",
+            "    return (uint32_t)(sub_16a0((uint32_t)(int8_t)*(uint8_t*)(rsp - 0x28 + v1), /*?*/ v1) * 3);\n",
         ],
     );
     expect(

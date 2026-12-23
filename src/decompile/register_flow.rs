@@ -25,7 +25,7 @@ use iced_x86::{
 
 use super::callee_reads::FLOAT_READS_SHIFT;
 use super::calls::argument_registers;
-use crate::ir::{CallConvention, ControlTarget, Effect, FunctionIr, InstructionIr};
+use crate::ir::{CallConvention, ControlTarget, Effect, FunctionIr, InstructionIr, Location};
 
 /// A set of registers, as the module says.
 pub type Registers = u32;
@@ -98,6 +98,9 @@ pub enum Late {
     /// Still in RDX where a System V function returns: the second half of a
     /// result only if it returns one of two registers.
     Returned,
+    /// It stands in the register of a bit at a call through the slot at an
+    /// address: a use, but what the text lists there may be declared.
+    Through(u64, u32),
 }
 
 /// The integer argument registers whose entry value may be read after a
@@ -545,7 +548,8 @@ fn late(ir: &FunctionIr, convention: CallConvention, proof: bool) -> Option<Late
         // What a call or a jump out receives of the late values.
         let receives = |facts: &mut BTreeMap<(u32, Late), Vec<u128>>,
                         state: &State,
-                        target: Option<u64>| {
+                        target: Option<u64>,
+                        slot: Option<u64>| {
             for ((register, argument, after), ways) in state {
                 let Some(&(_, place)) = arguments.iter().find(|(known, _)| known == register)
                 else {
@@ -556,7 +560,11 @@ fn late(ir: &FunctionIr, convention: CallConvention, proof: bool) -> Option<Late
                 if !after || (proof && (target.is_none() || !moved)) {
                     continue;
                 }
-                let late = target.map_or(Late::Used, |address| Late::Passed(address, 1 << place));
+                let late = match (target, slot) {
+                    (Some(address), _) => Late::Passed(address, 1 << place),
+                    (None, Some(slot)) => Late::Through(slot, 1 << place),
+                    (None, None) => Late::Used,
+                };
                 let known = facts.entry((1 << argument, late)).or_default();
                 for &way in ways {
                     add_way(known, way, proof);
@@ -573,7 +581,11 @@ fn late(ir: &FunctionIr, convention: CallConvention, proof: bool) -> Option<Late
                     Callee::Direct(address) if *called == Some(convention) => Some(*address),
                     _ => None,
                 };
-                receives(&mut facts, &state, target);
+                let slot = match callee {
+                    Callee::Slot(slot) if *called == Some(convention) => Some(*slot),
+                    _ => None,
+                };
+                receives(&mut facts, &state, target, slot);
                 let back = handed_back(step.source);
                 let mut after = State::new();
                 for ((register, argument, _), ways) in state {
@@ -601,7 +613,7 @@ fn late(ir: &FunctionIr, convention: CallConvention, proof: bool) -> Option<Late
                 continue;
             }
             if let Some(target) = out {
-                receives(&mut facts, &state, target);
+                receives(&mut facts, &state, target, None);
             }
             // A copy into another register is no use of its own, and an
             // operation that clears a register does not read it.
@@ -832,6 +844,147 @@ pub fn since_written(
             if changed && !work.contains(&next) {
                 work.push(next);
             }
+        }
+    }
+    found
+}
+
+/// The registers the effects of `source` assign.
+fn assigned(source: &InstructionIr) -> Registers {
+    source
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Write {
+                destination: Location::Register { slice },
+                ..
+            } => number(slice.root.as_str()),
+            _ => None,
+        })
+        .fold(0, |mask, register| mask | 1 << register)
+}
+
+/// What earlier calls did to the argument registers at one call or jump out,
+/// in the layout of [`ArgumentUses::destroyed`](super::callee_reads::ArgumentUses).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AfterCalls {
+    /// On every way here a call that destroys the register follows its last
+    /// write: it holds nothing of this function's.
+    pub lost: u32,
+    /// On some way here a call follows the register's last write.
+    pub over: u32,
+}
+
+/// The [`AfterCalls`] of each call of `ir`, and of each jump that ends a
+/// block, by address; empty when an instruction does not decode. `destroys`
+/// gives the registers a call of the function at an address destroys, in the
+/// same layout; what is called through a pointer destroys all of them, unless
+/// `keeps` says that the function behind the slot at an address leaves them.
+pub fn after_calls(
+    ir: &FunctionIr,
+    convention: CallConvention,
+    mut destroys: impl FnMut(u64) -> u32,
+    keeps: impl Fn(u64) -> bool,
+) -> BTreeMap<u64, AfterCalls> {
+    let mut found = BTreeMap::new();
+    let vectors = (volatile(convention) >> 16).count_ones().min(8);
+    let Some(places_of) = argument_registers(convention)
+        .iter()
+        .zip(0u32..)
+        .map(|(name, bit)| number(name).map(|number| (number as u32, bit)))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return found;
+    };
+    let registers: Vec<(u32, u32)> = places_of
+        .into_iter()
+        .chain((0..vectors).map(|index| (16 + index, 8 + index)))
+        .collect();
+    let arguments = |mask: Registers| {
+        registers
+            .iter()
+            .filter(|(register, _)| mask & (1 << register) != 0)
+            .fold(0, |all, (_, bit)| all | 1 << bit)
+    };
+    let all = arguments(Registers::MAX);
+    /// What an instruction does: a call with the registers it destroys and
+    /// those it hands back, or the registers written.
+    enum Does {
+        Call(u32, u32),
+        Write(u32),
+    }
+    let mut factory = InstructionInfoFactory::new();
+    let mut code: Vec<Vec<(u64, Does)>> = Vec::with_capacity(ir.blocks.len());
+    for block in &ir.blocks {
+        let mut steps = Vec::with_capacity(block.instructions.len());
+        for source in &block.instructions {
+            let Some(step) = step(source, &mut factory) else {
+                return found;
+            };
+            let does = match &step.call {
+                Some((callee, _)) => {
+                    let destroyed = match callee {
+                        Callee::Direct(address) => destroys(*address),
+                        Callee::Slot(slot) if keeps(*slot) => 0,
+                        Callee::Slot(_) | Callee::Unseen => all,
+                    };
+                    let back = arguments(handed_back(source));
+                    Does::Call(destroyed & all & !back, all)
+                }
+                None => Does::Write(arguments(step.writes | assigned(source))),
+            };
+            steps.push((source.address, does));
+        }
+        code.push(steps);
+    }
+    let inside = places(ir);
+    let Some(&entry) = inside.get(&ir.entry) else {
+        return found;
+    };
+    let mut states: Vec<Option<AfterCalls>> = vec![None; ir.blocks.len()];
+    states[entry] = Some(AfterCalls::default());
+    let mut work = vec![entry];
+    let apply = |state: &mut AfterCalls, does: &Does| match does {
+        Does::Call(destroyed, over) => {
+            state.lost |= destroyed;
+            state.over |= over;
+        }
+        Does::Write(written) => {
+            state.lost &= !written;
+            state.over &= !written;
+        }
+    };
+    while let Some(index) = work.pop() {
+        let Some(mut state) = states[index] else {
+            continue;
+        };
+        for (_, does) in &code[index] {
+            apply(&mut state, does);
+        }
+        for next in &ir.blocks[index].successors {
+            let Some(&next) = inside.get(next) else {
+                continue;
+            };
+            let joined = states[next].map_or(state, |known| AfterCalls {
+                lost: known.lost & state.lost,
+                over: known.over | state.over,
+            });
+            if states[next] != Some(joined) {
+                states[next] = Some(joined);
+                work.push(next);
+            }
+        }
+    }
+    for (index, steps) in code.iter().enumerate() {
+        // A block no path is known to says nothing.
+        let Some(mut state) = states[index] else {
+            continue;
+        };
+        for (position, (address, does)) in steps.iter().enumerate() {
+            if matches!(does, Does::Call(..)) || position + 1 == steps.len() {
+                found.insert(*address, state);
+            }
+            apply(&mut state, does);
         }
     }
     found

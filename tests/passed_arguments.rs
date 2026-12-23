@@ -226,7 +226,7 @@ fn a_library_function_takes_what_its_declaration_says() {
         (
             "numbers_gcc.so",
             "below_root",
-            &["v2 = rsi->field_4;", "sqrtf(/*float*/ __float_bits(v2))"],
+            &["v2 = rsi[1];", "sqrtf(/*float*/ __float_bits(v2))"],
         ),
         (
             "numbers_o0.so",
@@ -236,7 +236,7 @@ fn a_library_function_takes_what_its_declaration_says() {
         (
             "numbers.dll",
             "below_root",
-            &["v1 = rdx->field_4;", "sqrtf(/*float*/ __float_bits(v1))"],
+            &["v1 = rdx[1];", "sqrtf(/*float*/ __float_bits(v1))"],
         ),
         (
             "numbers_od.dll",
