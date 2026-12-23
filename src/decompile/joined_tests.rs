@@ -20,6 +20,11 @@ const MAX_JOINED_TESTS: usize = 64;
 /// `if`s it looks at in all.
 const MAX_JOINED_DEPTH: usize = 8;
 const MAX_JOINED_STEPS: usize = 256;
+/// Conditions a test with a `?:` holds.
+const MAX_CHOICE_TESTS: usize = 6;
+/// `if`s looked at for one, besides those of `absorb`: a search in vain
+/// must not end the joining of the tests around it.
+const MAX_CHOICE_STEPS: usize = 32;
 
 /// The test of an `if`: one condition, or several joined by `||` (`any`) or
 /// `&&`, tested from left to right as far as C's operators go.
@@ -36,6 +41,12 @@ pub(crate) enum Test {
         any: bool,
         parts: Vec<Test>,
     },
+    /// `cond ? yes : no`: only one of the two is tested.
+    Choice {
+        cond: Box<Test>,
+        yes: Box<Test>,
+        no: Box<Test>,
+    },
 }
 
 impl Test {
@@ -44,6 +55,7 @@ impl Test {
         match self {
             Self::One { block, .. } => *block,
             Self::Many { parts, .. } => parts[0].first_block(),
+            Self::Choice { cond, .. } => cond.first_block(),
         }
     }
 
@@ -52,6 +64,7 @@ impl Test {
         match self {
             Self::One { .. } => 1,
             Self::Many { parts, .. } => parts.iter().map(Self::len).sum(),
+            Self::Choice { cond, yes, no } => cond.len() + yes.len() + no.len(),
         }
     }
 
@@ -70,6 +83,11 @@ impl Test {
             Self::Many { any, parts } => Self::Many {
                 any: !any,
                 parts: parts.into_iter().map(Self::negated).collect(),
+            },
+            Self::Choice { cond, yes, no } => Self::Choice {
+                cond,
+                yes: Box::new(yes.negated()),
+                no: Box::new(no.negated()),
             },
         }
     }
@@ -99,6 +117,7 @@ impl Test {
                     return self;
                 }
                 Self::Many { parts, .. } => at = &mut parts[0],
+                Self::Choice { cond, .. } => at = cond,
             }
         }
     }
@@ -142,6 +161,26 @@ pub(crate) trait Arms {
     /// Whether the statement is a call printed in the statement after it.
     fn folds(&self, statement: &Stmt) -> bool;
 
+    /// Whether the statement can print in the condition behind it, where
+    /// that reads what it assigns: `(v = *p) == 5`.
+    fn rides(&self, _statement: &Stmt, _cond: &Cond) -> bool {
+        false
+    }
+
+    /// Whether printing a list once instead of twice is worth a test with
+    /// an assignment in it: it is more than one line, or a jump.
+    fn worth(&self, nodes: &[Node]) -> bool {
+        match self.shown(nodes)[..] {
+            [] | [Node::Stmt(_) | Node::Exit { .. }] => false,
+            [Node::Break { .. } | Node::Continue { .. }] => false,
+            // `return value;`.
+            [Node::Stmt(statement), Node::Exit { .. }] => {
+                matches!(statement, Stmt::Effect { binds, .. } if binds.is_empty())
+            }
+            _ => true,
+        }
+    }
+
     /// Whether two operands print as the same text and mean the same.
     fn same_operand(&self, a: ValueId, b: ValueId) -> bool;
 
@@ -171,27 +210,29 @@ pub(crate) trait Arms {
         }
     }
 
-    /// The one `if` a list prints as, when it is no more than that: what
-    /// runs before its test, and what stands after it.
-    fn lone_test<'n>(&self, nodes: &'n [Node]) -> Option<(Vec<Stmt>, Joined<'n>, &'n [Node])> {
+    /// The first `if` of a list, when nothing before it prints a line: its
+    /// index, what runs before its test, and whether that includes an
+    /// assignment the test prints (only with `ride`).
+    fn head(&self, nodes: &[Node], ride: bool) -> Option<(usize, Vec<Stmt>, bool)> {
         let mut before = Vec::new();
+        let mut called = false;
+        let mut rider = None;
         for (index, node) in nodes.iter().enumerate() {
             match node {
                 Node::Label(label) if !self.named(*label) => {}
-                Node::Stmt(statement) if self.silent(statement) || self.folds(statement) => {
-                    before.push(statement.clone())
+                Node::Stmt(statement) if self.silent(statement) => before.push(statement.clone()),
+                Node::Stmt(statement) if self.folds(statement) => {
+                    called = true;
+                    before.push(statement.clone());
                 }
-                Node::If {
-                    block,
-                    cond,
-                    then_,
-                    else_,
-                } => {
-                    let after = &nodes[index + 1..];
-                    return (!after.iter().any(|node| self.shows(node))).then(|| {
-                        let test = Joined::one(*block, *cond, then_, else_);
-                        (before, test, after)
-                    });
+                Node::Stmt(statement) if ride && rider.is_none() => {
+                    rider = Some(statement);
+                    before.push(statement.clone());
+                }
+                Node::If { cond, .. } => {
+                    return rider
+                        .is_none_or(|statement| !called && self.rides(statement, cond))
+                        .then_some((index, before, rider.is_some()));
                 }
                 _ => return None,
             }
@@ -199,33 +240,52 @@ pub(crate) trait Arms {
         None
     }
 
+    /// The one `if` a list prints as, when it is no more than that: what
+    /// runs before its test, and what stands after it.
+    fn lone_test<'n>(
+        &self,
+        nodes: &'n [Node],
+        ride: bool,
+    ) -> Option<(Vec<Stmt>, Joined<'n>, &'n [Node])> {
+        let (index, before, _) = self.head(nodes, ride)?;
+        let Node::If {
+            block,
+            cond,
+            then_,
+            else_,
+        } = &nodes[index]
+        else {
+            return None;
+        };
+        let after = &nodes[index + 1..];
+        (!after.iter().any(|node| self.shows(node))).then(|| {
+            let test = Joined::one(*block, *cond, then_, else_);
+            (before, test, after)
+        })
+    }
+
     /// `if (c) X; Y` where X never falls through and prints, as `if (c) X
     /// else Y`: `lone_test` for a list that ends in Y.
-    fn guard<'n>(&self, nodes: &'n [Node]) -> Option<(Vec<Stmt>, Joined<'n>, &'n [Node])> {
-        let mut before = Vec::new();
-        for (index, node) in nodes.iter().enumerate() {
-            match node {
-                Node::Label(label) if !self.named(*label) => {}
-                Node::Stmt(statement) if self.silent(statement) || self.folds(statement) => {
-                    before.push(statement.clone())
-                }
-                Node::If {
-                    block,
-                    cond,
-                    then_,
-                    else_,
-                } => {
-                    let rest = &nodes[index + 1..];
-                    let guards = !else_.iter().any(|node| self.shows(node))
-                        && rest.iter().any(|node| self.shows(node))
-                        && self.leaves(then_);
-                    return guards
-                        .then(|| (before, Joined::one(*block, *cond, then_, rest), &else_[..]));
-                }
-                _ => return None,
-            }
-        }
-        None
+    fn guard<'n>(
+        &self,
+        nodes: &'n [Node],
+        ride: bool,
+    ) -> Option<(Vec<Stmt>, Joined<'n>, &'n [Node])> {
+        let (index, before, _) = self.head(nodes, ride)?;
+        let Node::If {
+            block,
+            cond,
+            then_,
+            else_,
+        } = &nodes[index]
+        else {
+            return None;
+        };
+        let rest = &nodes[index + 1..];
+        let guards = !else_.iter().any(|node| self.shows(node))
+            && rest.iter().any(|node| self.shows(node))
+            && self.leaves(then_);
+        guards.then(|| (before, Joined::one(*block, *cond, then_, rest), &else_[..]))
     }
 
     /// Whether `copy` runs what `printed` runs: the same statements of the
@@ -305,7 +365,8 @@ pub(crate) trait Arms {
                 }
                 // `if (b) X; Y` where X never falls through is `if (b) X
                 // else Y`.
-                let forms = [self.lone_test(arm), self.guard(arm)];
+                let ride = self.worth(other);
+                let forms = [self.lone_test(arm, ride), self.guard(arm, ride)];
                 let taken = forms
                     .into_iter()
                     .flatten()
@@ -352,11 +413,69 @@ pub(crate) trait Arms {
                 });
                 break;
             }
+            if found.is_none() && depth == 0 {
+                found = self.choice(now);
+            }
             match found {
                 Some(next) => stages.push(next),
                 None => return stages,
             }
         }
+    }
+
+    /// `if (a) { if (b) X else Y } else { if (c) X else Y }` is `if (a ? b
+    /// : c) X else Y`: each path tests what it did, in the same order.
+    fn choice<'n>(&self, now: &Joined<'n>) -> Option<Joined<'n>> {
+        let mut steps = MAX_CHOICE_STEPS;
+        let mut arm = |nodes: &'n [Node]| {
+            // (An assignment stays before its test, on a line.)
+            let forms = [self.lone_test(nodes, false), self.guard(nodes, false)];
+            let mut found = Vec::new();
+            for (before, node, after) in forms.into_iter().flatten() {
+                if steps == 0 {
+                    return found;
+                }
+                steps -= 1;
+                let stages = self.absorb(node, 1, &mut steps);
+                found
+                    .extend((stages.into_iter().rev()).map(|inner| (before.clone(), inner, after)));
+            }
+            found
+        };
+        let yes = arm(now.then_);
+        if yes.is_empty() {
+            return None;
+        }
+        let no = arm(now.else_);
+        for (before, a, after) in &yes {
+            for (other_before, b, other_after) in &no {
+                if now.test.len() + a.test.len() + b.test.len() > MAX_CHOICE_TESTS {
+                    continue;
+                }
+                let swapped = if self.copy_of(b.then_, a.then_) && self.copy_of(b.else_, a.else_) {
+                    false
+                } else if self.copy_of(b.then_, a.else_) && self.copy_of(b.else_, a.then_) {
+                    true
+                } else {
+                    continue;
+                };
+                let no = b.test.clone().after(other_before.clone());
+                let mut dropped = now.dropped.clone();
+                dropped.extend(a.dropped.iter().chain(&b.dropped).copied());
+                dropped.extend([b.then_, b.else_, *after, *other_after]);
+                return Some(Joined {
+                    test: Test::Choice {
+                        cond: Box::new(now.test.clone()),
+                        yes: Box::new(a.test.clone().after(before.clone())),
+                        no: Box::new(if swapped { no.negated() } else { no }),
+                    },
+                    then_: a.then_,
+                    else_: a.else_,
+                    dropped,
+                });
+            }
+        }
+        None
     }
 
     /// `absorb`, with all the tests it can take in.
@@ -388,7 +507,16 @@ pub(crate) trait Arms {
         // What prints nothing between two tests, or prints in the second,
         // runs just before the second.
         let mut between = Vec::new();
+        let ride = self.worth(first.then_);
         loop {
+            // (With an assignment the second test prints.)
+            if ride
+                && between.is_empty()
+                && let Some((index, before, true)) = self.head(&nodes[next..], true)
+            {
+                next += index;
+                between = before;
+            }
             match nodes.get(next) {
                 Some(Node::Stmt(hidden)) if self.silent(hidden) || self.folds(hidden) => {
                     next += 1;
@@ -419,7 +547,7 @@ pub(crate) trait Arms {
                     let mut found = match_of(Joined::one(*block, *cond, then_, else_));
                     // `if (b) Y; X` where Y never falls through.
                     if found.is_none()
-                        && let Some((_, node, empty)) = self.guard(&nodes[next..])
+                        && let Some((_, node, empty)) = self.guard(&nodes[next..], false)
                     {
                         end = nodes.len();
                         found = match_of(node);
