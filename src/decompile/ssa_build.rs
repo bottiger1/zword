@@ -4298,6 +4298,14 @@ impl<'a> Builder<'a> {
             }
         }
         self.block_first.push(self.insns.len() as InsnIx);
+        // Every return hands back both registers of a two-register result,
+        // also one no instruction names: it holds what the function received
+        // there (`return (struct p){ x, 1.5 };` with `x` in XMM0).
+        if let Some(proof) = self.float_sites.pair {
+            for root in proof.pair.registers() {
+                self.vars.intern_register(root, &self.budget)?;
+            }
+        }
         self.resolve_late_reads()?;
         self.block_sets()
     }

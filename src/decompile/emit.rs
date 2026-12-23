@@ -2309,6 +2309,15 @@ pub fn pair_returned(
 /// that stores the parts of a structure one by one and loads it whole),
 /// and the loaded value may reach a register by way of other slots.
 pub fn pair_shown(function: &Function) -> bool {
+    let both = function.blocks.iter().all(|block| {
+        let Terminator::Return { target, values, .. } = &block.term else {
+            return true;
+        };
+        target.is_some() || pair_returned(function, values).is_some()
+    });
+    if !both {
+        return false;
+    }
     let sp = function
         .vars
         .iter()
@@ -2339,15 +2348,6 @@ pub fn pair_shown(function: &Function) -> bool {
         })
     });
     !split
-        && function.blocks.iter().all(|block| {
-            let Terminator::Return { target, values, .. } = &block.term else {
-                return true;
-            };
-            if target.is_some() {
-                return true;
-            }
-            pair_returned(function, values).is_some()
-        })
 }
 
 /// The lane of the XMM0 value a return statement shows.
