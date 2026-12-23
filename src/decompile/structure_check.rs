@@ -56,6 +56,8 @@ enum Formula {
     Not(Box<Formula>),
     And(Box<Formula>, Box<Formula>),
     Or(Box<Formula>, Box<Formula>),
+    /// `c ? a : b`.
+    Choice(Box<[Formula; 3]>),
 }
 
 /// One step of the program the text compiles to.
@@ -371,7 +373,7 @@ impl Parser<'_> {
         }
         let mut used = vec![false; atoms.len()];
         let mut position = start;
-        let formula = self.or(line, &atoms, &mut used, &mut position, 0)?;
+        let formula = self.choice(line, &atoms, &mut used, &mut position, 0)?;
         skip_spaces(text, &mut position);
         if !text[position..].starts_with(close) {
             return err(
@@ -390,6 +392,33 @@ impl Parser<'_> {
             atoms: atoms.iter().map(|atom| atom.2).zip(pre).collect(),
             end: position + 1,
         })
+    }
+
+    /// `a`, or `a ? b : c`.
+    #[allow(clippy::type_complexity)]
+    fn choice(
+        &self,
+        line: usize,
+        atoms: &[Atom],
+        used: &mut [bool],
+        position: &mut usize,
+        depth: usize,
+    ) -> Result<Formula, String> {
+        let test = self.or(line, atoms, used, position, depth)?;
+        let text = self.lines[line];
+        skip_spaces(text, position);
+        if !text[*position..].starts_with('?') {
+            return Ok(test);
+        }
+        *position += 1;
+        let yes = self.or(line, atoms, used, position, depth)?;
+        skip_spaces(text, position);
+        if !text[*position..].starts_with(':') {
+            return err(line, "a `?` without its `:`");
+        }
+        *position += 1;
+        let no = self.or(line, atoms, used, position, depth)?;
+        Ok(Formula::Choice(Box::new([test, yes, no])))
     }
 
     #[allow(clippy::type_complexity)]
@@ -470,7 +499,7 @@ impl Parser<'_> {
         }
         if rest.starts_with('(') {
             *position += 1;
-            let inner = self.or(line, atoms, used, position, depth + 1)?;
+            let inner = self.choice(line, atoms, used, position, depth + 1)?;
             skip_spaces(text, position);
             if !text[*position..].starts_with(')') {
                 return err(line, "an unbalanced bracket in a condition");
@@ -876,6 +905,11 @@ impl Parser<'_> {
         if text[end..].trim() != ") {" {
             return err(line, "a malformed switch line");
         }
+        // What the selector itself runs, a call printed in it.
+        let ran = (self.runs[line].iter())
+            .take_while(|piece| !matches!(piece, Piece::Sel { .. }))
+            .filter(|piece| matches!(piece, Piece::Stmt { prefix: false, .. }));
+        self.pieces(ran.cloned().collect());
         let test = self.push(Step::Switch {
             sel,
             table: Vec::new(),
@@ -1072,6 +1106,10 @@ fn evaluate(
             }
             driver.cond(*cond).map_err(|error| format!("{error:?}"))?
         }
+        Formula::Choice(parts) => match evaluate(driver, &parts[0], atoms)? {
+            Ok(Some(yes)) => return evaluate(driver, &parts[if yes { 1 } else { 2 }], atoms),
+            other => return Ok(other),
+        },
         Formula::Not(inner) => match evaluate(driver, inner, atoms)? {
             Ok(value) => value.map(|value| !value),
             stopped => return Ok(stopped),

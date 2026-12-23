@@ -111,6 +111,7 @@ pub mod remainder_branches;
 pub(crate) mod resource_calls;
 pub mod return_type;
 pub mod return_uses;
+pub(crate) mod rides;
 pub mod rules;
 pub mod sccp;
 pub mod simplify;

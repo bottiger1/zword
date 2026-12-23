@@ -134,3 +134,111 @@ fn a_flag_a_loop_leaves_with_is_read_once() {
         assert!(!text.contains("goto"), "{image}:\n{text}");
     }
 }
+
+const CONDITIONS: [&str; 2] = ["conditions.dll", "conditions.so"];
+
+/// The lines of a text that test something.
+fn tests(text: &str) -> Vec<&str> {
+    (text.lines().map(str::trim))
+        .filter(|line| line.contains("if ("))
+        .collect()
+}
+
+/// `a || (v = load) == 7` and `a && (v = load) > 9 && b` are one test in the
+/// source: the arms behind it stand once and nothing jumps to them.
+#[test]
+fn a_load_between_two_tests_stands_in_the_condition() {
+    let store = fixtures::Scratch::new("order_rides");
+    for image in CONDITIONS {
+        let either = text(&store.0, image, "either_loads");
+        let all = text(&store.0, image, "both_load");
+        for (text, fields) in [
+            (&either, &["field_0", "field_4) "][..]),
+            (&all, &["field_0", "field_8) ", "field_c"]),
+        ] {
+            let tests = tests(text);
+            assert_eq!(tests.len(), 1, "{image}:\n{text}");
+            assert!(
+                fields.iter().all(|field| tests[0].contains(field)) && tests[0].contains(" = "),
+                "{image}:\n{text}"
+            );
+            assert!(!text.contains("goto"), "{image}:\n{text}");
+        }
+    }
+}
+
+/// C leaves the order of `(v = load) * v` open, and a store between two
+/// tests is no part of either.
+#[test]
+fn no_test_assigns_what_it_reads_twice_or_stores() {
+    let store = fixtures::Scratch::new("order_rides_not");
+    for image in CONDITIONS {
+        for function in ["read_twice", "stores_between"] {
+            let text = text(&store.0, image, function);
+            let tests = tests(&text);
+            assert_eq!(tests.len(), 2, "{image} {function}:\n{text}");
+            assert!(
+                tests.iter().all(|line| !line.contains(" = ")),
+                "{image} {function}:\n{text}"
+            );
+        }
+        let text = text(&store.0, image, "stores_between");
+        let at = |what: &str| {
+            text.find(what)
+                .unwrap_or_else(|| panic!("{image}:\n{text}"))
+        };
+        let (first, store, second) = (at("field_0 "), at("field_8 = 6;"), at("field_4 "));
+        assert!(first < store && store < second, "{image}:\n{text}");
+    }
+}
+
+/// `kind ? size == 7 : left > 3` as GCC compiles it, two tests one branch
+/// chooses from. (MSVC computes the condition as a value.)
+#[test]
+fn a_choice_of_two_tests_is_one_condition() {
+    let store = fixtures::Scratch::new("order_choice");
+    let text = text(&store.0, "conditions.so", "chosen");
+    let tests = tests(&text);
+    assert_eq!(tests.len(), 1, "{text}");
+    let at = |what: &str| tests[0].find(what).unwrap_or_else(|| panic!("{text}"));
+    let (kind, left, size) = (at("field_0"), at("field_8"), at("field_4"));
+    let mark = at(" ? ");
+    assert!(kind < mark && mark < left.min(size), "{text}");
+    // Which arm belongs to which kind, and to which code, as in the source.
+    let first_is_left = left < size;
+    assert_eq!(tests[0].contains("field_0 == 0"), first_is_left, "{text}");
+    let holds = tests[0].contains("field_4 == 7");
+    assert_eq!(tests[0].contains("field_8 > 3"), holds, "{text}");
+    assert_eq!(
+        text.find("sink(0x32)") < text.find("sink(0x35)"),
+        holds,
+        "{text}"
+    );
+    assert!(!text.contains("goto"), "{text}");
+}
+
+/// The compilers jump over `size - 3`; the source tests `size`.
+#[test]
+fn a_switch_has_the_labels_of_the_source() {
+    let store = fixtures::Scratch::new("order_labels");
+    for image in CONDITIONS {
+        let text = text(&store.0, image, "numbered");
+        let mut lines = text.lines().map(str::trim);
+        let selector = lines.find(|line| line.starts_with("switch (")).unwrap();
+        assert!(!selector.contains(" - "), "{image}:\n{text}");
+        for (label, call) in [
+            ("3", "sink(0x3c"),
+            ("4", "sink(0x3e"),
+            ("5", "sink(0x3f"),
+            ("6", "sink(0x40"),
+            ("7", "sink(0x41"),
+            ("8", "sink(0x42"),
+        ] {
+            let (_, arm) = (text.split_once(&format!("case {label}:")))
+                .unwrap_or_else(|| panic!("{image} {label}:\n{text}"));
+            let arm = arm.trim_start();
+            assert!(arm.starts_with(call), "{image} {label}:\n{text}");
+        }
+        assert_eq!(text.matches("case ").count(), 6, "{image}:\n{text}");
+    }
+}
