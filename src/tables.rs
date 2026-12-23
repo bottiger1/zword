@@ -392,6 +392,14 @@ impl Data {
         Some((name, address - object.start))
     }
 
+    /// Where the names lie that `wanted` takes, by address.
+    pub fn named<'a>(&'a self, wanted: &'a dyn Fn(&str) -> bool) -> impl Iterator<Item = u64> + 'a {
+        self.names
+            .iter()
+            .filter(|(_, name)| wanted(name))
+            .map(|(address, _)| *address)
+    }
+
     /// Whether the image gives the name to one place only.
     pub fn one_place(&self, name: &str) -> bool {
         !self.shared.contains(name)
@@ -705,6 +713,28 @@ impl Layout {
     pub fn is_empty_row(&self, at: usize) -> bool {
         self.row(at).iter().all(Word::is_zero)
     }
+}
+
+/// Whether records of `record` bytes, a size known from elsewhere, are in no
+/// conflict with `words`: no column has pointers and numbers, or texts and
+/// other pointers. Unlike [`fits`] it takes records without a pointer.
+fn columns_agree(data: &Data, words: &[Word], record: u64) -> bool {
+    let width = (record / 8) as usize;
+    width != 0
+        && (0..width).all(|column| {
+            let (mut text, mut other, mut number) = (false, false, false);
+            for word in words.iter().skip(column).step_by(width) {
+                match &word.pointer {
+                    Some(pointer) => match data.kind(pointer) {
+                        Kind::Text => text = true,
+                        Kind::Code | Kind::Data => other = true,
+                        _ => {}
+                    },
+                    None => number |= word.is_number(),
+                }
+            }
+            !(text && other || (text || other) && number)
+        })
 }
 
 /// Whether records of `record` bytes fit `words`: no column with pointers
