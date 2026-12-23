@@ -92,6 +92,7 @@ mod go_moduledata;
 pub mod go_pclntab;
 mod go_pe;
 mod graph_codec;
+mod handled_code;
 pub mod hfs;
 pub mod ident;
 pub mod image;

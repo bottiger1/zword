@@ -555,17 +555,22 @@ fn code_address<'bytes>(base: u64, rva: u64, read_code: OriginalReader<'_, 'byte
     base.checked_add(rva)
 }
 
-struct Cursor<'a, 'bytes> {
+pub(super) struct Cursor<'a, 'bytes> {
     read: OriginalReader<'a, 'bytes>,
     budget: &'a Cell<u64>,
     base: u64,
     start: u64,
-    position: u64,
+    pub(super) position: u64,
     first_file_offset: Option<u64>,
 }
 
 impl<'a, 'bytes> Cursor<'a, 'bytes> {
-    fn new(read: OriginalReader<'a, 'bytes>, budget: &'a Cell<u64>, base: u64, start: u64) -> Self {
+    pub(super) fn new(
+        read: OriginalReader<'a, 'bytes>,
+        budget: &'a Cell<u64>,
+        base: u64,
+        start: u64,
+    ) -> Self {
         Self {
             read,
             budget,
@@ -614,11 +619,11 @@ impl<'a, 'bytes> Cursor<'a, 'bytes> {
         Ok(bytes)
     }
 
-    fn byte(&mut self) -> Parsed<u8> {
+    pub(super) fn byte(&mut self) -> Parsed<u8> {
         Ok(self.take(1)?[0])
     }
 
-    fn rva(&mut self) -> Parsed<u64> {
+    pub(super) fn rva(&mut self) -> Parsed<u64> {
         let word = i32::from_le_bytes(self.take(4)?.try_into().expect("checked four-byte span"));
         word.try_into()
             .map_err(|_| "negative FH4 image-relative address")
@@ -626,7 +631,7 @@ impl<'a, 'bytes> Cursor<'a, 'bytes> {
 
     // MSVC encodes 1..4 bytes using a low marker with 0..3 one bits. The
     // 5-byte form carries a complete little-endian DWORD after its marker.
-    fn uint(&mut self) -> Parsed<u32> {
+    pub(super) fn uint(&mut self) -> Parsed<u32> {
         let first = self.byte()?;
         let trailing = (first & 0xf).trailing_ones();
         if trailing == 0 {
@@ -642,7 +647,7 @@ impl<'a, 'bytes> Cursor<'a, 'bytes> {
         Ok(u32::from_le_bytes(raw) >> (trailing + 1))
     }
 
-    fn count(&mut self) -> Parsed<usize> {
+    pub(super) fn count(&mut self) -> Parsed<usize> {
         let rows = self.uint()? as usize;
         (rows <= MAX_TABLE_ROWS)
             .then_some(rows)

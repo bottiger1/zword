@@ -6956,3 +6956,117 @@ fn an_import_from_another_library_is_no_runtime_binding() {
         assert!(!changed.contains_key("_Z7guardedi"), "{old} {new}");
     }
 }
+
+/// The functions of handlers.cc whose exceptions the edit treats otherwise,
+/// and those it leaves alone; g++ and cl have one more each.
+const HANDLES_OTHERWISE: [&str; 4] = ["takes", "swapped", "moved", "quiet"];
+const HANDLES_THE_SAME: [&str; 3] = ["kept", "cleans", "plain"];
+
+#[test]
+fn a_change_of_what_catches_an_exception_is_a_change_of_the_function() {
+    let builds = RuntimeBuilds::of("bindiff-data-handlers", "");
+    for (one, edited, more, same) in [
+        ("handlers", "handlers_edit", "says", None),
+        ("handlers_own", "handlers_own_edit", "says", None),
+        // cl also aligns the code behind another call.
+        (
+            "handlers.dll",
+            "handlers_edit.dll",
+            "faults",
+            Some("faults_kept"),
+        ),
+        (
+            "handlers_fh3.dll",
+            "handlers_fh3_edit.dll",
+            "faults",
+            Some("faults_kept"),
+        ),
+    ] {
+        for (old, new) in [(one, edited), (edited, one)] {
+            let changed = builds.changed(old, new, &["--except-runtime-binding"]);
+            for function in HANDLES_OTHERWISE.into_iter().chain([more]) {
+                let row = changed.get(function);
+                let row = row.unwrap_or_else(|| panic!("{old} {new} {function}: {changed:?}"));
+                // The older tables need a store of the state in `quiet`.
+                let stores = function == "quiet" && old.contains("fh3");
+                assert!(
+                    stores || row.0.contains("exception_table"),
+                    "{old} {new} {function}: {row:?}"
+                );
+            }
+            // Code and tables moved: that alone is no change.
+            for function in HANDLES_THE_SAME.into_iter().chain(same) {
+                assert!(!changed.contains_key(function), "{old} {new} {function}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_changed_handler_beside_a_runtime_binding_is_not_left_out() {
+    let builds = RuntimeBuilds::of("bindiff-data-handlers-linkage", "");
+    for (old, new) in [
+        ("handlers", "handlers_own_edit"),
+        ("handlers_own_edit", "handlers"),
+    ] {
+        let changed = builds.changed(old, new, &["--except-runtime-binding"]);
+        for function in HANDLES_OTHERWISE.into_iter().chain(["says"]) {
+            let kinds = &changed[function].0;
+            assert!(kinds.contains("exception_table"), "{function}: {kinds}");
+        }
+        for function in HANDLES_THE_SAME {
+            assert!(!changed.contains_key(function), "{old} {new} {function}");
+        }
+    }
+    // The type information that a table names, imported or linked in, is no
+    // change of the table.
+    let changed = builds.changed("handlers", "handlers_own", &[]);
+    for function in ["takes", "swapped", "kept"] {
+        assert_eq!(changed[function].0, "runtime_binding", "{function}");
+    }
+}
+
+#[test]
+fn an_exception_table_that_is_not_read_is_unproven() {
+    let builds = RuntimeBuilds::of("bindiff-data-handlers-unread", "");
+    let whole = builds.image("handlers");
+    let mut bytes = std::fs::read(&whole).unwrap();
+    let range = {
+        let file = object::File::parse(&*bytes).unwrap();
+        let section = file.section_by_name(".gcc_except_table").unwrap();
+        section.file_range().unwrap()
+    };
+    // The rows of every table that has types, read through pointers.
+    let table = &mut bytes[range.0 as usize..(range.0 + range.1) as usize];
+    let mut patched = 0;
+    for at in 0..table.len() - 3 {
+        if table[at] == 0xff && table[at + 1] == 0x9b && table[at + 3] == 0x01 {
+            table[at + 3] = 0x81;
+            patched += 1;
+        }
+    }
+    assert!(patched > 3, "{patched}");
+    let unread = builds.scratch.0.join("unread.so");
+    std::fs::write(&unread, &bytes).unwrap();
+    let unread = unread.to_string_lossy();
+    for (old, new) in [(&*whole, &*unread), (&*unread, &*whole)] {
+        let store = builds.scratch.0.join("store");
+        let answer = zword(
+            &store,
+            &["diff", old, new, "--view", "same_code", "--limit", "256"],
+        );
+        for function in ["takes", "swapped", "moved", "kept"] {
+            let row = answer["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["old"]["name"] == function)
+                .unwrap_or_else(|| panic!("{function}: {answer}"));
+            assert_eq!(
+                row["unproven"],
+                serde_json::json!(["exception_table"]),
+                "{row}"
+            );
+        }
+    }
+}

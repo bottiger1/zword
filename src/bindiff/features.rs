@@ -23,6 +23,7 @@ use iced_x86::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::exceptions::{self, Exceptions};
 use crate::{
     analysis::InstructionSet,
     function_index::{FunctionIndex, NameKind},
@@ -152,7 +153,7 @@ const SWITCH_LIMITS: crate::analysis::Limits = crate::analysis::Limits {
 /// Most chained unwind rows read after a function for its extent.
 const MAX_CHAINED_PARTS: usize = 64;
 /// Relative relocations read to find pointers in read-only data.
-const MAX_RELATIVE_RELOCATIONS: usize = 16_000_000;
+pub(super) const MAX_RELATIVE_RELOCATIONS: usize = 16_000_000;
 /// Token of an encoding the decoder rejects.
 const INVALID_TOKEN: u32 = 0x1bad_c0de;
 
@@ -380,6 +381,8 @@ pub(crate) struct DecodedInstruction {
     pub flow: Flow,
     /// An x86 branch whose distance is one byte.
     pub short: bool,
+    /// Its bytes.
+    pub length: u8,
 }
 
 /// One function, decoded for comparison.
@@ -1729,6 +1732,7 @@ fn decode_x86(
                 loose: INVALID_TOKEN,
                 flow: Flow::Stop,
                 short: false,
+                length: instruction.len() as u8,
             });
             after_stop = true;
             continue;
@@ -2096,6 +2100,7 @@ fn decode_x86(
             loose: loose.finish32(),
             flow,
             short: instruction.code() != instruction.code().as_near_branch(),
+            length: instruction.len() as u8,
         });
         if !known && ends_unknown_extent(flow, decoder.ip(), furthest) {
             break;
@@ -2309,6 +2314,7 @@ fn decode_aarch64(_layout: &Layout, start: u64, bytes: &[u8], known: bool, decod
             loose,
             flow,
             short: false,
+            length: 4,
         });
         if !known && ends_unknown_extent(flow, pc + 4, furthest) {
             break;
@@ -2336,6 +2342,12 @@ pub(crate) struct Coverage {
     pub functions_of_guessed_extent: usize,
     /// Functions left out because a bound of the whole file was reached.
     pub skipped_functions: usize,
+    /// Functions whose exception table says where an exception of theirs
+    /// goes, or could not be read; those that could not.
+    pub exception_tables: usize,
+    pub unread_exception_tables: usize,
+    /// Whether exception tables of this kind of image are read at all.
+    pub exception_tables_compared: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2524,6 +2536,12 @@ pub(crate) struct Features {
     /// landing), sorted. See
     /// [`Features::landings_of`].
     pub table_landings: Vec<(u64, u64)>,
+    /// What the functions' exception tables say, by ordinal: those whose
+    /// table says something or cannot be read (see
+    /// [`Features::exceptions_of`]).
+    pub exceptions: Vec<Exceptions>,
+    /// The functions those tables name.
+    pub exception_targets: Vec<u32>,
 }
 
 /// An Itanium virtual table: the address an object's pointer holds (past
@@ -2675,6 +2693,8 @@ impl Features {
             vtables: self.vtables.clone(),
             vtable_slots: self.vtable_slots.clone(),
             table_landings: self.table_landings.clone(),
+            exceptions: self.exceptions.clone(),
+            exception_targets: self.exception_targets.clone(),
         }
     }
 
@@ -2772,6 +2792,25 @@ impl Features {
         &self.piece_references[piece.reference_start as usize..][..piece.reference_count as usize]
     }
 
+    /// What the exception table of the function of `ordinal` says.
+    pub fn exceptions_of(&self, ordinal: u32) -> Exceptions {
+        self.exceptions
+            .binary_search_by_key(&ordinal, |row| row.ordinal)
+            .map_or_else(
+                |_| Exceptions {
+                    ordinal,
+                    ..Exceptions::default()
+                },
+                |at| self.exceptions[at],
+            )
+    }
+
+    /// The functions that table names, in the order it does.
+    pub fn exception_targets_of(&self, ordinal: u32) -> &[u32] {
+        let row = self.exceptions_of(ordinal);
+        &self.exception_targets[row.target_start as usize..][..row.target_count as usize]
+    }
+
     /// Where `function`'s jump tables with no proven extent land outside
     /// it (see [`Features::table_landings`]).
     pub fn landings_of(&self, function: &Function) -> impl Iterator<Item = u64> + '_ {
@@ -2833,7 +2872,12 @@ fn open(loaded: nav_file::Loaded, binary_id: &str, function_index_id: &str) -> R
             && loaded.section(10).len() % REF_BYTES == 0
             && loaded.section(11).len() % VTABLE_BYTES == 0
             && loaded.section(12).len() % 8 == 0
-            && loaded.section(13).len().is_multiple_of(16),
+            && loaded.section(13).len().is_multiple_of(16)
+            && loaded
+                .section(14)
+                .len()
+                .is_multiple_of(exceptions::ROW_BYTES)
+            && loaded.section(15).len().is_multiple_of(4),
         "diff feature tables do not match their header"
     );
     let strict = u32s(loaded.section(2));
@@ -2861,6 +2905,24 @@ fn open(loaded: nav_file::Loaded, binary_id: &str, function_index_id: &str) -> R
         .chunks_exact(8)
         .map(|chunk| u64_at(chunk, 0))
         .collect();
+    let exceptions: Vec<Exceptions> = loaded
+        .section(14)
+        .as_chunks::<{ exceptions::ROW_BYTES }>()
+        .0
+        .iter()
+        .map(|row| Exceptions::from_row(row))
+        .collect();
+    let exception_targets = u32s(loaded.section(15));
+    ensure!(
+        exceptions.is_sorted_by_key(|row| row.ordinal)
+            && exceptions.iter().all(|row| {
+                row.target_start as usize + row.target_count as usize <= exception_targets.len()
+            })
+            && exception_targets
+                .iter()
+                .all(|target| (*target as usize) < header.coverage.function_count),
+        "diff feature exception rows are out of range"
+    );
     let landing_rows = loaded.section(13);
     let table_landings: Vec<(u64, u64)> = (0..landing_rows.len() / 16)
         .map(|at| {
@@ -3014,6 +3076,8 @@ fn open(loaded: nav_file::Loaded, binary_id: &str, function_index_id: &str) -> R
         vtables,
         vtable_slots,
         table_landings,
+        exceptions,
+        exception_targets,
     })
 }
 
@@ -3362,6 +3426,30 @@ fn build_within(
         &targets,
         &unproven_texts,
     );
+    let extents: Vec<(u64, u64)> = tables
+        .functions
+        .as_chunks::<FUNC_BYTES>()
+        .0
+        .iter()
+        .map(|row| (u64_at(row, 0), u64_at(row, 8)))
+        .collect();
+    let (exception_rows, exception_targets) = exceptions::rows(
+        image,
+        &extents,
+        &unread_exception_tables(image),
+        &mut |ordinal| {
+            let function = index.function(ordinal);
+            decoder.decode(function.address, code_end(image, &function))
+        },
+    );
+    coverage.exception_tables = exception_rows.len() / exceptions::ROW_BYTES;
+    coverage.unread_exception_tables = exception_rows
+        .as_chunks::<{ exceptions::ROW_BYTES }>()
+        .0
+        .iter()
+        .filter(|row| Exceptions::from_row(*row).unread)
+        .count();
+    coverage.exception_tables_compared = exceptions::are_read(image);
     let header = FeaturesHeader {
         profile: FEATURES_PROFILE.to_owned(),
         binary_id: binary_id.to_owned(),
@@ -3420,6 +3508,8 @@ fn build_within(
             &vtables,
             &vtable_slots,
             &table_landings,
+            &exception_rows,
+            &exception_targets,
         ],
     )?;
     let _ = std::fs::remove_file(directory.join(PARTIAL_NAME));
@@ -4030,6 +4120,19 @@ fn unread_handlers(image: &Image) -> Vec<(u64, u64)> {
         })
         .map(|((start, _), end)| (*start, end))
         .collect()
+}
+
+/// The code of an ELF image whose exception tables are not read: that of
+/// [`unread_handlers`], and all of it where no unwind index leads to the
+/// tables there are.
+fn unread_exception_tables(image: &Image) -> Vec<(u64, u64)> {
+    if image.info.format == "elf"
+        && image.unwind_index_rows().is_ok_and(|rows| rows.is_empty())
+        && image.has_section(b".gcc_except_table") != Some(false)
+    {
+        return vec![(0, u64::MAX)];
+    }
+    unread_handlers(image)
 }
 
 /// `count` little-endian 32-bit words at `at`, when all are mapped.

@@ -13,6 +13,7 @@
 //! match, similarity and classification, and the pseudocode.
 
 pub(crate) mod detail;
+mod exceptions;
 mod features;
 mod index_bounds;
 mod matcher;

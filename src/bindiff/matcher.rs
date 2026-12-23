@@ -83,13 +83,22 @@ pub(crate) mod unproven {
     /// A part of the function's own code whose extent is not proven: no
     /// table gives its end, or the decode did not read all of it.
     pub const EXTENT: u8 = 4;
+    /// Where an exception goes from the function's calls: a table that is
+    /// not read, or one that says the same of the calls and not of the
+    /// instructions between them.
+    pub const EXCEPTIONS: u8 = 8;
 
     pub fn names(bits: u8) -> Vec<&'static str> {
-        [(CALLS, "calls"), (DATA, "data"), (EXTENT, "part_extent")]
-            .iter()
-            .filter(|(bit, _)| bits & bit != 0)
-            .map(|(_, name)| *name)
-            .collect()
+        [
+            (CALLS, "calls"),
+            (DATA, "data"),
+            (EXTENT, "part_extent"),
+            (EXCEPTIONS, "exception_table"),
+        ]
+        .iter()
+        .filter(|(bit, _)| bits & bit != 0)
+        .map(|(_, name)| *name)
+        .collect()
     }
 }
 
@@ -120,6 +129,11 @@ pub(crate) mod change {
     /// A pair with one of these bits has no other.
     pub const RUNTIME: u16 = RUNTIME_IMPORT | RUNTIME_BY_NAME;
 
+    /// Where an exception goes that one of the function's calls throws: the
+    /// types its handlers take, their code, the cleanups before it, or
+    /// whether it leaves the function at all (see [`super::exceptions`]).
+    pub const EXCEPTION_TABLE: u16 = 1024;
+
     pub fn names(bits: u16) -> Vec<&'static str> {
         [
             (INSTRUCTIONS, "instructions"),
@@ -129,6 +143,7 @@ pub(crate) mod change {
             (STRINGS, "strings"),
             (DATA, "data"),
             (CONSTANTS, "constants"),
+            (EXCEPTION_TABLE, "exception_table"),
             (SIZE, "size"),
             (RUNTIME, "runtime_binding"),
         ]
@@ -3412,6 +3427,7 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
         for constant in features.constants_of(function) {
             hash.u64(*constant);
         }
+        hash.u64(features.exceptions_of(ordinal).key()?);
         Some(hash.finish())
     }
 
@@ -3573,6 +3589,10 @@ impl<'k, 'a> CodeKeys<'k, 'a> {
         }
         for constant in features.constants_of(function) {
             hash.u64(*constant);
+        }
+        hash.u64(features.exceptions_of(ordinal).key()?);
+        for target in features.exception_targets_of(ordinal) {
+            hash.u64(self.callee(*target)?);
         }
         for reference in features.references_of(function) {
             hash.u32(reference.instruction);
@@ -5423,6 +5443,7 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
             for pair in &mut pairs {
                 unprove_pair(old, new, &graphs.borrow(), pair);
             }
+            compare_handlers(old, new, &matching.old_pair, &judge, &mut pairs);
             compare_parts(
                 old,
                 new,
@@ -5699,6 +5720,7 @@ fn runtime_bindings(
             for at in which {
                 unprove_pair(old, new, &graphs.borrow(), &mut pairs[*at]);
             }
+            compare_handlers(old, new, old_pair, &judge, &mut pairs);
             compare_parts(old, new, old_pair, new_pair, &judge, &mut pairs);
             if graphs.borrow().is_settled() {
                 return pairs;
@@ -7020,6 +7042,55 @@ fn compare_parts(
     }
 }
 
+/// The functions that the exception tables of a pair name in the same place
+/// (a handler, a cleanup, a filter): where they are not paired with each
+/// other, only code that compares the same is the same handler. A part of
+/// both functions is compared by [`compare_parts`].
+fn compare_handlers(
+    old: &Side<'_>,
+    new: &Side<'_>,
+    old_pair: &[Option<u32>],
+    judge: &dyn Fn(u32, u32) -> Pair,
+    pairs: &mut [Pair],
+) {
+    let mut judged: HashMap<(u32, u32), Pair> = HashMap::new();
+    for at in 0..pairs.len() {
+        let pair = pairs[at];
+        if !(pair.identical || pair.same_code) {
+            continue;
+        }
+        let targets = old.features.exception_targets_of(pair.old).iter();
+        for (one, other) in targets.zip(new.features.exception_targets_of(pair.new)) {
+            let paired = |index: u32| pairs[index as usize].new == *other;
+            if old_pair[*one as usize].is_some_and(paired)
+                || old.parts[pair.old as usize].contains(one)
+                    && new.parts[pair.new as usize].contains(other)
+            {
+                continue;
+            }
+            let found = *judged
+                .entry((*one, *other))
+                .or_insert_with(|| judge(*one, *other));
+            let pair = &mut pairs[at];
+            if found.identical {
+                pair.assumes |= found.assumes;
+            } else if found.same_code {
+                pair.identical = false;
+                pair.same_code = true;
+                pair.unproven |= found.unproven | unproven::EXCEPTIONS;
+                pair.assumes |= found.assumes;
+            } else {
+                pair.identical = false;
+                pair.same_code = false;
+                pair.unproven = 0;
+                pair.similarity = 999;
+                pair.changes = change::EXCEPTION_TABLE;
+                break;
+            }
+        }
+    }
+}
+
 /// Two pieces of code a pair of functions runs, compared with each other.
 #[derive(Clone, Copy)]
 struct Run {
@@ -7300,6 +7371,8 @@ fn classify(
     if old.constants[pair.old as usize] != new.constants[pair.new as usize] {
         changes |= change::CONSTANTS;
     }
+    let (handled, unread) = super::exceptions::compare(old.features, new.features, pair);
+    changes |= handled;
     pair.identical = left == right && changes & !change::SIZE == 0;
     if follows && pair.identical {
         graphs.borrow_mut().follow(
@@ -7327,7 +7400,8 @@ fn classify(
                         }
                     })
             };
-        let mut bits = unproven_kinds(old, of, &old_keys) | unproven_kinds(new, nf, &new_keys);
+        let mut bits =
+            unread | unproven_kinds(old, of, &old_keys) | unproven_kinds(new, nf, &new_keys);
         if old.resolver.holds_far_address(of) || new.resolver.holds_far_address(nf) {
             bits |= unproven::DATA;
         }
