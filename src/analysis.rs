@@ -30,6 +30,11 @@ const MAX_WARNINGS: usize = 128;
 /// preserved set that the function names and the probe hands back, RAX
 /// always among them.
 pub const STACK_PROBE_WARNING_PREFIX: &str = "stack probe: ";
+/// Prefix of the warning that names the direct callees of an x86-64 function
+/// that are `setjmp` by their code (`libid::returns_twice`): evidence about a
+/// callee, not a gap. The code after such a call may run again with what the
+/// function's memory holds by then, which no path of the graph shows.
+pub const RETURNS_TWICE_WARNING_PREFIX: &str = "returns twice: ";
 /// Prefix of the warning that records why a call has no fallthrough edge.
 pub const NORETURN_WARNING_PREFIX: &str = "noreturn: ";
 /// The end of a no-return warning whose only evidence is the layout: a
@@ -2082,6 +2087,21 @@ fn annotate_callee_preserves(
             || (root.starts_with('x')
                 && aarch64_callee_register(root).is_some_and(|register| arm & (1 << register) != 0))
     };
+    if isa == InstructionSet::X86 {
+        let twice: Vec<String> = targets
+            .iter()
+            .filter(|&&target| crate::libid::returns_twice(image, target))
+            .map(|target| format!("0x{target:x}"))
+            .collect();
+        // Not subject to the limit of warnings: its absence would be read as
+        // "every callee returns once".
+        if !twice.is_empty() {
+            graph.warnings.push(format!(
+                "{RETURNS_TWICE_WARNING_PREFIX}{}",
+                twice.join(", ")
+            ));
+        }
+    }
     // The Microsoft x64 stack probe and MinGW's hand back every register
     // and the stack pointer as they were (`libid::is_msvc_x64_stack_probe`,
     // `libid::is_mingw_x64_stack_probe`): RAX,

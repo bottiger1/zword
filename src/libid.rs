@@ -26,7 +26,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use iced_x86::{Code, Decoder, DecoderOptions, FlowControl, Instruction, OpKind, Register};
+use iced_x86::{
+    Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, OpKind,
+    Register,
+};
 
 use crate::image::Image;
 
@@ -781,6 +784,280 @@ pub fn msvc_x64_helpers(image: &Image) -> Vec<(u64, MsvcX64Helper)> {
         }
     }
     found
+}
+
+/// Instructions of `setjmp` read on one path, and in all.
+const MAX_SETJMP_PATH: usize = 80;
+const MAX_SETJMP_INSTRUCTIONS: usize = 240;
+/// Instructions before the first store.
+const MAX_SETJMP_START: usize = 12;
+
+/// What a register holds while `setjmp` runs, as far as the rule asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    /// What it held at entry.
+    Entry,
+    /// What another register held at entry.
+    EntryOf(Register),
+    /// The stack pointer at entry, or the one the caller goes on with.
+    Stack,
+    /// The return address.
+    Return,
+    Zero,
+    Other,
+}
+
+/// One path of [`returns_twice`]: the general registers by number and the
+/// places written, as bits: a preserved register by its number, then the
+/// return address and the stack pointer.
+#[derive(Clone)]
+struct SavePath {
+    at: u64,
+    registers: [Kept; 16],
+    saved: u32,
+    steps: usize,
+}
+
+const SAVED_RETURN: u32 = 1 << 16;
+const SAVED_STACK: u32 = 1 << 17;
+
+/// Whether the function at `address` of an x86-64 image is `setjmp`, by its
+/// code: from its entry, following jumps, it stores every register the
+/// convention preserves, its own return address and its caller's stack
+/// pointer through its first argument, before it calls anything or writes
+/// anywhere else, and returns 0. What it stores may be mixed with a value of
+/// the thread first (glibc keeps RBP, the stack pointer and the return address
+/// as `rol(x ^ fs:[0x30], 17)`), and `_setjmp` and `sigsetjmp` may jump on to
+/// shared code. The code after the stores is followed as far as it is plain:
+/// past a call (`sigprocmask`) the result is not known and taken for 0.
+///
+/// A switch of contexts stores the same and then loads another stack
+/// pointer: it returns once, like any call, and does not hold.
+pub fn returns_twice(image: &Image, address: u64) -> bool {
+    if image.info.architecture != "x86_64" {
+        return false;
+    }
+    let microsoft = match image.info.format.as_str() {
+        "pe" => true,
+        "elf" | "macho" => false,
+        _ => return false,
+    };
+    returns_twice_in(address, microsoft, &mut |at, length| {
+        image.read_code(at, length).ok()
+    })
+}
+
+/// [`returns_twice`] of the code `read` gives: up to as many bytes as asked for.
+fn returns_twice_in(
+    address: u64,
+    microsoft: bool,
+    read: &mut dyn FnMut(u64, usize) -> Option<Vec<u8>>,
+) -> bool {
+    let first = if microsoft {
+        Register::RCX
+    } else {
+        Register::RDI
+    };
+    let mut wanted = SAVED_RETURN | SAVED_STACK;
+    for register in [
+        Register::RBX,
+        Register::RBP,
+        Register::R12,
+        Register::R13,
+        Register::R14,
+        Register::R15,
+    ] {
+        wanted |= 1 << register.number();
+    }
+    if microsoft {
+        wanted |= 1 << Register::RSI.number() | 1 << Register::RDI.number();
+    }
+    let mut work = vec![SavePath {
+        at: address,
+        registers: [Kept::Entry; 16],
+        saved: 0,
+        steps: 0,
+    }];
+    let mut left = MAX_SETJMP_INSTRUCTIONS;
+    let mut info = InstructionInfoFactory::new();
+    while let Some(mut path) = work.pop() {
+        let mut bytes = Vec::new();
+        let mut base = path.at;
+        while path.steps < MAX_SETJMP_PATH
+            && left > 0
+            && (path.saved != 0 || path.steps < MAX_SETJMP_START)
+        {
+            path.steps += 1;
+            left -= 1;
+            let mut offset = path.at.wrapping_sub(base) as usize;
+            if offset.saturating_add(15) > bytes.len() {
+                base = path.at;
+                offset = 0;
+                bytes = match read(base, 64) {
+                    Some(bytes) => bytes,
+                    None => break,
+                };
+            }
+            let instruction =
+                Decoder::with_ip(64, &bytes[offset..], path.at, DecoderOptions::NONE).decode();
+            if instruction.is_invalid() {
+                break;
+            }
+            path.at = instruction.next_ip();
+            let whole = path.saved == wanted;
+            match instruction.flow_control() {
+                FlowControl::Next => {}
+                FlowControl::UnconditionalBranch => {
+                    path.at = instruction.near_branch_target();
+                    continue;
+                }
+                FlowControl::ConditionalBranch => {
+                    let mut other = path.clone();
+                    other.at = instruction.near_branch_target();
+                    work.push(other);
+                    continue;
+                }
+                FlowControl::Return => {
+                    if whole && path.registers[0] == Kept::Zero {
+                        return true;
+                    }
+                    break;
+                }
+                // `getcontext` and `swapcontext` ask the kernel for the
+                // signal mask; what follows tells which it is.
+                FlowControl::Call if whole && instruction.code() == Code::Syscall => {
+                    path.registers[Register::RAX.number()] = Kept::Other;
+                }
+                FlowControl::Call | FlowControl::IndirectCall if whole => return true,
+                _ => break,
+            }
+            if !step_setjmp(&instruction, &mut path, first, wanted, &mut info) {
+                break;
+            }
+        }
+    }
+    false
+}
+
+/// Follow one instruction; whether the path may still be `setjmp`.
+fn step_setjmp(
+    instruction: &Instruction,
+    path: &mut SavePath,
+    first: Register,
+    wanted: u32,
+    info: &mut InstructionInfoFactory,
+) -> bool {
+    use iced_x86::{Mnemonic, OpAccess};
+    let whole = path.saved == wanted;
+    let held = |path: &SavePath, register: Register| {
+        if !register.is_gpr64() {
+            return Kept::Other;
+        }
+        match path.registers[register.number()] {
+            Kept::Entry if register == Register::RSP => Kept::Stack,
+            Kept::Entry => Kept::EntryOf(register),
+            held => held,
+        }
+    };
+    let memory = |at: u32| instruction.op_kind(at) == OpKind::Memory;
+    let plain = instruction.memory_index() == Register::None
+        && matches!(
+            instruction.segment_prefix(),
+            Register::None | Register::DS | Register::SS
+        );
+    // A store.
+    let used = info.info(instruction);
+    let writes_memory = used.used_memory().iter().any(|memory| {
+        matches!(
+            memory.access(),
+            OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite
+        )
+    });
+    if writes_memory && !whole {
+        if !memory(0) || !plain || held(path, instruction.memory_base()) != Kept::EntryOf(first) {
+            return false;
+        }
+        if instruction.mnemonic() == Mnemonic::Mov
+            && instruction.op1_kind() == OpKind::Register
+            && instruction.op1_register().is_gpr64()
+        {
+            path.saved |= wanted
+                & match held(path, instruction.op1_register()) {
+                    Kept::EntryOf(register) => 1 << register.number(),
+                    Kept::Return => SAVED_RETURN,
+                    Kept::Stack => SAVED_STACK,
+                    _ => 0,
+                };
+        }
+        return true;
+    }
+    // What the destination register holds after it.
+    let to = (instruction.op_count() > 0 && instruction.op0_kind() == OpKind::Register)
+        .then(|| instruction.op0_register());
+    let result = match instruction.mnemonic() {
+        Mnemonic::Mov if instruction.op1_kind() == OpKind::Register => {
+            held(path, instruction.op1_register())
+        }
+        Mnemonic::Mov
+            if memory(1)
+                && plain
+                && instruction.memory_base() == Register::RSP
+                && instruction.memory_displacement64() == 0
+                && to.is_some_and(Register::is_gpr64)
+                && path.registers[Register::RSP.number()] == Kept::Entry =>
+        {
+            Kept::Return
+        }
+        Mnemonic::Lea
+            if instruction.memory_base() == Register::RSP
+                && instruction.memory_index() == Register::None
+                && matches!(instruction.memory_displacement64(), 0 | 8)
+                && path.registers[Register::RSP.number()] == Kept::Entry =>
+        {
+            Kept::Stack
+        }
+        Mnemonic::Xor | Mnemonic::Sub
+            if instruction.op1_kind() == OpKind::Register
+                && instruction.op1_register() == instruction.op0_register() =>
+        {
+            Kept::Zero
+        }
+        // Mixed with a value of the thread, and turned.
+        Mnemonic::Xor if memory(1) && instruction.segment_prefix() == Register::FS => {
+            held(path, instruction.op0_register())
+        }
+        Mnemonic::Rol | Mnemonic::Ror if to.is_some() => held(path, instruction.op0_register()),
+        _ => Kept::Other,
+    };
+    for register in info.info(instruction).used_registers() {
+        if !matches!(
+            register.access(),
+            OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite
+        ) || !register.register().is_gpr()
+        {
+            continue;
+        }
+        let full = register.register().full_register();
+        if full == Register::RSP {
+            // Frames after the stores are the calls' that follow; another
+            // stack is another context.
+            let frame = matches!(
+                instruction.mnemonic(),
+                Mnemonic::Push | Mnemonic::Pop | Mnemonic::Sub | Mnemonic::Add | Mnemonic::Leave
+            );
+            if !whole || !frame {
+                return false;
+            }
+            path.registers[full.number()] = Kept::Other;
+            continue;
+        }
+        path.registers[full.number()] = if to.map(Register::full_register) == Some(full) {
+            result
+        } else {
+            Kept::Other
+        };
+    }
+    true
 }
 
 /// One body, read alone.

@@ -3027,6 +3027,7 @@ fn holds_all_code_with(graph: &crate::analysis::FunctionGraph, traps: &[&str]) -
             callee_effects::CALLEE_WRITES_WARNING_PREFIX,
             callee_effects::CALLEE_OVERWRITES_PRESERVED_WARNING_PREFIX,
             analysis::STACK_PROBE_WARNING_PREFIX,
+            analysis::RETURNS_TWICE_WARNING_PREFIX,
             analysis::HANDLER_PROVENANCE_PREFIX,
             analysis::TAIL_JUMP_WARNING_PREFIX,
         ]
@@ -3458,6 +3459,7 @@ fn says_every_path(warning: &str) -> bool {
         crate::analysis::TAIL_JUMP_WARNING_PREFIX,
         crate::analysis::NORETURN_WARNING_PREFIX,
         crate::analysis::STACK_PROBE_WARNING_PREFIX,
+        crate::analysis::RETURNS_TWICE_WARNING_PREFIX,
         crate::callee_effects::CALLEE_PRESERVES_WARNING_PREFIX,
         "Windows exception metadata: ",
     ]

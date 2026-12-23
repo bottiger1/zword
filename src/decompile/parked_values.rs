@@ -47,8 +47,8 @@
 //! Functions left as they are: one with an exception table (a handler reads
 //! and writes the frame), a part of another function, one that calls a
 //! function that returns twice (`setjmp`: a variable changed after it holds
-//! the new value at the second return, which no path of the code shows), and
-//! one with an instruction whose effect on memory is not modeled.
+//! the new value at the second return, which no path of the code shows; by its
+//! name here, by its code in `crate::libid::returns_twice`), and one with an instruction whose effect on memory is not modeled.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};

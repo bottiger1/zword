@@ -149,7 +149,8 @@ pub struct GraphSideInfo {
     pub(crate) handler_by_data: Option<(u64, super::hir::RuntimeHandler)>,
     /// Code only an exception reaches may run in the function's frame: a
     /// landing pad, a handler of a Windows exception table, or a table that
-    /// was not read. Not stored.
+    /// was not read; or code after a call may run again when the function's
+    /// memory has changed (`setjmp`). Not stored.
     #[serde(skip)]
     pub(crate) handled_frame: bool,
     /// Where the function's FH3 `FuncInfo` keeps the runtime's exception
@@ -244,7 +245,7 @@ fn handler_by_data(warnings: &[String]) -> Option<(u64, super::hir::RuntimeHandl
 /// is a tail call, or an unrecovered continuation where the decompiler
 /// cannot show it as one. Each is reported, or assumed and counted, where
 /// it occurs, so none of them makes the whole function partial.
-const ACCOUNTED_GRAPH_WARNINGS: [&str; 14] = [
+const ACCOUNTED_GRAPH_WARNINGS: [&str; 15] = [
     "unresolved indirect call at ",
     "unresolved indirect branch at ",
     "interrupt or exception at ",
@@ -257,6 +258,7 @@ const ACCOUNTED_GRAPH_WARNINGS: [&str; 14] = [
     crate::callee_effects::CALLEE_OVERWRITES_PRESERVED_WARNING_PREFIX,
     crate::x86_32_abi::CALLEE_STACK_WARNING_PREFIX,
     crate::analysis::STACK_PROBE_WARNING_PREFIX,
+    crate::analysis::RETURNS_TWICE_WARNING_PREFIX,
     // Evidence about the function's language handler, not a gap.
     crate::analysis::HANDLER_PROVENANCE_PREFIX,
     // The detached traversal of an x86-64 ELF function's landing pads: each
@@ -269,7 +271,7 @@ const ACCOUNTED_GRAPH_WARNINGS: [&str; 14] = [
 ];
 
 /// Whether code only an exception reaches may run in the function's frame, as
-/// far as the exception tables read say.
+/// far as the exception tables read say, or code after a `setjmp` again.
 fn handled_frame(graph: &FunctionGraph) -> bool {
     graph.exception_cleanup.as_ref().is_some_and(|cleanup| {
         let evidence = &cleanup.evidence;
@@ -282,10 +284,11 @@ fn handled_frame(graph: &FunctionGraph) -> bool {
                 .pe_scope_table
                 .as_ref()
                 .is_some_and(|scope| !scope.termination_callbacks.is_empty() || scope.fh4.is_some())
-    }) || graph
-        .warnings
-        .iter()
-        .any(|warning| warning.starts_with("Windows ") || unread_exception_directory(warning))
+    }) || graph.warnings.iter().any(|warning| {
+        warning.starts_with("Windows ")
+            || warning.starts_with(crate::analysis::RETURNS_TWICE_WARNING_PREFIX)
+            || unread_exception_directory(warning)
+    })
 }
 
 fn has_unaccounted_gaps(graph: &FunctionGraph) -> bool {

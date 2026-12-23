@@ -400,3 +400,134 @@ fn initterm_is_recognised_by_its_whole_body() {
     let untested = INITTERM_E.replace("85c0750b", "90909090");
     assert_eq!(form(&untested, true), None);
 }
+
+/// musl's `setjmp`: the saves, the caller's stack pointer and the return
+/// address (tests/fixtures/returns_twice).
+const SETJMP: &str = concat!(
+    "48891f",     // mov [rdi], rbx
+    "48896f08",   // mov [rdi+8], rbp
+    "4c896710",   // mov [rdi+0x10], r12
+    "4c896f18",   // mov [rdi+0x18], r13
+    "4c897720",   // mov [rdi+0x20], r14
+    "4c897f28",   // mov [rdi+0x28], r15
+    "488d542408", // lea rdx, [rsp+8]
+    "48895730",   // mov [rdi+0x30], rdx
+    "488b1424",   // mov rdx, [rsp]
+    "48895738",   // mov [rdi+0x38], rdx
+    "31c0",       // xor eax, eax
+    "c3",         // ret
+);
+
+/// The Microsoft run-time library's `__intrinsic_setjmp`.
+const MSVC_SETJMP: &str = concat!(
+    "488911",       // mov [rcx], rdx
+    "48895908",     // mov [rcx+8], rbx
+    "48896918",     // mov [rcx+0x18], rbp
+    "48897120",     // mov [rcx+0x20], rsi
+    "48897928",     // mov [rcx+0x28], rdi
+    "4c896130",     // mov [rcx+0x30], r12
+    "4c896938",     // mov [rcx+0x38], r13
+    "4c897140",     // mov [rcx+0x40], r14
+    "4c897948",     // mov [rcx+0x48], r15
+    "4c8d442408",   // lea r8, [rsp+8]
+    "4c894110",     // mov [rcx+0x10], r8
+    "4c8b0424",     // mov r8, [rsp]
+    "4c894150",     // mov [rcx+0x50], r8
+    "0fae5958",     // stmxcsr [rcx+0x58]
+    "d9795c",       // fnstcw [rcx+0x5c]
+    "660f7f7160",   // movdqa [rcx+0x60], xmm6
+    "66440f7fb9f0", // movdqa [rcx+0xf0], xmm15
+    "000000",
+    "33c0", // xor eax, eax
+    "c3",   // ret
+);
+
+fn is_setjmp(code: &str, microsoft: bool) -> bool {
+    let at = 0x40_1000;
+    let code = hex(code);
+    returns_twice_in(at, microsoft, &mut |from, length| {
+        let from = usize::try_from(from.checked_sub(at)?).ok()?;
+        let rest = code.get(from..)?;
+        Some(rest[..rest.len().min(length)].to_vec())
+    })
+}
+
+#[test]
+fn setjmp_is_recognised_by_what_it_stores() {
+    assert!(is_setjmp(SETJMP, false));
+    assert!(is_setjmp(MSVC_SETJMP, true));
+    // Its first argument is elsewhere under the other convention.
+    assert!(!is_setjmp(SETJMP, true));
+    assert!(!is_setjmp(MSVC_SETJMP, false));
+    // `xor esi, esi; jmp` to it, forwards and back, as `_setjmp` does.
+    assert!(is_setjmp(&format!("31f6e900000000{SETJMP}"), false));
+    assert!(is_setjmp(
+        &format!("eb{:02x}{SETJMP}31f6e9{}", SETJMP.len() / 2, "ceffffff"),
+        false
+    ));
+    // Every stored value counts: a register, the stack pointer, the return
+    // address left out or not the one at entry.
+    for (from, to) in [
+        ("4c897f28", "90909090"),
+        ("48895730", "90909090"),
+        ("48895738", "90909090"),
+        // lea rdx, [rsp+0x40]; mov rdx, [rsp+8 bytes on]; mov r15, r14 first.
+        ("488d542408", "488d542440"),
+        ("488b1424", "488b5424089090"),
+        ("48891f", "4c89f348891f"),
+        // Through another argument, or into the frame.
+        ("48891f", "48891e"),
+        ("48896f08", "48896c2408"),
+        // The result is an address.
+        ("31c0", "4889f8"),
+        // A call before the stores are done.
+        ("48895738", "e80000000048895738"),
+    ] {
+        let other = SETJMP.replacen(from, to, 1);
+        assert_ne!(other, SETJMP);
+        assert!(!is_setjmp(&other, false), "{from} -> {to}");
+    }
+    // A switch of contexts: the same stores, then the other context's stack
+    // pointer (`mov rsp, [rsi+0x30]; mov rcx, [rsi+0x38]; push rcx`).
+    let switch = SETJMP.replace("31c0c3", "488b6630488b4e385131c0c3");
+    assert!(!is_setjmp(&switch, false));
+    // Loops and code that ends are given up.
+    assert!(!is_setjmp("ebfe", false));
+    assert!(!is_setjmp("74fe74fc", false));
+    assert!(!is_setjmp(&SETJMP[..SETJMP.len() - 6], false));
+}
+
+/// The C libraries' own, with the functions around it, in stripped images
+/// (addresses from the linker's symbols).
+#[test]
+fn setjmp_is_recognised_in_stripped_images() {
+    for (name, twice, once) in [
+        (
+            "glibc_o2",
+            [0x40_12f0, 0x40_1240], // _setjmp, __sigsetjmp
+            // with_global, with_local, with_mask, with_other, keeps
+            [0x40_1050, 0x40_10b0, 0x40_1120, 0x40_11b0, 0x40_1190],
+        ),
+        (
+            "glibc_o0",
+            [0x40_1350, 0x40_12a0],
+            [0x40_1000, 0x40_105f, 0x40_10da, 0x40_1178, 0x40_1147],
+        ),
+        (
+            "musl_o2",
+            [0x100_1ce8, 0x100_1d14],
+            [0x100_1610, 0x100_1660, 0x100_16c0, 0x100_1740, 0x100_1720],
+        ),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/returns_twice")
+            .join(name);
+        let image = Image::open(&path).unwrap();
+        for address in twice {
+            assert!(returns_twice(&image, address), "{name} {address:x}");
+        }
+        for address in once {
+            assert!(!returns_twice(&image, address), "{name} {address:x}");
+        }
+    }
+}
