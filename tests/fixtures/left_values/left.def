@@ -1,0 +1,7 @@
+LIBRARY host
+EXPORTS
+    use
+    object_at
+    strlen
+    state
+    heap DATA

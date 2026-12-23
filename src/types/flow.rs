@@ -1803,7 +1803,8 @@ pub(crate) trait World {
     }
     /// Whether every call of `callee` the function at `entry` makes at the
     /// addresses `sites` finds in the argument registers `positions` only
-    /// what the function did not put there for it
+    /// what the function did not put there for it, and in the XMM registers
+    /// of those `floats` has the bits of
     /// (`crate::decompile::call_leftovers`; Microsoft x64).
     fn left_over(
         &self,
@@ -1811,6 +1812,7 @@ pub(crate) trait World {
         _sites: &[u64],
         _callee: u64,
         _positions: std::ops::Range<usize>,
+        _floats: u8,
     ) -> bool {
         false
     }
@@ -2356,6 +2358,7 @@ impl World for Stored<'_> {
         sites: &[u64],
         callee: u64,
         positions: std::ops::Range<usize>,
+        floats: u8,
     ) -> bool {
         use crate::decompile::call_leftovers::Code;
         // The function shown asks for each of its calls.
@@ -2383,7 +2386,7 @@ impl World for Stored<'_> {
             }
             code
         });
-        code.is_some_and(|code| code.left_over(sites, callee, positions))
+        code.is_some_and(|code| code.left_over(sites, callee, positions, floats))
     }
 
     /// From the image alone: the answer is the same whichever functions

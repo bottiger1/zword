@@ -30,7 +30,7 @@ fn call(at: u64) -> [u8; 5] {
 fn after(bytes: &[u8]) -> bool {
     let at = 0x1000 + bytes.len() as u64;
     let bytes = [bytes, &call(at)].concat();
-    code(&[(0x1000, &bytes, &[])]).left_over(&[at], 0x2000, 2..3)
+    code(&[(0x1000, &bytes, &[])]).left_over(&[at], 0x2000, 2..3, 0)
 }
 
 #[test]
@@ -64,16 +64,37 @@ fn every_way_to_the_call_counts() {
             (0x1010, arm, &[0x1020]),
             (0x1020, &call, &[]),
         ])
-        .left_over(&[0x1020], 0x2000, 2..3)
+        .left_over(&[0x1020], 0x2000, 2..3, 0)
     };
     assert!(ways(branch));
     assert!(!ways(set));
     // A block nothing is known to reach, another callee, no call there.
     let lone = code(&[(0x1000, branch, &[]), (0x1020, &call, &[])]);
-    assert!(!lone.left_over(&[0x1020], 0x2000, 2..3));
+    assert!(!lone.left_over(&[0x1020], 0x2000, 2..3, 0));
     let one = code(&[(0x1000, branch, &[0x1020]), (0x1020, &call, &[])]);
-    assert!(one.left_over(&[0x1020], 0x2000, 1..4));
-    assert!(!one.left_over(&[0x1020], 0x3000, 2..3));
-    assert!(!one.left_over(&[0x1021], 0x2000, 2..3));
-    assert!(!one.left_over(&[], 0x2000, 2..3));
+    assert!(one.left_over(&[0x1020], 0x2000, 1..4, 0));
+    assert!(!one.left_over(&[0x1020], 0x3000, 2..3, 0));
+    assert!(!one.left_over(&[0x1021], 0x2000, 2..3, 0));
+    assert!(!one.left_over(&[], 0x2000, 2..3, 0));
+}
+
+#[test]
+fn numbers_left_in_xmm_registers_count_where_asked() {
+    // Whether XMM0 and RCX at the call after `bytes` hold a leftover.
+    let left = |bytes: &[u8]| {
+        let at = 0x1000 + bytes.len() as u64;
+        let bytes = [bytes, &call(at)].concat();
+        code(&[(0x1000, &bytes, &[])]).left_over(&[at], 0x2000, 0..1, 1)
+    };
+    // cvtsi2ss xmm0, edx; movss [rcx], xmm0: read by the store.
+    let made = [0xf3, 0x0f, 0x2a, 0xc2];
+    let stored = [0xf3, 0x0f, 0x11, 0x01];
+    assert!(left(&[&made[..], &stored].concat()));
+    // For the call alone.
+    assert!(!left(&made));
+    // xorps xmm0, xmm0; then the conversion, which only keeps the lanes
+    // above: neither reads the zero.
+    assert!(!left(&[&[0x0f, 0x57, 0xc0][..], &made].concat()));
+    // addss xmm0, xmm0: a sum for the call.
+    assert!(!left(&[&made[..], &[0xf3, 0x0f, 0x58, 0xc0]].concat()));
 }

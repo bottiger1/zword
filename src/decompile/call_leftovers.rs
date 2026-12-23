@@ -19,6 +19,15 @@ use crate::analysis::FunctionGraph;
 /// The argument registers of the Microsoft x64 convention, in order.
 const REGISTERS: [Register; 4] = [Register::RCX, Register::RDX, Register::R8, Register::R9];
 
+/// The XMM registers of the same positions, as `Register::full_register`
+/// names them.
+const NUMBERS: [Register; 4] = [
+    Register::ZMM0,
+    Register::ZMM1,
+    Register::ZMM2,
+    Register::ZMM3,
+];
+
 /// The instructions of an x86-64 function's blocks.
 pub(crate) struct Code {
     entry: u64,
@@ -54,6 +63,24 @@ fn used(instruction: &Instruction, register: Register) -> Use {
     out
 }
 
+/// Whether what an instruction writes to its first operand owes nothing to
+/// what was there: `xor r8d, r8d`, `xorps xmm1, xmm1`, and `cvtsi2ss xmm1,
+/// eax`, which keeps the lanes above the number.
+fn forgets(instruction: &Instruction) -> bool {
+    use iced_x86::Mnemonic;
+    let same = instruction.op_count() == 2
+        && instruction.op0_register() == instruction.op1_register()
+        && matches!(
+            instruction.mnemonic(),
+            Mnemonic::Xor | Mnemonic::Sub | Mnemonic::Xorps | Mnemonic::Xorpd | Mnemonic::Pxor
+        );
+    same || matches!(
+        instruction.mnemonic(),
+        Mnemonic::Cvtsi2ss | Mnemonic::Cvtsi2sd | Mnemonic::Cvtss2sd | Mnemonic::Cvtsd2ss
+    ) && instruction.op0_register().full_register()
+        != instruction.op1_register().full_register()
+}
+
 /// Whether control leaves for a function there and comes back, or does not.
 fn calls(instruction: &Instruction) -> bool {
     matches!(
@@ -64,10 +91,11 @@ fn calls(instruction: &Instruction) -> bool {
 
 impl Code {
     /// The code of `graph`; None where it is not all of the function's, as a
-    /// way into a block may then be missing.
+    /// way into a block may then be missing. What a debugger goes on with
+    /// after `int3` is no such way: the program stops there.
     pub(crate) fn of(graph: &FunctionGraph) -> Option<Self> {
         // Nothing says where a jump without a known target goes.
-        let known = super::callee_reads::holds_all_code(graph)
+        let known = super::callee_reads::holds_all_code_but_traps(graph)
             && !graph
                 .warnings
                 .iter()
@@ -104,16 +132,24 @@ impl Code {
 
     /// Whether every call and jump to `callee` at the addresses `sites` finds
     /// in each of the argument registers `positions` something the function
-    /// did not put there for it. False where there is no such call.
+    /// did not put there for it, and in the XMM registers of those whose bit
+    /// `floats` has. False where there is no such call.
     pub(crate) fn left_over(
         &self,
         sites: &[u64],
         callee: u64,
         positions: std::ops::Range<usize>,
+        floats: u8,
     ) -> bool {
-        let Some(registers) = REGISTERS.get(positions) else {
+        let Some(registers) = REGISTERS.get(positions.clone()) else {
             return false;
         };
+        let mut registers = registers.to_vec();
+        registers.extend(
+            positions
+                .filter(|position| floats & (1 << position) != 0)
+                .map(|position| NUMBERS[position]),
+        );
         let mut found = false;
         for (&start, block) in &self.blocks {
             for (index, instruction) in block.iter().enumerate() {
@@ -185,15 +221,7 @@ impl Code {
                     break;
                 }
                 let used = used(instruction, register);
-                // `xor r8d, r8d` reads nothing.
-                let zeroes = used.writes
-                    && instruction.op_count() == 2
-                    && instruction.op0_register() == instruction.op1_register()
-                    && matches!(
-                        instruction.mnemonic(),
-                        iced_x86::Mnemonic::Xor | iced_x86::Mnemonic::Sub
-                    );
-                if used.reads && !zeroes {
+                if used.reads && !(used.writes && forgets(instruction)) {
                     return true;
                 }
                 if used.writes {

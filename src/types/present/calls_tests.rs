@@ -544,7 +544,8 @@ impl flow::World for Left {
         _all: bool,
     ) -> Option<flow::ParametersRead> {
         Some(flow::ParametersRead {
-            count: 1,
+            // The first, unless that is left over too.
+            count: usize::from(self.0 & 1 == 0),
             whole: false,
         })
     }
@@ -555,8 +556,10 @@ impl flow::World for Left {
         _sites: &[u64],
         _callee: u64,
         mut positions: std::ops::Range<usize>,
+        floats: u8,
     ) -> bool {
-        positions.all(|position| self.0 >> position & 1 != 0)
+        // Of XMM registers it knows RDX's position alone.
+        floats & !0b10 == 0 && positions.all(|position| self.0 >> position & 1 != 0)
     }
 }
 
@@ -591,6 +594,11 @@ fn what_a_callee_may_take_past_a_pdb_prototype_is_a_guess() {
             "step(v4 /*~ also rdx, r8, r9 */);",
         ),
         ("    sub_6000(v4, rcx);", "step(v4 /*~ also rdx */);"),
+        // Registers that may pass more.
+        (
+            "    sub_6000(v4 /* rdx, r8=v4? */);",
+            "step(v4 /*~ also rdx, r8 */);",
+        ),
         // A load is work the source may name.
         (
             "    sub_6000(v4, *(uint64_t*)rcx, ?);",
@@ -609,5 +617,50 @@ fn what_a_callee_may_take_past_a_pdb_prototype_is_a_guess() {
     assert_eq!(
         line(&set, &pdb, "    sub_6000(v4, rcx);"),
         "step(v4 /*~ also rdx */);"
+    );
+    // A number of the caller's own in XMM1, and one in XMM2.
+    assert_eq!(
+        line(&all, &pdb, "    sub_6000(v4, /*?*/ /*float*/ v5);"),
+        "step(v4 /*~ also xmm1 */);"
+    );
+    assert_eq!(
+        line(&all, &pdb, "    sub_6000(v4, rcx, /*?*/ /*float*/ v5);"),
+        "step(v4, rcx, /*?*/ /*float*/ v5);"
+    );
+}
+
+#[test]
+fn a_prototype_without_parameters_takes_none() {
+    let line = |code: &Left, prototype: &str, call: &str| {
+        flagged_texts(
+            Abi::WIN64,
+            &[("0x6000", prototype)],
+            &[("0x6000", "one_prototype")],
+            0x5000,
+            &[],
+            &["void sub_5000(uint64_t rcx) {", call, "}"],
+            Some(code),
+        )[1]
+        .trim()
+        .to_owned()
+    };
+    let all = Left(0b1111, true);
+    let call = "    sub_6000(?);";
+    assert_eq!(
+        line(&all, "int draw(void);", call),
+        "draw(/*~ also rcx, rdx, r8, r9 */);"
+    );
+    // RCX is set for the call; the default text; `...` takes any.
+    assert_eq!(
+        line(&Left(0b1110, true), "int draw(void);", call),
+        "draw(?);"
+    );
+    assert_eq!(
+        line(&Left(0b1111, false), "int draw(void);", call),
+        "draw(?);"
+    );
+    assert_eq!(
+        line(&all, "int draw(const char *form, ...);", call),
+        "draw(?);"
     );
 }

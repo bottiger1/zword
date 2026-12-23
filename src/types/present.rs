@@ -1593,6 +1593,14 @@ fn apply_under(
             let last = lines.get(index + 1).is_some_and(|next| next.text == "}");
             calls::void_return(line, last, edits);
         }
+        if known
+            && function.len() == lines.len()
+            && context
+                .neighbours
+                .is_some_and(|neighbours| neighbours.readable())
+        {
+            calls::unread_upper_bits(lines, &mut edits);
+        }
     }
     let labels = function.len() == lines.len() && calls::plain_labels(lines, &edits);
     for (line, edits) in lines.iter().zip(&mut edits) {
@@ -2001,6 +2009,27 @@ pub(crate) fn argument_list(text: &str, after: usize) -> Option<(Vec<(usize, usi
     None
 }
 
+/// The number of registers in the note `/* r8, r9=v1? */` of those that may
+/// pass more arguments, 0 where `text` is no such note.
+fn noted_registers(text: &str) -> usize {
+    text.trim()
+        .strip_prefix("/* ")
+        .and_then(|note| note.strip_suffix("? */"))
+        .map_or(0, |note| note.split(", ").count())
+}
+
+/// How many arguments the call whose list starts at `after` lists, with the
+/// registers a note after them names ([`noted_registers`]), and whether it
+/// may take more (`?`), which is not counted.
+fn listed_arguments(text: &str, after: usize) -> Option<(usize, bool)> {
+    let (spans, close) = argument_list(text, after)?;
+    let &(from, to) = spans.last()?;
+    let open = more(&text[from..to]);
+    let blank = text[from..to].trim().is_empty();
+    let noted = noted_registers(&text[to..close]);
+    Some((spans.len() - usize::from(open || blank) + noted, open))
+}
+
 /// Whether the token at `index` of `line` is a whole argument of a
 /// direct call (`f(a, /*r8*/ r9)`): between the call's parentheses or
 /// commas at its top level, after at most one note.
@@ -2099,7 +2128,7 @@ fn unread_registers(
                     return false;
                 }
                 let left_out = edits.iter().any(|edit| {
-                    (edit.text.is_empty() || edit.text.starts_with(BEYOND))
+                    (edit.text.is_empty() || edit.text.trim_start().starts_with(BEYOND))
                         && edit.kind == "argument"
                         && edit.start <= at
                         && end <= edit.end
@@ -4764,9 +4793,6 @@ impl Context<'_> {
         extra: std::ops::Range<usize>,
         all: bool,
     ) -> Option<flow::ParametersRead> {
-        if callee == self.entry {
-            return None;
-        }
         *self
             .callee_reads
             .borrow_mut()
@@ -4837,16 +4863,14 @@ impl Context<'_> {
             return;
         }
         let parameters = signature.params.len();
-        let passed = if removed.len() == kept_removed {
-            parameters
-        } else {
-            call_arguments(text, after).map_or(usize::MAX, |spans| {
-                let open = spans
-                    .last()
-                    .is_some_and(|&(from, to)| more(&text[from..to]));
-                if open { usize::MAX } else { spans.len() }
-            })
-        };
+        let passed =
+            if removed.len() == kept_removed {
+                parameters
+            } else {
+                listed_arguments(text, after).map_or(usize::MAX, |(listed, open)| {
+                    if open { usize::MAX } else { listed }
+                })
+            };
         let extra = parameters..passed;
         let mut reads = self.callee_reads(callee, extra.clone(), false);
         let fits = |reads: &flow::ParametersRead| reads.count <= parameters;
@@ -4860,6 +4884,11 @@ impl Context<'_> {
             }
             reads.is_some_and(|reads| fits(&reads) && reads.whole)
         };
+        // Nothing reads the callee's code for the XMM registers.
+        let applies = applies
+            && !removed[kept_removed..]
+                .iter()
+                .any(|&(from, to)| text[from..to].split(',').any(calls::numeric));
         if !applies
             && removed.len() > kept_removed
             && reads.is_some_and(|reads| fits(&reads))
@@ -4943,6 +4972,17 @@ impl Context<'_> {
         let Some((mut spans, close)) = argument_list(text, after) else {
             return;
         };
+        // The readable view leaves out what the text says the callee may take,
+        // where the callee's code reads none of it or as a guess
+        // ([`Self::beyond`]).
+        let readable = self
+            .neighbours
+            .is_some_and(|neighbours| neighbours.readable());
+        // The registers that may pass more: the note after the arguments.
+        let noted = spans
+            .last()
+            .map(|&(_, to)| to)
+            .filter(|&to| readable && noted_registers(&text[to..close]) > 0);
         if spans.len() == 1 && text[spans[0].0..spans[0].1].trim().is_empty() {
             spans.clear();
         }
@@ -4976,14 +5016,10 @@ impl Context<'_> {
             let extra = &spans[params.len()..];
             // Unread code is not asked about an XMM register
             // (`flow::World::parameters_read`).
-            // The readable view also leaves out what the text says the
-            // callee may take, where the callee's code reads none of it or
-            // as a guess ([`Self::beyond`]).
-            let readable = self
-                .neighbours
-                .is_some_and(|neighbours| neighbours.readable());
             let passed = |argument: &str| pure_argument(argument) || readable && more(argument);
-            if extra.iter().any(floats) || !extra.iter().all(|&(from, to)| passed(&text[from..to]))
+            // Numbers go only as such a guess.
+            if !readable && extra.iter().any(floats)
+                || !extra.iter().all(|&(from, to)| passed(&text[from..to]))
             {
                 if self.abi.name == "win64" {
                     for (&(from, to), (_, float, _, ty)) in spans.iter().zip(&params) {
@@ -5005,6 +5041,10 @@ impl Context<'_> {
                 0 => spans[0].0,
                 kept => spans[kept - 1].1,
             };
+            removed.push((from, close));
+        } else if let Some(from) = noted
+            && spans.len() == params.len()
+        {
             removed.push((from, close));
         } else if spans.len() < params.len() {
             // The code passes fewer values than the prototype lists: which

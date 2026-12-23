@@ -2570,11 +2570,44 @@ fn registers_left_over_from_other_work_are_no_arguments() {
     );
     let plain = text("picked", &[]);
     assert!(!plain.contains("also rdx"), "{plain}");
-    assert!(plain.contains("step(i, "), "{plain}");
+    assert!(plain.contains("step(i /* rdx=v1, r8=i? */)"), "{plain}");
     let forced = text("forced", &["--readable"]);
     assert!(forced.contains("return step(i, 5) + 1;"), "{forced}");
     let folded = text("folded", &["--readable"]);
     assert!(!folded.contains("/*~ also"), "{folded}");
+}
+
+/// `left_values`: the caller's own numbers in registers at a call of `draw`,
+/// which has no parameters, are no arguments; 5 and 7, which the source
+/// passes it, are shown. The PDB's header holds where nothing but leftovers
+/// asked for more parameters.
+#[test]
+fn a_function_without_parameters_is_passed_what_the_caller_sets_for_it() {
+    let scratch = fixtures::Scratch::new("types-left");
+    let [dll, pdb] =
+        ["dll", "pdb"].map(|end| fixture(&format!("../left_values/left_O2.{end}"), &scratch.0));
+    let store = scratch.0.join("store");
+    let loaded = run(
+        &store,
+        &["types-load", dll.to_str().unwrap(), pdb.to_str().unwrap()],
+    );
+    let id = loaded["binary_id"].as_str().unwrap();
+    let text = |name: &str| {
+        run(&store, &["decompile", id, name, "--readable"])["pseudocode"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let drawn = text("drawn");
+    assert!(drawn.contains("= draw(/*~ also "), "{drawn}");
+    let with = text("drawn_with");
+    assert!(with.contains("= draw(5, 7)"), "{with}");
+    let shaped = text("shaped");
+    assert!(
+        shaped.contains("shaped(struct Shape *s, int change) {"),
+        "{shaped}"
+    );
+    assert_eq!(shaped.matches("mark(s);").count(), 4, "{shaped}");
 }
 
 /// `typed_given`: `bare` and `bare_step` have no prototype of their own, but

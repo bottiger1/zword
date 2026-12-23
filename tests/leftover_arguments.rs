@@ -269,3 +269,113 @@ fn a_register_an_earlier_call_may_have_kept_is_not_unset() {
         msvc.check(function, &[call], &[call]);
     }
 }
+
+/// The text of `case label` of `text`, up to the next label.
+fn case_text<'a>(text: &'a str, label: &str) -> &'a str {
+    let start = text
+        .find(&format!("case {label}:"))
+        .unwrap_or_else(|| panic!("case {label}: {text}"));
+    let rest = &text[start + 5..];
+    let end = rest
+        .find("case ")
+        .into_iter()
+        .chain(rest.find("default:"))
+        .min();
+    &rest[..end.unwrap_or(rest.len())]
+}
+
+/// `left_values`: a `switch` has the labels of the source, and one on a
+/// difference the function also stores keeps the rows of that difference.
+#[test]
+fn a_switch_names_the_values_the_source_names() {
+    let low = [
+        ("0xa", 1),
+        ("0xb", 7),
+        ("0xd", 3),
+        ("0xe", 8),
+        ("0xf", 5),
+        ("0x11", 6),
+    ];
+    let around = [
+        ("0xfffffffd", 1),
+        ("0xfffffffe", 7),
+        ("0xffffffff", 3),
+        ("0", 8),
+        ("1", 5),
+        ("3", 6),
+    ];
+    let rows = [("0", 1), ("1", 7), ("3", 3), ("4", 8), ("5", 5), ("7", 6)];
+    let check = |fixture: &Fixture, name: &str, cases: &[(&str, u32)]| {
+        for flags in [&[][..], &["--readable"][..]] {
+            let text = fixture.text(name, flags);
+            for (label, used) in cases {
+                let shown = case_text(&text, label);
+                assert!(shown.contains(&format!("use({used}")), "{label}: {text}");
+            }
+            assert!(text.matches("default:").count() <= 1, "{text}");
+        }
+    };
+    for file in ["left_O0.so", "left_O2.so", "left_O2.dll"] {
+        let fixture = Fixture::of("left_values", file);
+        check(&fixture, "low_case", &low);
+        check(&fixture, "row_used", &rows);
+        // GCC -O2 computes the difference in 64 bits.
+        if file != "left_O2.so" {
+            check(&fixture, "around_zero", &around);
+        }
+    }
+}
+
+/// `left_values`: the register a `switch` left its table's address in, and
+/// the one it computed the target in, are no arguments of `mark`, and what
+/// `mark` cannot be shown to ignore is marked.
+#[test]
+fn what_a_switch_leaves_in_registers_is_no_argument() {
+    let msvc = Fixture::of("left_values", "left_O2.dll");
+    let text = msvc.text("shaped", &["--readable"]);
+    assert_eq!(text.matches("mark(rcx /*~ ").count(), 4, "{text}");
+    assert_eq!(text.matches("mark(").count(), 4, "{text}");
+    assert!(!text.contains("__ImageBase"), "{text}");
+    let gcc = Fixture::of("left_values", "left_O2.so");
+    let text = gcc.text("shaped", &[]);
+    assert_eq!(text.matches("mark(rdi, /*?*/ ").count(), 4, "{text}");
+    // `keep` and `filled` take the three the source passes.
+    for (fixture, registers) in [(&msvc, ["rcx", "rdx", "r8"]), (&gcc, ["rdi", "rsi", "rdx"])] {
+        let text = fixture.text("both_take", &["--readable"]);
+        let keep = format!("keep({})", registers.join(", "));
+        assert!(text.contains(&keep), "{text}");
+        let filled = &text[text.find("filled(").unwrap()..];
+        let filled = &filled[..filled.find(';').unwrap()];
+        assert!(!filled.contains("/*"), "{text}");
+        assert!(registers.iter().all(|name| filled.contains(name)), "{text}");
+    }
+}
+
+/// `left_values`: `release` jumps through a pointer, so nothing shows whether
+/// anything takes RDX, R8 and R9; the loop of `clear` computed in them and
+/// the way around it did not, so they are marked. Its real argument is not.
+#[test]
+fn registers_set_on_one_way_to_a_call_are_doubtful() {
+    for (file, call) in [
+        ("left_O2.dll", "release(v6, /*?*/ "),
+        ("left_O2.so", "release(v1, /*?*/ "),
+    ] {
+        let fixture = Fixture::of("left_values", file);
+        fixture.check("clear", &[call], &[call]);
+    }
+}
+
+/// `left_values`: `drawn_with` passes 5 and 7 to a function without
+/// parameters, and `last_alive` and `low_set` return what they compute.
+#[test]
+fn values_the_source_passes_and_returns_stay() {
+    for file in ["left_O0.so", "left_O2.so", "left_Od.dll", "left_O2.dll"] {
+        let fixture = Fixture::of("left_values", file);
+        fixture.check("drawn_with", &["draw(5, 7"], &["draw(5, 7"]);
+        let text = fixture.text("last_alive", &["--readable"]);
+        assert!(!text.contains("void"), "{text}");
+        assert!(text.contains("return"), "{text}");
+        let text = fixture.text("low_set", &[]);
+        assert!(text.contains("0xffffffffffffff00"), "{text}");
+    }
+}

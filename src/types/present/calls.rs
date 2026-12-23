@@ -7,7 +7,7 @@ use crate::decompile::guesses;
 
 /// Starts the comment of the readable view that names the registers a call
 /// hands on past its prototype's parameters: ` /*~ also rdx, r8 */`.
-pub(crate) const BEYOND: &str = " /*~ also ";
+pub(crate) const BEYOND: &str = "/*~ also ";
 
 /// How a call's argument stands for the one byte a parameter reads.
 #[derive(Debug, PartialEq, Eq)]
@@ -106,6 +106,15 @@ pub(super) fn place_length(text: &str) -> usize {
     }
 }
 
+/// Whether an argument is printed as a number an XMM register passes.
+pub(super) fn numeric(argument: &str) -> bool {
+    let argument = argument.trim_start();
+    let argument = argument.strip_prefix("/*?*/ ").unwrap_or(argument);
+    ["/*xmm", "/*float*/", "/*double*/", "xmm"]
+        .iter()
+        .any(|form| argument.starts_with(form))
+}
+
 /// Whether every `case` of the text shown is a number from 0 up as an
 /// `int`.
 pub(super) fn plain_labels(lines: &[SourceLine], edits: &[Vec<LineEdit>]) -> bool {
@@ -122,16 +131,15 @@ pub(super) fn plain_labels(lines: &[SourceLine], edits: &[Vec<LineEdit>]) -> boo
     })
 }
 
-/// The variables of the text `lines` shows that nothing in it reads, with
-/// the lines that only give them a value.
-pub(super) fn unread_lines(lines: &[SourceLine], edits: &[Vec<LineEdit>]) -> BTreeSet<usize> {
-    let texts: Vec<String> = lines
+/// The text the edits make of `lines`, a header without the assumptions one
+/// with no `// assumes:` line has after it
+/// (`uint64_t f(uint64_t a) { // assumes: ...`).
+fn shown_texts(lines: &[SourceLine], edits: &[Vec<LineEdit>]) -> Vec<String> {
+    lines
         .iter()
         .zip(edits)
         .map(|(line, edits)| {
             let mut text = edited_line(line, edits);
-            // The assumptions a header without an `// assumes:` line has
-            // after it: `uint64_t f(uint64_t a) { // assumes: ...`.
             if line.text.ends_with(") {")
                 && let Some(end) = text.find(") { // ")
             {
@@ -139,8 +147,52 @@ pub(super) fn unread_lines(lines: &[SourceLine], edits: &[Vec<LineEdit>]) -> BTr
             }
             text
         })
-        .collect();
-    crate::decompile::unread_text::unread_assignments(&texts)
+        .collect()
+}
+
+/// The variables of the text `lines` shows that nothing in it reads, with
+/// the lines that only give them a value.
+pub(super) fn unread_lines(lines: &[SourceLine], edits: &[Vec<LineEdit>]) -> BTreeSet<usize> {
+    crate::decompile::unread_text::unread_assignments(&shown_texts(lines, edits))
+}
+
+/// Takes the bits above a byte written into a register,
+/// `(v1 & 0xffffffffffffff00) | `, out of the lines of a function without a
+/// result whose value only readers of that byte come to: the return was the
+/// only one of the whole register.
+pub(super) fn unread_upper_bits(lines: &[SourceLine], edits: &mut [Vec<LineEdit>]) {
+    const UPPER: &str = " & 0xffffffffffffff00) | ";
+    if !lines.iter().any(|line| line.text.contains(UPPER)) {
+        return;
+    }
+    for at in crate::decompile::unread_text::merged_bytes(&shown_texts(lines, edits)) {
+        let text = &lines[at].text;
+        let Some(start) = text.find(" = (").map(|at| at + " = ".len()) else {
+            continue;
+        };
+        let Some((_, low)) = text[start..]
+            .strip_suffix(';')
+            .and_then(guesses::byte_merge)
+        else {
+            continue;
+        };
+        let end = text.len() - ";".len() - low.len();
+        // Another edit in the part that goes, or one that ends in it.
+        if edits[at]
+            .iter()
+            .any(|edit| edit.start < end && edit.end > start)
+        {
+            continue;
+        }
+        edits[at].push(LineEdit {
+            start,
+            end,
+            text: String::new(),
+            kind: "byte",
+            was: String::new(),
+        });
+        edits[at].sort_by_key(|edit| (edit.start, edit.end));
+    }
 }
 
 /// The parameters of the stored header of the function at `entry` that no
@@ -723,7 +775,7 @@ impl Context<'_> {
     /// `callee` in `line`, listed from `after` on, passes past the parameters
     /// of its prototype `signature`, where the readable view leaves them out
     /// as a guess: a PDB gives the only function at the address that
-    /// prototype, with a parameter and without `...`, and the function shown
+    /// prototype, without `...`, and the function shown
     /// wrote none of the registers for the call
     /// (`crate::decompile::call_leftovers`), nor, where the list ends in `?`
     /// (more the callee may take), any after them. None where one is on the
@@ -736,15 +788,12 @@ impl Context<'_> {
     ) -> Option<String> {
         let spans = call_arguments(&line.text, after)?;
         // Those after the list are named too: each may be the one meant.
-        let open = spans
-            .last()
-            .is_some_and(|&(from, to)| more(&line.text[from..to]));
-        let listed = spans.len() - usize::from(open);
+        let (listed, open) = listed_arguments(&line.text, after)?;
         let positions = signature.params.len()..if open { listed.max(4) } else { listed };
         let neighbours = self
             .neighbours
             .filter(|neighbours| neighbours.readable() && self.abi.name == "win64")?;
-        if signature.params.is_empty() || signature.variadic || positions.end > 4 {
+        if signature.variadic || positions.end > 4 {
             return None;
         }
         let entry = self
@@ -760,12 +809,33 @@ impl Context<'_> {
             .filter(|site| !site.indirect)
             .map(|site| site.source.address)
             .collect();
-        if !neighbours.left_over(self.entry, &sites, callee, positions.clone()) {
+        // A position whose argument is printed as a number is in an XMM
+        // register, as far as the text knows.
+        let floats = positions
+            .clone()
+            .filter(|&position| {
+                spans
+                    .get(position)
+                    .is_some_and(|&(from, to)| numeric(&line.text[from..to]))
+            })
+            .fold(0u8, |mask, position| mask | 1 << position);
+        if !neighbours.left_over(self.entry, &sites, callee, positions.clone(), floats) {
             return None;
         }
         let names = store::argument_registers(&self.abi);
-        let names = names.get(positions)?;
-        (!names.is_empty()).then(|| format!("{BEYOND}{} */", names.join(", ")))
+        let names: Vec<String> = positions
+            .map(|position| {
+                if floats & (1 << position) != 0 {
+                    Some(format!("xmm{position}"))
+                } else {
+                    names.get(position).map(ToString::to_string)
+                }
+            })
+            .collect::<Option<_>>()?;
+        let note = format!("{BEYOND}{} */", names.join(", "));
+        // `f(/*~ also rcx */)`, `f(x /*~ also rdx */)`
+        let space = if signature.params.is_empty() { "" } else { " " };
+        (!names.is_empty()).then(|| format!("{space}{note}"))
     }
 
     /// Whether `signature` is one of a function that returns nothing. DWARF

@@ -2990,6 +2990,16 @@ pub(crate) fn analyze_whole(
 /// other warnings it may have are evidence, which a complete graph has too.
 /// Another trap may be one a debugger goes on from (`__debugbreak`).
 pub(crate) fn holds_all_code(graph: &crate::analysis::FunctionGraph) -> bool {
+    holds_all_code_with(graph, &["cd29"])
+}
+
+/// [`holds_all_code`], or all but what comes after a breakpoint (`int3`).
+pub(crate) fn holds_all_code_but_traps(graph: &crate::analysis::FunctionGraph) -> bool {
+    holds_all_code_with(graph, &["cd29", "cc"])
+}
+
+/// [`holds_all_code`] with the traps, by their bytes, that do not come back.
+fn holds_all_code_with(graph: &crate::analysis::FunctionGraph, traps: &[&str]) -> bool {
     use crate::{analysis, callee_effects};
     if graph.status == analysis::AnalysisStatus::Complete {
         return true;
@@ -3006,7 +3016,8 @@ pub(crate) fn holds_all_code(graph: &crate::analysis::FunctionGraph) -> bool {
                         .iter()
                         .flat_map(|block| &block.instructions)
                         .any(|instruction| {
-                            instruction.address == address && instruction.bytes == "cd29"
+                            instruction.address == address
+                                && traps.contains(&instruction.bytes.as_str())
                         })
                 })
     };
