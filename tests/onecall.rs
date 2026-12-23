@@ -5064,7 +5064,7 @@ fn packed_lanes_that_are_known_print_as_scalar_floats() {
         &rows,
         file,
         "0x180001070",
-        &["_mm_cvtss_f32(v1) + v1[1] + v1[2]"],
+        &["v1[0] + v1[1] + v1[2]"],
         &["srli", "shuffle", "_from_bits"],
     );
     // A whole array: vector code, its constant as numbers.
@@ -7203,7 +7203,7 @@ fn sse_shuffles_print_as_their_intrinsics() {
                 // code of a `__m128` result, shown whole.
                 (
                     "0x2820",
-                    "return /*xmm0*/ __insert32_into128_at0((uint128_t)v2, __float_bits(_mm_cvtss_f32(v2) + v2[1]));",
+                    "return /*xmm0*/ __insert32_into128_at0((uint128_t)v2, __float_bits(v2[0] + v2[1]));",
                 ),
             ],
         ),
@@ -7211,7 +7211,7 @@ fn sse_shuffles_print_as_their_intrinsics() {
             "vectors.dll",
             vec![(
                 "0x180001170",
-                "return /*xmm0*/ __insert32_into128_at0((uint128_t)v2, __float_bits(_mm_cvtss_f32(v2) + (rcx[2] + rcx[0])));",
+                "return /*xmm0*/ __insert32_into128_at0((uint128_t)v2, __float_bits(v2[0] + (rcx[2] + rcx[0])));",
             )],
         ),
     ] {

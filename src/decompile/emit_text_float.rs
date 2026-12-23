@@ -882,6 +882,19 @@ impl Printer<'_> {
             self.lane_read = None;
             return;
         }
+        // A variable that is a vector of such lanes: its first element, as
+        // the others print.
+        if self.floats
+            && !define
+            && self.tree.var(id).is_some()
+            && let Some(domain) = super::vector::Domain::of_float(bits)
+            && matches!(self.shown_vector(id, false),
+                super::vector::Shown::Vector(have) if have == domain)
+        {
+            self.operand(line, id, PRIMARY);
+            line.text.push_str("[0]");
+            return;
+        }
         let name = if bits == 32 {
             "_mm_cvtss_f32"
         } else {

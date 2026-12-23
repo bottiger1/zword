@@ -5112,14 +5112,17 @@ impl Context<'_> {
                     }
                     None => Kind::Unknown,
                 },
-                element: &|name| {
-                    spelled(name)
+                element: &|name| match spelled(name) {
+                    // A lane of a vector.
+                    Some("__m128") => Kind::Float(4),
+                    Some("__m128d") => Kind::Float(8),
+                    spelling => spelling
                         .and_then(|spelling| {
                             spelling
                                 .strip_suffix("[]")
                                 .or_else(|| spelling.strip_suffix('*'))
                         })
-                        .map_or(Kind::Unknown, value::spelled)
+                        .map_or(Kind::Unknown, value::spelled),
                 },
                 field: &|base, name| match self.struct_fields.get(spelled(base), name) {
                     Some((_, Read::Integer { .. })) => Kind::Integer,
@@ -13787,6 +13790,19 @@ mod tests {
         let (shown, unproven) =
             returned_from("float", "float", &["    return *(float*)(rdi + 0x28);"]);
         assert_eq!((shown[0].as_str(), unproven), ("    return s->f;", None));
+        // A lane of a vector is a number; the bits of one are none.
+        let (shown, unproven) = returned_from(
+            "float",
+            "float",
+            &[
+                "    __m128 v1 = _mm_loadu_ps((float const*)rdi);",
+                "    return v1[0] * v1[1];",
+            ],
+        );
+        assert_eq!(
+            (shown[1].as_str(), unproven),
+            ("    return v1[0] * v1[1];", None)
+        );
         // A product of two names is no declaration of the second.
         let (shown, unproven) = returned_from(
             "float",
