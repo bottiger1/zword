@@ -146,3 +146,50 @@ EXPORT void *stored_slot(void **place) {
     return *place = _AddressOfReturnAddress();
 }
 #endif
+
+#ifdef _MSC_VER
+// The last call is a jump, and RAX holds what the read before it left. The
+// result is the one `cost` or `halve` leaves in XMM0.
+EXPORT float flush_cost(volatile int *port, Order *order) {
+    (void)*port;
+    return cost(order);
+}
+EXPORT double flush_halve(volatile int *port, int id) {
+    (void)*port;
+    return halve(id);
+}
+
+NOINLINE int pick(Order *order, int most) {
+    if (most > 1)
+        return order->count;
+    order->count = most;
+    return 0;
+}
+NOINLINE void restock(Order *order) {
+    total(order);
+    order->price = 3.0f;
+}
+NOINLINE void limit(Order *order, int most) {
+    if (most > 2)
+        order->count = order->id * most;
+    else
+        order->price = 1.0f;
+}
+NOINLINE void scale(Order *order) { order->price = order->price * order->price; }
+
+// `x` and `y` arrive in XMM1 and XMM2; no parameter is in RDX or R8.
+EXPORT int swapped(Order *order, float x, float y) {
+    int count = order->count;
+    restock(order);
+    for (int i = 0; i < order->id; i++) {
+        float before = x;
+        limit(order, count);
+        x = y * 0.5f;
+        y = before;
+        scale(order);
+    }
+    int last = pick(order, count);
+    scale(order);
+    return last - count;
+}
+#endif

@@ -185,3 +185,28 @@ fn a_prologue_copy_is_no_result_without_a_call() {
         }
     }
 }
+
+/// `return cost(order);` and `return halve(id);` after a `volatile` read
+/// whose value is not used: MSVC ends both in a jump. The callee leaves its
+/// result in XMM0; RAX holds what was read.
+#[test]
+fn a_value_read_before_a_jump_does_not_rule_out_the_callee_s_number() {
+    let store = fixtures::Scratch::new("result_kept_flush");
+    // `/O1` puts the body of `cost` into its caller.
+    for (image, function) in [
+        ("kept.dll", "flush_cost"),
+        ("kept.dll", "flush_halve"),
+        ("small.dll", "flush_halve"),
+    ] {
+        let answer = exports::decompile(&store.0, &format!("result_kept/{image}"), function, &[]);
+        let body = exports::body(&answer);
+        let line = body
+            .lines()
+            .find(|line| line.starts_with("// return type: unknown ("))
+            .unwrap_or_else(|| panic!("{image} {function}:\n{body}"));
+        assert!(
+            line.contains("or XMM0 from sub_") && !line.contains("void"),
+            "{image} {function}:\n{body}"
+        );
+    }
+}

@@ -1054,6 +1054,15 @@ pub(crate) fn xmm0_at_exits(
             _ => false,
         })
     };
+    // A tail jump shown as a call (`tail_results`) calls and returns in one
+    // instruction: what the callee leaves is what the function leaves.
+    let returns_after_call = |instruction: &InstructionIr| {
+        crate::callee_effects::kept_call(&instruction.effects).is_some()
+            && instruction
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Return { .. }))
+    };
     let mut exits: BTreeMap<u64, Xmm0Origins> = BTreeMap::new();
     for pass in 0..=MAX_PASSES {
         let report = pass == MAX_PASSES;
@@ -1063,7 +1072,7 @@ pub(crate) fn xmm0_at_exits(
                 continue;
             };
             for instruction in &block.instructions {
-                if leaves(block, instruction) {
+                if leaves(block, instruction) && !returns_after_call(instruction) {
                     changed |= exits.entry(instruction.address).or_default().merge(&held);
                 }
                 match step(instruction, ir.schema_version, &Sites::NONE) {
@@ -1086,6 +1095,9 @@ pub(crate) fn xmm0_at_exits(
                             }
                             CallXmm0::Kept => {}
                             CallXmm0::Nothing => held = Xmm0Origins::default(),
+                        }
+                        if returns_after_call(instruction) {
+                            changed |= exits.entry(instruction.address).or_default().merge(&held);
                         }
                     }
                     Step::Unknown => {
