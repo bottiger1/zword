@@ -7265,6 +7265,20 @@ fn a_changed_handler_of_no_call_is_not_left_out() {
     }
 }
 
+/// Whose a specialisation of a template of the library is, its arguments
+/// say: here the program's, whose two versions differ.
+#[test]
+fn a_specialisation_for_a_type_of_the_program_is_no_runtime_binding() {
+    let builds = RuntimeBuilds::of("bindiff-data-special", "");
+    for (old, new) in [
+        ("special_import", "special_between"),
+        ("special_between", "special_import"),
+    ] {
+        let changed = builds.changed(old, new, &["--except-runtime-binding"]);
+        assert_eq!(changed["_Z6hashedPK5Point"].0, "call_targets", "{old}");
+    }
+}
+
 /// What is not proven the same beside a runtime binding is said, and the row
 /// is not left out.
 #[test]

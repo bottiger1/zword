@@ -948,6 +948,13 @@ N='-O2 -fPIC -shared -fvisibility=hidden -fnon-call-exceptions -Wl,-Bsymbolic'
 g++ $N -o noncall.so noncall.cc
 g++ $N -DEDIT -Wl,--exclude-libs,ALL -o noncall_own_edit.so noncall.cc $X
 gzip -9nf noncall*.so
+# special.cc: with the function of PART 2 in another library (import), and
+# in an object between two members of the runtime's archive (between).
+for p in 1 2 3; do g++ -O2 -fPIC -fvisibility=hidden -DPART=$p -DEDIT -c -o special_$p.o special.cc; done
+g++ -O2 -fPIC -shared -DPART=2 -o libspecial.so special.cc
+g++ -shared -o special_import.so special_1.o special_3.o -L. -lspecial
+g++ $R -o special_between.so special_1.o -l:libsupc++.a special_2.o special_3.o -l:libsupc++.a $E
+gzip -9nf special_*.so
 # Where cl is:
 #   for e in '' _edit; do for h in '' _fh3; do
 #     cl /nologo /O2 /EHsc /MD /LD ${h:+/d2FH4-} ${e:+/DEDIT} /Brepro /Tp handlers.cc /Fe:handlers$h$e.dll /link /Brepro

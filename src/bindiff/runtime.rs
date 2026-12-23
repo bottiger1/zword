@@ -19,6 +19,14 @@
 //! Between two libraries is no proof: an object of the program may be linked
 //! there.
 //!
+//! Every part of a name counts: one that names a type of the program's, as
+//! that of a specialisation `std::hash<Mine>` does, is the program's
+//! ([`names`]). And of the names that are left only those on a list are told
+//! to be the runtime's ([`is_claimed`]): of functions that the library's
+//! headers declare at most, that are no template's, and whose names are
+//! reserved. The others, inline functions and instances such as
+//! `std::vector<int>`'s, any unit may have a copy of.
+//!
 //! A program may replace the allocation functions and has cause to, and an
 //! archive named before its objects, or a linker told to order functions one
 //! by one, puts its own between two of the runtime's. Those, and the
@@ -32,6 +40,8 @@
 //! replace by the version it asks for too, which says that it was linked
 //! against the runtime's library ([`is_version`]); neither says what it
 //! reaches in a process.
+
+mod names;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -341,6 +351,78 @@ const CLASSES: &[&str] = &[
     "St12system_error",
 ];
 
+/// The names a definition or an import of which may be told to be the
+/// runtime's, beside those that [`needs_body`] and the classes of
+/// [`CLASSES`]: all are declared to programs without a body, or not at all,
+/// and reserved. A name that is not known to be so is never told: headers
+/// define inline functions and templates of the library, of which any unit
+/// has its own copy, and a program may specialise a template for its types.
+/// `__cxa_pure_virtual` is left out, which programs do define.
+const CLAIMED: &[&str] = &[
+    "_Unwind_Backtrace",
+    "_Unwind_DeleteException",
+    "_Unwind_FindEnclosingFunction",
+    "_Unwind_ForcedUnwind",
+    "_Unwind_GetCFA",
+    "_Unwind_GetDataRelBase",
+    "_Unwind_GetGR",
+    "_Unwind_GetIP",
+    "_Unwind_GetIPInfo",
+    "_Unwind_GetLanguageSpecificData",
+    "_Unwind_GetRegionStart",
+    "_Unwind_GetTextRelBase",
+    "_Unwind_RaiseException",
+    "_Unwind_Resume",
+    "_Unwind_Resume_or_Rethrow",
+    "_Unwind_SetGR",
+    "_Unwind_SetIP",
+    "_ZSt15get_new_handlerv",
+    "_ZSt15set_new_handlerPFvvE",
+    "_ZSt16__throw_bad_castv",
+    "_ZSt17__throw_bad_allocv",
+    "_ZSt18uncaught_exceptionv",
+    "_ZSt19__throw_logic_errorPKc",
+    "_ZSt19__throw_range_errorPKc",
+    "_ZSt19uncaught_exceptionsv",
+    "_ZSt20__throw_domain_errorPKc",
+    "_ZSt20__throw_length_errorPKc",
+    "_ZSt20__throw_out_of_rangePKc",
+    "_ZSt21__throw_bad_exceptionv",
+    "_ZSt21__throw_runtime_errorPKc",
+    "_ZSt22__throw_overflow_errorPKc",
+    "_ZSt23__throw_underflow_errorPKc",
+    "_ZSt24__throw_invalid_argumentPKc",
+    "_ZSt24__throw_out_of_range_fmtPKcz",
+    "_ZSt25__throw_bad_function_callv",
+    "_ZSt28__throw_bad_array_new_lengthv",
+    "__cxa_allocate_dependent_exception",
+    "__cxa_allocate_exception",
+    "__cxa_bad_cast",
+    "__cxa_bad_typeid",
+    "__cxa_begin_catch",
+    "__cxa_call_terminate",
+    "__cxa_call_unexpected",
+    "__cxa_current_exception_type",
+    "__cxa_demangle",
+    "__cxa_end_catch",
+    "__cxa_free_dependent_exception",
+    "__cxa_free_exception",
+    "__cxa_get_exception_ptr",
+    "__cxa_get_globals",
+    "__cxa_get_globals_fast",
+    "__cxa_guard_abort",
+    "__cxa_guard_acquire",
+    "__cxa_guard_release",
+    "__cxa_init_primary_exception",
+    "__cxa_rethrow",
+    "__cxa_throw",
+    "__cxa_throw_bad_array_length",
+    "__cxa_throw_bad_array_new_length",
+    "__dynamic_cast",
+    "__gcc_personality_v0",
+    "__gxx_personality_v0",
+];
+
 /// The mangled names of the types whose type information the runtime itself
 /// has, and a pointer to them (`Pi`, `PKi`), beside `__fundamental_type_info`.
 const FUNDAMENTAL: &[&str] = &[
@@ -386,6 +468,19 @@ fn destructors(class: &str) -> [String; 3] {
     ["D0Ev", "D1Ev", "D2Ev"].map(|which| format!("_ZN{nested}{which}"))
 }
 
+/// Whether a definition or an import of this function may be told to be the
+/// runtime's.
+fn is_claimed(name: &str) -> bool {
+    let member = |name: &str| {
+        let nested = name.strip_prefix("_ZN")?;
+        let nested = nested.strip_prefix('K').unwrap_or(nested);
+        let ends = ["D0Ev", "D1Ev", "D2Ev", "4whatEv"];
+        let class = ends.iter().find_map(|end| nested.strip_suffix(end))?;
+        CLASSES.contains(&class).then_some(())
+    };
+    CLAIMED.binary_search(&name).is_ok() || needs_body(name) || member(name).is_some()
+}
+
 /// Without the suffix of a copy the compiler made (`.part.0`, `.cold`).
 fn whole_name(name: &str) -> &str {
     name.split_once('.').map_or(name, |(whole, _)| whole)
@@ -397,18 +492,25 @@ fn libraries(name: &str) -> &'static [Library] {
     let starts = |list: &[&str]| list.iter().any(|start| name.starts_with(start));
     if starts(UNWINDER_SPACES) || name.starts_with("uw_") || UNWINDER.contains(&whole) {
         &[Library::Unwinder]
-    } else if name.starts_with("_ZL") && name.contains("__gthread_") {
+    } else if file_local(whole, "__gthread_") {
         // File-local helpers for threads, of which each unit has a copy.
         &[Library::Standard, Library::Unwinder]
-    } else if starts(SPACES)
+    } else if starts(SPACES) && (!whole.starts_with("_Z") || names::is_the_librarys(whole))
         || starts(HELPERS)
         || DEMANGLER.contains(&whole)
-        || name.starts_with("_ZL") && name.contains("__gxx_")
+        || file_local(whole, "__gxx_")
     {
         &[Library::Standard]
     } else {
         &[]
     }
+}
+
+/// Whether this is a file-local function whose own name starts so.
+fn file_local(name: &str, start: &str) -> bool {
+    name.strip_prefix("_ZL")
+        .and_then(member_class)
+        .is_some_and(|(own, _)| own.starts_with(start))
 }
 
 /// Whether a function of this name may be the runtime's.
@@ -817,7 +919,7 @@ pub(crate) fn definitions<'a>(index: &'a FunctionIndex, bodies: &[u64]) -> HashM
         .filter_map(|(name, place)| {
             let (address, is_function) = (*place)?;
             let proven = if is_function {
-                in_spaces(name) && functions.contains(&address)
+                is_claimed(name) && functions.contains(&address)
             } else {
                 class_of(name)
                     .is_some_and(|class| destructors(class).iter().any(|name| function(name)))
@@ -897,6 +999,35 @@ mod tests {
             proven(&["__cxa_throw", "=_ZdlPv", "__cxa_guard_acquire"]),
             [false; 3]
         );
+    }
+
+    #[test]
+    fn a_name_that_a_program_may_have_is_never_the_runtimes() {
+        assert!(CLAIMED.is_sorted(), "for the search");
+        for name in [
+            "__cxa_guard_acquire",
+            "_ZNSt9exceptionD2Ev",
+            "_ZNKSt9bad_alloc4whatEv",
+            "_ZdlPv",
+        ] {
+            assert!(is_claimed(name) && in_spaces(name), "{name}");
+        }
+        // A specialisation for a type of the program's.
+        let special = "_ZNKSt4hashI4MineEclERKS0_";
+        assert!(!is_claimed(special) && !in_spaces(special));
+        assert_eq!(
+            proven(&["_ZNSt9bad_allocD1Ev", special, "_ZNKSt9bad_alloc4whatEv"]),
+            [true, false, true]
+        );
+        // In a header, or for the program to define.
+        for name in [
+            "_ZNSt6vectorIiSaIiEE5clearEv",
+            "_ZNSt9type_infoeqERKS_",
+            "_ZnwmPv",
+            "__cxa_pure_virtual",
+        ] {
+            assert!(!is_claimed(name), "{name}");
+        }
     }
 
     #[test]
