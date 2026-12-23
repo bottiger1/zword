@@ -870,12 +870,14 @@ def unused_unknown(proto, target, args, notes):
     return out
 
 
-def call_arguments(proto, target, args, notes):
+def call_arguments(proto, target, args, notes, typed=False):
     """The shim's arguments in source order from zword's argument list.
     Microsoft x64: by position. System V: zword lists the integer arguments,
     then the floating-point ones (each marked /*xmmN*/, /*double*/ or
     /*float*/). An argument the text does not give is what its register
-    holds: the entry value (the text claims nothing else for it)."""
+    holds: the entry value (the text claims nothing else for it). In a typed
+    unit a call that reads as the declared prototype has its arguments in
+    source order, without marks."""
     given = []
     for a in args:
         m = MARK.match(a)
@@ -897,6 +899,8 @@ def call_arguments(proto, target, args, notes):
             notes.add("call_extra_args")
         if len(given) < len(proto.params):
             notes.add("call_args_from_registers")
+    elif typed and len(given) == len(proto.params) and not any(m for m, _ in given):
+        out = [f"T1_BITS({a})" for _, a in given]
     else:
         ints = [a for m, a in given if not m]
         floats = [a for m, a in given if m]
@@ -1105,7 +1109,7 @@ def translate(text, proto, target, index, protos, syms, renames=None, types=None
             regs = [a for a in kept if re.match(r"\s*(\w+)\s*=(?!=)", a) and
                     re.match(r"\s*(\w+)", a).group(1) in GPR + [f"xmm{i}" for i in range(16)]]
             kept = [a for a in kept if a not in regs]
-            return f"t1c_{target_name}({', '.join(call_arguments(p, target, kept, notes))})"
+            return f"t1c_{target_name}({', '.join(call_arguments(p, target, kept, notes, types is not None))})"
         if target_name in syms:
             raise Limit(f"call to {target_name}, whose prototype the harness does not know")
         return None
