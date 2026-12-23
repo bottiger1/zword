@@ -866,6 +866,10 @@ struct Printer<'a> {
     /// Variables declared at the top of the function because some
     /// statement outside the block of their first assignment names them.
     hoisted: Vec<bool>,
+    /// For each loop around the statement being printed, the step that
+    /// stands before its `continue`s: that of a loop the tree has as a `for`
+    /// (`Tree::for_loops`) and the text as a `while`.
+    steps: Vec<Option<Stmt>>,
     /// Whether each block opened so far is still open, by the number it
     /// was given, and the numbers of the open ones, innermost last.
     block_open: Vec<bool>,
@@ -6167,10 +6171,17 @@ impl Printer<'_> {
         }
         line.text.push_str(") {");
         self.push(line);
-        self.block(body, indent + 1);
+        self.loop_body(body, indent, None);
         self.plain(indent, "}");
         self.open_blocks.pop();
         self.block_open[number as usize] = false;
+    }
+
+    /// The body of a loop, whose `continue`s print after `step`.
+    fn loop_body(&mut self, body: &[Node], indent: usize, step: Option<Stmt>) {
+        self.steps.push(step);
+        self.block(body, indent + 1);
+        self.steps.pop();
     }
 
     fn exit(&mut self, indent: usize, block: BlockId, landings: &[BlockId]) {
@@ -6702,7 +6713,9 @@ impl Printer<'_> {
                 self.function.blocks[*block as usize].term,
                 Terminator::Return { .. } | Terminator::NoReturn | Terminator::Unrecovered { .. }
             ),
-            Node::Break { .. } | Node::Continue { .. } | Node::Goto { .. } => true,
+            // With the step it needs, a `continue` takes two lines.
+            Node::Continue { .. } => !matches!(self.steps.last(), Some(Some(_))),
+            Node::Break { .. } | Node::Goto { .. } => true,
             _ => false,
         };
         match shown[..] {
@@ -7136,12 +7149,20 @@ impl Printer<'_> {
                         .retain(|&(_, effect, _)| !into_test.contains(&effect));
                     self.fold_failed |= self.folded.len() != before;
                     self.push(line);
-                    self.block(body, indent + 1);
+                    let step = match body.last() {
+                        Some(Node::Stmt(step))
+                            if self.tree.for_loops.binary_search(header).is_ok() =>
+                        {
+                            Some(step.clone())
+                        }
+                        _ => None,
+                    };
+                    self.loop_body(body, indent, step);
                     self.plain(indent, "}");
                 }
                 Node::DoWhile { latch, body, cond } => {
                     self.plain(indent, "do {");
-                    self.block(body, indent + 1);
+                    self.loop_body(body, indent, None);
                     let origin = self.end_origin(*latch);
                     let mut line = Line::new(indent);
                     line.text.push_str("} ");
@@ -7159,7 +7180,7 @@ impl Printer<'_> {
                 }
                 Node::Loop { body, .. } => {
                     self.plain(indent, "while (true) {");
-                    self.block(body, indent + 1);
+                    self.loop_body(body, indent, None);
                     self.plain(indent, "}");
                 }
                 Node::Once { body } => {
@@ -7174,7 +7195,12 @@ impl Printer<'_> {
                     default,
                 } => self.switch(indent, *block, *sel, cases, default.as_deref()),
                 Node::Break { block } => self.keyword_line(indent, "break", *block, ";"),
-                Node::Continue { block } => self.keyword_line(indent, "continue", *block, ";"),
+                Node::Continue { block } => {
+                    if let Some(Some(step)) = self.steps.last().cloned() {
+                        self.statement(indent, &step);
+                    }
+                    self.keyword_line(indent, "continue", *block, ";");
+                }
                 Node::Goto { block, target } => {
                     let rest = format!(" {};", self.label_name(*target));
                     self.keyword_line(indent, "goto", *block, &rest);
@@ -8889,9 +8915,11 @@ impl Printer<'_> {
                 .map(|(var, _)| self.names[var])
                 .collect();
             names.sort_unstable();
-            let groups: Vec<Vec<u32>> = match ty {
-                Some(_) => names.into_iter().map(|name| vec![name]).collect(),
-                None => vec![names],
+            let groups: Vec<Vec<u32>> = match ty.as_deref() {
+                Some(ty) if !matches!(ty, "float" | "double") => {
+                    names.into_iter().map(|name| vec![name]).collect()
+                }
+                _ => vec![names],
             };
             let spelled = ty.clone().unwrap_or_else(|| self.type_of(bits, class));
             for (var, &number) in self.names.iter().enumerate() {
@@ -9443,6 +9471,7 @@ fn emit_tree(
             declared: vec![false; tree.vars.len()],
             hoisted,
             // Block zero is the function body, which never ends.
+            steps: Vec::new(),
             block_open: vec![true],
             open_blocks: vec![0],
             declared_in: vec![0; tree.vars.len()],

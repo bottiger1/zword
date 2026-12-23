@@ -4222,13 +4222,16 @@ fn variables_read_only_as_one_vector_type_are_declared_with_it() {
         .find(|row| row.0 == "0x180002730")
         .expect("row 0x180002730");
     let text = &row.2;
-    for expected in [
-        "    __m128d v67",
-        "    double v37",
-        "    double v75",
-        "        v37 = 0.0;",
-    ] {
+    for expected in ["    __m128d v67", "        v37 = 0.0;"] {
         assert!(text.contains(expected), "{expected}: {text}");
+    }
+    let declared = |line: &str, name: &str| {
+        line.strip_prefix("    double ")
+            .and_then(|names| names.strip_suffix(';'))
+            .is_some_and(|names| names.split(", ").any(|one| one == name))
+    };
+    for name in ["v37", "v75"] {
+        assert!(text.lines().any(|line| declared(line, name)), "{text}");
     }
     assert!(!text.contains("(__m128d)0;"), "{text}");
     assert!(!text.contains("_mm_cvtsd_f64((__m128d)v75)"), "{text}");
@@ -5530,8 +5533,9 @@ fn variables_take_names_from_their_evidence() {
                 ("0x1600", "    size_t len = strlen(src);"),
                 ("0x1600", "    void *dest = malloc(len + 1);"),
                 ("0x1640", "    for (i = 0; rsi != i; i = i + 1) {"),
-                ("0x1660", "    uint64_t i, v4;"),
+                ("0x1660", "    uint64_t i, j;"),
                 ("0x1660", "    for (i = 0; i != rsi; i = i + 1) {"),
+                ("0x1660", "for (j = 0; rdx != j; j = j + 1) {"),
             ],
             vec![
                 (

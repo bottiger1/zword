@@ -1258,21 +1258,21 @@ fn left_out(arms: &Printed, list: &[Node], depth: usize, found: &mut Vec<(Arm, A
 /// stands on its line, and what the text leaves out counts none. A label
 /// counts none either: it comes with the `goto`s to it, which the caller
 /// counts.
-pub(crate) fn text_cost(nodes: &[Node], label_used: &[bool], silent: &Silent) -> u32 {
+pub(crate) fn text_cost(nodes: &[Node], label_used: &[bool], lines: &Lines) -> u32 {
+    let silent = lines.silent;
     let arms = Printed {
         label_used,
         silent,
-        // Whether a call prints in a test is not settled yet.
-        folds: &|_| false,
+        folds: lines.folds,
     };
-    list_cost(&arms, nodes, 0)
+    list_cost(&arms, lines, nodes, 0)
 }
 
-fn list_cost(arms: &Printed, list: &[Node], depth: usize) -> u32 {
+fn list_cost(arms: &Printed, lines_of: &Lines, list: &[Node], depth: usize) -> u32 {
     if depth > MAX_FOLD_DEPTH {
         return cost(list);
     }
-    let of = |inner: &[Node]| list_cost(arms, inner, depth + 1);
+    let of = |inner: &[Node]| list_cost(arms, lines_of, inner, depth + 1);
     let mut lines = 0;
     let mut index = 0;
     while index < list.len() {
@@ -1313,7 +1313,12 @@ fn list_cost(arms: &Printed, list: &[Node], depth: usize) -> u32 {
             }
             Node::Stmt(Stmt::Effect { value, .. }) => u32::from(!(arms.silent)(*value)),
             // `return value;`.
-            Node::Stmt(Stmt::Copy { .. }) if returns(arms, &list[index..]) => 0,
+            Node::Stmt(statement @ (Stmt::Copy { .. } | Stmt::Assign { .. }))
+                if left_by(arms, &list[index..])
+                    .is_some_and(|block| (lines_of.returned)(statement, block)) =>
+            {
+                0
+            }
             Node::While { prelude, body, .. } => 2 + of(prelude) + of(body),
             Node::DoWhile { body, .. } | Node::Loop { body, .. } | Node::Once { body } => {
                 2 + of(body)
@@ -1328,16 +1333,17 @@ fn list_cost(arms: &Printed, list: &[Node], depth: usize) -> u32 {
     lines
 }
 
-/// Whether a list does nothing but leave the function, with values it
-/// copies.
-fn returns(arms: &Printed, list: &[Node]) -> bool {
-    list.iter()
-        .find(|node| match node {
-            Node::Stmt(Stmt::Copy { .. }) => false,
-            Node::Stmt(statement) => !arms.silent(statement),
-            node => cost_of(node) > 0,
-        })
-        .is_some_and(|node| matches!(node, Node::Exit { .. }))
+/// The block whose exit is the first thing a list prints.
+fn left_by(arms: &Printed, list: &[Node]) -> Option<BlockId> {
+    let first = list.iter().find(|node| match node {
+        Node::Stmt(statement) => !arms.silent(statement),
+        Node::Label(block) => arms.label_used.get(*block as usize) != Some(&false),
+        _ => true,
+    });
+    match first {
+        Some(Node::Exit { block }) => Some(*block),
+        _ => None,
+    }
 }
 
 /// How deep the constructs of a tree nest.
@@ -2080,6 +2086,17 @@ fn cost_of(node: &Node) -> u32 {
 /// Whether an effect prints nothing (a stack-cookie check the text leaves
 /// out).
 pub(crate) type Silent<'a> = dyn Fn(ValueId) -> bool + 'a;
+
+/// What the text says of statements, for [`text_cost`].
+pub(crate) struct Lines<'a> {
+    pub silent: &'a Silent<'a>,
+    /// Whether a call may print in the test behind it. (`condense` settles
+    /// it later.)
+    pub folds: &'a Folds<'a>,
+    /// Whether the exit of the block, right behind the statement, prints
+    /// what the statement assigns in its place: `return value;`.
+    pub returned: &'a dyn Fn(&Stmt, BlockId) -> bool,
+}
 
 /// Whether a statement is a call the text may print in the `if` after it.
 pub(crate) type Folds<'a> = dyn Fn(&Stmt) -> bool + 'a;

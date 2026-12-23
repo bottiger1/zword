@@ -21,7 +21,7 @@ use super::block_order::{MAX_NODES, label_once, lists, quiet, size};
 use super::emit::Node;
 use super::hir::BlockId;
 use super::structure_merge::{
-    MAX_FOLD_DEPTH, Silent, cost, for_each_list, lands, leaves, lone_if, nesting, shown, text_cost,
+    Lines, MAX_FOLD_DEPTH, cost, for_each_list, lands, leaves, lone_if, nesting, shown, text_cost,
 };
 
 /// Levels of constructs in code that goes one level up.
@@ -38,7 +38,7 @@ const EASY_DEPTH: usize = 6;
 
 pub(super) struct Flat<'a> {
     pub(super) used: &'a mut [bool],
-    pub(super) silent: &'a Silent<'a>,
+    pub(super) lines: &'a Lines<'a>,
     /// Headers of the loops that print as `for`, sorted.
     pub(super) for_loops: &'a [BlockId],
     pub(super) changed: bool,
@@ -49,6 +49,9 @@ pub(super) struct Flat<'a> {
 enum End {
     /// The next pass of the loop it is the body of.
     Loop(BlockId),
+    /// The step of a `for`, the last statement of its body here, and then
+    /// the next pass: `continue` goes there too.
+    Step,
     Other,
 }
 
@@ -56,7 +59,7 @@ enum End {
 pub(super) fn flatten(
     nodes: &mut Vec<Node>,
     used: &mut [bool],
-    silent: &Silent,
+    lines: &Lines,
     for_loops: &[BlockId],
 ) -> bool {
     if size(nodes) > MAX_NODES || nesting(nodes) <= MIN_LEVELS {
@@ -65,7 +68,7 @@ pub(super) fn flatten(
     label_once(nodes, used);
     let mut flat = Flat {
         used,
-        silent,
+        lines,
         for_loops,
         changed: false,
     };
@@ -129,9 +132,8 @@ impl Flat<'_> {
                     self.list(body, end, depth + 1);
                 }
                 Node::While { body, header, .. } => {
-                    // The step of a `for` is the last statement of the body.
                     let end = if self.for_loops.binary_search(header).is_ok() {
-                        End::Other
+                        End::Step
                     } else {
                         End::Loop(*header)
                     };
@@ -144,7 +146,7 @@ impl Flat<'_> {
     }
 
     fn cost(&self, nodes: &[Node]) -> u32 {
-        text_cost(nodes, self.used, self.silent)
+        text_cost(nodes, self.used, self.lines)
     }
 
     fn quiet(&self, nodes: &[Node]) -> bool {
@@ -221,6 +223,7 @@ impl Flat<'_> {
         let next = (at + 1..list.len()).find(|&next| !quiet(&list[next], self.used));
         let jump = match (next, end) {
             (None, End::Loop(_)) => Node::Continue { block },
+            (Some(next), End::Step) if next + 1 == list.len() => Node::Continue { block },
             (Some(next), _) if levels >= MIN_RETURN_LEVELS => match &list[next] {
                 Node::Exit { block } if self.cost(&list[next..=next]) <= 1 => {
                     Node::Exit { block: *block }

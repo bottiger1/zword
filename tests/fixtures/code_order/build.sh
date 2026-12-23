@@ -5,4 +5,6 @@ set -e
 cd "$(dirname "$0")"
 cl /nologo /O2 /GS- /LD /MD /Brepro order.c calls.c /Fe:order.dll /link /Brepro
 gcc-13 -O2 -shared -fPIC -s -o order.so order.c calls.c
+cl /nologo /O2 /GS- /LD /MD /Brepro loops.c calls.c /Fe:loops.dll /link /Brepro
+gcc-13 -O2 -shared -fPIC -s -o loops.so loops.c calls.c
 rm -f ./*.obj ./*.lib ./*.exp

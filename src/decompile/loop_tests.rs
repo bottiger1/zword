@@ -270,7 +270,7 @@ fn bottom_tested(body: &mut Vec<Node>, label_used: &[bool]) -> Option<(Node, Vec
 
 /// Whether `nodes` hold a `continue` of the loop they are the body of:
 /// one not inside a loop nested in it.
-fn continues(nodes: &[Node]) -> bool {
+pub(super) fn continues(nodes: &[Node]) -> bool {
     nodes.iter().any(|node| match node {
         Node::Continue { .. } => true,
         Node::If { then_, else_, .. } => continues(then_) || continues(else_),
@@ -285,7 +285,7 @@ fn continues(nodes: &[Node]) -> bool {
 
 /// Whether `nodes` hold a `break` of the loop they are the body of: one
 /// not inside a loop, switch or once block nested in it.
-fn breaks(nodes: &[Node]) -> bool {
+pub(super) fn breaks(nodes: &[Node]) -> bool {
     nodes.iter().any(|node| match node {
         Node::Break { .. } => true,
         Node::If { then_, else_, .. } => breaks(then_) || breaks(else_),
