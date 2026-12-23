@@ -1850,9 +1850,10 @@ fn copies_and_folded_callees_keep_their_arguments() {
         }
     };
     let plain = text_of("copies_gcc_O2.so");
-    // The copy reads ESI too: no argument goes.
+    // The copy reads ESI too: no argument goes. It is not `split`, which
+    // takes a pointer.
     let split = plain("use_split");
-    assert!(split.contains("split(x, y)"), "{split}");
+    assert!(split.contains("split_isra_0(x, y)"), "{split}");
     // Whole registers go on, which `int x, int y` would not declare.
     assert!(
         split.contains("use_split(uint64_t x, uint64_t y) {"),
@@ -2857,5 +2858,101 @@ fn a_rounding_conversion_stays_between_the_calls_around_it() {
             let text = shown["pseudocode"].as_str().unwrap();
             assert!(text.contains(header), "{file} {name}: {text}");
         }
+    }
+}
+
+/// The text of `function` of `image` (`typed_names`) with its types loaded.
+fn typed_text(image: &str, function: &str) -> String {
+    let scratch = fixtures::Scratch::new(&format!("types-names-{image}-{function}"));
+    let so = fixture(&format!("../typed_names/{image}"), &scratch.0);
+    let store = scratch.0.join("store");
+    let so = so.to_str().unwrap();
+    run(&store, &["types-load", so]);
+    let found = run(&store, &["decompile", so, function]);
+    assert_eq!(found["status"], "complete", "{found}");
+    found["pseudocode"].as_str().unwrap().to_owned()
+}
+
+/// `loops` has three variables `i`, each of a loop of its own. The text
+/// declares its variables at the start, so each needs a name.
+#[test]
+fn variables_of_one_name_in_several_scopes_get_names_of_their_own() {
+    let text = typed_text("names_plain.so", "loops");
+    let declared: Vec<&str> = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("uint32_t "))
+        .unwrap_or_else(|| panic!("{text}"))
+        .trim_end_matches(';')
+        .split(", ")
+        .collect();
+    for name in ["s", "i", "i_2", "i_3"] {
+        let count = declared.iter().filter(|other| **other == name).count();
+        assert_eq!(count, 1, "{name}: {text}");
+    }
+    // Each loop counts its own.
+    for step in ["i = i + 1;", "i_2 = i_2 - 1;", "i_3 = i_3 + 2;"] {
+        assert!(text.contains(step), "{step}: {text}");
+    }
+    // A variable `loops` in a function that calls `loops`.
+    let text = typed_text("names_plain.so", "hides");
+    assert!(text.contains(" = loops("), "{text}");
+    assert!(text.contains("loops_2 = s + 4;"), "{text}");
+    assert!(text.contains("seen = loops_2;"), "{text}");
+}
+
+/// The parameters of `named` are called `v1` and `v2`, as the text calls the
+/// results of its calls.
+#[test]
+fn a_parameter_does_not_take_the_name_of_a_value() {
+    let text = typed_text("names_fast.so", "named");
+    assert!(text.contains("int named(int v1_2, int v2_2) {"), "{text}");
+    for name in ["v1", "v2"] {
+        assert_eq!(
+            text.matches(&format!(" {name} = loops(")).count(),
+            1,
+            "{text}"
+        );
+    }
+    let last = text
+        .lines()
+        .find(|line| line.trim_start().starts_with("return "))
+        .unwrap();
+    // `r * q + z + v1`: the parameter, not `r`.
+    assert!(last.trim_end_matches(';').ends_with("v1_2"), "{text}");
+    // Nothing else is renamed.
+    let text = typed_text("names_plain.so", "hides");
+    assert!(text.contains("int hides(int a) {"), "{text}");
+}
+
+/// GCC calls a copy of `part` made for the constants 3 and 5, which takes `c`
+/// alone; `source` calls `part` itself.
+#[test]
+fn a_call_of_a_compilers_copy_does_not_name_the_function() {
+    let text = typed_text("names_fast.so", "copied");
+    assert!(text.contains("part_constprop_0("), "{text}");
+    let text = typed_text("names_fast.so", "source");
+    assert!(text.contains("part(a, b, c)"), "{text}");
+}
+
+/// `-g1` describes functions by name and line alone: `handed` and `after`
+/// return numbers, `pick` nothing, and nothing says so. `-g1 -gdwarf-5` has
+/// every type.
+#[test]
+fn debug_information_without_types_states_no_result() {
+    let text = typed_text("lines.so", "handed");
+    assert!(!text.contains("void handed("), "{text}");
+    assert!(text.contains("return lone("), "{text}");
+    let text = typed_text("lines.so", "after");
+    assert!(text.contains("return handed("), "{text}");
+    let text = typed_text("lines.so", "pick");
+    assert!(!text.contains("prototype"), "{text}");
+    for (name, header) in [
+        ("reset", "void reset(struct item *i) {"),
+        ("nothing", "void nothing(void) {"),
+        ("pick", "void pick(struct item *i, int k) {"),
+        ("caller", "long int caller(struct item *i) {"),
+    ] {
+        let text = typed_text("raised.so", name);
+        assert!(text.lines().any(|line| line == header), "{name}: {text}");
     }
 }
