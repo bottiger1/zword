@@ -25,19 +25,27 @@
 
 use std::collections::HashMap;
 
-use super::emit::{Cond, MAX_NESTING, Node, Stmt};
+use super::emit::{MAX_NESTING, Node, Stmt};
 use super::hir::BlockId;
+use super::structure_merge::Rides;
 
 /// Nodes the copies of shared arms may add to one tree at most.
 const MAX_COPIED_NODES: u32 = 2_048;
 
 /// Rewrite the jump chains of the tree; the number of `goto`s removed.
-pub(super) fn joined(nodes: &mut [Node], label_used: &mut [bool], kept: &[bool]) -> u32 {
+/// `rides` tells whether an assignment may print in the test behind it.
+pub(super) fn joined(
+    nodes: &mut [Node],
+    label_used: &mut [bool],
+    kept: &[bool],
+    rides: &Rides<'_>,
+) -> u32 {
     let mut jumps = HashMap::new();
     count_jumps(nodes, &mut jumps, 0);
     let mut state = State {
         label_used,
         kept,
+        rides,
         jumps,
         budget: MAX_COPIED_NODES,
         removed: 0,
@@ -50,6 +58,7 @@ struct State<'a> {
     label_used: &'a mut [bool],
     /// Labels an indirect jump may reach: they stay.
     kept: &'a [bool],
+    rides: &'a Rides<'a>,
     /// `goto`s in the tree by target.
     jumps: HashMap<BlockId, u32>,
     budget: u32,
@@ -180,20 +189,32 @@ impl State<'_> {
         }
     }
 
-    /// The position of the one test of `nodes` that prints, when all the
-    /// others print nothing.
-    fn lone_test(&self, nodes: &[Node]) -> Option<usize> {
-        let mut found = None;
-        for (index, node) in nodes.iter().enumerate() {
-            if self.silent(node) {
-                continue;
+    /// The next test of a chain whose failed tests jump to `label`, `if (b)
+    /// goto L; else <rest>`, where it is all that prints but for an
+    /// assignment before it that the test can print. Whether the jump is
+    /// its `else` arm.
+    fn link(&self, nodes: &[Node], label: BlockId) -> Option<(usize, bool)> {
+        let mut rider = None;
+        let index = nodes.iter().position(|node| match node {
+            node if self.silent(node) => false,
+            Node::Stmt(statement) if rider.is_none() => {
+                rider = Some(statement);
+                false
             }
-            if found.is_some() || !matches!(node, Node::If { .. }) {
-                return None;
-            }
-            found = Some(index);
+            _ => true,
+        })?;
+        let Node::If {
+            cond, then_, else_, ..
+        } = &nodes[index]
+        else {
+            return None;
+        };
+        if rider.is_some_and(|statement| !(self.rides)(statement, cond)) {
+            return None;
         }
-        found
+        let jumps = [then_, else_].map(|arm| is_jump_to(arm, label));
+        let lone = nodes[index + 1..].iter().all(|node| self.silent(node));
+        (lone && jumps[0] != jumps[1]).then_some((index, jumps[1]))
     }
 
     /// The label that starts `labeled` and the number of tests of the
@@ -210,20 +231,11 @@ impl State<'_> {
         // the next link on the other.
         let mut links = 0;
         let mut at = other;
-        while let Some(index) = self.lone_test(at) {
-            let Node::If {
-                then_: t, else_: e, ..
-            } = &at[index]
-            else {
+        while let Some((index, swap)) = self.link(at, label) {
+            let Node::If { then_, else_, .. } = &at[index] else {
                 break;
             };
-            if is_jump_to(t, label) {
-                at = e;
-            } else if is_jump_to(e, label) {
-                at = t;
-            } else {
-                break;
-            }
+            at = if swap { then_ } else { else_ };
             links += 1;
         }
         (links > 0 && self.jumps.get(&label).copied() == Some(links)).then_some((label, links))
@@ -269,7 +281,7 @@ impl State<'_> {
         self.removed += links;
         let mut at: &mut Vec<Node> = else_;
         for _ in 0..links {
-            let Some(index) = self.lone_test(at) else {
+            let Some((index, swap)) = self.link(at, label) else {
                 return;
             };
             let Node::If {
@@ -281,12 +293,9 @@ impl State<'_> {
             else {
                 return;
             };
-            if is_jump_to(e, label) {
+            if swap {
                 std::mem::swap(t, e);
-                *cond = Cond {
-                    value: cond.value,
-                    negate: !cond.negate,
-                };
+                cond.negate = !cond.negate;
             }
             *t = region.clone();
             at = e;
@@ -313,6 +322,7 @@ fn count(nodes: &[Node], limit: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::emit::Cond;
     use super::*;
 
     fn effect(value: u32) -> Node {
@@ -351,7 +361,7 @@ mod tests {
         let mut nodes = chain_tree();
         let mut label_used = vec![false; 10];
         label_used[9] = true;
-        assert_eq!(joined(&mut nodes, &mut label_used, &[]), 2);
+        assert_eq!(joined(&mut nodes, &mut label_used, &[], &|_, _| false), 2);
         assert!(!label_used[9]);
         let arm = vec![effect(20), effect(21)];
         assert_eq!(
@@ -383,7 +393,7 @@ mod tests {
         let mut label_used = vec![false; 10];
         label_used[9] = true;
         let before = nodes.clone();
-        assert_eq!(joined(&mut nodes, &mut label_used, &[]), 0);
+        assert_eq!(joined(&mut nodes, &mut label_used, &[], &|_, _| false), 0);
         assert_eq!(nodes, before);
         assert!(label_used[9]);
     }
@@ -399,7 +409,7 @@ mod tests {
             vec![effect(5), test(2, jump(9), vec![])],
         )];
         let before = nodes.clone();
-        assert_eq!(joined(&mut nodes, &mut label_used, &[]), 0);
+        assert_eq!(joined(&mut nodes, &mut label_used, &[], &|_, _| false), 0);
         assert_eq!(nodes, before);
         let mut nodes = vec![
             test(
@@ -413,7 +423,7 @@ mod tests {
             },
         ];
         let before = nodes.clone();
-        assert_eq!(joined(&mut nodes, &mut label_used, &[]), 0);
+        assert_eq!(joined(&mut nodes, &mut label_used, &[], &|_, _| false), 0);
         assert_eq!(nodes, before);
     }
 
@@ -443,7 +453,7 @@ mod tests {
                 vec![test(5, jump(8), vec![])],
             ),
         ];
-        assert_eq!(joined(&mut nodes, &mut label_used, &[]), 1);
+        assert_eq!(joined(&mut nodes, &mut label_used, &[], &|_, _| false), 1);
         assert!(label_used[8]);
     }
 
@@ -456,7 +466,7 @@ mod tests {
             vec![test(2, jump(9), vec![])],
             vec![Node::Label(9), effect(20)],
         )];
-        assert_eq!(joined(&mut nodes, &mut label_used, &[]), 1);
+        assert_eq!(joined(&mut nodes, &mut label_used, &[], &|_, _| false), 1);
         assert_eq!(
             nodes,
             vec![Node::If {
@@ -477,7 +487,7 @@ mod tests {
             vec![Node::Label(9), effect(20)],
         )];
         let before = nodes.clone();
-        assert_eq!(joined(&mut nodes, &mut label_used, &[]), 0);
+        assert_eq!(joined(&mut nodes, &mut label_used, &[], &|_, _| false), 0);
         assert_eq!(nodes, before);
     }
 
@@ -497,7 +507,7 @@ mod tests {
             default: None,
         });
         let before = nodes.clone();
-        assert_eq!(joined(&mut nodes, &mut label_used, &[]), 0);
+        assert_eq!(joined(&mut nodes, &mut label_used, &[], &|_, _| false), 0);
         assert_eq!(nodes, before);
     }
 
@@ -522,7 +532,7 @@ mod tests {
             vec![do_loop(Some(9)), effect(21)],
             vec![test(2, jump(9), vec![effect(30)])],
         )];
-        assert_eq!(joined(&mut nodes, &mut label_used, &[]), 1);
+        assert_eq!(joined(&mut nodes, &mut label_used, &[], &|_, _| false), 1);
         assert!(!label_used[9]);
         let arm = vec![do_loop(None), effect(21)];
         assert_eq!(
@@ -545,7 +555,7 @@ mod tests {
             vec![test(2, jump(9), vec![effect(30)])],
         )];
         let before = nodes.clone();
-        assert_eq!(joined(&mut nodes, &mut label_used, &[]), 0);
+        assert_eq!(joined(&mut nodes, &mut label_used, &[], &|_, _| false), 0);
         assert_eq!(nodes, before);
     }
 }

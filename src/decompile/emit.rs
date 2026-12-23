@@ -51,6 +51,7 @@ use super::hir::{
 };
 use super::limits::{Budget, LimitHit, Stage};
 use super::liveness::{self, BitMatrix};
+use super::rides::Riders;
 use super::summary::returned_value;
 use super::switch::Switches;
 
@@ -362,9 +363,11 @@ pub struct Tree {
     /// (`structure_merge::Chains`, `tail_inversion`) would change this
     /// tree, made without them.
     would_shorten: bool,
-    /// [`text_cost`] of the tree as it stands, once asked for: whoever
+    /// [`text_costs`] of the tree as it stands, once asked for: whoever
     /// changes the tree after that empties it.
-    lines: std::cell::Cell<Option<u32>>,
+    lines: std::cell::Cell<Option<(u32, u32)>>,
+    /// The assignments the layout may count on in a test.
+    pub(super) riders: std::rc::Rc<Riders>,
     /// Kept for the trees made from this one.
     returned: std::rc::Rc<ReturnedOnce>,
     /// The tree made without those passes, where they changed this one:
@@ -687,6 +690,88 @@ fn statement_reads(function: &Function, calls: &CallTable, id: ValueId, out: &mu
         .op
         .for_each_operand(|operand| out.push(operand));
 }
+
+/// Whether anything the tree prints reads the variable `var`, other than
+/// the selector of the `switch` that ends `but`. Yes where that takes too
+/// long to tell.
+pub(super) fn reads_var(
+    function: &Function,
+    calls: &CallTable,
+    tree: &Tree,
+    var: VarIx,
+    but: BlockId,
+) -> bool {
+    let mut lists = vec![tree.nodes.as_slice()];
+    let mut left: Vec<ValueId> = Vec::new();
+    let mut operands = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(nodes) = lists.pop() {
+        for node in nodes {
+            match node {
+                Node::Stmt(Stmt::Assign { value, .. } | Stmt::Effect { value, .. }) => {
+                    printed_operands(function, calls, *value, &mut operands);
+                    left.append(&mut operands);
+                }
+                Node::Stmt(Stmt::Copy { source, .. }) => left.push(*source),
+                Node::Stmt(Stmt::Move { src, .. }) if *src == var => return true,
+                Node::Stmt(_) | Node::Label(_) | Node::Break { .. } | Node::Continue { .. } => {}
+                Node::Goto { .. } => {}
+                Node::Landing { block, .. } | Node::Exit { block } => {
+                    terminator_operands(function, calls, *block, &mut operands);
+                    left.append(&mut operands);
+                }
+                Node::If {
+                    cond, then_, else_, ..
+                } => {
+                    left.push(cond.value);
+                    lists.extend([then_.as_slice(), else_]);
+                }
+                Node::While {
+                    prelude,
+                    cond,
+                    body,
+                    ..
+                } => {
+                    left.push(cond.value);
+                    lists.extend([prelude.as_slice(), body]);
+                }
+                Node::DoWhile { body, cond, .. } => {
+                    left.push(cond.value);
+                    lists.push(body);
+                }
+                Node::Loop { body, .. } | Node::Once { body } => lists.push(body),
+                Node::Switch {
+                    block,
+                    sel,
+                    cases,
+                    default,
+                } => {
+                    if *block != but {
+                        left.push(*sel);
+                    }
+                    lists.extend(cases.iter().map(|case| case.body.as_slice()));
+                    lists.extend(default.as_deref());
+                }
+            }
+            while let Some(id) = left.pop() {
+                match tree.var(id) {
+                    Some(read) if read == var => return true,
+                    Some(_) => {}
+                    None if !seen.insert(id) => {}
+                    None if seen.len() > MAX_SCANNED_READS => return true,
+                    None => {
+                        printed_operands(function, calls, id, &mut operands);
+                        left.append(&mut operands);
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Values [`reads_var`] looks at.
+const MAX_SCANNED_READS: usize = 1 << 16;
 
 /// Every value the end of a block reads, as [`statement_reads`]: a return
 /// shows the scalar in XMM0, a switch its selector.
@@ -7926,13 +8011,22 @@ pub fn build_structured(
     structured: bool,
 ) -> Result<Tree, EmitError> {
     build_declared(
-        function, calls, convention, switches, budget, readable, structured, false,
+        function,
+        calls,
+        convention,
+        switches,
+        budget,
+        readable,
+        structured,
+        false,
+        Riders::None,
     )
 }
 
 /// As `build_structured`; `declared` is the readable-declarations layer
 /// (`PassSet::READABLE_DECLARATIONS`): a load read again at its readers
 /// (`condense_loads`) may be read past plain stores that provably miss it.
+/// `riders` are the assignments the layout may count on in a test.
 #[allow(clippy::too_many_arguments)]
 pub fn build_declared(
     function: &Function,
@@ -7943,11 +8037,13 @@ pub fn build_declared(
     readable: bool,
     structured: bool,
     declared: bool,
+    riders: Riders,
 ) -> Result<Tree, EmitError> {
     let structured = structured && readable;
+    let riders = std::rc::Rc::new(riders);
     if !readable {
         return build_inner(
-            function, calls, convention, switches, budget, false, false, false, declared,
+            function, calls, convention, switches, budget, false, false, false, declared, &riders,
         );
     }
     if structured {
@@ -7963,6 +8059,7 @@ pub fn build_declared(
             true,
             true,
             declared,
+            &riders,
         ) {
             Err(EmitError::Internal(_)) => {}
             result => return result,
@@ -7982,6 +8079,7 @@ pub fn build_declared(
         true,
         false,
         declared,
+        &riders,
     ) {
         Err(EmitError::Internal(_)) => {}
         result => return result,
@@ -7996,12 +8094,13 @@ pub fn build_declared(
         false,
         false,
         declared,
+        &riders,
     ) {
         Err(EmitError::Internal(_)) => {}
         result => return result,
     }
     build_inner(
-        function, calls, convention, switches, budget, false, false, false, declared,
+        function, calls, convention, switches, budget, false, false, false, declared, &riders,
     )
 }
 
@@ -8010,9 +8109,17 @@ pub fn build_declared(
 const MAX_SHARING_ROUNDS: usize = 3;
 
 /// Whether text shortened by `saved` lines, with `added` more [`jump_cost`]
-/// (less where negative), is kept over the plain text.
-pub(crate) fn shortening_pays(saved: i64, added: i64) -> bool {
-    saved > added
+/// and `gotos` more jumps (less where negative), is kept over the plain
+/// text: by lines and jumps, but no text that is longer and has as many
+/// jumps, and always the shorter one with as few.
+pub(crate) fn shortening_pays(saved: i64, added: i64, gotos: i64) -> bool {
+    !wasteful(-saved, gotos) && (wasteful(saved, -gotos) || saved > added)
+}
+
+/// Whether a layout with `lines` and `gotos` more than another only costs
+/// more to read: it is longer and has as many jumps, wherever they lead.
+fn wasteful(lines: i64, gotos: i64) -> bool {
+    lines > 0 && gotos >= 0
 }
 
 /// The tree with a short tail left where every path from a branch meets
@@ -8033,10 +8140,12 @@ fn build_inner(
     cycles: bool,
     structured: bool,
     declared: bool,
+    riders: &std::rc::Rc<Riders>,
 ) -> Result<Tree, EmitError> {
-    let prepared = prepare_layout(
+    let mut prepared = prepare_layout(
         function, calls, convention, switches, budget, readable, cycles, declared,
     )?;
+    prepared.riders = std::rc::Rc::clone(riders);
     let prepared = &prepared;
     let layout = |shorten: bool| {
         move |extended: bool, unshared: &[bool], fired: &mut bool| {
@@ -8062,8 +8171,11 @@ fn build_inner(
     if shortens.1
         && unshared.contains(&true)
         && let Some(copying) = again(&[])
-        && ranked(function, calls, &copying)
-            < ranked(function, calls, shortened.as_ref().unwrap_or(&plain))
+        && ranked(function, calls, &copying).beats(&ranked(
+            function,
+            calls,
+            shortened.as_ref().unwrap_or(&plain),
+        ))
     {
         shortened = Some(copying);
     }
@@ -8076,10 +8188,11 @@ fn build_inner(
     // jump that the copies let it join or fold.
     let lines = |tree: &Tree| i64::from(text_cost(function, calls, tree));
     let added = i64::from(jump_cost(&tree)) - i64::from(jump_cost(&plain));
+    let gotos = more_gotos(&tree, &plain);
     // The estimate may miss by a few lines in a hundred; the printer then
     // compares the texts themselves.
     let saved = lines(&plain) - lines(&tree) + lines(&plain) / 8;
-    if shortening_pays(saved, added) {
+    if shortening_pays(saved, added, gotos) {
         let mut tree = tree;
         tree.unshortened = Some(Box::new(plain));
         Ok(tree)
@@ -8157,15 +8270,35 @@ fn folds_in_test(function: &Function, tested: &[ValueId], statement: &Stmt) -> b
             if binds.iter().any(|bind| tested.binary_search(bind).is_ok()))
 }
 
+/// Whether the readable-structure layer prints an assignment in the test
+/// behind it (`rides`).
+fn may_ride(
+    function: &Function,
+    var_of: &[u32],
+    riders: &Riders,
+    statement: &Stmt,
+    cond: &Cond,
+) -> bool {
+    riders.allow(statement) && super::rides::rides(function, var_of, statement, cond)
+}
+
 /// About the lines a tree prints, the arms printed once for several tests
 /// (`joined_tests`) counted once.
 fn text_cost(function: &Function, calls: &CallTable, tree: &Tree) -> u32 {
+    text_costs(function, calls, tree).0
+}
+
+/// [`text_cost`], and the lines among them that print a second time.
+fn text_costs(function: &Function, calls: &CallTable, tree: &Tree) -> (u32, u32) {
     if let Some(lines) = tree.lines.get() {
         return lines;
     }
     let silent = |value| left_out_call(function, calls, value);
     let tested = tested_results(function, &tree.var_of);
     let folds = |statement: &Stmt| folds_in_test(function, &tested, statement);
+    let rides = |statement: &Stmt, cond: &Cond| {
+        may_ride(function, &tree.var_of, &tree.riders, statement, cond)
+    };
     let returned = |statement: &Stmt, block| {
         returned_in_place(
             function,
@@ -8178,9 +8311,10 @@ fn text_cost(function: &Function, calls: &CallTable, tree: &Tree) -> u32 {
     let lines = super::structure_merge::Lines {
         silent: &silent,
         folds: &folds,
+        rides: &rides,
         returned: &returned,
     };
-    let cost = super::structure_merge::text_cost(&tree.nodes, &tree.label_used, &lines);
+    let cost = super::structure_merge::text_costs(&tree.nodes, &tree.label_used, &lines);
     tree.lines.set(Some(cost));
     cost
 }
@@ -8277,7 +8411,7 @@ fn choose_layout(
         // with fewer jumps.
         (Ok(joined), Ok(copied)) if structured => {
             let cost = |tree: &Tree| ranked(function, calls, &finished(tree.clone()));
-            if cost(&copied.0) < cost(&joined.0) {
+            if cost(&copied.0).beats(&cost(&joined.0)) {
                 (copied, false)
             } else {
                 (joined, true)
@@ -8343,7 +8477,7 @@ fn finish(function: &Function, calls: &CallTable, mut tree: Tree, structured: bo
     let tree = finish_in_order(function, calls, tree, true);
     let ordered = finish_in_order(function, calls, ordered, true);
     if super::block_order::jumps_hold(&ordered.nodes)
-        && deep_cost(function, calls, &ordered) < deep_cost(function, calls, &tree)
+        && deep_rank(function, calls, &ordered).beats(&deep_rank(function, calls, &tree))
     {
         ordered
     } else {
@@ -8389,19 +8523,60 @@ fn reading_cost(function: &Function, calls: &CallTable, tree: &Tree) -> u32 {
     .saturating_sub(SWITCH_WORTH * tree.stats.chain_switches)
 }
 
-/// [`reading_cost`], then the tests printed the other way round than the
-/// branch stands.
-fn ranked(function: &Function, calls: &CallTable, tree: &Tree) -> (u32, u32) {
-    (
-        reading_cost(function, calls, tree),
-        super::block_order::negations(&tree.nodes),
-    )
+/// How good a layout is among those of its function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Rank {
+    /// [`reading_cost`], then the lines printed a second time, then the
+    /// tests printed the other way round than the branch stands.
+    cost: (u32, u32, u32),
+    lines: u32,
+    gotos: u32,
 }
 
-/// [`reading_cost`] and the lines nested deep, for two texts of one
-/// layout. (Code copied to stand less deep is no easier to read.)
-fn deep_cost(function: &Function, calls: &CallTable, tree: &Tree) -> u32 {
-    reading_cost(function, calls, tree) + super::early_outs::deep(&tree.nodes)
+impl Rank {
+    /// What decides, in this order: of two that cost the same the one with
+    /// fewer jumps, then the one with fewer lines printed again.
+    fn key(&self) -> (u32, u32, u32, u32) {
+        let (cost, again, negations) = self.cost;
+        (cost, self.gotos, again, negations)
+    }
+
+    /// Whether this layout is chosen over `other`: never where it is longer
+    /// and has as many jumps, wherever they lead, and always over such a
+    /// one.
+    fn beats(&self, other: &Self) -> bool {
+        let lines = i64::from(self.lines) - i64::from(other.lines);
+        let gotos = i64::from(self.gotos) - i64::from(other.gotos);
+        !wasteful(lines, gotos) && (wasteful(-lines, -gotos) || self.key() < other.key())
+    }
+}
+
+fn ranked(function: &Function, calls: &CallTable, tree: &Tree) -> Rank {
+    let (lines, again) = text_costs(function, calls, tree);
+    Rank {
+        cost: (
+            reading_cost(function, calls, tree),
+            again,
+            super::block_order::negations(&tree.nodes),
+        ),
+        lines: lines.saturating_sub(SWITCH_WORTH * tree.stats.chain_switches),
+        gotos: super::block_order::gotos(&tree.nodes),
+    }
+}
+
+/// [`ranked`] for two texts of one layout, where the lines nested deep
+/// count too. (Code copied to stand less deep is no easier to read.)
+fn deep_rank(function: &Function, calls: &CallTable, tree: &Tree) -> Rank {
+    let mut rank = ranked(function, calls, tree);
+    rank.cost.0 += super::early_outs::deep(&tree.nodes);
+    rank.cost.2 = 0;
+    rank
+}
+
+/// The jumps `tree` has more than `other`.
+pub(super) fn more_gotos(tree: &Tree, other: &Tree) -> i64 {
+    let gotos = |tree: &Tree| i64::from(super::block_order::gotos(&tree.nodes));
+    gotos(tree) - gotos(other)
 }
 
 /// The jumps of a text, those up the text counted more.
@@ -8431,8 +8606,11 @@ fn finish_in_order(
         // (Where the text cannot join the copies this makes, the jumps stay.)
         let mut chained = tree.clone();
         chained.lines.set(None);
+        let rides = |statement: &Stmt, cond: &Cond| {
+            may_ride(function, &tree.var_of, &tree.riders, statement, cond)
+        };
         let mut joined =
-            super::or_chains::joined(&mut chained.nodes, &mut chained.label_used, &kept);
+            super::or_chains::joined(&mut chained.nodes, &mut chained.label_used, &kept, &rides);
         if joined > 0 {
             if reading_cost(function, calls, &chained) <= reading_cost(function, calls, &tree) {
                 tree = chained;
@@ -8446,6 +8624,9 @@ fn finish_in_order(
         let silent = |value| left_out_call(function, calls, value);
         let tested = tested_results(function, &tree.var_of);
         let folds = |statement: &Stmt| folds_in_test(function, &tested, statement);
+        let rides = |statement: &Stmt, cond: &Cond| {
+            may_ride(function, &tree.var_of, &tree.riders, statement, cond)
+        };
         let returned = |statement: &Stmt, block| {
             returned_in_place(
                 function,
@@ -8458,6 +8639,7 @@ fn finish_in_order(
         let lines = super::structure_merge::Lines {
             silent: &silent,
             folds: &folds,
+            rides: &rides,
             returned: &returned,
         };
         // An arm in its place can take tests out of one `||` that prints
@@ -8477,6 +8659,9 @@ fn finish_in_order(
         let silent = |value| left_out_call(function, calls, value);
         let tested = tested_results(function, &tree.var_of);
         let folds = |statement: &Stmt| folds_in_test(function, &tested, statement);
+        let rides = |statement: &Stmt, cond: &Cond| {
+            may_ride(function, &tree.var_of, &tree.riders, statement, cond)
+        };
         let returned = |statement: &Stmt, block| {
             returned_in_place(
                 function,
@@ -8489,6 +8674,7 @@ fn finish_in_order(
         let lines = super::structure_merge::Lines {
             silent: &silent,
             folds: &folds,
+            rides: &rides,
             returned: &returned,
         };
         tree.stats.chain_switches =
@@ -8505,7 +8691,7 @@ fn finish_in_order(
             loops_as_written(function, &mut flat);
             flat.stats.gotos = super::block_order::gotos(&flat.nodes);
             if super::block_order::jumps_hold(&flat.nodes)
-                && deep_cost(function, calls, &flat) < deep_cost(function, calls, &tree)
+                && deep_rank(function, calls, &flat).beats(&deep_rank(function, calls, &tree))
             {
                 tree = flat;
             }
@@ -8561,7 +8747,7 @@ fn shared_layout(
         }
         let tree = finish(function, calls, tree, true);
         let cost = ranked(function, calls, &tree);
-        if cost < lowest {
+        if cost.beats(&lowest) {
             (best, lowest, made) = (tree, cost, unshared.clone());
         }
         if !jumped.contains(&true) {
@@ -8588,6 +8774,7 @@ struct Prepared {
     joins: Vec<u32>,
     shapes: std::rc::Rc<super::loop_forms::Shapes>,
     budget: Budget,
+    riders: std::rc::Rc<Riders>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8647,6 +8834,7 @@ fn prepare_layout(
         plan,
         joins,
         budget,
+        riders: std::rc::Rc::default(),
     })
 }
 
@@ -8853,14 +9041,17 @@ fn build_layout(
     }
     let silent = |value: ValueId| left_out_call(function, calls, value);
     let folds = |statement: &Stmt| may_fold(function, statement);
-    let mut chains = super::structure_merge::Chains::new(&silent, &folds);
+    let var_of = &builder.plan.var_of;
+    let riders = &prepared.riders;
+    let rides = |statement: &Stmt, cond: &Cond| may_ride(function, var_of, riders, statement, cond);
+    let mut chains = super::structure_merge::Chains::new(&silent, &folds, &rides);
     chains.enabled = shorten;
     // Without the shortening passes, whether they would change anything:
     // run on a copy.
     let would_shorten = !shorten && {
         let mut nodes = nodes.clone();
         let mut label_used = label_used.clone();
-        let mut chains = super::structure_merge::Chains::new(&silent, &folds);
+        let mut chains = super::structure_merge::Chains::new(&silent, &folds, &rides);
         if structured {
             super::structure_merge::merge_tails(
                 &mut nodes,
@@ -8969,6 +9160,7 @@ fn build_layout(
         stats,
         would_shorten,
         lines: std::cell::Cell::new(None),
+        riders: std::rc::Rc::clone(&prepared.riders),
         returned: std::rc::Rc::default(),
         unshortened: None,
     };

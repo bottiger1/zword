@@ -10,3 +10,7 @@ next pass.
 `loops.dll` and `loops.so` are `loops.c` and `calls.c` built the same way: loops
 whose tests compilers move to the end of the body, a `for` with `continue`s, and
 loops that are no `while` in the source either.
+
+`conditions.dll` and `conditions.so` are `conditions.c` and `calls.c`: tests
+with a load, a store or a choice between them, and a `switch` that does not
+start at 0.

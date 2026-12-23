@@ -58,6 +58,7 @@ use super::listing::issue_reason;
 use super::origin::{AssumptionId, Basis, EMPTY_ORIGIN, InsnIx, OriginId};
 use super::private_stores::FrameStore;
 use super::profile::SemanticProfile;
+use super::rides::Riders;
 use super::ssa_build::integer_return_register;
 use super::summary::{FunctionSummary, ParamPlace, Returns};
 use super::switch;
@@ -309,6 +310,8 @@ pub struct EmitStats {
     /// Calls printed as ending their path only because a declared function
     /// starts after them (`Function::assumed_noreturn`).
     pub assumed_noreturn: u32,
+    /// Assignments printed inside a test (`rides`).
+    pub rides: u32,
     /// Registers an exit into other code of the function hands over that
     /// the text has no expression for (`Printer::handed_over`).
     pub unexpressed_handovers: u32,
@@ -920,6 +923,15 @@ struct Printer<'a> {
     assumes_at: usize,
     /// A folded call was not printed by its reader.
     fold_failed: bool,
+    /// Whether tests print the assignment before them (`rides`), those
+    /// waiting to be printed where their variable is read, the variables of
+    /// those printed in the current condition, and those not printed
+    /// exactly once.
+    riding: Vec<(VarIx, Stmt)>,
+    rode: Vec<VarIx>,
+    ride_failed: Vec<VarIx>,
+    /// Variables only a `switch` read, which prints what they hold.
+    unassigned: Vec<VarIx>,
     /// The node list being printed is a `while`'s prelude: a call folded
     /// at its end is read by the loop's test.
     test_follows: bool,
@@ -1079,6 +1091,11 @@ impl Arms for Printer<'_> {
 
     fn folds(&self, statement: &Stmt) -> bool {
         matches!(statement, Stmt::Effect { value, .. } if self.condensed.folds(*value))
+    }
+
+    fn rides(&self, statement: &Stmt, cond: &Cond) -> bool {
+        self.tree.riders.allow(statement)
+            && super::rides::rides(self.function, &self.tree.var_of, statement, cond)
     }
 
     fn same_operand(&self, a: ValueId, b: ValueId) -> bool {
@@ -1263,6 +1280,17 @@ impl Printer<'_> {
             self.effect_expression(line, effect, bind);
             return;
         }
+        if let Some(position) = self.riding.iter().position(|(rider, _)| *rider == var) {
+            // `(v = x)`, the assignment before the test in its place.
+            let (_, statement) = self.riding.remove(position);
+            self.rode.push(var);
+            self.stats.rides += 1;
+            self.ride(line, var, &statement);
+            return;
+        }
+        if self.rode.contains(&var) {
+            self.ride_failed.push(var);
+        }
         if let Some(returned) = self.substitute
             && returned.var() == var
         {
@@ -1320,6 +1348,24 @@ impl Printer<'_> {
             Some(EntityRef::Variable { id: number }),
             None,
         );
+    }
+
+    /// An assignment as an operand. The variable is declared at the top.
+    fn ride(&mut self, line: &mut Line, var: VarIx, statement: &Stmt) {
+        let slot = var as usize;
+        self.declare_at_top(var);
+        if !std::mem::replace(&mut self.declared[slot], true) {
+            self.escaped[slot] = true;
+        }
+        let pointer = self.pointer_ok.take();
+        let wide = std::mem::take(&mut self.integer128);
+        line.text.push('(');
+        self.assignment(line, statement);
+        line.text.push(')');
+        (self.pointer_ok, self.integer128) = (pointer, wide);
+        if self.auto_vars.contains(&var) || self.float_vars.get(slot).copied().flatten().is_some() {
+            self.ride_failed.push(var);
+        }
     }
 
     /// A write of a variable, with its type the first time a variable
@@ -3874,14 +3920,19 @@ impl Printer<'_> {
     fn atom(&mut self, line: &mut Line, cond: Cond, min: u8) {
         let start = line.text.len() as u32;
         // The second printing below substitutes what the first did.
-        let before = self.record.then(|| (self.folded.clone(), self.substitute));
+        let before = self.record.then(|| {
+            let riding = (self.riding.clone(), self.rode.clone());
+            (self.folded.clone(), self.substitute, riding)
+        });
         self.condition_at(line, cond, min);
-        if let Some((folded, substitute)) = before {
+        if let Some((folded, substitute, riding)) = before {
             let stats = self.stats;
             let end = line.text.len() as u32;
             let after = (
                 std::mem::replace(&mut self.folded, folded),
                 std::mem::replace(&mut self.substitute, substitute),
+                std::mem::replace(&mut self.riding, riding.0),
+                std::mem::replace(&mut self.rode, riding.1),
             );
             let plain = cond.negate.then(|| {
                 let mut scratch = Line::new(0);
@@ -3895,7 +3946,7 @@ impl Printer<'_> {
                 );
                 scratch.text
             });
-            (self.folded, self.substitute) = after;
+            (self.folded, self.substitute, self.riding, self.rode) = after;
             self.stats = stats;
             let integer = matches!(self.function.value(cond.value).op, Op::Cmp { .. });
             line.pieces.push(Piece::Atom {
@@ -3961,6 +4012,10 @@ impl Printer<'_> {
                             }
                             None => self.fold_failed = true,
                         }
+                    } else if let Stmt::Assign { var, .. } = statement
+                        && !self.silent(statement)
+                    {
+                        self.riding.push((*var, statement.clone()));
                     }
                     if self.record {
                         line.pieces.push(Piece::Stmt {
@@ -3970,6 +4025,9 @@ impl Printer<'_> {
                     }
                 }
                 self.atom(line, *cond, min);
+                self.rode.clear();
+                let missed = std::mem::take(&mut self.riding);
+                self.ride_failed.extend(missed.iter().map(|&(var, _)| var));
                 // One the condition did not print fails the fold.
                 let before = self.folded.len();
                 self.folded
@@ -3985,7 +4043,25 @@ impl Printer<'_> {
                         self.token(line, joiner, TokenKind::Operator, origin, Basis::Derived);
                         line.text.push(' ');
                     }
-                    let nested = matches!(part, Test::Many { .. });
+                    let nested = !matches!(part, Test::One { .. });
+                    if nested {
+                        line.text.push('(');
+                    }
+                    self.joined_conditions(line, part, LOGICAL);
+                    if nested {
+                        line.text.push(')');
+                    }
+                }
+            }
+            Test::Choice { cond, yes, no } => {
+                for (part, joiner) in [(cond, None), (yes, Some("?")), (no, Some(":"))] {
+                    if let Some(joiner) = joiner {
+                        line.text.push(' ');
+                        let origin = self.end_origin(cond.first_block());
+                        self.token(line, joiner, TokenKind::Operator, origin, Basis::Derived);
+                        line.text.push(' ');
+                    }
+                    let nested = !matches!(**part, Test::One { .. });
                     if nested {
                         line.text.push('(');
                     }
@@ -7206,7 +7282,7 @@ impl Printer<'_> {
             return;
         }
         // An else arm that is exactly one `if` continues the chain.
-        if let Some((before, mut joined, after)) = self.lone_test(else_) {
+        if let Some((before, mut joined, after)) = self.lone_test(else_, false) {
             let origin = self.end_origin(joined.test.first_block());
             let mut line = Line::new(indent);
             joined.test = joined.test.after(before);
@@ -7259,7 +7335,7 @@ impl Printer<'_> {
             self.plain(indent, "}");
             return;
         }
-        if let Some((before, mut joined, after)) = self.lone_test(else_) {
+        if let Some((before, mut joined, after)) = self.lone_test(else_, false) {
             let origin = self.end_origin(joined.test.first_block());
             let mut line = Line::new(indent);
             joined.test = joined.test.after(before);
@@ -7390,6 +7466,27 @@ impl Printer<'_> {
                         self.exit_into(&mut line, *block, &[], Some(source));
                         self.push(line);
                         index = exit + 1;
+                    } else if let Some((sel, end)) = self.selector_copy(nodes, index - 1)
+                        && let Node::Switch {
+                            block,
+                            cases,
+                            default,
+                            ..
+                        } = &nodes[end]
+                    {
+                        // `v = x - 1; switch (v)` is `switch (x)`. The
+                        // assignment is not recorded: the text names `v`
+                        // nowhere, so a check that reads it must fail.
+                        if let Stmt::Assign { var, .. } = statement {
+                            self.unassigned.push(*var);
+                        }
+                        for skipped in &nodes[index..end] {
+                            if let Node::Stmt(statement) = skipped {
+                                self.statement(indent, statement);
+                            }
+                        }
+                        self.switch(indent, *block, sel, cases, default.as_deref());
+                        index = end + 1;
                     } else {
                         self.statement(indent, statement);
                     }
@@ -7504,7 +7601,10 @@ impl Printer<'_> {
                     sel,
                     cases,
                     default,
-                } => self.switch(indent, *block, *sel, cases, default.as_deref()),
+                } => {
+                    let sel = self.moved_selector(*sel, None, cases).unwrap_or((*sel, 0));
+                    self.switch(indent, *block, sel, cases, default.as_deref());
+                }
                 Node::Break { block } => self.keyword_line(indent, "break", *block, ";"),
                 Node::Continue { block } => {
                     if let Some(Some(step)) = self.steps.last().cloned() {
@@ -7763,7 +7863,9 @@ impl Printer<'_> {
         &mut self,
         indent: usize,
         block: BlockId,
-        sel: ValueId,
+        // `switch (x - 1)`, of a compiler that counts its cases from zero,
+        // has the numbers of the source with `x`.
+        (sel, offset): (ValueId, u64),
         cases: &[SwitchCase],
         default: Option<&[Node]>,
     ) {
@@ -7773,6 +7875,7 @@ impl Printer<'_> {
             Terminator::IndirectJump { target, .. } => function.value(*target).origin,
             _ => origin,
         };
+        let width = function.value(sel).bits;
         let mut line = Line::new(indent);
         self.token(
             &mut line,
@@ -7796,7 +7899,8 @@ impl Printer<'_> {
         self.push(line);
         for case in cases {
             let mut line = Line::new(indent);
-            line.text.push_str(&case_labels(&case.values));
+            line.text
+                .push_str(&case_labels(&moved_labels(&case.values, offset, width)));
             self.push(line);
             self.block(&case.body, indent + 1);
         }
@@ -7807,12 +7911,91 @@ impl Printer<'_> {
         self.plain(indent, "}");
     }
 
+    /// The selector of the `switch` behind the assignment at `index`, and
+    /// where that stands, when the variable holds `x + c` for the `switch`
+    /// and nothing else reads it.
+    fn selector_copy(&self, nodes: &[Node], index: usize) -> Option<((ValueId, u64), usize)> {
+        let Node::Stmt(statement @ Stmt::Assign { var, value }) = nodes.get(index)? else {
+            return None;
+        };
+        if !self.tree.riders.allow(statement) {
+            return None;
+        }
+        let after = nodes[index + 1..].iter().position(|node| match node {
+            Node::Stmt(statement) => !self.silent(statement),
+            Node::Label(label) => self.tree.label_used[*label as usize],
+            _ => true,
+        })?;
+        let end = index + 1 + after;
+        let Node::Switch {
+            block, sel, cases, ..
+        } = &nodes[end]
+        else {
+            return None;
+        };
+        let tree = self.tree;
+        if tree.vars[*var as usize].web || tree.var(*value) != Some(*var) {
+            return None;
+        }
+        let moved = self.moved_selector(*sel, Some(*value), cases)?;
+        (!emit::reads_var(self.function, self.calls, tree, *var, *block)).then_some((moved, end))
+    }
+
+    /// The `x` of a selector `x + c`, and what added to a label makes it
+    /// one of `x`. The arithmetic wraps at the width of `x`, and so do the
+    /// labels: one width of at least an `int`, which C does not promote.
+    /// `held` is the value of a variable whose assignment then goes.
+    fn moved_selector(
+        &self,
+        sel: ValueId,
+        held: Option<ValueId>,
+        cases: &[SwitchCase],
+    ) -> Option<(ValueId, u64)> {
+        let function = self.function;
+        let here = |value: ValueId| Some(value) == held || held.is_none() && self.is_inline(value);
+        if !self.readable_structure || !self.is_inline(sel) && held != Some(sel) {
+            return None;
+        }
+        let mut sum = sel;
+        if let Op::Ext {
+            signed: false,
+            v: value,
+        } = function.value(sel).op
+            && held != Some(sel)
+            && here(value)
+        {
+            sum = value;
+        }
+        if !here(sum) {
+            return None;
+        }
+        let Op::Bin(operator, x, constant) = function.value(sum).op else {
+            return None;
+        };
+        let constant = super::address_constants::number(function, constant)? as u64;
+        let offset = match operator {
+            BinaryOp::Add => constant.wrapping_neg(),
+            BinaryOp::Subtract => constant,
+            _ => return None,
+        };
+        let bits = function.value(x).bits;
+        let fits = |label: &u64| bits == 64 || label >> 32 == 0;
+        (function.value(x).class == Class::Int
+            && (bits == 32 || bits == 64)
+            && bits == function.value(sum).bits
+            && !matches!(function.value(x).op, Op::Const(_))
+            && !self.prints_pointer(x)
+            && cases.iter().all(|case| case.values.iter().all(fits)))
+        .then_some((x, offset))
+    }
+
     /// Number variables in the order the text first assigns them.
     fn number_all(&mut self, nodes: &[Node]) {
         for (index, node) in nodes.iter().enumerate() {
             match node {
                 Node::Stmt(Stmt::Copy { .. } | Stmt::Assign { .. })
-                    if self.returned_copy(nodes, index).is_some() => {}
+                    if self.returned_copy(nodes, index).is_some()
+                        || self.selector_copy(nodes, index).is_some() => {}
                 Node::Stmt(Stmt::Assign { var, .. } | Stmt::Copy { var, .. }) => {
                     self.number(*var);
                 }
@@ -9403,6 +9586,16 @@ pub(crate) fn landing_name(function: &Function, block: BlockId, target: BlockId)
     format!("{}_from_{from:x}", label_name(function, target))
 }
 
+/// Labels with `offset` added, as numbers of `bits` bits.
+fn moved_labels(values: &[u64], offset: u64, bits: u16) -> Vec<u64> {
+    let mask = if bits < 64 { (1 << bits) - 1 } else { u64::MAX };
+    let moved = |value: &u64| match offset {
+        0 => *value,
+        _ => value.wrapping_add(offset) & mask,
+    };
+    values.iter().map(moved).collect()
+}
+
 /// The labels of one case: runs of three or more consecutive values as a
 /// GNU C range `case a ... b:`, the others one by one.
 pub(crate) fn case_labels(values: &[u64]) -> String {
@@ -9549,41 +9742,95 @@ fn emit_with(
         profile.has_reloaded_selector(),
         summary.convention,
     );
-    let mut tree = emit::build_declared(
-        function,
-        calls,
-        summary.convention,
-        &switches,
-        budget,
-        profile.is_readable(),
-        profile.has_readable_structure(),
-        profile.has_readable_declarations(),
-    )?;
-    let unshortened = tree.unshortened.take();
+    let build = |riders: Riders| {
+        emit::build_declared(
+            function,
+            calls,
+            summary.convention,
+            &switches,
+            budget.clone(),
+            profile.is_readable(),
+            profile.has_readable_structure(),
+            profile.has_readable_declarations(),
+            riders,
+        )
+    };
     let render = |tree: Tree| {
         emit_tree(
             ir, function, calls, summary, profile, record, types, &switches, &refusals, tree,
         )
     };
-    let shortened = render(tree)?;
+    let mut failed = Vec::new();
+    for round in 0..=MAX_RIDE_ROUNDS {
+        let riders = if profile.has_readable_structure() && round < MAX_RIDE_ROUNDS {
+            Riders::Except(failed.clone())
+        } else {
+            Riders::None
+        };
+        match emit_laid_out(build(riders)?, &render)? {
+            // The layout that counts on rides is another one, and may copy
+            // more for them than they save.
+            Printed::Text(text) if text.0.stats.rides != 0 => {
+                return Ok(match emit_laid_out(build(Riders::None)?, &render) {
+                    Ok(Printed::Text(plain)) if !pays(&text.0, &plain.0) => *plain,
+                    _ => *text,
+                });
+            }
+            Printed::Text(text) => return Ok(*text),
+            Printed::Unridden(vars) => failed.extend(vars),
+        }
+    }
+    Err(EmitError::Internal("an assignment rides that none may"))
+}
+
+/// Whether a text is kept over the plain one ([`emit::shortening_pays`]).
+fn pays(text: &Emitted, plain: &Emitted) -> bool {
+    let lines = |emitted: &Emitted| emitted.decompilation.lines.len() as i64;
+    let added = i64::from(emit::jump_cost(&text.tree)) - i64::from(emit::jump_cost(&plain.tree));
+    let gotos = emit::more_gotos(&text.tree, &plain.tree);
+    emit::shortening_pays(lines(plain) - lines(text), added, gotos)
+}
+
+/// The text of a tree, or of the one made without the shortening passes
+/// (`Tree::unshortened`).
+fn emit_laid_out(
+    mut tree: Tree,
+    render: &dyn Fn(Tree) -> Result<Printed, EmitError>,
+) -> Result<Printed, EmitError> {
+    let unshortened = tree.unshortened.take();
+    let shortened = match (render(tree)?, &unshortened) {
+        (Printed::Text(text), Some(_)) => text,
+        (printed, _) => return Ok(printed),
+    };
     let Some(plain) = unshortened else {
-        return Ok(shortened);
+        return Ok(Printed::Text(shortened));
     };
     // A tail printed once, or a cleanup chain behind one label, stays only
     // where the finished text is shorter by more lines than its jumps and
     // depth cost (`emit::shortening_pays`): tests the printer joins (`a || b`, `a && b`) can
     // make the copies print shorter than the tree suggests.
-    let Ok(plain) = render(*plain) else {
-        return Ok(shortened);
+    let plain = match render(*plain) {
+        Ok(Printed::Text(text)) => text,
+        Ok(unridden) => return Ok(unridden),
+        Err(_) => return Ok(Printed::Text(shortened)),
     };
-    let lines = |emitted: &Emitted| emitted.decompilation.lines.len() as i64;
-    let added =
-        i64::from(emit::jump_cost(&shortened.0.tree)) - i64::from(emit::jump_cost(&plain.0.tree));
-    if super::emit::shortening_pays(lines(&plain.0) - lines(&shortened.0), added) {
-        Ok(shortened)
+    if pays(&shortened.0, &plain.0) {
+        Ok(Printed::Text(shortened))
     } else {
-        Ok(plain)
+        Ok(Printed::Text(plain))
     }
+}
+
+/// Layouts tried without the assignments the one before could not print in
+/// a test; then none prints there.
+const MAX_RIDE_ROUNDS: usize = 3;
+
+/// What printing one tree came to.
+enum Printed {
+    Text(Box<(Emitted, Option<Recorded>)>),
+    /// Assignments the layout counted on in a test (`rides`) that did not
+    /// print there exactly once.
+    Unridden(Vec<VarIx>),
 }
 
 /// [`emit_with`] for one tree of the function.
@@ -9599,7 +9846,7 @@ fn emit_tree(
     switches: &switch::Switches,
     refusals: &std::collections::HashMap<BlockId, switch::Refusal>,
     mut tree: Tree,
-) -> Result<(Emitted, Option<Recorded>), EmitError> {
+) -> Result<Printed, EmitError> {
     let return_slot_stores = tree.return_slot_stores;
     let void_return = types
         .filter(|_| profile.has_readable_declarations())
@@ -9839,6 +10086,10 @@ fn emit_tree(
             condensed,
             folded: Vec::new(),
             fold_failed: false,
+            riding: Vec::new(),
+            rode: Vec::new(),
+            ride_failed: Vec::new(),
+            unassigned: Vec::new(),
             test_follows: false,
             top_declared: vec![false; tree.vars.len()],
             header_end: 0,
@@ -9922,6 +10173,11 @@ fn emit_tree(
                 printer.plain(0, "}");
             }
         }
+        // (A variable has no number until the text names it.)
+        let named = (printer.unassigned.iter()).filter(|&&var| printer.names[var as usize] != 0);
+        printer
+            .ride_failed
+            .extend(named.copied().collect::<Vec<_>>());
         printer.settle_assumptions();
         printer.declarations();
         printer
@@ -9956,6 +10212,9 @@ fn emit_tree(
             printed,
         );
     }
+    if !printer.ride_failed.is_empty() {
+        return Ok(Printed::Unridden(printer.ride_failed));
+    }
     if printer.escaped.contains(&true) {
         // The rest of the first printing ends with this block.
         let (hoisted, plan) = {
@@ -9982,7 +10241,7 @@ fn emit_tree(
         let mut kept = std::mem::replace(&mut printer.vectors, retyped.clone());
         drop(printer);
         let next = print(hoisted.clone(), condensed.clone(), retyped, printed);
-        if next.fold_failed || next.escaped != escaped {
+        if next.fold_failed || !next.ride_failed.is_empty() || next.escaped != escaped {
             drop(next);
             if !holds {
                 kept.lanes = None;
@@ -10001,6 +10260,9 @@ fn emit_tree(
         drop(printer);
         vectors.lanes = None;
         printer = print(hoisted, condensed, vectors, printed);
+    }
+    if !printer.ride_failed.is_empty() {
+        return Ok(Printed::Unridden(printer.ride_failed));
     }
     let Printer {
         mut lines,
@@ -10428,7 +10690,7 @@ fn emit_tree(
     if let Some(nodes) = tested.filter(|_| printed_tested) {
         tree.nodes = nodes;
     }
-    Ok((
+    Ok(Printed::Text(Box::new((
         Emitted {
             decompilation: result,
             tree,
@@ -10439,7 +10701,7 @@ fn emit_tree(
             stats,
         },
         recorded,
-    ))
+    ))))
 }
 
 /// The return-type line above an `auto` header. Callers that read no
@@ -10469,15 +10731,21 @@ mod tests {
     #[test]
     fn a_shortened_text_stays_only_where_it_pays_for_its_gotos() {
         use crate::decompile::emit::shortening_pays;
-        // (lines saved, gotos added)
-        assert!(shortening_pays(1, 0));
-        assert!(shortening_pays(3, 2));
-        assert!(!shortening_pays(2, 2));
-        assert!(!shortening_pays(1, 2));
-        assert!(!shortening_pays(0, 0));
+        // (lines saved, cost of the jumps added, jumps added)
+        assert!(shortening_pays(1, 0, 0));
+        assert!(shortening_pays(3, 2, 2));
+        assert!(!shortening_pays(2, 2, 2));
+        assert!(!shortening_pays(1, 2, 2));
+        assert!(!shortening_pays(0, 0, 0));
         // Cheaper jumps for as many lines: kept.
-        assert!(shortening_pays(0, -1));
-        assert!(!shortening_pays(-1, -1));
+        assert!(shortening_pays(0, -1, 0));
+        assert!(!shortening_pays(-1, -1, -1));
+        // Longer with as many jumps, whichever way they lead: never kept,
+        // and never kept over the shorter text.
+        assert!(!shortening_pays(-1, -4, 0));
+        assert!(shortening_pays(1, 4, 0));
+        // Longer for fewer jumps still weighs the two.
+        assert!(shortening_pays(-1, -4, -1));
     }
 
     #[test]

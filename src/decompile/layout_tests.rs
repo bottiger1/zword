@@ -46,6 +46,7 @@ fn loop_(header: BlockId, body: Vec<Node>) -> Node {
 const LINES: Lines<'static> = Lines {
     silent: &|_| false,
     folds: &|_| false,
+    rides: &|_, _| false,
     returned: &|_, _| true,
 };
 
