@@ -854,14 +854,10 @@ fn is_one_function(names: &[&str]) -> bool {
         .is_some_and(|(first, others)| others.iter().all(|name| of(name) == of(first)))
 }
 
-/// The names of the runtime's functions and type information that the image
-/// itself defines, with their addresses, where that is proven. `bodies` are
-/// its [`known_bodies`].
-pub(crate) fn definitions<'a>(index: &'a FunctionIndex, bodies: &[u64]) -> HashMap<&'a str, u64> {
-    if index.header.format != "elf" {
-        return HashMap::new();
-    }
-    let observed = observed(index);
+/// The addresses of the functions of an ELF image that are proven to be the
+/// runtime's by where they lie (see the head of this file). `bodies` are its
+/// [`known_bodies`].
+fn placed(index: &FunctionIndex, bodies: &[u64]) -> HashSet<u64> {
     let mut sorts: BTreeMap<u64, Sort> = (0..index.len())
         .map(|ordinal| (index.function(ordinal).address, Sort::Program))
         .collect();
@@ -898,7 +894,7 @@ pub(crate) fn definitions<'a>(index: &'a FunctionIndex, bodies: &[u64]) -> HashM
     }
     let sorts: Vec<(u64, Sort)> = sorts.into_iter().collect();
     let proven = runtime_run(&sorts.iter().map(|row| row.1).collect::<Vec<_>>());
-    let functions: HashSet<u64> = sorts
+    sorts
         .iter()
         .zip(proven)
         .filter(|(_, proven)| *proven)
@@ -909,7 +905,18 @@ pub(crate) fn definitions<'a>(index: &'a FunctionIndex, bodies: &[u64]) -> HashM
                     && (has_body(address) || !names.iter().any(|name| is_end(name)))
             })
         })
-        .collect();
+        .collect()
+}
+
+/// The names of the runtime's functions and type information that the image
+/// itself defines, with their addresses, where that is proven. `bodies` are
+/// its [`known_bodies`].
+pub(crate) fn definitions<'a>(index: &'a FunctionIndex, bodies: &[u64]) -> HashMap<&'a str, u64> {
+    if index.header.format != "elf" {
+        return HashMap::new();
+    }
+    let observed = observed(index);
+    let functions = placed(index, bodies);
     let function = |name: &str| match observed.get(name) {
         Some(Some((address, true))) => functions.contains(address),
         _ => false,
@@ -927,6 +934,39 @@ pub(crate) fn definitions<'a>(index: &'a FunctionIndex, bodies: &[u64]) -> HashM
             proven.then_some((*name, address))
         })
         .collect()
+}
+
+/// Which functions of an image are the C++ runtime's or the standard
+/// library's, for a list that counts them instead of naming each: those whose
+/// name says nothing of a program's (see [`names`]) or is reserved to the
+/// runtime, and those proven to be the runtime's by where they lie. An
+/// instance of the library's template over built-in types is the library's
+/// code too, whichever unit has it. What a program may replace or define
+/// itself (`operator new`, `__cxa_pure_virtual`) is the runtime's only by that
+/// proof. Itanium names alone are read.
+pub(crate) struct Own {
+    placed: HashSet<u64>,
+}
+
+impl Own {
+    pub fn new(index: &FunctionIndex, bodies: &[u64]) -> Self {
+        Self {
+            placed: if index.header.format == "elf" {
+                placed(index, bodies)
+            } else {
+                HashSet::new()
+            },
+        }
+    }
+
+    pub fn has(&self, name: &str, address: u64) -> bool {
+        const RESERVED: &[&str] = &["__cxa_", "__gxx_", "_Unwind_"];
+        let whole = whole_name(name);
+        self.placed.contains(&address)
+            || names::is_the_librarys(whole) && !needs_body(whole)
+            || RESERVED.iter().any(|space| whole.starts_with(space))
+                && whole != "__cxa_pure_virtual"
+    }
 }
 
 /// Which functions, in the order of their addresses, have on either side a
