@@ -2979,6 +2979,10 @@ fn hide_saves(
             let Op::Store { addr, v, .. } = function.value(id).op else {
                 continue;
             };
+            // An exchange with a slot is no save, whatever it stores.
+            if super::x86_atomic::made(function, id) {
+                continue;
+            }
             // A big-endian store writes the swapped register value; the
             // swap is then part of the save.
             let stored = v;

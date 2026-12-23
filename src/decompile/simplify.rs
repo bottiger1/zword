@@ -23,7 +23,7 @@
 //! changing the operand; if nothing else cites its instruction, the
 //! instruction is recorded as eliminated with the reason.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 
 use crate::ir::{BinaryOp, FlagRule};
@@ -238,6 +238,9 @@ pub struct Cx<'a> {
     /// addresses (`Value::address`).
     folds_address: u8,
     created: Vec<ValueId>,
+    /// What atomic instructions compute from memory and store there
+    /// (`x86_atomic::updates`): no rule takes the operation apart.
+    updates: HashSet<ValueId>,
     records: &'a mut Records,
     stats: &'a mut Stats,
 }
@@ -354,9 +357,11 @@ impl<'a> Cx<'a> {
                 cursor[operand as usize] += 1;
             });
         }
+        let updates = super::x86_atomic::updates(function);
         Ok(Self {
             function,
             budget,
+            updates,
             limit: None,
             forward: (0..count as ValueId).collect(),
             ring: (0..count as ValueId).collect(),
@@ -1183,7 +1188,11 @@ impl<'a> Cx<'a> {
             let Some(kind) = rules::kind_of(op) else {
                 break;
             };
-            if self.rewrites[v as usize] >= MAX_REWRITES_PER_VALUE {
+            if self.rewrites[v as usize] >= MAX_REWRITES_PER_VALUE
+                || !self.updates.is_empty()
+                    && self.updates.contains(&v)
+                    && !super::x86_atomic::writes_back(self.function, v)
+            {
                 break;
             }
             let mut fired = false;

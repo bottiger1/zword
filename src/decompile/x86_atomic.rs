@@ -26,15 +26,21 @@
 //! as `__atomic_thread_fence(__ATOMIC_SEQ_CST)` or `__faststorefence()`.
 //! Every x86 locked operation is sequentially consistent.
 //!
+//! An operation that writes back what it read (OR of zero) or whose operand
+//! is the instruction's own (NOT) prints with that constant. Nothing leaves
+//! an operation out: not a later store of the same bytes, not the frame it
+//! may lie in. One this pass has no form for is still in the text as its
+//! load and store, and the function is partial (`unshown`).
+//!
 //! Plain loads and stores stay plain: an aligned x86 load or store is
 //! atomic whatever the source said, so nothing in a MOV tells.
 
 use serde::{Deserialize, Serialize};
 
-use crate::ir::{BinaryOp, Effect, InstructionIr, Location, Value as IrValue};
+use crate::ir::{BinaryOp, Effect, FunctionIr, InstructionIr, Location, Value as IrValue};
 use crate::ssa::Variable;
 
-use super::hir::{Class, Function, Op, Pred, ValueId};
+use super::hir::{Class, Fate, Function, Op, Pred, ValueId};
 
 /// The operation an atomic store prints as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +119,10 @@ pub struct Form {
     pub old: Option<ValueId>,
     /// The second operand: the addend, mask, new value or replacement.
     pub operand: Option<ValueId>,
+    /// The second operand where no value holds it: zero for an operation
+    /// that writes back what it read, all ones for NOT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub literal: Option<i8>,
     /// The value CMPXCHG compares the old value with.
     pub expected: Option<ValueId>,
     /// The values between the old value and the stored one, in the order
@@ -128,6 +138,15 @@ pub fn read_modify_write(instruction: &InstructionIr) -> bool {
     if instruction.effects.contains(&Effect::X86Lock) {
         return true;
     }
+    exchanges(&instruction.effects)
+}
+
+/// Whether the effects are those of an exchange of a register with memory.
+fn exchanges(effects: &[Effect]) -> bool {
+    let effects = match effects {
+        [Effect::X86Lock, rest @ ..] => rest,
+        effects => effects,
+    };
     let [
         Effect::Write {
             destination: first,
@@ -143,7 +162,7 @@ pub fn read_modify_write(instruction: &InstructionIr) -> bool {
             },
             ..
         },
-    ] = instruction.effects.as_slice()
+    ] = effects
     else {
         return false;
     };
@@ -158,18 +177,18 @@ pub fn read_modify_write(instruction: &InstructionIr) -> bool {
 /// load and the store are ordered so that the operation is one statement:
 /// what does not read the old value before the load, what the store
 /// computes from it between, and its other readers after the store.
-pub fn mark(function: &mut Function) {
+pub fn mark(function: &mut Function, ir: &FunctionIr) {
     function.atomics.clear();
     if !function.insns.iter().any(|insn| insn.atomic) {
         return;
     }
+    let mut copies = std::collections::HashMap::new();
     for block in 0..function.blocks.len() {
         let body = function.blocks[block].body.clone();
         for &store in &body {
-            let Some(form) = form(function, store) else {
+            let Some(mut form) = form(function, ir, store) else {
                 continue;
             };
-            let mut form = form;
             if let Some(old) = form.old {
                 let Some((order, chain)) =
                     one_statement(function, &function.blocks[block].body, &form, old)
@@ -178,10 +197,33 @@ pub fn mark(function: &mut Function) {
                 };
                 function.blocks[block].body = order;
                 form.chain = chain;
+                let bits = function.value(old).bits;
+                copies.extend(
+                    (form.chain.iter())
+                        .filter(|&&id| function.value(id).bits == bits)
+                        .filter(|&&id| copied(function, id, bits) == old)
+                        .map(|&id| (id, old)),
+                );
             }
             function.atomics.push(form);
         }
     }
+    if copies.is_empty() {
+        return;
+    }
+    // The old value taken back out of the register it went to is the old
+    // value.
+    let target = |id: ValueId| copies.get(&id).copied().unwrap_or(id);
+    for value in &mut function.values {
+        value.op.map_operands(target);
+    }
+    for block in &mut function.blocks {
+        block.term.map_operands(target);
+    }
+    for form in &mut function.atomics {
+        form.chain.retain(|id| !copies.contains_key(id));
+    }
+    function.recount();
 }
 
 /// Whether an instruction that updates memory as one step made `id`.
@@ -191,6 +233,84 @@ pub(super) fn made(function: &Function, id: ValueId) -> bool {
         let insn = function.insns.get(insn as usize);
         insn.is_some_and(|insn| insn.atomic)
     })
+}
+
+/// The atomic instructions the text prints no operation for: neither quiet
+/// nor hidden nor shown as a plain load and store may one pass as shown.
+/// `printed` holds the stores whose operation the text has.
+pub(super) fn unshown(function: &Function, printed: &[ValueId]) -> Vec<u32> {
+    let mut left: Vec<u32> = (0_u32..)
+        .zip(&function.insns)
+        .filter(|(_, insn)| {
+            insn.atomic
+                && !matches!(
+                    insn.fate,
+                    Fate::Unreachable
+                        | Fate::Eliminated {
+                            reason: super::hir::Elimination::NeverExecuted
+                        }
+                )
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if !left.is_empty() {
+        for &store in printed {
+            let members = function.origins.members(function.value(store).origin);
+            left.retain(|index| !members.contains(index));
+        }
+    }
+    left
+}
+
+/// The values the atomic instructions of a function compute from what they
+/// read and store there, and the comparison that decides a CMPXCHG. The
+/// simplifier leaves them as the instruction states them: `(old + n) + 5`
+/// for an addend `n + 5` no longer shows what the operation adds.
+pub(super) fn updates(function: &Function) -> std::collections::HashSet<ValueId> {
+    let mut found = std::collections::HashSet::new();
+    if !function.insns.iter().any(|insn| insn.atomic) {
+        return found;
+    }
+    for &store in function.blocks.iter().flat_map(|block| &block.body) {
+        let Op::Store { v, .. } = function.value(store).op else {
+            continue;
+        };
+        if !made(function, store) || !made(function, v) {
+            continue;
+        }
+        match function.value(v).op {
+            Op::Bin(..) => {
+                found.insert(v);
+            }
+            Op::Select { c, .. } => found.extend([v, c]),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Whether `v` is its first or second operand for the other being zero.
+pub(super) fn writes_back(function: &Function, v: ValueId) -> bool {
+    let zero =
+        |id: ValueId| matches!(function.value(id).op, Op::Const(constant) if constant.get() == 0);
+    match function.value(v).op {
+        Op::Bin(BinaryOp::Add | BinaryOp::Or | BinaryOp::Xor, a, b) => zero(a) || zero(b),
+        Op::Bin(BinaryOp::Subtract, _, b) => zero(b),
+        _ => false,
+    }
+}
+
+/// The value `id` is a copy of, through widenings and back: the low bits
+/// alone count, and at least `bits` of them are kept on the way.
+fn copied(function: &Function, id: ValueId, bits: u16) -> ValueId {
+    let mut at = id;
+    while let Op::Extract { lo: 0, v } | Op::Ext { v, .. } = function.value(at).op
+        && function.value(v).bits >= bits
+        && function.value(v).class == Class::Int
+    {
+        at = v;
+    }
+    at
 }
 
 /// The block's body with the load of `old`, the values the store computes
@@ -261,7 +381,7 @@ fn one_statement(
     Some((order, chain))
 }
 
-fn form(function: &Function, store: ValueId) -> Option<Form> {
+fn form(function: &Function, ir: &FunctionIr, store: ValueId) -> Option<Form> {
     let value = function.value(store);
     let Op::Store { mem_in, addr, v } = value.op else {
         return None;
@@ -279,35 +399,50 @@ fn form(function: &Function, store: ValueId) -> Option<Form> {
     let bits = function.value(v).bits;
     // The load of the destination in the same memory state; its value is
     // the old value where the instruction itself read it.
-    let loaded = |id: ValueId| {
+    let load_of = |id: ValueId| {
+        let id = copied(function, id, bits);
         let load = function.value(id);
-        matches!(load.op, Op::Load { mem, addr: from } if mem == mem_in && from == addr)
-            && load.bits == bits
+        (matches!(load.op, Op::Load { mem, addr: from } if mem == mem_in && from == addr)
+            && load.bits == bits)
+            .then_some(id)
     };
+    let loaded = |id: ValueId| function.value(id).bits == bits && load_of(id).is_some();
     let own = |id: ValueId| {
         function
             .origins
             .members(function.value(id).origin)
             .contains(&insn)
     };
-    let old = |id: ValueId| (loaded(id) && own(id)).then_some(id);
+    let old = |id: ValueId| load_of(id).filter(|&id| own(id));
     let mut found = Form {
         store,
         rmw: Rmw::Add,
         old: None,
         operand: None,
+        literal: None,
         expected: None,
         chain: Vec::new(),
     };
+    // An exchange stores its register, whatever that was computed from: a
+    // load of the same place before it is another read.
+    let insn = &function.insns[insn as usize];
+    let exchanged = (ir.blocks.get(insn.ir_block as usize))
+        .and_then(|block| block.instructions.get(insn.ir_index as usize))
+        .is_some_and(|lifted| lifted.address == insn.address && exchanges(&lifted.effects));
+    if exchanged {
+        return Some(exchange(function, found, v, &old));
+    }
     if loaded(v) {
         // The old value stored back: an addition or OR of zero, a barrier
         // where it is the stack pointer's.
-        if !stack_top(function, addr) {
-            return None;
-        }
-        found.rmw = Rmw::Fence;
-        found.old = None;
         found.chain = vec![v];
+        if stack_top(function, addr) {
+            found.rmw = Rmw::Fence;
+        } else {
+            found.rmw = Rmw::Or;
+            found.literal = Some(0);
+            found.old = old(v);
+        }
         return Some(found);
     }
     match function.value(v).op {
@@ -321,7 +456,7 @@ fn form(function: &Function, store: ValueId) -> Option<Form> {
             } else if commutes && loaded(b) {
                 (b, a)
             } else {
-                return exchange(function, found, v, addr, mem_in, &old);
+                return replaced(function, found, v, addr, mem_in, &old);
             };
             found.rmw = match op {
                 BinaryOp::Add => Rmw::Add,
@@ -336,6 +471,13 @@ fn form(function: &Function, store: ValueId) -> Option<Form> {
             found.chain = vec![load, v];
             Some(found)
         }
+        Op::Not(load) if loaded(load) => {
+            found.rmw = Rmw::Xor;
+            found.literal = Some(-1);
+            found.old = old(load);
+            found.chain = vec![load, v];
+            Some(found)
+        }
         Op::Select { c, t, f } if loaded(f) => {
             let Op::Cmp {
                 pred: Pred::Eq,
@@ -343,11 +485,11 @@ fn form(function: &Function, store: ValueId) -> Option<Form> {
                 b,
             } = function.value(c).op
             else {
-                return exchange(function, found, v, addr, mem_in, &old);
+                return replaced(function, found, v, addr, mem_in, &old);
             };
-            let expected = if a == f {
+            let expected = if loaded(a) {
                 b
-            } else if b == f {
+            } else if loaded(b) {
                 a
             } else {
                 return None;
@@ -359,23 +501,31 @@ fn form(function: &Function, store: ValueId) -> Option<Form> {
             found.chain = vec![f, c, v];
             Some(found)
         }
-        _ => exchange(function, found, v, addr, mem_in, &old),
+        _ => replaced(function, found, v, addr, mem_in, &old),
     }
 }
 
-/// A store of a value computed without the old one: an exchange, whose
-/// old value is the instruction's load of the destination if it kept one.
-fn exchange(
+/// A store of a value computed without the old one is an exchange (`lock
+/// and [p], 0`).
+fn replaced(
     function: &Function,
-    mut found: Form,
+    found: Form,
     v: ValueId,
     addr: ValueId,
     mem_in: ValueId,
     old: &dyn Fn(ValueId) -> Option<ValueId>,
 ) -> Option<Form> {
-    if reads_load(function, v, addr, mem_in) {
-        return None;
-    }
+    (!reads_load(function, v, addr, mem_in)).then(|| exchange(function, found, v, old))
+}
+
+/// The exchange of the value at the destination for `v`; the old value is
+/// the instruction's load of the destination if it kept one.
+fn exchange(
+    function: &Function,
+    mut found: Form,
+    v: ValueId,
+    old: &dyn Fn(ValueId) -> Option<ValueId>,
+) -> Form {
     found.rmw = Rmw::Exchange;
     found.operand = Some(v);
     found.old = function
@@ -384,11 +534,11 @@ fn exchange(
         .enumerate()
         .find_map(|(id, _)| old(id as ValueId));
     found.chain = found.old.into_iter().collect();
-    Some(found)
+    found
 }
 
-/// Whether `v` reads a load of `addr` in `mem` within a few operations: an
-/// update of the old value this pass does not name.
+/// Whether `v` reads a load of `addr` in `mem`, or may: an update of the
+/// old value this pass does not name.
 fn reads_load(function: &Function, v: ValueId, addr: ValueId, mem: ValueId) -> bool {
     let mut pending = vec![(v, 0)];
     let mut operands = Vec::new();
@@ -398,8 +548,11 @@ fn reads_load(function: &Function, v: ValueId, addr: ValueId, mem: ValueId) -> b
         {
             return true;
         }
-        if depth == 8 || matches!(value.op, Op::Load { .. } | Op::Phi { .. }) {
+        if matches!(value.op, Op::Load { .. } | Op::Phi { .. }) {
             continue;
+        }
+        if depth == 8 && !value.op.is_leaf() {
+            return true;
         }
         operands.clear();
         value.op.for_each_operand(|operand| operands.push(operand));

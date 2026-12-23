@@ -333,6 +333,9 @@ pub struct Emitted {
     pub var_types: Vec<Option<String>>,
     /// Instructions no token cites, with what became of each.
     pub elided: Vec<(InsnIx, Elimination)>,
+    /// Atomic instructions the text prints no operation for
+    /// (`x86_atomic::unshown`).
+    pub unshown_atomics: Vec<InsnIx>,
     pub stats: EmitStats,
 }
 
@@ -898,6 +901,8 @@ struct Printer<'a> {
     /// assignments held back for it print. (Not all that printed so far: a
     /// copied tail prints the operation, and what waits for it, again.)
     atomic_done: Option<ValueId>,
+    /// The stores of the atomic operations printed.
+    printed_atomics: Vec<ValueId>,
     /// What each pushed line runs, when recording.
     runs: Vec<Vec<Piece>>,
     /// Hidden stores and memory joins attached to no line.
@@ -5788,6 +5793,9 @@ impl Printer<'_> {
         } else {
             [form.expected, form.operand]
         };
+        if let Some(literal) = form.literal {
+            let _ = write!(line.text, ", {literal}");
+        }
         for operand in operands.into_iter().flatten() {
             line.text.push_str(", ");
             if msvc && form.rmw == Rmw::Sub {
@@ -6179,6 +6187,7 @@ impl Printer<'_> {
         self.push(line);
         if function.atomic(id).is_some() {
             self.atomic_done = Some(id);
+            self.printed_atomics.push(id);
             for (indent, statement) in std::mem::take(&mut self.after_atomic) {
                 self.statement(indent, &statement);
             }
@@ -7687,10 +7696,14 @@ impl Printer<'_> {
     /// width to bytes that do not overlap, at constant offsets from one
     /// base that cannot change in between: printed as one chained
     /// assignment. C does not order the stores of `a = b = v`; with
-    /// disjoint bytes the order does not matter. Returns the end of the run.
+    /// disjoint bytes the order does not matter. An atomic operation is a
+    /// line of its own. Returns the end of the run.
     fn store_chain(&self, nodes: &[Node], start: usize) -> Option<usize> {
         let store = |node: &Node| match node {
-            Node::Stmt(Stmt::Effect { value, .. }) if !self.condensed.is_quiet(*value) => {
+            Node::Stmt(Stmt::Effect { value, .. })
+                if !self.condensed.is_quiet(*value)
+                    && !super::x86_atomic::made(self.function, *value) =>
+            {
                 match self.function.value(*value).op {
                     Op::Store { addr, v, .. } => {
                         let bits = self.bits(v);
@@ -10107,6 +10120,7 @@ fn emit_tree(
             hidden: Vec::new(),
             after_atomic: Vec::new(),
             atomic_done: None,
+            printed_atomics: Vec::new(),
             runs: Vec::new(),
             orphans: 0,
             orphan_joins: 0,
@@ -10295,6 +10309,7 @@ fn emit_tree(
         mut lines,
         limited,
         cited,
+        printed_atomics,
         stats,
         runs,
         hidden,
@@ -10725,6 +10740,7 @@ fn emit_tree(
             params_shown,
             var_types,
             elided,
+            unshown_atomics: super::x86_atomic::unshown(function, &printed_atomics),
             stats,
         },
         recorded,
@@ -10790,6 +10806,7 @@ mod tests {
             params_shown: emitted.params_shown,
             var_types: emitted.var_types,
             elided: Vec::new(),
+            unshown_atomics: Vec::new(),
             stats: emitted.stats,
         };
         let mut short = long.clone();

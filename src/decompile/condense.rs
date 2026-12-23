@@ -941,7 +941,7 @@ impl Planner<'_> {
     /// Mark the stores that a later store of the same block overwrites
     /// whole before anything can read them: between the two there is no
     /// load at all, no call and no other effect that reads or writes
-    /// memory, and the later store writes at least the same bytes, at the
+    /// memory (an atomic operation is one), and the later store writes at least the same bytes, at the
     /// same frame offset or through the same address value.
     fn quiet_overwritten_stores(&mut self, convention: Option<CallConvention>) {
         let function = self.function;
@@ -965,6 +965,11 @@ impl Planner<'_> {
                 {
                     continue;
                 }
+                // An atomic operation is seen by other threads, and what
+                // stands before one is seen before it.
+                if super::x86_atomic::made(function, id) {
+                    continue;
+                }
                 let bytes = i64::from(function.value(v).bits.div_ceil(8));
                 let (frame, _) = place(addr);
                 // A MIPS executable can perform device I/O through an
@@ -976,6 +981,7 @@ impl Planner<'_> {
                 for &later in block.body[position + 1..].iter().take(MAX_OVERWRITE_SCAN) {
                     let value = function.value(later);
                     match value.op {
+                        Op::Store { .. } if super::x86_atomic::made(function, later) => break,
                         Op::Store {
                             addr: other,
                             v: stored,
@@ -1088,6 +1094,9 @@ impl Planner<'_> {
                 {
                     continue;
                 }
+                if super::x86_atomic::made(function, id) {
+                    continue;
+                }
                 let Some(offset) = entry_stack_offset(function, addr, sp) else {
                     continue;
                 };
@@ -1155,7 +1164,9 @@ impl Planner<'_> {
             return;
         };
         for (store, offset) in slots {
-            if self.tree.kind.get(store as usize) != Some(&Kind::Effect) {
+            if self.tree.kind.get(store as usize) != Some(&Kind::Effect)
+                || super::x86_atomic::made(function, store)
+            {
                 continue;
             }
             let read = function.values.iter().enumerate().any(|(id, load)| {
@@ -1295,7 +1306,10 @@ impl Planner<'_> {
                                 .is_none_or(|kind| *kind == Kind::Skip)
                     })
                 });
-                if only_checks && value.class == Class::Mem {
+                if only_checks
+                    && value.class == Class::Mem
+                    && !super::x86_atomic::made(function, id)
+                {
                     self.plan.quiet[id as usize] = true;
                     self.plan.quiet_cookie_stores += 1;
                 }

@@ -5057,7 +5057,7 @@ pub(crate) fn native(
                     && !callees.clears_call_used()
                     && super::return_uses::hardening_zeroes(&ir).is_empty()
                     && !super::return_uses::lone_rax_zeroes(&ir).is_empty();
-                super::x86_atomic::mark(&mut function);
+                super::x86_atomic::mark(&mut function, &ir);
                 match emit_text::emit_typed(
                     &ir,
                     &function,
@@ -5086,6 +5086,16 @@ pub(crate) fn native(
                         // its evidence fixes (`calls::i386`).
                         for (address, reason) in calls::i386::unlocated(&function, &table) {
                             decompilation.unknown(Some(address), reason);
+                        }
+                        // An atomic operation the text does not print as one.
+                        if !decompilation.coverage.output_limited {
+                            for index in &result.unshown_atomics {
+                                let insn = function.insns.get(*index as usize);
+                                decompilation.unknown(
+                                    insn.map(|insn| insn.address),
+                                    "an atomic operation is not shown as one".to_owned(),
+                                );
+                            }
                         }
                         for &(instruction, reason) in &result.elided {
                             if let Some(insn) = function.insns.get_mut(instruction as usize) {
