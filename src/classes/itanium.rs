@@ -25,8 +25,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{
-    Abi, Base, Class, ClassModel, Data, MAX_BASES, MAX_CLASSES, MAX_SLOTS, MAX_VTABLES, SlotTarget,
-    Source, Symbols, Vtable, demangle,
+    Abi, Base, Class, ClassModel, Data, LONG_NAME, MAX_BASES, MAX_CLASSES, MAX_SLOTS, MAX_VTABLES,
+    SlotTarget, Source, Symbols, Vtable, demangle,
 };
 use crate::image::Image;
 
@@ -246,6 +246,9 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
             name_at &= !(1 << 63);
         }
         let Some(raw) = data.c_string(image, name_at) else {
+            if data.name_too_long(image, name_at) {
+                model.reason(LONG_NAME);
+            }
             continue;
         };
         if raw.is_empty() {
@@ -377,9 +380,12 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
         if let Some(name) = data.bound(at) {
             let bare = name.split('@').next().unwrap_or(name);
             // A bound slot is a function of another module only when its
-            // name says so: a pure-virtual routine or a mangled function
-            // (static data members are bound the same way).
+            // name says so: a pure-virtual routine, a thunk or a mangled
+            // function (static data members are bound the same way).
             let function = pure_routine(bare)
+                || ["_ZTh", "_ZTv", "_ZTc"]
+                    .iter()
+                    .any(|thunk| bare.starts_with(thunk))
                 || (bare.starts_with("_Z")
                     && !bare.starts_with("_ZT")
                     && demangle::itanium_symbol(bare).is_some_and(|symbol| {
@@ -576,7 +582,7 @@ mod fuzz_regressions {
     fn a_type_info_at_the_top_of_the_address_space_is_skipped() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/classes/hier-gcc-O2");
         let image = Image::open(&path).unwrap();
-        let mut data = Data::read(&image);
+        let mut data = Data::read(&image, None);
         data.bound.clear();
         data.bound.insert(u64::MAX - 7, super::CLASS.to_owned());
         let symbols = Symbols {

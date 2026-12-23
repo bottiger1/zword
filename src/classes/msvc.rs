@@ -24,8 +24,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::{
-    Base, Class, ClassModel, Data, MAX_BASES, MAX_CLASSES, MAX_SLOTS, MAX_VTABLES, SlotTarget,
-    Source, Vtable, demangle,
+    Base, Class, ClassModel, Data, LONG_NAME, MAX_BASES, MAX_CLASSES, MAX_SLOTS, MAX_VTABLES,
+    SlotTarget, Source, Vtable, demangle,
 };
 use crate::image::Image;
 
@@ -48,6 +48,21 @@ fn descriptor_name(image: &Image, data: &Data, address: u64) -> Option<(String, 
     })
 }
 
+/// Whether `address` holds a type descriptor. The model says so when one is
+/// left out for its name's length.
+fn is_descriptor(image: &Image, data: &Data, address: u64, model: &mut ClassModel) -> bool {
+    if descriptor_name(image, data, address).is_some() {
+        return true;
+    }
+    if let Some(name) = address.checked_add(16)
+        && data.bytes(name, 3) == Some(b".?A")
+        && data.name_too_long(image, name)
+    {
+        model.reason(LONG_NAME);
+    }
+    false
+}
+
 pub(super) fn read(image: &Image, data: &Data, base: u64, model: &mut ClassModel) {
     let rva = |address: u64| {
         address
@@ -68,7 +83,7 @@ pub(super) fn read(image: &Image, data: &Data, base: u64, model: &mut ClassModel
                 && let (Some(descriptor), Some(hierarchy)) = (data.u32(at + 12), data.u32(at + 16))
                 && let (Some(descriptor), Some(hierarchy)) = (va(descriptor), va(hierarchy))
                 && data.u32(hierarchy) == Some(0)
-                && descriptor_name(image, data, descriptor).is_some()
+                && is_descriptor(image, data, descriptor, model)
             {
                 locators.insert(
                     at,
@@ -206,7 +221,7 @@ pub(super) fn read(image: &Image, data: &Data, base: u64, model: &mut ClassModel
     let locator_at: HashMap<u64, u64> = locators.keys().map(|&at| (at, at)).collect();
     let mut tables = Vec::new();
     for word in data.words() {
-        let Some(value) = data.raw64(word) else {
+        let Some(value) = data.pointer(word) else {
             continue;
         };
         if locator_at.contains_key(&value) {
@@ -233,11 +248,12 @@ pub(super) fn read(image: &Image, data: &Data, base: u64, model: &mut ClassModel
                 end = "next_table";
                 break;
             }
-            match data.raw64(at) {
+            match data.pointer(at) {
                 Some(value) if data.is_code(value) => slots.push(SlotTarget::Code(value)),
-                Some(_) => break,
-                None => {
-                    end = "unreadable";
+                _ => {
+                    if data.raw64(at).is_none() {
+                        end = "unreadable";
+                    }
                     break;
                 }
             }
