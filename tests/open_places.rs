@@ -126,6 +126,19 @@ fn an_inheriting_constructor_of_a_virtual_base_takes_no_parameters() {
     );
 }
 
+/// Overloads print alike: `alike(long)` gets one argument, `alike(long,
+/// long)` ignores the second it has. The clause tells by the address (from
+/// `nm`) which of them it means.
+#[test]
+fn a_callee_is_named_by_its_address_where_another_has_its_name() {
+    let text = Fixture::of("places_gcc.so").text("asks_alike");
+    assert!(text.contains("alike(rdi->field_18)"), "{text}");
+    assert!(text.contains("alike(rdi->field_8, v1)"), "{text}");
+    let after = text.split_once("ignored by the callee): alike@0x");
+    let after = after.unwrap_or_else(|| panic!("{text}")).1;
+    assert!(after.starts_with("1200 rsi\n"), "{text}");
+}
+
 /// `ignores(short, double, u64, short, double)` does not read its `double`
 /// in XMM1, and passes a `float` in XMM1 itself: RDX is a parameter of
 /// neither function, and no call of `ignores` has it.

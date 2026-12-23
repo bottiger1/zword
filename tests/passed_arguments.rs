@@ -72,7 +72,8 @@ impl Drop for Fixture {
 #[test]
 fn a_number_a_callee_hands_on_is_an_argument() {
     for (file, argument) in [
-        ("passed_gcc.so", "/*xmm0*/ xmm0 /* rsi? */)"),
+        // RSI holds what the caller left; the callee does not read it.
+        ("passed_gcc.so", "hands_on(rdi, /*xmm0*/ xmm0)"),
         ("passed.dll", "/*xmm1*/ xmm1, "),
         ("passed_o1.dll", "/*xmm1*/ xmm1, "),
     ] {

@@ -64,6 +64,16 @@ EX int asks_open(int a) {
 }
 EX int asks_member(S *s, int a) { return s->member(a + 1) + 1; }
 
+// Overloads print alike; the second ignores a parameter it has.
+NI long alike(long a) { return st[a]; }
+NI long alike(long a, long b) { return st[a + 1]; }
+EX long asks_alike(const long *p) {
+    long q = p[2];
+    st[9] = (int)q;
+    if (q > 100) return alike(p[1], q) + 1;
+    return alike(p[3]) + 2;
+}
+
 struct Base {
     int q;
     Base(int a, int b, int c, int d);
