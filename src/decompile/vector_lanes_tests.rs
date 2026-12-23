@@ -8,6 +8,7 @@ use crate::decompile::dom::tests::Rng;
 use crate::decompile::eval::{Event, V, run_hir_from};
 use crate::decompile::hir::{Arg, ArgLoc, CallSite, MemId, RetLoc, Target, Terminator};
 use crate::decompile::rules::tests::Sketch;
+use crate::ir::PackedBinaryOp;
 use crate::ssa::Variable;
 
 const ONES: u128 = 0x3f800000_3f800000_3f800000_3f800000;
@@ -144,7 +145,7 @@ fn random_step(s: &mut Sketch, rng: &mut Rng, pool: &[ValueId]) -> ValueId {
     let mut any = || pool[rng.below(pool.len() as u64) as usize];
     let (a, b) = (any(), any());
     let bits = if rng.below(4) == 0 { 64 } else { 32 };
-    match rng.below(16) {
+    match rng.below(18) {
         n @ 0..=6 => {
             let op = [
                 PackedAdd,
@@ -215,6 +216,33 @@ fn random_step(s: &mut Sketch, rng: &mut Rng, pool: &[ValueId]) -> ValueId {
             let other = s.bin(BinaryOp::And, not, f, 128);
             s.bin(BinaryOp::Or, taken, other, 128)
         }
+        15 => {
+            let op = [
+                PackedBinaryOp::ShiftLeftByCount,
+                PackedBinaryOp::ShiftRightByCount,
+                PackedBinaryOp::ShiftRightArithmeticByCount,
+            ][rng.below(3) as usize];
+            // PSRAD is the widest arithmetic shift SSE2 has.
+            let widths = if op == PackedBinaryOp::ShiftRightArithmeticByCount {
+                [16, 32, 32, 32]
+            } else {
+                [16, 32, 32, 64]
+            };
+            let lane_bits = widths[rng.below(4) as usize];
+            let count = s.k(u128::from(rng.below(u64::from(lane_bits))), 128);
+            let name = s.function.intrinsics.len() as u32;
+            s.function.intrinsics.push(IntrinsicDef::Value {
+                op: ValueOp::PackedBinary { op, lane_bits },
+            });
+            s.op(
+                Op::Intrinsic {
+                    name,
+                    args: [a, count].into(),
+                },
+                128,
+            )
+        }
+        16 => s.k(0x3f800000_00000000_80000000_00000000, 128),
         _ => {
             let op = [BinaryOp::Xor, BinaryOp::And, BinaryOp::Or][rng.below(3) as usize];
             s.bin(op, a, b, 128)
@@ -363,6 +391,39 @@ fn a_dot_product_is_scalar_products() {
     assert_eq!(packed_left(&function), 2);
     assert!(run(&mut function));
     assert_eq!(packed_left(&function), 0);
+}
+
+/// A lane of +0.0 + +0.0 is +0.0 and one of -0.0 * 2.0 is -0.0; one of
+/// -0.0 + -0.0 is not +0.0, and a zero times infinity is no zero.
+#[test]
+fn a_lane_of_zeros_alone_is_a_constant() {
+    let (zero, minus) = (0, 0x8000_0000);
+    for (op, a, b, known) in [
+        (X86FloatOp::PackedAdd, zero, zero, Some(zero)),
+        (X86FloatOp::PackedMultiply, minus, 0x4000_0000, Some(minus)),
+        (X86FloatOp::PackedAdd, minus, minus, None),
+        (X86FloatOp::PackedMultiply, zero, 0x7f80_0000, None),
+    ] {
+        let mut s = Sketch::new();
+        let mem = s.memory();
+        let p = s.int(64);
+        let loaded = s.op(Op::Load { mem, addr: p }, 128);
+        let (a, b) = (s.k(a, 128), s.k(b, 128));
+        let part = packed(&mut s, op, 32, &[a, b]);
+        let sum = packed(&mut s, X86FloatOp::PackedAdd, 32, &[loaded, part]);
+        let low = extract(&mut s, sum, 0, 32);
+        let mut function = s.returning(low);
+        assert!(run(&mut function));
+        let root = crate::decompile::rules::tests::returned(&function, 0);
+        let Op::Intrinsic { args, .. } = &function.value(root).op else {
+            panic!("{op:?}");
+        };
+        let found = match function.value(args[1]).op {
+            Op::Const(constant) => Some(constant.get()),
+            _ => None,
+        };
+        assert_eq!(found, known, "{op:?}");
+    }
 }
 
 /// Every lane goes from one array to another: vector code, as is.

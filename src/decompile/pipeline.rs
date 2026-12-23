@@ -4683,6 +4683,12 @@ pub(crate) fn native(
                 if simplify.is_some() && profile.has_readable_declarations() {
                     super::loop_steps::join_loads(&mut function);
                 }
+                // The joins of the shifted lanes of a register, before their
+                // lanes are looked for.
+                if simplify.is_some() && super::packed_shifts::run(&mut function) {
+                    let records = simplify::records_of(&function);
+                    super::dce::run(&mut function, &records);
+                }
                 // What loads of read-only constants read (floating-point
                 // literals and sign masks).
                 super::literals::read_only_loads(&mut function, callees);
