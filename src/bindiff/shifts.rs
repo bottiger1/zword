@@ -54,7 +54,7 @@ struct Moved {
     high: Option<i64>,
 }
 
-fn instructions(
+pub(super) fn instructions(
     image: &Image,
     features: &Features,
     ordinal: u32,
@@ -80,7 +80,7 @@ fn instructions(
     Some(out)
 }
 
-fn is_stack(register: Register) -> bool {
+pub(super) fn is_stack(register: Register) -> bool {
     matches!(
         register.full_register(),
         Register::RSP | Register::RBP | Register::ESP | Register::EBP
@@ -89,7 +89,7 @@ fn is_stack(register: Register) -> bool {
 
 /// The bits of the operand an immediate is used at, `None` for an
 /// operand that is not an immediate.
-fn immediate_bits(kind: OpKind) -> Option<u32> {
+pub(super) fn immediate_bits(kind: OpKind) -> Option<u32> {
     match kind {
         OpKind::Immediate8 | OpKind::Immediate8_2nd => Some(8),
         OpKind::Immediate16 | OpKind::Immediate8to16 => Some(16),
@@ -102,7 +102,7 @@ fn immediate_bits(kind: OpKind) -> Option<u32> {
 /// An immediate as a signed value of its operand's width, so one change
 /// reads the same whichever encoding gives it (`mov eax, -8` and
 /// `add eax, -8` both read -8).
-fn signed_immediate(instruction: &Instruction, operand: u32, bits: u32) -> i64 {
+pub(super) fn signed_immediate(instruction: &Instruction, operand: u32, bits: u32) -> i64 {
     at_width(instruction.immediate(operand) as i64, bits)
 }
 

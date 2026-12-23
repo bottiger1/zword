@@ -15,12 +15,14 @@
 mod align;
 pub(crate) mod detail;
 mod exceptions;
+mod facts;
 mod features;
 mod index_bounds;
 mod matcher;
 mod result;
 mod runtime;
 mod shifts;
+mod weak;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -159,9 +161,15 @@ pub struct Request {
     /// [`matcher::CodeKeys::key`]). A change shown different, or not shown the
     /// same, stays.
     pub except_same_change: bool,
+    /// With `except_same_change`: leave out the changed pairs whose change
+    /// that diff's other build has already (see [`facts`]).
+    pub except_already_there: bool,
     /// Leave out the changed pairs of which nothing differs but how names of
     /// the C++ runtime are bound (`runtime_binding`).
     pub except_runtime_binding: bool,
+    /// List the functions of the C++ runtime and the import thunks of the
+    /// added and removed views, which are only counted otherwise.
+    pub show_runtime: bool,
     /// Leave out rows whose name on either side is one of these, for
     /// example names recorded from an earlier diff with `names`. `None`
     /// is no name filter; a list, even an empty one, is a filter the
@@ -194,7 +202,9 @@ impl Default for Request {
             also_changed_in: None,
             except_changed_in: None,
             except_same_change: false,
+            except_already_there: false,
             except_runtime_binding: false,
+            show_runtime: false,
             except_names: None,
             except_names_notes: 0,
             names: false,
@@ -308,6 +318,126 @@ impl Differs {
     /// Whether the function at `ordinal` of this diff's `side` differs.
     fn contains(&self, side: Which, ordinal: u32) -> Option<bool> {
         (side == self.side).then(|| self.ordinals.contains(&ordinal))
+    }
+}
+
+/// The third build of a request with `except_same_change`: the one that
+/// other diff compares the shared build with.
+struct Third {
+    binary_id: String,
+    /// The side of this diff the two share.
+    shared: Which,
+    /// The third build's function by the shared build's.
+    counterpart: HashMap<u32, u32>,
+    index: Arc<FunctionIndex>,
+    features: Features,
+}
+
+/// The function of `other`'s other build that each of its `side` is paired
+/// with, parts aside.
+fn counterparts(other: &Diff, side: Which) -> HashMap<u32, u32> {
+    other
+        .pairs
+        .iter()
+        .filter(|pair| !pair.part)
+        .map(|pair| match side {
+            Which::Old => (pair.old, pair.new),
+            Which::New => (pair.new, pair.old),
+        })
+        .collect()
+}
+
+/// One build of this diff: its session, index and features.
+type Here<'a, 's> = (&'a Session<'s>, &'a Arc<FunctionIndex>, &'a Features);
+
+impl Third {
+    /// The three builds as [`facts`] reads them; `None` where one of the
+    /// images cannot be read for it.
+    fn there<'a>(&'a self, old: Here<'a, '_>, new: Here<'a, '_>) -> Result<Option<There<'a>>> {
+        let (shared, changed) = match self.shared {
+            Which::Old => (old, new),
+            Which::New => (new, old),
+        };
+        let own = |side: Here<'a, '_>| -> Result<Option<facts::Build<'a>>> {
+            let Ok((snapshot, image)) = side.0.image()? else {
+                return Ok(None);
+            };
+            let data = crate::tables::Data::new(side.0.root, snapshot, image, side.1);
+            let other = (&self.features, &*self.index);
+            Ok(data.map(|data| facts::Build::new(side.1, side.2, image.clone(), data, other)))
+        };
+        let Ok(snapshot) = crate::store::open_snapshot(old.0.root, &self.binary_id) else {
+            return Ok(None);
+        };
+        let Ok(crate::lookup::OpenedImage::Image(image)) =
+            crate::lookup::open_image_in_store(old.0.root, &self.binary_id)
+        else {
+            return Ok(None);
+        };
+        let image: Arc<Image> = Arc::from(image);
+        let Some(data) = crate::tables::Data::new(old.0.root, &snapshot, &image, &self.index)
+        else {
+            return Ok(None);
+        };
+        let other = (changed.2, &**changed.1);
+        let third = facts::Build::new(&self.index, &self.features, image, data, other);
+        let (Some(base), Some(changed)) = (own(shared)?, own(changed)?) else {
+            return Ok(None);
+        };
+        Ok(Some(There {
+            shared: self.shared,
+            counterpart: &self.counterpart,
+            base,
+            changed,
+            third,
+            told: Default::default(),
+        }))
+    }
+}
+
+/// Tells of a changed pair whether the third build has the change.
+struct There<'a> {
+    shared: Which,
+    counterpart: &'a HashMap<u32, u32>,
+    base: facts::Build<'a>,
+    changed: facts::Build<'a>,
+    third: facts::Build<'a>,
+    /// What was told, by the shared build's function.
+    told: std::cell::RefCell<HashMap<u32, (facts::Status, Value)>>,
+}
+
+impl There<'_> {
+    fn tell(&self, pair: &Pair, weak: bool) -> (facts::Status, Value) {
+        let (shared, changed) = match self.shared {
+            Which::Old => (pair.old, pair.new),
+            Which::New => (pair.new, pair.old),
+        };
+        if let Some(known) = self.told.borrow().get(&shared) {
+            return known.clone();
+        }
+        let not_known = |why: &str| {
+            let status = facts::Status::NotKnown;
+            (status, json!({ "status": status.name(), "why": why }))
+        };
+        let told = match self.counterpart.get(&shared) {
+            None => not_known("the function has no counterpart in the third build"),
+            Some(_) if weak => not_known("the two builds' functions have other names"),
+            Some(third) => {
+                if self.base.name(shared) != self.third.name(*third) {
+                    not_known("its counterpart in the third build has another name")
+                } else {
+                    let (status, mut told) = facts::compare(
+                        &self.base.facts(shared),
+                        &self.changed.facts(changed),
+                        &self.third.facts(*third),
+                    );
+                    told["function"] = function_ref(self.third.index, *third, false);
+                    (status, told)
+                }
+            }
+        };
+        self.told.borrow_mut().insert(shared, told.clone());
+        told
     }
 }
 
@@ -571,6 +701,10 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
         "except_same_change refines except_changed_in, which it needs"
     );
     ensure!(
+        !request.except_already_there || request.except_same_change,
+        "except_already_there compares with the other build of except_changed_in, under except_same_change, which it needs"
+    );
+    ensure!(
         request.view == View::Pair || request.function.is_none(),
         "function is only used by the pair view"
     );
@@ -651,6 +785,9 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
         names: request.except_names.iter().flatten().cloned().collect(),
         ..Against::default()
     };
+    // The build `except_changed_in` compares with, and which of its functions
+    // stands for each of the shared build's.
+    let mut third = None;
     for (id, slot, label) in [
         (
             &request.also_changed_in,
@@ -718,13 +855,32 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
             };
             let there = matcher::Resolver::new(&features, &index, here_features, here_index);
             let here = matcher::Resolver::new(here_features, here_index, &features, &index);
-            differs.same_change(&diff, &other, &here, &there)
+            let (shared, other_side) = (differs.side, differs.other_side);
+            let differs = differs.same_change(&diff, &other, &here, &there);
+            if matches!(request.view, View::Changed | View::Pair) || request.except_already_there {
+                third = Some(Third {
+                    binary_id: theirs.binary_id.clone(),
+                    shared,
+                    counterpart: counterparts(&other, other_side),
+                    index: Arc::new(index),
+                    features: *features,
+                });
+            }
+            differs
         } else {
             differs
         };
         *slot = Some(differs);
     }
+    let there = match &third {
+        Some(third) => third.there(
+            (old, &old_index, &old_features),
+            (new, &new_index, &new_features),
+        )?,
+        None => None,
+    };
     let context = Context {
+        there,
         diff: &diff,
         old_index: &old_index,
         new_index: &new_index,
@@ -734,6 +890,11 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
         shared: Default::default(),
         names_left_out: Default::default(),
         names_kept: Default::default(),
+        weak: Default::default(),
+        bodies: [
+            &old_features.header.runtime_bodies,
+            &new_features.header.runtime_bodies,
+        ],
     };
     let mut reply = match request.view {
         View::Pair => {
@@ -934,6 +1095,7 @@ enum Located {
 const MAX_LOCATE_CANDIDATES: usize = 32;
 
 struct Context<'a> {
+    there: Option<There<'a>>,
     diff: &'a Diff,
     old_index: &'a FunctionIndex,
     new_index: &'a FunctionIndex,
@@ -947,6 +1109,10 @@ struct Context<'a> {
     /// not leave out because several functions of their build carry it.
     names_left_out: std::cell::RefCell<std::collections::BTreeSet<(Which, u32)>>,
     names_kept: std::cell::RefCell<std::collections::BTreeSet<(Which, u32)>>,
+    /// The pairs that no name supports (see [`weak`]), by index.
+    weak: std::cell::OnceCell<HashSet<u32>>,
+    /// Of the old, then the new build (see [`runtime::known_bodies`]).
+    bodies: [&'a [u64]; 2],
 }
 
 fn clip(text: &str) -> String {
@@ -1274,7 +1440,7 @@ impl Context<'_> {
                 row
             })
             .collect();
-        let mut reply = self.page(rows);
+        let mut reply = self.page(rows, &[]);
         reply["status"] = json!("complete");
         reply["changed_pairs"] = json!(changed);
         reply["changed_part_pairs"] = json!(pairs.len() - changed);
@@ -1297,6 +1463,13 @@ impl Context<'_> {
             "Each row is one change of an operand among changed pairs whose instructions are the same in kind and order (changes operands): a displacement from a register (member_offset, which includes an addend lea computes), the slot of a call or jump through memory (call_slot), a stack displacement (stack_offset) or an immediate (read as a signed value of its operand's width, whichever encoding gives it), moved by delta (an immediate's at that width). Every row is listed, most pairs first, paged by offset and limit. pairs counts the pairs with at least one such change; a pair can be in several rows. A member_offset or call_slot row with many pairs is usually one change to a structure or class; old_from and old_to bound the old values that moved. Pairs whose instruction counts differ are not read. The parts of a function's own code (a .cold or .part. piece, a chained unwind fragment), which the changed list shows in their owner's row, are read as their own pairs (changed_part_pairs counts them); a function whose own code is the same is not read. operand_pairs_unexplained counts the pairs read that are in no row (unexplained_examples names some): what differs in them is a register, an operand's kind or width, a memory operand's base, index, scale, size or segment, or a branch distance, which no row describes. operand_pairs_partly_explained counts the pairs in a row that also differ in a register, an operand's kind or width or a memory operand's base, index, scale, size or segment, RIP-relative and absolute ones included (the displacement of those is a data address, not compared) (partly_explained_examples names some). A pair whose only change is a call target or the data an address reaches is classed call_targets or data, not operands, and this view does not read it."
         );
         Ok(reply)
+    }
+
+    /// Add to the row of a changed pair what is read for the rows shown alone.
+    fn explain(&self, pair: &Pair, row: &mut Value) {
+        if let Some((_, told)) = self.told(pair) {
+            row["in_third_build"] = told;
+        }
     }
 
     fn pair_json(&self, pair: &Pair) -> Value {
@@ -1331,10 +1504,133 @@ impl Context<'_> {
         if pair.assumes != 0 && (pair.identical || pair.same_code || binding) {
             row["assumes"] = json!(matcher::assumptions(pair.assumes));
         }
+        if self.is_weak(pair) {
+            row["weak_match"] = json!(true);
+        }
+
         if pair.basis == basis::STRUCTURE {
             row["evidence"] = json!(source::names(pair.sources));
         }
         row
+    }
+
+    /// The pairs that no name supports; none when names are not used.
+    fn weak(&self) -> &HashSet<u32> {
+        self.weak.get_or_init(|| {
+            if !self.request.use_names {
+                return HashSet::new();
+            }
+            (0..self.diff.pairs.len() as u32)
+                .filter(|at| {
+                    let pair = &self.diff.pairs[*at as usize];
+                    !pair.part
+                        && pair.basis != basis::NAME
+                        && weak::is_weak(pair, self.old_index, self.new_index)
+                })
+                .collect()
+        })
+    }
+
+    fn is_weak(&self, pair: &Pair) -> bool {
+        let at = self.diff.pairs.binary_search_by_key(&pair.old, |p| p.old);
+        at.is_ok_and(|at| self.weak().contains(&(at as u32)))
+    }
+
+    /// The rows of the added or removed view: the functions with no
+    /// counterpart and, marked, those whose counterpart has the name of
+    /// another function, by address. The import thunks and the functions of
+    /// the C++ runtime among them are counted beside the rows, unless the
+    /// request asks for them.
+    fn unpaired(&self) -> Value {
+        let added = self.request.view == View::Added;
+        let (list, side, index, bodies) = if added {
+            (&self.diff.added, Which::New, self.new_index, self.bodies[1])
+        } else {
+            (
+                &self.diff.removed,
+                Which::Old,
+                self.old_index,
+                self.bodies[0],
+            )
+        };
+        let mut found: Vec<(u32, Option<&Pair>)> = list
+            .iter()
+            .filter(|ordinal| self.kept_against(&[(side, **ordinal)]))
+            .map(|ordinal| (*ordinal, None))
+            .collect();
+        found.extend(self.weak().iter().filter_map(|at| {
+            let pair = &self.diff.pairs[*at as usize];
+            let functions = [(Which::Old, pair.old), (Which::New, pair.new)];
+            let own = if added { pair.new } else { pair.old };
+            self.kept_against(&functions).then_some((own, Some(pair)))
+        }));
+        found.retain(|(ordinal, _)| {
+            self.in_range(index, *ordinal) && self.name_matches(index, *ordinal)
+        });
+        found.sort_unstable_by_key(|(ordinal, _)| *ordinal);
+        let weak = found.iter().filter(|(_, pair)| pair.is_some()).count();
+        let own = runtime::Own::new(index, bodies);
+        let (mut thunks, mut library) = (0_usize, 0_usize);
+        let (mut rows, mut folded) = (Vec::new(), Vec::new());
+        for (ordinal, pair) in found {
+            let function = index.function(ordinal as usize);
+            let named = index.function_name(&function);
+            let is_thunk = named.as_ref().is_some_and(|name| {
+                name.kind == crate::function_index::NameKind::ImportThunk
+                    || name.name.ends_with("@plt")
+            });
+            let is_library = !is_thunk
+                && observed_name(index, ordinal as usize)
+                    .is_some_and(|name| own.has(name, function.address));
+            let mut row = function_ref(index, ordinal, self.full());
+            if let Some(pair) = pair {
+                let (label, other, theirs) = if added {
+                    ("old", self.old_index, pair.old)
+                } else {
+                    ("new", self.new_index, pair.new)
+                };
+                row["weak_match"] = json!({
+                    label: function_ref(other, theirs, false),
+                    "basis": basis::name(pair.basis),
+                    "confidence": pair.confidence,
+                    "similarity": pair.similarity,
+                });
+            } else if is_thunk || is_library {
+                thunks += usize::from(is_thunk);
+                library += usize::from(is_library);
+                if !self.request.show_runtime {
+                    folded.push(row);
+                    continue;
+                }
+            }
+            rows.push(row);
+        }
+        let mut reply = self.page(rows, &folded);
+        reply["weak_matches"] = json!(weak);
+        if weak != 0 {
+            reply["weak_matches_note"] = json!(
+                "A row with weak_match is also a row of the other views: it is paired by code or structure alone with a function of another name, shown there. It may be a renamed function, or this one may be new (or gone) and the pair wrong; compare the two before you rely on the pair."
+            );
+        }
+        reply["runtime_and_thunks"] = json!({
+            "runtime_functions": library,
+            "import_thunks": thunks,
+            "listed": self.request.show_runtime,
+            "note": "Functions of the C++ runtime and the standard library (every part of whose name is the library's, or which lie among its own) and import thunks. Where listed is false they are only counted here and total leaves them out: pass show_runtime to list them.",
+        });
+        let grouped = self
+            .diff
+            .groups
+            .iter()
+            .map(|(olds, news)| if added { news.len() } else { olds.len() })
+            .sum::<usize>();
+        if grouped != 0 {
+            reply["in_unmatched_groups"] = json!({
+                "functions": grouped,
+                "note": "Functions of this build with several equally good candidates in the other: some may have no counterpart. View unmatched lists them; they are not rows here.",
+            });
+        }
+        reply
     }
 
     fn name_matches(&self, index: &FunctionIndex, ordinal: u32) -> bool {
@@ -1372,6 +1668,18 @@ impl Context<'_> {
                 || self.name_matches(self.new_index, pair.new))
             && !(self.against.runtime && pair.is_runtime_binding())
             && self.kept_against(&[(Which::Old, pair.old), (Which::New, pair.new)])
+            && !(self.request.except_already_there
+                && !pair.identical
+                && !pair.same_code
+                && !pair.part
+                && self
+                    .told(pair)
+                    .is_some_and(|told| told.0 == facts::Status::AlreadyThere))
+    }
+
+    /// Whether the third build has this changed pair's change.
+    fn told(&self, pair: &Pair) -> Option<(facts::Status, Value)> {
+        Some(self.there.as_ref()?.tell(pair, self.is_weak(pair)))
     }
 
     /// The other diffs and recorded names leave this function in: each
@@ -1479,6 +1787,8 @@ impl Context<'_> {
             shared: Default::default(),
             names_left_out: Default::default(),
             names_kept: Default::default(),
+            weak: Default::default(),
+            there: None,
             ..*self
         };
         let kept = functions
@@ -1510,6 +1820,9 @@ impl Context<'_> {
             filters["except_changed_in"] = json!(id);
             if self.request.except_same_change {
                 filters["except_same_change"] = json!(true);
+                if self.request.except_already_there {
+                    filters["except_already_there"] = json!(true);
+                }
                 let assumes = self
                     .against
                     .except
@@ -1554,7 +1867,9 @@ impl Context<'_> {
         filters
     }
 
-    fn page(&self, rows: Vec<Value>) -> Value {
+    /// One page of `rows`. The names a request records are also those of
+    /// `folded`, which are no rows.
+    fn page(&self, rows: Vec<Value>, folded: &[Value]) -> Value {
         let total = rows.len();
         let offset = self.request.offset.min(total);
         let end = offset.saturating_add(self.limit).min(total);
@@ -1574,7 +1889,7 @@ impl Context<'_> {
                 Which::New
             };
             let mut named: Vec<(&str, Which, &Value)> = Vec::new();
-            for row in &rows {
+            for row in rows.iter().chain(folded) {
                 for (field, side) in [("old", Which::Old), ("new", Which::New)] {
                     match &row[field] {
                         Value::Array(functions) => named.extend(
@@ -1636,6 +1951,7 @@ impl Context<'_> {
                 let mut summary = json!({
                     "counts": diff.header.counts,
                     "assumed_counts": assumed_counts(diff),
+                    "weak_matches": self.weak().len(),
                     "most_changed": top,
                     "next": "view changed pages every changed pair, least similar first; view same_code pages pairs whose code is the same but whose references (calls or data) are not proven to correspond, so each needs a look; view pair with a function gives the blocks, calls, strings, constants, data and pseudocode lines that differ",
                 });
@@ -1661,20 +1977,28 @@ impl Context<'_> {
                 }
                 summary
             }
-            View::Changed => self.page(
-                diff.changed
+            View::Changed => {
+                let kept: Vec<&Pair> = diff
+                    .changed
                     .iter()
                     .map(|at| &diff.pairs[*at as usize])
                     .filter(|pair| self.keep_pair(pair))
-                    .map(|pair| self.pair_json(pair))
-                    .collect(),
-            ),
+                    .collect();
+                let rows = kept.iter().map(|pair| self.pair_json(pair)).collect();
+                let mut reply = self.page(rows, &[]);
+                let shown = kept.iter().skip(self.request.offset);
+                for (row, pair) in reply["rows"].as_array_mut().into_iter().flatten().zip(shown) {
+                    self.explain(pair, row);
+                }
+                reply
+            }
             View::SameCode => self.page(
                 diff.pairs
                     .iter()
                     .filter(|pair| pair.same_code && self.keep_pair(pair))
                     .map(|pair| self.pair_json(pair))
                     .collect(),
+                &[],
             ),
             View::Identical => self.page(
                 diff.pairs
@@ -1682,29 +2006,9 @@ impl Context<'_> {
                     .filter(|pair| pair.identical && self.keep_pair(pair))
                     .map(|pair| self.pair_json(pair))
                     .collect(),
+                &[],
             ),
-            View::Added | View::Removed => {
-                let (list, index) = if self.request.view == View::Added {
-                    (&diff.added, self.new_index)
-                } else {
-                    (&diff.removed, self.old_index)
-                };
-                self.page(
-                    list.iter()
-                        .filter(|ordinal| {
-                            let side = if self.request.view == View::Added {
-                                Which::New
-                            } else {
-                                Which::Old
-                            };
-                            self.in_range(index, **ordinal)
-                                && self.name_matches(index, **ordinal)
-                                && self.kept_against(&[(side, **ordinal)])
-                        })
-                        .map(|ordinal| function_ref(index, *ordinal, self.full()))
-                        .collect(),
-                )
-            }
+            View::Added | View::Removed => self.unpaired(),
             View::Unmatched => self.page(
                 diff.groups
                     .iter()
@@ -1721,6 +2025,7 @@ impl Context<'_> {
                         })
                     })
                     .collect(),
+                &[],
             ),
             View::Pair | View::Shifts => unreachable!("the pair and shifts views have their own answer"),
         };
@@ -1744,6 +2049,8 @@ impl Context<'_> {
             shared: Default::default(),
             names_left_out: Default::default(),
             names_kept: Default::default(),
+            weak: Default::default(),
+            there: None,
             ..*self
         };
         let diff = self.diff;
@@ -1763,22 +2070,9 @@ impl Context<'_> {
                 .iter()
                 .filter(|pair| pair.identical && unfiltered.keep_pair(pair))
                 .count(),
-            View::Added => diff
-                .added
-                .iter()
-                .filter(|ordinal| {
-                    unfiltered.in_range(self.new_index, **ordinal)
-                        && unfiltered.name_matches(self.new_index, **ordinal)
-                })
-                .count(),
-            View::Removed => diff
-                .removed
-                .iter()
-                .filter(|ordinal| {
-                    unfiltered.in_range(self.old_index, **ordinal)
-                        && unfiltered.name_matches(self.old_index, **ordinal)
-                })
-                .count(),
+            View::Added | View::Removed => {
+                unfiltered.unpaired()["total"].as_u64().unwrap_or(0) as usize
+            }
             View::Unmatched => diff
                 .groups
                 .iter()
@@ -2087,9 +2381,13 @@ impl Context<'_> {
                 "new_decompile": new_text.get("message").cloned().unwrap_or(new_text["status"].clone()),
             }),
         };
+        let mut row = self.pair_json(&pair);
+        if !pair.identical && !pair.same_code {
+            self.explain(&pair, &mut row);
+        }
         let mut reply = json!({
             "status": "complete",
-            "pair": self.pair_json(&pair),
+            "pair": row,
             "code": code,
             "pseudocode_diff": lines,
             "decompilation": { "old": status_of(&old_text), "new": status_of(&new_text) },

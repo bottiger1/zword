@@ -1064,7 +1064,16 @@ fn an_import_thunk_pairs_only_with_a_thunk_of_the_same_import() {
         let names = |view: &str| -> Vec<(String, String)> {
             let answer = zword(
                 &store,
-                &["diff", &one, &two, "--view", view, "--limit", "256"],
+                &[
+                    "diff",
+                    &one,
+                    &two,
+                    "--view",
+                    view,
+                    "--limit",
+                    "256",
+                    "--show-runtime",
+                ],
             );
             answer["rows"]
                 .as_array()
@@ -1112,7 +1121,8 @@ fn an_import_thunk_pairs_only_with_a_thunk_of_the_same_import() {
 /// Every row of `view` as (old name, old address, new name, new address),
 /// absent sides empty and zero.
 fn plt_rows(store: &Path, one: &str, two: &str, view: &str) -> Vec<(String, u64, String, u64)> {
-    let answer = zword(store, &["diff", one, two, "--view", view, "--limit", "256"]);
+    let args = ["diff", one, two, "--view", view, "--limit", "256"];
+    let answer = zword(store, &[&args[..], &["--show-runtime"]].concat());
     answer["rows"]
         .as_array()
         .unwrap_or_else(|| panic!("{answer}"))
