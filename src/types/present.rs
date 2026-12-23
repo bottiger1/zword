@@ -3243,7 +3243,17 @@ impl Context<'_> {
             })
     }
 
+    /// The name the types give the function at `address`, where no
+    /// annotation names it. A compiler's copy of a function (GCC's
+    /// `.constprop.N`, `.isra.N`) has the source function's name in the
+    /// debug information, but not its parameters, and the image may hold
+    /// both: it gets a name of its own (`f_constprop_0`, `f_copy_401230`).
     fn function_name(&self, address: u64) -> Option<String> {
+        self.typed_name(address).map(|(name, _)| name)
+    }
+
+    /// [`Self::function_name`], and whether the function is such a copy.
+    fn typed_name(&self, address: u64) -> Option<(String, bool)> {
         if self.set.function_name(address).is_some() {
             return None;
         }
@@ -3253,16 +3263,28 @@ impl Context<'_> {
                 .kind(store::SIGNATURE)
                 .filter_map(|(key, entry)| {
                     let address = annotations::parse_address_key(key)?;
-                    (annotations::address_key(address) == key)
-                        .then(|| Some((address, entry.value["name"].as_str()?.to_owned())))
-                        .flatten()
+                    if annotations::address_key(address) != key {
+                        return None;
+                    }
+                    let name = entry.value["name"].as_str()?;
+                    // Without unpacking every function's entry.
+                    let copy = entry.value["clone"] == true
+                        || entry.value["packed"]
+                            .as_str()
+                            .is_some_and(|packed| packed.contains("\"clone\":true"));
+                    let name = match entry.value["linkage_name"].as_str() {
+                        _ if !copy || store::clone_symbol(name) => name.to_owned(),
+                        Some(symbol) if store::clone_symbol(symbol) => symbol.to_owned(),
+                        _ => format!("{name}_copy_{address:x}"),
+                    };
+                    Some((address, (name, copy)))
                 })
-                .collect::<HashMap<u64, String>>()
+                .collect::<HashMap<u64, (String, bool)>>()
         });
         // Replaces a call-site token: one identifier, never other code.
         names
             .get(&address)
-            .map(|name| crate::ident::display(name).into_owned())
+            .map(|(name, copy)| (crate::ident::display(name).into_owned(), *copy))
     }
 
     fn note_type(&mut self, ty: &Ty) {
@@ -3664,8 +3686,10 @@ impl Context<'_> {
                     }
                 }
                 (TokenKind::Function | TokenKind::Import, Some(EntityRef::Address { address })) => {
-                    if let Some(name) = self.function_name(address)
+                    if let Some((name, copy)) = self.typed_name(address)
                         && name != original
+                        // The copy's own symbol says more.
+                        && (!copy || original.starts_with("sub_"))
                     {
                         edits.push(LineEdit {
                             start,
