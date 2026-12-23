@@ -39,6 +39,7 @@ use crate::{
 
 mod declared;
 pub mod demangle;
+mod evidence;
 pub mod export;
 pub mod fields;
 mod itanium;
@@ -63,10 +64,21 @@ pub const MAX_SLOTS: usize = 1024;
 /// Bases read per class.
 pub const MAX_BASES: usize = 64;
 /// Longest type name string read.
-pub const MAX_NAME_BYTES: usize = 1024;
+pub const MAX_NAME_BYTES: usize = 64 * 1024;
 /// Why a class whose name is longer than [`MAX_NAME_BYTES`] is left out.
-const LONG_NAME: &str =
-    "a class whose type name is longer than 1024 bytes, and its tables, were left out";
+const LONG_NAME: &str = "a class whose type name is longer than 65536 bytes was left out: its tables are missing or \
+     have no class";
+/// Size of the header at the start of a 64-bit ELF file.
+const ELF_HEADER_BYTES: u64 = 64;
+/// Longest symbol name read for a relocation.
+const MAX_SYMBOL_NAME: usize = 64 * 1024;
+/// Bytes of the names over [`SHORT_NAME`] kept for one image: many symbols
+/// or type descriptors can share one long name.
+const MAX_LONG_NAMES: usize = 128 * 1024 * 1024;
+/// Names up to this length do not count towards [`MAX_LONG_NAMES`].
+const SHORT_NAME: usize = 512;
+/// The name of a symbol that a relocation binds and that could not be read.
+pub(crate) const UNREAD_NAME: &str = "<symbol name not read>";
 /// Relocations of an ELF image read.
 const MAX_RELOCATIONS: usize = 4_000_000;
 /// Vtable slots listed per function in [`ClassModel::slot_functions`]: a
@@ -174,8 +186,8 @@ pub enum SlotTarget {
     /// An import bound by the loader (`__cxa_pure_virtual`, a function of
     /// another module).
     Import(String),
-    /// A zero word between code pointers (GCC writes 0 for the destructor
-    /// slots of an abstract class).
+    /// A zero word: GCC writes one for each of the two destructors of an
+    /// abstract class.
     Null,
 }
 
@@ -191,7 +203,9 @@ pub struct Vtable {
     pub header: Option<u64>,
     pub slots: Vec<SlotTarget>,
     /// Why the slots end: `non_code_word`, `next_table`, `slot_bound`,
-    /// `unreadable`, or other data they ran into ([`end_tables`]):
+    /// `unreadable`, `zero_words` (zeros that may be slots or offsets
+    /// follow), `bound_word` (the loader binds the next word to a symbol
+    /// that does not say whether it is a function), or other data they ran into ([`end_tables`]):
     /// `section_end`, `symbol_end`, `next_symbol`, `referenced`.
     pub end: &'static str,
     pub source: Source,
@@ -438,6 +452,8 @@ pub(crate) struct Data {
     /// The image's relocations, where they say which words are addresses:
     /// an image the loader may move, whose relocations are read in full.
     loader: Option<Loader>,
+    /// What is left of [`MAX_LONG_NAMES`] for type names.
+    long_names: std::cell::Cell<usize>,
     pub complete: bool,
 }
 
@@ -456,6 +472,16 @@ impl Data {
             })
             .collect();
         code.sort_unstable();
+        // A linked ELF file whose first segment also holds the code (gold,
+        // `-z noseparate-code`) starts with its header: no function is at
+        // address 0, and a zero word is no slot.
+        if image.info.format == "elf" && !image.laid_out_object() {
+            for (start, end) in &mut code {
+                if *start == 0 {
+                    *start = ELF_HEADER_BYTES.min(*end);
+                }
+            }
+        }
         let mut merged: Vec<(u64, u64)> = Vec::with_capacity(code.len());
         for (start, end) in code {
             match merged.last_mut() {
@@ -475,6 +501,7 @@ impl Data {
                     && loader.filter == Filter::Required
                     && matches!(loader.model, "elf_dynamic" | "pe_base_relocations")
             }),
+            long_names: std::cell::Cell::new(MAX_LONG_NAMES),
             complete: true,
         };
         let mut read = 0usize;
@@ -663,30 +690,64 @@ impl Data {
     /// A NUL-terminated string at `address`, from the data blocks or the
     /// image (Mach-O keeps type names in `__TEXT`).
     pub(crate) fn c_string(&self, image: &Image, address: u64) -> Option<String> {
-        let mut bytes = Vec::new();
-        if self.contains(address) {
-            for offset in 0..MAX_NAME_BYTES as u64 {
-                match *self.bytes(address.checked_add(offset)?, 1)?.first()? {
-                    0 => return String::from_utf8(bytes).ok(),
-                    byte => bytes.push(byte),
-                }
-            }
-            return None;
-        }
-        let read = image.read_mapped_prefix(address, MAX_NAME_BYTES).ok()?;
-        let end = read.bytes.iter().position(|&byte| byte == 0)?;
-        String::from_utf8(read.bytes[..end].to_vec()).ok()
+        self.text(image, address).ok().flatten()
     }
 
     /// Whether the text at `address` is longer than the names read
     /// ([`MAX_NAME_BYTES`]).
     fn name_too_long(&self, image: &Image, address: u64) -> bool {
-        match self.bytes(address, MAX_NAME_BYTES) {
-            Some(bytes) => !bytes.contains(&0),
-            None => image
-                .read_mapped_prefix(address, MAX_NAME_BYTES)
-                .is_ok_and(|read| read.bytes.len() == MAX_NAME_BYTES && !read.bytes.contains(&0)),
+        self.text(image, address).is_err()
+    }
+
+    /// The text at `address`: `Err` when it is longer than the names read.
+    fn text(&self, image: &Image, address: u64) -> Result<Option<String>, ()> {
+        let position = self
+            .blocks
+            .partition_point(|(start, _)| *start <= address)
+            .checked_sub(1);
+        let rest = position.and_then(|position| {
+            let (start, bytes) = &self.blocks[position];
+            let at = usize::try_from(address - start).ok()?;
+            bytes.get(at..).filter(|rest| !rest.is_empty())
+        });
+        let mut read = Vec::new();
+        let text = if let Some(rest) = rest {
+            let rest = &rest[..rest.len().min(MAX_NAME_BYTES + 1)];
+            match rest.iter().position(|&byte| byte == 0) {
+                Some(end) => &rest[..end],
+                None if rest.len() > MAX_NAME_BYTES => return Err(()),
+                None => return Ok(None),
+            }
+        } else {
+            loop {
+                let Some(next) = address
+                    .checked_add(read.len() as u64)
+                    .and_then(|at| image.read_mapped_prefix(at, 1024).ok())
+                else {
+                    return Ok(None);
+                };
+                if let Some(end) = next.bytes.iter().position(|&byte| byte == 0) {
+                    read.extend_from_slice(&next.bytes[..end]);
+                    break;
+                }
+                if next.bytes.len() < 1024 {
+                    return Ok(None);
+                }
+                read.extend_from_slice(&next.bytes);
+                if read.len() > MAX_NAME_BYTES {
+                    return Err(());
+                }
+            }
+            &read[..]
+        };
+        if text.len() > MAX_NAME_BYTES {
+            return Err(());
         }
+        if text.len() > SHORT_NAME {
+            let left = self.long_names.get().checked_sub(text.len()).ok_or(())?;
+            self.long_names.set(left);
+        }
+        Ok(String::from_utf8(text.to_vec()).ok())
     }
 
     /// Every 8-byte aligned word address of the data, with its block.
@@ -740,6 +801,30 @@ pub(crate) fn elf_loader_actions(image: &Image) -> Option<(Vec<u64>, bool)> {
     ))
 }
 
+/// The name at `offset` of the string table at `strings`, when it is UTF-8
+/// and at most [`MAX_SYMBOL_NAME`] long.
+fn symbol_name(image: &Image, strings: u64, size: u64, offset: u64) -> Option<String> {
+    let mut bytes = Vec::new();
+    let mut at = offset;
+    while at < size && bytes.len() <= MAX_SYMBOL_NAME {
+        // Most names are short, and one read is at most a mapped page.
+        let want = if bytes.is_empty() { SHORT_NAME } else { 4096 };
+        let want = (size - at).min(want as u64) as usize;
+        let read = image
+            .read_mapped_bytes(strings.checked_add(at)?, want)
+            .ok()?;
+        if let Some(end) = read.bytes.iter().position(|&byte| byte == 0) {
+            bytes.extend_from_slice(&read.bytes[..end]);
+            return String::from_utf8(bytes)
+                .ok()
+                .filter(|name| name.len() <= MAX_SYMBOL_NAME);
+        }
+        bytes.extend_from_slice(&read.bytes);
+        at += want as u64;
+    }
+    None
+}
+
 /// [`elf_symbol_relocations`] for the relocation types `x86_64` (or
 /// `aarch64`) lists.
 #[allow(clippy::type_complexity)]
@@ -755,7 +840,6 @@ fn elf_symbol_relocations_of(
 )> {
     const RELA: u64 = 24;
     const SYMBOL: u64 = 24;
-    const MAX_NAME: usize = 512;
     let mut bound = HashMap::new();
     let mut defined = HashMap::new();
     let mut addends = HashMap::new();
@@ -788,8 +872,11 @@ fn elf_symbol_relocations_of(
     else {
         return Some((bound, defined, addends, true));
     };
-    let mut names: HashMap<u64, Option<(String, u64)>> = HashMap::new();
+    // Name (`None`: not read) and value (0: not of this image) by symbol;
+    // `None` for a symbol whose row could not be read.
+    let mut names: HashMap<u64, Option<(Option<String>, u64)>> = HashMap::new();
     let mut complete = true;
+    let mut long_names = MAX_LONG_NAMES;
     let mut remaining = MAX_RELOCATIONS as u64;
     let tables = [
         (tags.get(&7), tags.get(&8), true),
@@ -839,24 +926,29 @@ fn elf_symbol_relocations_of(
                     } else {
                         word(&read.bytes, 8)?
                     };
-                    if offset >= strings_size {
-                        return None;
-                    }
-                    let length = ((strings_size - offset) as usize).min(MAX_NAME);
-                    let read = image
-                        .read_mapped_bytes(strings.checked_add(offset)?, length)
-                        .ok()?;
-                    let end = read.bytes.iter().position(|&byte| byte == 0)?;
-                    Some((String::from_utf8(read.bytes[..end].to_vec()).ok()?, value))
+                    Some((symbol_name(image, strings, strings_size, offset), value))
                 });
-                if let Some((name, value)) = name {
-                    bound.insert(slot, name.clone());
-                    let addend = word(entry, 16).unwrap_or(0);
-                    if *value != 0 {
-                        defined.insert(slot, value.wrapping_add(addend));
-                    } else if addend != 0 {
-                        addends.insert(slot, addend);
-                    }
+                let (name, value) = match name {
+                    Some((name, value)) => (name.as_deref(), *value),
+                    None => (None, 0),
+                };
+                // Each slot keeps a copy of the name.
+                let name = name.filter(|name| {
+                    name.len() <= SHORT_NAME
+                        || long_names
+                            .checked_sub(name.len())
+                            .map(|left| long_names = left)
+                            .is_some()
+                });
+                // The loader writes the slot whatever is known of the
+                // symbol: the word in the file is not its value.
+                complete &= name.is_some() || value != 0;
+                bound.insert(slot, name.unwrap_or(UNREAD_NAME).to_owned());
+                let addend = word(entry, 16).unwrap_or(0);
+                if value != 0 {
+                    defined.insert(slot, value.wrapping_add(addend));
+                } else if addend != 0 {
+                    addends.insert(slot, addend);
                 }
             }
             row += batch;
@@ -950,6 +1042,7 @@ pub fn build(
         return model;
     }
     let macho = image.info.format == "macho";
+    let groups = Groups::read(image);
     let symbols = Symbols::read(index, macho);
     let mut data = Data::read(image, loader);
     if !data.complete {
@@ -969,37 +1062,74 @@ pub fn build(
         if model.classes.is_empty() {
             itanium::mingw_pseudo_relocations(&mut data, &symbols, base.unwrap_or(0));
             model.vtables.clear();
-            itanium::read(image, &data, &symbols, &mut model);
+            itanium::read(image, &data, &symbols, &groups, &mut model);
         }
     } else {
-        itanium::read(image, &data, &symbols, &mut model);
+        itanium::read(image, &data, &symbols, &groups, &mut model);
     }
     model.finish();
     itanium::symbol_members(&symbols, &mut model);
     if let Some(refs) = refs {
         stores(image, &data, refs, index, &mut model);
     }
-    let ends_known = end_tables(image, &data, &symbols, refs, &mut model);
+    let ends_known = end_tables(image, &data, &symbols, refs, &groups, &mut model);
     model.finish();
     if let Some((found, unknown)) = refs
         .filter(|_| ends_known)
-        .and_then(|refs| entered_elsewhere(image, &data, &symbols, index, refs, &model))
+        .and_then(|refs| entered_elsewhere(image, &data, &symbols, index, refs, &groups, &model))
     {
         model.entered_elsewhere = Some(found);
         model.extent_unknown = unknown;
     }
-    model.symbol_vtables = symbol_vtables(image, &model);
+    model.symbol_vtables = symbol_vtables(&groups, &model);
     model
+}
+
+/// The sized symbols of an ELF image's vtable groups (`_ZTV`, `_ZTC`).
+pub(crate) struct Groups {
+    /// `(start, size, _ZTV)`, ascending.
+    rows: Vec<(u64, u64, bool)>,
+    /// All were read; `rows` is empty otherwise.
+    pub complete: bool,
+}
+
+impl Groups {
+    pub(crate) fn read(image: &Image) -> Self {
+        match image.elf_vtable_extents(MAX_OBJECTS) {
+            Ok((mut rows, false)) => {
+                rows.sort_unstable();
+                Self {
+                    rows,
+                    complete: true,
+                }
+            }
+            _ => Self {
+                rows: Vec::new(),
+                complete: false,
+            },
+        }
+    }
+
+    /// The groups starting at or before `address`, the nearest first.
+    fn before(&self, address: u64) -> impl Iterator<Item = &(u64, u64, bool)> {
+        self.rows[..self.rows.partition_point(|&(start, ..)| start <= address)]
+            .iter()
+            .rev()
+            .take(MAX_COVERING)
+    }
+
+    /// The end of the group `address` lies in.
+    fn end_of(&self, address: u64) -> Option<u64> {
+        self.before(address)
+            .map(|&(start, size, _)| start.saturating_add(size))
+            .filter(|&end| end > address)
+            .max()
+    }
 }
 
 /// [`ClassModel::symbol_vtables`]; empty when the symbols are not read
 /// whole.
-fn symbol_vtables(image: &Image, model: &ClassModel) -> BTreeSet<u64> {
-    let Ok((mut objects, false)) = image.elf_vtable_extents(MAX_OBJECTS) else {
-        return BTreeSet::new();
-    };
-    objects.retain(|&(_, _, whole)| whole);
-    objects.sort_unstable();
+fn symbol_vtables(groups: &Groups, model: &ClassModel) -> BTreeSet<u64> {
     model
         .vtables
         .iter()
@@ -1008,15 +1138,12 @@ fn symbol_vtables(image: &Image, model: &ClassModel) -> BTreeSet<u64> {
                 return false;
             };
             table.source == Source::ItaniumRtti
-                && objects[..objects.partition_point(|&(start, ..)| start <= header)]
-                    .iter()
-                    .rev()
-                    .take(MAX_COVERING)
-                    .any(|&(start, size, _)| {
-                        start
+                && groups.before(header).any(|&(start, size, whole)| {
+                    whole
+                        && start
                             .checked_add(size)
                             .is_some_and(|end| table.address < end)
-                    })
+                })
         })
         .map(|table| table.address)
         .collect()
@@ -1049,6 +1176,7 @@ fn end_tables(
     data: &Data,
     symbols: &Symbols,
     refs: Option<&QuickRefs>,
+    groups: &Groups,
     model: &mut ClassModel,
 ) -> bool {
     let mut spans: Vec<(u64, u64)> = model
@@ -1109,8 +1237,8 @@ fn end_tables(
             }
         }
     }
-    let groups = extents(image, model);
-    for (table, extent) in model.vtables.iter_mut().zip(groups) {
+    let known = extents(image, groups, model);
+    for (table, extent) in model.vtables.iter_mut().zip(known) {
         let mut cut = (section_end(image, table.address), "section_end");
         // Words after the end its own symbol states are other data.
         if let Some(end) = extent.group_end
@@ -1189,6 +1317,7 @@ fn entered_elsewhere(
     symbols: &Symbols,
     index: &FunctionIndex,
     refs: &QuickRefs,
+    groups: &Groups,
     model: &ClassModel,
 ) -> Option<(BTreeSet<u64>, ExtentUnknown)> {
     let elf = image.info.format == "elf";
@@ -1495,7 +1624,7 @@ fn entered_elsewhere(
     // nothing of the words before it. Slots past those known, or past the
     // section the table starts in, may be other data holding the
     // function: it is held by no proven table.
-    let known: Vec<usize> = extents(image, model)
+    let known: Vec<usize> = extents(image, groups, model)
         .into_iter()
         .map(|extent| extent.known)
         .collect();
@@ -1551,47 +1680,31 @@ pub(crate) struct Extent {
 }
 
 /// The [`Extent`] of each vtable of the model.
-pub(crate) fn extents(image: &Image, model: &ClassModel) -> Vec<Extent> {
-    let mut objects: Vec<(u64, u64)> = match image.elf_vtable_extents(MAX_OBJECTS) {
-        Ok((objects, false)) => objects
-            .into_iter()
-            .map(|(start, size, _)| (start, size))
-            .collect(),
-        _ => Vec::new(),
-    };
-    objects.sort_unstable();
-    let object_end = |address: u64| {
-        let after = objects.partition_point(|&(start, _)| start <= address);
-        objects[..after]
-            .iter()
-            .rev()
-            .take(MAX_COVERING)
-            .map(|&(start, size)| start.saturating_add(size))
-            .filter(|&end| end > address)
-            .max()
-    };
+pub(crate) fn extents(image: &Image, groups: &Groups, model: &ClassModel) -> Vec<Extent> {
     model
         .vtables
         .iter()
-        .map(|table| {
-            let in_section = usize::try_from(
-                section_end(image, table.address).saturating_sub(table.address) / 8,
-            )
-            .unwrap_or(usize::MAX);
-            let group_end = object_end(table.address);
-            let count = if let Some(end) = group_end {
-                usize::try_from(end.saturating_sub(table.address) / 8).unwrap_or(usize::MAX)
-            } else if table.source == Source::MsvcRtti {
-                1
-            } else {
-                0
-            };
-            Extent {
-                known: count.min(table.slots.len()).min(in_section),
-                group_end,
-            }
-        })
+        .map(|table| extent(image, groups, table))
         .collect()
+}
+
+/// The [`Extent`] of `table`.
+pub(crate) fn extent(image: &Image, groups: &Groups, table: &Vtable) -> Extent {
+    let in_section =
+        usize::try_from(section_end(image, table.address).saturating_sub(table.address) / 8)
+            .unwrap_or(usize::MAX);
+    let group_end = groups.end_of(table.address);
+    let count = if let Some(end) = group_end {
+        usize::try_from(end.saturating_sub(table.address) / 8).unwrap_or(usize::MAX)
+    } else if table.source == Source::MsvcRtti {
+        1
+    } else {
+        0
+    };
+    Extent {
+        known: count.min(table.slots.len()).min(in_section),
+        group_end,
+    }
 }
 
 /// The length of the padding instruction at the start of `bytes`: `int3`,

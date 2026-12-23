@@ -83,7 +83,7 @@ const MAX_SYMBOL_ROWS: usize = 1_000_000;
 /// this, not the row bound, is what bounds the index of a hostile image.
 const MAX_NAME_TEXT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_EXPORTS: usize = 65_536;
-const MAX_NAME_BYTES: usize = 1024;
+pub(crate) const MAX_NAME_BYTES: usize = 1024;
 const MAX_WARNINGS: usize = 16;
 const FUNCTION_BYTES: usize = 24;
 const NAME_BYTES: usize = 32;

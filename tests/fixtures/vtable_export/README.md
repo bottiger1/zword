@@ -1,9 +1,20 @@
 # vtable_export
 
-`ends.so` (x86-64 ELF: g++ 13.3, `-O2 -fPIC -ffunction-sections
--fdata-sections`, hidden visibility, gold, local symbols left out with
-`-x`) is built by `build.sh` from `ends.cpp`. SHA-256
-`c7b00fb76155a9403914114e296a02921fbea9ded771b6328688d0540d86c286`.
+Built by `build.sh`: the ELF images with g++ 13.3, `-O2 -fPIC
+-ffunction-sections -fdata-sections`, hidden visibility, gold, local symbols
+left out with `-x`; the PE image with MSVC `cl /Od /GS- /GR- /MD /LD`.
+
+| File | Source | SHA-256 |
+| --- | --- | --- |
+| `ends.so` | `ends.cpp` | `c7b00fb76155a9403914114e296a02921fbea9ded771b6328688d0540d86c286` |
+| `slots.so` | `slots.cpp` | `0117e7fe626d5baf6e38b4bc03cb32346b484529bfe1ed0f2bc714487ab8d050` |
+| `slots-stripped.so` | `slots.cpp`, `-s` | `ccabbcc7d3e20aff03aa6b34044c255dcbb4c5b753ef578859f6bd9ece6d3613` |
+| `slots-nortti.so` | `slots.cpp`, `-fno-rtti` | `28c52a898a133145efb325515f2cde979b8314fd361adfcd8554d796a65f02cf` |
+| `arrays.so` | `arrays.cpp`, `-fno-rtti -s` | `1e4de4c3156b1a3b825b8978ced5764cb54255e830a93807ee00109ee55ac787` |
+| `arrays.dll` | `arrays.cpp` | `cc0ae8fb42f1a2ca9d5f4b9ca13ea9a2b0484a080d298bd88f3640be74e1c926` |
+| `names.dll` | `names.cpp`, `/O2 /GR` | `20f4647064eb0fb67bc976524abfee500b43433fd478cc92247fc43d0bc1d603` |
+
+`ends.cpp`:
 
 - `Here` derives from `Both` of another library and inherits its overriders
   of the second base: the first two entries of `Here`'s second table are
@@ -12,3 +23,24 @@
   follows `U`'s vtable, and code refers only to its second entry. Only the
   size of `_ZTV1U` (32 bytes: two header words, two functions) says that
   the word after `U::u2` is none of `U`'s slots.
+
+`slots.cpp`:
+
+- Nothing defines the destructor of the abstract class `Task`, so the last
+  two of its four slots are zeros.
+- `Task::cost`, `Sink::put` and `Middle::last` have symbols longer than 1024
+  bytes. The relocations of the last two name them.
+- `Middle` is in another library and has a virtual base. `Own`'s
+  construction table for it (`_ZTC3Own0_6Middle`) points to a typeinfo that
+  the loader binds by name, and so do its slots. The symbol of
+  `Middle::label` is `plain_label`, which does not say that it is a function.
+- With gold the ELF header is in the segment of the code: a zero word is an
+  address in an executable segment.
+
+`names.cpp`: the type descriptor of `Handler<...>` has a name longer than
+1024 bytes.
+
+`arrays.cpp`: `make_shape` stores the table of `Shape` at the start of a new
+object. `plan` stores the address of the array `steps` in the second field of
+an object, and without optimization `walk` keeps that of `others` on the
+stack. Both arrays look like tables without type information.
