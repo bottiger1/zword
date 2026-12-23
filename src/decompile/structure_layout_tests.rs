@@ -10,6 +10,7 @@
 //! has the shape the comment states. None of the expected shapes is taken
 //! from the emitter's output.
 
+use super::Rank;
 use crate::decompile::emit::tests::{check_citations, check_traces, run, side, text};
 use crate::decompile::pipeline::Output;
 use crate::decompile::ssa_build::tests::{
@@ -909,4 +910,33 @@ fn tests_in_a_row_whose_arms_leave_are_a_switch() {
     for label in ["case 1:", "case 2:", "case 3:", "case 5:"] {
         assert!(printed.contains(label), "{label}\n{printed}");
     }
+}
+
+/// A layout that is longer and has as many jumps is never taken, whatever
+/// the other weights say, and the shorter one always is.
+#[test]
+fn no_layout_is_longer_for_as_many_jumps() {
+    let rank = |cost, lines, gotos| Rank {
+        cost: (cost, 0, 0),
+        lines,
+        gotos,
+    };
+    // 21 lines more, as many jumps, none of them up the text any more.
+    assert!(!rank(40, 71, 4).beats(&rank(60, 50, 4)));
+    assert!(rank(60, 50, 4).beats(&rank(40, 71, 4)));
+    assert!(!rank(40, 71, 5).beats(&rank(60, 50, 4)));
+    // A jump fewer, or no line more: the cost decides.
+    assert!(rank(40, 71, 3).beats(&rank(60, 50, 4)));
+    assert!(!rank(60, 71, 3).beats(&rank(40, 50, 4)));
+    assert!(rank(40, 50, 5).beats(&rank(60, 50, 4)));
+    assert!(!rank(40, 50, 4).beats(&rank(40, 50, 4)));
+    // As cheap without a jump, though longer.
+    assert!(rank(25, 25, 0).beats(&rank(25, 21, 1)));
+    // Copied lines decide between texts that cost the same.
+    let copying = |again| Rank {
+        cost: (40, again, 0),
+        lines: 50,
+        gotos: 4,
+    };
+    assert!(copying(3).beats(&copying(8)));
 }

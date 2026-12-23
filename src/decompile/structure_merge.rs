@@ -30,7 +30,7 @@
 
 use std::collections::HashMap;
 
-use super::emit::{Node, Stmt};
+use super::emit::{Cond, Node, Stmt};
 use super::hir::{BlockId, ValueId};
 use super::joined_tests::{Arms, Joined};
 
@@ -1169,6 +1169,36 @@ struct Printed<'a> {
     label_used: &'a [bool],
     silent: &'a Silent<'a>,
     folds: &'a Folds<'a>,
+    rides: &'a Rides<'a>,
+    repeats: Repeats,
+}
+
+/// The statements and tests of a tree met so far, and how many of them were
+/// met before: lines the text prints again.
+#[derive(Default)]
+struct Repeats {
+    seen: std::cell::RefCell<Vec<u64>>,
+    again: std::cell::Cell<u32>,
+}
+
+impl Repeats {
+    fn meet(&self, node: &Node) {
+        // (A value and a block may have the same number.)
+        let key = match node {
+            Node::Stmt(Stmt::Effect { value, .. } | Stmt::Assign { value, .. }) => value * 2,
+            Node::If { block, .. } | Node::Switch { block, .. } => block * 2 + 1,
+            _ => return,
+        };
+        let mut seen = self.seen.borrow_mut();
+        let (word, bit) = (key as usize / 64, 1 << (key % 64));
+        if seen.len() <= word {
+            seen.resize(word + 1, 0);
+        }
+        if seen[word] & bit != 0 {
+            self.again.set(self.again.get() + 1);
+        }
+        seen[word] |= bit;
+    }
 }
 
 impl Arms for Printed<'_> {
@@ -1186,6 +1216,10 @@ impl Arms for Printed<'_> {
 
     fn folds(&self, statement: &Stmt) -> bool {
         (self.folds)(statement)
+    }
+
+    fn rides(&self, statement: &Stmt, cond: &Cond) -> bool {
+        (self.rides)(statement, cond)
     }
 
     fn same_operand(&self, a: ValueId, b: ValueId) -> bool {
@@ -1259,13 +1293,21 @@ fn left_out(arms: &Printed, list: &[Node], depth: usize, found: &mut Vec<(Arm, A
 /// counts none either: it comes with the `goto`s to it, which the caller
 /// counts.
 pub(crate) fn text_cost(nodes: &[Node], label_used: &[bool], lines: &Lines) -> u32 {
+    text_costs(nodes, label_used, lines).0
+}
+
+/// [`text_cost`], and how many of those lines the text prints a second time.
+pub(crate) fn text_costs(nodes: &[Node], label_used: &[bool], lines: &Lines) -> (u32, u32) {
     let silent = lines.silent;
     let arms = Printed {
         label_used,
         silent,
         folds: lines.folds,
+        rides: lines.rides,
+        repeats: Repeats::default(),
     };
-    list_cost(&arms, lines, nodes, 0)
+    let cost = list_cost(&arms, lines, nodes, 0);
+    (cost, arms.repeats.again.get())
 }
 
 fn list_cost(arms: &Printed, lines_of: &Lines, list: &[Node], depth: usize) -> u32 {
@@ -1278,6 +1320,9 @@ fn list_cost(arms: &Printed, lines_of: &Lines, list: &[Node], depth: usize) -> u
     while index < list.len() {
         let node = &list[index];
         index += 1;
+        if !matches!(node, Node::Stmt(statement) if arms.silent(statement)) {
+            arms.repeats.meet(node);
+        }
         lines += match node {
             Node::If {
                 block,
@@ -1380,6 +1425,8 @@ fn sites(nodes: &[Node], label_used: &[bool], chains: &Chains) -> Vec<Site> {
         label_used,
         silent: chains.silent,
         folds: chains.folds,
+        rides: chains.rides,
+        repeats: Repeats::default(),
     };
     let mut left = Vec::new();
     left_out(&arms, nodes, 0, &mut left);
@@ -2103,6 +2150,7 @@ pub(crate) struct Lines<'a> {
     /// Whether a call may print in the test behind it. (`condense` settles
     /// it later.)
     pub folds: &'a Folds<'a>,
+    pub rides: &'a Rides<'a>,
     /// Whether the exit of the block, right behind the statement, prints
     /// what the statement assigns in its place: `return value;`.
     pub returned: &'a dyn Fn(&Stmt, BlockId) -> bool,
@@ -2111,6 +2159,9 @@ pub(crate) struct Lines<'a> {
 /// Whether a statement is a call the text may print in the `if` after it.
 pub(crate) type Folds<'a> = dyn Fn(&Stmt) -> bool + 'a;
 
+/// Whether an assignment may print in the test right behind it (`rides`).
+pub(crate) type Rides<'a> = dyn Fn(&Stmt, &Cond) -> bool + 'a;
+
 /// The sharing of short tails of one tree: whether it applies, what decides
 /// it, and whether it did anything.
 pub(crate) struct Chains<'a> {
@@ -2118,16 +2169,18 @@ pub(crate) struct Chains<'a> {
     pub enabled: bool,
     pub silent: &'a Silent<'a>,
     pub folds: &'a Folds<'a>,
+    pub rides: &'a Rides<'a>,
     /// Whether a rule only this mode applies changed the tree.
     pub changed: bool,
 }
 
 impl<'a> Chains<'a> {
-    pub(crate) fn new(silent: &'a Silent<'a>, folds: &'a Folds<'a>) -> Self {
+    pub(crate) fn new(silent: &'a Silent<'a>, folds: &'a Folds<'a>, rides: &'a Rides<'a>) -> Self {
         Self {
             enabled: true,
             silent,
             folds,
+            rides,
             changed: false,
         }
     }
