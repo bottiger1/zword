@@ -13,6 +13,7 @@ use super::*;
 use crate::types::{
     layout::{ScaledStep, Touched},
     linear::{self, Sum, Term},
+    ranges::Bounds,
 };
 use own::Move;
 
@@ -246,6 +247,7 @@ impl Context<'_> {
         scales: &[i64],
         size: Option<u64>,
         touched: &[Touched],
+        bounds: &[Bounds],
     ) -> Option<(Vec<ScaledStep>, Ty)> {
         let (mut path, mut ty) = layout::scaled_member_at(
             pointee,
@@ -253,6 +255,7 @@ impl Context<'_> {
             scales,
             size,
             touched,
+            bounds,
             &self.abi,
             &self.resolvers,
         )?;
@@ -421,6 +424,11 @@ impl Context<'_> {
         Some(out)
     }
 
+    /// What is known of the value `part` is, at `at` of the line.
+    fn bounds(&self, text: &str, at: usize, part: &Part) -> Bounds {
+        self.ranges.bounds((text, self.source), at, &part.name)
+    }
+
     /// The place `sum` is the address of, and its type: of `size` bytes, or
     /// the outermost one there.
     /// With `open`, what is done with the address is not all known: without a
@@ -446,7 +454,12 @@ impl Context<'_> {
         let (base, (name, pointee)) = base?;
         parts.remove(base);
         let scales: Vec<i64> = parts.iter().map(|part| part.scale).collect();
-        let (path, ty) = self.scaled_member(&pointee, offset, &scales, size, touched)?;
+        let at = sum.terms.first()?.start;
+        let bounds: Vec<Bounds> = parts
+            .iter()
+            .map(|part| self.bounds(lines.0, at, part))
+            .collect();
+        let (path, ty) = self.scaled_member(&pointee, offset, &scales, size, touched, &bounds)?;
         if open && offset == 0 && path.len() > 1 {
             return None;
         }

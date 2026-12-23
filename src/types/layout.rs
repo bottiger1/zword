@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use crate::types::c::{Resolver, render};
 use crate::types::model::{Abi, DefKind, Encoding, Field, MAX_TYPE_DEPTH, Ty, TypeDef};
+use crate::types::ranges::Bounds;
 
 /// The largest struct, union or variable accepted (4 GiB).
 pub const MAX_OBJECT_SIZE: u64 = 1 << 32;
@@ -624,12 +625,26 @@ pub struct Touched {
     pub moved: bool,
 }
 
+/// An index: its constant, the values by their place with what each is
+/// multiplied by, and the length of the dimension.
+type Indexed = (i64, Vec<(usize, i64)>, Option<i64>);
+
 /// Which members of a size start at a place, and whether smaller ones do.
 #[derive(Debug, Clone, Copy, Default)]
 struct Kinds {
     float: bool,
     other: bool,
     smaller: bool,
+}
+
+/// How the member at a place compares with what is [`Touched`] there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Same,
+    /// A floating-point member read or written as an integer.
+    Unsure,
+    /// A member of another kind computed with as a floating-point number.
+    Other,
 }
 
 /// What a pointer to `pointee` reaches at `offset` bytes and `scales` times
@@ -643,7 +658,8 @@ struct Kinds {
 /// starts before `a`, where another member lies. So every array that could
 /// be indexed is found, and one is taken only where it is
 /// - the one the constant is the start of, each value times the size of an
-///   element of its own dimension;
+///   element of its own dimension, and no array but it has the kind of
+///   member that is read there;
 /// - the only one the constant lies in, with none behind it as near as its
 ///   own start is; or
 /// - the only one the constant lies one element before (`a[i - 1]`), where
@@ -658,12 +674,19 @@ struct Kinds {
 /// An array whose elements have no members of the sizes of `touched`, or
 /// none that is a floating-point number where one is, is left out where
 /// another has.
+///
+/// `bounds` is what is known of each value, or is empty. An array one of
+/// whose indices the code itself says to be outside of it is none of those,
+/// and the others it says so of are not named where one is left that all the
+/// values lie in.
+#[allow(clippy::too_many_arguments)]
 pub fn scaled_member_at(
     pointee: &Ty,
     offset: i64,
     scales: &[i64],
     size: Option<u64>,
     touched: &[Touched],
+    bounds: &[Bounds],
     abi: &Abi,
     resolver: &dyn Resolver,
 ) -> Option<(Vec<ScaledStep>, Ty)> {
@@ -729,12 +752,28 @@ pub fn scaled_member_at(
             .then(|| Some((first.path.clone(), first.ty.clone()?)))
             .flatten()
     };
+    found.retain(|reach| !reach.outside(bounds));
+    let kind = |reach: &Reached| reach.kind(within, touched, abi, resolver);
     let start: Vec<&Reached> = found
         .iter()
         .filter(|reach| reach.begins() && reach.ty.is_some())
+        .filter(|reach| kind(reach) != Kind::Other)
         .collect();
     if !start.is_empty() {
-        return one(&start);
+        // An integer read where a floating-point member lies is a copy of
+        // it, or an integer of another array.
+        let mut others = found.iter().filter(|reach| reach.ty.is_some());
+        let sure = start.iter().any(|reach| kind(reach) == Kind::Same)
+            || !others.any(|reach| fits(reach) && kind(reach) == Kind::Same);
+        return if sure { one(&start) } else { None };
+    }
+    let known: Vec<&Reached> = found
+        .iter()
+        .filter(|reach| reach.ty.is_some() && reach.contains(bounds) && reach.natural)
+        .filter(|reach| touched.is_empty() || fits(reach))
+        .collect();
+    if !known.is_empty() && !diagonal {
+        return one(&known);
     }
     let mut left: Vec<&Reached> = found.iter().filter(|reach| fits(reach)).collect();
     let fitting = !left.is_empty();
@@ -786,6 +825,8 @@ struct Reached {
     step: i64,
     /// The outermost index the constant gives.
     at: i64,
+    /// Every index of more than the constant.
+    indexed: Vec<Indexed>,
     /// Every other index the constant gives is 0.
     first: bool,
     /// Every dimension has one value at most, and that as it is.
@@ -805,6 +846,62 @@ impl Reached {
     fn overlaps(&self, other: &Reached) -> bool {
         let end = |of: &Reached| of.length.map_or(i64::MAX, |length| of.start + length);
         self.start < end(other) && other.start < end(self)
+    }
+
+    /// The indices with the `ends` the bounds have, those that have one.
+    fn at_end<'r>(
+        &'r self,
+        bounds: &'r [Bounds],
+        end: fn(&Bounds) -> Option<i64>,
+    ) -> impl Iterator<Item = (Option<i64>, Option<i64>)> + 'r {
+        self.indexed.iter().map(move |(at, terms, count)| {
+            let index = terms.iter().try_fold(*at, |sum, (term, times)| {
+                let value = end(bounds.get(*term)?)?;
+                sum.checked_add(value.checked_mul(*times)?)
+            });
+            (index, *count)
+        })
+    }
+
+    /// Whether the code names a value for an index that no element has.
+    fn outside(&self, bounds: &[Bounds]) -> bool {
+        [|bounds: &Bounds| bounds.from, |bounds: &Bounds| bounds.to]
+            .into_iter()
+            .any(|end| {
+                self.at_end(bounds, end).any(|(index, count)| {
+                    index.is_some_and(|at| at < 0 || count.is_some_and(|count| at >= count))
+                })
+            })
+    }
+
+    /// Whether every value the indices may have is that of an element.
+    fn contains(&self, bounds: &[Bounds]) -> bool {
+        self.at_end(bounds, |bounds| bounds.least)
+            .all(|(index, _)| index.is_some_and(|at| at >= 0))
+            && self.at_end(bounds, |bounds| bounds.most).all(
+                |(index, count)| matches!((index, count), (Some(at), Some(count)) if at < count),
+            )
+    }
+
+    /// How the members `touched`, bytes from `within` on, compare with those
+    /// of the element. What is not there says nothing.
+    fn kind(&self, within: i64, touched: &[Touched], abi: &Abi, r: &dyn Resolver) -> Kind {
+        let mut out = Kind::Same;
+        for one in touched {
+            let Some(kinds) = within
+                .checked_add(one.delta)
+                .and_then(|at| self.kinds(at, one.size, abi, r))
+            else {
+                continue;
+            };
+            if one.float && !kinds.float && kinds.other {
+                return Kind::Other;
+            }
+            if !one.float && !one.moved && kinds.float && !kinds.other {
+                out = Kind::Unsure;
+            }
+        }
+        out
     }
 
     /// The members the element has `at` bytes from where the arrays are
@@ -1131,6 +1228,7 @@ impl Scaled<'_> {
             element: of,
             step,
             at: rel.div_euclid(step),
+            indexed: Vec::new(),
             first: true,
             natural: true,
         };
@@ -1159,6 +1257,10 @@ impl Scaled<'_> {
                 [(_, times)] => *times == 1,
                 _ => false,
             };
+            if !taken.is_empty() {
+                let count = count.and_then(|count| i64::try_from(count).ok());
+                reached.indexed.push((at, taken.clone(), count));
+            }
             reached.path.push(ScaledStep::Index { at, terms: taken });
             rel = rel.rem_euclid(element);
             left = others;
@@ -1196,6 +1298,7 @@ impl Scaled<'_> {
         };
         outer.path = one.path;
         outer.ty = one.ty;
+        outer.indexed.extend(one.indexed);
         outer.first &= one.at == 0 && one.first;
         outer.natural &= one.natural;
         Some(outer)
@@ -1389,6 +1492,7 @@ mod tests {
             scales,
             size,
             &touched,
+            &[],
             &abi,
             &Defs(&types),
         )?;

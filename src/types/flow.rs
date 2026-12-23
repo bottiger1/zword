@@ -51,7 +51,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::{linear, model::Ty, operand};
+use super::{
+    linear,
+    model::Ty,
+    operand,
+    ranges::{Bounds, Ranges},
+};
 use crate::{
     annotations::inferred_names::{bare, group, identifiers, statement_start, written},
     classes::fields::{self, Declared, LocalStructs, Use},
@@ -100,11 +105,11 @@ pub(crate) enum Write {
     /// The same through the pointers loaded on the way:
     /// `v = *(uint64_t*)(base->field_80 + 8);` is of 0x80, then 8.
     Through { base: String, offsets: Vec<i64> },
-    /// A sum of an address and other values, each with its scale and what it
-    /// is where it may be the address: loaded through
+    /// A sum of an address and other values, each with its scale, what it is
+    /// where it may be the address, and what is known of it: loaded through
     /// (`v = *(uint64_t*)(w + i * 8);`) or the address itself.
     Scaled {
-        terms: Vec<(i64, Option<Write>)>,
+        terms: Vec<(i64, Option<Write>, Bounds)>,
         offset: i64,
         load: bool,
     },
@@ -251,6 +256,8 @@ pub(crate) struct Body {
     /// Whether the text is `complete`: it prints every call the function's
     /// graph holds.
     pub complete: bool,
+    /// While it is read.
+    ranges: Ranges,
 }
 
 fn ident_byte(byte: u8) -> bool {
@@ -369,6 +376,8 @@ fn top_level_assignment(text: &str, start: usize) -> Option<usize> {
 
 struct Line<'l> {
     text: &'l str,
+    /// The address it cites.
+    source: Option<u64>,
     tokens: Vec<&'l Token>,
 }
 
@@ -449,10 +458,12 @@ impl Body {
                 header = true;
                 body.declared = true;
                 body.header(line, &ends, pointer_bytes);
+                body.ranges = Ranges::read(&lines[..lines.len().min(MAX_LINES)], &body.params);
                 continue;
             }
             body.line(line, pointer_bytes);
         }
+        body.ranges = Ranges::default();
         body
     }
 
@@ -486,7 +497,11 @@ impl Body {
             })
             .collect();
         tokens.sort_by_key(|token| token.start);
-        let line = Line { text, tokens };
+        let line = Line {
+            text,
+            source: source.source.as_ref().map(|source| source.address),
+            tokens,
+        };
         // Every identifier of the code must be a token of one kind.
         let mut spelled: HashMap<&str, usize> = HashMap::new();
         for range in identifiers(text) {
@@ -960,7 +975,11 @@ impl Body {
                     .then(|| self.value(line, term.start..term.end, calls, pointer_bytes))
                     .filter(|write| !matches!(write, Write::Value | Write::Null));
                 address |= write.is_some();
-                (term.scale, write)
+                let name = &line.text[term.start..term.end];
+                let bounds = self
+                    .ranges
+                    .bounds((line.text, line.source), range.start, name);
+                (term.scale, write, bounds)
             })
             .collect();
         address.then_some(Write::Scaled {
@@ -1106,7 +1125,7 @@ pub(crate) trait Facts {
         &mut self,
         _pointer: &Ty,
         _offset: i64,
-        _scales: &[i64],
+        _scales: &[(i64, Bounds)],
         _bytes: Option<u64>,
     ) -> Option<Ty> {
         None
@@ -1299,17 +1318,17 @@ impl Solver<'_, '_> {
     /// that sum's.
     fn spread(
         &self,
-        terms: &[(i64, Option<Write>)],
+        terms: &[(i64, Option<Write>, Bounds)],
         offset: i64,
         found: &BTreeMap<String, Fact>,
-    ) -> (Vec<(i64, Option<Write>)>, i64) {
+    ) -> (Vec<(i64, Option<Write>, Bounds)>, i64) {
         let mut terms = terms.to_vec();
         let mut total = offset;
         for _ in 0..4 {
             let held = terms
                 .iter()
                 .enumerate()
-                .find_map(|(index, (scale, write))| {
+                .find_map(|(index, (scale, write, _))| {
                     let Some(Write::Copy(name)) = write else {
                         return None;
                     };
@@ -1350,7 +1369,7 @@ impl Solver<'_, '_> {
             Write::Load { base, offset } => {
                 let Some(fact) = self.known(base, found) else {
                     // Through a variable that holds a sum.
-                    let terms = [(1, Some(Write::Copy(base.clone())))];
+                    let terms = [(1, Some(Write::Copy(base.clone())), Bounds::default())];
                     let (terms, offset) = self.spread(&terms, *offset, found);
                     if terms.len() < 2 {
                         return Evaluated::Unknown;
@@ -1401,7 +1420,7 @@ impl Solver<'_, '_> {
                 let (terms, offset) = self.spread(terms, *offset, found);
                 let (terms, offset) = (&terms, &offset);
                 let mut base: Option<(usize, Fact)> = None;
-                for (index, (_, write)) in terms.iter().enumerate() {
+                for (index, (_, write, _)) in terms.iter().enumerate() {
                     if let Some(write) = write
                         && let Evaluated::Typed(fact) = self.evaluate(write, found)
                     {
@@ -1415,11 +1434,11 @@ impl Solver<'_, '_> {
                 let Some((index, fact)) = base else {
                     return Evaluated::Unknown;
                 };
-                let scales: Vec<i64> = terms
+                let scales: Vec<(i64, Bounds)> = terms
                     .iter()
                     .enumerate()
                     .filter(|(other, _)| *other != index)
-                    .map(|(_, (scale, _))| *scale)
+                    .map(|(_, (scale, _, bounds))| (*scale, *bounds))
                     .collect();
                 let bytes = load.then_some(self.pointer_bytes);
                 let Some(ty) = self.facts.element(&fact.ty, *offset, &scales, bytes) else {
@@ -1820,7 +1839,7 @@ pub(crate) trait Stated {
         &mut self,
         _pointer: &Ty,
         _offset: i64,
-        _scales: &[i64],
+        _scales: &[(i64, Bounds)],
         _bytes: Option<u64>,
     ) -> Option<Ty> {
         None
@@ -2095,7 +2114,7 @@ impl Facts for Function<'_, '_> {
         &mut self,
         pointer: &Ty,
         offset: i64,
-        scales: &[i64],
+        scales: &[(i64, Bounds)],
         bytes: Option<u64>,
     ) -> Option<Ty> {
         self.propagator

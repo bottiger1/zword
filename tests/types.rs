@@ -3035,3 +3035,26 @@ fn a_stored_zero_is_of_no_kind() {
         );
     }
 }
+
+/// `typed_names`: the array is the one the values the index has lie in, not
+/// the one the constant is the start of, and has members of the kind read.
+#[test]
+fn an_index_outside_an_array_does_not_name_it() {
+    let scratch = fixtures::Scratch::new("types-names-ranges");
+    let [msvc, gcc] = both_images(&scratch.0, "names");
+    for (image, text) in [("msvc", &msvc), ("gcc", &gcc)] {
+        names_hold(
+            image,
+            text,
+            &[
+                ("high_guarded", "h->high[", &["low"]),
+                ("low_guarded", "h->low[", &["high"]),
+                ("low_any", "h->low[", &["high"]),
+                ("high_loop", "h->high[", &["low"]),
+                ("spot_y", "return ", &["rows", "last", "spots"]),
+                ("last_c", "return ", &["rows", "spots", "last"]),
+                ("spot_w", "k->spots[", &[]),
+            ],
+        );
+    }
+}

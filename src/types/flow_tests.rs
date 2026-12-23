@@ -312,7 +312,7 @@ fn the_text_gives_copies_loads_calls_and_returns() {
     assert!(body.decls["v3"].pointer_wide);
     assert!(!body.vars["v3"].mixed);
     // Either may be the address the other is added to.
-    let term = |name: &str| (1, Some(Write::Copy(name.into())));
+    let term = |name: &str| (1, Some(Write::Copy(name.into())), Default::default());
     assert_eq!(
         body.vars["v3"].writes,
         [Write::Scaled {

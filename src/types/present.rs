@@ -9703,13 +9703,14 @@ impl flow::Stated for Context<'_> {
         &mut self,
         pointer: &Ty,
         offset: i64,
-        scales: &[i64],
+        scales: &[(i64, ranges::Bounds)],
         bytes: Option<u64>,
     ) -> Option<Ty> {
         let Ty::Pointer { to, .. } = self.strip(pointer) else {
             return None;
         };
-        self.scaled_member(&to, offset, scales, bytes, &[])
+        let (scales, bounds): (Vec<i64>, Vec<ranges::Bounds>) = scales.iter().copied().unzip();
+        self.scaled_member(&to, offset, &scales, bytes, &[], &bounds)
             .map(|(_, ty)| ty)
     }
 
