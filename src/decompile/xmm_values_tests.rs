@@ -686,6 +686,54 @@ fn a_register_an_instruction_read_is_an_argument_or_a_temporary() {
     );
 }
 
+/// `void f(S *p) { p->c = p->b; g(p, p->x); }` with a `g(S *, float)` that
+/// ignores its second parameter and hands the position on to a function that
+/// may take either register: its text lists RDX. XMM1 was loaded for the
+/// call and nothing reads it, RDX was read by the store: the number is the
+/// argument. Where RDX was set for the call too, the callee's text decides.
+#[test]
+fn a_number_put_there_for_the_call_is_the_argument_the_callee_ignores() {
+    struct HandsOn;
+    impl CalleeSource for HandsOn {
+        fn argument_reads(
+            &self,
+            _address: u64,
+            _convention: crate::ir::CallConvention,
+        ) -> Option<u32> {
+            Some(0b1)
+        }
+
+        fn argument_uses(
+            &self,
+            _address: u64,
+            _convention: crate::ir::CallConvention,
+        ) -> super::callee_reads::ArgumentUses {
+            super::callee_reads::ArgumentUses {
+                listed: 0b11,
+                ..Default::default()
+            }
+        }
+    }
+    // movss xmm1, [rcx+28h]
+    const NUMBER: &[u8] = &[0xf3, 0x0f, 0x10, 0x49, 0x28];
+    let call = |instructions: &[&[u8]]| {
+        let graph = block(instructions);
+        let text = run_with_callees(&graph, profile::for_graph(dispatcher(), &graph), &HandsOn);
+        let text = text.text();
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("    ") && line.contains("sub_140002"));
+        line.unwrap_or_else(|| panic!("{text}"))
+            .replace("/*?*/ ", "")
+    };
+    // mov edx, [rcx+8]; mov [rcx+0ch], edx
+    let line = call(&[&[0x8b, 0x51, 0x08], &[0x89, 0x51, 0x0c], NUMBER, CALL, RET]);
+    assert!(line.contains("(rcx, /*float*/ "), "{line}");
+    // mov edx, 5
+    let line = call(&[&[0xba, 0x05, 0x00, 0x00, 0x00], NUMBER, CALL, RET]);
+    assert!(line.contains("(rcx, 5"), "{line}");
+}
+
 #[test]
 fn a_method_hands_this_on_beside_a_float_computed_in_xmm0() {
     // test r8d, r8d; je B2; movd xmm1, edx; movd xmm0, r8d; cvtdq2ps xmm1,
