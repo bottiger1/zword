@@ -108,6 +108,14 @@ fn computed_with(function: &Function, id: ValueId, bits: u16) -> bool {
                 }
                 continue;
             }
+            // CVTSS2SI and CVTSD2SI, which stay effects.
+            if let Some((X86FloatOp::ToSigned, width, Some(operand))) =
+                float_effect(function, at_id)
+                && width == bits
+                && held(operand)
+            {
+                return true;
+            }
             // A conversion, a sign change and an absolute value are
             // operations on the number too.
             if let Some((_, source, _)) =
@@ -332,6 +340,12 @@ fn lane_of(function: &Function, id: ValueId) -> Option<ValueId> {
 /// The operation and lane width of an x86 SSE packed operation kept as an
 /// effect, with the register value its source reads.
 fn packed_effect(function: &Function, of: ValueId) -> Option<(X86FloatOp, u16, Option<ValueId>)> {
+    float_effect(function, of).filter(|(op, ..)| op.is_packed())
+}
+
+/// The operation and lane width of an x86 SSE operation kept as an effect,
+/// with the register value its source reads.
+fn float_effect(function: &Function, of: ValueId) -> Option<(X86FloatOp, u16, Option<ValueId>)> {
     let Op::Intrinsic { name, args } = &function.value(of).op else {
         return None;
     };
@@ -345,9 +359,6 @@ fn packed_effect(function: &Function, of: ValueId) -> Option<(X86FloatOp, u16, O
     else {
         return None;
     };
-    if !op.is_packed() {
-        return None;
-    }
     let operand = match source {
         crate::ir::Value::Read { location } => match location.as_ref() {
             crate::ir::Location::Register { slice } if slice.low_bit == 0 => reads

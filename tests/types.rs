@@ -2700,3 +2700,101 @@ fn an_exported_row_has_the_status_decompile_gives_the_function() {
         }
     }
 }
+
+/// CVTSS2SI and CVTSD2SI round as MXCSR says when they run, so the text keeps
+/// each where the instruction stands among the calls that change the mode, and
+/// their operand is the `float` or `double` the prototype declares, as is every
+/// other parameter of the fixture, whole register or not.
+#[test]
+fn a_rounding_conversion_stays_between_the_calls_around_it() {
+    const X: &str = "(uint32_t)_mm_cvtss_si32(_mm_set_ss(x))";
+    const D: &str = "(uint32_t)_mm_cvtsd_si32(_mm_set_sd(x))";
+    const UP: &str = "set_mode(0x5f80)";
+    const NEAR: &str = "set_mode(0x1f80)";
+    // By the source: the parameters, and what comes one after the other. GCC
+    // rounds once in `round_twice` and MSVC, under /fp:strict, twice.
+    let functions: &[(&str, &str, &[&str])] = &[
+        ("round_then_set", "(float x)", &[X, UP, "return"]),
+        (
+            "round_up",
+            "(float x)",
+            &[UP, "_mm_cvtss_si32(", NEAR, "return"],
+        ),
+        ("round_maybe", "(double x, int k)", &[D, UP, "return"]),
+        (
+            "round_load",
+            "(const float *p)",
+            &["(uint32_t)_mm_cvtss_si32(_mm_set_ss(p[3]))", UP, "return"],
+        ),
+        ("round_twice", "(float x)", &[X, UP, NEAR, "return"]),
+        ("round_inline", "(float x)", &[X, "0x5f80", "return"]),
+        ("float_param", "(float x)", &[X]),
+        ("double_param", "(int k, double x)", &[D, " + "]),
+        (
+            "float_twice",
+            "(float x)",
+            &[X, "return x - (float)(int32_t)"],
+        ),
+        ("truncated", "(float x)", &["(int32_t)x"]),
+        (
+            "float_sum",
+            "(float x)",
+            &["_mm_cvtss_si32(_mm_set_ss(x + x))"],
+        ),
+        ("spread", "(float *o, float x)", &[]),
+        ("spread_d", "(double *o, double x)", &[]),
+        ("shifted", "(float x)", &["<< 1"]),
+        ("signs", "(int *o, float x)", &["31"]),
+        ("quads", "(long long", &["1"]),
+    ];
+    for (file, debug) in [("rounding.so", ""), ("rounding.dll", "rounding.pdb")] {
+        let scratch = fixtures::Scratch::new(&format!("types-{file}"));
+        let input = scratch.0.join("in");
+        let path = fixture(&format!("../rounding_mode/{file}"), &input);
+        let path = path.to_str().unwrap();
+        let store = scratch.0.join("store");
+        let mut load = vec!["types-load".to_owned(), path.to_owned()];
+        if !debug.is_empty() {
+            let debug = fixture(&format!("../rounding_mode/{debug}"), &input);
+            load.push(debug.to_str().unwrap().to_owned());
+        }
+        run(&store, &load.iter().map(String::as_str).collect::<Vec<_>>());
+        for view in ["", "--readable"] {
+            for &(name, parameters, order) in functions {
+                let mut args = vec!["decompile", path, name];
+                args.extend(Some(view).filter(|view| !view.is_empty()));
+                let shown = run(&store, &args);
+                let text = shown["pseudocode"].as_str().unwrap();
+                let start = text
+                    .find(&format!("{name}{parameters}"))
+                    .unwrap_or_else(|| panic!("{file} {name}: {text}"));
+                let mut rest = &text[start..];
+                assert!(
+                    !rest.contains("__m128 x") && !rest.contains("__m128d x"),
+                    "{text}"
+                );
+                for part in order {
+                    let at = rest
+                        .find(part)
+                        .unwrap_or_else(|| panic!("{file} {name}, `{part}`: {text}"));
+                    rest = &rest[at + part.len()..];
+                }
+                // The conversion is printed once per instruction.
+                let twice = name == "round_twice" && file == "rounding.dll";
+                let rounds = text.matches("_mm_cvts").count();
+                if order.iter().any(|part| part.contains("_mm_cvts")) {
+                    assert_eq!(rounds, if twice { 2 } else { 1 }, "{file} {name}: {text}");
+                }
+            }
+        }
+        // Without the types the parameter is the lane that is read.
+        for (name, header) in [
+            ("float_param", "(float xmm0)"),
+            ("float_sum", "(float xmm0)"),
+        ] {
+            let shown = run(&store, &["decompile", path, name, "--no-types"]);
+            let text = shown["pseudocode"].as_str().unwrap();
+            assert!(text.contains(header), "{file} {name}: {text}");
+        }
+    }
+}

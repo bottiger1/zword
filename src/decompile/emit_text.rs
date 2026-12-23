@@ -1021,6 +1021,8 @@ struct Printer<'a> {
     /// A memory source operand is printed as a vector of this type, and
     /// whether its instruction requires the address to be aligned.
     vector_source: Option<(vector::Domain, bool)>,
+    /// A memory source operand is printed as a `float` or `double`.
+    lane_source: bool,
     /// The one result of the effect about to be printed is given to a
     /// variable of this vector type: an integer register result is
     /// converted to it.
@@ -2073,7 +2075,7 @@ impl Printer<'_> {
     }
 
     /// Print `id` right after a cast to `intN_t` (N = `bits`) when it is
-    /// a conversion of a number to that type: `(int32_t)(uint32_t)(int32_t)f`
+    /// a truncating conversion to that type: `(int32_t)(uint32_t)(int32_t)f`
     /// is `(int32_t)f`, as the cast just printed is the conversion itself.
     /// False, printing nothing, otherwise. (A caller that leaves its cast
     /// out for an operand already of the type prints the conversion whole.)
@@ -2084,7 +2086,7 @@ impl Printer<'_> {
             && self.bits(id) == bits
             && matches!(
                 float::x86_float_op(self.function, id),
-                Some((op, _, Some(width))) if op.to_integer() && width == bits
+                Some((crate::ir::X86FloatOp::ToSignedTruncate, _, Some(width))) if width == bits
             ))
         {
             return false;
@@ -4337,7 +4339,14 @@ impl Printer<'_> {
 
     /// `__effect(reg=value, ...)` of an effect intrinsic: with `.reg` for
     /// one result, or `&reg=var` arguments for several.
-    fn intrinsic_effect(&mut self, line: &mut Line, id: ValueId, results: &[(ValueId, VarIx)]) {
+    /// `folded`: printed in an operand's place, not as a statement.
+    fn intrinsic_effect(
+        &mut self,
+        line: &mut Line,
+        id: ValueId,
+        results: &[(ValueId, VarIx)],
+        folded: bool,
+    ) {
         let function = self.function;
         let value = function.value(id);
         let Op::Intrinsic { name, args } = &value.op else {
@@ -4460,7 +4469,9 @@ impl Printer<'_> {
             first: first_source,
         } = effect.as_ref()
         {
-            if self.packed_conversion(line, id, effect.as_ref(), results) {
+            if self.packed_conversion(line, id, effect.as_ref(), results)
+                || self.rounding_conversion(line, id, effect.as_ref(), results, folded)
+            {
                 return;
             }
             vector_cast(self, line);
@@ -5063,6 +5074,133 @@ impl Printer<'_> {
         true
     }
 
+    /// CVTSS2SI or CVTSD2SI whose register result alone is read, as the
+    /// intrinsic of the instruction on the lane:
+    /// `(uint32_t)_mm_cvtss_si32(_mm_set_ss(x))`. It rounds as MXCSR says at
+    /// that moment, which a call or an instruction may change, so it stays an
+    /// effect: it is printed where the instruction stands among them, and is
+    /// never a value that moves to its reader.
+    fn rounding_conversion(
+        &mut self,
+        line: &mut Line,
+        id: ValueId,
+        effect: &Effect,
+        results: &[(ValueId, VarIx)],
+        folded: bool,
+    ) -> bool {
+        let Effect::X86Float {
+            op: crate::ir::X86FloatOp::ToSigned,
+            bits,
+            integer_bits: Some(width),
+            register,
+            source,
+            ..
+        } = effect
+        else {
+            return false;
+        };
+        let (name, single) = match (bits, width) {
+            (32, 32) => ("_mm_cvtss_si32", "_mm_set_ss"),
+            (32, 64) => ("_mm_cvtss_si64", "_mm_set_ss"),
+            (64, 32) => ("_mm_cvtsd_si32", "_mm_set_sd"),
+            (64, 64) => ("_mm_cvtsd_si64", "_mm_set_sd"),
+            _ => return false,
+        };
+        let function = self.function;
+        let value = function.value(id);
+        let Op::Intrinsic {
+            name: intrinsic,
+            args,
+        } = &value.op
+        else {
+            return false;
+        };
+        let Some(IntrinsicDef::Effect { reads, writes, .. }) =
+            function.intrinsics.get(*intrinsic as usize)
+        else {
+            return false;
+        };
+        let &[(bind, var)] = results else {
+            return false;
+        };
+        let written = match function.value(bind).op {
+            Op::Result { index, .. } => writes.get(usize::from(index)).copied(),
+            _ => None,
+        };
+        let read_of = |root: &str| {
+            reads
+                .iter()
+                .zip(args.iter())
+                .find(|&(&var, _)| function.var_name(var) == root)
+                .map(|(_, &arg)| arg)
+        };
+        let entry_mxcsr = read_of("mxcsr").is_some_and(|arg| {
+            matches!(function.value(arg).op, Op::LiveIn(var) if function.var_name(var) == "mxcsr")
+        });
+        let IrValue::Read { location } = source else {
+            return false;
+        };
+        if !self.floats
+            || !entry_mxcsr
+            || written.map(|var| function.var_name(var)).as_deref() != Some(register.root.as_str())
+        {
+            return false;
+        }
+        let operand = match location.as_ref() {
+            Location::Register { slice } if slice.low_bit == 0 => {
+                match read_of(slice.root.as_str()).filter(|&operand| self.bits(operand) == 128) {
+                    Some(operand) => Some(operand),
+                    None => return false,
+                }
+            }
+            Location::Memory { .. } => None,
+            _ => return false,
+        };
+        let (at, tokens) = (line.text.len(), line.tokens.len());
+        // A cast to the integer's width printed just before it reads the
+        // intrinsic's `int` or `long long` directly.
+        let cast_before = folded
+            && ["int", "uint"]
+                .iter()
+                .any(|kind| line.text.ends_with(&format!("({kind}{width}_t)")));
+        let parens = folded && !cast_before;
+        if parens {
+            line.text.push('(');
+            let held = self.tree.vars.get(var as usize).map(|var| var.bits);
+            if held.is_some_and(|held| held > *width) {
+                self.cast(line, id, "uint64_t");
+            }
+        }
+        if !cast_before {
+            self.cast(line, id, &format!("uint{width}_t"));
+        }
+        self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
+        line.text.push('(');
+        self.token(
+            line,
+            single,
+            TokenKind::Intrinsic,
+            value.origin,
+            value.basis,
+        );
+        line.text.push('(');
+        match operand {
+            Some(operand) => self.low_lane(line, operand, *bits, TOP),
+            None => {
+                self.lane_source = true;
+                let shown = self.source_operand(line, source, *bits, reads, args, false);
+                self.lane_source = false;
+                if !shown {
+                    line.text.truncate(at);
+                    line.tokens.truncate(tokens);
+                    return false;
+                }
+            }
+        }
+        line.text.push_str(if parens { ")))" } else { "))" });
+        true
+    }
+
     fn spu_quadword_address(
         &mut self,
         line: &mut Line,
@@ -5276,6 +5414,10 @@ impl Printer<'_> {
                                 let _ = write!(line.text, "*({name}*)");
                                 ""
                             }
+                            None if self.lane_source => {
+                                let _ = write!(line.text, "*({}*)", float::float_type(bits));
+                                ""
+                            }
                             None => {
                                 let _ = write!(line.text, "src=*({}*)", type_name(bits));
                                 ""
@@ -5353,7 +5495,7 @@ impl Printer<'_> {
             },
             Op::Intrinsic { .. } => {
                 let var = self.tree.var(bind).unwrap_or(0);
-                self.intrinsic_effect(line, id, &[(bind, var)]);
+                self.intrinsic_effect(line, id, &[(bind, var)], true);
             }
             _ => self.token(
                 line,
@@ -5771,7 +5913,7 @@ impl Printer<'_> {
                     // A packed conversion read for its low lane: the scalar.
                     self.low_lane_in(&mut line, *bind, bits, TERNARY, true);
                 } else {
-                    self.intrinsic_effect(&mut line, id, &results);
+                    self.intrinsic_effect(&mut line, id, &results, false);
                 }
                 self.effect_vector = None;
             }
@@ -9518,6 +9660,7 @@ fn emit_tree(
             lane_read: None,
             reads: vector::ReadLog::new(tree.vars.len()),
             vector_source: None,
+            lane_source: false,
             effect_vector: None,
             trailing: None,
             memcmp_vars: {

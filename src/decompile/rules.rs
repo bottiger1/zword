@@ -1910,8 +1910,9 @@ fn direction_update(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
 /// result, the lane inserted into the register's other bits. Only where
 /// nothing reads the MXCSR flags the operation adds to (the update is gone,
 /// `condense_status`) and the MXCSR it reads is the function's entry value,
-/// which the text assumes is the default. CVTSS2SI/CVTSD2SI then round to
-/// nearest. Packed operations stay effects.
+/// which the text assumes is the default. CVTSS2SI/CVTSD2SI, which round by
+/// MXCSR.RC, stay effects: a value would move over a call that sets it. So do
+/// packed operations.
 fn x86_float_value(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     let Op::Result { of, index: 0 } = cx.op(v) else {
         return None;
@@ -1928,7 +1929,7 @@ fn x86_float_value(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     else {
         return None;
     };
-    if op.is_packed() || writes.len() != 1 {
+    if op.is_packed() || op == X86FloatOp::ToSigned || writes.len() != 1 {
         return None;
     }
     let left_root = first.as_deref().unwrap_or(&register).root.clone();
