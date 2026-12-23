@@ -4896,10 +4896,15 @@ pub(crate) fn native(
                                 else {
                                     return BTreeMap::new();
                                 };
+                                let mut told = BTreeMap::new();
                                 super::register_flow::after_calls(
                                     &ir,
                                     convention,
-                                    |callee| callees.argument_uses(callee, convention).destroyed,
+                                    |callee| {
+                                        *told.entry(callee).or_insert_with(|| {
+                                            calls::at_call(callee, convention, callees)
+                                        })
+                                    },
                                     |slot| {
                                         callees.slot_name(slot).is_some_and(|name| {
                                             super::callees::keeps_registers(&name)

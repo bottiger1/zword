@@ -1835,11 +1835,12 @@ fn untouched_floats(function: &Function, site: &CallSite, callees: &dyn CalleeSo
     reads_address(function, site, convention).map_or(0, |address| {
         let untouched =
             callees.left_alone(address, convention) >> super::register_flow::UNTOUCHED_SHIFT;
-        let takes_rcx = untouched & 1 != 0
-            && callees
-                .argument_reads(address, convention)
-                .is_some_and(|reads| reads & 1 != 0);
-        if takes_rcx { untouched } else { untouched & !1 }
+        match convention {
+            CallConvention::MicrosoftX64 => {
+                untouched & !maybe_handed_back(address, convention, callees)
+            }
+            _ => untouched & !super::register_flow::result_vectors(convention),
+        }
     })
 }
 
@@ -1900,6 +1901,203 @@ fn numbers_left_out(
     let shown = args.iter().filter(|arg| arg.float.is_some()).count();
     (variadic || unknown)
         && vector_count(function, site).map_or(variadic, |count| usize::from(count) > shown)
+}
+
+/// The argument registers among `kept` (`CalleeSource::left_alone`), in the
+/// layout of `register_flow::AfterCalls`.
+fn kept_arguments(kept: u32, convention: CallConvention) -> u32 {
+    if kept == 0 {
+        return 0;
+    }
+    argument_registers(convention)
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| {
+            super::register_flow::number(name).is_some_and(|number| kept & (1 << number) != 0)
+        })
+        .fold((kept >> 16 & 0xff) << 8, |mask, (index, _)| {
+            mask | 1 << index
+        })
+}
+
+/// The XMM registers (bit N for XMM N) in which the function at `address`,
+/// whose code leaves them alone, may take a number to return it: `float
+/// same(float x) { return x; }` has no instruction for it. One that reads its
+/// first argument in RCX has none in XMM0 (Microsoft x64). Under System V the
+/// position says nothing; one that reads no argument register at all may well
+/// be such a function.
+fn maybe_handed_back(address: u64, convention: CallConvention, callees: &dyn CalleeSource) -> u32 {
+    let first = match convention {
+        CallConvention::MicrosoftX64 => 1,
+        _ => (1 << argument_registers(convention).len()) - 1,
+    };
+    if callees
+        .argument_reads(address, convention)
+        .is_some_and(|reads| reads & first != 0)
+    {
+        0
+    } else {
+        super::register_flow::result_vectors(convention)
+    }
+}
+
+/// The XMM registers (bit N for XMM N) of the argument positions that the
+/// direct callee of `site` reads in their integer register: under Microsoft
+/// x64 a position is passed in one of the two.
+fn integer_positions(function: &Function, site: &CallSite, callees: &dyn CalleeSource) -> u8 {
+    let convention = CallConvention::MicrosoftX64;
+    if site.convention != Some(convention) {
+        return 0;
+    }
+    reads_address(function, site, convention)
+        .and_then(|address| callees.argument_reads(address, convention))
+        .map_or(0, |reads| {
+            (reads & !(reads >> super::callee_reads::FLOAT_READS_SHIFT) & 0xf) as u8
+        })
+}
+
+/// What a call of the function at `address` does with the argument registers
+/// (`register_flow::after_calls`).
+pub(super) fn at_call(
+    address: u64,
+    convention: CallConvention,
+    callees: &dyn CalleeSource,
+) -> super::register_flow::AtCall {
+    let keeps = kept_arguments(callees.left_alone(address, convention), convention);
+    let reads = callees.argument_reads(address, convention);
+    let uses = callees.argument_uses(address, convention);
+    super::register_flow::AtCall {
+        destroys: uses.destroyed,
+        keeps,
+        takes: reads.map_or(0, |reads| {
+            reads & 0xff
+                | (reads >> super::callee_reads::FLOAT_READS_SHIFT & 0xff
+                    | listed_floats(uses.listed))
+                    << 8
+        }),
+    }
+}
+
+/// The XMM registers (bit N for XMM N) of a header's registers `listed`
+/// (`ArgumentUses::listed`).
+fn listed_floats(listed: u32) -> u32 {
+    // A function without an answer of its own has all of them.
+    let floats = listed >> 8 & 0xff;
+    if floats == 0xff { 0 } else { floats }
+}
+
+/// The XMM registers (bit N for XMM N) the header of the function at
+/// `address` has as parameters without an instruction that computes with them
+/// (`if (p->n > 3) return d;`), 0 where nothing says so.
+fn named_floats(address: u64, convention: CallConvention, callees: &dyn CalleeSource) -> u32 {
+    if callees.argument_reads(address, convention).is_none() {
+        return 0;
+    }
+    listed_floats(callees.argument_uses(address, convention).listed)
+}
+
+/// End `args`, inferred, before the registers that hold what this function
+/// keeps for itself over the call: the direct callee neither reads them nor
+/// writes them, and something after the call reads them there (`after`; GCC's
+/// `-fipa-ra`, MSVC within one unit). The first integer argument stays, and
+/// so does whatever stands before one the callee may take. Returns the XMM
+/// registers (bit N for XMM N) that hold such a value.
+fn kept_for_later(
+    function: &Function,
+    site: &CallSite,
+    args: &mut Vec<RecoveredArg>,
+    callees: &dyn CalleeSource,
+    after: &dyn Fn() -> Option<super::register_flow::AfterCalls>,
+) -> u8 {
+    let Some(convention) = site.convention.filter(|convention| {
+        matches!(
+            convention,
+            CallConvention::MicrosoftX64 | CallConvention::SysvAmd64
+        )
+    }) else {
+        return 0;
+    };
+    let Target::Direct { address } = site.target else {
+        return 0;
+    };
+    let numbered = args.iter().any(|arg| arg.float.is_some());
+    if args.len() < 2 && !numbered {
+        return 0;
+    }
+    let left = callees.left_alone(address, convention);
+    let keeps = kept_arguments(left, convention) & if numbered { !0 } else { 0xff };
+    if keeps & !1 == 0 {
+        return 0;
+    }
+    let uses = callees.argument_uses(address, convention);
+    let told = told_arguments(function, site, None, callees);
+    let whole = (1u32 << argument_registers(convention).len()) - 1;
+    // RDX behind an unread register: that it may still be there when the
+    // callee returns makes it no argument.
+    let unread = (uses.unread | u32::from(uses.high_result) << 2) & whole;
+    let untouched = left >> super::register_flow::UNTOUCHED_SHIFT
+        & 0xff
+        & !maybe_handed_back(address, convention, callees);
+    let free = keeps & (unread | untouched << 8);
+    if free == 0 {
+        return 0;
+    }
+    let bit = |arg: &RecoveredArg| {
+        let ArgPlace::Register(var) = arg.place else {
+            return None;
+        };
+        if arg.float.is_some() {
+            let name = function.var_name(var);
+            let index = name.strip_prefix("xmm")?.parse::<u32>().ok()?;
+            return (index < 8 && index >= u32::from(told.floats)).then_some(8 + index);
+        }
+        argument_registers(convention)
+            .iter()
+            .position(|root| register(function, root) == Some(var))
+            .filter(|&index| index > 0 && index >= usize::from(told.least))
+            .map(|index| index as u32)
+    };
+    if !args
+        .iter()
+        .any(|arg| bit(arg).is_some_and(|bit| free & (1 << bit) != 0))
+    {
+        return 0;
+    }
+    let needed = after().map_or(0, |after| after.needed) & free;
+    let end = |args: &mut Vec<RecoveredArg>, range: std::ops::Range<usize>| {
+        let mut from = range.end;
+        for index in range.clone().rev() {
+            let Some(bit) = bit(&args[index]) else {
+                break;
+            };
+            let ArgPlace::Register(var) = args[index].place else {
+                break;
+            };
+            // One before it that this function received and the callee does
+            // not read is listed for the sake of the last alone.
+            if needed & (1 << bit) == 0
+                && (from == range.end
+                    || (unread | untouched << 8) & (1 << bit) == 0
+                    || !entry_on_every_path(function, var, args[index].value))
+            {
+                break;
+            }
+            from = index;
+        }
+        args.drain(from..range.end);
+    };
+    let numbers = match convention {
+        CallConvention::SysvAmd64 => args
+            .iter()
+            .rev()
+            .take_while(|arg| arg.float.is_some())
+            .count(),
+        _ => 0,
+    };
+    let integers = args.len() - numbers;
+    end(args, integers..integers + numbers);
+    end(args, 0..integers);
+    (needed >> 8) as u8
 }
 
 /// End the list `floats`, by XMM register, before the `untouched` ones that
@@ -2344,8 +2542,10 @@ pub struct RecoveredCall {
     #[serde(skip)]
     pub(super) float_untouched: u8,
     /// The XMM argument registers past the numbers the callee's own symbols
-    /// say it takes, none of which its code reads either: what one holds is
-    /// no argument, and nothing is left out by not showing it.
+    /// say it takes, none of which its code reads either, and those of the
+    /// positions it reads in the integer register (`integer_positions`):
+    /// what one holds is no argument, and nothing is left out by not showing
+    /// it.
     #[serde(skip)]
     pub(super) float_past: u8,
     #[serde(skip)]
@@ -4899,6 +5099,11 @@ fn sysv_float_arguments(
         .unwrap_or(0);
     let reads = mask >> super::callee_reads::FLOAT_READS_SHIFT
         | ((1u32 << told.floats.max(used).min(8)) - 1);
+    let named = std::cell::LazyCell::new(|| {
+        reads_address(function, site, CallConvention::SysvAmd64).map_or(0, |address| {
+            named_floats(address, CallConvention::SysvAmd64, callees)
+        })
+    });
     let mut entries: Vec<Option<(&Arg, ValueId, FloatLane)>> =
         super::ssa_build::SYSV_FLOAT_ARGUMENTS
             .iter()
@@ -4909,7 +5114,14 @@ fn sysv_float_arguments(
                     .args
                     .iter()
                     .find(|arg| arg.loc == ArgLoc::Register(var))?;
-                match float_held(function, arg) {
+                let held = float_held(function, arg);
+                // One only named in the callee's header needs a value here.
+                let reads = match held {
+                    Held::Unknown => reads,
+                    _ if reads & (1 << index) != 0 => reads,
+                    _ => reads | *named,
+                };
+                match held {
                     // A register the callee reads is its argument whatever it
                     // holds: one the text cannot say leaves the function
                     // partial rather than the argument out.
@@ -4949,6 +5161,7 @@ fn sysv_float_arguments(
     if entries.iter().all(Option::is_none) {
         return Vec::new();
     }
+    let reads = reads | *named;
     let count = entries
         .iter()
         .enumerate()
@@ -7012,12 +7225,22 @@ fn describe(
             function, site, frame, prototype, callees, further, calls_at, tail,
         )
     };
+    let mut float_kept = 0;
     if explicit_call_arguments
         && arity == Source::Heuristic
         && prototype.is_none()
         && declared_numbers.is_none()
     {
         carried_over(function, site, &mut args, callees, after);
+    }
+    if explicit_call_arguments
+        && matches!(arity, Source::Heuristic | Source::Summary)
+        && prototype.is_none()
+        && declared_numbers.is_none()
+        && contract_arg.is_none()
+        && objc_arc.is_none()
+    {
+        float_kept = kept_for_later(function, site, &mut args, callees, after);
     }
     // Keep the candidate ABI inputs for use analysis and the recovered
     // caller signature. The selector stub does not establish the argument
@@ -7227,11 +7450,12 @@ fn describe(
     );
     RecoveredCall {
         float_withheld,
-        float_untouched: untouched_floats(function, site, callees) as u8,
+        float_untouched: untouched_floats(function, site, callees) as u8 | float_kept,
         float_past: told_arguments(function, site, prototype, callees)
             .floats_most
             .and_then(|most| 0xff_u8.checked_shl(most.into()))
-            .unwrap_or(0),
+            .unwrap_or(0)
+            | integer_positions(function, site, callees),
         instruction,
         kind,
         name,
