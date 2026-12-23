@@ -26,7 +26,7 @@ use std::collections::HashMap;
 
 use crate::ir::FunctionIr;
 
-use super::emit::Cond;
+use super::emit::{Cond, Stmt};
 use super::emit_text::{self, Piece, Recorded, label_name, landing_name};
 use super::eval::{self, Exit, ExitStep, StopReason, TreeDriver, TreeTrace};
 use super::hir::{BlockId, Function, ValueId};
@@ -1004,6 +1004,42 @@ fn parse(recorded: &Recorded) -> Result<Program, String> {
     })
 }
 
+/// Whether the text assigns the old value of each atomic operation before
+/// it prints what is computed from it. The old value is assigned where the
+/// operation prints, at its store; the runs below follow the statements,
+/// where its load comes first.
+fn atomics_in_order(function: &Function, recorded: &Recorded) -> Result<(), String> {
+    if function.atomics.is_empty() {
+        return Ok(());
+    }
+    let mut waiting = Vec::new();
+    for (line, run) in recorded.runs.iter().enumerate() {
+        for piece in run {
+            match piece {
+                Piece::Stmt {
+                    stmt: Stmt::Assign { value, .. },
+                    ..
+                } => {
+                    if waiting
+                        .iter()
+                        .any(|form: &&super::x86_atomic::Form| form.chain.contains(value))
+                    {
+                        return err(line, "a value of an atomic operation prints before it");
+                    }
+                    waiting
+                        .extend((function.atomics.iter()).filter(|form| form.old == Some(*value)));
+                }
+                Piece::Stmt {
+                    stmt: Stmt::Effect { value, .. },
+                    ..
+                } => waiting.retain(|form| form.store != *value),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Run statements; the reason the run stopped, if it did.
 fn run_pieces(driver: &mut TreeDriver<'_>, pieces: &[Piece]) -> Result<Option<StopReason>, String> {
     for piece in pieces {
@@ -1204,6 +1240,9 @@ pub fn check(ir: &FunctionIr, output: &Output, seeds: std::ops::Range<u64>) -> T
             "{} hidden register saves are on no line",
             recorded.orphans
         ));
+    }
+    if let Err(error) = atomics_in_order(function, &recorded) {
+        return TextCheck::Failed(error);
     }
     let program = match parse(&recorded) {
         Ok(program) => program,

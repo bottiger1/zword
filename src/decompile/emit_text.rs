@@ -891,8 +891,10 @@ struct Printer<'a> {
     /// value, held back until the operation has printed
     /// (`atomic_operation`).
     after_atomic: Vec<(usize, Stmt)>,
-    /// The stores of the atomic operations printed so far.
-    atomics_printed: Vec<ValueId>,
+    /// The store of the atomic operation that just printed, while the
+    /// assignments held back for it print. (Not all that printed so far: a
+    /// copied tail prints the operation, and what waits for it, again.)
+    atomic_done: Option<ValueId>,
     /// What each pushed line runs, when recording.
     runs: Vec<Vec<Piece>>,
     /// Hidden stores and memory joins attached to no line.
@@ -5515,14 +5517,15 @@ impl Printer<'_> {
         }
     }
 
-    /// Whether `value` is computed from the old value of an atomic
-    /// operation whose store has not printed: its assignment follows the
-    /// operation's.
+    /// Whether `value` is computed between the old value of an atomic
+    /// operation and its store (`x86_atomic::Form::chain`), so that each
+    /// time the operation prints, the assignment follows it: until then
+    /// the variable of the old value has none.
     fn waits_for_atomic(&self, value: ValueId) -> bool {
         self.function.atomics.iter().any(|form| {
             form.old.is_some_and(|old| old != value)
                 && form.chain.contains(&value)
-                && !self.atomics_printed.contains(&form.store)
+                && self.atomic_done != Some(form.store)
         })
     }
 
@@ -5608,7 +5611,6 @@ impl Printer<'_> {
                 if let Some(form) = function.atomic(id) {
                     self.atomic_operation(&mut line, form);
                 }
-                self.atomics_printed.push(id);
             }
             Op::Store { addr, v, .. } => {
                 let bits = self.bits(*v);
@@ -5960,10 +5962,12 @@ impl Printer<'_> {
                 }),
             });
         self.push(line);
-        if self.atomics_printed.last() == Some(&id) {
+        if function.atomic(id).is_some() {
+            self.atomic_done = Some(id);
             for (indent, statement) in std::mem::take(&mut self.after_atomic) {
                 self.statement(indent, &statement);
             }
+            self.atomic_done = None;
         }
         for (bind, var) in after {
             let source = function.value(bind);
@@ -9649,7 +9653,7 @@ fn emit_tree(
             record,
             hidden: Vec::new(),
             after_atomic: Vec::new(),
-            atomics_printed: Vec::new(),
+            atomic_done: None,
             runs: Vec::new(),
             orphans: 0,
             orphan_joins: 0,
