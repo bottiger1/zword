@@ -6238,11 +6238,13 @@ fn first_slot_offset(
 /// it to a member function that ignores its object.
 ///
 /// A parameter of the function's own that is listed only because a register
-/// past it is, is as doubtful as that register.
+/// past it is, is as doubtful as that register: `behind` says that such a
+/// one was taken from the end of the list ([`kept_for_later`]).
 fn leftovers(
     function: &Function,
     site: &CallSite,
     args: &[RecoveredArg],
+    behind: bool,
     callees: &dyn CalleeSource,
 ) -> (usize, usize, usize) {
     let Some(convention) = site.convention.filter(|convention| {
@@ -6312,7 +6314,7 @@ fn leftovers(
             .map_or(usize::MAX, |(index, _)| index)
     };
     let last = |wanted: &dyn Fn(usize, &RecoveredArg) -> bool| {
-        let mut any = false;
+        let mut any = behind;
         args.iter()
             .rev()
             .take_while(|arg| {
@@ -7487,6 +7489,8 @@ fn describe(
                 _ => 0,
             };
             let integers = args.len() - numbers;
+            // One kept over the call may be the callee's all the same.
+            let numbers = numbers + kept.numbers.len();
             // Beside a number, an integer register the callee is proven not to
             // use is no argument it needs, the first one included.
             let ignored = if numbers == 0 {
@@ -7494,7 +7498,13 @@ fn describe(
             } else {
                 unread_arguments(function, site, &args[..integers], callees)
             };
-            let (unread, bases, doubtful) = leftovers(function, site, &args[..integers], callees);
+            let (unread, bases, doubtful) = leftovers(
+                function,
+                site,
+                &args[..integers],
+                !kept.integers.is_empty(),
+                callees,
+            );
             // The header names the last registers of a list: before numbers
             // those are marked instead.
             let (unread, bases) = if numbers == 0 {

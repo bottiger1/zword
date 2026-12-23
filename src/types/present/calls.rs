@@ -1105,6 +1105,91 @@ impl Context<'_> {
         }
     }
 
+    /// Whether the text names `register`, a parameter of the stored header
+    /// that the prototype does not have, only as arguments of direct calls
+    /// that nothing shows the callee to take ([`Self::takes_argument`]).
+    pub(super) fn only_guessed(&self, lines: &[SourceLine], register: &str) -> bool {
+        self.dropped_params.iter().any(|name| name == register)
+            && self.forwarded_only.get(register) == Some(&true)
+            && lines
+                .iter()
+                .filter(|line| !line.text.starts_with("//") && !line.text.ends_with(") {"))
+                .all(|line| {
+                    line.tokens
+                        .iter()
+                        .filter(|token| token.kind == TokenKind::Param)
+                        .map(|token| (token.start as usize, usize::from(token.len)))
+                        .filter(|&(at, len)| line.text.get(at..at + len) == Some(register))
+                        .all(|(at, _)| !self.takes_argument(line, at))
+                })
+    }
+
+    /// Whether the callee of the call on `line` with a whole argument at
+    /// `at` is known to take it: its prototype has a parameter in the
+    /// register, or its code reads as many. One the text marks as a guess
+    /// (`/*?*/`, `/* rdx=v1? */`) is not.
+    fn takes_argument(&self, line: &SourceLine, at: usize) -> bool {
+        let text = line.text.as_str();
+        // The innermost call around it.
+        let call = line
+            .tokens
+            .iter()
+            .filter(|token| matches!(token.kind, TokenKind::Function | TokenKind::Import))
+            .filter_map(|token| {
+                let after = token.start as usize + usize::from(token.len);
+                let (spans, close) = argument_list(text, after)?;
+                (after < at && at < close).then_some((after, token, spans))
+            })
+            .max_by_key(|call| call.0);
+        let Some((_, token, spans)) = call else {
+            return true;
+        };
+        let Some(position) = spans.iter().position(|&(from, to)| from <= at && at < to) else {
+            // In the note that ends the list.
+            return false;
+        };
+        let argument = |index: usize| text[spans[index].0..spans[index].1].trim();
+        if argument(position).contains("/*?*/") {
+            return false;
+        }
+        let Some(EntityRef::Address { address }) = token.entity else {
+            return false;
+        };
+        let callee = self.bound_callees.get(&address).copied().unwrap_or(address);
+        let is_number = |index: usize| {
+            ["/*xmm", "/*float*/", "/*double*/", "xmm"]
+                .iter()
+                .any(|form| argument(index).starts_with(form))
+        };
+        // Microsoft x64 counts every argument; System V each class alone.
+        let number = is_number(position);
+        let place = if self.abi.name == "win64" {
+            position
+        } else {
+            (0..position)
+                .filter(|&index| is_number(index) == number)
+                .count()
+        };
+        let reads = self.callee_reads(callee, 0..0, false);
+        match flow::Stated::signature(self, callee) {
+            Some(signature) => {
+                let arrives = if number {
+                    format!("xmm{place}")
+                } else {
+                    match store::argument_registers(&self.abi).get(place) {
+                        Some(register) => (*register).to_owned(),
+                        None => return true,
+                    }
+                };
+                self.parameter_registers(&signature)
+                    .iter()
+                    .any(|(register, _)| *register == arrives)
+                    || reads.is_some_and(|reads| reads.count > signature.params.len())
+            }
+            None => reads.is_some_and(|reads| reads.count > place),
+        }
+    }
+
     /// Whether `value`, which the text gives an XMM register, is a number of
     /// `size` bytes: not the register's bits.
     fn holds_number(&self, value: &str, size: u64) -> bool {

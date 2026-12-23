@@ -48,11 +48,17 @@ impl Fixture {
     }
 
     fn text(&self, function: &str) -> String {
+        self.view(function, &["--no-pdb"])
+    }
+
+    fn view(&self, function: &str, flags: &[&str]) -> String {
         let output = Command::new(env!("CARGO_BIN_EXE_zword"))
             .env("ZWORD_SYMBOL_PATH", "")
             .arg("decompile")
             .arg(&self.image)
-            .args([function, "--text", "--no-pdb", "--store"])
+            .args([function, "--text"])
+            .args(flags)
+            .arg("--store")
             .arg(&self.store)
             .output()
             .unwrap();
@@ -261,4 +267,63 @@ fn without_types_a_kept_register_is_a_possible_argument() {
         text.contains(&format!("plain(rdi, rsi /* xmm0={value}? */)")),
         "{text}"
     );
+}
+
+/// The parameters in the header of `function`.
+fn parameters(text: &str, function: &str) -> Vec<String> {
+    let name = format!("{function}(");
+    let header = text
+        .lines()
+        .find(|line| !line.starts_with(' ') && line.contains(&name) && line.contains(") {"))
+        .unwrap_or_else(|| panic!("no header: {text}"));
+    let list = &header[header.find(&name).unwrap() + name.len()..header.find(") {").unwrap()];
+    list.split(", ")
+        .map(|parameter| parameter.replace("long long", "ll"))
+        .collect()
+}
+
+/// RDX, which the caller of `two` left there, is scratch to the function
+/// `two` calls while `p` waits in RCX: no argument of that call and no
+/// parameter of `two`. Debug information lists every parameter: a register
+/// that a call only may pass adds none, whatever the call shows.
+#[test]
+fn a_scratch_register_before_a_kept_one_is_no_parameter() {
+    let source: [(&str, &[&str]); 4] = [
+        ("two", &["ll *p", "ll b"]),
+        ("three", &["ll *p", "ll b", "double x"]),
+        ("four", &["ll *p", "double x", "ll b"]),
+        ("five", &["ll *p", "int i", "ll a", "ll b"]),
+    ];
+    for image in ["scratch-o2.so", "scratch-o3.so", "scratch.dll"] {
+        let fixture = Fixture::typed(image);
+        for view in [&["--no-pdb"][..], &["--no-pdb", "--readable"]] {
+            for (function, declared) in source {
+                let text = fixture.view(function, view);
+                assert_eq!(
+                    parameters(&text, function),
+                    declared,
+                    "{image} {view:?}: {text}"
+                );
+            }
+        }
+        for view in [&["--no-types"][..], &["--no-types", "--readable"]] {
+            for (function, count) in [("two", 2), ("three", 3), ("four", 3)] {
+                let text = fixture.view(function, view);
+                assert_eq!(
+                    parameters(&text, function).len(),
+                    count,
+                    "{image} {view:?}: {text}"
+                );
+                if function == "two" && !image.ends_with(".dll") {
+                    let passed = arguments(&text, "second_kept");
+                    assert_eq!(passed.len(), 2, "{image} {view:?}: {text}");
+                }
+            }
+        }
+    }
+    // What the header leaves out and the text still names is said.
+    let text = Fixture::typed("scratch-o2.so").text("five");
+    if text.contains("*/ xmm0") {
+        assert!(text.contains("xmm0 read as the caller left it"), "{text}");
+    }
 }

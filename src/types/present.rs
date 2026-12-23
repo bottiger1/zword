@@ -1873,7 +1873,12 @@ fn apply_under(
     let declares = kept == Header::Stored
         || signature.is_none()
         || match prototype_line {
-            Some(index) => context.declares_parameters(lines, &edits, index),
+            Some(index) => {
+                let stated = signature
+                    .as_ref()
+                    .is_some_and(|(_, _, source)| source == store::DEBUG_INFO);
+                context.declares_parameters(lines, &edits, index, stated)
+            }
             None => !lines.iter().any(|line| own_header(line, entry)),
         } && referred;
     Some(Applied {
@@ -3398,11 +3403,17 @@ impl Context<'_> {
     /// declared and the prototype has no parameter for (an argument passed
     /// by reference, a wider read of one than its type) would be declared
     /// nowhere, its element size or structure with it.
+    ///
+    /// `stated`: the prototype is debug information's, which lists every
+    /// parameter the function has. A register it has none for is no
+    /// parameter because calls may pass it on ([`Self::only_guessed`]): the
+    /// `// assumes:` line says that it is read as the caller left it.
     fn declares_parameters(
         &self,
         lines: &[SourceLine],
         edits: &[Vec<LineEdit>],
         header: usize,
+        stated: bool,
     ) -> bool {
         let code = |index: usize| {
             let text = edited_line(&lines[index], &edits[index]);
@@ -3438,7 +3449,8 @@ impl Context<'_> {
                         !(was && shown != name && used.contains(name))
                             && (!used.contains(shown.as_str())
                                 || declared.contains(shown.as_str())
-                                || !was && shown == name)
+                                || !was && shown == name
+                                || stated && shown == name && self.only_guessed(lines, name))
                     })
             })
     }
@@ -4897,6 +4909,8 @@ impl Context<'_> {
     /// - arguments after the parameters of a prototype without `...` go
     ///   (into `removed`), where each is a value computed without a load,
     ///   a call or an assignment; otherwise the call stays as printed;
+    ///   So does the note of what is only possible after as many arguments
+    ///   as there are parameters;
     /// - fewer arguments than parameters: those the text names as only
     ///   possible (`/* rdx=v1? */`) in the registers of the parameters that
     ///   follow are passed ([`Self::possible_arguments`]). No other is made
@@ -4922,6 +4936,24 @@ impl Context<'_> {
         let kept_enums = self.enum_arguments.borrow().len();
         let folds = self.unseen_folds.borrow().clone();
         self.prototyped_call(text, after, callee, signature, out, removed);
+        // A note after as many arguments as the prototype has parameters
+        // goes, where the callee's own code, all of it, reads none of the
+        // registers it names.
+        let noted = calls::note_entries(text, after).len();
+        let parameters = signature.params.len();
+        if noted != 0
+            && !signature.variadic
+            && removed.len() > kept_removed
+            && call_arguments(text, after).is_some_and(|spans| {
+                let listed = |&&(from, to): &&(usize, usize)| !text[from..to].trim().is_empty();
+                spans.iter().filter(listed).count() == parameters
+            })
+            && !self
+                .callee_reads(callee, parameters..parameters + noted, true)
+                .is_some_and(|reads| reads.count <= parameters && reads.whole)
+        {
+            removed.truncate(kept_removed);
+        }
         // The callee's code is read only where the prototype changes the
         // call.
         if signature.variadic
@@ -4931,7 +4963,6 @@ impl Context<'_> {
         {
             return;
         }
-        let parameters = signature.params.len();
         let passed =
             if removed.len() == kept_removed {
                 parameters
@@ -5140,6 +5171,11 @@ impl Context<'_> {
                 was: String::new(),
             });
             return;
+        } else if count == listed
+            && !signature.variadic
+            && !calls::note_entries(text, after).is_empty()
+        {
+            removed.push((spans.last().map_or(after + 1, |span| span.1), close));
         }
         for (&(from, to), (size, float, pointer, ty)) in spans.iter().zip(&params) {
             let lead = text[from..to].len() - text[from..to].trim_start().len();
