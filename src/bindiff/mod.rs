@@ -21,6 +21,7 @@ mod matcher;
 mod result;
 mod runtime;
 mod shifts;
+mod source_pointers;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -1067,6 +1068,10 @@ fn finish_names(value: &mut Value, demangle: bool) {
     }
 }
 
+/// What [`assumed_counts`] calls the rows whose `writable_data` is
+/// `same_object_same_initial_content`.
+const WRITABLE_COUNT: &str = "writable data is the same object with the same initial content";
+
 /// Of the identical and same-code rows, how many rest on each stated
 /// assumption (their `assumes`): `{assumption: {"identical": n,
 /// "same_code": m}}`, with only the assumptions some row rests on. A
@@ -1083,7 +1088,9 @@ fn assumed_counts(diff: &Diff) -> Value {
         } else {
             "same_code"
         };
-        for assumption in matcher::assumptions(pair.assumes) {
+        let writable = (pair.assumes & matcher::WRITABLE != 0).then_some(WRITABLE_COUNT);
+        let assumptions = matcher::assumptions(pair.assumes);
+        for assumption in assumptions.into_iter().chain(writable) {
             let tally = counts
                 .entry(assumption)
                 .or_insert_with(|| json!({"identical": 0, "same_code": 0}));
@@ -1328,8 +1335,13 @@ impl Context<'_> {
         if pair.same_code || pair.unproven != 0 {
             row["unproven"] = json!(unproven::names(pair.unproven));
         }
-        if pair.assumes != 0 && (pair.identical || pair.same_code || binding) {
-            row["assumes"] = json!(matcher::assumptions(pair.assumes));
+        if pair.identical || pair.same_code || binding {
+            if pair.assumes & matcher::ASSUMPTIONS != 0 {
+                row["assumes"] = json!(matcher::assumptions(pair.assumes));
+            }
+            if pair.assumes & matcher::WRITABLE != 0 {
+                row["writable_data"] = json!(matcher::WRITABLE_STATE);
+            }
         }
         if pair.basis == basis::STRUCTURE {
             row["evidence"] = json!(source::names(pair.sources));

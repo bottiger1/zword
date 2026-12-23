@@ -959,3 +959,9 @@ gzip -9nf special_*.so
 #   for e in '' _edit; do for h in '' _fh3; do
 #     cl /nologo /O2 /EHsc /MD /LD ${h:+/d2FH4-} ${e:+/DEDIT} /Brepro /Tp handlers.cc /Fe:handlers$h$e.dll /link /Brepro
 #   done; done
+# pointers.cc, by g++ 13; and by cl 19.50.
+for e in base moved body slot grown_class entry grown_table text behind constructor thread handler initial; do
+  g++ -O2 -std=c++17 -w -fPIC -shared -fvisibility=hidden -Wl,-Bsymbolic -DEDIT_$e -o pointers_$e.so pointers.cc
+  # cl /nologo /O2 /std:c++17 /EHsc /MD /LD /w /DEDIT_$e /Brepro /Tp pointers.cc /Fe:pointers_$e.dll /link /Brepro
+done
+gzip -9nf pointers_*.so

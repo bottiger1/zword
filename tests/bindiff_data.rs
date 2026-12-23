@@ -945,7 +945,7 @@ fn rivals_that_do_the_same_are_paired_and_a_call_to_one_compares_by_what_it_does
             .collect()
     };
     // A caller whose call compares through its helper's pair: identical,
-    // or the same code for its data alone. g_check_first's message lies
+    // or the same code for its text alone. g_check_first's message lies
     // back to back with g_check_second's, which nothing proves apart from
     // it, so its text is not proven whole.
     let call_proven = |new: &str, caller: &str| {
@@ -961,7 +961,7 @@ fn rivals_that_do_the_same_are_paired_and_a_call_to_one_compares_by_what_it_does
         );
         answer["rows"].as_array().is_some_and(|rows| {
             rows.iter().any(|row| {
-                row["old"]["name"] == caller && row["unproven"] == serde_json::json!(["data"])
+                row["old"]["name"] == caller && row["unproven"] == serde_json::json!(["text_end"])
             })
         })
     };
@@ -7364,5 +7364,185 @@ fn an_exception_table_that_is_not_read_is_unproven() {
                 "{row}"
             );
         }
+    }
+}
+
+/// How the builds of pointers.cc compare with the first of them: each
+/// function that one edit leaves out of the identical, by its name or, where
+/// the image has none, `other`.
+fn pointer_rows(builds: &RuntimeBuilds, edit: &str, suffix: &str) -> HashMap<String, Value> {
+    let image = |name: &str| {
+        let path = builds.scratch.0.join(format!("{name}{suffix}"));
+        if !path.exists() {
+            let packed = fixture(&format!("pointers_{name}{suffix}.gz"));
+            let mut bytes = flate2::read::GzDecoder::new(std::fs::File::open(packed).unwrap());
+            std::io::copy(&mut bytes, &mut std::fs::File::create(&path).unwrap()).unwrap();
+        }
+        path.to_string_lossy().into_owned()
+    };
+    let mut found = HashMap::new();
+    for view in ["changed", "same_code", "identical"] {
+        let answer = zword(
+            &builds.scratch.0.join("store"),
+            &[
+                "diff",
+                &image("base"),
+                &image(edit),
+                "--limit",
+                "256",
+                "--view",
+                view,
+            ],
+        );
+        for row in answer["rows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{answer}"))
+        {
+            match row["old"]["name"].as_str() {
+                Some(name) => found.insert(name.to_owned(), row.clone()),
+                None if view == "changed" => found.insert("other".to_owned(), row.clone()),
+                None => None,
+            };
+        }
+    }
+    found
+}
+
+/// A pointer of the source to a virtual table, into a table, and to text
+/// names its object, wherever it lies. What the object holds is compared to
+/// its end, on either side of the pointer.
+#[test]
+fn a_pointer_the_source_stores_compares_the_object_it_leads_into() {
+    let builds = RuntimeBuilds::new("bindiff-data-pointers");
+    // By edit, the functions it changes for: those whose code or data it is.
+    for (edit, differ) in [
+        // Everything lies elsewhere, and another body of an override: the
+        // table names the same functions.
+        ("moved", &[][..]),
+        ("body", &["_ZN6Square4areaEv"]),
+        ("grown_class", &["make_square"]),
+        ("entry", &["set_step"]),
+        ("grown_table", &["set_step"]),
+        ("text", &["set_text"]),
+    ] {
+        let rows = pointer_rows(&builds, edit, ".so");
+        for function in [
+            "make_square",
+            "set_step",
+            "set_text",
+            "set_pair",
+            "_ZN6Square4areaEv",
+        ] {
+            let row = &rows[function];
+            // The text after another's is the same as what follows that.
+            let class = match differ.contains(&function) {
+                true => "changed",
+                false => "identical",
+            };
+            assert_eq!(row["class"], class, "{edit} {function}: {row}");
+            assert!(row["writable_data"].is_null(), "{row}");
+        }
+    }
+    // The slot of an override that is gone holds another function, which has
+    // a row.
+    let rows = pointer_rows(&builds, "slot", ".so");
+    assert!(
+        rows["make_square"]["class"] == "changed"
+            || rows["_ZN6Square5sidesEv"]["class"] == "changed",
+        "{rows:?}"
+    );
+    // Text that differs behind a NUL: all that is known is the text up to it.
+    let rows = pointer_rows(&builds, "behind", ".so");
+    for function in ["set_pair", "set_text"] {
+        assert_eq!(rows[function]["class"], "same_code", "{rows:?}");
+        assert_eq!(rows[function]["unproven"], serde_json::json!(["text_end"]));
+    }
+}
+
+/// The same of cl's, where no symbol sizes a table or text.
+#[test]
+fn a_pointer_into_data_of_no_known_extent_is_not_proven() {
+    let builds = RuntimeBuilds::new("bindiff-data-pointers-pe");
+    for (edit, changed) in [
+        ("moved", None),
+        ("body", None),
+        ("grown_class", Some("make_square")),
+        ("entry", None),
+        ("grown_table", None),
+        ("text", Some("set_text")),
+        ("behind", None),
+    ] {
+        let rows = pointer_rows(&builds, edit, ".dll");
+        for (function, class) in [
+            ("make_square", "identical"),
+            ("set_step", "same_code"),
+            ("set_text", "same_code"),
+            ("set_pair", "same_code"),
+        ] {
+            let row = &rows[function];
+            let class = if changed == Some(function) {
+                "changed"
+            } else {
+                class
+            };
+            assert_eq!(row["class"], class, "{edit} {function}: {row}");
+            if class == "same_code" {
+                // A small number may read as text: that is not said of it.
+                let what = if function == "set_step" {
+                    "data"
+                } else {
+                    "text_end"
+                };
+                assert_eq!(row["unproven"], serde_json::json!([what]), "{edit} {row}");
+            }
+        }
+    }
+}
+
+/// Data a program writes: the same object with the same first contents, which
+/// the row says apart from data nobody writes. What writes it otherwise has a
+/// row of its own.
+#[test]
+fn a_reader_of_written_data_is_the_same_and_its_changed_writer_is_listed() {
+    const STATE: &str = "same_object_same_initial_content";
+    let builds = RuntimeBuilds::new("bindiff-data-written");
+    for (suffix, writers) in [
+        (
+            ".so",
+            [
+                ("constructor", "_GLOBAL__sub_I_pointers.cc"),
+                ("thread", "_ZTH5depth"),
+                ("handler", "guarded"),
+            ],
+        ),
+        (
+            ".dll",
+            [
+                ("constructor", "other"),
+                ("thread", "other"),
+                ("handler", "other"),
+            ],
+        ),
+    ] {
+        for (edit, writer) in writers {
+            let rows = pointer_rows(&builds, edit, suffix);
+            assert_eq!(rows[writer]["class"], "changed", "{edit}{suffix}: {rows:?}");
+            for reader in [
+                "read_options",
+                "give_options",
+                "read_failures",
+                "read_start",
+            ] {
+                let row = &rows[reader];
+                assert_eq!(row["class"], "identical", "{edit}{suffix} {row}");
+                assert_eq!(row["writable_data"], STATE, "{edit}{suffix} {row}");
+            }
+        }
+        // Other first contents are a change of all that names them.
+        let rows = pointer_rows(&builds, "initial", suffix);
+        for function in ["read_start", "write_start"] {
+            assert_eq!(rows[function]["class"], "changed", "{rows:?}");
+        }
+        assert_eq!(rows["read_options"]["class"], "identical", "{rows:?}");
     }
 }
