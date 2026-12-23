@@ -24,9 +24,13 @@
 //!   address is no safer than one above. The bytes below the stack pointer of
 //!   the call, and the home space above it, belong to the callee.
 //!
-//! A home slot of this function is reached by neither: the return address
-//! lies between it and every object of the frame. It is left alone when an
-//! address from the return address up to its end is used as a value.
+//! A home slot of this function may hold an object too: MSVC keeps a structure
+//! of up to eight bytes there and indexes it (`[rsp + reg*4 + 48h]`). So a home
+//! slot is left alone unless every address the function computes from its
+//! stack pointer is proven to miss it (`reached_above`): one with an index of
+//! unknown size may be anywhere, whatever object it seems to start from. What
+//! is left are pointers to objects below the return address, given to callees or
+//! kept in memory, and no object spans the return address.
 //!
 //! A store stays, and with it every load that may read it, when the slot is
 //! read before it is written on some path, when loads or stores name parts of
@@ -44,11 +48,14 @@
 //! in the text (`Function::parked_stores`). The readable view leaves them out
 //! and says so (`private_stores`).
 //!
-//! Functions left as they are: one with an exception table (a handler reads
-//! and writes the frame), a part of another function, one that calls a
-//! function that returns twice (`setjmp`: a variable changed after it holds
-//! the new value at the second return, which no path of the code shows; by its
-//! name here, by its code in `crate::libid::returns_twice`), and one with an instruction whose effect on memory is not modeled.
+//! Functions left as they are: one whose exception tables show code that runs
+//! in the frame (a landing pad, a filter, a `__finally` or `catch`; for the
+//! clean-up of an unwinding alone, `__CxxFrameHandler3` tables do not count, and
+//! a store only that clean-up reads is not shown), a part of another function,
+//! one that calls a function that returns twice (`setjmp`: a variable changed
+//! after it holds the new value at the second return, which no path of the
+//! code shows; by its name here, by its code in `crate::libid::returns_twice`),
+//! and one with an instruction whose effect on memory is not modeled.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -157,8 +164,9 @@ struct Search<'a> {
     convention: CallConvention,
     /// The lowest frame address below the return address used as a value.
     lowest: Option<i64>,
-    /// Addresses from the return address up used as a value.
-    above: Vec<i64>,
+    /// The bytes from the entry stack pointer up that more than the loads and
+    /// stores at constant offsets may reach.
+    reached: Vec<Span>,
     aliasing: Aliasing,
     /// The state each memory state follows, past those that are nothing to
     /// any slot below the return address, and past those to a home slot.
@@ -257,18 +265,14 @@ fn loads_in(function: &Function, mut work: Vec<ValueId>) -> HashSet<ValueId> {
     loads
 }
 
-/// The frame addresses `function` uses as values: anything but the address
-/// of a load or store, or a part of another constant frame address.
-fn used_addresses(function: &Function, sp: VarId) -> (Option<i64>, Vec<i64>) {
+/// The lowest frame address below the return address that `function` uses as
+/// a value: as anything but the address of a load or store, or a part of
+/// another constant frame address.
+fn lowest_used_address(function: &Function, sp: VarId) -> Option<i64> {
     let mut lowest: Option<i64> = None;
-    let mut above = Vec::new();
     let mut escape = |id: ValueId| {
-        if let Some(offset) = entry_stack_offset(function, id, sp) {
-            if offset < 0 {
-                lowest = Some(lowest.map_or(offset, |low| low.min(offset)));
-            } else if !above.contains(&offset) {
-                above.push(offset);
-            }
+        if let Some(offset) = entry_stack_offset(function, id, sp).filter(|&offset| offset < 0) {
+            lowest = Some(lowest.map_or(offset, |low| low.min(offset)));
         }
     };
     let site_uses = |site: &CallSite, escape: &mut dyn FnMut(ValueId)| {
@@ -301,7 +305,281 @@ fn used_addresses(function: &Function, sp: VarId) -> (Option<i64>, Vec<i64>) {
             term => term.for_each_operand(&mut escape),
         }
     }
-    (lowest, above)
+    lowest
+}
+
+/// Bytes from the entry stack pointer an address may be at, both ends
+/// included. The ends of `i64` stand for no bound.
+type Span = (i64, i64);
+
+const ANYWHERE: Span = (i64::MIN, i64::MAX);
+/// Passes over the values in which spans may grow step by step.
+const EXACT_PASSES: usize = 4;
+const MAX_PASSES: usize = 64;
+
+fn hull(a: Option<Span>, b: Option<Span>) -> Option<Span> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+        (a, None) => a,
+        (None, b) => b,
+    }
+}
+
+/// The sum of two spans; an end without a bound stays without one.
+fn moved(span: Span, by: Span) -> Span {
+    let low = if span.0 == i64::MIN || by.0 == i64::MIN {
+        i64::MIN
+    } else {
+        span.0.saturating_add(by.0)
+    };
+    let high = if span.1 == i64::MAX || by.1 == i64::MAX {
+        i64::MAX
+    } else {
+        span.1.saturating_add(by.1)
+    };
+    (low, high)
+}
+
+/// The least and greatest value `id` has as an unsigned number, where its
+/// operators bound it below 2^63.
+fn bounds(function: &Function, id: ValueId, depth: u32) -> Option<Span> {
+    let value = function.value(id);
+    let bits = u32::from(value.bits);
+    if value.class != Class::Int || bits == 0 || bits > 64 {
+        return None;
+    }
+    let largest = (1_u128 << bits) - 1;
+    let whole = (bits < 63).then_some((0, largest as i64));
+    if depth == 0 {
+        return whole;
+    }
+    let of = |id: ValueId| bounds(function, id, depth - 1);
+    let count = |id: ValueId, masked: bool| {
+        match function.value(id).op {
+            Op::Const(count) if masked => {
+                Some((count.get() as u32) & if bits == 64 { 63 } else { 31 })
+            }
+            Op::Const(count) => u32::try_from(count.get()).ok(),
+            _ => None,
+        }
+        .filter(|&count| count < bits)
+    };
+    let scaled = |span: Span, by: i64| {
+        let high = span.1.checked_mul(by)?;
+        (high as u128 <= largest).then_some((span.0 * by, high))
+    };
+    let found = match value.op {
+        Op::Const(constant) => i64::try_from(constant.get()).ok().map(|c| (c, c)),
+        Op::Bin(BinaryOp::And, a, b) => match (of(a), of(b)) {
+            (Some(a), Some(b)) => Some((0, a.1.min(b.1))),
+            (Some(one), None) | (None, Some(one)) => Some((0, one.1)),
+            (None, None) => None,
+        },
+        Op::Bin(op @ (BinaryOp::ShiftLeft | BinaryOp::X86ShiftLeft), a, by) => {
+            let by = count(by, op == BinaryOp::X86ShiftLeft).filter(|&by| by < 63);
+            of(a).zip(by).and_then(|(a, by)| scaled(a, 1 << by))
+        }
+        Op::Bin(op @ (BinaryOp::ShiftRight | BinaryOp::X86ShiftRight), a, by) => {
+            count(by, op == BinaryOp::X86ShiftRight).and_then(|by| {
+                of(a).map(|a| (a.0 >> by, a.1 >> by)).or_else(|| {
+                    i64::try_from(largest >> by)
+                        .ok()
+                        .map(|largest| (0, largest))
+                })
+            })
+        }
+        Op::Bin(BinaryOp::Multiply, a, b) => of(a).zip(of(b)).and_then(|(a, b)| {
+            let high = a.1.checked_mul(b.1)?;
+            (high as u128 <= largest).then_some((a.0 * b.0, high))
+        }),
+        Op::Bin(BinaryOp::Add, a, b) => of(a).zip(of(b)).and_then(|(a, b)| {
+            let high = a.1.checked_add(b.1)?;
+            (high as u128 <= largest).then_some((a.0 + b.0, high))
+        }),
+        Op::Ext { signed, v } => {
+            let inner = u32::from(function.value(v).bits);
+            of(v).filter(|&(_, high)| {
+                !signed || (inner <= 64 && (high as u128) < 1_u128 << (inner - 1))
+            })
+        }
+        Op::Extract { lo: 0, v } => of(v).filter(|&(_, high)| high as u128 <= largest),
+        Op::Select { t, f, .. } => of(t).zip(of(f)).and_then(|(t, f)| hull(Some(t), Some(f))),
+        _ => None,
+    };
+    found.or(whole)
+}
+
+/// Where in the frame each value that is computed from the stack pointer may
+/// point, through moves, joins, sums and the slots it is kept in. `None` when
+/// no end was found.
+fn frame_spans(function: &Function, sp: VarId) -> Option<Vec<Option<Span>>> {
+    let mut spans: Vec<Option<Span>> = vec![None; function.values.len()];
+    let index = |id: ValueId| {
+        let value = function.value(id);
+        match value.op {
+            Op::Const(c) if value.bits == 64 => {
+                let c = c.get() as u64 as i64;
+                (c, c)
+            }
+            _ => bounds(function, id, 12).unwrap_or(ANYWHERE),
+        }
+    };
+    let slot = |addr: ValueId, bits: u16| {
+        entry_stack_offset(function, addr, sp).map(|at| (at, at + i64::from(bits.div_ceil(8))))
+    };
+    for pass in 0..MAX_PASSES {
+        let mut changed = false;
+        let mut kept: Vec<((i64, i64), Span)> = Vec::new();
+        for value in &function.values {
+            if let Op::Store { addr, v, .. } = value.op
+                && let Some(span) = spans[v as usize]
+                && let Some(at) = slot(addr, function.value(v).bits)
+            {
+                kept.push((at, span));
+            }
+        }
+        for (id, value) in function.values.iter().enumerate() {
+            let get = |id: ValueId| spans[id as usize];
+            let next = match &value.op {
+                Op::LiveIn(var) if *var == sp => Some((0, 0)),
+                Op::Bin(BinaryOp::Add, a, b) if value.bits == 64 => match (get(*a), get(*b)) {
+                    (Some(span), None) => Some(moved(span, index(*b))),
+                    (None, Some(span)) => Some(moved(span, index(*a))),
+                    (Some(_), Some(_)) => Some(ANYWHERE),
+                    (None, None) => None,
+                },
+                Op::Bin(BinaryOp::Subtract, a, b) if value.bits == 64 => match (get(*a), get(*b)) {
+                    (Some(span), None) => {
+                        let (low, high) = index(*b);
+                        let end = |end: i64, none: i64| end.checked_neg().unwrap_or(none);
+                        Some(if (low, high) == ANYWHERE {
+                            ANYWHERE
+                        } else {
+                            moved(span, (end(high, i64::MAX), end(low, i64::MAX)))
+                        })
+                    }
+                    (None, Some(_)) => Some(ANYWHERE),
+                    // A distance: a number, of unknown size as an index.
+                    (Some(_), Some(_)) | (None, None) => None,
+                },
+                // Rounded down.
+                Op::Bin(BinaryOp::And, a, b)
+                    if value.bits == 64
+                        && get(*b).is_none()
+                        && matches!(function.value(*b).op, Op::Const(c) if (c.get() as u64 as i64) < 0) =>
+                {
+                    let (mask, _) = index(*b);
+                    get(*a).map(|span| moved(span, (-!mask, 0)))
+                }
+                Op::Phi { inputs, .. } => inputs
+                    .iter()
+                    .fold(None, |all, &(_, input)| hull(all, get(input))),
+                Op::Select { t, f, .. } => hull(get(*t), get(*f)),
+                Op::Cmp { .. }
+                | Op::Flags { .. }
+                | Op::FlagBit { .. }
+                | Op::Cond { .. }
+                | Op::FloatCmp { .. }
+                | Op::Store { .. }
+                | Op::Call(_)
+                | Op::CallResult { .. } => None,
+                Op::Load { addr, .. } => slot(*addr, value.bits).and_then(|(at, end)| {
+                    kept.iter()
+                        .filter(|((from, to), _)| *from < end && at < *to)
+                        .fold(None, |all, &(_, span)| hull(all, Some(span)))
+                }),
+                op => {
+                    let mut any = false;
+                    op.for_each_operand(|operand| any |= get(operand).is_some());
+                    any.then_some(ANYWHERE)
+                }
+            };
+            let before = spans[id];
+            let next = hull(before, next);
+            if next == before {
+                continue;
+            }
+            changed = true;
+            spans[id] = match (before, next) {
+                (Some(before), Some(next)) if pass >= EXACT_PASSES => Some((
+                    if next.0 < before.0 { i64::MIN } else { next.0 },
+                    if next.1 > before.1 { i64::MAX } else { next.1 },
+                )),
+                _ => next,
+            };
+        }
+        if !changed {
+            return Some(spans);
+        }
+    }
+    None
+}
+
+/// The bytes, from and to, that anything but a load or store at a constant
+/// offset may reach from the entry stack pointer up: what a load or store at a
+/// computed frame address is not proven to miss, and all once a frame address
+/// from the return address up is given to a callee, stored or used in a way
+/// that is not followed.
+fn reached_above(function: &Function, sp: VarId) -> Vec<Span> {
+    let Some(spans) = frame_spans(function, sp) else {
+        return vec![ANYWHERE];
+    };
+    let accessed = |addr: ValueId, bits: u16| {
+        spans[addr as usize]
+            .filter(|_| entry_stack_offset(function, addr, sp).is_none())
+            .map(|(low, high)| (low, high.saturating_add(i64::from(bits.div_ceil(8)))))
+            .filter(|&(_, end)| end > 0)
+    };
+    let escapes = |id: ValueId| spans[id as usize].is_some_and(|(_, high)| high >= 0);
+    let handed = |site: &CallSite| {
+        site.args
+            .iter()
+            .any(|arg| arg.loc != ArgLoc::Register(sp) && escapes(arg.value))
+            || site.stack.iter().any(|&value| escapes(value))
+            || matches!(site.target, Target::Indirect { value } if escapes(value))
+    };
+    let given = function.values.iter().any(|value| match &value.op {
+        Op::Load { .. } => false,
+        Op::Store { v, .. } => escapes(*v),
+        Op::Call(site) => handed(site),
+        Op::LiveIn(_)
+        | Op::Const(_)
+        | Op::Unknown { .. }
+        | Op::Phi { .. }
+        | Op::Bin(..)
+        | Op::Not(_)
+        | Op::Neg(_)
+        | Op::Ext { .. }
+        | Op::Extract { .. }
+        | Op::Insert { .. }
+        | Op::Flags { .. }
+        | Op::FlagBit { .. }
+        | Op::Cond { .. }
+        | Op::Cmp { .. }
+        | Op::FloatCmp { .. }
+        | Op::Select { .. }
+        | Op::CallResult { .. } => false,
+        op => {
+            let mut any = false;
+            op.for_each_operand(|operand| any |= escapes(operand));
+            any
+        }
+    }) || function
+        .blocks
+        .iter()
+        .any(|block| matches!(&block.term, Terminator::TailCall { site, .. } if handed(site)));
+    if given {
+        return vec![ANYWHERE];
+    }
+    function
+        .values
+        .iter()
+        .filter_map(|value| match value.op {
+            Op::Load { addr, .. } => accessed(addr, value.bits),
+            Op::Store { addr, v, .. } => accessed(addr, function.value(v).bits),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The slots `accesses` name, each with those of its bytes.
@@ -380,8 +658,9 @@ impl Search<'_> {
                 Step::Join => return Some(memory),
                 Step::Frame(before, ..) | Step::Past(before) => before,
                 Step::MayWrite(before) => {
-                    // The return address lies between a home slot and every
-                    // object of the frame.
+                    // Not a home slot: no address the function computes
+                    // reaches one (`reached_above`), and no pointer to one
+                    // was given away.
                     *crossed |= !home;
                     before
                 }
@@ -413,7 +692,10 @@ impl Search<'_> {
             self.convention == CallConvention::MicrosoftX64
                 && slot.at >= 8
                 && slot.end <= HOME_END
-                && !self.above.iter().any(|&at| at <= slot.end)
+                && !self
+                    .reached
+                    .iter()
+                    .any(|&(from, to)| from < slot.end && slot.at < to)
         }
     }
 }
@@ -983,7 +1265,7 @@ pub(crate) fn run(
     if twice {
         return false;
     }
-    let (lowest, above) = used_addresses(function, sp);
+    let lowest = lowest_used_address(function, sp);
     let aliasing = Aliasing::new(function, Some(convention));
     // A load that may read any byte of the frame may read the slots.
     let lowest = if unplaced
@@ -994,13 +1276,19 @@ pub(crate) fn run(
     } else {
         lowest
     };
+    let reached =
+        if convention == CallConvention::MicrosoftX64 && slots.iter().any(|slot| slot.at >= 0) {
+            reached_above(function, sp)
+        } else {
+            Vec::new()
+        };
     let (kept, passed) = told_by_loads(function, sp);
     let mut search = Search {
         function,
         sp,
         convention,
         lowest,
-        above,
+        reached,
         aliasing,
         steps: HashMap::new(),
         spent: 0,

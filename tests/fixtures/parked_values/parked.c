@@ -157,3 +157,44 @@ API int seven(int a, int b, int c, int d, int e, int f, int g) {
 API int pops_argument(int a, int b, int c, int d) {
     return seven(a, b, c, d, a ^ b, c ^ d, d) + 1;
 }
+
+/* Objects of eight bytes: MSVC passes and returns them in a register and keeps
+   them in the home space, where an index reaches them. */
+#ifdef _MSC_VER
+#define INNER static __declspec(noinline)
+#else
+#define INNER static __attribute__((noinline))
+#endif
+typedef struct { int v[2]; } pair;
+typedef union { long long whole; unsigned char part[8]; } bytes;
+INNER pair make_pair(int a, int b) {
+    pair p;
+    p.v[0] = a + 1;
+    p.v[1] = b * 2;
+    return p;
+}
+INNER int read_pair(pair p) { return p.v[0] * 5 + p.v[1]; }
+INNER long long mixed(int a, int b) { return a * 0x100000003ll ^ b; }
+
+/* The callee is passed what the indexed store left. */
+API int pair_written_by_index(int a, int k, int n) {
+    pair p = make_pair(k, a);
+    p.v[k & 1] = n;
+    return read_pair(p);
+}
+/* The indexed load reads what the callee returned. */
+API int pair_read_by_index(int a, int k, int n) {
+    volatile bytes b;
+    long long whole;
+    b.whole = mixed(a, n);
+    whole = b.whole;
+    return b.part[k & 7] + (int)(whole >> 32);
+}
+/* The same in a loop, whose steps are the index. */
+API int pair_walked(int a, int k, int n) {
+    pair p = make_pair(k, a);
+    int i;
+    for (i = k & 1; i < 2; i++)
+        p.v[i] = p.v[i] * n + i;
+    return read_pair(p);
+}

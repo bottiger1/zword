@@ -85,6 +85,44 @@ fn a_slot_something_else_may_write_is_read_again() {
     }
 }
 
+/// An object of eight bytes in the home space, reached by an index: a load
+/// after the indexed store reads the slot again, and the store an indexed load
+/// may read stays. The index is `k & 1` or `k & 7`, so every byte of the object
+/// can be the one.
+#[test]
+fn an_object_in_the_home_space_is_reached_by_an_index() {
+    let store = fixtures::Scratch::new("parked_home_objects");
+    let slot = |line: &str| names_stack(line) || line.contains("frame");
+    for image in ["msvc_o2.dll", "msvc_od.dll"] {
+        for more in [&[][..], &["--readable"][..]] {
+            for (function, index) in [
+                ("pair_written_by_index", " & 1)"),
+                ("pair_read_by_index", " & 7)"),
+            ] {
+                let text = text(&store.0, image, function, more);
+                let body = statements(&text);
+                let indexed = body
+                    .iter()
+                    .position(|line| line.contains(index) && slot(line))
+                    .unwrap_or_else(|| panic!("{image} {function}: no indexed access\n{text}"));
+                let whole = |line: &&&str| slot(line) && !line.contains(index);
+                if function == "pair_written_by_index" {
+                    assert!(
+                        body[indexed + 1..].iter().any(|line| whole(&line)),
+                        "{image}: the object is not read after the store\n{text}"
+                    );
+                } else {
+                    assert!(
+                        body[..indexed].iter().any(|line| whole(&line)
+                            && line.split_once(" = ").is_some_and(|(to, _)| slot(to))),
+                        "{image}: nothing is stored before the load\n{text}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// `setjmp` returns again after the variable was changed, and a handler runs
 /// after the guarded code changed it: both stores stay, and what is returned
 /// is the variable.
