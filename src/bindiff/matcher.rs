@@ -7,6 +7,7 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::function_index::{FunctionIndex, NameKind, evidence};
 use crate::image::SlotLookup;
@@ -3587,6 +3588,31 @@ pub(crate) fn split_names(index: &FunctionIndex) -> Vec<(u32, u32)> {
 pub(crate) struct Side<'a> {
     pub features: &'a Features,
     pub resolver: Resolver<'a>,
+    /// Per function: the identity of each reference, in reference order,
+    /// where it was asked for (see [`Side::identities`]).
+    identities: Vec<OnceCell<Vec<Identity>>>,
+    /// The same however names are bound (see [`Side::rebound`]).
+    built: Arc<Built<'a>>,
+}
+
+impl<'a> std::ops::Deref for Side<'a> {
+    type Target = Built<'a>;
+
+    fn deref(&self) -> &Built<'a> {
+        &self.built
+    }
+}
+
+/// While a side is built, and nothing shares what it keeps.
+impl std::ops::DerefMut for Side<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.built)
+    }
+}
+
+/// What a side keeps of its functions.
+#[derive(Clone)]
+pub(crate) struct Built<'a> {
     /// Per function: the import an import thunk or a lazy PLT entry binds
     /// (see [`Side::thunk_key`]).
     thunk: Vec<Option<u64>>,
@@ -3600,8 +3626,6 @@ pub(crate) struct Side<'a> {
     /// function (static functions of one name in two units): such a name
     /// tells none of them from another.
     shared_names: HashSet<u64>,
-    /// Per function: the identity of each reference, in reference order.
-    identities: Vec<Vec<Identity>>,
     callees: Vec<Vec<u32>>,
     callers: Vec<Vec<u32>>,
     /// Per function: the function whose own code it is part of (see
@@ -4015,25 +4039,27 @@ impl<'a> Side<'a> {
         let mut side = Self {
             features,
             resolver,
-            thunk: Vec::new(),
-            ifunc: Vec::new(),
-            observed,
-            shared_names,
             identities: Vec::with_capacity(count),
-            callees: vec![Vec::new(); count],
-            callers: vec![Vec::new(); count],
-            part_of: vec![None; count],
-            parts: vec![Vec::new(); count],
-            within: vec![Vec::new(); count],
-            lands_in: vec![Vec::new(); count],
-            jumps_back: vec![Vec::new(); count],
-            may_run: vec![Vec::new(); count],
-            sorted_strict: Vec::with_capacity(count),
-            sorted_loose: Vec::with_capacity(count),
-            strings: Vec::with_capacity(count),
-            imports: Vec::with_capacity(count),
-            constants: Vec::with_capacity(count),
-            signatures: Vec::with_capacity(count),
+            built: Arc::new(Built {
+                thunk: Vec::new(),
+                ifunc: Vec::new(),
+                observed,
+                shared_names,
+                callees: vec![Vec::new(); count],
+                callers: vec![Vec::new(); count],
+                part_of: vec![None; count],
+                parts: vec![Vec::new(); count],
+                within: vec![Vec::new(); count],
+                lands_in: vec![Vec::new(); count],
+                jumps_back: vec![Vec::new(); count],
+                may_run: vec![Vec::new(); count],
+                sorted_strict: Vec::with_capacity(count),
+                sorted_loose: Vec::with_capacity(count),
+                strings: Vec::with_capacity(count),
+                imports: Vec::with_capacity(count),
+                constants: Vec::with_capacity(count),
+                signatures: Vec::with_capacity(count),
+            }),
         };
         let lazy: HashMap<u64, Option<u64>> = features.header.lazy_plt.iter().copied().collect();
         side.ifunc = (0..count)
@@ -4120,7 +4146,7 @@ impl<'a> Side<'a> {
                     0
                 },
             ]);
-            side.identities.push(identities);
+            side.identities.push(identities.into());
             side.sorted_strict.push(strict);
             side.sorted_loose.push(loose);
             side.strings.push(strings);
@@ -4146,23 +4172,11 @@ impl<'a> Side<'a> {
         'a: 'b,
     {
         let resolver = self.resolver.rebound(features, rebound);
-        let identities = features
-            .functions
-            .iter()
-            .map(|function| {
-                let references = features.references_of(function).iter();
-                references
-                    .map(|reference| {
-                        resolver.identity(reference.kind, reference.target, reference.width)
-                    })
-                    .collect()
-            })
-            .collect();
         Side {
             features,
             resolver,
-            identities,
-            ..self.clone()
+            identities: vec![Default::default(); self.identities.len()],
+            built: self.built.clone(),
         }
     }
 
@@ -4255,7 +4269,7 @@ impl<'a> Side<'a> {
                 .features
                 .references_of(function)
                 .iter()
-                .zip(&self.identities[ordinal])
+                .zip(self.identities(ordinal as u32))
                 .filter(|(reference, identity)| {
                     **identity == Identity::Other
                         && matches!(reference.kind, RefKind::Call | RefKind::Jump)
@@ -4308,7 +4322,7 @@ impl<'a> Side<'a> {
                 .features
                 .references_of(function)
                 .iter()
-                .zip(&self.identities[ordinal])
+                .zip(self.identities(ordinal as u32))
             {
                 if let (RefKind::Jump, Identity::Function(target)) = (reference.kind, *identity) {
                     run(target, !reference.tail);
@@ -4383,7 +4397,16 @@ impl<'a> Side<'a> {
     }
 
     pub fn identities(&self, ordinal: u32) -> &[Identity] {
-        &self.identities[ordinal as usize]
+        self.identities[ordinal as usize].get_or_init(|| {
+            let function = &self.features.functions[ordinal as usize];
+            let references = self.features.references_of(function).iter();
+            references
+                .map(|reference| {
+                    self.resolver
+                        .identity(reference.kind, reference.target, reference.width)
+                })
+                .collect()
+        })
     }
 
     /// What refers to each function and place (see [`Referrers`]).
