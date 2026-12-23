@@ -5,6 +5,7 @@ use serde_json::{Value as Json, json};
 use super::{
     Hints, Kind, Layout, Pointer, Word,
     lookup::{Found, Reader, RecordType},
+    writers::Values,
 };
 use crate::{
     onecall::Session,
@@ -15,6 +16,8 @@ use crate::{
     },
 };
 
+/// Functions listed that may store in one table.
+const MAX_WRITERS: usize = 16;
 /// Rows of one table shown with a function, and in an answer about it.
 const MAX_ROWS_BESIDE: usize = 48;
 pub(crate) const MAX_ROWS_ASKED: usize = 1024;
@@ -142,14 +145,14 @@ pub(crate) fn columns(reader: &Reader, rows: &[&[Word]]) -> Vec<Column> {
                 .collect();
             let used = values.iter().filter(|value| **value != 0).count();
             let place = offset + 4 * u64::from(half);
+            // Bytes that are not known are shown as that.
+            let unknown = rows
+                .iter()
+                .any(|row| row[at].unknown & (0xf << (4 * half)) != 0);
+            if used == 0 && unknown {
+                push(place, 4, Form::Number);
+            }
             if used == 0 {
-                // Bytes a static initialiser leaves unknown are shown.
-                let unknown = rows
-                    .iter()
-                    .any(|row| row[at].unknown & (0xf << (4 * half)) != 0);
-                if unknown {
-                    push(place, 4, Form::Number);
-                }
                 continue;
             }
             let floats = values
@@ -329,12 +332,17 @@ fn plain(name: String) -> String {
 /// so a short text is one too.
 pub(crate) fn pointer(reader: &Reader, pointer: &Pointer, strings: bool) -> String {
     let target = match pointer {
-        Pointer::Import(name) if name.is_empty() => return "(another image)".to_owned(),
-        Pointer::Import(name) => {
-            return plain(crate::decompile::callees::display_name(
+        Pointer::Import(name, _) if name.is_empty() => return "(another image)".to_owned(),
+        Pointer::Import(name, addend) => {
+            let name = plain(crate::decompile::callees::display_name(
                 name,
                 &reader.index.header.format,
             ));
+            return match *addend as i64 {
+                0 => name,
+                addend if addend < 0 => format!("{name}-{:#x}", addend.unsigned_abs()),
+                addend => format!("{name}+{addend:#x}"),
+            };
         }
         Pointer::To(target) => *target,
     };
@@ -345,12 +353,23 @@ pub(crate) fn pointer(reader: &Reader, pointer: &Pointer, strings: bool) -> Stri
         return quoted(&text);
     }
     if kind == Kind::Code {
-        return match reader.function_name(target) {
+        let name = match reader.function_name(target) {
             Some(name) => plain(name),
             None => format!("fn_{target:x}"),
         };
+        return taken(reader, target, name);
     }
-    format!("&{}", plain(reader.place(target)))
+    taken(reader, target, format!("&{}", plain(reader.place(target))))
+}
+
+/// What a pointer prints as. In an image that is not relocated a number may
+/// happen to be an address, so the number comes first.
+fn taken(reader: &Reader, target: u64, name: String) -> String {
+    if reader.data.fixed() {
+        format!("{target:#x} ({name})")
+    } else {
+        name
+    }
 }
 
 /// A cell as text; `None` for zero.
@@ -441,6 +460,25 @@ pub(crate) fn row(reader: &Reader, columns: &[Column], row: &[Word]) -> String {
     }
 }
 
+/// The functions that may store in data later, by name and what they do;
+/// `None` where there is none.
+pub(crate) fn writers(reader: &Reader, values: &Values) -> Option<Json> {
+    let Values::Initial { writers, .. } = values else {
+        return None;
+    };
+    let named: Vec<String> = writers
+        .iter()
+        .take(MAX_WRITERS)
+        .map(|(function, does)| {
+            let name = reader
+                .function_name(*function)
+                .map_or_else(|| format!("fn_{function:x}"), plain);
+            format!("{name} ({function:#x}) {does}")
+        })
+        .collect();
+    (!named.is_empty()).then(|| json!(named))
+}
+
 /// A found table as JSON.
 pub(crate) fn table(reader: &Reader, found: &Found, limit: usize, with_raw: bool) -> Json {
     let layout = match &found.layout {
@@ -489,39 +527,38 @@ pub(crate) fn table(reader: &Reader, found: &Found, limit: usize, with_raw: bool
             .map(|at| json!(raw(layout.row(at))))
             .collect();
     }
-    if let Some(by) = layout.filled_by {
-        out["filled_by"] = json!(format!("{by:#x}"));
-    }
-    let mut state = match layout.filled_by {
-        Some(_) => {
-            "Values are those the static initialiser filled_by stores before other code runs"
-                .to_owned()
+    let state = match &*found.values {
+        Values::Initial {
+            writers,
+            open,
+            filled,
+        } => {
+            let mut state =
+                "initial values, which the program starts with: the table can be written at run time"
+                    .to_owned();
+            if writers.is_empty() {
+                state.push_str("; no code was found that does");
+            }
+            if !filled.is_empty() {
+                state.push_str("; code stores the cells shown as ? as it starts");
+            }
+            if !open.is_empty() {
+                let by: Vec<String> = open
+                    .iter()
+                    .take(4)
+                    .map(|function| format!("{function:#x}"))
+                    .collect();
+                state.push_str(&format!(
+                    " (its address is handed on by the function at {}, whose callers are not all known)",
+                    by.join(", ")
+                ));
+            }
+            state
         }
-        None => "Values are those the image is loaded with".to_owned(),
+        _ => "constant: nothing can write the table once it is loaded".to_owned(),
     };
-    if reader.data.writable(layout.start) {
-        state.push_str("; the table is writable, so the program may change them");
-        if !reader.data.in_file(layout.start) {
-            state.push_str(
-                " (which functions store in it is not indexed: the file holds no bytes of it)",
-            );
-        }
-        if !found.stores.is_empty() {
-            out["stored_at_run_time"] = found
-                .stores
-                .iter()
-                .take(16)
-                .map(|(offset, function)| {
-                    json!({
-                        "row": offset / layout.record,
-                        "offset": format!("+{:#x}", offset % layout.record),
-                        "by": plain(reader
-                            .function_name(*function)
-                            .unwrap_or_else(|| format!("fn_{function:x}"))),
-                    })
-                })
-                .collect();
-        }
+    if let Some(by) = writers(reader, &found.values) {
+        out["may_be_stored_by"] = by;
     }
     out["values"] = json!(state);
     out
@@ -529,9 +566,16 @@ pub(crate) fn table(reader: &Reader, found: &Found, limit: usize, with_raw: bool
 
 /// Whether an uncertain table is worth a line beside a function: the code
 /// gives a count with it and the loader puts pointers in it.
-fn worth_a_line(reader: &Reader, address: u64) -> bool {
+pub(crate) fn worth_a_line(reader: &Reader, address: u64) -> bool {
     let Some(object) = reader.data.object_at(address) else {
-        return false;
+        // Nothing says how long it is: a text among its first words.
+        let end = address + 64;
+        return reader.data.words(address..end).is_some_and(|words| {
+            words
+                .iter()
+                .filter_map(|word| word.pointer.as_ref())
+                .any(|pointer| reader.data.kind(pointer) == Kind::Text)
+        });
     };
     let start = object.start.next_multiple_of(8);
     let end = (object.end & !7).min(start + 4096);
@@ -579,8 +623,7 @@ pub fn attach(session: &Session<'_>, answer: &mut Json) {
     for (address, counted) in reader.named_by(function) {
         let found = reader.at(address, Some(function), &Hints::default());
         if let Err(reason) = &found.layout
-            && !(counted
-                && (reason.contains("static initialiser") || worth_a_line(&reader, address)))
+            && !(counted && (reason.contains("run time") || worth_a_line(&reader, address)))
         {
             continue;
         }
@@ -709,17 +752,14 @@ pub fn at_address(session: &Session<'_>, address: u64, asked: &Asked) -> anyhow:
     }
     if let Some(rows) = asked.count {
         anyhow::ensure!(rows != 0, "a table has at least one row");
-        hints.counts.push(super::Count {
-            rows,
-            how: super::How::Asked,
-        });
+        hints.asked = Some(rows);
     }
     let mut found = reader.at(address, None, &hints);
     if record_type.is_some() {
         found.record_type = record_type;
     }
     let mut out = table(&reader, &found, MAX_ROWS_ASKED, asked.raw);
-    if asked.record.is_some() && out["layout"] == "certain" {
+    if (asked.record.is_some() || asked.count.is_some()) && out["layout"] != "uncertain" {
         out["layout"] = json!("as_asked");
     }
     out["status"] = json!("complete");

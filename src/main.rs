@@ -1606,9 +1606,9 @@ enum Command {
         allow_short: bool,
         /// Decode the static table at the address into rows, as the loader
         /// leaves it: pointers as strings, symbols or functions, small
-        /// numbers, zero cells left out. The record size comes from the
-        /// code's counts and the table's pointers; where that is not
-        /// certain no rows are printed and the answer says why.
+        /// numbers, zero cells left out. The record size comes from code
+        /// that walks the rows, or is the one that fits the table; where
+        /// neither tells, no rows are printed and the answer says why.
         #[arg(long, conflicts_with_all = ["length", "allow_short"])]
         rows: bool,
         /// With --rows: the record size in bytes, or the name of a saved

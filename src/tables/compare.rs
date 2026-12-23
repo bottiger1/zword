@@ -4,7 +4,8 @@
 //! cell is equal only where that is known: the same bytes, or pointers to
 //! the same text, the same import, functions matched by name or by equal
 //! code, or data whose contents are equal in turn. Where neither equal nor
-//! changed can be told, the row is listed as unproven.
+//! changed can be told, the row is listed as unproven. A row that is equal
+//! but has another index is listed as moved: code may ask for it by index.
 
 use std::{
     cell::{Cell, RefCell},
@@ -18,6 +19,7 @@ use super::{
     Hints, Kind, Layout, Pointer, Word,
     lookup::{Found, Reader},
     show::{self, Column, Form},
+    writers::{STORES, Values},
 };
 use crate::onecall::Session;
 
@@ -29,6 +31,8 @@ const MAX_TABLES: usize = 16;
 const MAX_DEPTH: usize = 4;
 /// Words compared for one pair of functions.
 const MAX_WORDS: usize = 1 << 20;
+/// Rows of a table compared.
+const MAX_ROWS: usize = 1 << 14;
 /// Differences given for one object without rows.
 const MAX_DIFFERENCES: usize = 16;
 
@@ -60,15 +64,20 @@ pub(crate) struct Pair<'a> {
     /// itself is equal where nothing else differs.
     open: RefCell<Vec<(u64, u64)>>,
     words: Cell<usize>,
+    /// Data compared since this was cleared can be written, so it is equal
+    /// only as the two programs start with it.
+    writable: Cell<bool>,
 }
 
 impl Pair<'_> {
     fn same_pointer(&self, old: &Pointer, new: &Pointer, strings: bool, depth: usize) -> Same {
         let (from, to) = match (old, new) {
-            (Pointer::Import(old), Pointer::Import(new)) if old.is_empty() || new.is_empty() => {
+            (Pointer::Import(old, _), Pointer::Import(new, _))
+                if old.is_empty() || new.is_empty() =>
+            {
                 return Same::Unproven("a relocation of a kind not read".to_owned());
             }
-            (Pointer::Import(old), Pointer::Import(new)) if old == new => return Same::Equal,
+            (Pointer::Import(..), Pointer::Import(..)) if old == new => return Same::Equal,
             (Pointer::To(old), Pointer::To(new)) => (*old, *new),
             _ => return Same::Changed(None),
         };
@@ -205,6 +214,9 @@ impl Pair<'_> {
         if sizes.0 != sizes.1 {
             return Ok(vec![format!("size {:#x} -> {:#x}", sizes.0, sizes.1)]);
         }
+        if self.old.data.writable(old.start) || self.new.data.writable(new.start) {
+            self.writable.set(true);
+        }
         let (a, b) = (contents(&self.old, old)?, contents(&self.new, new)?);
         self.words.set(self.words.get() + a.len());
         if self.words.get() > MAX_WORDS {
@@ -280,33 +292,22 @@ impl Pair<'_> {
             return worst;
         }
         let word = (column.offset / 8) as usize;
+        // A value is not known on one side: no other part of the cell is
+        // looked at either.
+        let bits = (column.offset % 8..(end - 1) % 8 + 1).fold(0_u8, |bits, at| bits | 1 << at);
+        if (old[word].unknown | new[word].unknown) & bits != 0 {
+            return Same::Unproven("code stores it as the program starts".to_owned());
+        }
         let strings = !matches!(column.form, Form::Pointer { text: false });
         match (&old[word].pointer, &new[word].pointer) {
             (Some(old), Some(new)) => self.same_pointer(old, new, strings, depth),
             (None, None) => {
-                let (mut differs, mut unknown) = (false, false);
-                for at in column.offset..column.offset + column.size {
-                    let (old, new) = (&old[(at / 8) as usize], &new[(at / 8) as usize]);
-                    let bit = 1_u8 << (at % 8);
-                    if (old.unknown | new.unknown) & bit != 0 {
-                        unknown = true;
-                    } else {
-                        differs |= old.bytes[(at % 8) as usize] != new.bytes[(at % 8) as usize];
-                    }
-                }
-                if differs {
-                    Same::Changed(None)
-                } else if unknown {
-                    Same::Unproven("a value the static initialiser computes".to_owned())
-                } else {
+                let bytes = (column.offset % 8) as usize..((end - 1) % 8) as usize + 1;
+                if old[word].bytes[bytes.clone()] == new[word].bytes[bytes] {
                     Same::Equal
+                } else {
+                    Same::Changed(None)
                 }
-            }
-            (Some(_), None) if new[word].unknown != 0 => {
-                Same::Unproven("a value the static initialiser computes".to_owned())
-            }
-            (None, Some(_)) if old[word].unknown != 0 => {
-                Same::Unproven("a value the static initialiser computes".to_owned())
             }
             _ => Same::Changed(None),
         }
@@ -333,7 +334,12 @@ impl Pair<'_> {
 
     /// What names a row: text, an import, a named function or data.
     fn key(reader: &Reader, row: &[Word], column: u64) -> Option<String> {
-        let pointer = row[(column / 8) as usize].pointer.as_ref()?;
+        let word = &row[(column / 8) as usize];
+        if word.unknown == 0xff {
+            // Told apart by their order alone.
+            return Some("(named at start-up)".to_owned());
+        }
+        let pointer = word.pointer.as_ref()?;
         match (pointer, reader.data.kind(pointer)) {
             (Pointer::To(target), Kind::Text | Kind::ShortText) => {
                 reader.data.text(*target).map(|text| format!("{text:?}"))
@@ -347,7 +353,7 @@ impl Pair<'_> {
                 reader.data.name_of(*target)?;
                 Some(show::pointer(reader, pointer, true))
             }
-            (Pointer::Import(name), _) if !name.is_empty() => {
+            (Pointer::Import(name, _), _) if !name.is_empty() => {
                 Some(show::pointer(reader, pointer, true))
             }
             _ => None,
@@ -402,6 +408,21 @@ impl Pair<'_> {
 
     /// Two tables with rows.
     fn tables(&self, old: &Found, new: &Found, a: &Layout, b: &Layout) -> Json {
+        let layout = if a.proven && b.proven {
+            "certain"
+        } else {
+            "likely"
+        };
+        if a.rows().max(b.rows()) > MAX_ROWS {
+            return json!({
+                "status": "unproven",
+                "layout": layout,
+                "row_count": { "old": a.rows(), "new": b.rows() },
+                "unproven": [format!("more than {MAX_ROWS} rows are not compared")],
+            });
+        }
+        let writable = self.old.data.writable(a.start) || self.new.data.writable(b.start);
+        self.writable.set(writable);
         let columns = match (&old.record_type, &new.record_type) {
             (_, Some(_)) => show::columns_of(&self.new, new, b),
             (Some(_), None) => show::columns_of(&self.old, old, a),
@@ -546,13 +567,15 @@ impl Pair<'_> {
             "changed"
         } else if !unproven.is_empty() {
             "unproven"
+        } else if self.writable.get() {
+            "equal_as_loaded"
         } else {
             "equal"
         };
         let mut out = json!({
             "status": status,
             "rows_equal": equal,
-            "layout": if a.proven && b.proven { "certain" } else { "likely" },
+            "layout": layout,
             "basis": { "old": a.basis, "new": b.basis },
             "record_size": b.record,
             "row_count": { "old": a.rows(), "new": b.rows() },
@@ -567,7 +590,7 @@ impl Pair<'_> {
         if !same_record {
             out["record_size"] = json!({ "old": a.record, "new": b.record });
             out["note"] = json!(
-                "The record size changed, so the rows both builds have are not compared: only added, removed and moved rows are listed."
+                "The record size changed, so the values of the rows both builds have are not compared: only added, removed and moved rows are listed."
             );
         }
         for (key, mut rows) in [
@@ -586,19 +609,29 @@ impl Pair<'_> {
             }
             out[key] = json!(rows);
         }
-        if a.filled_by.is_some() || b.filled_by.is_some() {
-            out["filled_by"] = json!({
-                "old": a.filled_by.map(|by| format!("{by:#x}")),
-                "new": b.filled_by.map(|by| format!("{by:#x}")),
-            });
-        }
-        if !old.stores.is_empty() || !new.stores.is_empty() {
-            out["stored_at_run_time"] = json!(
-                "functions of the program store in this table; its rows are compared as loaded"
+        if writable {
+            out["values"] = json!(
+                "initial values: the table can be written at run time, and is compared as the program starts with it"
             );
+        }
+        for (side, reader, found) in [("old", &self.old, old), ("new", &self.new, new)] {
+            if let Some(by) = show::writers(reader, &found.values) {
+                out["may_be_stored_by"][side] = by;
+                if stored_later(&found.values) && out["status"] == "equal_as_loaded" {
+                    out["status"] = json!("unproven");
+                    out["unproven"] = json!([
+                        "every row is equal as the program starts, but functions store in the table later: see may_be_stored_by"
+                    ]);
+                }
+            }
         }
         out
     }
+}
+
+/// Whether a function is known to store in the data as the program runs.
+fn stored_later(values: &Values) -> bool {
+    matches!(values, Values::Initial { writers, .. } if writers.iter().any(|writer| writer.1 == STORES))
 }
 
 /// Rows and their keys, in order.
@@ -611,7 +644,11 @@ fn contents(reader: &Reader, object: Range<u64>) -> Result<Vec<Word>, String> {
     let aligned = object.start & !7..object.end.checked_next_multiple_of(8).ok_or_else(unread)?;
     let mut words = reader.data.words(aligned.clone()).ok_or_else(unread)?;
     if object.start.is_multiple_of(8) {
-        reader.fill(object.start, &mut words)?;
+        match &*reader.values(&object) {
+            Values::Unknown(reason) => return Err(reason.clone()),
+            Values::Initial { filled, .. } => super::forget(object.start, &mut words, filled),
+            Values::Constant => {}
+        }
         let past = (aligned.end - object.end) as usize;
         if past != 0
             && let Some(last) = words.last_mut()
@@ -619,10 +656,7 @@ fn contents(reader: &Reader, object: Range<u64>) -> Result<Vec<Word>, String> {
             if last.pointer.is_some() {
                 return Err(unread());
             }
-            for at in 8 - past..8 {
-                last.bytes[at] = 0;
-                last.unknown &= !(1 << at);
-            }
+            last.bytes[8 - past..].fill(0);
         }
         return Ok(words);
     }
@@ -694,33 +728,32 @@ fn joined(old: Vec<Column>, new: Vec<Column>) -> Vec<Column> {
     out
 }
 
-/// The matched rows whose order changed: all but a longest run of them that
-/// kept it.
+/// The matched rows with another index, those that lie together and moved
+/// together as one.
 fn moved(matched: &[(usize, usize, String)]) -> Vec<Json> {
-    // Ends of the best runs by length, and each row's one before it.
-    let mut ends: Vec<usize> = Vec::new();
-    let mut before = vec![None; matched.len()];
-    for (at, row) in matched.iter().enumerate() {
-        let length = ends.partition_point(|end| matched[*end].1 < row.1);
-        before[at] = length.checked_sub(1).map(|length| ends[length]);
-        if length == ends.len() {
-            ends.push(at);
-        } else {
-            ends[length] = at;
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < matched.len() {
+        let (old, new, label) = &matched[at];
+        let run = matched[at..]
+            .iter()
+            .enumerate()
+            .take_while(|(by, row)| row.0 == old + by && row.1 == new + by)
+            .count();
+        if old != new {
+            out.push(json!(if run == 1 {
+                format!("{label}: [{old}] -> [{new}]")
+            } else {
+                format!(
+                    "{run} rows: [{old}]..[{}] -> [{new}]..[{}]",
+                    old + run - 1,
+                    new + run - 1
+                )
+            }));
         }
+        at += run;
     }
-    let mut kept = HashSet::new();
-    let mut next = ends.last().copied();
-    while let Some(at) = next {
-        kept.insert(at);
-        next = before[at];
-    }
-    matched
-        .iter()
-        .enumerate()
-        .filter(|(at, _)| !kept.contains(at))
-        .map(|(_, (old, new, label))| json!(format!("{label}: [{old}] -> [{new}]")))
-        .collect()
+    out
 }
 
 /// The strings and symbols a table holds, to tell which it is without a
@@ -742,12 +775,14 @@ pub(crate) fn tables(
     new: (&Session<'_>, u32),
     functions: &dyn Fn(u32, u32) -> Functions,
 ) -> Option<Json> {
+    let (old_function, new_function) = (old.1, new.1);
     let pair = Pair {
         old: Reader::new(old.0)?,
         new: Reader::new(new.0)?,
         functions,
         open: RefCell::default(),
         words: Cell::new(0),
+        writable: Cell::new(false),
     };
     let read = |reader: &Reader, function: u32| -> Vec<Found> {
         reader
@@ -823,7 +858,15 @@ pub(crate) fn tables(
         (reader.place(start), format!("{start:#x}"))
     };
     let mut listed: Vec<(u8, Json)> = Vec::new();
-    let mut equal = 0_usize;
+    let (mut equal, mut equal_loaded, mut untold) = (0_usize, 0_usize, 0_usize);
+    // Whether the code treats data without rows as a table: it gives a number
+    // with it, the loader puts pointers in it, or an initialiser fills it.
+    let table_like = |reader: &Reader, function: u32, found: &Found| {
+        reader.filled_at_start(found.address)
+            || reader.is_counted(function, found.address)
+                && (!reader.data.in_file(found.address)
+                    || show::worth_a_line(reader, found.address))
+    };
     for (at, other, by) in couples {
         let old = &left[at];
         let Some(other) = other else {
@@ -846,15 +889,24 @@ pub(crate) fn tables(
                     pair.new.data.object_at(new.address),
                 );
                 let reason = a.as_ref().err().or(b.as_ref().err());
+                let named = table_like(&pair.old, old_function, old)
+                    || table_like(&pair.new, new_function, new);
                 let (Some(from), Some(to)) = objects else {
                     // Nothing says where it ends. Where that it is a table is
                     // plain and only its rows are not, the answer says so.
                     let several = reason.is_some_and(|reason| {
-                        ["both fit", "goes on", "run over"]
-                            .iter()
-                            .any(|part| reason.contains(part))
+                        [
+                            "all fit",
+                            "run over",
+                            "start-up",
+                            "run time",
+                            "more than",
+                            "reads it as",
+                        ]
+                        .iter()
+                        .any(|part| reason.contains(part))
                     });
-                    if several {
+                    if several || named {
                         let (name, from) = place(&pair.old, old);
                         let (_, to) = place(&pair.new, new);
                         listed.push((
@@ -869,19 +921,12 @@ pub(crate) fn tables(
                                 "unproven": ["the rows are not compared"],
                             }),
                         ));
+                    } else {
+                        untold += 1;
                     }
                     continue;
                 };
-                let zero = |reader: &Reader, object: &Range<u64>| {
-                    contents(reader, object.clone())
-                        .is_ok_and(|words| words.iter().all(Word::is_zero))
-                };
-                if from.end - from.start == to.end - to.start
-                    && zero(&pair.old, &from)
-                    && zero(&pair.new, &to)
-                {
-                    continue;
-                }
+                pair.writable.set(false);
                 let mut row = match pair.same_objects(from, to, MAX_DEPTH) {
                     Ok(differences) if differences.is_empty() => json!({ "status": "equal" }),
                     Ok(differences) => json!({ "status": "changed", "changed": differences }),
@@ -890,7 +935,15 @@ pub(crate) fn tables(
                 row["layout"] = json!("uncertain");
                 row["reason"] = json!(reason);
                 if row["status"] == "equal" {
-                    equal += 1;
+                    if pair.writable.get() {
+                        equal_loaded += 1;
+                    } else {
+                        equal += 1;
+                    }
+                    continue;
+                }
+                if row["status"] == "unproven" && !named {
+                    untold += 1;
                     continue;
                 }
                 row
@@ -906,7 +959,7 @@ pub(crate) fn tables(
         }
         let order = match row["status"].as_str() {
             Some("changed") => 0,
-            Some("equal") => 3,
+            Some("equal" | "equal_as_loaded") => 3,
             _ => 2,
         };
         listed.push((order, row));
@@ -920,7 +973,7 @@ pub(crate) fn tables(
             ));
         }
     }
-    if listed.is_empty() && equal == 0 {
+    if listed.is_empty() && equal + equal_loaded + untold == 0 {
         return None;
     }
     listed.sort_by_key(|(order, _)| *order);
@@ -932,10 +985,16 @@ pub(crate) fn tables(
         .collect();
     let mut out = json!({
         "compared": rows,
-        "note": "Data the two functions name by address, as the loader (or a static initialiser that is followed) leaves it. A row is equal only where each byte is the same or each pointer goes to the same text, import, matched function or equal data; unproven rows are neither. layout likely: the record size is inferred from the repeat of pointers; uncertain: offsets are from the start of the data, not of a record. equal_without_rows counts data whose contents are equal and whose record size is not certain.",
+        "note": "Data the two functions name by address, as the loader leaves it. A row is equal only where each byte is the same or each pointer goes to the same text, import, matched function or equal data; unproven rows are neither. equal: in memory nothing can write; equal_as_loaded: the program starts with the same values and can write them. moved: the same row at another index. layout likely: the record size is inferred from the data alone; uncertain: offsets are from the start of the data, not of a record. The *_without_rows counts are of data that shows no rows: equal, equal as loaded, and not_compared, of which nothing is said.",
     });
     if equal != 0 {
         out["equal_without_rows"] = json!(equal);
+    }
+    if equal_loaded != 0 {
+        out["equal_as_loaded_without_rows"] = json!(equal_loaded);
+    }
+    if untold != 0 {
+        out["not_compared_without_rows"] = json!(untold);
     }
     if total > MAX_TABLES {
         out["not_shown"] = json!(total - MAX_TABLES);
