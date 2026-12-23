@@ -64,7 +64,11 @@ impl Frame {
 /// The rewrite and the removal of what nothing reads after it, as the
 /// pipeline runs them. Whether the first changed anything.
 fn rewrite(function: &mut Function) -> bool {
-    let changed = run(function);
+    rewrite_of(function, false)
+}
+
+fn rewrite_of(function: &mut Function, gnu: bool) -> bool {
+    let changed = run(function, gnu);
     if changed {
         let records = crate::decompile::simplify::records_of(function);
         crate::decompile::dce::run(function, &records);
@@ -231,6 +235,45 @@ fn a_copy_an_atomic_instruction_makes_stays() {
     f.s.insn();
     f.spill(-0x10, outer);
     assert_eq!(f.rewritten(&[]), [64, 64]);
+}
+
+#[test]
+fn a_copy_into_a_slot_given_away_stays_in_gnu_code() {
+    // `start(&x); x = x;` of a volatile: only the source asks for it. MSVC
+    // writes a structure back by itself; a slot whose address stays here is
+    // a spilled register; a lane written alone changes the instruction's
+    // other bytes.
+    for (gnu, given, lane, left) in [
+        (true, true, false, 1),
+        (false, true, false, 0),
+        (true, false, false, 0),
+        (true, true, true, 1),
+    ] {
+        let mut f = Frame::new();
+        if given {
+            let slot = f.at(-0x20);
+            f.store(f.p, slot);
+        }
+        let held = f.load(-0x20, 32);
+        let insn = f.s.insn();
+        f.spill(-0x20, held);
+        if lane {
+            let zero = f.s.k(0, 32);
+            f.spill(-0x1c, zero);
+            let origins: Vec<_> = (f.s.function.values.iter())
+                .filter(|value| matches!(value.op, Op::Store { .. }))
+                .map(|value| f.s.function.origins.members(value.origin).to_vec())
+                .collect();
+            assert_eq!(origins[1], [insn], "one instruction");
+            assert_eq!(origins[1], origins[2], "one instruction");
+        }
+        f.s.returns(0, &[]);
+        let mut function = f.s.finish();
+        rewrite_of(&mut function, gnu);
+        function.validate().unwrap();
+        let stores = widths(&function).len() - usize::from(given);
+        assert_eq!(stores, left, "{gnu} {given} {lane}");
+    }
 }
 
 #[test]

@@ -188,3 +188,21 @@ fn a_fence_keeps_the_store_before_it() {
         );
     }
 }
+
+/// `x = x` of a volatile whose address `start` was given: GCC writes no
+/// slot back that the source does not ask for.
+#[test]
+fn a_volatile_object_written_back_shows_the_store() {
+    let store = fixtures::Scratch::new("atomic_kept_volatile");
+    for image in &IMAGES[..2] {
+        let answer = exports::decompile(&store.0, image, "again", &[]);
+        let text = code(&answer);
+        let start = text.find("start(").expect("the first call");
+        let stop = text.find("stop(").expect("the second call");
+        assert_eq!(
+            text[start..stop].lines().map(stores).sum::<usize>(),
+            1,
+            "{image}:\n{text}"
+        );
+    }
+}

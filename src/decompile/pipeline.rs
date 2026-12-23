@@ -4790,7 +4790,9 @@ pub(crate) fn native(
                 }
                 // Lanes of frame slots written back as they were, and scalars
                 // stored as registers of zeros above them.
-                if simplify.is_some() && super::frame_lanes::run(&mut function) {
+                let system_v = calls::function_convention(&ir, side.as_ref())
+                    == Some(crate::ir::CallConvention::SysvAmd64);
+                if simplify.is_some() && super::frame_lanes::run(&mut function, system_v) {
                     let records = simplify::records_of(&function);
                     super::dce::run(&mut function, &records);
                     super::literals::read_only_loads(&mut function, callees);

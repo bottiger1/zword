@@ -11,12 +11,17 @@
 //! * A store to the frame of what a load of the same bytes read, with only
 //!   stores to other bytes of the frame between the two, is left out. The
 //!   frame is an object of this call alone, so no one sees the write. A store
-//!   through any other address, a call or a join between them keeps it.
+//!   through any other address, a call or a join between them keeps it. A
+//!   slot whose own address the function uses as a value is an object of the
+//!   source, no register the compiler spilled: a store there by an
+//!   instruction that writes back all it stores stays too (`x = x` of a
+//!   volatile). MSVC makes such stores itself, for a structure passed on
+//!   that already lies there, so this is for System V code alone.
 //! * A store of a 32- or 64-bit value with zeros above it is one store for
 //!   each lane, low lane first, where the function also reads or writes a
 //!   lane of the slot and never reads the slot whole.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::hir::{Class, Function, Op, Value, ValueId, VarId};
 use crate::ir::BinaryOp;
@@ -82,8 +87,39 @@ fn repeats(function: &Function, sp: VarId, id: ValueId) -> bool {
     false
 }
 
+/// Take out of `gone` the stores to slots whose address is taken by instructions
+/// that change no byte.
+fn keep_asked_for(function: &Function, sp: VarId, gone: &mut HashMap<ValueId, ValueId>) {
+    let mut known = Vec::new();
+    let mut frame = None;
+    for &id in gone.keys() {
+        let frame = frame.get_or_insert_with(|| super::calls::Frame::new(function, sp));
+        if let Some((bytes, ..)) = stored(function, sp, id)
+            && frame.taken(bytes.at, bytes.size)
+        {
+            known.push(id);
+        }
+    }
+    if known.is_empty() {
+        return;
+    }
+    let members = |id: ValueId| function.origins.members(function.value(id).origin);
+    // The instructions that store something else too: one lane of four.
+    let mut changing: HashSet<u32> = HashSet::new();
+    for &id in function.blocks.iter().flat_map(|block| &block.body) {
+        if matches!(function.value(id).op, Op::Store { .. }) && !gone.contains_key(&id) {
+            changing.extend(members(id));
+        }
+    }
+    for id in known {
+        if !members(id).iter().any(|insn| changing.contains(insn)) {
+            gone.remove(&id);
+        }
+    }
+}
+
 /// Leave out the stores that write back what is there. Whether any did.
-fn drop_repeats(function: &mut Function, sp: VarId) -> bool {
+fn drop_repeats(function: &mut Function, sp: VarId, gnu: bool) -> bool {
     let mut gone: HashMap<ValueId, ValueId> = HashMap::new();
     for block in &function.blocks {
         for &id in &block.body {
@@ -93,6 +129,12 @@ fn drop_repeats(function: &mut Function, sp: VarId) -> bool {
                 gone.insert(id, mem_in);
             }
         }
+    }
+    if gone.is_empty() {
+        return false;
+    }
+    if gnu {
+        keep_asked_for(function, sp, &mut gone);
     }
     if gone.is_empty() {
         return false;
@@ -270,13 +312,14 @@ fn entry_pointer(function: &Function, address: ValueId) -> Option<ValueId> {
     }
 }
 
-/// Rewrite the stores of whole registers to the frame. Whether any changed.
-pub(crate) fn run(function: &mut Function) -> bool {
+/// Rewrite the stores of whole registers to the frame; `gnu` where GCC's
+/// convention is the function's. Whether any changed.
+pub(crate) fn run(function: &mut Function, gnu: bool) -> bool {
     let sp = (0..function.vars.len() as VarId).find(|&var| function.var_name(var) == "rsp");
     let Some(sp) = sp else {
         return false;
     };
-    let dropped = drop_repeats(function, sp);
+    let dropped = drop_repeats(function, sp, gnu);
     split_scalars(function, sp) || dropped
 }
 
