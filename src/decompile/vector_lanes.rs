@@ -32,6 +32,7 @@ use super::hir::{
     BlockId, Class, FloatPred, Function, IntrinsicDef, Op, Terminator, Value, ValueId, ValueOp,
 };
 use super::origin::{Basis, OriginId};
+use super::packed_shifts;
 use crate::ir::{BinaryOp, X86ComparePredicate, X86FloatOp};
 
 /// Lanes computed for one function at most; above it nothing changes.
@@ -68,6 +69,8 @@ enum Step {
     /// A bitwise operation of a lane and a constant.
     Masked(BinaryOp, Lane, u128),
     Not(Lane),
+    /// A lane shifted by a constant count below its width.
+    Shifted(BinaryOp, Lane, u128),
     /// The lane of the inputs, by path.
     Phi,
     /// The lane where the value was loaded.
@@ -177,11 +180,53 @@ impl Lanes<'_> {
         } else {
             match self.step(lane, depth) {
                 Step::Same(v, lo) => self.resolve((v, lo, lane.2), depth + 1),
+                Step::Scalar(op, None, args) => {
+                    let step = match self.sum_or_product_of_zeros(op, lane.2, &args, depth) {
+                        Some(zero) => Step::Const(zero),
+                        None => Step::Scalar(op, None, args),
+                    };
+                    (lane, step)
+                }
                 step => (lane, step),
             }
         };
         self.known.insert(lane, result.clone());
         result
+    }
+
+    /// The zero a lane of ADDPS is where both operands are +0.0, and one of
+    /// MULPS where one is a zero and the other a finite constant: exact, so
+    /// no rounding mode changes it (IEEE 754 6.3), and no exception. The
+    /// unused lane of a vector of three numbers is such a sum.
+    fn sum_or_product_of_zeros(
+        &mut self,
+        op: X86FloatOp,
+        bits: u16,
+        args: &[Lane],
+        depth: u32,
+    ) -> Option<u128> {
+        let &[a, b] = args else {
+            return None;
+        };
+        if !matches!(op, X86FloatOp::Add | X86FloatOp::Multiply) {
+            return None;
+        }
+        let mut known = |lane| match self.resolve(lane, depth + 1).1 {
+            Step::Const(constant) => Some(constant),
+            _ => None,
+        };
+        let (a, b) = (known(a)?, known(b)?);
+        let (sign, exponent) = match bits {
+            32 => (1 << 31, 0xff << 23),
+            64 => (1 << 63, 0x7ff << 52),
+            _ => return None,
+        };
+        let finite = |lane: u128| lane & exponent != exponent;
+        match op {
+            X86FloatOp::Add => (a == 0 && b == 0).then_some(0),
+            _ => ((a & !sign == 0 || b & !sign == 0) && finite(a) && finite(b))
+                .then_some((a ^ b) & sign),
+        }
     }
 
     /// The bits of a lane that is a constant.
@@ -460,6 +505,12 @@ impl Lanes<'_> {
 
     /// The scalar operation of one lane of a packed operation.
     fn packed_lane(&self, (v, lo, bits): Lane) -> Step {
+        if let Some((op, width, source, count)) = packed_shifts::shift(self.function, v) {
+            if width != bits || u16::from(lo) % bits != 0 {
+                return Step::Fail;
+            }
+            return Step::Shifted(op, (source, lo, bits), count);
+        }
         let Some((op, width, args)) = self.packed(v) else {
             return Step::Leaf;
         };
@@ -523,6 +574,12 @@ impl Lanes<'_> {
             Op::Bin(BinaryOp::And | BinaryOp::Or | BinaryOp::Xor, ..) => true,
             Op::Bin(BinaryOp::ShiftLeft | BinaryOp::ShiftRight, _, count) => {
                 matches!(self.value(count).op, Op::Const(_))
+            }
+            Op::Intrinsic { .. }
+                if packed_shifts::shift(self.function, id)
+                    .is_some_and(|(_, bits, ..)| matches!(bits, 32 | 64)) =>
+            {
+                true
             }
             Op::Intrinsic { .. } => self.packed(id).is_some_and(|(op, bits, args)| {
                 let binary = !matches!(op, X86FloatOp::PackedSquareRoot);
@@ -663,7 +720,7 @@ fn stored_lanes(lanes: &mut Lanes<'_>, v: ValueId) -> Vec<Lane> {
         let lo = (half * 64) as u8;
         let ((at, from, _), step) = lanes.resolve((v, lo, 64), 0);
         let one = match step {
-            Step::Scalar(..) | Step::Choose { .. } => true,
+            Step::Scalar(..) | Step::Choose { .. } | Step::Shifted(..) => true,
             // The sign of a double, unless the half is known to be two floats.
             Step::Masked(_, operand, constant)
                 if constant == 1 << 63 || constant == u128::from(u64::MAX >> 1) =>
@@ -885,7 +942,9 @@ fn plan(function: &Function, blocks: &[Option<BlockId>], cyclic: &[bool]) -> Opt
                         pending.push(operand);
                     }
                 }
-                Step::Not(a) | Step::Masked(_, a, _) => pending.push(a),
+                Step::Not(a) | Step::Masked(_, a, _) | Step::Shifted(_, a, _) => {
+                    pending.push(a);
+                }
                 Step::Phi => {
                     if let Op::Phi { inputs, .. } = &function.value(at.0).op {
                         pending.extend(inputs.iter().map(|&(_, input)| (input, at.1, at.2)));
@@ -1273,7 +1332,9 @@ fn rewrite(function: &mut Function, plan: Plan) -> bool {
             match step {
                 Step::Scalar(_, _, args) => pending.extend(args),
                 Step::Bitwise(_, a, b) => pending.extend([a, b]),
-                Step::Not(a) | Step::Masked(_, a, _) => pending.push(a),
+                Step::Not(a) | Step::Masked(_, a, _) | Step::Shifted(_, a, _) => {
+                    pending.push(a);
+                }
                 Step::Phi => {
                     if let Op::Phi { inputs, .. } = &function.value(at.0).op {
                         pending.extend(inputs.iter().map(|&(_, input)| (input, at.1, at.2)));
@@ -1402,6 +1463,10 @@ fn rewrite(function: &mut Function, plan: Plan) -> bool {
                     }
                     let mask = build.place(id, Op::constant(constant), bits, Class::Int);
                     build.place(id, Op::Bin(op, a, mask), bits, Class::Int)
+                }),
+                Step::Shifted(op, a, count) => get(&build, &a).map(|a| {
+                    let count = build.place(id, Op::constant(count), bits, Class::Int);
+                    build.place(id, Op::Bin(op, a, count), bits, Class::Int)
                 }),
                 Step::Not(a) => {
                     get(&build, &a).map(|a| build.place(id, Op::Not(a), bits, Class::Int))

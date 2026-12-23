@@ -88,6 +88,7 @@ mod objc_messages_tests;
 mod or_chains;
 pub mod origin;
 pub mod pac;
+mod packed_shifts;
 pub(crate) mod pad_entry;
 #[cfg(test)]
 mod partial_causes_tests;
