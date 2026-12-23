@@ -13804,6 +13804,17 @@ mod tests {
             (shown[1].as_str(), unproven),
             ("    return v1[0] * v1[1];", None)
         );
+        // So is a lane of what the text reads as a vector; one of an
+        // integer vector is bits.
+        for (vector, proven) in [("__m128", true), ("__m128i", false)] {
+            let line = format!("    return *(float*)(rdi + 0x28) + (({vector})v1)[3];");
+            let (_, unproven) = returned_from(
+                "float",
+                "float",
+                &["    uint128_t v1 = *(uint128_t*)rdi;", line.as_str()],
+            );
+            assert_eq!(unproven.is_none(), proven, "{vector}: {unproven:?}");
+        }
         // A product of two names is no declaration of the second.
         let (shown, unproven) = returned_from(
             "float",

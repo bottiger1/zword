@@ -192,13 +192,17 @@ pub(super) fn kind(code: &str, from: usize, to: usize, names: &Names<'_>, depth:
             }
             let after = &code[close + 1..to];
             if after.starts_with('[') {
-                // `((uint64_t *)p)[2]`.
+                // `((uint64_t *)p)[2]`, `((__m128)v1)[3]`.
+                let whole = operand::operators(code, from + 1, close).is_empty();
                 return match code[from + 1..close]
                     .trim()
                     .strip_prefix('(')
                     .and_then(|inner| inner.split_once(')'))
-                    .and_then(|(cast, _)| cast.trim().strip_suffix('*'))
-                {
+                    .and_then(|(cast, _)| match cast.trim() {
+                        "__m128" if whole => Some("float"),
+                        "__m128d" if whole => Some("double"),
+                        cast => cast.strip_suffix('*'),
+                    }) {
                     Some(element) if single_subscript(after) => spelled(element),
                     _ => Kind::Unknown,
                 };
