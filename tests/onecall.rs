@@ -2753,7 +2753,10 @@ fn a_result_set_by_code_another_function_starts_at_is_not_proven() {
         ),
         "{text}"
     );
-    assert!(text.contains("\n    return /*?*/ 0x180004010;\n"), "{text}");
+    assert!(
+        text.contains("\n    return /*?*/ (uint64_t)&g_180004010;\n"),
+        "{text}"
+    );
     assert_eq!(
         found["decompilation"]["return_type"]["status"], "unknown",
         "{found}"
@@ -4310,23 +4313,23 @@ fn system_v_calls_list_floating_point_arguments_after_integer_ones() {
         // use_calls: two constants, then a constant and a conversion.
         (
             "0x1560",
-            "sub_1530(rdi, rsi, /*double*/ *(double*)0x270, /*float*/ *(float*)0x28c)",
+            "sub_1530(rdi, rsi, /*double*/ *(double*)&g_270, /*float*/ *(float*)&g_28c)",
         ),
         (
             "0x1560",
-            "/*float*/ *(float*)0x288, /*float*/ (float)(int32_t)(uint32_t)rdi)",
+            "/*float*/ *(float*)&g_288, /*float*/ (float)(int32_t)(uint32_t)rdi)",
         ),
         // apply and use_hyp hand their parameter on in XMM0 below a
         // constant in XMM1; their integer arguments are not known.
         (
             "0x15b0",
-            "return ((*rdi)(?, /*xmm0*/ xmm0, /*double*/ *(double*)0x278)",
+            "return ((*rdi)(?, /*xmm0*/ xmm0, /*double*/ *(double*)&g_278)",
         ),
         (
             "0x15e0",
-            "sub_15c0(?, /*xmm0*/ xmm0, /*double*/ *(double*)0x280)",
+            "sub_15c0(?, /*xmm0*/ xmm0, /*double*/ *(double*)&g_280)",
         ),
-        ("0x1600", "return sub_14c0(rdi, /*float*/ *(float*)0x28c)"),
+        ("0x1600", "return sub_14c0(rdi, /*float*/ *(float*)&g_28c)"),
     ] {
         let found = text(address);
         assert!(found.contains(line), "{address}: {found}");

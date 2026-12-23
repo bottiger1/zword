@@ -179,6 +179,18 @@ fn a_computation_on_a_moved_address_is_no_number() {
     }
 }
 
+/// The address of a function that no table names, in a stripped image:
+/// inferred to start one, as the text says.
+#[test]
+fn a_moved_address_of_code_prints_as_the_function_there() {
+    let store = fixtures::Scratch::new("moved_code");
+    let text = text(&store.0, "moved_addresses/moved.dll", "hook");
+    assert!(
+        text.contains("*rcx = (uint64_t)sub_180001000 /* inferred function start */;"),
+        "{text}"
+    );
+}
+
 /// The number of vector registers a call passes is read from AL, which a
 /// load just before the call may have written: that makes it no argument.
 #[test]

@@ -44,6 +44,10 @@ API u64 in_page(void) { return (u64)words & 0xff0; }
 API int above(void) { return (u64)bytes > 0x100000000ull; }
 API u64 distance(void) { return (u64)&bytes[0x900] - (u64)&bytes[0x100]; }
 
+// The address of a function no table of a stripped image names.
+static int triple(int x) { return x * 3; }
+API void hook(int (**slot)(int)) { *slot = triple; }
+
 // A device's register read before a call: it is no argument of it.
 API int taken(int a, int b) { return a * 7 ^ b; }
 API int read_then_call(int x) { (void)device; return taken(x, 5) + 1; }

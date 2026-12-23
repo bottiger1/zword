@@ -259,10 +259,11 @@ impl Constants {
         self.places = places;
     }
 
-    /// Print each address nothing names, in an image the loader moves, by its
-    /// distance from the image's header: `((uint64_t)&__ImageBase + 0x12f0)`.
+    /// Print each address of an image the loader moves that no other rule
+    /// named, past their bounds too: data as `&g_X`, what is left by its
+    /// distance from the image's header, `((uint64_t)&__ImageBase + 0x12f0)`.
     /// Its number is another one where the image is loaded.
-    pub(crate) fn from_header(&mut self, function: &Function) {
+    pub(crate) fn add_moved(&mut self, function: &Function, callees: &dyn CalleeSource) {
         let AddressModel::Relocated {
             header: Some(header),
         } = function.address_model
@@ -279,11 +280,51 @@ impl Constants {
                 || !super::address_constants::moves(function, id)
                 || self.shown.contains_key(&id)
                 || self.places.contains_key(&id)
-                || classify(function, &users, id).other
             {
                 continue;
             }
+            let uses = classify(function, &users, id);
+            if uses.other {
+                continue;
+            }
+            let data = |address| callees.address_name(address) == Some(AddressName::Data);
+            let as_number = uses.value || uses.compare || uses.offset;
+            if value.bits == 64 && !as_number && data(constant.get() as u64) {
+                let address = constant.get() as u64;
+                let shown = Shown {
+                    text: format!("&g_{address:x}"),
+                    shape: Shape::Name,
+                    address,
+                    comment: String::new(),
+                };
+                if uses.argument {
+                    self.shown.insert(id, shown);
+                } else {
+                    self.places.insert(id, shown);
+                }
+                continue;
+            }
+            // As the names layer does within its bounds.
+            if value.bits == 64
+                && !uses.offset
+                && !uses.address
+                && callees.address_name(constant.get() as u64) == Some(AddressName::Code)
+            {
+                let address = constant.get() as u64;
+                let cast = if as_number { "(uint64_t)" } else { "" };
+                let shown = Shown {
+                    text: format!("{cast}sub_{address:x}"),
+                    shape: Shape::Name,
+                    address,
+                    comment: " /* inferred function start */".to_owned(),
+                };
+                self.shown.insert(id, shown);
+                continue;
+            }
             let named = |address: u64, bits: u16| {
+                if data(address) {
+                    return format!("(uint{bits}_t)&g_{address:x}");
+                }
                 let distance = address.wrapping_sub(header.address);
                 let (sign, distance) = if bits == 32 {
                     ('+', distance & u64::from(u32::MAX))
@@ -319,7 +360,11 @@ impl Constants {
                     text,
                     shape: Shape::Name,
                     address: constant.get() as u64,
-                    comment: format!(" /* {:#x} */", constant.get() as u64),
+                    comment: if value.bits == 128 || data(whole as u64) {
+                        String::new()
+                    } else {
+                        format!(" /* {whole:#x} */")
+                    },
                 },
             );
         }
