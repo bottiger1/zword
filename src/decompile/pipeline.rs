@@ -4965,6 +4965,12 @@ pub(crate) fn native(
                     // Its tail calls hand on no result either.
                     summary.returns = summary::Returns::Nothing;
                 }
+                if profile.has_explicit_call_arguments()
+                    && let Some(own) =
+                        convention.and_then(|own| callees.declared_arguments(function.entry, own))
+                {
+                    summary::declare_parameters(&mut summary, &function, own.least.into());
+                }
                 summary.name = callees
                     .name(function.entry)
                     .map(|name| super::callees::c_identifier(&name));

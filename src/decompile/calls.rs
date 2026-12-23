@@ -108,6 +108,52 @@ pub const ITANIUM_EXACT_ROW: u32 = u32::MAX - 8;
 pub const ITANIUM_ONE_MORE_ROW: u32 = u32::MAX - 9;
 pub const ITANIUM_TWO_MORE_ROW: u32 = u32::MAX - 10;
 
+/// The arguments a function of the image takes, from outside its
+/// uses of them (`CalleeSource::declared_arguments`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeclaredArguments {
+    /// At least this many integer ones, by its symbols.
+    pub least: u8,
+    /// At most this many, by its symbols; `None` when they do not say, or
+    /// the function is variadic.
+    pub most: Option<u8>,
+    /// One of those at most is a pointer to a result returned in memory:
+    /// a function that returns anything else takes one argument less.
+    pub hidden: bool,
+    /// A parameter is passed by value in a way the symbols do not say: it
+    /// may take none of the registers and any number of stack slots.
+    pub by_value: bool,
+    /// The same bounds for the XMM argument registers.
+    pub floats: u8,
+    pub floats_most: Option<u8>,
+    /// The argument registers its variadic prologue saves for `va_arg`, as
+    /// a mask over [`argument_registers`]; 0 for any other function.
+    pub saved: u8,
+    /// The ABI itself fixes the parameters, whatever else the code keeps of
+    /// its caller's registers (`_Unwind_Resume` saves them all for the
+    /// landing pad).
+    pub fixed: bool,
+}
+
+impl DeclaredArguments {
+    /// Whether code that reads the registers `reads`
+    /// ([`CalleeSource::argument_reads`]) reads one past the most the
+    /// symbols allow: they then do not describe it.
+    pub(super) fn passed_by(self, reads: u32, convention: CallConvention) -> bool {
+        let past = |reads: u32, most: Option<u8>| {
+            most.and_then(|most| reads.checked_shr(most.into()))
+                .is_some_and(|past| past != 0)
+        };
+        let registers = (1 << argument_registers(convention).len()) - 1;
+        !self.fixed
+            && (past(reads & registers, self.most)
+                || past(
+                    reads >> super::callee_reads::FLOAT_READS_SHIFT & 0xff,
+                    self.floats_most,
+                ))
+    }
+}
+
 impl Prototype {
     /// Whether the database row declares a floating-point result, which
     /// the callee leaves in the first vector register.
@@ -461,6 +507,18 @@ pub trait CalleeSource {
     /// them as arguments. 0 when none is known.
     fn handed_unknown(&self, _address: u64, _convention: CallConvention) -> u32 {
         0
+    }
+
+    /// How many integer arguments the function of the image at `address`
+    /// takes by its own C++ symbols, and the registers its variadic
+    /// prologue saves (System V and Microsoft x64); `None` when neither
+    /// says anything.
+    fn declared_arguments(
+        &self,
+        _address: u64,
+        _convention: CallConvention,
+    ) -> Option<DeclaredArguments> {
+        None
     }
 
     /// The volatile registers that a call of the function of the image at
@@ -2163,6 +2221,11 @@ pub struct RecoveredCall {
     /// nor to write ([`untouched_floats`]): the call needs no value there.
     #[serde(skip)]
     pub(super) float_untouched: u8,
+    /// The XMM argument registers past the numbers the callee's own symbols
+    /// say it takes, none of which its code reads either: what one holds is
+    /// no argument, and nothing is left out by not showing it.
+    #[serde(skip)]
+    pub(super) float_past: u8,
     #[serde(skip)]
     pub(super) hide_arguments: bool,
     /// Whether the callee's declared prototype is variadic; `None` without
@@ -2224,6 +2287,22 @@ pub struct RecoveredCall {
     /// no more of: the text marks them `/*low 32*/`.
     #[serde(skip)]
     pub(crate) low_stack: Vec<(usize, u32)>,
+    /// A call shown without arguments whose callee is known to take none.
+    #[serde(skip)]
+    pub(crate) takes_nothing: bool,
+    /// How many of the last integer (System V: before the numbers) and of
+    /// the last floating-point arguments are only possible: nothing but
+    /// what the register still holds speaks for them ([`only_possible`]).
+    /// The text names them in a note after the list, and they are no
+    /// evidence of a parameter of this function.
+    #[serde(skip)]
+    pub(crate) possible: [u8; 2],
+    /// How many of the integer register arguments, the last ones, are only
+    /// registers this function received and hands on to a variadic callee
+    /// that saves them (`/*?*/`), where nothing says how many parameters
+    /// this function has: no evidence of a parameter of its own.
+    #[serde(skip)]
+    pub(crate) handed_on: usize,
     /// The selector stub does not prove the method's full arity, but x0 is
     /// still its receiver. Keep that one observed input in the text.
     #[serde(skip)]
@@ -2321,6 +2400,9 @@ pub struct CallTable {
     /// from a table that names functions (`CalleeSource::defined_name`).
     /// A stub, a thunk or an inferred name keeps `sub_<entry>`.
     pub definition_name: Option<String>,
+    /// What the function's own symbols say of its parameters, where its
+    /// code agrees ([`own_arguments`]).
+    pub(crate) own_arguments: Option<DeclaredArguments>,
     /// Constants printed as the strings and data names they point at.
     pub constants: super::literals::Constants,
     by_value: HashMap<ValueId, u32>,
@@ -4008,7 +4090,7 @@ fn computed_on_every_path(function: &Function, var: VarId, value: ValueId) -> bo
 /// What an argument register holds before a call, as evidence of an
 /// argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Held {
+pub(super) enum Held {
     /// A value the function put there on every path.
     Set,
     /// Its entry value, untouched on every path, or set on some.
@@ -4044,7 +4126,7 @@ fn entry_on_every_path(function: &Function, var: VarId, value: ValueId) -> bool 
 /// and otherwise one path that sets it makes it set. A register still
 /// holding its entry value was not set unless the builder saw a write
 /// reach the call, as when a saved copy is moved back.
-fn held(function: &Function, arg: &Arg) -> Held {
+pub(super) fn held(function: &Function, arg: &Arg) -> Held {
     let ArgLoc::Register(var) = arg.loc;
     let mut seen: Vec<ValueId> = Vec::new();
     let mut work = vec![(arg.value, 0u8)];
@@ -4113,7 +4195,11 @@ fn reads_are_asked(convention: CallConvention) -> bool {
 /// through (an ELF PLT entry the graph follows), for which the name source
 /// answers with the function the slot's relocation binds when the image
 /// defines it.
-fn reads_address(function: &Function, site: &CallSite, convention: CallConvention) -> Option<u64> {
+pub(super) fn reads_address(
+    function: &Function,
+    site: &CallSite,
+    convention: CallConvention,
+) -> Option<u64> {
     match site.target {
         Target::Direct { address } => Some(address),
         Target::Indirect { value } if convention == CallConvention::SysvAmd64 => {
@@ -4205,7 +4291,8 @@ fn read_stack_arguments(
     if wanted == 0 {
         return args;
     }
-    let Some(slots) = stack_slots(function, site, frame, convention, wanted, false) else {
+    let Some(slots) = stack_slots(function, site, frame, convention, wanted, false, callees, 0)
+    else {
         return args;
     };
     let slot_bytes = stack_argument_slot_bytes(convention);
@@ -4396,15 +4483,18 @@ fn arguments(
     if !site.stack.is_empty() {
         tail_stack_args(function, site, prototype, source, callees, &mut args);
     }
-    // A count a C++ symbol bounds has no floating-point parameter.
+    // A count a C++ symbol gives a prototype for has no floating-point
+    // parameter.
     if site.convention == Some(CallConvention::SysvAmd64)
         && source != Source::Prototype
         && prototype.is_none_or(|prototype| prototype.open_bounds().is_none())
     {
+        let told = told_arguments(function, site, prototype, callees);
         args.extend(sysv_float_arguments(
             function,
             site,
             prototype.is_some(),
+            told,
             callees,
         ));
     }
@@ -4626,11 +4716,13 @@ fn against_read(
 /// issue stays. A register read since it was written may hold a
 /// temporary: unless the callee reads it, it is shown as an argument the
 /// callee may not take, and it ends the list only where the callee was not
-/// followed ([`unfollowed_callee`]) or nothing is known of it.
+/// followed ([`unfollowed_callee`]) or nothing is known of it. The callee's
+/// symbols (`told`) say how many there are at least, and at most.
 fn sysv_float_arguments(
     function: &Function,
     site: &CallSite,
     declared: bool,
+    told: DeclaredArguments,
     callees: &dyn CalleeSource,
 ) -> Vec<RecoveredArg> {
     let float_registers = super::ssa_build::SYSV_FLOAT_ARGUMENTS
@@ -4644,7 +4736,7 @@ fn sysv_float_arguments(
         .and_then(|address| callees.argument_reads(address, CallConvention::SysvAmd64));
     let unfollowed = unfollowed_callee(site, callees) || (mask.is_none() && !declared);
     let mask = mask.unwrap_or(0);
-    let reads = mask >> super::callee_reads::FLOAT_READS_SHIFT;
+    let reads = mask >> super::callee_reads::FLOAT_READS_SHIFT | ((1u32 << told.floats.min(8)) - 1);
     let mut entries: Vec<Option<(&Arg, ValueId, FloatLane)>> =
         super::ssa_build::SYSV_FLOAT_ARGUMENTS
             .iter()
@@ -4708,6 +4800,9 @@ fn sysv_float_arguments(
                 .argument_uses(address, CallConvention::SysvAmd64)
                 .pairs
         });
+    let count = told
+        .floats_most
+        .map_or(count, |most| count.min(usize::from(most)));
     let mut args = Vec::new();
     for (index, entry) in entries.iter().take(count).enumerate() {
         let Some((arg, value, lane)) = *entry else {
@@ -4734,6 +4829,101 @@ fn sysv_float_arguments(
         });
     }
     args
+}
+
+/// [`RecoveredCall::handed_on`] of a call with arguments `args`.
+fn handed_on_to_variadic(
+    function: &Function,
+    site: &CallSite,
+    prototype: Option<Prototype>,
+    args: &[RecoveredArg],
+    callees: &dyn CalleeSource,
+) -> usize {
+    let Some(convention) = site.convention else {
+        return 0;
+    };
+    let told = told_arguments(function, site, prototype, callees);
+    if told.saved == 0
+        || own_arguments(function, convention, callees)
+            .and_then(|own| own.most)
+            .is_some()
+        || args
+            .iter()
+            .any(|arg| matches!(arg.place, ArgPlace::Stack { .. }))
+    {
+        return 0;
+    }
+    args.iter()
+        .rev()
+        .filter(|arg| arg.float.is_none())
+        .take_while(|arg| {
+            arg.confidence == Confidence::Low
+                && matches!(arg.place, ArgPlace::Register(var)
+                    if entry_on_every_path(function, var, arg.value))
+        })
+        .count()
+}
+
+/// What the symbols of `function` itself say of its parameters
+/// (`CalleeSource::declared_arguments`), where its own code does not read
+/// an argument register past them.
+fn own_arguments(
+    function: &Function,
+    convention: CallConvention,
+    callees: &dyn CalleeSource,
+) -> Option<DeclaredArguments> {
+    let own = callees.declared_arguments(function.entry, convention)?;
+    let reads = callees
+        .argument_reads(function.entry, convention)
+        .unwrap_or(0);
+    (!own.passed_by(reads, convention)).then_some(own)
+}
+
+/// What is known of the integer arguments of a call (System V and
+/// Microsoft x64) beside a prototype of its own: the counts the symbols of
+/// a function the image defines allow, and the registers a variadic one
+/// saves (`CalleeSource::declared_arguments`); every argument register for
+/// a variadic prototype whose function is not in the image. Nothing where
+/// the code of the callee reads an argument register past what its symbols
+/// allow: they then do not describe it.
+fn told_arguments(
+    function: &Function,
+    site: &CallSite,
+    prototype: Option<Prototype>,
+    callees: &dyn CalleeSource,
+) -> DeclaredArguments {
+    let Some(convention) = site.convention.filter(|convention| {
+        matches!(
+            convention,
+            CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
+        )
+    }) else {
+        return DeclaredArguments::default();
+    };
+    let address = reads_address(function, site, convention);
+    let registers = argument_registers(convention).len();
+    let Some(told) = address.and_then(|address| callees.declared_arguments(address, convention))
+    else {
+        return DeclaredArguments {
+            saved: match prototype {
+                Some(prototype) if prototype.variadic && !prototype.only_named() => {
+                    ((1u32 << registers) - 1) as u8
+                }
+                _ => 0,
+            },
+            ..DeclaredArguments::default()
+        };
+    };
+    let past = address
+        .and_then(|address| callees.argument_reads(address, convention))
+        .is_some_and(|reads| told.passed_by(reads, convention));
+    if past {
+        return DeclaredArguments {
+            saved: told.saved,
+            ..DeclaredArguments::default()
+        };
+    }
+    told
 }
 
 /// [`arguments`] in the order of the convention's integer registers and
@@ -4792,6 +4982,7 @@ fn ordered_arguments(
     // register (one handing on its own) stays without a count: the symbol
     // does not say which of the counts it is.
     let bounds = prototype.and_then(Prototype::open_bounds);
+    let told = told_arguments(function, site, prototype, callees);
     // The last register the function set itself bounds the count: a
     // register still holding its entry value past that point is not
     // evidence of an argument.
@@ -4806,7 +4997,9 @@ fn ordered_arguments(
             (count, Source::Prototype, count)
         }
         _ => {
-            let declared = prototype.map_or(0, |prototype| usize::from(prototype.parameters));
+            let declared = prototype
+                .map_or(0, |prototype| usize::from(prototype.parameters))
+                .max(usize::from(told.least));
             // A floating-point argument is one the function set. One
             // that may be a temporary is no evidence of a position.
             let float = floats
@@ -4814,6 +5007,21 @@ fn ordered_arguments(
                 .rposition(|entry| entry.is_some_and(|(.., uncertain)| !uncertain))
                 .map_or(0, |last| last + 1);
             let count = set.max(float).max(declared);
+            let count = told.most.map_or(count, |most| count.min(usize::from(most)));
+            // A variadic callee: the registers it saves for `va_arg` may
+            // hold variable arguments this function hands on. One past the
+            // parameters of this function's own symbol holds nothing.
+            let saved = (u8::BITS - told.saved.leading_zeros()) as usize;
+            let own = own_arguments(function, convention, callees).and_then(|own| own.most);
+            let handed = (count..saved)
+                .take_while(|&index| {
+                    state.get(index).copied().flatten().is_some_and(|(arg, _)| {
+                        let ArgLoc::Register(var) = arg.loc;
+                        own.is_none_or(|own| index < usize::from(own))
+                            || !entry_on_every_path(function, var, arg.value)
+                    })
+                })
+                .count();
             // System V and Microsoft x64: past the positions the function
             // set, an integer position the direct callee reads at entry
             // (its own header's parameters, through the functions it jumps
@@ -4833,12 +5041,17 @@ fn ordered_arguments(
                 0
             };
             let last = (u32::BITS - reads.leading_zeros()) as usize;
+            let last = told.most.map_or(last, |most| last.min(most.into()));
             // One that may be a temporary, for a callee not followed.
             let spare = floats
                 .iter()
                 .rposition(|entry| unfollowed && entry.is_some())
                 .map_or(0, |last| last + 1);
-            (count.max(last).max(spare), Source::Heuristic, count)
+            (
+                (count + handed).max(last).max(spare),
+                Source::Heuristic,
+                count,
+            )
         }
     };
     // Microsoft x64: the stack parameters a direct callee loads, asked
@@ -4864,7 +5077,16 @@ fn ordered_arguments(
         && (0..registers.len())
             .all(|index| state[index].is_some() || floats.get(index).copied().flatten().is_some())
     {
-        let slots = stack_slots(function, site, frame, convention, MAX_STACK_ARGUMENTS, tail);
+        let slots = stack_slots(
+            function,
+            site,
+            frame,
+            convention,
+            MAX_STACK_ARGUMENTS,
+            tail,
+            callees,
+            0,
+        );
         if slots
             .as_ref()
             .is_some_and(|slots| slots.first().copied().flatten().is_some())
@@ -4895,8 +5117,17 @@ fn ordered_arguments(
             .unwrap_or(0);
         if callees.hands_on_stack(address, convention) {
             stack_reads |= stored_slots(
-                stack_slots(function, site, frame, convention, MAX_STACK_ARGUMENTS, tail)
-                    .as_deref(),
+                stack_slots(
+                    function,
+                    site,
+                    frame,
+                    convention,
+                    MAX_STACK_ARGUMENTS,
+                    tail,
+                    callees,
+                    0,
+                )
+                .as_deref(),
             );
         }
     }
@@ -4986,16 +5217,26 @@ fn ordered_arguments(
     if args.len() < registers.len() || count < registers.len() || bounds.is_some() {
         return (args, source);
     }
-    let wanted = match source {
-        Source::Prototype => count - registers.len(),
+    let wanted = match (source, told.most) {
+        (Source::Prototype, _) => count - registers.len(),
+        (_, Some(most)) if !told.by_value => usize::from(most).saturating_sub(registers.len()),
         _ => MAX_STACK_ARGUMENTS,
     };
+    // The slots a declaration says the call fills.
+    let declared = match source {
+        Source::Prototype => wanted,
+        _ => usize::from(told.least).saturating_sub(registers.len()),
+    };
+    let declared = (0..declared.min(MAX_STACK_ARGUMENTS)).fold(0, |mask, slot| mask | 1 << slot);
+    stack_reads |= declared;
     let Some(base) = outgoing_stack_base(convention) else {
         return (args, source);
     };
-    let Some(slots) =
-        walked.or_else(|| stack_slots(function, site, frame, convention, wanted, tail))
-    else {
+    let Some(slots) = walked.or_else(|| {
+        stack_slots(
+            function, site, frame, convention, wanted, tail, callees, declared,
+        )
+    }) else {
         return (args, source);
     };
     let slot_bytes = stack_argument_slot_bytes(convention);
@@ -5003,6 +5244,18 @@ fn ordered_arguments(
         let Some(value) = slot else {
             break;
         };
+        // A register that passes nothing, still as the function received it,
+        // was pushed to save it or to align the stack (`push rax`): the
+        // variable arguments end before it.
+        if told.saved != 0
+            && stack_reads & (1 << index) == 0
+            && let Op::LiveIn(var) = function.value(*value).op
+            && !registers
+                .iter()
+                .any(|root| register(function, root) == Some(var))
+        {
+            break;
+        }
         args.push(RecoveredArg {
             place: ArgPlace::Stack {
                 offset: (base + slot_bytes * index as i64) as u32,
@@ -5010,9 +5263,10 @@ fn ordered_arguments(
             float: None,
             value: *value,
             // A slot the callee loads is its parameter.
+            // So is one written for a variadic callee since the last call.
             confidence: match source {
                 Source::Prototype => Confidence::Medium,
-                _ if stack_reads & (1 << index) != 0 => Confidence::Medium,
+                _ if stack_reads & (1 << index) != 0 || told.saved != 0 => Confidence::Medium,
                 _ => Confidence::Low,
             },
         });
@@ -5122,6 +5376,14 @@ fn stored_slots(slots: Option<&[Option<ValueId>]>) -> u32 {
     (0..known.min(MAX_STACK_ARGUMENTS)).fold(0, |mask, slot| mask | 1 << slot)
 }
 
+///
+/// A slot loaded again after its store may be a local of the function, but
+/// not where the callee is known to take it (`declared`, a mask, by its
+/// declaration; or by its own code, `CalleeSource::stack_argument_reads`): the
+/// call is handed what the last store before it wrote, and a load after
+/// the call (`pop rdx`, which only gives the stack back) changes nothing
+/// about that.
+#[allow(clippy::too_many_arguments)]
 fn stack_slots(
     function: &Function,
     site: &CallSite,
@@ -5129,6 +5391,8 @@ fn stack_slots(
     convention: CallConvention,
     wanted: usize,
     tail: bool,
+    callees: &dyn CalleeSource,
+    declared: u32,
 ) -> Option<Vec<Option<ValueId>>> {
     let mips_o32 = convention == CallConvention::MipsO32;
     let frame = frame?;
@@ -5137,6 +5401,22 @@ fn stack_slots(
     // at the previous call, or at anything else that is not a store or a
     // join: beyond it a slot's content is not known to be for this call.
     let wanted = wanted.min(MAX_STACK_ARGUMENTS);
+    let taken = || match reads_address(function, site, convention) {
+        // `tail_stack_arguments` already found what a jump passes there.
+        _ if !site.stack.is_empty() => declared,
+        Some(address)
+            if matches!(
+                convention,
+                CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
+            ) =>
+        {
+            declared
+                | callees
+                    .stack_argument_reads(address, convention)
+                    .unwrap_or(0)
+        }
+        _ => declared,
+    };
     let mut walk = SlotWalk {
         function,
         frame,
@@ -5145,6 +5425,7 @@ fn stack_slots(
         slot_bytes: stack_argument_slot_bytes(convention),
         budget: MAX_STORE_WALK,
         joins: Vec::new(),
+        taken: &taken,
     };
     let (mut slots, _) = walk.walk(site.mem, vec![None; wanted], vec![false; wanted]);
     if convention == CallConvention::MicrosoftX64
@@ -5204,6 +5485,17 @@ fn reads_past(
         return false;
     }
     let registers = argument_registers(convention);
+    // The symbols of the callee say it takes more: a register or a stack
+    // slot the call leaves unknown ended the list.
+    let told = told_arguments(function, site, None, callees);
+    let integers = args.iter().filter(|arg| arg.float.is_none()).count();
+    if integers < usize::from(told.least) || args.len() - integers < usize::from(told.floats) {
+        return true;
+    }
+    let bounded = |mask: u32, most: Option<u8>| {
+        most.and_then(|most| 1u32.checked_shl(most.into()))
+            .map_or(mask, |past| mask & (past - 1))
+    };
     let Some(address) = reads_address(function, site, convention) else {
         return false;
     };
@@ -5222,6 +5514,10 @@ fn reads_past(
     }
     let mut numbers = reads >> super::callee_reads::FLOAT_READS_SHIFT & 0xff;
     let mut reads = reads & ((1 << registers.len()) - 1);
+    if told.fixed {
+        reads = bounded(reads, told.most);
+        numbers = bounded(numbers, told.floats_most);
+    }
     // Microsoft x64: a position passes its integer or its XMM register.
     let shown = args
         .iter()
@@ -5241,8 +5537,10 @@ fn reads_past(
     if listed & !(reads | numbers << 8) != 0 {
         listed &= !after().map_or(0, |after| after.lost);
     }
-    reads |= listed & 0xff;
-    numbers |= listed >> 8 & 0xff;
+    // What the callee's text names past its symbols' parameters is left over
+    // there.
+    reads |= bounded(listed & 0xff, told.most);
+    numbers |= bounded(listed >> 8 & 0xff, told.floats_most);
     let numbers_past = if convention == CallConvention::MicrosoftX64 {
         // The register shown at a position is not the one the callee has
         // there. A variadic callee is handed a double in both.
@@ -5404,10 +5702,21 @@ fn hands_on_received(
         .iter()
         .filter(|arg| arg.float.is_none() && matches!(arg.place, ArgPlace::Register(_)))
         .count();
-    (shown >= registers.len() && open == u32::MAX)
+    // What this function's own symbols say it does not receive is left over
+    // from its caller, and what the callee's say it does not take is no
+    // argument.
+    let own = own_arguments(function, convention, callees)
+        .filter(|own| !own.by_value)
+        .and_then(|own| own.most);
+    let taken = told_arguments(function, site, None, callees)
+        .most
+        .map_or(registers.len(), usize::from);
+    let received = own.map_or(registers.len(), usize::from);
+    (shown >= registers.len() && open == u32::MAX && own.is_none_or(|most| most > 6))
         || registers
             .iter()
             .enumerate()
+            .take(taken.min(received))
             .skip(shown)
             .any(|(index, root)| {
                 // A register the function never names holds what it received.
@@ -5455,8 +5764,7 @@ fn first_slot_offset(
 /// it to a member function that ignores its object.
 ///
 /// A parameter of the function's own that is listed only because a register
-/// past it is, is as doubtful as that register where the callee's own code
-/// was followed and neither is found in use.
+/// past it is, is as doubtful as that register.
 fn leftovers(
     function: &Function,
     site: &CallSite,
@@ -5471,7 +5779,15 @@ fn leftovers(
     }) else {
         return (0, 0, 0);
     };
-    let last = |own: bool, wanted: &dyn Fn(usize, &RecoveredArg) -> bool| {
+    // The position a Microsoft x64 XMM register passes.
+    let number = |var: VarId| match &function.vars[usize::from(var)].variable {
+        Variable::Register { root } if convention == CallConvention::MicrosoftX64 => root
+            .strip_prefix("xmm")
+            .and_then(|number| number.parse::<usize>().ok())
+            .filter(|&number| number < 4),
+        _ => None,
+    };
+    let last = |wanted: &dyn Fn(usize, &RecoveredArg) -> bool| {
         let mut any = false;
         args.iter()
             .rev()
@@ -5479,6 +5795,16 @@ fn leftovers(
                 let ArgPlace::Register(var) = arg.place else {
                     return false;
                 };
+                let position = argument_registers(convention)
+                    .iter()
+                    .position(|root| register(function, root) == Some(var));
+                if let (Some(_), Some(index)) = (arg.float, number(var)) {
+                    // The callee is read whole and takes neither register
+                    // of the position.
+                    let last = index > 0 && wanted(index, arg);
+                    any |= last;
+                    return last;
+                }
                 let doubtful = site
                     .args
                     .iter()
@@ -5489,37 +5815,185 @@ fn leftovers(
                             raw.spare
                                 || matches!(site.target, Target::Indirect { value } if value == raw.value)
                         }
-                        Held::Entry => own && any,
+                        Held::Entry => any,
                         Held::Unknown => false,
                     });
                 let last = arg.float.is_none()
                     && doubtful
-                    && argument_registers(convention)
-                        .iter()
-                        .position(|root| register(function, root) == Some(var))
-                        .is_some_and(|index| index > 0 && wanted(index, arg));
+                    && position.is_some_and(|index| index > 0 && wanted(index, arg));
                 any |= last;
                 last
             })
             .count()
     };
-    let (unread, used, followed) = match site.target {
+    let (unread, used, numbers) = match site.target {
         Target::Direct { address } if !args.is_empty() => {
             let uses = callees.argument_uses(address, convention);
             let reads = callees.argument_reads(address, convention);
+            let numbers = reads
+                .filter(|_| !uses.unfollowed)
+                .map_or(u32::MAX, |reads| {
+                    reads >> super::callee_reads::FLOAT_READS_SHIFT
+                });
             (
                 uses.unread,
-                uses.used | uses.late | reads.unwrap_or(0),
-                reads.is_some() && !uses.unfollowed,
+                uses.used | uses.late | reads.unwrap_or(0) & 0xffff,
+                numbers,
             )
         }
-        _ => (0, 0, false),
+        _ => (0, 0, u32::MAX),
     };
     (
-        last(false, &|index, _| unread & (1 << index) != 0),
-        last(false, &|_, arg| base_address(function, arg.value).is_some()),
-        last(followed, &|index, _| used & (1 << index) == 0),
+        last(&|index, arg| arg.float.is_none() && unread & (1 << index) != 0),
+        last(&|_, arg| base_address(function, arg.value).is_some()),
+        last(&|index, arg| {
+            used & (1 << index) == 0 && (arg.float.is_none() || numbers & (1 << index) == 0)
+        }),
     )
+}
+
+/// Mark as doubtful ([`Confidence::Low`]) the arguments of a System V call
+/// that hold what this function found in a register its own symbols say it
+/// does not receive: its caller left it there. An argument the symbols of
+/// the callee ask for is not.
+fn doubt_unreceived(
+    function: &Function,
+    site: &CallSite,
+    args: &mut [RecoveredArg],
+    callees: &dyn CalleeSource,
+) {
+    let Some(convention @ CallConvention::SysvAmd64) = site.convention else {
+        return;
+    };
+    let Some(own) = own_arguments(function, convention, callees) else {
+        return;
+    };
+    let told = told_arguments(function, site, None, callees);
+    let past = |arg: &RecoveredArg, most: Option<u8>| {
+        let Op::LiveIn(var) = function.value(arg.value).op else {
+            return false;
+        };
+        let place = match (&function.vars[usize::from(var)].variable, arg.float) {
+            (Variable::Register { root }, None) => argument_registers(convention)
+                .iter()
+                .position(|name| name == root),
+            (Variable::Register { root }, Some(_)) => root
+                .strip_prefix("xmm")
+                .and_then(|number| number.parse().ok()),
+            _ => None,
+        };
+        place
+            .zip(most)
+            .is_some_and(|(place, most)| place >= usize::from(most))
+    };
+    let (mut integers, mut numbers) = (0, 0);
+    for arg in args {
+        let (index, least, most) = match arg.float {
+            None => (&mut integers, told.least, own.most),
+            Some(_) => (&mut numbers, told.floats, own.floats_most),
+        };
+        if *index >= usize::from(least) && past(arg, most) {
+            arg.confidence = Confidence::Low;
+        }
+        *index += 1;
+    }
+}
+
+/// Whether the function a call without arguments goes to is known to take
+/// none: its symbols say so, or all of its code is known and reads no
+/// argument.
+fn takes_nothing(function: &Function, site: &CallSite, callees: &dyn CalleeSource) -> bool {
+    let Some(convention) = site.convention.filter(|convention| {
+        matches!(
+            convention,
+            CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
+        )
+    }) else {
+        return false;
+    };
+    let told = told_arguments(function, site, None, callees);
+    if told.most == Some(0) && told.floats_most == Some(0) && !told.by_value {
+        return true;
+    }
+    let Target::Direct { address } = site.target else {
+        return false;
+    };
+    let whole = (1u32 << argument_registers(convention).len()) - 1;
+    let uses = callees.argument_uses(address, convention);
+    uses.unread & whole == whole
+        && uses.listed == 0
+        && !uses.unfollowed
+        && callees.argument_reads(address, convention) == Some(0)
+        && callees.stack_argument_reads(address, convention) == Some(0)
+        && !callees.hands_on_stack(address, convention)
+        && told.least == 0
+        && told.floats == 0
+        && told.saved == 0
+}
+
+/// How many of the last arguments of a call (System V: of its integer ones
+/// and of its numbers, which follow them) are only possible: marked as
+/// ones the callee may not take ([`Confidence::Low`]), and in a register
+/// that holds what this function received, the address the call goes to, or
+/// what something else needed before the call. The first integer argument is none of them.
+fn only_possible(
+    function: &Function,
+    site: &CallSite,
+    args: &[RecoveredArg],
+    callees: &dyn CalleeSource,
+) -> [u8; 2] {
+    let numbers = match site.convention {
+        Some(CallConvention::MicrosoftX64) => 0,
+        Some(CallConvention::SysvAmd64) => args
+            .iter()
+            .rev()
+            .take_while(|arg| arg.float.is_some())
+            .count(),
+        _ => return [0, 0],
+    };
+    // A parameter of this function, by its own symbols, still in its register
+    // at a call of a variadic function that saves it for `va_arg`: a
+    // wrapper's variable argument, more often than not.
+    let own = site
+        .convention
+        .filter(|_| told_arguments(function, site, None, callees).saved != 0)
+        .and_then(|convention| {
+            let most = own_arguments(function, convention, callees)?.most?;
+            Some(&argument_registers(convention)[..usize::from(most).min(6)])
+        })
+        .unwrap_or_default();
+    let last = |args: &[RecoveredArg]| {
+        args.iter()
+            .rev()
+            .take_while(|arg| {
+                let ArgPlace::Register(var) = arg.place else {
+                    return false;
+                };
+                if own.iter().any(|root| register(function, root) == Some(var))
+                    && entry_on_every_path(function, var, arg.value)
+                {
+                    return false;
+                }
+                arg.confidence == Confidence::Low
+                    && site
+                        .args
+                        .iter()
+                        .find(|raw| raw.loc == ArgLoc::Register(var))
+                        .is_some_and(|raw| {
+                            raw.spare
+                                || arg.float.is_some() && numbers == 0
+                                || held(function, raw) != Held::Set
+                                || matches!(site.target, Target::Indirect { value } if value == raw.value)
+                        })
+            })
+            .count()
+    };
+    let integers = args.len() - numbers;
+    let first = usize::from(numbers == 0 || integers != 0);
+    [
+        last(&args[first.min(integers)..integers]) as u8,
+        last(&args[integers..]) as u8,
+    ]
 }
 
 /// How many of the last arguments, all in integer registers, a direct callee
@@ -5667,6 +6141,7 @@ fn stale_stack_slots(
     frame: Option<&Frame>,
     convention: CallConvention,
     tail: bool,
+    callees: &dyn CalleeSource,
 ) -> u32 {
     /// Memory states visited, and earlier calls compared, at most: past
     /// either, a slot may hold anything.
@@ -5685,6 +6160,8 @@ fn stale_stack_slots(
             convention,
             MAX_STACK_ARGUMENTS,
             tail,
+            callees,
+            0,
         ),
     ) else {
         return 0;
@@ -5727,6 +6204,8 @@ fn stale_stack_slots(
                         convention,
                         MAX_STACK_ARGUMENTS,
                         false,
+                        callees,
+                        0,
                     ),
                 ) else {
                     return ALL;
@@ -5822,6 +6301,39 @@ struct SlotWalk<'a> {
     budget: usize,
     /// The joins on the path walked: a loop back to one is no store.
     joins: Vec<ValueId>,
+    /// The slots the callee is known to take, as a mask, asked for only
+    /// where a slot is loaded again after its store.
+    taken: &'a dyn Fn() -> u32,
+}
+
+/// Whether anything but a call's argument registers uses a value loaded from
+/// the `bytes` at `offset` of the frame. The stack argument slots belong to
+/// the callee, which may write them: a compiler loads one again only to
+/// give the stack back (`pop rdx`).
+fn computes_with_slot(function: &Function, sp: VarId, offset: i64, bytes: i64) -> bool {
+    let loads = |id: ValueId| {
+        let Op::Load { addr, .. } = function.value(id).op else {
+            return false;
+        };
+        let width = i64::from(function.value(id).bits.div_ceil(8));
+        entry_stack_offset(function, addr, sp).is_some_and(|start| {
+            start < offset.saturating_add(bytes) && offset < start.saturating_add(width)
+        })
+    };
+    let mut used = false;
+    for value in &function.values {
+        if !matches!(value.op, Op::Call(_)) {
+            value.op.for_each_operand(|operand| used |= loads(operand));
+        }
+    }
+    for block in &function.blocks {
+        if let Terminator::Branch { cond: value, .. } | Terminator::Switch { sel: value, .. } =
+            &block.term
+        {
+            used |= loads(*value);
+        }
+    }
+    used
 }
 
 impl SlotWalk<'_> {
@@ -5906,9 +6418,17 @@ impl SlotWalk<'_> {
                     if slot < slots.len()
                         && slots[slot].is_none()
                         && !covered[slot]
-                        && self
+                        && (self
                             .frame
                             .passes_only(function, memory, offset, self.slot_bytes)
+                            || !self.frame.reached(offset, self.slot_bytes)
+                                && (self.taken)() & (1 << slot) != 0
+                                && !computes_with_slot(
+                                    function,
+                                    self.frame.sp,
+                                    offset,
+                                    self.slot_bytes,
+                                ))
                     {
                         slots[slot] = Some(*v);
                     }
@@ -6256,7 +6776,7 @@ fn describe(
             reads_address(function, site, convention)
                 .filter(|&address| callees.hands_on_stack(address, convention))
                 .map(|address| {
-                    let stale = stale_stack_slots(function, site, frame, convention, tail);
+                    let stale = stale_stack_slots(function, site, frame, convention, tail, callees);
                     let read = callees
                         .stack_argument_reads(address, convention)
                         .unwrap_or(0);
@@ -6324,6 +6844,7 @@ fn describe(
         }];
         arity = Source::Summary;
     }
+    let handed_on = handed_on_to_variadic(function, site, prototype, &args, callees);
     let (narrow, low_stack) = narrow_stack_argument(function, site, &args, prototype, callees);
     let narrow_stack = narrow.is_some() || (stale.0 != 0 && !stale_stack);
     if let Some(position) = narrow {
@@ -6393,6 +6914,21 @@ fn describe(
         } else {
             (0, 0)
         };
+    if explicit_call_arguments && arity == Source::Heuristic && !hide_arguments {
+        doubt_unreceived(function, site, &mut args, callees);
+    }
+    let takes_nothing = args.is_empty()
+        && arity == Source::Heuristic
+        && !incomplete_arguments
+        // A jump may enter a part of a function, which reads what the
+        // function computed in any register.
+        && !tail
+        && takes_nothing(function, site, callees);
+    let possible = if explicit_call_arguments && arity != Source::Prototype && !hide_arguments {
+        only_possible(function, site, &args, callees)
+    } else {
+        [0, 0]
+    };
     let (arg_strings, arg_symbols) = constant_arguments(&args, function, callees, &selector);
     let float_withheld = ambiguous_floats(
         function,
@@ -6403,6 +6939,10 @@ fn describe(
     RecoveredCall {
         float_withheld,
         float_untouched: untouched_floats(function, site, callees) as u8,
+        float_past: told_arguments(function, site, prototype, callees)
+            .floats_most
+            .and_then(|most| 0xff_u8.checked_shl(most.into()))
+            .unwrap_or(0),
         instruction,
         kind,
         name,
@@ -6430,6 +6970,9 @@ fn describe(
         unread,
         bases,
         low_stack,
+        possible,
+        takes_nothing,
+        handed_on,
         show_objc_receiver,
         result: None,
         tail,
@@ -6860,6 +7403,10 @@ pub(super) fn recover_with_objc_arc(
     }
     carry_return_registers(function, &mut table, carry_through_loads);
     table.callee_reads = home_callee_reads(function, callees);
+    table.own_arguments = sites
+        .first()
+        .and_then(|&(_, _, _, site, _)| site.convention)
+        .and_then(|convention| own_arguments(function, convention, callees));
     table.own_name = callees
         .name(function.entry)
         .map(|name| (super::callees::c_identifier(&name), false))

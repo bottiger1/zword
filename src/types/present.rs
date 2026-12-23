@@ -1946,8 +1946,17 @@ pub(crate) fn call_arguments(text: &str, after: usize) -> Option<Vec<(usize, usi
     let mut spans = Vec::new();
     let mut depth = 0usize;
     let mut from = after + 1;
+    let mut noted = after;
     for (offset, c) in text[after..].char_indices() {
         let at = after + offset;
+        // A note's commas and brackets are none of the list's.
+        if at < noted {
+            continue;
+        }
+        if text[at..].starts_with("/*") {
+            noted = at + text[at..].find("*/")? + 2;
+            continue;
+        }
         match c {
             '(' | '[' => depth += 1,
             ')' | ']' => {

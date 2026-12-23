@@ -1013,7 +1013,7 @@ fn a_call_s_floating_point_result_is_handed_to_a_callee_that_reads_it() {
         "{text}"
     );
     assert!(
-        text.contains("(rdi, /*double*/ (double)rdi->field_4);\n"),
+        text.contains("(rdi, /*double*/ (double)rdi->field_4 /* rsi, rdx, rcx, r8, r9? */);\n"),
         "{text}"
     );
     assert!(!text.contains("xmm1"), "{text}");
@@ -1732,7 +1732,7 @@ fn a_return_whose_rax_and_xmm0_may_each_be_the_result_is_unclaimed() {
         "complete",
         &[
             "uint64_t k_int_arr(uint32_t rdi) {\n",
-            "    return (uint32_t)(sub_16a0((uint32_t)(int8_t)*(uint8_t*)(rsp - 0x28 + v1), /*?*/ v1) * 3);\n",
+            "    return (uint32_t)(sub_16a0((uint32_t)(int8_t)*(uint8_t*)(rsp - 0x28 + v1) /* rsi=v1? */) * 3);\n",
         ],
     );
     expect(
@@ -8085,7 +8085,7 @@ fn sweep_export_rows_show_what_decompile_shows() {
     assert_eq!(shown, verbose);
     let use_shape = text(&shown_quiet, "0x31c0");
     assert!(
-        use_shape.contains("\nuint32_t use_shape(Shape const* rdi) {\n")
+        use_shape.contains("uint32_t use_shape(Shape const* rdi) {\n")
             && use_shape.contains(
                 "uint32_t v1 = (**(uint64_t*)(*(uint64_t*)rdi + 0x10))(?);  // virtual: \
                  Shape::slot_2, overridden in"
@@ -11774,7 +11774,7 @@ fn the_msvc_stack_probe_makes_a_fixed_frame() {
         "{big}"
     );
     let near = complete_row(&rows, "probe.dll", "0x18000104c");
-    assert!(near.contains("sub_1800010d0(?, rax=0x2030)"), "{near}");
+    assert!(near.contains("sub_1800010d0(rax=0x2030)"), "{near}");
     assert!(!near.contains("__chkstk"), "{near}");
     let probe = complete_row(&rows, "probe.dll", "0x180001080");
     assert!(probe.contains("// name: __chkstk (inferred)\n"), "{probe}");
@@ -12489,16 +12489,20 @@ fn a_microsoft_variadic_callee_takes_only_the_arguments_its_caller_sets() {
         row.2.clone()
     };
     for (name, header, call) in [
-        ("c_one", "c_one(uint64_t rcx) {", "v_sum(1, rcx)"),
+        (
+            "c_one",
+            "c_one(uint64_t rcx) {",
+            "v_sum(1, rcx /* r8, r9? */)",
+        ),
         (
             "c_two",
             "c_two(uint64_t rcx, uint64_t rdx) {",
-            "v_sum(2, rcx, rdx)",
+            "v_sum(2, rcx, rdx /* r9? */)",
         ),
         (
             "c_buf",
             "c_buf(uint64_t rcx, uint64_t rdx) {",
-            "v_buf(rcx, 1, rdx)",
+            "v_buf(rcx, 1, rdx /* r9? */)",
         ),
         (
             "c_fixed",
@@ -12509,7 +12513,7 @@ fn a_microsoft_variadic_callee_takes_only_the_arguments_its_caller_sets() {
         let text = text(name);
         assert!(text.contains(header), "{text}");
         assert!(text.contains(call), "{text}");
-        assert!(!text.contains('?'), "{text}");
+        assert_eq!(text.contains('?'), call.contains('?'), "{text}");
     }
     // A caller passing stack arguments too: every register and stack
     // slot it set is an argument, none is dropped, and no `?` stands for
@@ -12651,8 +12655,8 @@ fn a_fixed_function_handing_on_a_spilled_parameter_s_address_is_not_variadic() {
         // Variadic: the va pointer goes straight to a callee and the
         // spills above it are used by nothing else, which compilers emit
         // only for va_start. The callers pass what they set.
-        ("c_printf", "mv_printf(1)"),
-        ("c_c_p", "mv_c(1, 2)"),
+        ("c_printf", "mv_printf(1 /* rdx, r8, r9? */)"),
+        ("c_c_p", "mv_c(1, 2 /* r8, r9? */)"),
         ("c_c", "mv_c(1, 2, 3, 4)"),
         ("c_two", "mv_two(1, 2, 3, 4)"),
         // R9 reaches g_r9, which reads it: no dead spill, not variadic.

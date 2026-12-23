@@ -114,7 +114,10 @@ fn a_library_s_name_takes_no_argument_away() {
 /// last number alone, and only then reads it.
 #[test]
 fn a_number_read_after_a_call_that_keeps_it_is_an_argument() {
-    Fixture::of("taken_gcc.so").check("gives_late", &[", /*xmm2*/ xmm1) /* arguments"]);
+    Fixture::of("taken_gcc.so").check(
+        "gives_late",
+        &[", /*xmm2*/ xmm1 /* rsi, rdx, rcx=v1? */) /* arguments"],
+    );
     Fixture::of("taken.dll").check("gives_late", &[", /*xmm3*/ xmm2) /* arguments"]);
 }
 
