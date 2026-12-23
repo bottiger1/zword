@@ -29,7 +29,7 @@ const INFERRED: &str = "Where a vtable ends, tables found only from code that st
     address (source vtable_store, named vtable_<address>), constructors and destructors without \
     symbols (functions that write a table's address: a constructor or destructor, or code one \
     was inlined into), and Class::slot_N names are inferred.";
-const NO_RTTI: &str = "No RTTI was found. Images built without RTTI (-fno-rtti, /GR-) or with \
+pub(super) const NO_RTTI: &str = "No RTTI was found. Images built without RTTI (-fno-rtti, /GR-) or with \
     their type information stripped still have classes: absence here is not evidence that the \
     image has none.";
 
@@ -172,7 +172,16 @@ fn obtain(
         Ok((_, image)) => image.clone(),
         Err(message) => return Ok(Err(unsupported(session, message))),
     };
-    let model = super::model_for(session.binary_id, &image, index, refs);
+    let loader = match session.image()? {
+        Ok((snapshot, _)) => match nav_format::open_analysis(session.root, snapshot) {
+            Ok(nav_format::Opened::Image(mut source, _)) => {
+                Some(data_refs::relocations(&image, Some(&mut source)))
+            }
+            _ => None,
+        },
+        Err(_) => None,
+    };
+    let model = super::model_for(session.binary_id, &image, index, refs, loader);
     // A store that cannot be written still gets its answer; the next
     // process builds the model again.
     let _ = super::persist::save_model(
@@ -267,7 +276,7 @@ fn base_rows(model: &ClassModel, class: usize, full: bool) -> Vec<Value> {
         .collect()
 }
 
-fn source_name(source: Source) -> &'static str {
+pub(super) fn source_name(source: Source) -> &'static str {
     match source {
         Source::MsvcRtti => "msvc_rtti",
         Source::ItaniumRtti => "itanium_rtti",
