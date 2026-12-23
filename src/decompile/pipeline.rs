@@ -4414,6 +4414,7 @@ pub(crate) fn native(
             return super::xmm_results::Sites::default();
         };
         sites.read_integers = super::xmm_results::read_integers(ir, float_abi);
+        sites.read_elsewhere = super::xmm_results::read_elsewhere(ir, float_abi);
         if calls_pass && !sysv_float {
             // Where a callee may hand on the stack arguments it was given.
             let at = calls_to(ir, side, |address| {

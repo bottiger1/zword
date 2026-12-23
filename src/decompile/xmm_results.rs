@@ -260,6 +260,11 @@ pub struct Sites {
     /// that no path reaches it with a value written and not read since
     /// ([`read_integers`]).
     pub read_integers: BTreeMap<u64, u8>,
+    /// The same with the registers that no path reaches it with a value
+    /// written for that place alone: an instruction reads each value on
+    /// some way from where it was written, not always the way to the call
+    /// ([`read_elsewhere`]).
+    pub read_elsewhere: BTreeMap<u64, u8>,
     /// Microsoft x64: at a call or a jump out whose callee may hand its
     /// stack arguments on, what the calls since each argument register was
     /// last written may have done to it
@@ -277,6 +282,7 @@ impl Sites {
         shared: false,
         pair: None,
         read_integers: BTreeMap::new(),
+        read_elsewhere: BTreeMap::new(),
         since_written: BTreeMap::new(),
     };
 
@@ -451,7 +457,13 @@ pub(crate) fn read_integers(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, u8> {
         }
         settled = !changed;
     }
-    // Only the places the callers ask about.
+    let places = call_places(ir);
+    found.retain(|address, mask| *mask != 0 && places.contains(address));
+    found
+}
+
+/// Every call and every last instruction of a block.
+fn call_places(ir: &FunctionIr) -> BTreeSet<u64> {
     let mut places: BTreeSet<u64> = BTreeSet::new();
     for block in &ir.blocks {
         for instruction in &block.instructions {
@@ -467,8 +479,160 @@ pub(crate) fn read_integers(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, u8> {
             places.insert(last.address);
         }
     }
-    found.retain(|address, mask| *mask != 0 && places.contains(address));
-    found
+    places
+}
+
+/// [`Sites::read_elsewhere`]. Empty when the analysis does not settle.
+pub(crate) fn read_elsewhere(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, u8> {
+    /// What an instruction does with the argument registers.
+    #[derive(Clone, Copy)]
+    struct Step {
+        address: u64,
+        reads: u8,
+        writes: u8,
+        call: bool,
+        unknown: bool,
+    }
+    let registers = super::calls::argument_registers(match abi {
+        Abi::Microsoft => crate::ir::CallConvention::MicrosoftX64,
+        Abi::SystemV => crate::ir::CallConvention::SysvAmd64,
+    });
+    let bit = |variable: &Variable| {
+        let Variable::Register { root } = variable else {
+            return 0;
+        };
+        registers
+            .iter()
+            .position(|name| root == name)
+            .map_or(0u8, |index| 1 << index)
+    };
+    let all = ((1u16 << registers.len()) - 1) as u8;
+    let index: BTreeMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    let steps: Vec<Vec<Step>> = ir
+        .blocks
+        .iter()
+        .map(|block| {
+            block
+                .instructions
+                .iter()
+                .map(|instruction| {
+                    let mut step = Step {
+                        address: instruction.address,
+                        reads: 0,
+                        writes: 0,
+                        call: false,
+                        unknown: false,
+                    };
+                    for effect in &instruction.effects {
+                        step.call |= matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. });
+                        match effect_variables(effect, ir.schema_version) {
+                            Some((read, written)) => {
+                                step.reads |= read.iter().map(bit).fold(0, |mask, bit| mask | bit);
+                                step.writes |=
+                                    written.iter().map(bit).fold(0, |mask, bit| mask | bit);
+                            }
+                            None => step.unknown = !step.call,
+                        }
+                    }
+                    step
+                })
+                .collect()
+        })
+        .collect();
+    let next: Vec<Vec<usize>> = ir
+        .blocks
+        .iter()
+        .map(|block| {
+            block
+                .successors
+                .iter()
+                .filter_map(|start| index.get(start).copied())
+                .collect()
+        })
+        .collect();
+    // The registers an instruction reads on some way from a place, before a
+    // call or another write.
+    let above = |step: &Step, below: u8| {
+        let after = if step.call || step.unknown {
+            0
+        } else {
+            below & !step.writes
+        };
+        // What a call reads of them is what it is handed.
+        if step.call { after } else { after | step.reads }
+    };
+    let mut wanted = vec![0u8; steps.len()];
+    let mut settled = false;
+    for _ in 0..=MAX_PASSES {
+        let mut changed = false;
+        for position in (0..steps.len()).rev() {
+            let below = next[position]
+                .iter()
+                .fold(0, |mask, &next| mask | wanted[next]);
+            let top = steps[position].iter().rev().fold(below, |b, s| above(s, b));
+            changed |= top != wanted[position];
+            wanted[position] = top;
+        }
+        if !changed {
+            settled = true;
+            break;
+        }
+    }
+    if !settled {
+        return BTreeMap::new();
+    }
+    // The registers some path reaches a place with a value written for
+    // nothing but a call.
+    let mut alone_in = vec![0u8; steps.len()];
+    let mut found = BTreeMap::new();
+    let mut settled = false;
+    for _ in 0..=MAX_PASSES {
+        let report = settled;
+        let mut changed = false;
+        for position in 0..steps.len() {
+            let mut below = next[position]
+                .iter()
+                .fold(0, |mask, &next| mask | wanted[next]);
+            let after: Vec<u8> = steps[position]
+                .iter()
+                .rev()
+                .map(|step| {
+                    let here = below;
+                    below = above(step, below);
+                    here
+                })
+                .collect();
+            let mut alone = alone_in[position];
+            for (step, &read) in steps[position].iter().zip(after.iter().rev()) {
+                if report {
+                    found.insert(step.address, all & !alone);
+                }
+                alone = if step.call {
+                    0
+                } else if step.unknown {
+                    all
+                } else {
+                    (alone & !step.writes) | (step.writes & !read)
+                };
+            }
+            for &next in &next[position] {
+                changed |= alone & !alone_in[next] != 0;
+                alone_in[next] |= alone;
+            }
+        }
+        if report {
+            let places = call_places(ir);
+            found.retain(|address, mask| *mask != 0 && places.contains(address));
+            return found;
+        }
+        settled = !changed;
+    }
+    BTreeMap::new()
 }
 
 /// [`Sites::results`]: at each direct call, the result registers of `abi`
@@ -2776,6 +2940,39 @@ mod tests {
 
         // mov eax, ecx; ret: no place.
         assert!(sites(&lifted(&[&[0x8b, 0xc1], RET])).is_empty());
+    }
+
+    #[test]
+    fn a_value_read_on_another_way_was_not_written_for_the_call() {
+        use crate::decompile::ssa_build::tests::{
+            block, branch, call, compare, constant, function, read, write,
+        };
+        // 0: rdx = 7; r8 = 9; if (rcx) goto 0x10
+        // 4: compare rdx, 7
+        // 0x10: call
+        let found = read_elsewhere(
+            &function(vec![
+                block(
+                    0,
+                    &[0x10, 4],
+                    vec![
+                        write("rdx", constant(7)),
+                        write("r8", constant(9)),
+                        compare(read("rcx"), constant(0)),
+                        branch(0x10, Some("e")),
+                    ],
+                ),
+                block(4, &[0x10], vec![compare(read("rdx"), constant(7))]),
+                block(
+                    0x10,
+                    &[],
+                    vec![call(crate::ir::CallConvention::MicrosoftX64, None)],
+                ),
+            ]),
+            Abi::Microsoft,
+        );
+        // R8 is written for the call alone; RCX and R9 are not written.
+        assert_eq!(found.get(&0x10), Some(&0b1011));
     }
 
     #[test]

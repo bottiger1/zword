@@ -1908,6 +1908,7 @@ impl<S: Sink> Lower<'_, S> {
                     value: self.sink.read(var)?.id,
                     written: false,
                     spare: false,
+                    elsewhere: false,
                 }]
             }
             (Some(convention), _) => self.sink.call_args(convention)?,
@@ -1931,6 +1932,7 @@ impl<S: Sink> Lower<'_, S> {
                         value: value.id,
                         written: false,
                         spare: false,
+                        elsewhere: false,
                     });
                 }
             }
@@ -6020,6 +6022,12 @@ impl Sink for Builder<'_> {
             .and_then(|insn| self.float_sites.read_integers.get(&insn.address))
             .copied()
             .unwrap_or(0);
+        let read_elsewhere = self
+            .insns
+            .get(self.current as usize)
+            .and_then(|insn| self.float_sites.read_elsewhere.get(&insn.address))
+            .copied()
+            .unwrap_or(0);
         let integers = super::calls::argument_registers(convention);
         let float = float_registers
             .iter()
@@ -6044,6 +6052,7 @@ impl Sink for Builder<'_> {
                     value: value.id,
                     written: true,
                     spare: false,
+                    elsewhere: false,
                 });
                 continue;
             }
@@ -6057,13 +6066,13 @@ impl Sink for Builder<'_> {
                 Some(_) => true,
             };
             let position = float_registers.iter().position(|name| name == root);
+            let integer = integers.iter().position(|name| name == root);
+            let among = |mask: u8| {
+                integer.is_some_and(|index| mask.checked_shr(index as u32).unwrap_or(0) & 1 != 0)
+            };
             let spare = position.is_some_and(|index| float_spare & (1 << index) != 0)
-                || integers
-                    .iter()
-                    .position(|name| name == root)
-                    .is_some_and(|index| {
-                        read_integers.checked_shr(index as u32).unwrap_or(0) & 1 != 0
-                    });
+                || among(read_integers);
+            let elsewhere = among(read_elsewhere);
             // What an earlier call left in another register, moved into
             // this one (a call's XMM0 kept in XMM6, then moved to XMM1): the
             // function put it there for the call.
@@ -6085,6 +6094,7 @@ impl Sink for Builder<'_> {
                     value: value.id,
                     written,
                     spare,
+                    elsewhere,
                 });
             }
         }

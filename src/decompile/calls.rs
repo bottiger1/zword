@@ -2866,6 +2866,7 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
         // those holding the function's entry value that the callee reads
         // as its argument (`Sites::results`).
         let mut spare: Vec<VarId> = Vec::new();
+        let mut elsewhere: Vec<VarId> = Vec::new();
         if let Some(sites) = side.map(|side| &side.float_sites) {
             let handed = sites.results.get(&address).copied().unwrap_or(0);
             let mask = sites.candidates(address) | handed;
@@ -2958,12 +2959,10 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
             None => continue,
         };
         if let Some(side) = side {
-            spare.extend(read_integers(
-                function,
-                &side.float_sites,
-                address,
-                convention,
-            ));
+            let sites = &side.float_sites;
+            let registers = |read: &_| read_integers(function, read, address, convention);
+            spare.extend(registers(&sites.read_integers));
+            elsewhere.extend(registers(&sites.read_elsewhere));
         }
         let args: Vec<Arg> = inputs
             .iter()
@@ -2979,6 +2978,7 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
                     value,
                     written,
                     spare: spare.contains(&var),
+                    elsewhere: elsewhere.contains(&var),
                 })
             })
             .collect();
@@ -3422,6 +3422,7 @@ pub fn complete_tail_inputs(function: &mut Function) -> u32 {
                     value,
                     written: false,
                     spare: false,
+                    elsewhere: false,
                 });
                 added += 1;
             }
@@ -4266,8 +4267,20 @@ pub(super) fn held(function: &Function, arg: &Arg) -> Held {
                 }
             }
             Op::Phi { inputs, .. } if depth < 6 && seen.len() < 64 => {
-                work.extend(inputs.iter().map(|&(_, input)| (input, depth + 1)));
+                // On a way that leaves the address of a `case` there, the
+                // register holds nothing the source has a name for.
+                let before = work.len();
+                work.extend(
+                    inputs
+                        .iter()
+                        .filter(|&&(_, input)| !case_address(function, input))
+                        .map(|&(_, input)| (input, depth + 1)),
+                );
+                if work.len() == before {
+                    return Held::Unknown;
+                }
             }
+            _ if depth == 0 && case_address(function, id) => return Held::Unknown,
             // What an earlier Go call left in a further result register is
             // no evidence that this call takes the register: as an unknown
             // would, it ends the list unless a read of this call's own
@@ -4280,6 +4293,28 @@ pub(super) fn held(function: &Function, arg: &Arg) -> Held {
         }
     }
     result
+}
+
+/// Whether `id` is the address a jump table's dispatch jumps to, the table's
+/// base and an entry of it added: a compiler computes that for the jump
+/// alone, and no source passes the address of a `case`.
+fn case_address(function: &Function, id: ValueId) -> bool {
+    let value = function.value(id);
+    let Op::Bin(BinaryOp::Add, a, b) = value.op else {
+        return false;
+    };
+    let entry = |mut id: ValueId| {
+        if let Op::Ext { v, .. } = function.value(id).op {
+            id = v;
+        }
+        matches!(function.value(id).op, Op::Load { .. })
+    };
+    value.bits == 64
+        && (entry(a) || entry(b))
+        && function.blocks.iter().any(|block| {
+            matches!(&block.term, Terminator::IndirectJump { target, targets, .. }
+                if *target == id && !targets.is_empty())
+        })
 }
 
 /// Whether call recovery asks a callee source which argument registers a
@@ -5924,6 +5959,56 @@ fn leftovers(
             .filter(|&number| number < 4),
         _ => None,
     };
+    let (unread, used, handed, numbers) = match site.target {
+        Target::Direct { address } if !args.is_empty() => {
+            let uses = callees.argument_uses(address, convention);
+            let reads = callees.argument_reads(address, convention);
+            let numbers = reads
+                .filter(|_| !uses.unfollowed)
+                .map_or(u32::MAX, |reads| {
+                    reads >> super::callee_reads::FLOAT_READS_SHIFT
+                });
+            (
+                uses.unread,
+                uses.used | uses.late | reads.unwrap_or(0) & 0xffff,
+                callees.handed_unknown(address, convention) & !(uses.late | reads.unwrap_or(0)),
+                numbers,
+            )
+        }
+        _ => (0, 0, 0, u32::MAX),
+    };
+    // Whether one path leaves in the register what the function received
+    // there, and another does not.
+    let joined = |value: ValueId| {
+        let mut seen = vec![value];
+        let mut at = 0;
+        while let Some(&id) = seen.get(at) {
+            at += 1;
+            match &function.value(id).op {
+                Op::LiveIn(_) => return at > 1,
+                Op::Phi { inputs, .. } if seen.len() < 64 => {
+                    for &(_, input) in inputs {
+                        if !seen.contains(&input) {
+                            seen.push(input);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    };
+    // The first position after the first with such a value: a source passes
+    // nothing there, nor after it.
+    let unset = if handed == 0 {
+        usize::MAX
+    } else {
+        args.iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, arg)| arg.float.is_none() && joined(arg.value))
+            .map_or(usize::MAX, |(index, _)| index)
+    };
     let last = |wanted: &dyn Fn(usize, &RecoveredArg) -> bool| {
         let mut any = false;
         args.iter()
@@ -5951,6 +6036,15 @@ fn leftovers(
                         Held::Set => {
                             raw.spare
                                 || matches!(site.target, Target::Indirect { value } if value == raw.value)
+                                // Read on another way than the one to the
+                                // call: it was not made for the call alone.
+                                // Where nothing speaks against the callee's
+                                // taking it, it is an argument all the same.
+                                || position.is_some_and(|index| {
+                                    let unread = unread & (1 << index) != 0;
+                                    raw.elsewhere && (unread || index >= unset)
+                                        || unread && leftover(function, raw.value, false)
+                                })
                         }
                         Held::Entry => any,
                         Held::Unknown => false,
@@ -5963,28 +6057,15 @@ fn leftovers(
             })
             .count()
     };
-    let (unread, used, numbers) = match site.target {
-        Target::Direct { address } if !args.is_empty() => {
-            let uses = callees.argument_uses(address, convention);
-            let reads = callees.argument_reads(address, convention);
-            let numbers = reads
-                .filter(|_| !uses.unfollowed)
-                .map_or(u32::MAX, |reads| {
-                    reads >> super::callee_reads::FLOAT_READS_SHIFT
-                });
-            (
-                uses.unread,
-                uses.used | uses.late | reads.unwrap_or(0) & 0xffff,
-                numbers,
-            )
-        }
-        _ => (0, 0, u32::MAX),
-    };
     (
         last(&|index, arg| arg.float.is_none() && unread & (1 << index) != 0),
         last(&|_, arg| base_address(function, arg.value).is_some()),
         last(&|index, arg| {
-            used & (1 << index) == 0 && (arg.float.is_none() || numbers & (1 << index) == 0)
+            let bit = 1 << index;
+            // The callee hands it to a function not known, which may or may
+            // not take it; here one path never set it, or one before it.
+            let neither = handed & bit != 0 && index >= unset;
+            (used & bit == 0 || neither) && (arg.float.is_none() || numbers & bit == 0)
         }),
     )
 }
@@ -6231,11 +6312,12 @@ fn unread_arguments(
 }
 
 /// The integer argument registers of `convention` that reach the jump at
-/// `address` with nothing written for it alone
-/// (`xmm_results::Sites::read_integers`): `Arg::spare` of a tail call.
+/// `address` with nothing written for it alone, by what `read` lists there
+/// (`xmm_results::Sites::read_integers`: `Arg::spare` of a tail call;
+/// `Sites::read_elsewhere`: `Arg::elsewhere`).
 pub(super) fn read_integers(
     function: &Function,
-    sites: &super::xmm_results::Sites,
+    read: &std::collections::BTreeMap<u64, u8>,
     address: u64,
     convention: CallConvention,
 ) -> Vec<VarId> {
@@ -6245,7 +6327,7 @@ pub(super) fn read_integers(
     ) {
         return Vec::new();
     }
-    let read = sites.read_integers.get(&address).copied().unwrap_or(0);
+    let read = read.get(&address).copied().unwrap_or(0);
     argument_registers(convention)
         .iter()
         .enumerate()

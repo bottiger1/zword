@@ -607,6 +607,10 @@ pub struct Arg {
     /// (`xmm_results::Sites::read_integers`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub spare: bool,
+    /// An integer argument register that no path reaches the call with a
+    /// value written for it alone (`xmm_results::Sites::read_elsewhere`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elsewhere: bool,
 }
 
 /// The registers recorded before a protected call

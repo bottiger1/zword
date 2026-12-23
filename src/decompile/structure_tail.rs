@@ -334,8 +334,10 @@ pub fn indirect_tail_calls(function: &mut Function, side: Option<&GraphSideInfo>
                 }
             }
         }
-        let read = side.map_or_else(Vec::new, |side| {
-            super::calls::read_integers(function, &side.float_sites, address, convention)
+        let [read, elsewhere] = side.map_or_else(Default::default, |side| {
+            let sites = &side.float_sites;
+            [&sites.read_integers, &sites.read_elsewhere]
+                .map(|read| super::calls::read_integers(function, read, address, convention))
         });
         let args: Vec<Arg> = inputs
             .iter()
@@ -349,6 +351,7 @@ pub fn indirect_tail_calls(function: &mut Function, side: Option<&GraphSideInfo>
                     value,
                     written,
                     spare,
+                    elsewhere: elsewhere.contains(&var),
                 })
             })
             .collect();

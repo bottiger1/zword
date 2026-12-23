@@ -540,6 +540,7 @@ fn a_removed_register_of_a_protected_call_is_no_value() {
                 value,
                 written: false,
                 spare: false,
+                elsewhere: false,
             };
             let mut registers = vec![entry(ValueId::MAX)];
             if held {
