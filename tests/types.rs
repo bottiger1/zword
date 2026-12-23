@@ -3456,3 +3456,27 @@ fn a_pdb_of_another_build_names_no_global() {
     let text = text(&store, binary, "place", &[]);
     assert!(text.contains("g_") && !text.contains("origin"), "{text}");
 }
+
+/// `tests/fixtures/class_anon` (see its README): a table's address keeps
+/// the name RTTI gives it, which says the subobject and, for two classes of
+/// one name, which table it is; the PDB's own name of a table says neither.
+#[test]
+fn a_vtable_keeps_the_name_rtti_gives_it_when_types_are_loaded() {
+    let scratch = fixtures::Scratch::new("types-vtable-names");
+    let store = scratch.0.join("store");
+    let binary = fixture("../class_anon/anon_fold.dll", &scratch.0.join("in"));
+    let pdb = fixture(
+        "../class_anon/anon_fold.pdb",
+        &scratch.0.join("debug-files"),
+    );
+    let binary = binary.to_str().unwrap();
+    run(&store, &["types-load", binary, pdb.to_str().unwrap()]);
+    for (function, table) in [
+        ("0x180001050", "Cell::vftable_180002168;"),
+        ("0x1800010f0", "Cell::vftable_180002180;"),
+        ("0x1800012c0", "&type_info::vftable;"),
+    ] {
+        let text = text(&store, binary, function, &[]);
+        assert!(text.contains(table), "{function}: {table}\n{text}");
+    }
+}

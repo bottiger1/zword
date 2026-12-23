@@ -266,6 +266,13 @@ impl Context<'_> {
         {
             return None;
         }
+        // The classes layer names a vtable, with the subobject it is of.
+        if self
+            .global_label(address)
+            .is_some_and(|name| name.ends_with("`vftable'"))
+        {
+            return None;
+        }
         let end = start + original.len();
         // An address the text counts from by its own element.
         let cast = text[..start].ends_with(')')
