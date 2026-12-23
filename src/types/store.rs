@@ -27,6 +27,10 @@ pub const TYPEDEF: &str = "type.typedef";
 pub const SIGNATURE: &str = "type.function_signature";
 pub const VARIABLE: &str = "type.variable";
 pub const GLOBAL: &str = "type.global";
+/// A function a debug file's public symbols name and nothing else says
+/// more of: `{name, linkage_name, names, debug_file}` by entry address, and
+/// no prototype (`names`: how many symbols are at the address).
+pub const PUBLIC: &str = "type.public_function";
 pub const DEBUG_FILE: &str = "type.debug_file";
 pub const CONFIG: &str = "type.config";
 /// The enumerators of an enum past what its own entry holds: an enum of
@@ -37,8 +41,9 @@ pub const ENUM_PART: &str = "type.enum_part";
 pub const CONFIG_KEY: &str = "abi";
 
 /// Every kind this track writes.
-pub const KINDS: [&str; 10] = [
-    STRUCT, UNION, ENUM, TYPEDEF, SIGNATURE, VARIABLE, GLOBAL, DEBUG_FILE, CONFIG, ENUM_PART,
+pub const KINDS: [&str; 11] = [
+    STRUCT, UNION, ENUM, TYPEDEF, SIGNATURE, VARIABLE, GLOBAL, PUBLIC, DEBUG_FILE, CONFIG,
+    ENUM_PART,
 ];
 
 /// Parts one enum's enumerators may be split into.

@@ -292,6 +292,17 @@ impl Context<'_> {
         Some((self.without_bases_from(pointee, path), ty))
     }
 
+    /// The global whose address a term is: the object the sum's path starts
+    /// in, the type there, the bytes into it, and whether the object is an
+    /// array of the type.
+    fn global_part(&self, part: &Part) -> Option<(String, Ty, i64, bool)> {
+        if part.scale != 1 || !part.wide {
+            return None;
+        }
+        let hex = part.name.strip_prefix("&g_")?;
+        self.global_object(u64::from_str_radix(hex, 16).ok()?)
+    }
+
     /// The pointer a term is, as it is shown, and what it points to.
     fn pointer_part(&mut self, part: &Part) -> Option<(String, Ty)> {
         if part.scale != 1 || !part.wide {
@@ -470,8 +481,16 @@ impl Context<'_> {
     ) -> Option<(String, Ty)> {
         let Held { offset, mut parts } = self.parts(lines, sum, edits)?;
         let mut base = None;
+        let mut object = None;
         for (index, part) in parts.iter().enumerate() {
-            if let Some(pointer) = self.pointer_part(part)
+            let pointer = match self.global_part(part) {
+                Some((name, ty, into, array)) => {
+                    object = Some((into, array));
+                    Some((name, ty))
+                }
+                None => self.pointer_part(part),
+            };
+            if let Some(pointer) = pointer
                 && base.replace((index, pointer)).is_some()
             {
                 return None;
@@ -479,6 +498,7 @@ impl Context<'_> {
         }
         let (base, (name, pointee)) = base?;
         parts.remove(base);
+        let offset = offset.checked_add(object.map_or(0, |(into, _)| into))?;
         let scales: Vec<i64> = parts.iter().map(|part| part.scale).collect();
         let at = sum.terms.first()?.start;
         let bounds: Vec<Bounds> = parts
@@ -497,6 +517,15 @@ impl Context<'_> {
         let mut arrow = false;
         for (index, step) in path.iter().enumerate() {
             match step {
+                // The global is the object itself, or the array of them.
+                ScaledStep::Index { at, terms } if index == 0 && object.is_some() => {
+                    if object.is_some_and(|(_, array)| array) {
+                        let index = index_text(&parts, *at, terms)?;
+                        out.push_str(&format!("[{index}]"));
+                    } else if *at != 0 || !terms.is_empty() {
+                        return None;
+                    }
+                }
                 ScaledStep::Index { at: 0, terms } if index == 0 && terms.is_empty() => {
                     arrow = true;
                     if path.len() == 1 {

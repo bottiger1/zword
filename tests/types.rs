@@ -3179,3 +3179,151 @@ fn an_index_is_no_pointer() {
         );
     }
 }
+
+/// `tests/fixtures/types/globals.cpp` (see the READMEs): what the debug
+/// information names prints by its name, and through its type as the member
+/// at the access's offset and width. What the text must have is read off
+/// the source.
+#[test]
+fn globals_and_function_addresses_print_as_the_source_names_them() {
+    let everywhere: &[(&str, &[&str], &[&str])] = &[
+        ("place", &["origin.y = ", "origin.label = "], &["g_"]),
+        ("line_width", &["lines[", " & 7", "].width;"], &["g_"]),
+        (
+            "second_line",
+            &["lines[2].ends[1].y = ", "lines[2].style = "],
+            &["g_"],
+        ),
+        ("scoped", &["store::current.ends[1].x = "], &["g_"]),
+        (
+            "first_value",
+            &["extern struct Node *head;", "->value"],
+            &["g_"],
+        ),
+        ("push", &["->next = ", "head = "], &["g_"]),
+        ("running", &["extern enum Mode mode;", "mode "], &["g_"]),
+        ("stop", &["mode = MODE_STOP;"], &["g_"]),
+        ("value_bits", &["extern union Value value;"], &["g_"]),
+        ("value_real", &["extern float ratio;", "value"], &["g_"]),
+        // Two members at once: the access is of neither, nor of both.
+        ("move_both", &["g_"], &["origin"]),
+        (
+            "point_at",
+            &[
+                "&lines[3].ends[1]",
+                "&origin",
+                "slot = (uint64_t)&store::current.ends[0].y;",
+            ],
+            &["g_"],
+        ),
+        ("next_even", &["extern int count;", "+ 2"], &["g_"]),
+        ("next_odd", &["extern int count;", "+ 2"], &["g_"]),
+        ("shadow", &["last.x = ", "origin.y", "last.y"], &["g_"]),
+        ("install", &["(uint64_t)twice"], &["sub_"]),
+    ];
+    // Of the file without debug information: the PDB has its public symbols.
+    let public: &[(&str, &[&str], &[&str])] = &[
+        ("flag_kind", &["flags"], &["g_"]),
+        ("use_bare", &["scaled<7>(", "bare_total("], &["sub_"]),
+        ("install_bare", &["(uint64_t)scaled<7>"], &["sub_"]),
+    ];
+    for (image, debug, inlined, msvc) in [
+        ("pdb/globals_O2.dll", "pdb/globals_O2.pdb", true, true),
+        ("pdb/globals_Od.dll", "pdb/globals_Od.pdb", false, true),
+        (
+            "dwarf/globals_gcc_O2.so",
+            "dwarf/globals_gcc_O2.debug",
+            true,
+            false,
+        ),
+        (
+            "dwarf/globals_gcc_O0.so",
+            "dwarf/globals_gcc_O0.debug",
+            false,
+            false,
+        ),
+    ] {
+        let scratch = fixtures::Scratch::new("types-globals");
+        let store = scratch.0.join("store");
+        let binary = fixture(image, &scratch.0.join("in"));
+        let debug = fixture(debug, &scratch.0.join("debug-files"));
+        let load = [
+            "types-load",
+            binary.to_str().unwrap(),
+            debug.to_str().unwrap(),
+        ];
+        let loaded = run(&store, &load);
+        assert_eq!(loaded["status"], "applied", "{loaded}");
+        let id = loaded["binary_id"].as_str().unwrap().to_owned();
+        let public = if msvc { public } else { &[] };
+        for (function, shown, absent) in everywhere.iter().chain(public) {
+            let text = text(&store, &id, function, &[]);
+            for part in *shown {
+                assert!(text.contains(part), "{image} {function}: {part}\n{text}");
+            }
+            for part in *absent {
+                // `g_5000`, not `flag_kind`.
+                let word = |c: char| !c.is_ascii_alphanumeric() && c != '_';
+                assert!(
+                    !text.split(word).any(|word| word.starts_with(part)),
+                    "{image} {function}: {part}\n{text}"
+                );
+            }
+        }
+        // Two static locals of one name in one text are two names.
+        if inlined {
+            let text = text(&store, &id, "both", &[]);
+            let names: std::collections::BTreeSet<&str> = text
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '@' && c != '_')
+                .filter(|word| word.starts_with("ticks@"))
+                .collect();
+            assert_eq!(names.len(), 2, "{image}\n{text}");
+            assert!(!text.contains("g_"), "{image}\n{text}");
+        }
+        // Folded, the code does not say which of the two is meant.
+        let text = text(&store, &id, "install_two", &[]);
+        let folded = msvc && inlined;
+        assert_eq!(
+            text.contains(" is one of the 2 names the debug information gives 0x"),
+            folded,
+            "{image}\n{text}"
+        );
+        assert!(
+            text.contains("handler = (uint64_t)fold_two")
+                || folded && text.contains("handler = (uint64_t)fold_one"),
+            "{image}\n{text}"
+        );
+        // The same file again, and in another store, says the same.
+        let rows = |store: &Path| {
+            ["global", "public_function", "signature"].map(|kind| {
+                let list = run(store, &["types", &id, "--kind", kind, "--limit", "200"]);
+                assert!(list["rows"].is_array(), "{list}");
+                let mut rows = list["rows"].clone();
+                for row in rows.as_array_mut().unwrap() {
+                    row.as_object_mut().unwrap().remove("revision");
+                }
+                rows
+            })
+        };
+        let first = rows(&store);
+        run(&store, &load);
+        assert_eq!(rows(&store), first, "{image}");
+        let other = scratch.0.join("other");
+        run(&other, &load);
+        assert_eq!(rows(&other), first, "{image}");
+    }
+}
+
+/// The names of another build's PDB are not this image's.
+#[test]
+fn a_pdb_of_another_build_names_no_global() {
+    let scratch = fixtures::Scratch::new("types-globals-other");
+    let store = scratch.0.join("store");
+    let binary = fixture("pdb/globals_O2.dll", &scratch.0.join("in"));
+    let other = fixture("pdb/globals_Od.pdb", &scratch.0.join("debug-files"));
+    let binary = binary.to_str().unwrap();
+    let refused = run(&store, &["types-load", binary, other.to_str().unwrap()]);
+    assert_eq!(refused["status"], "refused", "{refused}");
+    let text = text(&store, binary, "place", &[]);
+    assert!(text.contains("g_") && !text.contains("origin"), "{text}");
+}
