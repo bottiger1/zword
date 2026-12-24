@@ -1858,8 +1858,12 @@ fn read_pairs(function: &Function, used: &[bool], ignored: &[ValueId]) -> u8 {
                 return;
             };
             let moved = match &value.op {
-                // `movq xmm1, xmm0`, and a lane put above the lowest one.
-                Op::Ext { .. } => value.bits == 128,
+                // `movq xmm1, xmm0`, and a lane put above the lowest one. The
+                // second lane put lowest (`shufps xmm1, xmm1, 0x55`) is read.
+                Op::Ext { .. } => {
+                    value.bits == 128
+                        && matches!(function.value(operand).op, Op::Extract { lo: 0, .. })
+                }
                 Op::Insert { lo, v, .. } => {
                     *v != operand
                         || *lo != 0

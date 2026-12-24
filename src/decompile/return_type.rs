@@ -82,6 +82,23 @@ impl Claim {
         self
     }
 
+    /// The claim of a function [`returns_rax_of_another`] is so for.
+    pub(crate) fn rax_or_xmm0() -> Self {
+        let evidence = "RAX as it was before a call that does not write it, or XMM0 as that \
+                        call leaves it"
+            .to_owned();
+        Self {
+            line: Some(format!("// return type: unknown ({evidence})")),
+            stored: ReturnType {
+                status: ReturnTypeStatus::Unknown,
+                ty: None,
+                evidence,
+            },
+            mark: true,
+            floats: true,
+        }
+    }
+
     fn proven() -> Self {
         Self::proven_by(String::new())
     }
@@ -98,6 +115,35 @@ impl Claim {
             floats: false,
         }
     }
+}
+
+/// Whether a return shows, as an integer, the result of a direct call whose
+/// callee never writes RAX (`CalleeSource::left_alone`): it is no such
+/// result. The callee's is in XMM0, if it has one, and RAX is what the
+/// function had there before the call.
+pub(crate) fn returns_rax_of_another(function: &Function, callees: &dyn CalleeSource) -> bool {
+    function.blocks.iter().any(|block| {
+        let Terminator::Return {
+            values,
+            target: None,
+            ..
+        } = &block.term
+        else {
+            return false;
+        };
+        let Some((RetLoc::Integer(_), value)) = super::emit::returned_at(function, values) else {
+            return false;
+        };
+        let Op::Call(site) = &function.value(value).op else {
+            return false;
+        };
+        let (super::hir::Target::Direct { address }, Some(convention)) =
+            (site.target, site.convention)
+        else {
+            return false;
+        };
+        super::tail_results::left_alone(callees, address, convention).0
+    })
 }
 
 /// The C runtime alone calls the function, as `void (*)(void)`

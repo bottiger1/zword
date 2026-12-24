@@ -201,12 +201,41 @@ fn a_result_is_kept_over_a_call_that_returns_nothing() {
     // mov rax, [rsp]
     assert!(keeps_result_over("488b0424", LeavesResult::Nothing));
     // Made for the return alone: the function's own, whatever is in XMM0.
-    assert!(keeps_result_over("488b0424", LeavesResult::Unknown));
+    assert!(keeps_result_over(
+        "488b0424",
+        LeavesResult::Unknown { floats: 1 }
+    ));
     // The callee returns a number, says its prototype.
     assert!(!keeps_result_over("488b0424", LeavesResult::Stated));
     // pop rax, which removes a stack argument, is no result.
     assert!(!keeps_result_over("58", LeavesResult::Nothing));
-    assert!(!keeps_result_over("58", LeavesResult::Unknown));
+    assert!(!keeps_result_over(
+        "58",
+        LeavesResult::Unknown { floats: 1 }
+    ));
+}
+
+/// A constant in EAX before a call is the function's own where it is not the
+/// number of XMM registers a call without a prototype passes: `y < b ?
+/// (note(y), 3) : 3`.
+#[test]
+fn a_constant_result_is_kept_over_a_call_that_may_return_a_number() {
+    let keeps = |value: u64, floats: u8| {
+        let mut ir = program(vec![
+            write("rax", constant(value)),
+            call(CallConvention::SysvAmd64, None),
+            ret(),
+        ]);
+        // mov eax, imm32
+        ir.blocks[0].instructions[0].bytes = format!("b8{value:02x}000000").into();
+        let callee = LeavesResult::Unknown { floats };
+        keep_result(&mut ir, &BTreeMap::from([(0x9000, callee)]));
+        kept_registers(&ir.blocks[0].instructions[1].effects) == ["rax"]
+    };
+    assert!(keeps(3, 1));
+    assert!(keeps(12, 2));
+    assert!(!keeps(1, 1));
+    assert!(!keeps(0, 0));
 }
 
 /// An x86-64 ELF whose one segment maps `code` at 0x1000 (read, execute).
@@ -583,7 +612,7 @@ fn result_kept_at(blocks: Vec<crate::ir::IrBlock>, kept: &[u64]) -> Vec<u64> {
     ir.blocks[0].instructions[0].bytes = "488b0424".into(); // mov rax, [rsp]
     let kept = kept
         .iter()
-        .map(|&address| (address, LeavesResult::Unknown))
+        .map(|&address| (address, LeavesResult::Unknown { floats: 1 }))
         .collect();
     keep_result(&mut ir, &kept);
     ir.blocks

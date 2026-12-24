@@ -5420,6 +5420,43 @@ impl Context<'_> {
         }
     }
 
+    /// The `float` and `double` parameters a Microsoft x64 call passes in
+    /// stack slots, of a prototype that also has structures: one of any size
+    /// takes one place (its bytes or its address), as the pointer to a
+    /// result in memory does (`hidden`).
+    fn stack_numbers(
+        &self,
+        text: &str,
+        after: usize,
+        signature: &Signature,
+        hidden: Option<usize>,
+        out: &mut Vec<LineEdit>,
+    ) {
+        if signature.calling_convention.as_deref() == Some("vectorcall") {
+            return;
+        }
+        let Some((spans, _)) = argument_list(text, after) else {
+            return;
+        };
+        for (index, (_, ty)) in signature.params.iter().enumerate() {
+            let place = index + usize::from(hidden.is_some_and(|at| at <= index));
+            let Ty::Base {
+                encoding: Encoding::Float,
+                size: size @ (4 | 8),
+                ..
+            } = self.strip(ty)
+            else {
+                continue;
+            };
+            let Some(&(from, to)) = spans.get(place).filter(|_| place >= 4) else {
+                continue;
+            };
+            let argument = &text[from..to];
+            let from = from + argument.len() - argument.trim_start().len();
+            self.stack_number(text, (from, from + argument.trim().len()), size.into(), out);
+        }
+    }
+
     /// The changes of [`Self::call_prototype`], but for what the callee's
     /// code says.
     fn prototyped_call(
@@ -5431,12 +5468,28 @@ impl Context<'_> {
         out: &mut Vec<LineEdit>,
         removed: &mut Vec<(usize, usize)>,
     ) {
-        if !matches!(self.abi.name, "sysv-x86_64" | "win64")
-            || self.hidden_return(signature) != Ok(None)
-        {
+        if !matches!(self.abi.name, "sysv-x86_64" | "win64") || self.folded(callee) {
             return;
         }
-        if self.folded(callee) {
+        let Ok(hidden) = self.hidden_return(signature) else {
+            return;
+        };
+        let record = |ty: &Ty| {
+            matches!(
+                self.strip(ty),
+                Ty::Named {
+                    kind: DefKind::Struct | DefKind::Union,
+                    ..
+                }
+            )
+        };
+        if self.abi.name == "win64"
+            && (hidden.is_some() || signature.params.iter().any(|(_, ty)| record(ty)))
+        {
+            self.stack_numbers(text, after, signature, hidden, out);
+            return;
+        }
+        if hidden.is_some() {
             return;
         }
         // Each parameter: its bytes, whether floating-point, its enum.

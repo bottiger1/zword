@@ -144,6 +144,20 @@ fn a_stack_slot_of_a_float_is_the_number() {
     );
 }
 
+/// A structure passed by value takes one place, as its bytes or its address,
+/// and so does the pointer to a result in memory.
+#[test]
+fn a_stack_slot_of_a_float_beside_a_structure_is_the_number() {
+    assert_eq!(
+        call(
+            Abi::WIN64,
+            "double mix(int *p, long long a, long long b, struct F1 c, double d, signed char e, struct I3 f)",
+            "    sub_6000(v4, v4, v4, v4, v4, /*low 8*/ 2, v4);",
+        ),
+        "mix(v4, v4, v4, v4, __double_from_bits(v4), /*low 8*/ 2, v4);"
+    );
+}
+
 /// The place of an argument says that a prototype's `float` is passed in an
 /// XMM register; a value the text has as bits, or of the other width, keeps
 /// its note.

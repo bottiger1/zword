@@ -4211,7 +4211,12 @@ fn keep_untouched_registers(
             {
                 LeavesResult::Stated
             } else {
-                LeavesResult::Unknown
+                let reads = callees
+                    .argument_reads(*address, *convention)
+                    .map_or(0, |reads| reads >> super::callee_reads::FLOAT_READS_SHIFT);
+                LeavesResult::Unknown {
+                    floats: reads.count_ones() as u8,
+                }
             };
             result_kept.insert(*address, result);
             roots.retain(|root| root != "rax");
@@ -5195,6 +5200,13 @@ pub(crate) fn native(
                     answer.as_deref(),
                     declared_void,
                 )
+                .map(|claim| {
+                    if super::return_type::returns_rax_of_another(&function, callees) {
+                        super::return_type::Claim::rax_or_xmm0()
+                    } else {
+                        claim
+                    }
+                })
                 .map(|claim| {
                     if profile.has_return_types() {
                         claim.marked_if_unknown()

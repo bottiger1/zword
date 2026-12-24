@@ -950,8 +950,9 @@ pub(crate) fn keep_across_calls(ir: &mut FunctionIr, kept: &[(u64, Vec<String>)]
 pub(crate) enum LeavesResult {
     /// It leaves XMM0 alone too: it returns nothing.
     Nothing,
-    /// It writes XMM0, where its result may be.
-    Unknown,
+    /// It writes XMM0, where its result may be, and reads this many XMM
+    /// argument registers.
+    Unknown { floats: u8 },
     /// As `Unknown`, and a documented prototype says what it returns.
     Stated,
 }
@@ -981,7 +982,11 @@ pub(crate) fn keep_result(ir: &mut FunctionIr, kept: &BTreeMap<u64, LeavesResult
                     if slice.root == "rax")
             })
     };
-    let passed = |address| kept.contains_key(&address);
+    // The callees that leave RAX alone, with the floats they read.
+    let passed = |address: u64| match kept.get(&address)? {
+        LeavesResult::Unknown { floats } => Some(*floats),
+        _ => Some(u8::MAX),
+    };
     // Whether some return hands back what RAX was set to for it alone.
     let integer = std::cell::OnceCell::new();
     let returns_integer = |convention: CallConvention| {
@@ -1012,15 +1017,11 @@ pub(crate) fn keep_result(ir: &mut FunctionIr, kept: &BTreeMap<u64, LeavesResult
             Some(LeavesResult::Nothing) => {
                 !crate::decompile::tail_results::popped(ir, position, at)
             }
-            Some(LeavesResult::Unknown) => {
-                crate::decompile::tail_results::made_for_the_return(
-                    ir,
-                    position,
-                    at,
-                    *convention,
-                    &passed,
-                ) || returns_integer(*convention)
-                    && !crate::decompile::tail_results::popped(ir, position, at)
+            Some(LeavesResult::Unknown { .. }) => {
+                use crate::decompile::tail_results;
+                tail_results::made_for_the_return(ir, position, at, *convention, &passed)
+                    || returns_integer(*convention)
+                        && !tail_results::popped(ir, position, at)
             }
             Some(LeavesResult::Stated) | None => false,
         }
