@@ -30,6 +30,9 @@ const MAX_INSTRUCTIONS: usize = 8_000_000;
 const MAX_FUNCTION_BYTES: u64 = 1 << 20;
 /// Instructions of loops looked at again, per function.
 const MAX_LOOP_WORK: usize = 1 << 20;
+/// How many words before an address that code loads another operand of the
+/// same code is looked for.
+const BEHIND_WORDS: u64 = 16;
 /// Largest object taken for one just allocated.
 const MAX_OBJECT_BYTES: u64 = 1 << 24;
 
@@ -885,24 +888,118 @@ pub(super) fn tables(
     found
 }
 
-/// The addresses for which `wanted` holds that x86-64 code adds to a
-/// register in a memory operand (`[reg*8+address]`). The reference index
-/// leaves them out. An image that is not moved can hold the address itself,
-/// and Microsoft code the distance from the image's start, which the function
-/// then loads. False when some code was not read.
-pub(super) fn indexed_addresses(
+/// What [`code_uses`] finds.
+#[derive(Default)]
+pub(super) struct Uses {
+    /// The words asked about that code refers to.
+    pub words: BTreeSet<u64>,
+    /// The words at whose address code starts to count with a number: no
+    /// table begins there, as each of its slots has its own meaning.
+    pub indexed: HashSet<u64>,
+    /// All code was read.
+    pub complete: bool,
+}
+
+/// The words for which `wanted` holds (function addresses and zeros in data)
+/// that code refers to, in whatever way.
+///
+/// The reference index has each operand whose address the instruction states,
+/// and each address a constant gives: the words an operand of 16 bytes and
+/// more reaches count too. For x86-64 code the operands with a register are
+/// added ([`Operands`]).
+pub(super) fn code_uses(
     image: &Image,
     index: &FunctionIndex,
+    refs: &QuickRefs,
     moved: bool,
     wanted: &dyn Fn(u64) -> bool,
-) -> (BTreeSet<u64>, bool) {
-    let mut found = BTreeSet::new();
-    let mut complete = true;
-    let base = image.pe_image_base();
-    if image.info.architecture != "x86_64" || moved && base.is_none() {
-        return (found, complete);
+) -> Uses {
+    let mut uses = Uses {
+        complete: true,
+        ..Uses::default()
+    };
+    let x86 = image.info.architecture == "x86_64";
+    // Functions that load an address shortly behind such a word.
+    let mut behind: HashSet<u32> = HashSet::new();
+    let mut follows: HashMap<u64, bool> = HashMap::new();
+    for row in (0..refs.len()).map(|at| refs.row(at)) {
+        let load = matches!(row.kind, RefKind::DataAddress | RefKind::ImmediateAddress);
+        if row.kind.is_transfer() || row.kind == RefKind::DataPointer {
+            continue;
+        }
+        let word = row.target & !7;
+        let last = if x86 && !load {
+            // Up to eight words: the operand's size is asked for only where
+            // one of them matters.
+            let reach = (0..=8).any(|more| wanted(word.saturating_add(8 * more)));
+            let size = if reach { operand_size(image, &row) } else { 1 };
+            row.target.saturating_add(size.max(1) - 1)
+        } else {
+            row.target
+        };
+        let mut at = word;
+        while at <= last {
+            if wanted(at) {
+                uses.words.insert(at);
+            }
+            let Some(next) = at.checked_add(8) else {
+                break;
+            };
+            at = next;
+        }
+        if x86
+            && load
+            && let Some(function) = row.function
+            && *follows.entry(word).or_insert_with(|| {
+                (1..=BEHIND_WORDS).any(|before| word.checked_sub(8 * before).is_some_and(wanted))
+            })
+        {
+            behind.insert(function);
+        }
     }
-    let (low, high) = image
+    if !x86 {
+        return uses;
+    }
+    let mut operands = Operands {
+        base: image.pe_image_base(),
+        moved,
+        data: data_span(image),
+        wanted,
+        factory: InstructionInfoFactory::new(),
+    };
+    for ordinal in 0..index.len() {
+        let function = index.function(ordinal);
+        let size = function.end.saturating_sub(function.address);
+        let near = u32::try_from(ordinal).is_ok_and(|ordinal| behind.contains(&ordinal));
+        if size < 5 || !near && moved && operands.base.is_none() {
+            continue;
+        }
+        let code = (size <= MAX_FUNCTION_BYTES)
+            .then(|| read_code(image, function.address, size as usize))
+            .flatten();
+        let Some(code) = code else {
+            uses.complete = false;
+            continue;
+        };
+        if near || operands.any(&code) {
+            operands.read(&code, function.address, &mut uses);
+        }
+    }
+    uses
+}
+
+/// The bytes the memory operand of a reference reaches.
+fn operand_size(image: &Image, row: &crate::quick_refs::Row) -> u64 {
+    let Ok(code) = image.read_code(row.source, usize::from(row.size.max(1))) else {
+        return 1;
+    };
+    let instruction = Decoder::with_ip(64, &code, row.source, DecoderOptions::NONE).decode();
+    instruction.memory_size().size() as u64
+}
+
+/// The addresses from the first to the last that holds data.
+fn data_span(image: &Image) -> (u64, u64) {
+    image
         .info
         .segments
         .iter()
@@ -912,59 +1009,237 @@ pub(super) fn indexed_addresses(
                 low.min(segment.address),
                 high.max(segment.address.saturating_add(segment.memory_size)),
             )
-        });
-    let possible = |address: u64| {
-        address.is_multiple_of(8) && (low..high).contains(&address) && wanted(address)
-    };
-    let from_base = |value: u64| {
-        let address = base?.checked_add(value)?;
-        (value < 1 << 31 && possible(address)).then_some(address)
-    };
-    let direct = |value: u64| (!moved && value < 1 << 31 && possible(value)).then_some(value);
-    for function in (0..index.len()).map(|ordinal| index.function(ordinal)) {
-        let size = function.end.saturating_sub(function.address);
-        if size < 5 {
-            continue;
-        }
-        let code = (size <= MAX_FUNCTION_BYTES)
-            .then(|| read_code(image, function.address, size as usize))
-            .flatten();
-        let Some(code) = code else {
-            complete = false;
-            continue;
-        };
-        // Few functions have such bytes at all.
-        let any = code.windows(4).any(|bytes| {
+        })
+}
+
+/// Reads the operands of x86-64 code whose address is a constant and a
+/// register, which the reference index leaves out:
+///
+/// - the address itself in an image that is not moved (`[reg*8+address]`);
+/// - its distance from the image's start, which Microsoft code loads
+///   (`[start+reg*8+distance]`, or as a number that is added);
+/// - a word before an address the code loads (a loop over pairs of a function
+///   and a number can keep the address of the number), or after one to which
+///   a number was added.
+///
+/// Registers are followed in the order of the addresses. Where paths meet,
+/// an address that one of them knows is kept. What is added to it in a loop
+/// does not count.
+struct Operands<'a> {
+    /// The image's start, for a PE image.
+    base: Option<u64>,
+    /// The loader can move the image.
+    moved: bool,
+    data: (u64, u64),
+    wanted: &'a dyn Fn(u64) -> bool,
+    factory: InstructionInfoFactory,
+}
+
+impl Operands<'_> {
+    fn possible(&self, address: u64) -> Option<u64> {
+        let word = address & !7;
+        ((self.data.0..self.data.1).contains(&word) && (self.wanted)(word)).then_some(word)
+    }
+
+    fn at_distance(&self, distance: u64) -> Option<u64> {
+        (distance < 1 << 31).then_some(())?;
+        self.possible(self.base?.checked_add(distance)?)
+    }
+
+    fn direct(&self, value: u64) -> Option<u64> {
+        (!self.moved && value < 1 << 31)
+            .then_some(value)
+            .and_then(|value| self.possible(value))
+    }
+
+    /// Whether four bytes of the code can be such a constant.
+    fn any(&self, code: &[u8]) -> bool {
+        code.windows(4).any(|bytes| {
             let value = u64::from(u32::from_le_bytes(bytes.try_into().unwrap_or_default()));
-            value % 8 == 0 && (direct(value).is_some() || from_base(value).is_some())
-        });
-        if !any {
-            continue;
-        }
+            self.direct(value).is_some() || self.at_distance(value).is_some()
+        })
+    }
+
+    fn read(&mut self, code: &[u8], address: u64, uses: &mut Uses) {
+        let mut held = Registers::default();
+        // What the registers hold at the target of a jump, and whether the
+        // instruction before cannot go on to the next.
+        let mut waiting: HashMap<u64, Registers> = HashMap::new();
+        let mut ended = false;
         let mut loads_base = false;
         let mut distances = Vec::new();
-        for instruction in Decoder::with_ip(64, &code, function.address, DecoderOptions::NONE) {
+        for instruction in Decoder::with_ip(64, code, address, DecoderOptions::NONE) {
+            // Code that no jump seen so far leads to is the body of a loop
+            // whose test comes last.
+            if let Some(other) = waiting.remove(&instruction.ip()) {
+                if ended {
+                    held = other;
+                } else {
+                    fill(&mut held, &other);
+                }
+            }
+            let known = |register: Register| held[general(register)?];
+            let constant = |operand: u32| {
+                matches!(
+                    instruction.op_kind(operand),
+                    OpKind::Immediate32
+                        | OpKind::Immediate64
+                        | OpKind::Immediate8to64
+                        | OpKind::Immediate32to64
+                )
+                .then(|| instruction.immediate(operand))
+            };
+            // Padding has an operand too.
+            let memory = instruction.mnemonic() != Mnemonic::Nop
+                && (0..instruction.op_count()).any(|at| instruction.op_kind(at) == OpKind::Memory);
+            let mut result = None;
             if instruction.is_ip_rel_memory_operand() {
-                loads_base |= instruction.mnemonic() == Mnemonic::Lea
-                    && Some(instruction.ip_rel_memory_address()) == base;
-                continue;
-            }
-            if instruction.memory_base() == Register::None
-                && instruction.memory_index() == Register::None
-                || instruction.memory_displ_size() < 4
-                || matches!(instruction.segment_prefix(), Register::FS | Register::GS)
+                result = Some(Address::at(instruction.ip_rel_memory_address()));
+            } else if memory && !matches!(instruction.segment_prefix(), Register::FS | Register::GS)
             {
-                continue;
+                let by = instruction.memory_displacement64();
+                let (first, second) = (instruction.memory_base(), instruction.memory_index());
+                if (first, second) != (Register::None, Register::None)
+                    && instruction.memory_displ_size() >= 4
+                {
+                    if !self.moved {
+                        uses.indexed.insert(by & !7);
+                    }
+                    uses.words.extend(self.direct(by));
+                    distances.push(by);
+                }
+                let start = known(first)
+                    .map(|start| (start, second != Register::None))
+                    .or_else(|| {
+                        let start = known(second)?;
+                        (instruction.memory_index_scale() == 1)
+                            .then_some((start, first != Register::None))
+                    });
+                if let Some((start, more)) = start {
+                    let numbered = start.numbered || more;
+                    let at = start.value.wrapping_add(by);
+                    // A step forward from an address without a number is
+                    // one inside the same data: a slot of a table, too.
+                    if (by as i64) < 0 || by != 0 && numbered || Some(start.value) == self.base {
+                        uses.words.extend(self.possible(at));
+                    }
+                    if numbered {
+                        uses.indexed.insert(at & !7);
+                    }
+                    result = Some(Address {
+                        value: at,
+                        numbered,
+                    });
+                }
             }
-            let value = instruction.memory_displacement64();
-            found.extend(direct(value));
-            distances.extend(from_base(value));
+            let to = instruction.op0_register();
+            let value = match instruction.mnemonic() {
+                Mnemonic::Lea => result,
+                Mnemonic::Mov if instruction.op1_kind() == OpKind::Register => {
+                    known(instruction.op1_register()).filter(|_| to.is_gpr64())
+                }
+                Mnemonic::Mov => constant(1).map(Address::at),
+                // An address and a number of elements.
+                Mnemonic::Add if instruction.op1_kind() == OpKind::Register => known(to)
+                    .or_else(|| known(instruction.op1_register()))
+                    .map(|start| Address {
+                        numbered: true,
+                        ..start
+                    }),
+                Mnemonic::Add | Mnemonic::Sub if instruction.op_count() == 2 => {
+                    constant(1).and_then(|by| {
+                        let by = if instruction.mnemonic() == Mnemonic::Sub {
+                            by.wrapping_neg()
+                        } else {
+                            by
+                        };
+                        distances.push(by);
+                        let start = known(to)?;
+                        if Some(start.value) != self.base {
+                            // The next round of a loop: the first counts.
+                            return Some(start);
+                        }
+                        let at = start.value.wrapping_add(by);
+                        uses.words.extend(self.possible(at));
+                        Some(Address { value: at, ..start })
+                    })
+                }
+                _ => None,
+            };
+            loads_base |= value.is_some_and(|value| Some(value.value) == self.base);
+            for used in self.factory.info(&instruction).used_registers() {
+                if !matches!(
+                    used.access(),
+                    OpAccess::None | OpAccess::Read | OpAccess::CondRead | OpAccess::NoMemAccess
+                ) && let Some(at) = general(used.register().full_register())
+                {
+                    held[at] = None;
+                }
+            }
+            if matches!(
+                instruction.flow_control(),
+                FlowControl::Call | FlowControl::IndirectCall
+            ) {
+                // Those that a call keeps.
+                for (at, held) in held.iter_mut().enumerate() {
+                    if !matches!(at, 3 | 5 | 12..=15) && !(self.base.is_some() && at / 2 == 3) {
+                        *held = None;
+                    }
+                }
+            }
+            if instruction.op0_kind() == OpKind::Register
+                && let Some(at) = general(to)
+            {
+                held[at] =
+                    value.filter(|value| to.is_gpr64() || value.value <= u64::from(u32::MAX));
+            }
+            if let Some(target) = jump_target(&instruction)
+                && target > instruction.ip()
+            {
+                fill(waiting.entry(target).or_default(), &held);
+            }
+            ended = matches!(
+                instruction.flow_control(),
+                FlowControl::UnconditionalBranch
+                    | FlowControl::IndirectBranch
+                    | FlowControl::Return
+                    | FlowControl::Interrupt
+            );
         }
-        if loads_base {
-            found.extend(distances);
+        if loads_base && let Some(base) = self.base {
+            for by in distances {
+                uses.words.extend(self.at_distance(by));
+                uses.indexed.insert(base.wrapping_add(by) & !7);
+            }
         }
     }
-    (found, complete)
+}
+
+/// The addresses the general registers hold.
+type Registers = [Option<Address>; 16];
+
+/// Add what only the other path knows.
+fn fill(held: &mut Registers, other: &Registers) {
+    for (own, other) in held.iter_mut().zip(other) {
+        *own = own.or(*other);
+    }
+}
+
+/// An address in a register.
+#[derive(Clone, Copy)]
+struct Address {
+    value: u64,
+    /// A number that is not known was added.
+    numbered: bool,
+}
+
+impl Address {
+    fn at(value: u64) -> Self {
+        Self {
+            value,
+            numbered: false,
+        }
+    }
 }
 
 /// Data that a symbol names and does not call a vtable, by its size.

@@ -28,5 +28,6 @@ API int sum(long count) {
         all += *numbers[at - FIRST] * at;
     return all;
 }
+API int pick(long at) { return *numbers[at]; }
 
 #endif
