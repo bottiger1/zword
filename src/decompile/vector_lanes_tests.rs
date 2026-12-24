@@ -689,3 +689,83 @@ fn a_copy_is_split_where_its_lanes_are_numbers() {
         assert_eq!(stores, if lanes > 1 { 4 } else { 1 }, "{lanes}");
     }
 }
+
+/// A vector register whose lanes were taken before a call still holds them
+/// at the call. It keeps its value there and the note that instructions read
+/// it, and no other reader sees the packed operation. A register written for
+/// the call alone may be an argument and is read whole; so is one the
+/// function returns.
+#[test]
+fn a_register_left_over_at_a_call_is_no_reader() {
+    for (spare, returned, low) in [
+        (true, false, false),
+        (true, true, false),
+        (false, false, false),
+        (false, false, true),
+    ] {
+        let mut s = Sketch::new();
+        let mem = s.memory();
+        let (a, b) = (s.int(128), s.int(128));
+        let product = packed(&mut s, X86FloatOp::PackedMultiply, 32, &[a, b]);
+        let (x, y) = (
+            extract(&mut s, product, 0, 32),
+            extract(&mut s, product, 32, 32),
+        );
+        let sum = float(&mut s, X86FloatOp::Add, 32, &[x, y], 32);
+        // The sum is left in the low lane of the register, or the register is
+        // as the packed operation left it.
+        let held = if low {
+            s.op(
+                Op::Insert {
+                    lo: 0,
+                    into: product,
+                    v: sum,
+                },
+                128,
+            )
+        } else {
+            product
+        };
+        let var = s.var(
+            Variable::Register {
+                root: "xmm1".into(),
+            },
+            128,
+            Class::Int,
+        );
+        let mut site = protected(mem, Vec::new());
+        site.convention = Some(crate::ir::CallConvention::MicrosoftX64);
+        site.args = vec![Arg {
+            loc: ArgLoc::Register(var),
+            value: held,
+            written: true,
+            spare,
+            elsewhere: false,
+        }];
+        let call = s.place(Op::Call(site), 0, Class::Tuple);
+        let mut results = vec![sum];
+        if returned {
+            results.push(product);
+        }
+        s.returns(0, &results);
+        let mut function = s.finish();
+        let apart = (spare || low) && !returned;
+        assert_eq!(run(&mut function), apart, "{spare} {returned} {low}");
+        let scalar = function
+            .values
+            .iter()
+            .filter(|value| {
+                matches!(&value.op, Op::Intrinsic { args, .. }
+                    if value.bits == 32 && args.len() == 2)
+            })
+            .count();
+        assert_eq!(scalar, if apart { 3 } else { 1 });
+        let Op::Call(site) = &function.value(call).op else {
+            panic!("the call stays");
+        };
+        assert_eq!(site.args[0].value, held);
+        if apart && !low {
+            assert!(function.split_reads.contains(&product));
+        }
+    }
+}

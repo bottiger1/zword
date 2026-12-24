@@ -22,6 +22,12 @@
 //! packed, and its lanes are read from it. A shuffle is looked through in
 //! any case: lane 0 of `_mm_movehl_ps(v, v)` is lane 2 of `v`.
 //!
+//! What only the candidate arguments of a call read in a vector register an
+//! instruction read before, or a return in one it is not known to return a
+//! result in ([`left_over`]), is no such reader: the register
+//! still holds what the computation left there. The call and the return
+//! keep the value as it is, and the text decides as before what of it it can show.
+//!
 //! Vector code stays vector code: a group of packed values none of whose
 //! lanes is ever read, written or moved alone keeps its intrinsics, and so
 //! does a loop over an array of vectors whose body moves no lane.
@@ -29,8 +35,8 @@
 use std::collections::{HashMap, HashSet};
 
 use super::hir::{
-    BlockId, Class, FloatPred, Function, IntrinsicDef, Op, Pred, Terminator, Value, ValueId,
-    ValueOp,
+    Arg, ArgLoc, BlockId, CallSite, Class, FloatPred, Function, IntrinsicDef, Op, Pred, RetLoc,
+    Target, Terminator, Value, ValueId, ValueOp,
 };
 use super::origin::{Basis, OriginId};
 use super::packed_shifts;
@@ -125,6 +131,8 @@ struct Lanes<'a> {
     /// Packed comparisons only the lanes of whose masks are read
     /// ([`tested_masks`]).
     tested: HashSet<ValueId>,
+    /// Values only registers left over at calls hold ([`left_over`]).
+    stale: Vec<bool>,
     /// A mask came from the image's read-only data.
     image: bool,
 }
@@ -482,7 +490,30 @@ impl Lanes<'_> {
                 }
             }
             Op::Not(inner) if value.bits == 128 && split => Step::Not((inner, lo, bits)),
-            Op::Phi { .. } if split && value.bits == 128 => Step::Phi,
+            Op::Phi { ref inputs, .. } if split && value.bits == 128 => {
+                // The number a call returned, or on other paths one of this
+                // function: the register is that number's variable.
+                let mut result = false;
+                let number = lo == 0
+                    && inputs.iter().all(|&(_, input)| match self.value(input).op {
+                        Op::CallResult { .. } => {
+                            result = true;
+                            true
+                        }
+                        Op::Ext { v, .. } => self.value(v).bits == bits,
+                        // Not over lanes that are read apart: the variable
+                        // would keep them whole.
+                        Op::Insert { lo: 0, into, v } => {
+                            self.value(v).bits == bits && !self.split[into as usize]
+                        }
+                        _ => false,
+                    });
+                if number && result {
+                    Step::Leaf
+                } else {
+                    Step::Phi
+                }
+            }
             Op::Load { .. } if split && !whole => Step::Load,
             Op::Intrinsic { .. } if split => self.packed_lane((v, lo, bits)),
             Op::Result { .. } if split => {
@@ -836,10 +867,171 @@ fn separate_numbers(lanes: &mut Lanes<'_>) -> HashSet<ValueId> {
         .collect()
 }
 
+/// Whether `arg` is a vector register no text shows whole: an instruction
+/// read it since it was written and it is no scalar by itself, so at the call
+/// it holds what a computation left there; or it holds a number written into
+/// its low lane, and the number is what the text shows.
+fn spare_vector(function: &Function, arg: &Arg) -> bool {
+    let ArgLoc::Register(var) = arg.loc;
+    function.value(arg.value).bits == 128
+        && function.var_name(var).starts_with("xmm")
+        && match super::calls::float_lane(function, arg.value) {
+            Some((shown, _)) => shown != arg.value,
+            None => arg.spare,
+        }
+}
+
+/// Whether a return shows nothing of what the vector register `var` holds:
+/// some path leaves there what the function received or a call left, so it
+/// is not known to be a result (`emit::returned_at`).
+fn unshown_return(function: &Function, loc: RetLoc, value: ValueId) -> bool {
+    matches!(loc, RetLoc::Vector(var) if !function.sysv_float_returns
+        && function.value(value).bits == 128
+        && !super::summary::returned_value(function, var, value))
+}
+
+/// What a call reads: all but the registers left over at it, and the number
+/// one holds in its low lane.
+fn site_reads(function: &Function, site: &CallSite, read: &mut impl FnMut(ValueId)) {
+    if let Target::Indirect { value } = site.target {
+        read(value);
+    }
+    read(site.mem);
+    site.stack.iter().for_each(|&value| read(value));
+    for arg in &site.args {
+        if !spare_vector(function, arg) {
+            read(arg.value);
+        } else if let Some((shown, _)) = super::calls::float_lane(function, arg.value) {
+            read(shown);
+        }
+    }
+}
+
+/// What the end of a block reads, in the same way.
+fn end_reads(function: &Function, term: &Terminator, read: &mut impl FnMut(ValueId)) {
+    match term {
+        Terminator::TailCall { site, values, .. } => {
+            site_reads(function, site, read);
+            values.iter().for_each(|&(_, value)| read(value));
+        }
+        Terminator::Return { values, .. } => {
+            for &(loc, value) in values {
+                if !unshown_return(function, loc, value) {
+                    read(value);
+                }
+            }
+        }
+        term => term.for_each_operand(read),
+    }
+}
+
+/// The values nothing reads but registers left over at calls and returns
+/// ([`spare_vector`], [`unshown_return`]), directly or through other such
+/// values: no text needs one.
+fn left_over(function: &Function) -> Vec<bool> {
+    let mut reached = vec![false; function.values.len()];
+    let mut pending = Vec::new();
+    for block in &function.blocks {
+        for &id in &block.body {
+            let value = function.value(id);
+            let effect = |name: u32| {
+                !matches!(
+                    function.intrinsics.get(name as usize),
+                    Some(IntrinsicDef::Value { .. })
+                )
+            };
+            match &value.op {
+                Op::Call(site) => {
+                    pending.push(id);
+                    site_reads(function, site, &mut |value| pending.push(value));
+                    pending.extend(site.preserved.iter().map(|arg| arg.value));
+                }
+                Op::Store { .. } | Op::OpaqueEffect { .. } => pending.push(id),
+                Op::Intrinsic { name, .. } if effect(*name) => pending.push(id),
+                _ if value.for_effect => pending.push(id),
+                _ => {}
+            }
+        }
+        end_reads(function, &block.term, &mut |value| pending.push(value));
+        if let Terminator::TailCall { site, .. } = &block.term {
+            pending.extend(site.preserved.iter().map(|arg| arg.value));
+        }
+    }
+    while let Some(id) = pending.pop() {
+        if std::mem::replace(&mut reached[id as usize], true) {
+            continue;
+        }
+        match &function.value(id).op {
+            // Its operands are among the first.
+            Op::Call(_) => {}
+            op => op.for_each_operand(|operand| pending.push(operand)),
+        }
+    }
+    reached.iter().map(|&reached| !reached).collect()
+}
+
+/// What the vector registers a call lists hold, and those a return is not known
+/// to return a result in, by path and by low
+/// lane, that instructions read: that they do is what tells it from an
+/// argument or a result (`calls::read_by_an_instruction`), also once their
+/// lanes are read apart.
+fn read_registers(function: &Function) -> Vec<ValueId> {
+    let mut pending: Vec<ValueId> = Vec::new();
+    let wide = |value: ValueId| function.value(value).bits == 128;
+    let listed = |site: &CallSite, pending: &mut Vec<ValueId>| {
+        let values = site.args.iter().map(|arg| arg.value);
+        pending.extend(values.filter(|&value| wide(value)));
+    };
+    for block in &function.blocks {
+        for &id in &block.body {
+            if let Op::Call(site) = &function.value(id).op {
+                listed(site, &mut pending);
+            }
+        }
+        match &block.term {
+            Terminator::TailCall { site, .. } => listed(site, &mut pending),
+            Terminator::Return { values, .. } => pending.extend(
+                values
+                    .iter()
+                    .filter(|&&(loc, value)| unshown_return(function, loc, value))
+                    .map(|&(_, value)| value),
+            ),
+            _ => {}
+        }
+    }
+    let mut found: HashSet<ValueId> = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if !found.insert(id) {
+            continue;
+        }
+        match &function.value(id).op {
+            Op::Phi { inputs, .. } => pending.extend(inputs.iter().map(|&(_, input)| input)),
+            Op::Insert { lo: 0, v, .. } | Op::Ext { v, .. } => pending.push(*v),
+            _ => {}
+        }
+    }
+    let stale = left_over(function);
+    let mut read = vec![false; function.values.len()];
+    for &id in function.blocks.iter().flat_map(|block| &block.body) {
+        match &function.value(id).op {
+            Op::Call(_) => {}
+            // What nothing needs reads nothing.
+            _ if stale[id as usize] => {}
+            // Nor does the register that holds the value read it.
+            Op::Insert { lo: 0, into, .. } if found.contains(&id) => read[*into as usize] = true,
+            Op::Ext { .. } if found.contains(&id) => {}
+            op => op.for_each_operand(|operand| read[operand as usize] = true),
+        }
+    }
+    let mut found: Vec<ValueId> = found.into_iter().filter(|&id| read[id as usize]).collect();
+    found.sort_unstable();
+    found
+}
+
 /// The packed comparisons whose masks are at most ORed with one another and
 /// shifted before their lanes are taken alone: a test of each lane
 /// (`any(a < b)`). Masks that choose or clear lanes are vector code.
-fn tested_masks(function: &Function) -> HashSet<ValueId> {
+fn tested_masks(function: &Function, stale: &[bool]) -> HashSet<ValueId> {
     let compares = |id: ValueId| {
         matches!(&function.value(id).op, Op::Intrinsic { name, args }
         if args.len() == 2 && matches!(function.intrinsics.get(*name as usize),
@@ -891,7 +1083,16 @@ fn tested_masks(function: &Function) -> HashSet<ValueId> {
         let mut other: HashSet<ValueId> = HashSet::new();
         for block in &function.blocks {
             for &id in block.phis.iter().chain(&block.body) {
+                if stale[id as usize] {
+                    continue;
+                }
                 let value = function.value(id);
+                if let Op::Call(site) = &value.op {
+                    site_reads(function, site, &mut |operand| {
+                        other.insert(operand);
+                    });
+                    continue;
+                }
                 let lane = matches!(value.op, Op::Extract { lo, .. }
                     if lo % 32 == 0 && value.bits == 32);
                 if !lane && !(masks.contains(&id) && made(&masks, id)) || compares(id) {
@@ -900,7 +1101,7 @@ fn tested_masks(function: &Function) -> HashSet<ValueId> {
                     });
                 }
             }
-            block.term.for_each_operand(|operand| {
+            end_reads(function, &block.term, &mut |operand| {
                 other.insert(operand);
             });
         }
@@ -942,18 +1143,20 @@ fn plan(function: &Function, blocks: &[Option<BlockId>], cyclic: &[bool]) -> Opt
             }
         }
     }
+    let stale = left_over(function);
     let mut lanes = Lanes {
         function,
         split: vec![false; count],
         known: HashMap::new(),
         joined,
         handed: handed(function),
-        tested: tested_masks(function),
+        tested: tested_masks(function, &stale),
+        stale,
         image: false,
     };
     for id in 0..count as ValueId {
         let placed = blocks[id as usize].is_some() || function.value(id).op.is_leaf();
-        lanes.split[id as usize] = placed && lanes.splittable(id);
+        lanes.split[id as usize] = placed && !lanes.stale[id as usize] && lanes.splittable(id);
     }
     if !lanes.split.contains(&true) {
         return None;
@@ -969,9 +1172,9 @@ fn plan(function: &Function, blocks: &[Option<BlockId>], cyclic: &[bool]) -> Opt
     }
     let mut whole = vec![false; count];
     for block in &function.blocks {
-        block
-            .term
-            .for_each_operand(|operand| whole[operand as usize] = true);
+        end_reads(function, &block.term, &mut |operand| {
+            whole[operand as usize] = true
+        });
         // What a landing pad starts with is read whole, though no operand
         // names it.
         for &id in &block.body {
@@ -1007,6 +1210,11 @@ fn plan(function: &Function, blocks: &[Option<BlockId>], cyclic: &[bool]) -> Opt
                     }
                 };
                 match value.op {
+                    // The text does not show it.
+                    _ if lanes.stale[id as usize] => {}
+                    Op::Call(ref site) => {
+                        site_reads(function, site, &mut |operand| give_up(&mut lanes, operand));
+                    }
                     _ if lanes.split[id as usize] => {
                         // Its lanes are lanes of its operands; what it reads
                         // besides is no register.
@@ -1053,6 +1261,7 @@ fn plan(function: &Function, blocks: &[Option<BlockId>], cyclic: &[bool]) -> Opt
             for &id in &block.body {
                 let value = function.value(id);
                 match value.op {
+                    _ if lanes.stale[id as usize] => {}
                     Op::Extract { lo, v }
                         if matches!(value.bits, 32 | 64)
                             && lo % 32 == 0
@@ -1459,8 +1668,16 @@ pub(crate) fn run(function: &mut Function) -> bool {
     let Some(plan) = plan(function, &blocks, &cyclic) else {
         return false;
     };
-    let tested = !tested_masks(function).is_empty();
+    let tested = !tested_masks(function, &left_over(function)).is_empty();
+    let read = read_registers(function);
     let changed = rewrite(function, plan);
+    if changed {
+        for id in read {
+            if !function.split_reads.contains(&id) {
+                function.split_reads.push(id);
+            }
+        }
+    }
     if changed && tested {
         test_relations(function);
     }
@@ -1569,13 +1786,15 @@ fn rewrite(function: &mut Function, plan: Plan) -> bool {
     let mut roots: Vec<(Root, Vec<Lane>)> = Vec::new();
     let mut wanted: HashMap<ValueId, Vec<Lane>> = HashMap::new();
     {
+        let stale = left_over(function);
         let mut lanes = Lanes {
             function,
             split: plan.split,
             known: HashMap::new(),
             joined: Vec::new(),
             handed: handed(function),
-            tested: tested_masks(function),
+            tested: tested_masks(function, &stale),
+            stale,
             image: false,
         };
         let mut pending = Vec::new();

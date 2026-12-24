@@ -149,3 +149,18 @@ fn a_slot_read_in_a_product_after_a_call_is_a_number() {
         }
     }
 }
+
+/// Four floats that are copied, squared and added are numbers although the
+/// registers still hold them at a call: the call takes the sum alone.
+#[test]
+fn what_is_left_in_a_register_at_a_call_keeps_no_vector() {
+    let store = fixtures::Scratch::new("scalar_floats_left");
+    let text = body(&store.0, "msvc_o2.dll", "copy_and_length").join("\n");
+    assert!(!text.contains("*(uint128_t*)"), "{text}");
+    assert_eq!(text.matches("rcx->").count(), 4, "{text}");
+    let call = text.lines().find(|line| line.contains("sub_"));
+    let call = call.unwrap_or_else(|| panic!("no call\n{text}"));
+    let arguments = &call[call.find("sub_").unwrap_or(0)..];
+    assert_eq!(arguments.matches("/*float*/").count(), 1, "{text}");
+    assert!(!arguments.contains(','), "{text}");
+}

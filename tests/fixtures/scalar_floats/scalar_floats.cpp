@@ -136,3 +136,25 @@ API int test_then_call(float *a, float x, int which, int n) {
     float y = scale * a[9];
     return n + (y > a[9]);
 }
+
+static
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+float other_root(float v) {
+    return v * -0.25f + 3.0f;
+}
+
+/* Four floats copied at once; at the call the registers of the square sum
+   still hold the rest of them. */
+API float copy_and_length(float *out, const float *in) {
+    __m128 v = _mm_loadu_ps(in);
+    _mm_storeu_ps(out, v);
+    __m128 y = _mm_shuffle_ps(v, v, 0x55), z = _mm_shuffle_ps(v, v, 0xaa);
+    __m128 d = _mm_add_ss(_mm_add_ss(_mm_mul_ss(v, v), _mm_mul_ss(y, y)), _mm_mul_ss(z, z));
+    float sum = _mm_cvtss_f32(d);
+    float r = 0.0f > sum ? other_root(sum) : sum;
+    return r + _mm_cvtss_f32(y);
+}
