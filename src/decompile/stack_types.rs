@@ -23,6 +23,9 @@ pub struct ObjectType {
     /// The scalars it is made of, by offset. Bit-fields and the members of
     /// unions are left out.
     pub scalars: BTreeMap<i64, Scalar>,
+    /// The bytes, from and up to, that are no one member's: those of a union,
+    /// with a name or without, and of bit-fields.
+    pub shared: Vec<(i64, i64)>,
     /// The structures inside it: offset, spelling and name.
     pub parts: Vec<(i64, String, String)>,
     /// Every use the text makes of the object's address gives it to a
@@ -260,7 +263,8 @@ struct Part {
 /// (`*(uint64_t*)&frame.obj_38.x = 0;`, two `float`s) as what each one is
 /// given, `frame.obj_38.x = frame.obj_38.y = 0;`. Only where the bytes are
 /// whole members and nothing else: with padding, a bit-field or a union among
-/// them the store stays as the code has it.
+/// them the store stays as the code has it. So does one that would take many
+/// statements, or clears a part of a string.
 pub(super) fn split_constants(lines: &mut Vec<String>, objects: &[(String, ObjectType)]) {
     if objects.is_empty() {
         return;
@@ -407,13 +411,23 @@ fn members_stored(
             .find(|(_, scalar)| scalar.path == rest)?;
         Some((path, object, at))
     })?;
+    let end = start + bytes;
+    if object
+        .shared
+        .iter()
+        .any(|&(from, to)| from < end && start < to)
+    {
+        return None;
+    }
     let mut parts = Vec::new();
+    let mut characters = 0;
     let mut at = start;
-    while at < start + bytes {
+    while at < end {
         let scalar = object.scalars.get(&at)?;
-        if scalar.bytes <= 0 || at + scalar.bytes > start + bytes || scalar.bytes > 8 {
+        if scalar.bytes <= 0 || at + scalar.bytes > end || scalar.bytes > 8 {
             return None;
         }
+        characters += usize::from(scalar.bytes == 1 && scalar.path.ends_with(']'));
         let bits = value >> ((at - start) * 8) & ((1u128 << (scalar.bytes * 8)) - 1);
         let mut place = member(path, &scalar.path);
         let pointer = !super::stack_locals::integral(&scalar.spelled)
@@ -431,6 +445,9 @@ fn members_stored(
             pointer: pointer && !scalar.enumeration,
         });
         at += scalar.bytes;
+    }
+    if characters > 3 || value != 0 && parts.len() > 2 {
+        return None;
     }
     Some(parts)
 }

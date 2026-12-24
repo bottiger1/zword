@@ -48,6 +48,39 @@ struct Record {
     int count;
 };
 
+// No constructor, and no member where a `Note` has the same one.
+struct Box {
+    int left, top, right, bottom;
+    short pen, brush;
+    void *owner;
+    char tag[8];
+};
+
+struct Colour {
+    unsigned char red, green, blue, alpha;
+};
+
+// Bytes with more than one member: a union without a name, one in an array,
+// and one inside a structure of another; and bits.
+struct Packet {
+    union {
+        unsigned char kind;
+        unsigned word;
+        Colour colour;
+    };
+    int length, height;
+    union Cell {
+        struct {
+            short low, high;
+        } half;
+        int whole;
+    } cells[2];
+    unsigned open : 3, shut : 29;
+    int last;
+};
+
+int area(const Box &box, int scale);
+int send(const Packet *packet);
 int check(Record *record);
 void post(int line, Level level, double weight);
 

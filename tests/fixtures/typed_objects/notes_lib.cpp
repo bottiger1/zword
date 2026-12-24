@@ -29,6 +29,13 @@ template <class T> void Shelf<T>::put(T value) {
 }
 template struct Shelf<int>;
 
+int area(const Box &box, int scale) {
+    return (box.right - box.left) * (box.bottom - box.top) * scale + box.pen;
+}
+int send(const Packet *packet) {
+    sink = packet->length + packet->height + packet->cells[1].whole + packet->shut + packet->last;
+    return packet->word;
+}
 int check(Record *record) {
     sink = record->count + record->id;
     return record->open + record->row + (record->next != 0);
