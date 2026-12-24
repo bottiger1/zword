@@ -4213,7 +4213,9 @@ fn keep_untouched_registers(
             } else {
                 let reads = callees
                     .argument_reads(*address, *convention)
-                    .map_or(0, |reads| reads >> super::callee_reads::FLOAT_READS_SHIFT);
+                    .map_or(0, |reads| {
+                        reads >> super::callee_reads::FLOAT_READS_SHIFT & 0xff
+                    });
                 LeavesResult::Unknown {
                     floats: reads.count_ones() as u8,
                 }

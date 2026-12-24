@@ -1,8 +1,9 @@
 #!/bin/sh
 # Build the fixtures of this directory from taken.c, linked.c, own.c, carried.c,
-# pair.cpp and kept_float.c:
+# pair.cpp, kept_float.c and kept_result.cpp:
 # - taken_gcc.so (gcc 13, -O1 -fipa-ra, both files, an image that defines the library
-#   names itself), carried_gcc.so and kept_float_gcc.so (-O2) and pair_gcc.so (g++ 13, -O2) with
+#   names itself), carried_gcc.so and kept_float_gcc.so (-O2) and pair_gcc.so and
+#   kept_result_gcc.so (g++ 13, -O2) with
 #   `./build.sh gcc`;
 # - taken.dll (/O2) and taken_avx.dll (/O2 /arch:AVX), which import them from own.dll (not kept), and carried.dll and kept_float.dll (/O2) with
 #   `./build.sh msvc` (cl.exe, x64, under Wine with msvc-wine, no PDB),
@@ -20,6 +21,8 @@ gcc)
         -o pair_gcc.so pair.cpp
     gcc-13 -O2 -fPIC -shared -nostdlib -fvisibility=hidden -Wl,--build-id=none \
         -o kept_float_gcc.so kept_float.c
+    g++-13 -O2 -fPIC -shared -nostdlib -fvisibility=hidden -Wl,--build-id=none \
+        -o kept_result_gcc.so kept_result.cpp
     ;;
 msvc)
     cl /nologo /O2 /LD /GS- /Brepro own.c /Fe:own.dll /link /Brepro /NODEFAULTLIB /NOENTRY

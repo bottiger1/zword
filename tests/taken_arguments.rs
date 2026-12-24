@@ -258,3 +258,26 @@ fn a_structure_of_two_floats_is_shown_whole() {
         "{text}"
     );
 }
+
+/// `kept_result.cpp`, g++ -O2: a constant set before a call of a function
+/// that writes only XMM0 is what the caller returns, and what the callee has
+/// in RAX is never its result; the second float of a pair belongs to the
+/// argument; arguments pushed below an indexed array are listed.
+#[test]
+fn a_result_and_arguments_beside_a_call_are_the_callers() {
+    let kept = Fixture::of("kept_result_gcc.so");
+    let text = kept.text("constant", &[]);
+    assert!(!text.contains("return note("), "{text}");
+    assert_eq!(text.matches("return 3;").count(), 2, "{text}");
+    let text = kept.text("counted", &[]);
+    assert!(
+        text.contains("return 2;") || text.contains("return /*?*/ note_two("),
+        "{text}"
+    );
+    kept.check(
+        "takes_high",
+        &["high(rdi, /*xmm0*/ _mm_unpacklo_ps(xmm0, xmm1))"],
+    );
+    let text = kept.text("indexed", &[]);
+    assert!(text.contains("(7, 1, 2, 3, 4, 5, v3, 0x4d)"), "{text}");
+}

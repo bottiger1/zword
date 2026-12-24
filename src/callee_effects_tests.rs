@@ -215,12 +215,12 @@ fn a_result_is_kept_over_a_call_that_returns_nothing() {
     ));
 }
 
-/// A constant in EAX before a call is the function's own where it is not the
-/// number of XMM registers a call without a prototype passes: `y < b ?
-/// (note(y), 3) : 3`.
+/// A constant in EAX before a call is the function's own where it cannot be
+/// the number of XMM registers a call without a prototype passes, which is
+/// at least the number the callee reads, or where another path returns one.
 #[test]
 fn a_constant_result_is_kept_over_a_call_that_may_return_a_number() {
-    let keeps = |value: u64, floats: u8| {
+    let keeps = |value: u64, floats: u8, other_path: bool| {
         let mut ir = program(vec![
             write("rax", constant(value)),
             call(CallConvention::SysvAmd64, None),
@@ -228,14 +228,26 @@ fn a_constant_result_is_kept_over_a_call_that_may_return_a_number() {
         ]);
         // mov eax, imm32
         ir.blocks[0].instructions[0].bytes = format!("b8{value:02x}000000").into();
+        if other_path {
+            let mut other = ir.blocks[0].clone();
+            other.start = 0x2000;
+            other.instructions.remove(1);
+            ir.blocks.push(other);
+        }
         let callee = LeavesResult::Unknown { floats };
         keep_result(&mut ir, &BTreeMap::from([(0x9000, callee)]));
         kept_registers(&ir.blocks[0].instructions[1].effects) == ["rax"]
     };
-    assert!(keeps(3, 1));
-    assert!(keeps(12, 2));
-    assert!(!keeps(1, 1));
-    assert!(!keeps(0, 0));
+    assert!(keeps(12, 1, false));
+    assert!(keeps(0, 1, false));
+    assert!(keeps(1, 2, false));
+    assert!(!keeps(3, 1, false));
+    assert!(!keeps(1, 1, false));
+    assert!(!keeps(0, 0, false));
+    // A variadic callee spills every XMM register.
+    assert!(!keeps(1, 8, false));
+    assert!(keeps(3, 1, true));
+    assert!(keeps(1, 1, true));
 }
 
 /// An x86-64 ELF whose one segment maps `code` at 0x1000 (read, execute).

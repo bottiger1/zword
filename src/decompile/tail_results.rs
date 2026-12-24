@@ -63,7 +63,8 @@ pub(super) fn left_alone(
 /// direct call of a function that `keeps` says leaves RAX alone is passed
 /// over; it gives the number of XMM argument registers that function reads
 /// where it may return in XMM0. Under System V a call without a prototype
-/// gets that number in AL, so an equal constant before one is no result.
+/// gets the number it passes in AL, so a small constant before one is a
+/// result only where another path returns a constant with no call after it.
 pub(crate) fn made_for_the_return(
     ir: &FunctionIr,
     block: usize,
@@ -117,17 +118,21 @@ pub(crate) fn made_for_the_return(
             }
         }
     }
-    // The numbers a call without a prototype may take in AL.
+    // The numbers a call without a prototype may take in AL. It passes as
+    // many floats as the callee reads or more; a variadic one spills all.
     let counts: Vec<u64> = made
         .iter()
-        .filter(|_| convention == CallConvention::SysvAmd64)
+        .filter(|_| convention == CallConvention::SysvAmd64 && !returns_a_constant(ir, keeps))
         .filter_map(|&(block, at)| constant_result(ir, &ir.blocks[block].instructions[at]))
+        .filter(|&count| count <= VECTOR_ARGUMENTS)
         .collect();
     let counted = |instruction: &InstructionIr| {
         let callee = instruction.effects.iter().find_map(direct_call).flatten();
-        callee
-            .and_then(keeps)
-            .is_some_and(|floats| counts.contains(&u64::from(floats)))
+        callee.and_then(keeps).is_some_and(|floats| {
+            let floats = u64::from(floats);
+            (floats == VECTOR_ARGUMENTS && !counts.is_empty())
+                || counts.iter().any(|&count| count >= floats)
+        })
     };
     // On from each: nothing may read it before RAX is written again.
     let mut whole = vec![false; ir.blocks.len()];
@@ -245,8 +250,10 @@ fn makes_a_result(ir: &FunctionIr, instruction: &InstructionIr) -> bool {
         && !super::return_uses::lifted_pop(instruction)
 }
 
-/// The constant `instruction` writes to RAX, if it writes one: what it
-/// writes reads no register.
+/// The XMM registers System V passes arguments in, the most AL can say.
+const VECTOR_ARGUMENTS: u64 = 8;
+
+/// The constant `instruction` writes to RAX, if it writes one.
 fn constant_result(ir: &FunctionIr, instruction: &InstructionIr) -> Option<u64> {
     let written = instruction.effects.iter().find_map(|effect| match effect {
         Effect::Write {
@@ -255,14 +262,35 @@ fn constant_result(ir: &FunctionIr, instruction: &InstructionIr) -> Option<u64> 
         } => Some(*value),
         _ => None,
     });
+    // `xor eax, eax`, however it is lifted.
     let reads = instruction.effects.iter().any(|effect| {
-        crate::ssa::effect_variables(effect, ir.schema_version).is_none_or(|(reads, _)| {
-            reads
-                .iter()
-                .any(|read| matches!(read, Variable::Register { .. }))
-        })
+        crate::ssa::effect_variables(effect, ir.schema_version)
+            .is_none_or(|(reads, _)| !reads.is_empty())
     });
     written.or((!reads).then_some(0))
+}
+
+/// Whether a block puts a constant in RAX and returns without a call after
+/// it: the function returns an integer, as no compiler leaves an unused
+/// constant there.
+fn returns_a_constant(ir: &FunctionIr, keeps: &dyn Fn(u64) -> Option<u8>) -> bool {
+    ir.blocks.iter().any(|block| {
+        let returns = block.instructions.last().is_some_and(|last| {
+            last.effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Return { .. }))
+        });
+        let last = block.instructions.iter().rev().find(|instruction| {
+            instruction
+                .effects
+                .iter()
+                .any(|effect| direct_call(effect).is_some())
+                || !matches!(use_of_rax(ir, instruction, keeps), Rax::Untouched)
+        });
+        returns
+            && last
+                .is_some_and(|last| makes_a_result(ir, last) && constant_result(ir, last).is_some())
+    })
 }
 
 /// Whether RAX holds what a `pop` before the instruction at `before` of the

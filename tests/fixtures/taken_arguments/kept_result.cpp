@@ -1,0 +1,49 @@
+/* What g++ -O2 keeps over a call of a function it sees into (-fipa-ra). */
+#define NOINLINE __attribute__((noinline))
+#define EXPORT extern "C" __attribute__((visibility("default")))
+struct State {
+    int count;
+    float limit, total;
+};
+
+extern "C" {
+/* Writes XMM0 and never RAX. */
+NOINLINE static void note(State *s, float y) { s->total += y; }
+NOINLINE static void note_two(State *s, float x, float y) { s->total += x * y; }
+NOINLINE static int sum(int n, ...) {
+    __builtin_va_list list;
+    __builtin_va_start(list, n);
+    int all = 0;
+    while (n-- > 0) all += __builtin_va_arg(list, int);
+    __builtin_va_end(list);
+    return all;
+}
+}
+
+/* Takes the second float of the pair in XMM0: shufps xmm0, xmm0, 85. */
+struct Pair {
+    float a, b;
+};
+NOINLINE __attribute__((visibility("hidden"))) float high(State *s, Pair p) {
+    s->count++;
+    return p.b * s->limit;
+}
+
+/* mov eax, 3 before the call of note. */
+EXPORT int constant(State *s, float, float y) {
+    int result = 3;
+    if (y < s->limit) note(s, y);
+    return result;
+}
+/* One path alone: the 2 may be the number of XMM arguments in AL. */
+EXPORT int counted(State *s, float x, float y) {
+    note_two(s, y, x);
+    return 2;
+}
+EXPORT float takes_high(State *s, float x, float y) { return high(s, Pair{x, y}) + 1.0f; }
+/* The seventh and eighth argument are pushed below an array it indexes. */
+EXPORT int indexed(int k) {
+    int a[4] = {k, k + 1, k + 2, k + 3};
+    a[k & 3] += 5;
+    return sum(7, 1, 2, 3, 4, 5, a[(k + 1) & 3], 77) + a[(k + 2) & 3];
+}
