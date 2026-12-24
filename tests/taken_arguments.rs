@@ -286,4 +286,10 @@ fn a_result_and_arguments_beside_a_call_are_the_callers() {
     let text = kept.text("loaded", &[]);
     assert!(!text.contains("return note("), "{text}");
     assert!(text.contains("\n    note(rdi, /*xmm0*/ xmm1);"), "{text}");
+    // RDX after a call holds nothing known: the list says there is more.
+    let text = kept.text("passes_second", &[]);
+    assert!(
+        text.contains("sum(1, ?)") || text.contains("sum(1, __result_rdx())"),
+        "{text}"
+    );
 }

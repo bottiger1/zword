@@ -63,3 +63,12 @@ EXPORT int loaded(State *s, float, float y, int k) {
     note(s, y);
     return count;
 }
+struct Two {
+    long a, b;
+};
+NOINLINE __attribute__((visibility("hidden"))) Two halves(State *s, long n) {
+    s->count++;
+    return {n >> 1, n - (n >> 1)};
+}
+/* mov rsi, rdx: the variable argument is the second result of halves. */
+EXPORT int passes_second(State *s, long n) { return sum(1, halves(s, n).b) + 1; }

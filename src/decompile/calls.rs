@@ -6019,6 +6019,57 @@ fn stack_slots(
     .map(|(slots, _)| slots)
 }
 
+/// Whether the function wrote the first integer register after those `args`
+/// shows since the call before, with a value that call left unknown (`mov
+/// rsi, rdx` of a second result), and the callee, a variadic one or one
+/// nothing is known of, may take it.
+fn moved_unknown_left_out(
+    function: &Function,
+    site: &CallSite,
+    prototype: Option<Prototype>,
+    args: &[RecoveredArg],
+    callees: &dyn CalleeSource,
+    after: &dyn Fn() -> Option<super::register_flow::AfterCalls>,
+) -> bool {
+    let Some(convention) = site.convention.filter(|convention| {
+        matches!(
+            convention,
+            CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
+        )
+    }) else {
+        return false;
+    };
+    let shown = args
+        .iter()
+        .filter(|arg| {
+            matches!(arg.place, ArgPlace::Register(_))
+                && (arg.float.is_none() || convention == CallConvention::MicrosoftX64)
+        })
+        .count();
+    let Some(var) = argument_registers(convention)
+        .get(shown)
+        .and_then(|root| register(function, root))
+    else {
+        return false;
+    };
+    // A register that holds nothing known is not among the call's own.
+    let unknown = site
+        .args
+        .iter()
+        .find(|arg| arg.loc == ArgLoc::Register(var))
+        .is_none_or(|arg| held(function, arg) == Held::Unknown);
+    if !unknown {
+        return false;
+    }
+    let told = told_arguments(function, site, prototype, callees);
+    told.most.is_none_or(|most| shown < usize::from(most))
+        && (told.saved & (1 << shown) != 0
+            || reads_address(function, site, convention)
+                .and_then(|address| callees.argument_reads(address, convention))
+                .is_none())
+        && after().is_some_and(|after| (after.over | after.lost) & (1 << shown) == 0)
+}
+
 /// Whether the first stack argument slot after those `args` shows was
 /// written for this call of a variadic function, whose code does not say how
 /// many it takes, and is no argument only because an index into the frame
@@ -7682,6 +7733,8 @@ fn describe(
                 && reads_past(function, site, &args, callees, after))
             || (arity != Source::Prototype
                 && numbers_left_out(function, site, prototype, &args, callees))
+            || (arity == Source::Heuristic
+                && moved_unknown_left_out(function, site, prototype, &args, callees, after))
             || (arity == Source::Heuristic
                 && variable_argument_in_doubt(
                     function, site, frame, prototype, &args, tail, callees,
