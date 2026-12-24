@@ -1435,7 +1435,7 @@ impl<'a> Conv<'a> {
 
     /// What the members of a type say of its virtual functions and other
     /// names, to compare two definitions of one type.
-    fn prints(&self, field: u32) -> (u64, u64) {
+    fn prints(&self, field: u32, types: &mut Fingerprinter) -> (u64, u64) {
         let (members, _, others) = self.members_and_names(field, None, "");
         let mut hasher = std::hash::DefaultHasher::new();
         let names = others.map(|others| {
@@ -1443,7 +1443,13 @@ impl<'a> Conv<'a> {
             names.collect::<Vec<_>>()
         });
         names.hash(&mut hasher);
-        (virtual_print(&members), hasher.finish())
+        let functions = virtual_print(&members, |ty| {
+            types.budget = TYPE_BUDGET;
+            let print = types.ty(self, ty, 0);
+            // Cut short, it is like itself alone.
+            (print, (types.budget == 0).then_some(ty))
+        });
+        (functions, hasher.finish())
     }
 
     /// The virtual functions of a list of overloads (`LF_METHODLIST`) that
@@ -1571,12 +1577,15 @@ fn in_first_table(attr: u16, name: &[u8]) -> bool {
 }
 
 /// What the members of a type say of its virtual functions, to compare two
-/// definitions of one type.
-fn virtual_print(members: &[Member]) -> u64 {
+/// definitions of one type: their function types by content, as two records
+/// of one type stand at two indices.
+fn virtual_print(members: &[Member], mut type_print: impl FnMut(u32) -> (u64, Option<u32>)) -> u64 {
     let mut hasher = std::hash::DefaultHasher::new();
     for member in members {
         match member {
-            Member::Virtual { ty, offset, name } => (ty, offset, name).hash(&mut hasher),
+            Member::Virtual { ty, offset, name } => {
+                (type_print(*ty), offset, name).hash(&mut hasher);
+            }
             Member::Table => 1u8.hash(&mut hasher),
             _ => {}
         }
@@ -3506,7 +3515,7 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
         if let Some((_, existing)) = entries.iter().find(|(f, _)| *f == print) {
             ctx.conv.names.insert(idx, (u.kind, existing.clone()));
             if let Some((functions, names)) = virtuals.get(existing) {
-                let print = ctx.conv.prints(u.field);
+                let print = ctx.conv.prints(u.field, &mut fp);
                 if *functions != print.0 {
                     mixed.insert(existing.clone());
                 }
@@ -3529,7 +3538,7 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
             b
         };
         if u.field != 0 && u.kind != DefKind::Enum {
-            virtuals.insert(final_name.clone(), ctx.conv.prints(u.field));
+            virtuals.insert(final_name.clone(), ctx.conv.prints(u.field, &mut fp));
         }
         entries.push((print, final_name.clone()));
         ctx.conv.names.insert(idx, (u.kind, final_name.clone()));
@@ -3859,8 +3868,17 @@ impl Fingerprinter {
                 if leaf == LF_MFUNCTION {
                     let _class = c.u32();
                     let this = c.u32().unwrap_or(0);
-                    if this != 0 {
-                        self.ty(conv, this, depth + 1).hash(&mut h);
+                    // Some versions of cl call `this` itself const, others do
+                    // not: what it points to says what the function is.
+                    match conv.rec(this) {
+                        Some((LF_POINTER, pointer)) => {
+                            const OWN: u32 = 0xf << 9;
+                            let mut c = Cur::new(pointer);
+                            let to = c.u32().unwrap_or(0);
+                            (c.u32().unwrap_or(0) & !OWN).hash(&mut h);
+                            self.ty(conv, to, depth + 1).hash(&mut h);
+                        }
+                        _ => self.ty(conv, this, depth + 1).hash(&mut h),
                     }
                 }
                 let cc = c.u8();
@@ -5137,6 +5155,58 @@ mod tests {
         body.extend(count.to_le_bytes());
         body.extend(le32(arglist));
         rec(LF_PROCEDURE, &body)
+    }
+
+    /// A member function of `int` with no parameters but `this`.
+    fn method(this: u32, arglist: u32) -> Vec<u8> {
+        let mut body = [le32(0x74), le32(0x74), le32(this)].concat();
+        body.extend([0, 0, 0, 0]);
+        body.extend(le32(arglist));
+        body.extend(le32(0));
+        rec(LF_MFUNCTION, &body)
+    }
+
+    /// The member that declares one anew as a virtual function.
+    fn introducing(ty: u32, offset: u32, name: &str) -> Vec<u8> {
+        let mut b = LF_ONEMETHOD.to_le_bytes().to_vec();
+        b.extend((4u16 << 2 | 3).to_le_bytes());
+        b.extend(le32(ty));
+        b.extend(le32(offset));
+        b.extend(name.as_bytes());
+        b.push(0);
+        b
+    }
+
+    /// Two compilers' records of one class: one calls the pointer `this`
+    /// const itself, the other does not. The class keeps its virtual
+    /// functions, and loses them where the functions differ.
+    #[test]
+    fn records_of_two_compilers_keep_the_virtual_functions() {
+        let this = |to: u32, own: u32| {
+            let mut b = le32(to).to_vec();
+            b.extend(le32(0x0c | (8 << 13) | own));
+            rec(LF_POINTER, &b)
+        };
+        let names = |second: Vec<u8>| -> Vec<String> {
+            let info = crafted(&[
+                arglist(&[]),
+                this(0x74, 0),
+                second,
+                method(0x1001, 0x1000),
+                method(0x1002, 0x1000),
+                rec(LF_FIELDLIST, &introducing(0x1003, 0, "area")),
+                rec(LF_FIELDLIST, &introducing(0x1004, 0, "area")),
+                structure("S", 0x1005, 8),
+                structure("S", 0x1006, 8),
+            ]);
+            let s = ty(&info, DefKind::Struct, "S");
+            s.virtuals.iter().map(|f| f.name.clone()).collect()
+        };
+        const CONST: u32 = 1 << 10;
+        assert_eq!(names(this(0x74, 0)), ["area"]);
+        assert_eq!(names(this(0x74, CONST)), ["area"]);
+        // `this` of another type is another function.
+        assert!(names(this(0x75, CONST)).is_empty());
     }
 
     fn arglist(types: &[u32]) -> Vec<u8> {
