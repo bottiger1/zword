@@ -994,9 +994,13 @@ pub(crate) fn keep_result(ir: &mut FunctionIr, kept: &BTreeMap<u64, LeavesResult
             Some(LeavesResult::Nothing) => {
                 !crate::decompile::tail_results::popped(ir, position, at)
             }
-            Some(LeavesResult::Unknown) => {
-                crate::decompile::tail_results::made_for_the_return(ir, position, at, *convention)
-            }
+            Some(LeavesResult::Unknown) => crate::decompile::tail_results::made_for_the_return(
+                ir,
+                position,
+                at,
+                *convention,
+                &|address| kept.contains_key(&address),
+            ),
             Some(LeavesResult::Stated) | None => false,
         }
     };

@@ -2807,3 +2807,56 @@ mod aarch64_dit {
         }
     }
 }
+
+/// A call leaves RAX and RDX unknown; both arms of a branch copy a register
+/// to RBX, and what RBX then holds is stored: what the stored value is.
+fn copied_after_a_call(arms: [&str; 2]) -> Op {
+    let ir = function(vec![
+        block(
+            0,
+            &[0x20, 0x10],
+            vec![
+                call(CallConvention::MicrosoftX64, None),
+                branch(0x20, Some("e")),
+            ],
+        ),
+        block(0x10, &[0x30], vec![write("rbx", read(arms[0]))]),
+        block(0x20, &[0x30], vec![write("rbx", read(arms[1]))]),
+        block(
+            0x30,
+            &[],
+            vec![
+                store(absolute(0x5000), read("rbx")),
+                Effect::Return { stack_pop_bytes: 0 },
+            ],
+        ),
+    ]);
+    let built = super::build(&ir, &options(false)).expect("builds").function;
+    let stored = built
+        .values
+        .iter()
+        .find_map(|value| match value.op {
+            Op::Store { v, .. } => Some(v),
+            _ => None,
+        })
+        .expect("a store");
+    built.value(stored).op.clone()
+}
+
+/// What a call left in a register is of that register, wherever copies move
+/// it: the callee may leave the register alone or return in it.
+#[test]
+fn a_join_of_what_a_call_left_names_the_register_it_left_it_in() {
+    let Op::Unknown { var, .. } = copied_after_a_call(["rax", "rax"]) else {
+        panic!("one value on both ways");
+    };
+    let Op::Unknown { var: direct, .. } = copied_after_a_call(["rdx", "rdx"]) else {
+        panic!("one value on both ways");
+    };
+    assert_ne!(var, direct, "RAX and RDX are two registers");
+    // Two values: neither register names them.
+    assert!(matches!(
+        copied_after_a_call(["rax", "rdx"]),
+        Op::Phi { .. }
+    ));
+}

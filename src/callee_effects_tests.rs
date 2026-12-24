@@ -576,3 +576,49 @@ fn the_summary_cache_stays_within_its_byte_bound() {
     assert!(!cache.summaries.contains_key(&(9, 0)));
     assert!(cache.bytes <= MAX_CACHED_BYTES);
 }
+
+/// The rows where [`keep_result`] keeps RAX, by the address of the call.
+fn result_kept_at(blocks: Vec<crate::ir::IrBlock>, kept: &[u64]) -> Vec<u64> {
+    let mut ir = crate::decompile::ssa_build::tests::function(blocks);
+    ir.blocks[0].instructions[0].bytes = "488b0424".into(); // mov rax, [rsp]
+    let kept = kept
+        .iter()
+        .map(|&address| (address, LeavesResult::Unknown))
+        .collect();
+    keep_result(&mut ir, &kept);
+    ir.blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| kept_registers(&instruction.effects) == ["rax"])
+        .map(|instruction| instruction.address)
+        .collect()
+}
+
+/// `int r = s->n; note(s); note(s); return r;` and
+/// `int r = s->n; if (k) note(s); note(s); return r;`: every one of the
+/// calls leaves EAX alone, so the return finds what the load made.
+#[test]
+fn a_result_is_kept_over_every_call_that_leaves_it() {
+    use crate::decompile::ssa_build::tests::{block, branch};
+    let rax = || write("rax", load(based("rsp", 0)));
+    let other = || Effect::AbiCall {
+        target: ControlTarget::Direct { address: 0x9001 },
+        convention: CallConvention::MicrosoftX64,
+        link_address: None,
+        go_evidence: None,
+    };
+    let note = || call(CallConvention::MicrosoftX64, None);
+    let two = |second: Effect| vec![block(0, &[], vec![rax(), note(), second, ret()])];
+    assert_eq!(result_kept_at(two(note()), &[0x9000]), [1, 2]);
+    assert_eq!(result_kept_at(two(other()), &[0x9000, 0x9001]), [1, 2]);
+    // Over a branch, and not where one way has a call with its own result.
+    let joined = |arm: Effect| {
+        vec![
+            block(0, &[0x20, 0x10], vec![rax(), branch(0x20, Some("e"))]),
+            block(0x10, &[0x20], vec![arm]),
+            block(0x20, &[], vec![note(), ret()]),
+        ]
+    };
+    assert_eq!(result_kept_at(joined(note()), &[0x9000]), [0x10, 0x20]);
+    assert!(result_kept_at(joined(other()), &[0x9000]).is_empty());
+}

@@ -17,7 +17,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::calls::{Callee, CalleeSource};
 use super::hir::{Function, Target, Terminator};
-use crate::ir::{CallConvention, ControlTarget, Effect, FunctionIr, LiftStatus, Value};
+use crate::ir::{
+    CallConvention, ControlTarget, Effect, FunctionIr, InstructionIr, LiftStatus, Value,
+};
 use crate::ssa::Variable;
 
 fn register(root: &str) -> Variable {
@@ -51,64 +53,193 @@ pub(super) fn left_alone(
     (alone("rax"), alone("xmm0"))
 }
 
-/// Whether the last write of RAX before the instruction at `before` of the
-/// block at `block`, in that block, made a value nothing there reads: a
-/// compiler makes none that nothing needs, so it is the function's result
-/// where only a return may read it after. A load is one, or a discarded
-/// `volatile` read, which the text would drop without it. A call's result
-/// and what an instruction makes for another purpose are none, nor under
-/// System V is a constant, which a call without a prototype gets in AL.
+/// Whether every value RAX may hold before the instruction at `before` of the
+/// block at `block` was made for the function's return: the instruction that
+/// left it there writes nothing else, and no other instruction reads the
+/// value. A compiler makes none that nothing needs, so it is the function's
+/// result where only a return may read it after. A load is one, or a
+/// discarded `volatile` read, which the text would drop without it. A call's
+/// result and what an instruction makes for another purpose are none, nor
+/// under System V is a constant, which a call without a prototype gets in
+/// AL. A direct call of a function that `keeps` says leaves RAX alone is
+/// passed over.
 pub(crate) fn made_for_the_return(
     ir: &FunctionIr,
     block: usize,
     before: usize,
     convention: CallConvention,
+    keeps: &dyn Fn(u64) -> bool,
 ) -> bool {
-    let rax = register("rax");
-    for instruction in ir.blocks[block].instructions[..before].iter().rev() {
-        if instruction.status != LiftStatus::Exact
-            || instruction
-                .effects
-                .iter()
-                .any(|effect| direct_call(effect).is_some())
+    let position: BTreeMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    let mut from = vec![Vec::new(); ir.blocks.len()];
+    for (at, block) in ir.blocks.iter().enumerate() {
+        for next in block
+            .successors
+            .iter()
+            .filter_map(|next| position.get(next))
         {
-            return false;
-        }
-        let (mut reads, mut writes) = (BTreeSet::new(), Vec::new());
-        for effect in &instruction.effects {
-            let Some((read, written)) = crate::ssa::effect_variables(effect, ir.schema_version)
-            else {
-                return false;
-            };
-            reads.extend(read);
-            writes.extend(written);
-        }
-        if writes.contains(&rax) {
-            let constant = instruction.effects.iter().any(|effect| {
-                matches!(
-                    effect,
-                    Effect::Write {
-                        value: Value::Constant { .. },
-                        ..
-                    }
-                )
-            }) || !reads
-                .iter()
-                .any(|read| matches!(read, Variable::Register { .. }));
-            return writes
-                .iter()
-                .all(|written| *written == rax || *written == Variable::Flags)
-                && (super::return_uses::lifted_plain_load(instruction)
-                    || !super::return_uses::lifted_kept_for_its_effect(instruction))
-                // A `pop` removes a stack argument ([`popped`]).
-                && !super::return_uses::lifted_pop(instruction)
-                && !(constant && convention == CallConvention::SysvAmd64);
-        }
-        if reads.contains(&rax) {
-            return false;
+            from[*next].push(at);
         }
     }
-    false
+    // Back to each instruction that wrote RAX.
+    let mut made = Vec::new();
+    let mut whole = vec![false; ir.blocks.len()];
+    let mut work = vec![(block, before)];
+    while let Some((block, before)) = work.pop() {
+        let instructions = &ir.blocks[block].instructions[..before];
+        let last = instructions
+            .iter()
+            .rposition(|instruction| !matches!(use_of_rax(ir, instruction, keeps), Rax::Untouched));
+        match last {
+            Some(last)
+                if matches!(
+                    use_of_rax(ir, &instructions[last], keeps),
+                    Rax::Written { .. }
+                ) && makes_a_result(ir, &instructions[last], convention) =>
+            {
+                made.push((block, last));
+            }
+            Some(_) => return false,
+            // The value RAX had at the entry, or on no path at all.
+            None if from[block].is_empty() || ir.blocks[block].start == ir.entry => return false,
+            None => {
+                for &earlier in &from[block] {
+                    if !std::mem::replace(&mut whole[earlier], true) {
+                        work.push((earlier, ir.blocks[earlier].instructions.len()));
+                    }
+                }
+            }
+        }
+    }
+    // On from each: nothing may read it before RAX is written again.
+    let mut whole = vec![false; ir.blocks.len()];
+    let mut work: Vec<(usize, usize)> = made.iter().map(|&(block, at)| (block, at + 1)).collect();
+    while let Some((block, start)) = work.pop() {
+        let next = ir.blocks[block].instructions[start..]
+            .iter()
+            .map(|instruction| use_of_rax(ir, instruction, keeps))
+            .find(|rax| !matches!(rax, Rax::Untouched));
+        match next {
+            Some(Rax::Written { reads: false }) => {}
+            Some(_) => return false,
+            None => {
+                for next in &ir.blocks[block].successors {
+                    if let Some(&next) = position.get(next)
+                        && !std::mem::replace(&mut whole[next], true)
+                    {
+                        work.push((next, 0));
+                    }
+                }
+            }
+        }
+    }
+    !made.is_empty()
+}
+
+/// What an instruction does with RAX.
+enum Rax {
+    Untouched,
+    Read,
+    Written {
+        /// It reads what RAX held too.
+        reads: bool,
+    },
+}
+
+/// What `instruction` does with RAX, a return aside. A call writes it unless
+/// its callee is one that `keeps` names; what is not known reads it.
+fn use_of_rax(ir: &FunctionIr, instruction: &InstructionIr, keeps: &dyn Fn(u64) -> bool) -> Rax {
+    let rax = register("rax");
+    if let Some(callee) = instruction.effects.iter().find_map(direct_call) {
+        let kept = callee.is_some_and(keeps)
+            || crate::callee_effects::kept_registers(&instruction.effects).contains(&"rax");
+        // A target in RAX (`call rax`).
+        let reads = instruction.effects.iter().any(|effect| match effect {
+            Effect::AbiCall { target, .. } | Effect::Call { target } => {
+                crate::ssa::effect_variables(
+                    &Effect::Call {
+                        target: target.clone(),
+                    },
+                    ir.schema_version,
+                )
+                .is_none_or(|(reads, _)| reads.contains(&rax))
+            }
+            _ => false,
+        });
+        return match (reads, kept) {
+            (true, _) => Rax::Read,
+            (false, true) => Rax::Untouched,
+            (false, false) => Rax::Written { reads: false },
+        };
+    }
+    if instruction.status != LiftStatus::Exact {
+        return Rax::Read;
+    }
+    let (mut read, mut written) = (false, false);
+    for effect in &instruction.effects {
+        if matches!(effect, Effect::Return { .. }) {
+            continue;
+        }
+        let Some((reads, writes)) = crate::ssa::effect_variables(effect, ir.schema_version) else {
+            return Rax::Read;
+        };
+        read |= reads.contains(&rax);
+        written |= writes.contains(&rax);
+    }
+    match (read, written) {
+        (_, true) => Rax::Written { reads: read },
+        (true, false) => Rax::Read,
+        (false, false) => Rax::Untouched,
+    }
+}
+
+/// Whether `instruction`, which writes RAX, makes a value there and does
+/// nothing else, as [`made_for_the_return`] says.
+fn makes_a_result(
+    ir: &FunctionIr,
+    instruction: &InstructionIr,
+    convention: CallConvention,
+) -> bool {
+    if instruction
+        .effects
+        .iter()
+        .any(|effect| direct_call(effect).is_some())
+    {
+        return false;
+    }
+    let rax = register("rax");
+    let (mut reads, mut writes) = (BTreeSet::new(), Vec::new());
+    for effect in &instruction.effects {
+        let Some((read, written)) = crate::ssa::effect_variables(effect, ir.schema_version) else {
+            return false;
+        };
+        reads.extend(read);
+        writes.extend(written);
+    }
+    let constant = instruction.effects.iter().any(|effect| {
+        matches!(
+            effect,
+            Effect::Write {
+                value: Value::Constant { .. },
+                ..
+            }
+        )
+    }) || !reads
+        .iter()
+        .any(|read| matches!(read, Variable::Register { .. }));
+    writes
+        .iter()
+        .all(|written| *written == rax || *written == Variable::Flags)
+        && (super::return_uses::lifted_plain_load(instruction)
+            || !super::return_uses::lifted_kept_for_its_effect(instruction))
+        // A `pop` removes a stack argument ([`popped`]).
+        && !super::return_uses::lifted_pop(instruction)
+        && !(constant && convention == CallConvention::SysvAmd64)
 }
 
 /// Whether RAX holds what a `pop` before the instruction at `before` of the
@@ -186,7 +317,11 @@ pub(super) fn find(
         }) else {
             continue;
         };
-        if keeps_xmm0 || made_for_the_return(ir, block, last, convention) {
+        if keeps_xmm0
+            || made_for_the_return(ir, block, last, convention, &|address| {
+                left_alone(callees, address, convention).0
+            })
+        {
             found.insert(jump, keeps_xmm0);
         }
     }
