@@ -62,6 +62,8 @@ pub(super) struct Naming {
     notes: HashMap<(String, Option<u64>), String>,
     /// The text has the address of data whose size is not known as a value.
     pub(super) unsized_data: bool,
+    /// The names [`Context::name_parked`] gave, by variable.
+    pub(super) parked: BTreeMap<String, String>,
 }
 
 impl Naming {
@@ -648,6 +650,7 @@ impl Context<'_> {
             externs,
             notes,
             unsized_data: self.unsized_data.get(),
+            parked: BTreeMap::new(),
         }
     }
 

@@ -21,8 +21,8 @@ use super::{
     c::{self, Resolver},
     dwarf, layout,
     model::{
-        Abi, DebugIdentity, DebugInfo, DebugLimits, DefKind, Encoding, Global, Location, Signature,
-        Ty, TypeDef, Variable,
+        Abi, DebugIdentity, DebugInfo, DebugLimits, DefKind, Encoding, Global, Location, Sharing,
+        Signature, Ty, TypeDef, Variable,
     },
     pdb,
     store::{self},
@@ -647,6 +647,31 @@ fn location_json(location: &Location) -> Value {
     }
 }
 
+/// Whether a variable of the type `ty` is one value, which GCC keeps as one
+/// where nothing takes its address: no object, array or `volatile`.
+fn one_value(ty: &Ty, resolver: &dyn Resolver, depth: usize) -> bool {
+    match ty {
+        Ty::Base { .. } | Ty::Pointer { .. } => true,
+        Ty::Qualified {
+            ty,
+            is_volatile: false,
+            ..
+        } if depth < 32 => one_value(ty, resolver, depth + 1),
+        Ty::Named {
+            kind: DefKind::Enum,
+            ..
+        } => true,
+        Ty::Named {
+            kind: DefKind::Typedef,
+            name,
+        } if depth < 32 => resolver
+            .lookup(DefKind::Typedef, name)
+            .and_then(|typedef| typedef.target)
+            .is_some_and(|target| one_value(&target, resolver, depth + 1)),
+        _ => false,
+    }
+}
+
 /// A variable in the frame: its first byte and one past the last (the last
 /// there is where its size is not known) from the stack pointer at entry.
 struct Slot<'a> {
@@ -953,15 +978,20 @@ fn convert_entries(
         let mut lost = function.held.lost;
         let params = function.params.iter().map(|param| (param, true));
         let locals = function.locals.iter().enumerate();
-        // A local of an inner block holds its bytes, and has no name there:
-        // that nothing else is in them outside the block is not known.
+        // Such a local holds its bytes, and has no name there: that nothing
+        // else is ever in them is not known.
+        let sharing = function.held.sharing;
         let own = params.chain(locals.map(|(at, local)| {
-            let inner = function.held.inner.binary_search(&at).is_ok();
-            (local, !inner)
+            let alone = match sharing {
+                Sharing::Never => true,
+                Sharing::Objects => one_value(&local.ty, &resolver, 0),
+                Sharing::Blocks => function.held.inner.binary_search(&at).is_err(),
+            };
+            (local, alone)
         }));
         let held = function.held.vars.iter();
         let placed: Vec<Slot<'_>> = own
-            .map(|(variable, outer)| (variable, None, outer && !variable.name.is_empty()))
+            .map(|(variable, alone)| (variable, None, alone && !variable.name.is_empty()))
             .chain(held.map(|held| (&held.var, held.bytes, false)))
             .filter(|(variable, ..)| matches!(variable.location, Location::Frame { .. }))
             .filter_map(|(variable, bytes, shown)| {
@@ -992,11 +1022,16 @@ fn convert_entries(
             let Slot {
                 variable, offset, ..
             } = slot;
-            slots.push(json!({
+            let mut row = json!({
                 "offset": offset,
                 "name": variable.name,
                 "type": store::ty_to_json(&variable.ty),
-            }));
+            });
+            // Its name holds while nothing takes its address.
+            if sharing == Sharing::Objects {
+                row["value"] = json!(true);
+            }
+            slots.push(row);
         }
         if frames && functions == 1 {
             for slot in info.frame_slots.get(&function.low).into_iter().flatten() {
@@ -1840,7 +1875,9 @@ mod section_budget_tests {
     /// entries of a matched debug file in place.
     #[test]
     fn an_import_past_its_bound_counts_what_it_did_not_store() {
-        use crate::types::model::{Abi, DefKind, Function, Global, Signature, Ty, TypeDef};
+        use crate::types::model::{
+            Abi, DefKind, Function, Global, Sharing, Signature, Ty, TypeDef,
+        };
         let int = Ty::Base {
             name: "int".into(),
             size: 4,

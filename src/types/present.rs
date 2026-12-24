@@ -385,6 +385,7 @@ struct Loaded {
     vars: HashMap<String, Var>,
     slots: BTreeMap<i64, Var>,
     shared_slots: HashSet<i64>,
+    value_slots: HashSet<i64>,
     stated_result: bool,
 }
 
@@ -443,7 +444,7 @@ struct Context<'a> {
     /// (`field_10`); `None` when two structures give one name two widths.
     struct_fields: StructFields,
     /// The bytes of the frame slots and globals the inferred-types layer
-    /// names, from their declarations on the page (`named_widths`).
+    /// names, from the function's declarations (`named_widths`).
     named_widths: HashMap<String, (u64, Read)>,
     /// The globals the page names by a symbol, and where each is.
     global_names: HashMap<String, u64>,
@@ -549,6 +550,9 @@ struct Context<'a> {
     parked: Vec<parked::Parked>,
     /// The frame slots the debug information gives to several variables.
     shared_slots: HashSet<i64>,
+    /// The frame slots that hold their variable alone only where nothing
+    /// takes its address (`model::Sharing::Objects`).
+    value_slots: HashSet<i64>,
     /// By line, the `v1 = ` before a call that returns nothing, where
     /// nothing reads the variable ([`Self::plan_void_results`]).
     void_calls: HashMap<usize, (usize, usize)>,
@@ -1327,6 +1331,8 @@ fn apply_under(
     let (abi, platform) = store::config_of(set).unwrap_or((Abi::SYSV_X86_64, Platform::Posix));
     let resolvers = Resolvers::new(set, &abi, platform);
     let _ = binary_id;
+    // The declarations of a page's variables may be on another page.
+    let declaring = if function.is_empty() { lines } else { function };
     let globals = globals(set, &abi, &resolvers);
     let pointer_size = u64::from(abi.pointer_size);
     let mut context = Context {
@@ -1376,7 +1382,10 @@ fn apply_under(
                 .chain(lines)
                 .map(|line| line.text.as_str()),
         ),
-        named_widths: named_widths(lines.iter().map(|line| line.text.as_str()), pointer_size),
+        named_widths: named_widths(
+            declaring.iter().map(|line| line.text.as_str()),
+            pointer_size,
+        ),
         global_names: HashMap::new(),
         decls: HashMap::new(),
         header_params: Vec::new(),
@@ -1397,6 +1406,7 @@ fn apply_under(
         one_member: Default::default(),
         parked: Vec::new(),
         shared_slots: HashSet::new(),
+        value_slots: HashSet::new(),
         parameter_names: HashMap::new(),
         slot_names: HashMap::new(),
         void_calls: HashMap::new(),
@@ -1431,9 +1441,9 @@ fn apply_under(
         extension_assumed: std::cell::Cell::new(false),
         bool_kept: false,
         shared_bools: HashSet::new(),
-        integer_vars: integer_vars(lines.iter().map(|line| line.text.as_str())),
-        integer_widths: integer_widths(lines.iter().map(|line| line.text.as_str())),
-        byte_vars: bytes::byte_vars(lines.iter().map(|line| line.text.as_str())),
+        integer_vars: integer_vars(declaring.iter().map(|line| line.text.as_str())),
+        integer_widths: integer_widths(declaring.iter().map(|line| line.text.as_str())),
+        byte_vars: bytes::byte_vars(declaring.iter().map(|line| line.text.as_str())),
         stated_result: false,
         caller_left_floats: HashMap::new(),
         forwarded_only: HashMap::new(),
@@ -1456,12 +1466,14 @@ fn apply_under(
             vars: std::mem::take(&mut context.vars),
             slots: std::mem::take(&mut context.slots),
             shared_slots: std::mem::take(&mut context.shared_slots),
+            value_slots: std::mem::take(&mut context.value_slots),
             stated_result: context.stated_result,
         }
     });
     context.vars = loaded.vars.clone();
     context.slots = loaded.slots.clone();
     context.shared_slots = loaded.shared_slots.clone();
+    context.value_slots = loaded.value_slots.clone();
     context.stated_result = loaded.stated_result;
     context.plan_slots(if function.is_empty() { lines } else { function });
     let signature = loaded.signature.clone();
@@ -1982,7 +1994,7 @@ fn apply_under(
         }
     }
     // The globals the text now names, declared with their types.
-    let naming = match whole_text {
+    let mut naming = match whole_text {
         true => context.naming(lines, &edits),
         false => naming.clone(),
     };
@@ -2088,12 +2100,14 @@ fn apply_under(
             }
             None => !lines.iter().any(|line| own_header(line, entry)),
         } && referred;
-    context.name_parked(
+    let parked = context.name_parked(
         if function.is_empty() { lines } else { function },
         definitions,
         lines,
+        (!whole_text).then_some(&naming.parked),
         &mut edits,
     );
+    naming.parked = parked;
     Some(Applied {
         edits,
         summary,
@@ -2847,6 +2861,9 @@ impl Context<'_> {
                 ty,
                 source: source.clone(),
             };
+            if slot["value"] == true {
+                self.value_slots.insert(offset);
+            }
             if let Some(other) = self.slots.insert(offset, var)
                 && other.name.as_deref() != Some(name)
             {

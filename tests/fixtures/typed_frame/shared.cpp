@@ -25,3 +25,7 @@ X ll r_named(int n){Lock v2;lk(&v2,n);Pos end;ps(&end,n);return un(v2)+end.id;}
 // An unnamed temporary beside the local of another block, and before one of the function's own scope.
 X ll r_temp(int n){ll r=0;if(n>3){r+=un(Lock{n,2,3,4,5});}else{Pos spot;ps(&spot,n);r+=spot.id;}return r;}
 X ll r_late(int n){ll r=un(Lock{n,2,3,4,5});Pos late;ps(&late,n);r+=late.id;return r;}
+// An `int` whose address a call takes, beside a temporary of its size; and none whose address one takes.
+NI ll ui(const int&p,int n){G+=n;return p+n;}
+X ll r_bound(int n){ll r=0;if(n>3){r+=ui(n*3,1);}else{int box=n+2;r+=ui(box,2);r+=box;}return r;}
+X ll r_plain(int n){int sum=0;for(int i=0;i<n;i++){sum+=i*3;}if(n>3){sum+=(int)ui(n*3,1);}else{int odd=ng(0)&1;sum+=odd*odd;}return sum;}

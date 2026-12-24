@@ -4148,27 +4148,14 @@ fn frame_locals_have_their_types() {
             text.contains("fill(values)") || text.contains("fill(frame.values)"),
             "{text}"
         );
-        // `both` and `three` are locals of inner blocks, where g++ may also
-        // place a temporary that its DWARF does not tell.
         let text = readable(&store, &id, "shared");
-        let named = usize::from(build == "frame_od");
-        for (declared, count) in [
-            ("struct Pair both;", named),
-            ("struct Trio three;", named),
-            ("float result;", 1),
-        ] {
-            assert_eq!(text.matches(declared).count(), count, "{declared}: {text}");
+        for declared in ["struct Pair both;", "struct Trio three;", "float result;"] {
+            assert_eq!(text.matches(declared).count(), 1, "{declared}: {text}");
         }
-        for part in [
-            "pair(&frame.both)",
-            "trio(&frame.three)",
-            "both.a",
-            "both.b",
-            "three.x",
-            "three.y",
-            "three.z",
-        ] {
-            assert_eq!(text.contains(part), named == 1, "{part}: {text}");
+        assert!(text.contains("pair(&frame.both)"), "{text}");
+        assert!(text.contains("trio(&frame.three)"), "{text}");
+        for member in ["both.a", "both.b", "three.x", "three.y", "three.z"] {
+            assert!(text.contains(member), "{member}: {text}");
         }
     }
 }
@@ -4254,6 +4241,48 @@ fn shared_frame_bytes_have_the_name_of_their_variable() {
     }
 }
 
+/// For the stack protector g++ packs the frame at `-O0` too: a temporary
+/// takes the bytes of a block's object (`r_temp`), of an object of the
+/// function's own scope before it is there (`r_late`), and of an `int` whose
+/// address a call takes (`r_bound`). A variable nothing takes the address of
+/// has bytes of its own, and its name.
+#[test]
+fn a_packed_frame_without_optimization_names_only_plain_variables() {
+    let scratch = fixtures::Scratch::new("types-typed-frame-packed");
+    let input = scratch.0.join("in");
+    let store = scratch.0.join("store");
+    let shown = |build: &str, function: &str, name: &str, view: &[&str]| {
+        let id = typed_frame(&input, &store, build);
+        let mut arguments = vec!["decompile", id.as_str(), function];
+        arguments.extend(view);
+        let answer = run(&store, &arguments);
+        let text = answer["pseudocode"].as_str().unwrap().to_owned();
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let found = text.split(|c| !word(c)).any(|other| other == name);
+        (found, text)
+    };
+    for view in [&[][..], &["--readable"][..]] {
+        for (function, name) in [("r_temp", "spot"), ("r_late", "late"), ("r_bound", "box")] {
+            let (found, text) = shown("packed_o0.so", function, name, view);
+            assert!(!found, "{function}: {text}");
+        }
+        for (function, name) in [
+            ("r_plain", "sum"),
+            ("r_plain", "i"),
+            ("r_plain", "odd"),
+            ("r_bound", "r"),
+        ] {
+            let (found, text) = shown("packed_o0.so", function, name, view);
+            assert!(found, "{function}, {name}: {text}");
+        }
+    }
+    // Without the protector each has bytes of its own.
+    for (function, name) in [("r_temp", "spot"), ("r_late", "late")] {
+        let (found, text) = shown("shared_o0.so", function, name, &["--readable"]);
+        assert!(found, "{function}: {text}");
+    }
+}
+
 /// Two locals of two scopes in the same bytes, which g++ makes of `both`
 /// and `three` at `-O2`, and the members of a union have no one type: the
 /// text names none of them.
@@ -4286,20 +4315,19 @@ fn frame_bytes_of_two_types_stay_raw() {
 
 /// A variable the debug information names is declared where the text uses
 /// it, once: `i` and `sum` of `total`, which the text of a build without
-/// optimization reads from their slots. `i` is of an inner block, whose
-/// locals DWARF does not prove.
+/// optimization reads from their slots.
 #[test]
 fn a_named_frame_variable_is_declared() {
     let scratch = fixtures::Scratch::new("types-typed-frame-declared");
     let input = scratch.0.join("in");
     let store = scratch.0.join("store");
-    for (build, total) in [
-        ("frame_od", &["int i;", "int sum;"][..]),
-        ("frame_o0.so", &["int sum;"][..]),
-    ] {
+    for build in ["frame_od", "frame_o0.so"] {
         let id = typed_frame(&input, &store, build);
         for flags in [&[][..], &["--readable"][..]] {
-            for (name, variables) in [("total", total), ("shared", &["float result;"][..])] {
+            for (name, variables) in [
+                ("total", &["int i;", "int sum;"][..]),
+                ("shared", &["float result;"][..]),
+            ] {
                 let mut arguments = vec!["decompile"];
                 arguments.extend_from_slice(flags);
                 arguments.extend([id.as_str(), name]);

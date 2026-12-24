@@ -10,6 +10,8 @@
 //! no other access to it. Otherwise the text stays as it is: no name is
 //! better than a wrong one.
 
+use std::collections::BTreeMap;
+
 use super::*;
 use crate::decompile::private_stores::FrameStore;
 
@@ -278,16 +280,19 @@ impl Context<'_> {
 
     /// Shows the variables of [`Self::plan_parked`] by their names, once
     /// every other edit is made. A name something else in the text has gets
-    /// a number (`s_2`), as another variable of that name does.
+    /// a number (`s_2`), as another variable of that name does. A page of
+    /// the text has the names `whole` the whole of it gave.
     pub(super) fn name_parked(
         &self,
         function: &[SourceLine],
         definitions: &[SourceLine],
         lines: &[SourceLine],
+        whole: Option<&BTreeMap<String, String>>,
         edits: &mut [Vec<LineEdit>],
-    ) {
+    ) -> BTreeMap<String, String> {
+        let mut given = BTreeMap::new();
         if self.parked.is_empty() {
-            return;
+            return given;
         }
         let mut taken: HashSet<String> = HashSet::new();
         let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
@@ -356,10 +361,13 @@ impl Context<'_> {
                         })
                     })
                     || !is_variable_alone(from, lines, edits);
-            if ambiguous {
+            let kept = whole.map(|whole| whole.get(from));
+            if kept.map_or(ambiguous, |name| name.is_none()) {
                 continue;
             }
-            let name = if taken.contains(&parked.name) {
+            let name = if let Some(name) = kept.flatten() {
+                name.clone()
+            } else if taken.contains(&parked.name) {
                 let Some(free) = (2u32..)
                     .map(|number| format!("{}_{number}", parked.name))
                     .find(|other| !taken.contains(other) && !stated.contains(other.as_str()))
@@ -371,6 +379,7 @@ impl Context<'_> {
                 parked.name.clone()
             };
             taken.insert(name.clone());
+            given.insert(from.to_owned(), name.clone());
             for (line, edits) in lines.iter().zip(&mut *edits) {
                 for edit in edits.iter_mut() {
                     edit.text = renamed(&edit.text, from, &name);
@@ -397,6 +406,7 @@ impl Context<'_> {
                 }
             }
         }
+        given
     }
 }
 
