@@ -5317,6 +5317,16 @@ impl Context<'_> {
                     floats(span) != *float && !(*float && index >= 4)
                 },
             ) {
+                // A stack slot has its own place whatever the registers hold.
+                for (&(from, to), (size, float, ..)) in spans[..listed].iter().zip(&params).skip(4)
+                {
+                    let argument = &text[from..to];
+                    if *float && !floats(&(from, to)) {
+                        let lead = argument.len() - argument.trim_start().len();
+                        let end = from + argument.trim_end().len();
+                        self.stack_number(text, (from + lead, end), *size, out);
+                    }
+                }
                 return;
             }
         } else if spans.iter().any(floats) || params.iter().any(|(_, float, _, _)| *float) {
@@ -11428,7 +11438,7 @@ mod tests {
         }
     }
 
-    fn set() -> AnnotationSet {
+    pub(super) fn set() -> AnnotationSet {
         let abi = Abi::SYSV_X86_64;
         let parsed = c::parse(
             "struct inner { short a; short b[4]; };\

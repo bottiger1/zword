@@ -361,6 +361,59 @@ fn in_number_register(argument: &str) -> bool {
     rest.starts_with("xmm")
 }
 
+/// An address in the frame: `rsp - 8 + v1 * 4 - 0x30`.
+struct Sum {
+    from: usize,
+    to: usize,
+    /// The numbers of it together.
+    offset: i64,
+    /// It has a term that is no number.
+    indexed: bool,
+}
+
+/// The sum the stack pointer at `at` of `code` is a term of.
+fn stack_sum(code: &str, at: usize, stack_pointer: &str) -> Sum {
+    let (mut from, mut to) = match operand::enclosing(code, at, at) {
+        Ok(Some((open, close))) => (open + 1, close),
+        _ => (0, code.trim_end().trim_end_matches(';').len()),
+    };
+    let operators = operand::operators(code, from, to);
+    for operator in &operators {
+        if operator.precedence() < operand::ADD {
+            if operator.at < at {
+                from = operator.end();
+            } else {
+                to = to.min(operator.at);
+            }
+        }
+    }
+    from += code[from..to].len() - code[from..to].trim_start().len();
+    to = from + code[from..to].trim_end().len();
+    let (mut offset, mut indexed) = (0i64, false);
+    let mut term = (from, 1i64);
+    let steps = operators
+        .iter()
+        .filter(|step| step.precedence() == operand::ADD && step.at > from && step.at < to)
+        .map(|step| (step.at, step.end(), if step.text == "-" { -1 } else { 1 }))
+        .chain([(to, to, 1)]);
+    for (end, next, sign) in steps {
+        let text = code[term.0..end].trim();
+        match literal_value(text) {
+            Some(value) => {
+                offset = offset.wrapping_add((value as i64).wrapping_mul(term.1));
+            }
+            None => indexed |= text != stack_pointer,
+        }
+        term = (next, sign);
+    }
+    Sum {
+        from,
+        to,
+        offset,
+        indexed,
+    }
+}
+
 impl Context<'_> {
     /// Finds the frame slots with a name whose bytes the text also reaches
     /// otherwise: by the address, which a call or an index takes, or by an
@@ -386,7 +439,13 @@ impl Context<'_> {
             let Some(code) = operand::code(&line.text) else {
                 continue;
             };
-            for (from, to, offset) in stack_addresses(&code, self.stack_pointer) {
+            for (at, _, _) in stack_addresses(&code, self.stack_pointer) {
+                let Sum {
+                    from,
+                    to,
+                    offset,
+                    indexed,
+                } = stack_sum(&code, at, self.stack_pointer);
                 let access = code[..from]
                     .strip_suffix("*)(")
                     .filter(|_| code[to..].starts_with(')'))
@@ -400,14 +459,44 @@ impl Context<'_> {
                             Some((bits / 8, false))
                         }
                     });
-                let end = offset.saturating_add(access.map_or(1, |(size, _)| size));
+                let bytes = access.map_or(1, |(size, _)| size);
+                let end = offset.saturating_add(bytes);
+                let mut found = false;
                 for &(start, size, float) in &named {
-                    if offset < start.saturating_add(size)
-                        && start < end
-                        && !(offset == start && access == Some((size, float)))
-                    {
-                        self.aliased_slots.insert(start);
+                    if offset < start.saturating_add(size) && start < end {
+                        // A scalar has no elements an index chooses from.
+                        found |= !indexed || size > bytes;
+                        if indexed || offset != start || access != Some((size, float)) {
+                            self.aliased_slots.insert(start);
+                        }
                     }
+                }
+                if !indexed && access.is_some() {
+                    continue;
+                }
+                // What a value holds may be stepped from there to any object
+                // (`v1 = rsp - 0x48; *(v1 + v2 * 4 + 0x10)`, where nothing
+                // is at 0x48), and so may an index that starts elsewhere.
+                let kept = access.is_none()
+                    && code[..from].rsplit_once(" = ").is_some_and(|(_, before)| {
+                        let mut last = ' ';
+                        // `v1 = f(rsp - 0x20)` keeps none.
+                        !before.chars().any(|next| {
+                            let word = last.is_ascii_alphanumeric() || last == '_';
+                            last = next;
+                            next == '(' && word
+                        })
+                    });
+                if (indexed && kept) || (!found && (indexed || kept)) {
+                    self.aliased_slots
+                        .extend(named.iter().map(|&(start, ..)| start));
+                } else if indexed
+                    && let Some(&(start, ..)) = named
+                        .iter()
+                        .find(|&&(start, size, _)| start >= end && size > bytes)
+                {
+                    // `a[i - 1]`: the address is that of the object below.
+                    self.aliased_slots.insert(start);
                 }
             }
         }
