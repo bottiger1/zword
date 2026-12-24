@@ -19,7 +19,7 @@ use crate::types::model::{
     MAX_MEMBER_ADDRESSES, MAX_MEMBERS, MAX_TYPE_DEPTH, MAX_VIRTUALS, Signature, Ty, TypeDef,
     Variable, Virtual, cut_debug_name, debug_name,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 /// DWARF sections of one ELF (or separate debug file), already decompressed
@@ -145,6 +145,11 @@ const MAX_PREFIX_BYTES: usize = 4 * crate::types::model::MAX_DEBUG_NAME_BYTES;
 const MAX_ABBREV_ATTRS: usize = 256;
 const MAX_ABBREVS_PER_TABLE: usize = 1 << 20;
 const MAX_RANGES: usize = 4096;
+/// Places in the frame one variable is followed through.
+const MAX_FRAME_PIECES: usize = 256;
+/// Times the bytes of the location lists are read, all variables together:
+/// a compiler writes a list for one variable, or for a few that move alike.
+const MAX_LIST_READS: usize = 4;
 const MAX_CHAIN: usize = 8;
 const MAX_DUPLICATE_DEFS: usize = 64;
 const MAX_SIGNATURES: usize = 1 << 22;
@@ -695,6 +700,16 @@ struct Reader<'a> {
     sigs: HashMap<u64, DieRef>,
     /// The hashes of the names [`debug_name`] or [`cut_debug_name`] cut.
     names_cut: RefCell<HashSet<u64>>,
+    /// Bytes [`list_pieces`] may still read ([`list_budget`]).
+    list_bytes: Cell<usize>,
+}
+
+/// The bytes of location lists read of a file with the sections `s`. Many
+/// variables may name one long list: without a bound the work is the
+/// product of the two.
+fn list_budget(s: &Sections) -> usize {
+    let bytes = s.loc.map_or(0, <[u8]>::len) + s.loclists.map_or(0, <[u8]>::len);
+    bytes.saturating_mul(MAX_LIST_READS)
 }
 
 impl<'a> Reader<'a> {
@@ -1366,7 +1381,8 @@ fn frame_pieces(rd: &Reader, u: &Unit, attrs: &[Attr], fb: &FrameBase) -> Option
     Some(pieces)
 }
 
-/// [`frame_pieces`] of every entry of the location list at `at`.
+/// [`frame_pieces`] of every entry of the location list at `at`. `None` too
+/// once the file's lists are read as often as [`list_budget`] allows.
 fn list_pieces(
     rd: &Reader,
     u: &Unit,
@@ -1378,7 +1394,11 @@ fn list_pieces(
     let address = u.addr_size as usize;
     let new = u.version >= 5;
     let mut r = Rd::new(if new { rd.s.loclists? } else { rd.s.loc? }, at, rd.le);
+    let mut read = r.pos;
     for _ in 0..MAX_RANGES {
+        let left = rd.list_bytes.get().checked_sub(r.pos - read)?;
+        rd.list_bytes.set(left);
+        read = r.pos;
         let length = if new {
             match r.u8().ok()? {
                 0 => return Some(()),
@@ -1447,6 +1467,9 @@ fn expression_pieces(
                 Some((base, offset)) if plain => {
                     let place = (Location::Frame { base, offset }, bytes);
                     if !pieces.contains(&place) {
+                        if pieces.len() == MAX_FRAME_PIECES {
+                            return None;
+                        }
                         pieces.push(place);
                     }
                 }
@@ -1868,6 +1891,7 @@ pub fn read(
         out.problem("no .debug_abbrev section");
         return out;
     }
+    let list_bytes = Cell::new(list_budget(&s));
     let rd = Reader {
         s,
         le: little_endian,
@@ -1877,6 +1901,7 @@ pub fn read(
         tables: Vec::new(),
         sigs: HashMap::new(),
         names_cut: RefCell::new(HashSet::new()),
+        list_bytes,
     };
     let mut cx = Ctx {
         rd,
@@ -5871,6 +5896,7 @@ mod tests {
             tables: Vec::new(),
             sigs: HashMap::new(),
             names_cut: RefCell::new(HashSet::new()),
+            list_bytes: Cell::new(usize::MAX),
         };
         let at = |base: &str, offset, bytes| {
             let base = base.to_owned();
@@ -5940,6 +5966,39 @@ mod tests {
         let rd = reader(None, Some(LISTS));
         assert_eq!(listed(&rd, 5, Val::LocX(0)), both);
         assert_eq!(listed(&rd, 5, Val::SecOff(8)), both);
+
+        // One list of many variables is read a bounded number of times.
+        let rd = reader(Some(LOC), None);
+        rd.list_bytes.set(list_budget(&rd.s));
+        let read = (0..100).filter(|_| listed(&rd, 4, Val::SecOff(0)) == both);
+        let read = read.count();
+        assert!((2..=2 * MAX_LIST_READS).contains(&read), "{read}");
+        // More places than one variable is followed through.
+        let long: Vec<u8> = (0..=MAX_FRAME_PIECES)
+            .flat_map(|k| [0x91, 0x80 | (k & 0x7f) as u8, (k >> 7) as u8, 0x93, 1])
+            .collect();
+        assert_eq!(places(&long), None);
+        let places = places(&long[..5 * MAX_FRAME_PIECES]).unwrap();
+        assert_eq!(places.len(), MAX_FRAME_PIECES);
+    }
+
+    /// Six functions of 21 variables which all name one list of 100 places
+    /// (`long_list.py`): it is read for the first of them, and the others
+    /// do not say what they hold.
+    #[test]
+    fn a_list_of_many_variables_is_read_a_few_times() {
+        // An entry: two addresses, a length and DW_OP_fbreg with two bytes.
+        const ENTRY: usize = 8 + 8 + 2 + 3;
+        let file = fixture("long_list.so");
+        let lists = file.sections().loc.unwrap().len();
+        let d = load("long_list.so");
+        // G++ writes the entry of the last function first.
+        let held = |name: &str| &func(&d, name).held;
+        assert!(!held("f5").vars.is_empty());
+        assert!(held("f0").vars.is_empty() && held("f0").lost);
+        let names = ["f0", "f1", "f2", "f3", "f4", "f5"];
+        let places: usize = names.iter().map(|name| held(name).vars.len()).sum();
+        assert!(places <= MAX_LIST_READS * lists / ENTRY, "{places}");
     }
 
     /// `first` of a block and `other` of a function inlined after it, which
