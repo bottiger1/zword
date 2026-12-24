@@ -2042,13 +2042,18 @@ fn pointer_reads(code: &str, start: usize, end: usize) -> bool {
     let before = &code[..start];
     let after = code[end..].trim_start();
     if pointer_use(code, start, end) == Some(PointerUse::Updated)
-        || before.ends_with('&') && !before.ends_with("&&")
+        || before.ends_with('&')
+            && !before.ends_with("&&")
+            // `&p->f` and `&p[k]` are addresses in what `p` points to.
+            && !after.starts_with("->")
+            && !after.starts_with('[')
         || before.ends_with('[')
         || before.ends_with("switch (")
         || ["(float)", "(double)", "(long double)"]
             .iter()
             .any(|cast| before.ends_with(cast))
-        || after.starts_with("= ")
+        // `*p = v;` stores through `p`.
+        || after.starts_with("= ") && !unary_star(before)
     {
         return false;
     }
