@@ -951,10 +951,17 @@ fn convert_entries(
         let mut slots = Vec::new();
         let mut assumed = false;
         let mut lost = function.held.lost;
-        let own = function.params.iter().chain(&function.locals);
+        let params = function.params.iter().map(|param| (param, true));
+        let locals = function.locals.iter().enumerate();
+        // A local of an inner block holds its bytes, and has no name there:
+        // that nothing else is in them outside the block is not known.
+        let own = params.chain(locals.map(|(at, local)| {
+            let inner = function.held.inner.binary_search(&at).is_ok();
+            (local, !inner)
+        }));
         let held = function.held.vars.iter();
         let placed: Vec<Slot<'_>> = own
-            .map(|variable| (variable, None, !variable.name.is_empty()))
+            .map(|(variable, outer)| (variable, None, outer && !variable.name.is_empty()))
             .chain(held.map(|held| (&held.var, held.bytes, false)))
             .filter(|(variable, ..)| matches!(variable.location, Location::Frame { .. }))
             .filter_map(|(variable, bytes, shown)| {

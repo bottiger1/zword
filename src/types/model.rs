@@ -463,6 +463,10 @@ pub struct Function {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Held {
     pub vars: Vec<HeldVar>,
+    /// The function's locals, by index, of a DWARF block inside its body.
+    /// Outside the block the bytes may hold what no entry describes: g++
+    /// places an unnamed temporary there.
+    pub inner: Vec<usize>,
     /// Another variable may be anywhere in the frame: its place could not
     /// be read, or a bound left it out.
     pub lost: bool,
