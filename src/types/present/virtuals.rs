@@ -6,7 +6,9 @@
 //! function that has the entry in the class `v5` points to.
 
 use super::bases::is_base;
-use super::{Context, LineEdit, PathStep, fields, own};
+use super::{
+    Context, LineEdit, PathStep, call_arguments, fields, integer_class, own, pure_argument,
+};
 use crate::annotations::inferred_names::{group, identifiers};
 use crate::types::flow;
 use crate::types::layout;
@@ -17,6 +19,18 @@ const MAX_CLASSES: usize = 64;
 
 /// What the text calls the address of its class's table in an object.
 pub(super) const TABLE: &str = "__vftable";
+
+/// The function whose address is `offset` bytes into the table a call goes
+/// through.
+struct Entry {
+    offset: i64,
+    function: Virtual,
+}
+
+/// How many arguments the convention of `abi` passes in registers.
+fn registers_passed(abi: &crate::types::model::Abi) -> usize {
+    crate::types::store::argument_registers(abi).len()
+}
 
 impl Context<'_> {
     /// The classes at the start of `ty`, itself first, down to the one that
@@ -172,16 +186,93 @@ impl Context<'_> {
             return;
         }
         for (open, _) in text.match_indices("(*") {
-            if let Some((end, shown)) = self.virtual_call(text, open)
+            if let Some((end, shown, function)) = self.virtual_call(text, open)
                 && self.whole(open, end, edits)
+                && own::replace(edits, text, open, end, shown, "field")
+                && let Some(function) = function
+                && let Some((start, stop, list)) = self.virtual_arguments(text, end, function)
+                && self.whole(start, stop, edits)
             {
-                own::replace(edits, text, open, end, shown, "field");
+                own::replace(edits, text, start, stop, list, "argument");
             }
         }
     }
 
+    /// What of the arguments of the virtual call of `function`, whose callee
+    /// ends at `after` in `text`, reads as its prototype says in the
+    /// readable view: the parameters the function hands on as it received
+    /// them, for a list that is only `?`, and a note
+    /// ([`super::BEYOND`]) on the registers past them, which nothing was
+    /// written to for the call.
+    fn virtual_arguments(
+        &self,
+        text: &str,
+        after: usize,
+        function: Entry,
+    ) -> Option<(usize, usize, String)> {
+        let Entry { offset, function } = function;
+        let signature = &function.signature;
+        let count = signature.params.len();
+        // An object returned in memory has an argument the prototype does
+        // not list.
+        if count == 0
+            || function.name.starts_with('~')
+            || signature.variadic
+            || self.hidden_return(signature) != Ok(None)
+        {
+            return None;
+        }
+        let callee = flow::Called::Entry(offset);
+        let note = self.past(text, &[], (callee, &function.name), after, signature);
+        let spans = call_arguments(text, after)?;
+        let close = super::argument_list(text, after)?.1;
+        if let [(from, to)] = spans[..]
+            && text[from..to].trim() == "?"
+        {
+            // `?` for a parameter on the stack too.
+            let registers = crate::types::store::argument_registers(&self.abi).get(..count)?;
+            let given = signature.params.iter().zip(registers);
+            let mut list = Vec::new();
+            for ((_, ty), &register) in given {
+                let own = self.vars.get(register).filter(|_| {
+                    !self.written.contains(register)
+                        && integer_class(ty, &self.abi, &self.resolvers, 0)
+                })?;
+                // A narrower type of its own says nothing of the bytes the
+                // callee may read above it.
+                if !integer_class(&own.ty, &self.abi, &self.resolvers, 0)
+                    || self.size_of(&own.ty)? < self.size_of(ty)?
+                {
+                    return None;
+                }
+                list.push(self.display(register));
+            }
+            if !self.neighbours?.handed_on(self.entry, callee, count) {
+                return None;
+            }
+            let rest = match note {
+                Some(note) => note,
+                None if count == registers_passed(&self.abi) => String::new(),
+                None => ", ?".to_owned(),
+            };
+            return Some((from, close, format!("{}{rest}", list.join(", "))));
+        }
+        let note = note?;
+        let &(_, end) = spans.get(count - 1)?;
+        let listed = |&(from, to): &(usize, usize)| {
+            let argument = text[from..to].trim();
+            !argument.is_empty() && argument != "?"
+        };
+        let extra = spans[count..].iter().filter(|span| listed(span));
+        (spans[..count].iter().all(listed)
+            && extra
+                .clone()
+                .all(|&(from, to)| pure_argument(&text[from..to])))
+        .then_some((end, close, note))
+    }
+
     /// Where the callee that opens at `open` ends, and how it reads.
-    fn virtual_call(&mut self, text: &str, open: usize) -> Option<(usize, String)> {
+    fn virtual_call(&mut self, text: &str, open: usize) -> Option<(usize, String, Option<Entry>)> {
         let (close, parts) = group(text, open, b',')?;
         let [whole] = &parts[..] else {
             return None;
@@ -276,10 +367,16 @@ impl Context<'_> {
                 reference: false,
             };
             let function = self.entry_name(&pointer, offset)?;
-            return Some((close + 1, format!("{path}.{TABLE}->{function}")));
+            let entry = self
+                .entry_at(&pointer, offset)
+                .map(|function| Entry { offset, function });
+            return Some((close + 1, format!("{path}.{TABLE}->{function}"), entry));
         }
         let function = self.entry_name(&ty, offset)?;
+        let entry = self
+            .entry_at(&ty, offset)
+            .map(|function| Entry { offset, function });
         self.note_type(&ty);
-        Some((close + 1, format!("{object}->{TABLE}->{function}")))
+        Some((close + 1, format!("{object}->{TABLE}->{function}"), entry))
     }
 }

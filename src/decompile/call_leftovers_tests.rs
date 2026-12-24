@@ -30,7 +30,7 @@ fn call(at: u64) -> [u8; 5] {
 fn after(bytes: &[u8]) -> bool {
     let at = 0x1000 + bytes.len() as u64;
     let bytes = [bytes, &call(at)].concat();
-    code(&[(0x1000, &bytes, &[])]).left_over(&[at], 0x2000, 2..3, 0)
+    code(&[(0x1000, &bytes, &[])]).left_over(&[at], Called::Function(0x2000), 2..3, 0)
 }
 
 #[test]
@@ -61,7 +61,7 @@ fn the_other_half_of_a_product_is_left_over() {
     let rdx = |bytes: &[u8]| {
         let at = 0x1000 + bytes.len() as u64;
         let bytes = [bytes, &call(at)].concat();
-        code(&[(0x1000, &bytes, &[])]).left_over(&[at], 0x2000, 1..2, 0)
+        code(&[(0x1000, &bytes, &[])]).left_over(&[at], Called::Function(0x2000), 1..2, 0)
     };
     // mul r9; mov rcx, rax
     assert!(rdx(&[0x49, 0xf7, 0xe1, 0x48, 0x89, 0xc1]));
@@ -84,23 +84,28 @@ fn every_way_to_the_call_counts() {
             (0x1010, arm, &[0x1020]),
             (0x1020, &call, &[]),
         ])
-        .left_over(&[0x1020], 0x2000, 2..3, 0)
+        .left_over(&[0x1020], Called::Function(0x2000), 2..3, 0)
     };
     assert!(ways(branch));
     assert!(!ways(set));
     // A block nothing is known to reach, another callee, no call there.
     let lone = code(&[(0x1000, branch, &[]), (0x1020, &call, &[])]);
-    assert!(!lone.left_over(&[0x1020], 0x2000, 2..3, 0));
+    assert!(!lone.left_over(&[0x1020], Called::Function(0x2000), 2..3, 0));
     let one = code(&[(0x1000, branch, &[0x1020]), (0x1020, &call, &[])]);
-    assert!(one.left_over(&[0x1020], 0x2000, 1..4, 0));
-    assert!(!one.left_over(&[0x1020], 0x3000, 2..3, 0));
-    assert!(!one.left_over(&[0x1021], 0x2000, 2..3, 0));
+    assert!(one.left_over(&[0x1020], Called::Function(0x2000), 1..4, 0));
+    assert!(!one.left_over(&[0x1020], Called::Function(0x3000), 2..3, 0));
+    assert!(!one.left_over(&[0x1021], Called::Function(0x2000), 2..3, 0));
     // Which calls the line prints is not known: all of them count.
-    assert!(one.left_over(&[], 0x2000, 2..3, 0));
-    assert!(!one.left_over(&[], 0x3000, 2..3, 0));
+    assert!(one.left_over(&[], Called::Function(0x2000), 2..3, 0));
+    assert!(!one.left_over(&[], Called::Function(0x3000), 2..3, 0));
     let two = |arm: &[u8]| {
         let first = [arm, &self::call(0x1000 + arm.len() as u64)].concat();
-        code(&[(0x1000, &first, &[0x1020]), (0x1020, &call, &[])]).left_over(&[], 0x2000, 2..3, 0)
+        code(&[(0x1000, &first, &[0x1020]), (0x1020, &call, &[])]).left_over(
+            &[],
+            Called::Function(0x2000),
+            2..3,
+            0,
+        )
     };
     assert!(two(branch));
     assert!(!two(set));
@@ -112,7 +117,7 @@ fn numbers_left_in_xmm_registers_count_where_asked() {
     let left = |bytes: &[u8]| {
         let at = 0x1000 + bytes.len() as u64;
         let bytes = [bytes, &call(at)].concat();
-        code(&[(0x1000, &bytes, &[])]).left_over(&[at], 0x2000, 0..1, 1)
+        code(&[(0x1000, &bytes, &[])]).left_over(&[at], Called::Function(0x2000), 0..1, 1)
     };
     // cvtsi2ss xmm0, edx; movss [rcx], xmm0: read by the store.
     let made = [0xf3, 0x0f, 0x2a, 0xc2];
@@ -143,4 +148,33 @@ fn a_jump_with_a_prefix_leaves_the_function() {
     ] {
         assert_eq!(super::leaves(bytes), expected, "{bytes:x?}");
     }
+}
+
+/// A virtual call: the entry's place in the table tells it from another, but
+/// for a call through a register, which may be it.
+#[test]
+fn a_call_through_a_table_is_known_by_its_entry() {
+    let at = |bytes: &[u8]| code(&[(0x1000, bytes, &[])]);
+    let load = [0x48, 0x8b, 0x01]; // mov rax, [rcx]
+    let third = [0xff, 0x50, 0x10]; // call [rax+0x10]
+    let one = at(&[&load[..], &third].concat());
+    assert!(one.handed_on(Called::Entry(0x10), 4));
+    assert!(one.left_over(&[], Called::Entry(0x10), 1..4, 0));
+    assert!(!one.handed_on(Called::Entry(0x18), 1));
+    // The second finds what the first left.
+    let twice = at(&[&load[..], &third, &load, &third].concat());
+    assert!(!twice.handed_on(Called::Entry(0x10), 1));
+    // A call of another entry is no matter, one through a register is.
+    let other = [0xff, 0x50, 0x18]; // call [rax+0x18]
+    let both = at(&[&load[..], &third, &other].concat());
+    assert!(both.handed_on(Called::Entry(0x10), 1));
+    let register = [0xff, 0xd0]; // call rax
+    let both = at(&[&load[..], &third, &register].concat());
+    assert!(!both.handed_on(Called::Entry(0x10), 1));
+    // mov edx, 5: written for the call.
+    let set = at(&[&load[..], &[0xba, 5, 0, 0, 0], &third].concat());
+    assert!(set.handed_on(Called::Entry(0x10), 1));
+    assert!(!set.handed_on(Called::Entry(0x10), 2));
+    assert!(!set.left_over(&[], Called::Entry(0x10), 1..4, 0));
+    assert!(set.left_over(&[], Called::Entry(0x10), 2..4, 0));
 }

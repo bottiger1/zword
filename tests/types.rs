@@ -3095,6 +3095,23 @@ fn a_virtual_call_names_the_function_of_the_table() {
         let text = text("table_call");
         assert!(!text.contains("__vftable"), "{image}: {text}");
     }
+    let scratch = fixtures::Scratch::new("types-virtuals-readable");
+    let [readable, _] = both_images_as(&scratch.0, "virtuals", true);
+    // `?` for what the function was called with: the prototype says how much
+    // of it is passed. The other ABI's callee is not looked at.
+    for (name, holds) in [
+        ("call_area", "s->__vftable->area(s, unit)"),
+        ("call_next", "s->__vftable->next(s)"),
+        ("next_sum", "s->__vftable->next(s)"),
+        ("square_next", "s->__vftable->next(s)"),
+        ("square_area", "s->__vftable->area(s, 2)"),
+    ] {
+        let text = readable(name);
+        assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
+        assert!(!text.contains("/*~"), "{text}");
+    }
+    let text = readable("call_next");
+    assert!(text.contains("code does not show it: next"), "{text}");
     // The destructor's entry is the compiler's own function, which takes
     // more than the source says. The other ABI has two.
     let text = msvc("destroy");

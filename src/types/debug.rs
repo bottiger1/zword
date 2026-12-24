@@ -936,6 +936,9 @@ fn convert_entries(
         if let Some(linkage) = &function.linkage_name {
             value["linkage_name"] = json!(linkage);
         }
+        if function.assembly {
+            value["assembly"] = json!(true);
+        }
         if let Some(high) = function.high {
             value["end"] = json!(format!("0x{high:x}"));
         }
@@ -1938,6 +1941,7 @@ mod section_budget_tests {
             params_unpaired: false,
             param_records: None,
             publics: None,
+            assembly: false,
             held: Default::default(),
         };
         let global = |at: u64| Global {
@@ -2069,6 +2073,7 @@ mod section_budget_tests {
                 params_unpaired: false,
                 param_records: None,
                 publics: None,
+                assembly: false,
                 held: Default::default(),
             }],
             types: vec![
@@ -2657,6 +2662,7 @@ mod fold_tests {
             params_unpaired: false,
             param_records: None,
             publics,
+            assembly: false,
             held: Default::default(),
         };
         for (publics, functions, one) in [
@@ -2712,6 +2718,7 @@ mod fold_tests {
             params_unpaired: false,
             param_records: None,
             publics: None,
+            assembly: false,
             held: Default::default(),
         };
         let info = DebugInfo {
@@ -2781,6 +2788,7 @@ mod fold_tests {
             params_unpaired: false,
             param_records: Some(2),
             publics: None,
+            assembly: false,
             held: Default::default(),
         };
         let info = DebugInfo {

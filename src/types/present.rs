@@ -520,6 +520,8 @@ struct Context<'a> {
     /// The arguments left out by a guess, by where they start in the line,
     /// with the comment that names their registers ([`calls::BEYOND`]).
     beyond_prototype: std::cell::RefCell<HashMap<usize, String>>,
+    /// The names the text gives a value.
+    written: HashSet<String>,
     /// The lines that only give a value to a variable nothing reads once
     /// the arguments edited away are gone ([`calls::unread_lines`]).
     unread_lines: BTreeSet<usize>,
@@ -1436,6 +1438,7 @@ fn apply_under(
         stored_params: HashMap::new(),
         extra_arguments_dropped: false,
         beyond_prototype: Default::default(),
+        written: HashSet::new(),
         unread_lines: unread.clone(),
         unnamed_params: unnamed.clone(),
         aliased_slots: HashSet::new(),
@@ -1557,6 +1560,12 @@ fn apply_under(
     context.tables = body.tables();
     let whole = if function.is_empty() { lines } else { function };
     context.ranges = ranges::Ranges::read(whole, &body.params);
+    context.written = body
+        .vars
+        .iter()
+        .filter(|(_, evidence)| !evidence.writes.is_empty())
+        .map(|(name, _)| name.clone())
+        .collect();
     // A variable written once, with the result of a direct call.
     context.result_vars = body
         .vars
@@ -4448,6 +4457,17 @@ fn more(argument: &str) -> bool {
     argument.trim() == "?"
 }
 
+/// Whether `argument` is the address of a member of what a variable points
+/// to, `&v1->field_50`, which takes no load.
+fn member_address(argument: &str) -> bool {
+    argument
+        .strip_prefix('&')
+        .and_then(|place| place.split_once("->"))
+        .is_some_and(|(name, path)| {
+            is_identifier(name) && !name.starts_with("g_") && path.split('.').all(is_identifier)
+        })
+}
+
 /// Whether an argument's text computes its value without a load, a call
 /// or an assignment: variables, literals, casts and operators only (no
 /// dereference, member, index, call, global, increment or `=`).
@@ -5510,7 +5530,12 @@ impl Context<'_> {
             let extra = &spans[params.len()..];
             // Unread code is not asked about an XMM register
             // (`flow::World::parameters_read`).
-            let passed = |argument: &str| pure_argument(argument) || readable && more(argument);
+            let passed = |argument: &str| {
+                // `? /* xmm2=v1? */`: the note names more of what may pass.
+                let listed = argument.split("/*").next().unwrap_or_default();
+                pure_argument(argument)
+                    || readable && (more(listed) || member_address(argument.trim()))
+            };
             // Numbers go only as such a guess.
             if !readable && extra.iter().any(floats)
                 || !extra.iter().all(|&(from, to)| passed(&text[from..to]))
@@ -5968,7 +5993,7 @@ impl Context<'_> {
     ///   of ([`Self::sets_xmm0`]), leaves the value in XMM0:
     ///   `f(x); return __double_from_bits((uint64_t)__result_xmm0());`;
     /// - after any other call XMM0 may still hold what the function had
-    ///   there: `f(x); return ? /* XMM0 after the call */;`, not proven.
+    ///   there: `f(x); return /*?*/; /* XMM0 after the call */`, not proven.
     ///
     /// Where the text returns another register or fewer bytes than the
     /// prototype, or the type is not known, the text is not proven
@@ -6081,20 +6106,17 @@ impl Context<'_> {
             let braces = !code[..keyword].trim().is_empty();
             let uncertain = &text[keyword + "return ".len()..notes];
             let value = if self.sets_xmm0(line, (at, end), size) {
-                format!("{from_bits}{register}__result_xmm0())")
+                format!("{uncertain}{from_bits}{register}__result_xmm0());")
             } else {
                 unproven(KEPT_OVER_CALL);
-                "? /* XMM0 after the call */".to_owned()
+                "/*?*/; /* XMM0 after the call */".to_owned()
             };
             vec![
                 edit(keyword, notes, if braces { "{ " } else { "" }.to_owned()),
                 edit(
                     semi + 1,
                     semi + 1,
-                    format!(
-                        " return {uncertain}{value};{}",
-                        if braces { " }" } else { "" }
-                    ),
+                    format!(" return {value}{}", if braces { " }" } else { "" }),
                 ),
             ]
         } else if let Some(inner) = low_lane(&code, at, end, bits, size) {
@@ -12883,9 +12905,10 @@ mod tests {
             .unwrap();
             let mut value = store::signature_to_json(Some(&name), &sig, store::DECLARED);
             for (_, flag) in flags.iter().filter(|(key, _)| key == entry_key) {
-                if matches!(*flag, "one_prototype" | "debug_info") {
+                if matches!(*flag, "one_prototype" | "debug_info" | "assembly") {
                     value["source"] = json!(store::DEBUG_INFO);
-                    value["one_prototype"] = json!(*flag == "one_prototype");
+                    value["one_prototype"] = json!(*flag != "debug_info");
+                    value["assembly"] = json!(*flag == "assembly");
                     continue;
                 }
                 value["folded"] = json!(2);
@@ -15267,6 +15290,9 @@ mod tests {
                     let (shown, unproven) = returned_as(ret, &[&stored]);
                     assert_eq!(unproven, Some(KEPT_OVER_CALL), "{stored}");
                     assert!(!shown[0].contains("__result_xmm0"), "{}", shown[0]);
+                    // C takes `return;` without the value, but no `?`.
+                    assert!(shown[0].contains("return /*?*/;"), "{}", shown[0]);
+                    assert_eq!(operand::code(&shown[0]).unwrap().matches('?').count(), 0);
                 }
             }
         }

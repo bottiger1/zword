@@ -3598,6 +3598,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 params_unpaired: false,
                 param_records: None,
                 publics: None,
+                assembly: false,
                 held,
             });
             out_funcs_hits.push(self.decl_hits.split_off(mark));

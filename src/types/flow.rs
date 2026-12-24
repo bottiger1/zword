@@ -66,6 +66,7 @@ use super::{
     places::{self, Event, Place, Ways},
     ranges::{Bounds, Ranges},
 };
+pub(crate) use crate::decompile::call_leftovers::Called;
 use crate::{
     annotations::inferred_names::{bare, group, identifiers, statement_start, written},
     classes::fields::{self, Declared, LocalStructs, Use},
@@ -2683,10 +2684,16 @@ pub(crate) trait World {
         &self,
         _entry: u64,
         _sites: &[u64],
-        _callee: u64,
+        _callee: Called,
         _positions: std::ops::Range<usize>,
         _floats: u8,
     ) -> bool {
+        false
+    }
+    /// Whether every call of `callee` the function at `entry` makes finds in
+    /// the first `count` argument registers what that function was called
+    /// with (Microsoft x64).
+    fn handed_on(&self, _entry: u64, _callee: Called, _count: usize) -> bool {
         false
     }
 }
@@ -3258,6 +3265,39 @@ impl<'s> Stored<'s> {
     }
 }
 
+impl Stored<'_> {
+    /// The instructions of the function at `entry`, for the questions one
+    /// text asks of each of its calls.
+    fn code(&self, entry: u64) -> Option<Arc<crate::decompile::call_leftovers::Code>> {
+        use crate::decompile::call_leftovers::Code;
+        // The function shown asks for each of its calls.
+        type Last = std::sync::Mutex<Option<(String, u64, Option<Arc<Code>>)>>;
+        static LAST: std::sync::OnceLock<Last> = std::sync::OnceLock::new();
+        let last = LAST.get_or_init(Default::default);
+        let known = last
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .filter(|(binary, at, _)| binary == self.session.binary_id && *at == entry)
+            .map(|(.., code)| code.clone());
+        known.unwrap_or_else(|| {
+            let Ok(Ok((_, image))) = self.session.kept_image() else {
+                return None;
+            };
+            let code =
+                crate::analysis::analyze_function(image, entry, callee_reads::SIGNATURE_LIMITS)
+                    .ok()
+                    .and_then(|graph| Code::of(&graph))
+                    .map(Arc::new);
+            if image.capture_failure().is_none() {
+                *last.lock().unwrap_or_else(|error| error.into_inner()) =
+                    Some((self.session.binary_id.to_owned(), entry, code.clone()));
+            }
+            code
+        })
+    }
+}
+
 impl World for Stored<'_> {
     fn readable(&self) -> bool {
         self.session.readable_shown.get()
@@ -3313,37 +3353,17 @@ impl World for Stored<'_> {
         &self,
         entry: u64,
         sites: &[u64],
-        callee: u64,
+        callee: Called,
         positions: std::ops::Range<usize>,
         floats: u8,
     ) -> bool {
-        use crate::decompile::call_leftovers::Code;
-        // The function shown asks for each of its calls.
-        type Last = std::sync::Mutex<Option<(String, u64, Option<Arc<Code>>)>>;
-        static LAST: std::sync::OnceLock<Last> = std::sync::OnceLock::new();
-        let last = LAST.get_or_init(Default::default);
-        let known = last
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
-            .filter(|(binary, at, _)| binary == self.session.binary_id && *at == entry)
-            .map(|(.., code)| code.clone());
-        let code = known.unwrap_or_else(|| {
-            let Ok(Ok((_, image))) = self.session.kept_image() else {
-                return None;
-            };
-            let code =
-                crate::analysis::analyze_function(image, entry, callee_reads::SIGNATURE_LIMITS)
-                    .ok()
-                    .and_then(|graph| Code::of(&graph))
-                    .map(Arc::new);
-            if image.capture_failure().is_none() {
-                *last.lock().unwrap_or_else(|error| error.into_inner()) =
-                    Some((self.session.binary_id.to_owned(), entry, code.clone()));
-            }
-            code
-        });
-        code.is_some_and(|code| code.left_over(sites, callee, positions, floats))
+        self.code(entry)
+            .is_some_and(|code| code.left_over(sites, callee, positions, floats))
+    }
+
+    fn handed_on(&self, entry: u64, callee: Called, count: usize) -> bool {
+        self.code(entry)
+            .is_some_and(|code| code.handed_on(callee, count))
     }
 
     /// From the image alone: the answer is the same whichever functions

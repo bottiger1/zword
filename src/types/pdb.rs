@@ -183,6 +183,8 @@ const S_END: u16 = 0x0006;
 const S_FRAMEPROC: u16 = 0x1012;
 const S_COMPILE2: u16 = 0x1116;
 const S_COMPILE3: u16 = 0x113c;
+/// The source language those two begin with, where MASM made the module.
+const LANGUAGE_MASM: u8 = 3;
 /// The `fLTCG` bit of S_COMPILE2 and S_COMPILE3 flags: the module was
 /// compiled for link-time code generation (/GL).
 const COMPILE_LTCG: u32 = 1 << 10;
@@ -1993,6 +1995,8 @@ struct Ctx<'a> {
     /// The module being read was compiled for link-time code generation:
     /// its functions may have lost parameters, and the parameter records
     /// need not come in the prototype's order.
+    /// The module at hand is one an assembler made.
+    assembly: bool,
     ltcg: bool,
     /// The code of the blocks of the module being read, by scope.
     blocks: HashMap<u32, (u64, u64)>,
@@ -2597,6 +2601,7 @@ impl<'a> Ctx<'a> {
         let mut stack: Vec<(Scope, u32)> = Vec::new();
         let mut next_scope: u32 = 0;
         self.ltcg = false;
+        self.assembly = false;
         self.blocks.clear();
         let mut cur: Option<ProcBuild> = None;
         let mut pending: Option<PendingLocal<'d>> = None;
@@ -2704,6 +2709,7 @@ impl<'a> Ctx<'a> {
                             params_unpaired: false,
                             param_records: None,
                             publics: Some(0),
+                            assembly: self.assembly,
                             held: Default::default(),
                         },
                         sig_known,
@@ -2764,6 +2770,7 @@ impl<'a> Ctx<'a> {
                     }
                 }
                 S_COMPILE2 | S_COMPILE3 => {
+                    self.assembly |= body.first() == Some(&LANGUAGE_MASM);
                     self.ltcg |= u32_at(body, 0).is_some_and(|flags| flags & COMPILE_LTCG != 0);
                 }
                 S_LOCAL if cur.is_some() => {
@@ -3149,6 +3156,7 @@ fn read_bounded(
         unresolved_ids: 0,
         member_procs: Vec::new(),
         ltcg: false,
+        assembly: false,
         blocks: HashMap::new(),
     };
 
@@ -5096,6 +5104,9 @@ mod tests {
         syms.extend(rec(S_REGREL32, &regrel(-4, 0x74, b"t\0")));
         syms.extend(rec(S_END, &[]));
         syms.extend(rec(S_PROC_ID_END, &[]));
+        syms.extend(rec(S_COMPILE3, &[1, 0, 0, 0, 0xd0, 0, 0, 0]));
+        // What follows is made by MASM (language 3; C++ is 1).
+        syms.extend(rec(S_COMPILE3, &[3, 0, 0, 0, 0xd0, 0, 0, 0]));
         syms.extend(rec(S_LPROC32_ID, &proc_rec(0x7777, 0x80, b"h\0")));
         syms.extend(rec(S_PROC_ID_END, &[]));
         let dbi = dbi_stream(&module_info(5, syms.len() as u32, "m"), 1, 6);
@@ -5129,6 +5140,7 @@ mod tests {
         assert_eq!(g.locals[0].location, frame("rsp", -4));
         let h = func(&info, "h");
         assert!(!h.external);
+        assert_eq!((g.assembly, h.assembly), (false, true));
         assert!(matches!(h.signature.ret, Some(Ty::Unknown { .. })));
         assert!(info.problems.iter().any(|p| p.contains("IPI")));
     }

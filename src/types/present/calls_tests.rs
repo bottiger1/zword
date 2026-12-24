@@ -564,7 +564,7 @@ impl flow::World for Left {
         &self,
         _entry: u64,
         _sites: &[u64],
-        _callee: u64,
+        _callee: flow::Called,
         mut positions: std::ops::Range<usize>,
         floats: u8,
     ) -> bool {
@@ -633,6 +633,34 @@ fn what_a_callee_may_take_past_a_pdb_prototype_is_a_guess() {
     assert_eq!(
         line(&set, &pdb, "    sub_6000(v4, rcx);"),
         "step(v4 /*~ also rdx of step */);"
+    );
+    // The address of a member takes no load; a note may name an XMM register.
+    assert_eq!(
+        line(&all, &pdb, "    sub_6000(v4, &rcx->field_50, v4, ?);"),
+        "step(v4 /*~ also rdx, r8, r9 of step */);"
+    );
+    assert_eq!(
+        line(&all, &pdb, "    sub_6000(v4, &rcx->field_8->field_50, ?);"),
+        "step(v4, &rcx->field_8->field_50, ?);"
+    );
+    assert_eq!(
+        line(&all, &pdb, "    sub_6000(v4, ? /* xmm1=v4? */);"),
+        "step(v4 /*~ also xmm1, r8, r9 of step */);"
+    );
+    // What XMM2 holds is not known to be left over.
+    assert_eq!(
+        line(&all, &pdb, "    sub_6000(v4, ? /* xmm2=v4? */);"),
+        "step(v4, ? /* xmm2=v4? */);"
+    );
+    // `push rbp; sub rsp, 0x20` leaves the caller's RBP where a fifth
+    // argument would be; a value of the function's own may be one.
+    assert_eq!(
+        line(&all, &pdb, "    sub_6000(v4, /*?*/ rcx, v4, v4, rbp);"),
+        "step(v4 /*~ also rdx, r8, r9, stack rbp of step */);"
+    );
+    assert_eq!(
+        line(&all, &pdb, "    sub_6000(v4, /*?*/ rcx, v4, v4, v4);"),
+        "step(v4, /*?*/ rcx, v4, v4, v4);"
     );
     // A number of the caller's own in XMM1, and one in XMM2.
     assert_eq!(
@@ -705,11 +733,11 @@ fn a_slot_an_index_reaches_keeps_its_address() {
 /// a routine in assembly: C's own declaration has its parameters.
 #[test]
 fn a_function_of_the_c_runtime_has_its_documented_parameters() {
-    let line = |prototype: &str, call: &str, left: u32| {
+    let flagged = |flag: &str, prototype: &str, call: &str, left: u32| {
         flagged_texts(
             Abi::WIN64,
             &[("0x6000", prototype)],
-            &[("0x6000", "debug_info")],
+            &[("0x6000", flag)],
             0x5000,
             &[],
             &["void sub_5000(uint64_t rcx) {", call, "}"],
@@ -718,6 +746,7 @@ fn a_function_of_the_c_runtime_has_its_documented_parameters() {
         .trim()
         .to_owned()
     };
+    let line = |prototype: &str, call: &str, left| flagged("debug_info", prototype, call, left);
     let two = "    sub_6000(rcx, rcx, ?);";
     let compare = "int _stricmp(const char *a, const char *b);";
     assert_eq!(
@@ -736,14 +765,30 @@ fn a_function_of_the_c_runtime_has_its_documented_parameters() {
         line("int _stricmp(const char *a);", two, 0b1110),
         "_stricmp(rcx, rcx, ?);"
     );
+    // Its module is an assembler's.
+    let routine = |prototype: &str, call: &str| flagged("assembly", prototype, call, 0b1110);
+    let one = "    sub_6000(rcx, ?);";
     assert_eq!(
-        line("void strlen(void);", "    sub_6000(rcx, ?);", 0b1110),
+        routine("void strlen(void);", one),
         "strlen(rcx /*~ also rdx, r8, r9 of strlen */);"
     );
-    // Of a routine C does not know it says nothing.
+    // The program's own function of that name.
+    assert_eq!(line("void exp(void);", one, 0b1110), "exp(rcx, ?);");
     assert_eq!(
-        line("void scan(void);", "    sub_6000(rcx, ?);", 0b1110),
-        "scan(rcx, ?);"
+        flagged(
+            "one_prototype",
+            "void exp(void);",
+            "    sub_6000();",
+            0b1110
+        ),
+        "exp();"
+    );
+    // Of a routine C does not know it says nothing, nor of one that hands on
+    // what it is called with.
+    assert_eq!(routine("void scan(void);", one), "scan(rcx, ?);");
+    assert_eq!(
+        flagged("assembly", "void guard(void);", "    sub_6000(?);", 0b1111),
+        "guard(?);"
     );
 }
 

@@ -453,6 +453,9 @@ pub struct Function {
     /// functions there where identical code folding merged one without type
     /// information. None in any other debug file.
     pub publics: Option<usize>,
+    /// Its module is one an assembler made, whose record says `void f(void)`
+    /// of every routine: no prototype.
+    pub assembly: bool,
     /// What else is known to use bytes of its frame.
     pub held: Held,
 }

@@ -11,7 +11,8 @@
 use std::collections::{BTreeMap, HashSet};
 
 use iced_x86::{
-    Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, OpAccess, Register,
+    Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, OpAccess, OpKind,
+    Register,
 };
 
 use crate::analysis::FunctionGraph;
@@ -34,6 +35,36 @@ pub(crate) struct Code {
     blocks: BTreeMap<u64, Vec<Instruction>>,
     successors: BTreeMap<u64, Vec<u64>>,
     before: BTreeMap<u64, Vec<u64>>,
+}
+
+/// Whom a call of the text calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Called {
+    /// The function at the address.
+    Function(u64),
+    /// The function whose address stands so many bytes into a table, which
+    /// is a virtual call.
+    Entry(i64),
+}
+
+impl Called {
+    /// Whether `instruction` calls it, or may do so: a call through a
+    /// register does not say what was loaded there.
+    fn called_by(self, instruction: &Instruction) -> bool {
+        match self {
+            Called::Function(address) => instruction.near_branch_target() == address,
+            Called::Entry(offset) => {
+                let indirect = matches!(
+                    instruction.flow_control(),
+                    FlowControl::IndirectCall | FlowControl::IndirectBranch
+                );
+                indirect
+                    && (instruction.op0_kind() != OpKind::Memory
+                        || !instruction.is_ip_rel_memory_operand()
+                            && instruction.memory_displacement64() == offset.cast_unsigned())
+            }
+        }
+    }
 }
 
 /// What an instruction does with a register.
@@ -172,7 +203,7 @@ impl Code {
     pub(crate) fn left_over(
         &self,
         sites: &[u64],
-        callee: u64,
+        callee: Called,
         positions: std::ops::Range<usize>,
         floats: u8,
     ) -> bool {
@@ -189,7 +220,7 @@ impl Code {
         for (&start, block) in &self.blocks {
             for (index, instruction) in block.iter().enumerate() {
                 let here = sites.is_empty() || sites.contains(&instruction.ip());
-                if !here || instruction.near_branch_target() != callee {
+                if !here || !callee.called_by(instruction) {
                     continue;
                 }
                 found = true;
@@ -202,6 +233,60 @@ impl Code {
             }
         }
         found
+    }
+
+    /// Whether every call of `callee` the function has finds in the first
+    /// `count` argument registers what the function was called with. False
+    /// where there is no such call.
+    pub(crate) fn handed_on(&self, callee: Called, count: usize) -> bool {
+        let Some(registers) = REGISTERS.get(..count) else {
+            return false;
+        };
+        let mut found = false;
+        for (&start, block) in &self.blocks {
+            for (index, instruction) in block.iter().enumerate() {
+                if !callee.called_by(instruction) {
+                    continue;
+                }
+                found = true;
+                if !registers
+                    .iter()
+                    .all(|&register| self.received(register, start, index))
+                {
+                    return false;
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether no way from the entry to instruction `index` of the block at
+    /// `start` calls anything or writes `register`.
+    fn received(&self, register: Register, start: u64, index: usize) -> bool {
+        let mut seen = HashSet::new();
+        let mut work = vec![(start, index)];
+        while let Some((at, end)) = work.pop() {
+            let Some(block) = self.blocks.get(&at) else {
+                return false;
+            };
+            if block[..end]
+                .iter()
+                .any(|instruction| calls(instruction) || used(instruction, register).writes)
+            {
+                return false;
+            }
+            let before = self.before.get(&at).map_or(&[][..], Vec::as_slice);
+            if before.is_empty() && at != self.entry {
+                return false;
+            }
+            for &previous in before {
+                if seen.insert(previous) {
+                    let length = self.blocks.get(&previous).map_or(0, Vec::len);
+                    work.push((previous, length));
+                }
+            }
+        }
+        true
     }
 
     /// [`Self::left_over`] of `register` before instruction `index` of the

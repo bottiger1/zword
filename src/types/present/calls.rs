@@ -143,6 +143,9 @@ pub(super) fn place_length(text: &str) -> usize {
     }
 }
 
+/// The registers a Microsoft x64 function leaves as it found them.
+const PRESERVED: [&str; 8] = ["rbx", "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15"];
+
 /// Whether an argument is printed as a number an XMM register passes.
 pub(super) fn numeric(argument: &str) -> bool {
     let argument = argument.trim_start();
@@ -1051,7 +1054,13 @@ impl Context<'_> {
             .get(store::SIGNATURE, &annotations::address_key(callee))
             .filter(|_| self.abi.name == "win64")?;
         let value = store::unpack(&entry.value);
-        if value["source"] != store::DEBUG_INFO {
+        // A function of the program may be named `exp` too, and take nothing.
+        // Its C++ name is another, or its module is no assembler's.
+        let decorated = |name: &str| name.starts_with('?');
+        if value["source"] != store::DEBUG_INFO
+            || value["assembly"] != true
+            || value["linkage_name"].as_str().is_some_and(decorated)
+        {
             return None;
         }
         let stated = store::signature_from_json(&value).ok()?;
@@ -1557,22 +1566,15 @@ impl Context<'_> {
         after: usize,
         signature: &Signature,
     ) -> Option<String> {
-        let spans = call_arguments(&line.text, after)?;
-        // Those after the list are named too: each may be the one meant.
-        let (listed, open) = listed_arguments(&line.text, after)?;
-        let positions = signature.params.len()..if open { listed.max(4) } else { listed };
-        let neighbours = self
-            .neighbours
-            .filter(|neighbours| neighbours.readable() && self.abi.name == "win64")?;
-        if signature.variadic || positions.end > 4 {
-            return None;
-        }
         let entry = self
             .set
             .get(store::SIGNATURE, &annotations::address_key(callee))?;
         let value = store::unpack(&entry.value);
         if value["one_prototype"] != true && !self.runtime_routine(callee, signature)
             || value["source"] != store::DEBUG_INFO
+            // `void f(void)` is said of every routine in assembly, one that
+            // hands its registers on (`_guard_dispatch_icall`) included.
+            || value["assembly"] == true && signature.params.is_empty()
         {
             return None;
         }
@@ -1582,6 +1584,50 @@ impl Context<'_> {
             .filter(|site| !site.indirect)
             .map(|site| site.source.address)
             .collect();
+        let name = self.function_label(callee).unwrap_or_default();
+        let callee = (flow::Called::Function(callee), name.as_str());
+        self.past(&line.text, &sites, callee, after, signature)
+    }
+
+    /// [`Self::beyond`] of a call in `text` whose `callee` is known to have
+    /// the prototype `signature`, under the name it has there.
+    pub(super) fn past(
+        &self,
+        text: &str,
+        sites: &[u64],
+        (callee, name): (flow::Called, &str),
+        after: usize,
+        signature: &Signature,
+    ) -> Option<String> {
+        let spans = call_arguments(text, after)?;
+        // Those after the list are named too: each may be the one meant.
+        let (listed, open) = listed_arguments(text, after)?;
+        let positions = signature.params.len()..if open { listed.max(4) } else { listed };
+        let neighbours = self
+            .neighbours
+            .filter(|neighbours| neighbours.readable() && self.abi.name == "win64")?;
+        if signature.variadic {
+            return None;
+        }
+        // A stack slot that holds what a caller of this function left in a
+        // register every function preserves is where the function saved the
+        // register: no code has a use for the value.
+        let saved = |position: usize| {
+            let argument = spans.get(position).map(|&(from, to)| text[from..to].trim());
+            let argument = argument.map(|one| one.strip_prefix("/*?*/ ").unwrap_or(one));
+            argument.filter(|argument| PRESERVED.contains(argument))
+        };
+        let positions = match positions.end {
+            0..=4 => positions,
+            _ if (positions.start.max(4)..positions.end).all(|at| saved(at).is_some()) => {
+                positions.start..4.max(positions.start)
+            }
+            _ => return None,
+        };
+        let stack: Vec<String> = (4..spans.len())
+            .filter(|&at| at >= signature.params.len())
+            .filter_map(|at| saved(at).map(|name| format!("stack {name}")))
+            .collect();
         // A position whose argument is printed as a number is in an XMM
         // register, as far as the text knows.
         let floats = positions
@@ -1589,10 +1635,22 @@ impl Context<'_> {
             .filter(|&position| {
                 spans
                     .get(position)
-                    .is_some_and(|&(from, to)| numeric(&line.text[from..to]))
+                    .is_some_and(|&(from, to)| numeric(&text[from..to]))
             })
             .fold(0u8, |mask, position| mask | 1 << position);
-        if !neighbours.left_over(self.entry, &sites, callee, positions.clone(), floats) {
+        // The note after the list names registers of either kind.
+        let mut noted = 0u8;
+        for (from, to) in note_entries(text, after) {
+            if let Some(entry) = text[from..to].strip_prefix("xmm") {
+                let number = entry.split('=').next()?.parse().ok()?;
+                if !positions.contains(&number) {
+                    return None;
+                }
+                noted |= 1 << number;
+            }
+        }
+        let floats = floats | noted;
+        if !neighbours.left_over(self.entry, sites, callee, positions.clone(), floats) {
             return None;
         }
         let names = store::argument_registers(&self.abi);
@@ -1604,10 +1662,10 @@ impl Context<'_> {
                     names.get(position).map(ToString::to_string)
                 }
             })
+            .chain(stack.into_iter().map(Some))
             .collect::<Option<_>>()?;
         // The name as the text has it, cut where a comment would end.
-        let callee = self.function_label(callee).unwrap_or_default();
-        let callee = callee.split("*/").next().unwrap_or_default();
+        let callee = name.split("*/").next().unwrap_or_default();
         let note = format!("{BEYOND}{} of {callee} */", names.join(", "));
         // `f(/*~ also rcx of f */)`, `f(x /*~ also rdx of f */)`
         let space = if signature.params.is_empty() { "" } else { " " };
