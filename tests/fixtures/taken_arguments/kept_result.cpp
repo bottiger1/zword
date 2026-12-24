@@ -72,3 +72,12 @@ NOINLINE __attribute__((visibility("hidden"))) Two halves(State *s, long n) {
 }
 /* mov rsi, rdx: the variable argument is the second result of halves. */
 EXPORT int passes_second(State *s, long n) { return sum(1, halves(s, n).b) + 1; }
+/* Stores two floats at once: unpcklps xmm0, xmm1; movlps [rdi + 4], xmm0. */
+NOINLINE __attribute__((visibility("hidden"))) void both(State *s, float x, float y) {
+    s->limit = x;
+    s->total = y;
+}
+EXPORT int stores_both(State *s) {
+    both(s, 1.5f, s->total);
+    return s->count;
+}

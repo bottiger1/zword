@@ -1851,6 +1851,25 @@ fn read_pairs(function: &Function, used: &[bool], ignored: &[ValueId]) -> u8 {
             upper.insert(id as ValueId, mask);
         }
     }
+    // Values that something takes without moving them up a lane or more.
+    let mut lowest = vec![false; function.values.len()];
+    for (id, value) in function.values.iter().enumerate() {
+        if !used.get(id).copied().unwrap_or(false) {
+            continue;
+        }
+        let raised = match value.op {
+            Op::Bin(BinaryOp::ShiftLeft, moved, by) => match function.value(by).op {
+                Op::Const(by) if by.get() as u64 >= 32 => Some(moved),
+                _ => None,
+            },
+            _ => None,
+        };
+        value.op.for_each_operand(|operand| {
+            if raised != Some(operand) {
+                lowest[operand as usize] = true;
+            }
+        });
+    }
     for (id, value) in function.values.iter().enumerate() {
         if ignored.contains(&(id as ValueId)) || !used.get(id).copied().unwrap_or(false) {
             continue;
@@ -1861,10 +1880,13 @@ fn read_pairs(function: &Function, used: &[bool], ignored: &[ValueId]) -> u8 {
             };
             let moved = match &value.op {
                 // `movq xmm1, xmm0`, and a lane put above the lowest one. The
-                // second lane put lowest (`shufps xmm1, xmm1, 0x55`) is read.
+                // second lane put lowest (`shufps xmm1, xmm1, 0x55`) is read,
+                // but not where it goes up (`unpcklps xmm0, xmm1`), and the
+                // third one (`movsldup`) belongs to a vector.
                 Op::Ext { .. } => {
                     value.bits == 128
-                        && matches!(function.value(operand).op, Op::Extract { lo: 0, .. })
+                        && (!lowest[id]
+                            || !matches!(function.value(operand).op, Op::Extract { lo: 1..64, .. }))
                 }
                 Op::Insert { lo, v, .. } => {
                     *v != operand

@@ -5203,7 +5203,9 @@ pub(crate) fn native(
                     declared_void,
                 )
                 .map(|claim| {
-                    if super::return_type::returns_rax_of_another(&function, callees) {
+                    if !claim.inferred_void()
+                        && super::return_type::returns_rax_of_another(&function, callees)
+                    {
                         super::return_type::Claim::rax_or_xmm0()
                     } else {
                         claim

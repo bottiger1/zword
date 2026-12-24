@@ -279,6 +279,9 @@ fn a_result_and_arguments_beside_a_call_are_the_callers() {
         "takes_high",
         &["high(rdi, /*xmm0*/ _mm_unpacklo_ps(xmm0, xmm1))"],
     );
+    // Two floats, not the pairs `high` takes.
+    let text = kept.text("stores_both", &[]);
+    assert_eq!(text.matches("/*float*/").count(), 2, "{text}");
     let text = kept.text("indexed", &[]);
     assert!(text.contains("(7, 1, 2, 3, 4, 5, v3, 0x4d)"), "{text}");
     let text = kept.text("joined", &[]);

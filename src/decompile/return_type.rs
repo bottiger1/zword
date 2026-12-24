@@ -82,6 +82,12 @@ impl Claim {
         self
     }
 
+    /// Whether no caller reads a result: whatever RAX holds then, none is lost.
+    pub(crate) fn inferred_void(&self) -> bool {
+        self.stored.status == ReturnTypeStatus::Inferred
+            && self.stored.ty.as_deref() == Some("void")
+    }
+
     /// The claim of a function [`returns_rax_of_another`] is so for.
     pub(crate) fn rax_or_xmm0() -> Self {
         let evidence = "RAX as it was before a call that does not write it, or XMM0 as that \
