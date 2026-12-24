@@ -293,6 +293,7 @@ pub(crate) fn resolve(
                         shape: Shape::Name,
                         address,
                         comment: String::new(),
+                        handed: None,
                     },
                 );
             }
@@ -394,15 +395,18 @@ fn shown(
             text
         }
     };
-    if !uses.offset
-        && !uses.address
-        && let Some(text) = short_string(function, callees, table, callee_types, id, address)
+    let short = (!uses.offset && !uses.address)
+        .then(|| short_string(function, callees, table, callee_types, id, address))
+        .flatten();
+    if !uses.identity
+        && let Some(text) = &short
     {
         return Some(Shown {
-            text: cast(text),
+            text: cast(text.clone()),
             shape: Shape::String,
             address,
             comment: format!(" /* {address:#x} */"),
+            handed: None,
         });
     }
     match callees.address_name(address)? {
@@ -419,6 +423,7 @@ fn shown(
                 shape: Shape::Name,
                 address,
                 comment: format!(" /* {address:#x}, import thunk */"),
+                handed: None,
             })
         }
         // Only the code's own address of it: a computation may end anywhere.
@@ -428,6 +433,7 @@ fn shown(
             shape: Shape::Name,
             address,
             comment: " /* inferred function start */".to_owned(),
+            handed: None,
         }),
         AddressName::CfString(characters) => {
             let mut bytes = characters;
@@ -449,14 +455,26 @@ fn shown(
                 shape: Shape::String,
                 address,
                 comment: format!(" /* {address:#x} */"),
+                handed: None,
             })
         }
-        AddressName::Data => Some(Shown {
-            text: cast(format!("&g_{address:x}")),
-            shape: Shape::Name,
-            address,
-            comment: String::new(),
-        }),
+        AddressName::Data => {
+            let mut shown = Shown {
+                text: cast(format!("&g_{address:x}")),
+                shape: Shape::Name,
+                address,
+                comment: String::new(),
+                handed: None,
+            };
+            if let Some(text) = short {
+                let literal = super::literals::Literal {
+                    text,
+                    truncated: None,
+                };
+                shown.hold(&literal, uses.returns);
+            }
+            Some(shown)
+        }
     }
 }
 
