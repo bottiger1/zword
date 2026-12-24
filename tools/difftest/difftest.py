@@ -1123,7 +1123,7 @@ def translate(text, proto, target, index, protos, syms, renames=None, types=None
             if not k:
                 raise Limit(f"effect argument without a register: {a.strip()[:40]}")
             (outs if k.group(1) else reads).append((k.group(2), k.group(3).strip()))
-        fields = ", ".join(f".{r} = ({'zw_u128' if re.match(r'(xmm|v)[0-9]+$', r) else 'zr_u64'})({v})"
+        fields = ", ".join(f".{r} = ({'zw_u128' if re.match(r'((xmm|v)[0-9]+|src)$', r) else 'zr_u64'})({v})"
                            for r, v in reads)
         mask = " | ".join(f"ZW_HAS({r})" for r, _ in reads) or "0"
         state = f"zw_effect(\"{name[2:]}\", (zw_state){{{fields}{', ' if fields else ''}.set = {mask}}})"

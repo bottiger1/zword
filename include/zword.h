@@ -470,8 +470,9 @@ typedef struct {
     zw_u128 v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20,
         v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31;
     /* The value an operation reads that is no register of its own: the
-     * source of an x86 bit count (`src=(uint32_t)v4`, `src=*(uint16_t*)(rcx + 8)`). */
-    uint64_t src;
+     * source of an x86 bit count (`src=(uint32_t)v4`, `src=*(uint16_t*)(rcx + 8)`)
+     * or of an SSE operation, 128 bits of it for a packed one. */
+    zw_u128 src;
     /* x86 SSE registers and the MXCSR state an effect names: `mxcsr` holds
      * the control fields (bits 6-15), `mxcsr_status` the exception flags
      * (bits 0-5). */
@@ -501,6 +502,11 @@ static int zw_has(const char *s, const char *part) {
         if (zw_starts(s, part)) return 1;
     return 0;
 }
+static int zw_is(const char *s, const char *whole) {
+    while (*whole)
+        if (*s++ != *whole++) return 0;
+    return *s == 0;
+}
 /* The width an effect's name gives: the number after the first `bits`
  * that is followed by one (`reverse_bits_bits64` is 64). */
 static int zw_bits_of(const char *s) {
@@ -517,7 +523,7 @@ static int zw_bits_of(const char *s) {
  * general register it names. */
 static uint64_t zw_operand(zw_state s, zw_u128 implicit) {
     zw_u128 other = s.set & ~(zw_u128)implicit;
-    if (other == ZW_HAS(src)) return s.src;
+    if (other == ZW_HAS(src)) return (uint64_t)s.src;
     if (!other || (other & (other - 1))) zr_stop("effect operand is not one register");
     const uint64_t *regs = &s.rax;
     for (int i = 0; i < 17; i++)
@@ -655,7 +661,7 @@ static zw_state zw_x86_bit_count(const char *name, int bits, zw_state s) {
     if ((bits != 16 && bits != 32 && bits != 64) || !(s.set & ZW_HAS(src)))
         zr_stop("x86 bit count: the text gives neither the operand width nor the source");
     const char *op = name + sizeof("x86_bit_count_") - 1;
-    uint64_t v = s.src & (uint64_t)zw_mask(bits), r = 0;
+    uint64_t v = (uint64_t)s.src & (uint64_t)zw_mask(bits), r = 0;
     flags_t f = 0;
     int lead = 0, trail = 0;
     while (lead < bits && !((v >> (bits - 1 - lead)) & 1)) lead++;
@@ -680,14 +686,24 @@ static zw_state zw_x86_bit_count(const char *name, int bits, zw_state s) {
 }
 
 #if defined(__x86_64__)
-/* x86 SSE scalar floating point (IR X86Float), printed as
+/* x86 SSE floating point (IR X86Float), printed as
  * `x86_float_bits<N>[_integer_bits<M>]_<op>(xmmK=<prior>, mxcsr=<control>,
- * [mxcsr_status=<flags>,] src=<source>)`: the one XMM register given is the
- * register whose low lane is the left operand and whose other lanes the
- * result keeps; `src` holds the source's bits (an XMM low lane, a general
- * register or a memory read). The instruction itself runs here under the
- * given MXCSR, so rounding, DAZ/FTZ and the exception flags are the
- * processor's. A state with an unmasked exception would fault: it stops. */
+ * [mxcsr_status=<flags>,] src=<source>)`: N is the width of a lane. The one
+ * XMM register given is the register the operation reads: the left operand,
+ * and for a scalar operation the lanes the result keeps. `src` holds the
+ * source's bits: 128 of them for a packed operation (64 for the conversions
+ * of two singles or two doublewords to doubles), else the low lane or the
+ * integer. An operation without a left operand (a packed conversion, square
+ * root or approximation) names no register. The operation is the whole rest
+ * of the name, never a part of it: `packed_add_subtract` is not `add`.
+ *
+ * The instruction itself runs here under the given MXCSR, so rounding,
+ * DAZ/FTZ, the lane order, the operand a minimum or maximum returns, NaNs
+ * and the exception flags are the processor's; so are the bits of the
+ * reciprocal approximations, which differ between processors. A state with an
+ * unmasked exception would fault: it stops. So does a name without its
+ * operation: zword prints compare masks, roundings and fused multiply-adds
+ * that way when no intrinsic states them. */
 typedef double zw_v2d __attribute__((vector_size(16)));
 static zw_v2d zw_as_v2d(zw_u128 u) {
     zw_v2d v;
@@ -699,80 +715,108 @@ static zw_u128 zw_from_v2d(zw_v2d v) {
     memcpy(&u, &v, 16);
     return u;
 }
-/* The number after `key` in an effect's name, or 0. */
-static int zw_number_after(const char *s, const char *key) {
-    for (; *s; s++)
-        if (zw_starts(s, key)) {
-            const char *k = key;
-            while (*k) k++, s++;
-            int v = 0;
-            for (; *s >= '0' && *s <= '9'; s++) v = v * 10 + (*s - '0');
-            return v;
-        }
-    return 0;
+/* The number after `key` at `*s`, and `*s` past it and its underscore; 0 and
+ * `*s` as it was without one. */
+static int zw_number_field(const char **s, const char *key) {
+    const char *p = *s;
+    if (!zw_starts(p, key)) return 0;
+    while (*key) key++, p++;
+    if (*p < '0' || *p > '9') return 0;
+    int v = 0;
+    for (; *p >= '0' && *p <= '9'; p++) v = v * 10 + (*p - '0');
+    if (*p == '_') p++;
+    *s = p;
+    return v;
 }
 static zw_state zw_x86_float(const char *name, zw_state s) {
-    int bits = zw_bits_of(name), ibits = zw_number_after(name, "integer_bits");
+    const char *op = name + sizeof("x86_float_") - 1;
+    int bits = zw_number_field(&op, "bits"), ibits = zw_number_field(&op, "integer_bits");
+    int d = bits == 64;
+    if (bits != 32 && bits != 64) zr_stop("x86 float: a name without the width");
+    if (!*op) zr_stop("x86 float: the name leaves out the operation (a compare mask, a rounding, a fused multiply-add)");
     const zw_u128 *x = &s.xmm0;
     zw_u128 given = s.set & ((zw_u128)0xffff << ZW_xmm0);
     int dst = -1;
     for (int i = 0; i < 16; i++)
         if (given == ((zw_u128)1 << (ZW_xmm0 + i))) dst = i;
-    int to_int = zw_has(name, "_to_signed");
-    if ((bits != 32 && bits != 64) || !(s.set & ZW_HAS(src)) || (!to_int && dst < 0) || (to_int && given))
+    int to_int = zw_is(op, "to_signed") || zw_is(op, "to_signed_truncate");
+    int source_only = to_int || zw_is(op, "packed_from_signed") || zw_is(op, "packed_widen") ||
+                      zw_is(op, "packed_narrow") || zw_is(op, "packed_to_signed") ||
+                      zw_is(op, "packed_to_signed_truncate") || zw_is(op, "packed_square_root") ||
+                      zw_is(op, "packed_reciprocal_approx") || zw_is(op, "packed_reciprocal_sqrt_approx");
+    if (!(s.set & ZW_HAS(src)) || (source_only ? given != 0 : dst < 0))
         zr_stop("x86 float: the text does not give the operands");
     uint64_t control = (s.set & ZW_HAS(mxcsr)) ? s.mxcsr : mxcsr;
     uint64_t status = (s.set & ZW_HAS(mxcsr_status)) ? s.mxcsr_status : 0;
     if ((control & 0x1f80) != 0x1f80) zr_stop("x86 float with unmasked MXCSR exceptions");
     uint32_t csr = (uint32_t)((control & 0xffc0) | (status & 0x3f)), saved, after;
-    /* The source in the low lane: 32 bits of a single-precision value or of
-     * a 32-bit integer, 64 bits otherwise. */
-    int source_bits = zw_has(name, "_from_signed") ? ibits : zw_has(name, "_widen") ? 32
-                      : zw_has(name, "_narrow") ? 64 : bits;
-    uint64_t source = source_bits == 32 ? (s.src & 0xffffffffULL) : s.src;
+    uint64_t source = (uint64_t)s.src, integer = 0;
     zw_v2d a = zw_as_v2d(dst >= 0 ? x[dst] : 0);
-    zw_v2d b = zw_as_v2d((zw_u128)source);
-    uint64_t integer = 0;
+    zw_v2d b = zw_as_v2d(s.src);
     unsigned char zf = 0, pf = 0, cf = 0;
     int compare = 0, known = 1;
     __asm__ volatile("stmxcsr %0" : "=m"(saved));
     __asm__ volatile("ldmxcsr %0" : : "m"(csr));
-#define ZW_SSE(op) __asm__ volatile(op " %1, %0" : "+x"(a) : "x"(b))
-#define ZW_CMP(op) __asm__ volatile(op " %3, %4" : "=@ccz"(zf), "=@ccp"(pf), "=@ccc"(cf) : "x"(b), "x"(a))
-#define ZW_TO_INT(op, type) do { type r_; __asm__ volatile(op " %1, %0" : "=r"(r_) : "x"(b)); integer = r_; } while (0)
-    if (zw_has(name, "_add")) { if (bits == 64) ZW_SSE("addsd"); else ZW_SSE("addss"); }
-    else if (zw_has(name, "_subtract")) { if (bits == 64) ZW_SSE("subsd"); else ZW_SSE("subss"); }
-    else if (zw_has(name, "_multiply")) { if (bits == 64) ZW_SSE("mulsd"); else ZW_SSE("mulss"); }
-    else if (zw_has(name, "_divide")) { if (bits == 64) ZW_SSE("divsd"); else ZW_SSE("divss"); }
-    else if (zw_has(name, "_minimum")) { if (bits == 64) ZW_SSE("minsd"); else ZW_SSE("minss"); }
-    else if (zw_has(name, "_maximum")) { if (bits == 64) ZW_SSE("maxsd"); else ZW_SSE("maxss"); }
-    else if (zw_has(name, "_square_root")) { if (bits == 64) ZW_SSE("sqrtsd"); else ZW_SSE("sqrtss"); }
-    else if (zw_has(name, "_widen") && bits == 64) ZW_SSE("cvtss2sd");
-    else if (zw_has(name, "_narrow") && bits == 32) ZW_SSE("cvtsd2ss");
-    else if (zw_has(name, "_compare_unordered")) {
+#define ZW_SSE(ins) __asm__ volatile(ins " %1, %0" : "+x"(a) : "x"(b))
+#define ZW_SSE_OF(when, double_ins, single_ins) \
+    else if (when) do { if (d) ZW_SSE(double_ins); else ZW_SSE(single_ins); } while (0)
+#define ZW_CMP(ins) __asm__ volatile(ins " %3, %4" : "=@ccz"(zf), "=@ccp"(pf), "=@ccc"(cf) : "x"(b), "x"(a))
+#define ZW_TO_INT(ins, type) do { type r_; __asm__ volatile(ins " %1, %0" : "=r"(r_) : "x"(b)); integer = r_; } while (0)
+    if (0) {}
+    ZW_SSE_OF(zw_is(op, "add"), "addsd", "addss");
+    ZW_SSE_OF(zw_is(op, "subtract"), "subsd", "subss");
+    ZW_SSE_OF(zw_is(op, "multiply"), "mulsd", "mulss");
+    ZW_SSE_OF(zw_is(op, "divide"), "divsd", "divss");
+    ZW_SSE_OF(zw_is(op, "minimum"), "minsd", "minss");
+    ZW_SSE_OF(zw_is(op, "maximum"), "maxsd", "maxss");
+    ZW_SSE_OF(zw_is(op, "square_root"), "sqrtsd", "sqrtss");
+    ZW_SSE_OF(zw_is(op, "packed_add"), "addpd", "addps");
+    ZW_SSE_OF(zw_is(op, "packed_subtract"), "subpd", "subps");
+    ZW_SSE_OF(zw_is(op, "packed_multiply"), "mulpd", "mulps");
+    ZW_SSE_OF(zw_is(op, "packed_divide"), "divpd", "divps");
+    ZW_SSE_OF(zw_is(op, "packed_minimum"), "minpd", "minps");
+    ZW_SSE_OF(zw_is(op, "packed_maximum"), "maxpd", "maxps");
+    ZW_SSE_OF(zw_is(op, "packed_square_root"), "sqrtpd", "sqrtps");
+    ZW_SSE_OF(zw_is(op, "packed_add_subtract"), "addsubpd", "addsubps");
+    ZW_SSE_OF(zw_is(op, "packed_horizontal_add"), "haddpd", "haddps");
+    ZW_SSE_OF(zw_is(op, "packed_horizontal_subtract"), "hsubpd", "hsubps");
+    ZW_SSE_OF(zw_is(op, "packed_from_signed") && ibits == 32, "cvtdq2pd", "cvtdq2ps");
+    ZW_SSE_OF(zw_is(op, "packed_to_signed") && ibits == 32, "cvtpd2dq", "cvtps2dq");
+    ZW_SSE_OF(zw_is(op, "packed_to_signed_truncate") && ibits == 32, "cvttpd2dq", "cvttps2dq");
+    else if (d && zw_is(op, "widen")) ZW_SSE("cvtss2sd");
+    else if (d && zw_is(op, "packed_widen")) ZW_SSE("cvtps2pd");
+    else if (!d && zw_is(op, "narrow")) ZW_SSE("cvtsd2ss");
+    else if (!d && zw_is(op, "packed_narrow")) ZW_SSE("cvtpd2ps");
+    else if (!d && zw_is(op, "reciprocal_approx")) ZW_SSE("rcpss");
+    else if (!d && zw_is(op, "reciprocal_sqrt_approx")) ZW_SSE("rsqrtss");
+    else if (!d && zw_is(op, "packed_reciprocal_approx")) ZW_SSE("rcpps");
+    else if (!d && zw_is(op, "packed_reciprocal_sqrt_approx")) ZW_SSE("rsqrtps");
+    else if (zw_is(op, "compare_unordered")) {
         compare = 1;
-        if (bits == 64) ZW_CMP("ucomisd"); else ZW_CMP("ucomiss");
-    } else if (zw_has(name, "_compare_ordered")) {
+        if (d) ZW_CMP("ucomisd"); else ZW_CMP("ucomiss");
+    } else if (zw_is(op, "compare_ordered")) {
         compare = 1;
-        if (bits == 64) ZW_CMP("comisd"); else ZW_CMP("comiss");
-    } else if (zw_has(name, "_from_signed") && ibits == 32) {
+        if (d) ZW_CMP("comisd"); else ZW_CMP("comiss");
+    } else if (zw_is(op, "from_signed") && ibits == 32) {
         uint32_t v = (uint32_t)source;
-        if (bits == 64) __asm__ volatile("cvtsi2sdl %1, %0" : "+x"(a) : "r"(v));
+        if (d) __asm__ volatile("cvtsi2sdl %1, %0" : "+x"(a) : "r"(v));
         else __asm__ volatile("cvtsi2ssl %1, %0" : "+x"(a) : "r"(v));
-    } else if (zw_has(name, "_from_signed") && ibits == 64) {
-        uint64_t v = source;
-        if (bits == 64) __asm__ volatile("cvtsi2sdq %1, %0" : "+x"(a) : "r"(v));
-        else __asm__ volatile("cvtsi2ssq %1, %0" : "+x"(a) : "r"(v));
-    } else if (to_int && (ibits == 32 || ibits == 64)) {
-        int truncate = zw_has(name, "_truncate");
-        if (ibits == 32 && bits == 64) { if (truncate) ZW_TO_INT("cvttsd2si", uint32_t); else ZW_TO_INT("cvtsd2si", uint32_t); }
-        else if (ibits == 32) { if (truncate) ZW_TO_INT("cvttss2si", uint32_t); else ZW_TO_INT("cvtss2si", uint32_t); }
-        else if (bits == 64) { if (truncate) ZW_TO_INT("cvttsd2si", uint64_t); else ZW_TO_INT("cvtsd2si", uint64_t); }
-        else { if (truncate) ZW_TO_INT("cvttss2si", uint64_t); else ZW_TO_INT("cvtss2si", uint64_t); }
+    } else if (zw_is(op, "from_signed") && ibits == 64) {
+        if (d) __asm__ volatile("cvtsi2sdq %1, %0" : "+x"(a) : "r"(source));
+        else __asm__ volatile("cvtsi2ssq %1, %0" : "+x"(a) : "r"(source));
+    } else if (zw_is(op, "to_signed") && ibits == 32) {
+        if (d) ZW_TO_INT("cvtsd2si", uint32_t); else ZW_TO_INT("cvtss2si", uint32_t);
+    } else if (zw_is(op, "to_signed") && ibits == 64) {
+        if (d) ZW_TO_INT("cvtsd2si", uint64_t); else ZW_TO_INT("cvtss2si", uint64_t);
+    } else if (zw_is(op, "to_signed_truncate") && ibits == 32) {
+        if (d) ZW_TO_INT("cvttsd2si", uint32_t); else ZW_TO_INT("cvttss2si", uint32_t);
+    } else if (zw_is(op, "to_signed_truncate") && ibits == 64) {
+        if (d) ZW_TO_INT("cvttsd2si", uint64_t); else ZW_TO_INT("cvttss2si", uint64_t);
     } else {
         known = 0;
     }
 #undef ZW_SSE
+#undef ZW_SSE_OF
 #undef ZW_CMP
 #undef ZW_TO_INT
     __asm__ volatile("stmxcsr %0" : "=m"(after));
@@ -795,7 +839,7 @@ static zw_state zw_x86_float(const char *name, zw_state s) {
 #endif
 
 /* X86WideMultiply and X86Divide at 8 to 64 bits on a register or `src` operand,
- * x86 string stores and moves (direction flag clear), CPUID and RDTSC on an
+ * x86 string stores and moves, the SSE operations above, CPUID and RDTSC on an
  * x86-64 host, AArch64 RBIT and the x86 bit counts above. Everything else
  * stops: its operands are not all in the text. */
 static zw_state zw_effect(const char *name, zw_state s) {
@@ -898,6 +942,8 @@ static zw_state zw_effect(const char *name, zw_state s) {
     }
 #endif
     if (zw_starts(name, "x86_string_") && (zw_has(name, "_store") || zw_has(name, "_move"))) {
+        /* Upward with the direction flag clear, downward with it set. */
+        uint64_t down = (s.set & ZW_HAS(df)) ? s.df & 1 : df;
         int size = bits / 8;
         int repeat = zw_has(name, "_count");
         uint64_t count = repeat ? s.rcx : 1;
@@ -907,9 +953,9 @@ static zw_state zw_effect(const char *name, zw_state s) {
                 memcpy((void *)(uintptr_t)o.rdi, &o.rax, (unsigned long)size);
             else {
                 memmove((void *)(uintptr_t)o.rdi, (void *)(uintptr_t)o.rsi, (unsigned long)size);
-                o.rsi += (uint64_t)size;
+                o.rsi += down ? -(uint64_t)size : (uint64_t)size;
             }
-            o.rdi += (uint64_t)size;
+            o.rdi += down ? -(uint64_t)size : (uint64_t)size;
         }
         if (repeat) o.rcx = 0;
         return o;
