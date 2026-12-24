@@ -1305,6 +1305,26 @@ impl Printer<'_> {
             self.substitute = None;
             let (Returned::Operand(_, source) | Returned::Operation(_, source)) = returned;
             let operation = matches!(returned, Returned::Operation(..));
+            // A variable that is a number: the value as that number.
+            if self.floats
+                && let Some(bits) = self.float_vars.get(var as usize).copied().flatten()
+                && bits < 80
+                && float::lane_bits(self.function, source) != Some(bits)
+            {
+                let parens = operation || self.is_inline(source);
+                if parens {
+                    line.text.push('(');
+                }
+                if self.bits(source) == 128 {
+                    self.low_lane_in(line, source, bits, TOP, operation);
+                } else {
+                    self.lane_operand_in(line, source, bits, TOP, operation);
+                }
+                if parens {
+                    line.text.push(')');
+                }
+                return;
+            }
             if (operation || (self.is_inline(source) && !self.pointer_expression(source)))
                 && self.prints_pointer(source)
             {

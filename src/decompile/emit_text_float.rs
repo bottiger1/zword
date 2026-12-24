@@ -565,7 +565,14 @@ impl Printer<'_> {
 
     /// [`Self::lane_operand`], or with `define` the value being assigned to
     /// its variable: its expression.
-    fn lane_operand_in(&mut self, line: &mut Line, id: ValueId, bits: u16, min: u8, define: bool) {
+    pub(super) fn lane_operand_in(
+        &mut self,
+        line: &mut Line,
+        id: ValueId,
+        bits: u16,
+        min: u8,
+        define: bool,
+    ) {
         if !define && let Some((source, operation)) = self.lane_in_place(id) {
             if operation && lane_bits(self.function, source) == Some(bits) {
                 self.operation(line, source, min);
