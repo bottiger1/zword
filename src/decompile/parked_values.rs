@@ -421,8 +421,19 @@ fn bounds(function: &Function, id: ValueId, depth: u32) -> Option<Span> {
 
 /// Where in the frame each value that is computed from the stack pointer may
 /// point, through moves, joins, sums and the slots it is kept in. `None` when
-/// no end was found.
-pub(super) fn frame_spans(function: &Function, sp: VarId) -> Option<Vec<Option<Span>>> {
+/// no end was found. With `cookies`, a loaded value mixed with a known frame
+/// address by exclusive or counts as no address, as the stack cookie is none:
+/// the caller answers for those addresses itself.
+pub(super) fn frame_spans(
+    function: &Function,
+    sp: VarId,
+    cookies: bool,
+) -> Option<Vec<Option<Span>>> {
+    let cookie = |loaded: ValueId, address: ValueId, spans: &[Option<Span>]| {
+        matches!(function.value(loaded).op, Op::Load { .. })
+            && spans[loaded as usize].is_none()
+            && entry_stack_offset(function, address, sp).is_some()
+    };
     let mut spans: Vec<Option<Span>> = vec![None; function.values.len()];
     let index = |id: ValueId| {
         let value = function.value(id);
@@ -481,6 +492,11 @@ pub(super) fn frame_spans(function: &Function, sp: VarId) -> Option<Vec<Option<S
                     let (mask, _) = index(*b);
                     get(*a).map(|span| moved(span, (-!mask, 0)))
                 }
+                Op::Bin(BinaryOp::Xor, a, b)
+                    if cookies && (cookie(*a, *b, &spans) || cookie(*b, *a, &spans)) =>
+                {
+                    None
+                }
                 Op::Phi { inputs, .. } => inputs
                     .iter()
                     .fold(None, |all, &(_, input)| hull(all, get(input))),
@@ -531,7 +547,7 @@ pub(super) fn frame_spans(function: &Function, sp: VarId) -> Option<Vec<Option<S
 /// from the return address up is given to a callee, stored or used in a way
 /// that is not followed.
 fn reached_above(function: &Function, sp: VarId) -> Vec<Span> {
-    let Some(spans) = frame_spans(function, sp) else {
+    let Some(spans) = frame_spans(function, sp, false) else {
         return vec![ANYWHERE];
     };
     let accessed = |addr: ValueId, bits: u16| {
