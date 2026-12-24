@@ -412,6 +412,47 @@ fn a_short_string_a_char_pointer_parameter_takes_prints_as_its_literal() {
     assert!(printed.contains("puts(&g_3001"), "{printed}");
 }
 
+/// `s != 0 ? s : ""` passed to a `char *` parameter: the constant reaches the
+/// call through the choice. Where the choice is stored too, its other reader
+/// may take anything: the address stays.
+#[test]
+fn an_empty_string_a_choice_passes_on_prints_as_its_literal() {
+    let printed = |stored: bool| {
+        let mut code = vec![
+            ("4883ec08", "next"),       // sub rsp, 8
+            ("488d05f51f0000", "next"), // lea rax, [rip+0x1ff5] -> 0x3000
+            ("4885ff", "next"),         // test rdi, rdi
+            ("480f44f8", "next"),       // cmove rdi, rax
+        ];
+        if stored {
+            code.push(("48893e", "next")); // mov [rsi], rdi
+            code.push(("e8e60f0000", "call")); // call 0x2000
+        } else {
+            code.push(("e8e90f0000", "call")); // call 0x2000
+        }
+        code.push(("4883c408", "next")); // add rsp, 8
+        code.push(("c3", "return"));
+        let graph = graph("elf", "x86_64", 0x1000, &code, &[0x2000]);
+        let image = Image {
+            format: "elf",
+            architecture: "x86_64",
+            functions: vec![(0x2000, "puts")],
+            data: vec![(0x3000, 0x4000)],
+            rodata: Some((0x3000, b"\0John\0".to_vec())),
+            prototyped: true,
+            ..Image::default()
+        };
+        text(&graph, &image, profile::current())
+    };
+    let choice = printed(false);
+    assert!(choice.contains("\"\" /* 0x3000 */"), "{choice}");
+    let stored = printed(true);
+    assert!(
+        stored.contains("&g_3000") && !stored.contains('"'),
+        "{stored}"
+    );
+}
+
 /// ELF64 x86-64 executable: `code` R+X at 0x1000 (file 0x1000) and 0x1000
 /// bytes R+W at 0x800000 (file after the code), no sections.
 fn elf_image(code: &[u8]) -> crate::image::Image {

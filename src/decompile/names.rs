@@ -39,7 +39,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::calls::{ArgPlace, CallTable, Callee, CalleeSource, Source};
-use super::hir::{Function, ValueId};
+use super::hir::{Class, Function, Op, Pred, Target, ValueId};
 use super::literals::{Shape, Shown, StringWindow, Uses};
 use super::protos;
 
@@ -51,6 +51,8 @@ const MAX_CF_STRINGS: usize = 1 << 18;
 const MAX_CF_CHARACTERS: u64 = 4096;
 /// Bytes read for a short string a prototype takes.
 const SHORT_STRING_BYTES: usize = 2;
+/// Values a short string is followed through.
+const MAX_GIVEN: usize = 32;
 
 /// What the image holds at an address (`CalleeSource::address_name`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -312,10 +314,11 @@ pub(crate) fn resolve(
     };
     let mut constants =
         super::literals::resolve_hooked(function, callees, function_starts, Some(&hook), &|id| {
-            passed_as_string(function, callees, table, callee_types, id)
+            passed_as_string(function, callees, table, callee_types, id) == Some(true)
         });
     constants.set_places(places.take());
     constants.add_moved(function, callees);
+    constants.add_pointed(callees);
     constants
 }
 
@@ -391,12 +394,12 @@ fn shown(
             text
         }
     };
-    if uses.argument
-        && !as_value
+    if !uses.offset
+        && !uses.address
         && let Some(text) = short_string(function, callees, table, callee_types, id, address)
     {
         return Some(Shown {
-            text,
+            text: cast(text),
             shape: Shape::String,
             address,
             comment: format!(" /* {address:#x} */"),
@@ -457,24 +460,84 @@ fn shown(
     }
 }
 
-/// Whether every call the constant is passed to takes it as a `char *`.
+/// Whether every call the constant is passed to takes it as a `char *`;
+/// `None` where it is passed to none.
 fn passed_as_string(
     function: &Function,
     callees: &dyn CalleeSource,
     table: &CallTable,
     callee_types: Option<&'static super::profile::SemanticProfile>,
     id: ValueId,
-) -> bool {
-    let mut passed = false;
+) -> Option<bool> {
+    let mut passed = None;
     for call in &table.calls {
         for (index, arg) in call.args.iter().enumerate() {
             if arg.value != id {
                 continue;
             }
             if !char_pointer_parameter(function, callees, call, callee_types, index, arg.place) {
-                return false;
+                return Some(false);
             }
-            passed = true;
+            passed = Some(true);
+        }
+    }
+    passed
+}
+
+/// Whether the constant reaches calls only, each of which takes it as a
+/// `char *`, straight or as what a choice gives (`s != 0 ? s : ""`), beside
+/// comparisons of it and reads of its first character.
+fn given_as_string(
+    function: &Function,
+    callees: &dyn CalleeSource,
+    table: &CallTable,
+    callee_types: Option<&'static super::profile::SemanticProfile>,
+    id: ValueId,
+) -> bool {
+    let users = super::literals::users(function);
+    let mut reached = vec![id];
+    let mut passed = false;
+    let mut next = 0;
+    while let Some(&value) = reached.get(next) {
+        next += 1;
+        if next > MAX_GIVEN || function.value(value).bits != 64 {
+            return false;
+        }
+        for user in users.get(&value).map_or(&[][..], Vec::as_slice) {
+            let super::literals::User::Value(reader) = *user else {
+                return false;
+            };
+            match function.value(reader).op {
+                Op::Phi { .. } if function.value(reader).class == Class::Int => {
+                    if !reached.contains(&reader) {
+                        reached.push(reader);
+                    }
+                }
+                Op::Select { c, .. } if c != value => {
+                    if !reached.contains(&reader) {
+                        reached.push(reader);
+                    }
+                }
+                Op::Cmp {
+                    pred: Pred::Eq | Pred::Ne,
+                    ..
+                } => {}
+                Op::Load { addr, .. } if addr == value && function.value(reader).bits == 8 => {}
+                // A register that holds it at a call which does not take it is
+                // no use of it.
+                Op::Call(ref site) => {
+                    if matches!(site.target, Target::Indirect { value: target } if target == value)
+                    {
+                        return false;
+                    }
+                    match passed_as_string(function, callees, table, callee_types, value) {
+                        Some(false) => return false,
+                        Some(true) => passed = true,
+                        None => {}
+                    }
+                }
+                _ => return false,
+            }
         }
     }
     passed
@@ -491,14 +554,15 @@ fn short_string(
     id: ValueId,
     address: u64,
 ) -> Option<String> {
-    if !passed_as_string(function, callees, table, callee_types, id) {
+    if !given_as_string(function, callees, table, callee_types, id) {
         return None;
     }
     let source = callees.constant_literals()?;
     let window = source.string_window(address, SHORT_STRING_BYTES)?;
-    if window.pure || window.wide || !window.previous.is_none_or(text_byte) {
-        // A string section of strings only, and UTF-16, are the
-        // constant-literal rules' own. After a NUL or text (the tail a
+    if window.pure || !window.previous.is_none_or(text_byte) {
+        // A string section of strings only is the constant-literal rules'
+        // own. A section that may hold UTF-16 text too holds the bytes of a
+        // `char *` here, as the callee reads them. After a NUL or text (the tail a
         // linker shares of a longer string, `"..."` then `"."`), the
         // bytes are a string's.
         return None;
