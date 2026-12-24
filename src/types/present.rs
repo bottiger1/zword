@@ -13362,7 +13362,8 @@ mod tests {
     /// loses its note; a wider variable is converted; a literal to an enum
     /// is its enumerator, and so is one compared with a variable holding
     /// a call's enum result. Arguments of `...`, and calls whose register
-    /// classes disagree with the prototype's, stay as printed.
+    /// classes disagree with the prototype's, stay as printed, an integer
+    /// register for a number marked under Microsoft x64.
     #[test]
     fn callee_prototypes_shape_their_calls() {
         let prototypes: &[(&str, &str)] = &[
@@ -13422,7 +13423,8 @@ mod tests {
             "    set(M_ON, (int)v2, 2, 3, 0xff, (int)v2);",
             // A value no enumerator has; a parameter wider than written.
             "    set((enum mode)5, (int)v2, 2, 3, /*low 16*/ 0xff, 0);",
-            "    fl(rcx, rdx);",
+            // A `double` is not in RCX.
+            "    fl(/*?*/ rcx, rdx);",
             "    v1 = get((long)rcx);",
             "    if (v1 == M_WAIT) return 1;",
             "    return 0;",
