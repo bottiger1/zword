@@ -12,10 +12,11 @@
 //! (`double`) where some reader takes it as that lane, or an operation gives
 //! it one, and
 //!
-//! - it is as wide as the lane and no reader takes it as an integer. A
+//! - it is as wide as the lane and most readers take it as that lane. A
 //!   value that is only copied or stored shows no type and keeps its
-//!   integer one; a value both computed with and read as an integer keeps
-//!   its integer one too, with the conversions spelled out; or
+//!   integer one; so does a value read as an integer as often as it is
+//!   computed with. The readers of the other kind spell the conversion
+//!   out; or
 //! - it is an XMM register's 128 bits and every reader takes the low lane
 //!   alone, or puts the lanes above it into another such variable. The
 //!   variable then holds that lane: no reader of the text can see the lanes
@@ -49,6 +50,8 @@ pub(super) enum LaneRead {
     Into(VarIx),
     /// For the bits above the lane written over it into this variable.
     Upper(VarIx),
+    /// Named in a comment, which reads nothing.
+    Named,
 }
 
 /// Memory the text gives a name and a type, whose declaration may be a
@@ -123,6 +126,9 @@ struct LaneUse {
     lanes: u32,
     /// Read otherwise, or as lanes of two widths.
     other: u32,
+    /// A read printed the value just put into the variable in its place, as
+    /// the integer it is: the variable is no lane.
+    replaced: bool,
     /// How many moved its bits unchanged.
     moves: u32,
     /// How many low bits are moved unchanged to memory.
@@ -176,6 +182,7 @@ impl LaneLog {
             Some(LaneRead::Moved(bits)) => add(&mut uses.moved, bits),
             Some(LaneRead::Into(to)) => add(&mut uses.into, to),
             Some(LaneRead::Upper(to)) => add(&mut uses.upper, to),
+            Some(LaneRead::Named) => {}
             _ => uses.other += 1,
         }
     }
@@ -242,6 +249,9 @@ impl Printer<'_> {
     /// Note a read of `var` that no site describes.
     pub(super) fn note_lane_other(&mut self, var: VarIx) {
         self.lanes.note(var, None);
+        if let Some(uses) = self.lanes.vars.get_mut(var as usize) {
+            uses.replaced = true;
+        }
     }
 
     /// Note the copy `dst = src` of one variable to another.
@@ -849,7 +859,14 @@ impl Printer<'_> {
                             _ => lanes >= other,
                         };
                 }
-                lane[node].is_none() && eligible[node] && !refused[node] && uses[node].other == 0
+                // A variable of the lane's own width that more readers take
+                // as a number than not is one, and the others convert it.
+                let (lanes, other) = (uses[node].lanes, uses[node].other);
+                lane[node].is_none()
+                    && eligible[node]
+                    && !refused[node]
+                    && !uses[node].replaced
+                    && (other == 0 || bits(node) != 128 && lanes > other)
             })
             .collect();
         // Pointers to elements most of which are lanes by their own accesses
@@ -887,13 +904,23 @@ impl Printer<'_> {
                 given[var as usize] = Some(bits);
             }
         }
+        // What this printing already declared a register's lane by the values
+        // moved into it: an assignment prints them as numbers now and shows no
+        // move.
+        let held = |var: usize| {
+            self.vectors
+                .lanes
+                .as_ref()
+                .and_then(|lanes| lanes.vars.get(var).copied().flatten())
+                .filter(|_| bits(var) == 128)
+        };
         loop {
             // Some reader or writer shows the type, through copies.
             let mut next: Vec<Option<u16>> = (0..uses.len())
                 .map(|var| {
                     own(var).or_else(|| {
                         candidate[var]
-                            .then(|| uses[var].lane.or(given[var]))
+                            .then(|| uses[var].lane.or(given[var]).or(held(var)))
                             .flatten()
                     })
                 })

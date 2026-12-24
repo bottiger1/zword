@@ -4255,7 +4255,17 @@ impl Printer<'_> {
             }
             if let Some(var) = self.tree.var(id) {
                 line.text.push('=');
+                // The name of a vector register's variable in a comment
+                // reads nothing: no type follows from it.
+                let mark = self
+                    .function
+                    .var_name(register)
+                    .starts_with("xmm")
+                    .then(|| self.lane_read_as(id, lanes::LaneRead::Named));
                 self.var_read(line, var, id);
+                if let Some(mark) = mark {
+                    self.lane_read_done(mark);
+                }
                 continue;
             }
             match value.op {

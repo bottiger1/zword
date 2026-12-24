@@ -155,7 +155,7 @@ fn a_double_the_first_call_reads_stays_its_argument() {
     assert_eq!(arguments(&text, "looks"), ["rdi", &value], "{text}");
     assert_eq!(arguments(&text, "scaled").last(), Some(&value), "{text}");
     let text = kept.text("unknown_callee");
-    assert!(text.contains("(?, /*double*/ rsi->field_8"), "{text}");
+    assert!(text.contains("(?, /*double*/ rsi[1]"), "{text}");
 }
 
 /// `whole(alone(a), b, c)`: `b` and `c` wait in RSI and RDX.

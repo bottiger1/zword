@@ -3714,7 +3714,7 @@ outcome repro.c linux O1 rp_sum4_unaligned complete inputs=16 all-ok ce8f896109c
 outcome repro.c linux O1 rp_two_calls complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_unused_stack_double complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_vaddps_mem complete inputs=28 all-ok ce8f896109c4
-outcome repro.c linux O1 rp_vector_result partial/partial inputs=28 all-ok ce8f896109c4
+outcome repro.c linux O1 rp_vector_result complete inputs=28 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_vmovaps complete inputs=28 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_walk_cmp partial/partial inputs=38 all-ok ce8f896109c4
 outcome repro.c linux O1 rp_walk_down complete inputs=38 all-ok ce8f896109c4
@@ -3776,7 +3776,7 @@ outcome repro.c linux O2 rp_sum4_unaligned complete inputs=16 all-ok ce8f896109c
 outcome repro.c linux O2 rp_two_calls complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_unused_stack_double complete inputs=42 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_vaddps_mem complete inputs=28 all-ok ce8f896109c4
-outcome repro.c linux O2 rp_vector_result partial/partial inputs=28 all-ok ce8f896109c4
+outcome repro.c linux O2 rp_vector_result complete inputs=28 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_vmovaps complete inputs=28 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_walk_cmp partial/partial inputs=38 all-ok ce8f896109c4
 outcome repro.c linux O2 rp_walk_down complete inputs=38 all-ok ce8f896109c4
@@ -3900,7 +3900,7 @@ outcome repro.c windows O1 rp_sum4_unaligned complete inputs=16 all-ok ce8f89610
 outcome repro.c windows O1 rp_two_calls complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_unused_stack_double complete inputs=42 emulator_stopped=2 62a869268ed8
 outcome repro.c windows O1 rp_vaddps_mem complete inputs=28 all-ok ce8f896109c4
-outcome repro.c windows O1 rp_vector_result partial/partial inputs=28 emulator_stopped=2 62a869268ed8
+outcome repro.c windows O1 rp_vector_result complete inputs=28 emulator_stopped=2 62a869268ed8
 outcome repro.c windows O1 rp_vmovaps complete inputs=28 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_walk_cmp partial/partial inputs=38 all-ok ce8f896109c4
 outcome repro.c windows O1 rp_walk_down complete inputs=38 all-ok ce8f896109c4
@@ -3962,7 +3962,7 @@ outcome repro.c windows O2 rp_sum4_unaligned complete inputs=16 all-ok ce8f89610
 outcome repro.c windows O2 rp_two_calls complete inputs=42 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_unused_stack_double complete inputs=42 emulator_stopped=2 62a869268ed8
 outcome repro.c windows O2 rp_vaddps_mem complete inputs=28 all-ok ce8f896109c4
-outcome repro.c windows O2 rp_vector_result partial/partial inputs=28 emulator_stopped=2 62a869268ed8
+outcome repro.c windows O2 rp_vector_result complete inputs=28 emulator_stopped=2 62a869268ed8
 outcome repro.c windows O2 rp_vmovaps complete inputs=28 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_walk_cmp partial/partial inputs=38 all-ok ce8f896109c4
 outcome repro.c windows O2 rp_walk_down complete inputs=38 all-ok ce8f896109c4

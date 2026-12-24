@@ -579,3 +579,113 @@ fn a_removed_register_of_a_protected_call_is_no_value() {
         }
     }
 }
+
+/// Masks that are ORed and tested lane by lane are relations of the lanes,
+/// with the values the registers gave for every relation, a NaN included;
+/// one that also chooses lanes stays a mask.
+#[test]
+fn tested_masks_are_relations() {
+    use crate::ir::X86ComparePredicate::*;
+    let mut rng = Rng(0x666c_3400);
+    for predicate in [
+        Equal,
+        Less,
+        LessEqual,
+        Unordered,
+        NotEqual,
+        NotLess,
+        NotLessEqual,
+        Ordered,
+    ] {
+        for (chooses, equal) in [(false, true), (false, false), (true, true)] {
+            let mut s = Sketch::new();
+            let mem = s.memory();
+            let (p, q) = (s.int(64), s.int(64));
+            let r = s.int(64);
+            let [a, b, c] = [p, q, r].map(|addr| s.op(Op::Load { mem, addr }, 128));
+            let first = packed(
+                &mut s,
+                X86FloatOp::PackedCompareMask { predicate },
+                32,
+                &[a, b],
+            );
+            let second = packed(
+                &mut s,
+                X86FloatOp::PackedCompareMask { predicate },
+                32,
+                &[c, a],
+            );
+            let both = s.op(Op::Bin(BinaryOp::Or, first, second), 128);
+            let count = s.k(64, 128);
+            let shifted = s.op(Op::Bin(BinaryOp::ShiftRight, both, count), 128);
+            let (x, y) = (extract(&mut s, both, 0, 32), extract(&mut s, both, 32, 32));
+            let z = extract(&mut s, shifted, 0, 32);
+            let any = s.op(Op::Bin(BinaryOp::Or, x, y), 32);
+            let any = s.op(Op::Bin(BinaryOp::Or, any, z), 32);
+            let zero = s.k(0, 32);
+            let test = s.cmp(if equal { Pred::Eq } else { Pred::Ne }, any, zero);
+            let mut results = vec![test, x];
+            if chooses {
+                results.push(s.op(Op::Bin(BinaryOp::And, both, b), 128));
+            }
+            s.returns(0, &results);
+            let before = s.finish();
+            let mut after = before.clone();
+            // Beside a mask that stays, a lane may still be read past the shift.
+            assert!(run(&mut after) || chooses, "{predicate:?}");
+            assert_eq!(packed_left(&after), if chooses { 2 } else { 0 });
+            after.validate().unwrap();
+            for _ in 0..200 {
+                let live: Vec<V> = before
+                    .vars
+                    .iter()
+                    .map(|var| match (var.class, var.bits) {
+                        (Class::Mem, _) => V::Mem(0),
+                        // Near ones share lanes, among many are NaNs.
+                        _ => {
+                            let words = if rng.below(2) == 0 { 6 } else { 4096 };
+                            V::Int(Some(0x5000 + 4 * u128::from(rng.below(words))))
+                        }
+                    })
+                    .collect();
+                assert_eq!(seen(&before, &live), seen(&after, &live), "{predicate:?}");
+            }
+        }
+    }
+}
+
+/// Sixteen bytes copied whole stay one move, unless two or more of their
+/// lanes are computed with besides.
+#[test]
+fn a_copy_is_split_where_its_lanes_are_numbers() {
+    for lanes in 0..4 {
+        let mut s = Sketch::new();
+        let mem = s.memory();
+        let (p, q) = (s.int(64), s.int(64));
+        let v = s.op(Op::Load { mem, addr: p }, 128);
+        let store = s.place(
+            Op::Store {
+                mem_in: mem,
+                addr: q,
+                v,
+            },
+            0,
+            Class::Mem,
+        );
+        let mut sum = s.int(32);
+        for lane in 0..lanes {
+            let x = extract(&mut s, v, 32 * lane, 32);
+            sum = float(&mut s, X86FloatOp::Add, 32, &[sum, x], 32);
+        }
+        s.returns(0, &[store, sum]);
+        let mut function = s.finish();
+        run(&mut function);
+        let stores = function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.body)
+            .filter(|&&id| matches!(function.value(id).op, Op::Store { .. }))
+            .count();
+        assert_eq!(stores, if lanes > 1 { 4 } else { 1 }, "{lanes}");
+    }
+}

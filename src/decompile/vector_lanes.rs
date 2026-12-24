@@ -29,7 +29,8 @@
 use std::collections::{HashMap, HashSet};
 
 use super::hir::{
-    BlockId, Class, FloatPred, Function, IntrinsicDef, Op, Terminator, Value, ValueId, ValueOp,
+    BlockId, Class, FloatPred, Function, IntrinsicDef, Op, Pred, Terminator, Value, ValueId,
+    ValueOp,
 };
 use super::origin::{Basis, OriginId};
 use super::packed_shifts;
@@ -73,6 +74,8 @@ enum Step {
     Shifted(BinaryOp, Lane, u128),
     /// The lane of the inputs, by path.
     Phi,
+    /// Every bit set where the relation holds, and none otherwise.
+    Mask(FloatPred, Lane, Lane),
     /// The lane where the value was loaded.
     Load,
     /// `compare ? t : f` of a lane-wide compare mask; no `f` is zero.
@@ -119,6 +122,9 @@ struct Lanes<'a> {
     joined: Vec<bool>,
     /// The values a return finds in an integer register ([`handed`]).
     handed: Vec<bool>,
+    /// Packed comparisons only the lanes of whose masks are read
+    /// ([`tested_masks`]).
+    tested: HashSet<ValueId>,
     /// A mask came from the image's read-only data.
     image: bool,
 }
@@ -520,6 +526,12 @@ impl Lanes<'_> {
         let index = u16::from(lo) / bits;
         let same = |id: ValueId| (id, lo, bits);
         let scalar = match op {
+            X86FloatOp::PackedCompareMask { predicate } if self.tested.contains(&v) => {
+                let &[a, b] = args else {
+                    return Step::Fail;
+                };
+                return Step::Mask(relation(predicate), same(a), same(b));
+            }
             X86FloatOp::PackedCompareMask { .. } => return Step::Fail,
             X86FloatOp::PackedAddSubtract if index % 2 == 0 => X86FloatOp::Subtract,
             X86FloatOp::PackedAddSubtract => X86FloatOp::Add,
@@ -586,6 +598,7 @@ impl Lanes<'_> {
                 matches!(bits, 32 | 64)
                     && args.len() == if binary { 2 } else { 1 }
                     && (op.lane_operation().is_some()
+                        || self.tested.contains(&id)
                         || matches!(
                             op,
                             X86FloatOp::PackedAddSubtract
@@ -772,6 +785,116 @@ struct Plan {
 
 /// Find the values to split: every value starts as one and is given up
 /// where something reads it whole, until nothing changes.
+/// The loads two or more lanes of which scalar floating-point operations take
+/// alone, through shuffles and packed operations: numbers side by side, not
+/// memory that is only copied.
+fn separate_numbers(lanes: &mut Lanes<'_>) -> HashSet<ValueId> {
+    let function = lanes.function;
+    let mut read: HashMap<ValueId, u8> = HashMap::new();
+    let mut seen: HashSet<Lane> = HashSet::new();
+    let mut pending: Vec<Lane> = Vec::new();
+    for value in &function.values {
+        if let Op::Intrinsic { name, args } = &value.op
+            && let Some(IntrinsicDef::Value {
+                op: ValueOp::X86Float { op, .. },
+            }) = function.intrinsics.get(*name as usize)
+            && !op.is_packed()
+        {
+            pending.extend(args.iter().filter_map(|&arg| {
+                let bits = function.value(arg).bits;
+                match function.value(arg).op {
+                    Op::Extract { lo, v } if matches!(bits, 32 | 64) && lo % 32 == 0 => {
+                        Some((v, lo, bits))
+                    }
+                    _ => None,
+                }
+            }));
+        }
+    }
+    while let Some(lane) = pending.pop() {
+        let ((v, lo, _), step) = lanes.resolve(lane, 0);
+        if !seen.insert((v, lo, lane.2)) || seen.len() > MAX_LANES {
+            continue;
+        }
+        match step {
+            Step::Scalar(_, _, args) => pending.extend(args),
+            Step::Load => *read.entry(v).or_default() |= 1 << (lo / 32),
+            _ => {}
+        }
+    }
+    lanes.known.clear();
+    read.into_iter()
+        .filter(|(_, lanes)| lanes.count_ones() > 1)
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// The packed comparisons whose masks are at most ORed with one another and
+/// shifted before their lanes are taken alone: a test of each lane
+/// (`any(a < b)`). Masks that choose or clear lanes are vector code.
+fn tested_masks(function: &Function) -> HashSet<ValueId> {
+    let compares = |id: ValueId| {
+        matches!(&function.value(id).op, Op::Intrinsic { name, args }
+        if args.len() == 2 && matches!(function.intrinsics.get(*name as usize),
+            Some(IntrinsicDef::Value {
+                op: ValueOp::X86Float { op: X86FloatOp::PackedCompareMask { .. }, .. },
+            })))
+    };
+    let mut masks: HashSet<ValueId> = (0..function.values.len() as ValueId)
+        .filter(|&id| compares(id))
+        .collect();
+    if masks.is_empty() {
+        return masks;
+    }
+    // Every value made of masks alone, then without those read otherwise.
+    let made = |masks: &HashSet<ValueId>, id: ValueId| match function.value(id).op {
+        _ if function.value(id).bits != 128 => false,
+        Op::Bin(BinaryOp::Or, a, b) => masks.contains(&a) && masks.contains(&b),
+        Op::Bin(BinaryOp::ShiftRight, a, count) => {
+            masks.contains(&a) && matches!(function.value(count).op, Op::Const(_))
+        }
+        _ => compares(id),
+    };
+    loop {
+        let before = masks.len();
+        for id in 0..function.values.len() as ValueId {
+            if made(&masks, id) {
+                masks.insert(id);
+            }
+        }
+        if masks.len() == before {
+            break;
+        }
+    }
+    loop {
+        let mut other: HashSet<ValueId> = HashSet::new();
+        for block in &function.blocks {
+            for &id in block.phis.iter().chain(&block.body) {
+                let value = function.value(id);
+                let lane = matches!(value.op, Op::Extract { lo, .. }
+                    if lo % 32 == 0 && value.bits == 32);
+                if !lane && !(masks.contains(&id) && made(&masks, id)) || compares(id) {
+                    value.op.for_each_operand(|operand| {
+                        other.insert(operand);
+                    });
+                }
+            }
+            block.term.for_each_operand(|operand| {
+                other.insert(operand);
+            });
+        }
+        let before = masks.len();
+        masks.retain(|id| !other.contains(id));
+        let held = masks.clone();
+        masks.retain(|&id| made(&held, id));
+        if masks.len() == before {
+            break;
+        }
+    }
+    masks.retain(|&id| compares(id));
+    masks
+}
+
 fn plan(function: &Function, blocks: &[Option<BlockId>], cyclic: &[bool]) -> Option<Plan> {
     let count = function.values.len();
     let mut joined = vec![false; count];
@@ -804,6 +927,7 @@ fn plan(function: &Function, blocks: &[Option<BlockId>], cyclic: &[bool]) -> Opt
         known: HashMap::new(),
         joined,
         handed: handed(function),
+        tested: tested_masks(function),
         image: false,
     };
     for id in 0..count as ValueId {
@@ -842,6 +966,7 @@ fn plan(function: &Function, blocks: &[Option<BlockId>], cyclic: &[bool]) -> Opt
                 .for_each(|arg| whole[arg.value as usize] = true);
         }
     }
+    let numbers = separate_numbers(&mut lanes);
     let mut refused = whole;
     for _ in 0..MAX_ROUNDS {
         // Whole reads, from the readers down.
@@ -875,11 +1000,15 @@ fn plan(function: &Function, blocks: &[Option<BlockId>], cyclic: &[bool]) -> Opt
                     Op::Store { mem_in: _, addr, v } => {
                         give_up(&mut lanes, addr);
                         // A copy of memory, or of a register something else
-                        // set, is one move.
-                        if matches!(
-                            function.value(v).op,
-                            Op::Load { .. } | Op::Const(_) | Op::Ext { .. }
-                        ) || function.value(addr).bits != 64
+                        // set, is one move; numbers that are computed with
+                        // besides are copied one by one.
+                        let moved = match function.value(v).op {
+                            Op::Load { .. } => !numbers.contains(&v),
+                            Op::Const(_) | Op::Ext { .. } => true,
+                            _ => false,
+                        };
+                        if moved
+                            || function.value(addr).bits != 64
                             || function.value(v).bits == 64 && on_the_stack(function, addr)
                         {
                             give_up(&mut lanes, v);
@@ -936,6 +1065,7 @@ fn plan(function: &Function, blocks: &[Option<BlockId>], cyclic: &[bool]) -> Opt
             match step {
                 Step::Fail => given_up.push(at.0),
                 Step::Scalar(_, _, args) => pending.extend(args),
+                Step::Mask(_, a, b) => pending.extend([a, b]),
                 Step::Bitwise(_, a, b) => {
                     for operand in [a, b] {
                         combined.entry(operand).or_insert(at.0);
@@ -1187,6 +1317,25 @@ impl Build<'_> {
         id
     }
 
+    /// Whether `a` and `b`, lanes of `bits`, are in the relation `pred`.
+    fn compare(
+        &mut self,
+        at: ValueId,
+        pred: FloatPred,
+        a: ValueId,
+        b: ValueId,
+        bits: u16,
+    ) -> ValueId {
+        let name = self.intrinsic(ValueOp::X86Float {
+            op: X86FloatOp::CompareUnordered,
+            bits,
+            integer_bits: None,
+        });
+        let args = Box::new([a, b]);
+        let compare = self.place(at, Op::Intrinsic { name, args }, bits, Class::Flags);
+        self.place(at, Op::FloatCmp { pred, compare }, 1, Class::Int)
+    }
+
     fn intrinsic(&mut self, op: ValueOp) -> u32 {
         let known = self
             .function
@@ -1289,10 +1438,110 @@ pub(crate) fn run(function: &mut Function) -> bool {
     let Some(plan) = plan(function, &blocks, &cyclic) else {
         return false;
     };
-    rewrite(function, plan)
+    let tested = !tested_masks(function).is_empty();
+    let changed = rewrite(function, plan);
+    if changed && tested {
+        test_relations(function);
+    }
+    changed
+}
+
+/// The relations a value is the masks of, ORed together.
+fn relations(function: &Function, id: ValueId, out: &mut Vec<ValueId>) -> bool {
+    match function.value(id).op {
+        Op::Bin(BinaryOp::Or, a, b) => {
+            relations(function, a, out) && relations(function, b, out) && out.len() <= 16
+        }
+        Op::Select { c, t, f } => {
+            let constant = |id: ValueId| match function.value(id).op {
+                Op::Const(constant) => Some(constant.get()),
+                _ => None,
+            };
+            out.push(c);
+            constant(f) == Some(0) && constant(t).is_some_and(|t| t != 0)
+        }
+        _ => false,
+    }
+}
+
+/// `((a < b ? ~0 : 0) | (c < d ? ~0 : 0)) == 0`: that neither relation holds.
+///
+/// A test of an integer that anything else reads too, whole or in part,
+/// stays: that the test reads it is what tells a register a return or a
+/// call finds it in from a result or an argument (`calls::leftover`).
+fn test_relations(function: &mut Function) {
+    let mut other: HashSet<ValueId> = HashSet::new();
+    for block in &function.blocks {
+        for &id in block.phis.iter().chain(&block.body) {
+            match &function.value(id).op {
+                Op::Bin(BinaryOp::Or, ..) | Op::Cmp { .. } => {}
+                op => op.for_each_operand(|operand| {
+                    other.insert(operand);
+                }),
+            }
+        }
+        block.term.for_each_operand(|operand| {
+            other.insert(operand);
+        });
+    }
+    let read = |function: &Function, test: ValueId| {
+        let mut pending = vec![test];
+        while let Some(id) = pending.pop() {
+            if other.contains(&id) {
+                return true;
+            }
+            if let Op::Bin(BinaryOp::Or, a, b) = function.value(id).op {
+                pending.extend([a, b]);
+            }
+        }
+        false
+    };
+    for block in 0..function.blocks.len() {
+        let body = std::mem::take(&mut function.blocks[block].body);
+        let mut new = Vec::with_capacity(body.len());
+        for id in body {
+            let value = function.value(id).clone();
+            let mut found = Vec::new();
+            if let Op::Cmp { pred, a, b } = value.op
+                && matches!(pred, Pred::Eq | Pred::Ne)
+                && matches!(function.value(b).op, Op::Const(zero) if zero.get() == 0)
+                && relations(function, a, &mut found)
+                && !read(function, a)
+            {
+                let mut any = found[0];
+                for &relation in &found[1..] {
+                    let op = Op::Bin(BinaryOp::Or, any, relation);
+                    any = function.values.len() as ValueId;
+                    function.values.push(Value {
+                        op,
+                        ..value.clone()
+                    });
+                    new.push(any);
+                }
+                function.values[id as usize].op = if pred == Pred::Eq {
+                    Op::Not(any)
+                } else {
+                    let zero = function.values.len() as ValueId;
+                    function.values.push(Value {
+                        op: Op::constant(0),
+                        ..value.clone()
+                    });
+                    Op::Cmp {
+                        pred: Pred::Ne,
+                        a: any,
+                        b: zero,
+                    }
+                };
+            }
+            new.push(id);
+        }
+        function.blocks[block].body = new;
+    }
+    function.recount();
 }
 
 fn rewrite(function: &mut Function, plan: Plan) -> bool {
+    let known = function.values.len();
     // Every lane read, resolved, before anything changes.
     let resolved: HashMap<Lane, (Lane, Step)>;
     let image;
@@ -1305,6 +1554,7 @@ fn rewrite(function: &mut Function, plan: Plan) -> bool {
             known: HashMap::new(),
             joined: Vec::new(),
             handed: handed(function),
+            tested: tested_masks(function),
             image: false,
         };
         let mut pending = Vec::new();
@@ -1331,6 +1581,7 @@ fn rewrite(function: &mut Function, plan: Plan) -> bool {
             wanted.entry(at.0).or_default().push(at);
             match step {
                 Step::Scalar(_, _, args) => pending.extend(args),
+                Step::Mask(_, a, b) => pending.extend([a, b]),
                 Step::Bitwise(_, a, b) => pending.extend([a, b]),
                 Step::Not(a) | Step::Masked(_, a, _) | Step::Shifted(_, a, _) => {
                     pending.push(a);
@@ -1471,6 +1722,15 @@ fn rewrite(function: &mut Function, plan: Plan) -> bool {
                 Step::Not(a) => {
                     get(&build, &a).map(|a| build.place(id, Op::Not(a), bits, Class::Int))
                 }
+                Step::Mask(pred, a, b) => match (get(&build, &a), get(&build, &b)) {
+                    (Some(a), Some(b)) => {
+                        let c = build.compare(id, pred, a, b, bits);
+                        let t = build.place(id, Op::constant(mask(bits)), bits, Class::Int);
+                        let f = build.place(id, Op::constant(0), bits, Class::Int);
+                        Some(build.place(id, Op::Select { c, t, f }, bits, Class::Int))
+                    }
+                    _ => None,
+                },
                 Step::Choose { pred, a, b, t, f } => {
                     let zero = f.is_none();
                     let f = match &f {
@@ -1479,21 +1739,7 @@ fn rewrite(function: &mut Function, plan: Plan) -> bool {
                     };
                     match (get(&build, &a), get(&build, &b), get(&build, &t)) {
                         (Some(a), Some(b), Some(t)) if zero || f.is_some() => {
-                            let name = build.intrinsic(ValueOp::X86Float {
-                                op: X86FloatOp::CompareUnordered,
-                                bits,
-                                integer_bits: None,
-                            });
-                            let compare = build.place(
-                                id,
-                                Op::Intrinsic {
-                                    name,
-                                    args: Box::new([a, b]),
-                                },
-                                bits,
-                                Class::Flags,
-                            );
-                            let c = build.place(id, Op::FloatCmp { pred, compare }, 1, Class::Int);
+                            let c = build.compare(id, pred, a, b, bits);
                             let f = f.unwrap_or_else(|| {
                                 build.place(id, Op::constant(0), bits, Class::Int)
                             });
@@ -1537,7 +1783,17 @@ fn rewrite(function: &mut Function, plan: Plan) -> bool {
     for (root, read) in roots {
         match root {
             Root::Lane(id) => {
-                replaced.insert(id, lane_of(&build, read[0]));
+                let made = lane_of(&build, read[0]);
+                replaced.insert(id, made);
+                // The instruction that took the lane reads what is made
+                // here: a register it leaves that in holds no value of its
+                // own (`calls::carry_return_registers`).
+                if made as usize >= known {
+                    let origin = build.function.value(id).origin;
+                    let own = build.function.value(made).origin;
+                    build.function.values[made as usize].origin =
+                        build.function.origins.union(own, origin);
+                }
             }
             Root::Store(id) => {
                 let store = build.function.value(id).clone();

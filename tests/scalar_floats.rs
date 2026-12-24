@@ -1,0 +1,151 @@
+//! Scalar floating-point code reads as arithmetic on
+//! `tests/fixtures/scalar_floats`: values that go through registers, slots and
+//! 16-byte moves, and the code that looks like those and is not.
+
+#[path = "common/named_exports.rs"]
+mod exports;
+#[path = "common/native_fixtures.rs"]
+mod fixtures;
+
+const IMAGES: [&str; 2] = ["gcc_o2.so", "msvc_o2.dll"];
+
+fn body(store: &std::path::Path, image: &str, function: &str) -> Vec<String> {
+    let image = format!("scalar_floats/{image}");
+    let text = exports::body(&exports::decompile(
+        store,
+        &image,
+        function,
+        &["--readable"],
+    ));
+    text.lines()
+        .skip_while(|line| !(line.contains('(') && line.ends_with('{') && !line.starts_with("//")))
+        .take_while(|line| *line != "}")
+        .map(str::to_owned)
+        .collect()
+}
+
+fn names_slot(line: &str) -> bool {
+    ["local_", "home_", "slot_", "frame.", "rsp"]
+        .iter()
+        .any(|name| line.contains(name))
+}
+
+/// Differences that are halved, stored and negated: no reader takes one as an
+/// integer or a register, also not the note about what a callee may read.
+#[test]
+fn values_loaded_and_computed_with_are_floats() {
+    let store = fixtures::Scratch::new("scalar_floats_values");
+    for image in IMAGES {
+        let body = body(&store.0, image, "half_size");
+        let text = body.join("\n");
+        for form in ["_bits", "uint128_t", "__m128"] {
+            assert!(!text.contains(form), "{image}: {form}\n{text}");
+        }
+        assert_eq!(text.matches("] = -v").count(), 3, "{image}\n{text}");
+        assert_eq!(text.matches(" * 0.5f").count(), 3, "{image}\n{text}");
+    }
+}
+
+/// Limits stored in slots and read back at once are the limits.
+#[test]
+fn a_limit_read_back_from_a_slot_is_the_limit() {
+    let store = fixtures::Scratch::new("scalar_floats_limits");
+    for image in IMAGES {
+        let body = body(&store.0, image, "clamp_slots");
+        let text = body.join("\n");
+        assert!(!body.iter().any(|line| names_slot(line)), "{image}\n{text}");
+        // `r > 0 ? r : 0`: the limit where `r` is a NaN, and +0.0 for -0.0.
+        assert!(text.contains(" > 0.0f ? "), "{image}\n{text}");
+        assert!(text.contains(" : 0.0f;"), "{image}\n{text}");
+        assert!(text.contains(" < 1.0f"), "{image}\n{text}");
+    }
+    // The home slot holds the product when its address is handed on; the
+    // limit before that is no store the callee sees.
+    let body = body(&store.0, "msvc_o2.dll", "handed_later");
+    let text = body.join("\n");
+    assert!(text.contains(" > 0.0f ? "), "{text}");
+    let stores = body.iter().filter(|line| line.contains("] = ")).count();
+    assert_eq!(stores, 1, "{text}");
+    let call = body.iter().position(|line| line.contains("(*rcx)("));
+    let after = &body[call.unwrap_or_else(|| panic!("no call\n{text}")) + 1..];
+    assert!(after.iter().any(|line| names_slot(line)), "{text}");
+}
+
+/// A slot whose constant a callee or another path replaces is read again.
+#[test]
+fn a_constant_something_else_replaces_is_read_from_its_slot() {
+    let store = fixtures::Scratch::new("scalar_floats_replaced");
+    for image in IMAGES {
+        for function in ["changed_constant", "one_of_two"] {
+            let body = body(&store.0, image, function);
+            let last = body.last().map(String::as_str).unwrap_or_default();
+            assert!(
+                last.contains("return ") && names_slot(last),
+                "{image} {function}\n{}",
+                body.join("\n")
+            );
+        }
+    }
+}
+
+/// The status flags of a conversion reach the table jump of a `switch`, whose
+/// cases do not read them.
+#[test]
+fn arithmetic_before_a_table_jump_is_arithmetic() {
+    let store = fixtures::Scratch::new("scalar_floats_switch");
+    for image in IMAGES {
+        let text = body(&store.0, image, "rounded_case").join("\n");
+        assert!(!text.contains("__x86_float_"), "{image}\n{text}");
+        assert!(!text.contains("mxcsr"), "{image}\n{text}");
+        // Rounded by the current mode, not truncated.
+        assert!(text.contains("_mm_cvtss_si32("), "{image}\n{text}");
+        assert!(text.contains(" - 0.5f"), "{image}\n{text}");
+    }
+}
+
+/// Lanes compared, or copied and computed with, one by one are numbers; what
+/// is only copied, and masks that choose lanes, are not.
+#[test]
+fn lanes_used_one_by_one_are_numbers() {
+    let store = fixtures::Scratch::new("scalar_floats_lanes");
+    let text = body(&store.0, "msvc_o2.dll", "overlap").join("\n");
+    assert!(!text.contains("_mm_"), "{text}");
+    assert_eq!(text.matches("] < r").count(), 6, "{text}");
+    // Each of the relations holds if a high end lies below a low one.
+    for lane in 0..3 {
+        for (a, b) in [("rcx", "rdx"), ("rdx", "rcx")] {
+            let relation = format!("{a}[{}] < {b}[{lane}]", lane + 4);
+            assert!(text.contains(&relation), "{relation}\n{text}");
+        }
+    }
+    let text = body(&store.0, "msvc_o2.dll", "copy_and_square").join("\n");
+    assert!(!text.contains("*(uint128_t*)"), "{text}");
+    for image in IMAGES {
+        let text = body(&store.0, image, "copy_only").join("\n");
+        assert_eq!(text.matches("*(uint128_t*)").count(), 2, "{image}\n{text}");
+        let text = body(&store.0, image, "smaller").join("\n");
+        assert!(text.contains("_mm_cmplt_ps("), "{image}\n{text}");
+    }
+}
+
+/// What was tested before a call is no argument of it, and a product takes
+/// the number a callee leaves in a slot, not its bits.
+#[test]
+fn a_slot_read_in_a_product_after_a_call_is_a_number() {
+    let store = fixtures::Scratch::new("scalar_floats_after_call");
+    for options in [&["--readable"][..], &[]] {
+        for image in IMAGES {
+            let text = exports::body(&exports::decompile(
+                &store.0,
+                &format!("scalar_floats/{image}"),
+                "test_then_call",
+                options,
+            ));
+            assert!(!text.contains("rax="), "{image}\n{text}");
+            let last = text.lines().rev().find(|line| line.contains(" > "));
+            let last = last.unwrap_or_else(|| panic!("no comparison\n{text}"));
+            assert!(last.contains(" * "), "{image}\n{text}");
+            assert!(!last.contains("*(uint32_t*)"), "{image}\n{text}");
+        }
+    }
+}

@@ -1,0 +1,138 @@
+/* Scalar floating-point code that compilers write with registers and slots an
+   ordinary expression does not show, and code that looks like it but is not.
+   Built by GCC 13 and MSVC cl at -O2 (build.sh). */
+#include <stdint.h>
+#include <emmintrin.h>
+#ifdef _MSC_VER
+#define API extern "C" __declspec(dllexport) __declspec(noinline)
+#else
+#define API extern "C" __attribute__((visibility("default"), noinline))
+#endif
+
+struct Ray {
+    float half[3], center[3];
+};
+struct Box {
+    float low[4], high[4];
+};
+typedef void (*use_fn)(Ray *);
+typedef void (*set_fn)(float *);
+
+/* Loaded, computed with and stored; the callee is not known. */
+API void half_size(Ray *out, const float *a, const float *b, use_fn use) {
+    out->half[0] = (b[0] - a[0]) * 0.5f;
+    out->half[1] = (b[1] - a[1]) * 0.5f;
+    out->half[2] = (b[2] - a[2]) * 0.5f;
+    out->center[0] = -out->half[0];
+    out->center[1] = -out->half[1];
+    out->center[2] = -out->half[2];
+    use(out);
+}
+
+/* The limits are read back from slots, as MSVC's older std::max and std::min
+   do with the temporaries their references need. */
+API float clamp_slots(float x, float y) {
+    volatile float low = 0.0f, high = 1.0f;
+    float r = x * y + 1.5f, limit = low;
+    r = r > limit ? r : limit;
+    limit = high;
+    return r < limit ? r : limit;
+}
+
+/* The slot of the limit holds a result later, which the callee changes. */
+API float handed_later(set_fn set, float x) {
+    volatile float slot = 0.0f;
+    float limit = slot, r = x * 10.0f;
+    slot = r;
+    r = r > limit ? r : limit;
+    set((float *)&slot);
+    return r * slot;
+}
+
+/* The callee changes the constant. */
+API float changed_constant(set_fn set, float x) {
+    float limit = 2.0f;
+    set(&limit);
+    return x * limit;
+}
+
+/* Another path stores another constant. */
+API float one_of_two(int which, float x) {
+    volatile float scale = 2.0f;
+    if (which) scale = 3.0f;
+    return x * scale;
+}
+
+/* The rounding conversion before a switch: the status flags it sets reach the
+   table jump and nothing reads them. */
+API int rounded_case(float x, int which) {
+    int n = _mm_cvtss_si32(_mm_set_ss(x - 0.5f));
+    float back = (float)n;
+    switch (which) {
+    case 0: return n + 11;
+    case 1: return n * 7;
+    case 2: return back < x ? 5 : n;
+    case 3: return n ^ 0x55;
+    case 4: return n - 1000;
+    case 5: return back > x ? n : 9;
+    case 6: return n / 3;
+    default: return 0;
+    }
+}
+
+/* Four floats copied at once and computed with one by one. */
+API float copy_and_square(float *out, const float *in) {
+    __m128 v = _mm_loadu_ps(in);
+    _mm_storeu_ps(out, v);
+    __m128 s = _mm_mul_ps(v, v);
+    float x = _mm_cvtss_f32(s), y = _mm_cvtss_f32(_mm_shuffle_ps(s, s, 1)),
+          z = _mm_cvtss_f32(_mm_shuffle_ps(s, s, 2));
+    return x + y + z;
+}
+
+/* Four floats that are only copied. */
+API void copy_only(float *out, const float *in) { _mm_storeu_ps(out, _mm_loadu_ps(in)); }
+
+/* A comparison of three lanes, each tested. */
+API int overlap(const Box *a, const Box *b) {
+    __m128 out = _mm_or_ps(_mm_cmplt_ps(_mm_loadu_ps(a->high), _mm_loadu_ps(b->low)),
+                           _mm_cmplt_ps(_mm_loadu_ps(b->high), _mm_loadu_ps(a->low)));
+    const __m128i m = _mm_castps_si128(out);
+    int x = _mm_cvtsi128_si32(m), y = _mm_cvtsi128_si32(_mm_srli_si128(m, 4)),
+        z = _mm_cvtsi128_si32(_mm_srli_si128(m, 8));
+    return (x | y | z) == 0;
+}
+
+/* Masks that choose lanes: vector code. */
+API void smaller(float *out, const float *a, const float *b, int n) {
+    for (int i = 0; i < n; i += 4) {
+        __m128 x = _mm_loadu_ps(a + i), y = _mm_loadu_ps(b + i), m = _mm_cmplt_ps(x, y);
+        _mm_storeu_ps(out + i, _mm_or_ps(_mm_and_ps(m, _mm_mul_ps(x, x)), _mm_andnot_ps(m, y)));
+    }
+}
+
+static
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+void add_half(float *p, float v) {
+    *p = *p * 0.5f + v;
+}
+
+/* Where the callee is called, the product takes what it leaves in the slot: a
+   number, also where the text reads the slot in the product. The mask that
+   was tested is still in a register at that call: no argument. */
+API int test_then_call(float *a, float x, int which, int n) {
+    a[9] = a[1];
+    __m128 p = _mm_loadu_ps(a + 8), q = _mm_loadu_ps(a + 1);
+    __m128i m = _mm_castps_si128(_mm_or_ps(_mm_cmple_ps(p, q), _mm_cmpord_ps(q, _mm_add_ps(p, p))));
+    if ((_mm_cvtsi128_si32(m) | _mm_cvtsi128_si32(_mm_srli_si128(m, 4))) != 0)
+        n += 4;
+    float scale = -1.0f;
+    if (which & 2)
+        add_half(&scale, x + x);
+    float y = scale * a[9];
+    return n + (y > a[9]);
+}

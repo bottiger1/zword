@@ -3839,7 +3839,7 @@ fn the_readable_view_marks_its_guesses_and_leaves_the_default_text_alone() {
             "{file}: {text}"
         );
         assert!(
-            text.contains("return (uint8_t)(xmm0 != xmm1) /*~*/;"),
+            text.contains("return (uint64_t)(xmm0 != xmm1) /*~*/;"),
             "{file}: {text}"
         );
         assert_eq!(guessed["readable"]["guesses"], 1, "{file}: {guessed}");
@@ -4231,7 +4231,7 @@ fn variables_read_only_as_one_vector_type_are_declared_with_it() {
         .find(|row| row.0 == "0x180002730")
         .expect("row 0x180002730");
     let text = &row.2;
-    for expected in ["    __m128d v67", "        v37 = 0.0;"] {
+    for expected in ["    __m128d v65", "        v37 = 0.0;"] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
     let declared = |line: &str, name: &str| {
@@ -4239,11 +4239,11 @@ fn variables_read_only_as_one_vector_type_are_declared_with_it() {
             .and_then(|names| names.strip_suffix(';'))
             .is_some_and(|names| names.split(", ").any(|one| one == name))
     };
-    for name in ["v37", "v75"] {
+    for name in ["v37", "v73"] {
         assert!(text.lines().any(|line| declared(line, name)), "{text}");
     }
     assert!(!text.contains("(__m128d)0;"), "{text}");
-    assert!(!text.contains("_mm_cvtsd_f64((__m128d)v75)"), "{text}");
+    assert!(!text.contains("_mm_cvtsd_f64((__m128d)v73)"), "{text}");
 }
 
 /// Whether `text` claims no return type (`/*?*/` before its declaration)
@@ -5043,8 +5043,9 @@ fn a_pointer_to_mostly_floats_is_declared_as_one() {
 
 /// `tests/fixtures/float_slots` (see its README): the frame bytes a number is
 /// spilled to with zeros above it are its lanes where the function reads them
-/// by lanes only, numbers or integers as most of its accesses are. A slot read
-/// whole stays one of 16 bytes.
+/// by lanes only, numbers or integers as most of its accesses are, and what
+/// was stored where nothing else can write there. A slot read whole stays one
+/// of 16 bytes.
 #[test]
 fn a_spilled_number_is_a_number_of_the_frame() {
     for (file, [p, out], [spilled, whole, counted]) in [
@@ -5057,12 +5058,8 @@ fn a_spilled_number_is_a_number_of_the_frame() {
     ] {
         let rows = fixture_rows("float_slots", file);
         let text = complete_row(&rows, file, spilled);
-        for line in [
-            "    float local_18, local_14;",
-            &format!("    local_18 = *{p};"),
-            "    local_14 = local_10 = local_c = 0;",
-            "return local_18 * local_18 + local_14;",
-        ] {
+        // Nothing else reaches the slot: its lanes are the number and zero.
+        for line in [&format!("    float v1 = *{p};"), "return v1 * v1 + 0.0f;"] {
             assert!(text.contains(line), "{file}: {line:?} in {text}");
         }
         assert!(!text.contains("uint128_t"), "{file}: {text}");
@@ -5571,7 +5568,7 @@ fn places_that_hold_a_scalar_float_are_declared_float() {
                 "0x1800011a0"
             },
             &[
-                "        float v9 = v4;\n        float v10 = v3;\n        v3 = v9;\n        v4 = v10;\n",
+                "        float v7 = v2;\n        float v8 = v1;\n        v1 = v7;\n        v2 = v8;\n",
             ],
             &["_from_bits", "__insert", "uint128_t"],
         );
@@ -7738,7 +7735,7 @@ fn x87_code_prints_as_c() {
                 ("0x1720", "*(long double*)rsi = fabsl(*(long double*)rdi);"),
                 (
                     "0x1730",
-                    "return (uint8_t)(*(long double*)rdi > *(long double*)rsi);",
+                    "return (uint64_t)(*(long double*)rdi > *(long double*)rsi);",
                 ),
             ],
         ),
@@ -7749,7 +7746,7 @@ fn x87_code_prints_as_c() {
                 ("0x1800010c0", "*(long double*)rdx = -*(long double*)rcx;"),
                 (
                     "0x1800010e0",
-                    "return (uint8_t)(*(long double*)rcx > *(long double*)rdx);",
+                    "return (uint64_t)(*(long double*)rcx > *(long double*)rdx);",
                 ),
                 ("0x180001100", "*(long double*)rcx = *(long double*)rdx;"),
             ],
@@ -12930,7 +12927,7 @@ fn a_byte_written_over_a_register_and_read_only_as_that_byte_is_that_byte() {
     let join = gcc("0x1120", false);
     assert!(!join.contains(MERGE), "{join}");
     assert!(
-        join.contains("(uint8_t)((uint8_t)1 != 1) * 2 + 5"),
+        join.contains("(uint64_t)((uint8_t)1 != 1) * 2 + 5"),
         "{join}"
     );
     // clang bt_scan and bt_across: a flag written over a call's result.
