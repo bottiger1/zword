@@ -4953,6 +4953,21 @@ impl Context<'_> {
         })
     }
 
+    /// Whether the function's prototype is one of several functions folded
+    /// to its code that take their values otherwise, and whether another
+    /// tool's export gives it. The number of parameters an export gives may
+    /// be that tool's guess: one the code does not read is not taken from it.
+    fn doubted_signature(&self) -> (bool, bool) {
+        let entry = self
+            .set
+            .get(store::SIGNATURE, &annotations::address_key(self.entry));
+        let folded = entry
+            .is_some_and(|entry| store::unpack(&entry.value)["folded_passing_differs"] == true);
+        let imported =
+            entry.is_some_and(|entry| store::provenance(self.set, &entry.value) == store::IMPORTED);
+        (folded, imported)
+    }
+
     /// Notes that an enumerator was named from the prototype of `callee`
     /// that a PDB gives, which keeps one function's name for code identical
     /// code folding may have merged.
@@ -4971,15 +4986,7 @@ impl Context<'_> {
         if placed.len() != sig.params.len() {
             return None;
         }
-        let entry = self
-            .set
-            .get(store::SIGNATURE, &annotations::address_key(self.entry));
-        let folded = entry
-            .is_some_and(|entry| store::unpack(&entry.value)["folded_passing_differs"] == true);
-        // The number of parameters another tool's export gives may be its
-        // guess: one the code does not read is not taken from it.
-        let imported =
-            entry.is_some_and(|entry| store::provenance(self.set, &entry.value) == store::IMPORTED);
+        let (folded, imported) = self.doubted_signature();
         let dropped: Vec<String> = stored
             .iter()
             .filter(|name| !placed.iter().any(|(register, _)| register == *name))
@@ -12795,7 +12802,7 @@ mod tests {
         );
         // The prototype would declare neither R8 nor XMM2.
         assert!(
-            kept[1].contains("(uint64_t a, uint64_t b, uint64_t r8, uint64_t q)"),
+            kept[1].contains("(uint64_t a, uint64_t b, uint64_t r8, long long *q)"),
             "{kept:?}"
         );
         assert_eq!(
@@ -14581,9 +14588,10 @@ mod tests {
                 "    c->fd = 3;",
                 "    v1 = c->next;",
                 "    v2 = *(float*)&c->state;",
-                "    uint32_t *v3 = c;",
-                "    ((struct conn *)v3)->fd = 5;",
-                "    v3[2] = 6;",
+                "    struct conn *v3 = c;",
+                "    v3->fd = 5;",
+                // The low half of `next`: no member has these four bytes.
+                "    ((uint32_t *)v3)[2] = 6;",
                 "}",
             ]
         );

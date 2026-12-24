@@ -648,9 +648,15 @@ impl Context<'_> {
     /// a type of its own: one no prototype types, whose type is a variable's
     /// or carried from the calls it goes to, or one of the prototype where
     /// the stored header stays (`T::f(struct s_1000_1 *this, uint64_t n)`).
+    /// Such a prototype does not fit the code in full: one another tool
+    /// exported, or of one of several functions folded to this code, says
+    /// nothing of the parameter then.
     pub(super) fn carried_param(&self, ident: &str) -> bool {
         if self.typed_params.contains(&ident) {
-            return self.header == Header::Stored;
+            return self.header == Header::Stored && {
+                let (folded, imported) = self.doubted_signature();
+                !folded && !imported
+            };
         }
         self.typed_params.is_empty() && self.untyped_param(ident)
     }
