@@ -2822,6 +2822,28 @@ pub struct Rendered<'t> {
 }
 
 impl Typing {
+    /// The same without the buffers the text declares, where `lines`, printed
+    /// with them, reach the bytes of one by another name too.
+    pub(super) fn with_buffers_in_the_frame<'t>(
+        &self,
+        lines: impl Iterator<Item = &'t str>,
+    ) -> Option<Self> {
+        let declared = |typing: &Self| {
+            typing
+                .readable
+                .as_ref()
+                .is_some_and(|readable| !readable.buffers.is_empty())
+        };
+        if !declared(self)
+            || !super::stack_objects::declares_a_part_of_the_frame(lines, &self.sp_name)
+        {
+            return None;
+        }
+        let mut typing = self.clone();
+        typing.readable.as_mut()?.buffers.clear();
+        Some(typing)
+    }
+
     /// What the printer of `tree` shows.
     pub fn for_tree<'t>(&'t self, function: &Function, tree: &Tree) -> Rendered<'t> {
         let mut blocked = HashSet::new();

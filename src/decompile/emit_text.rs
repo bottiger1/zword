@@ -9970,8 +9970,46 @@ pub fn emit_recorded(
     ))
 }
 
+/// The text; where it declares a buffer of a library call whose bytes other
+/// lines reach through the stack pointer, the text with addresses alone: as C
+/// the buffer would be another object.
 #[allow(clippy::too_many_arguments)]
 fn emit_with(
+    ir: &FunctionIr,
+    function: &Function,
+    calls: &CallTable,
+    summary: &FunctionSummary,
+    profile: &SemanticProfile,
+    jump_tables: &[(u64, JumpTableEvidence)],
+    budget: Budget,
+    record: bool,
+    types: Option<&super::library_types::Typing>,
+) -> Result<(Emitted, Option<Recorded>), EmitError> {
+    let emit = |types| {
+        emit_once(
+            ir,
+            function,
+            calls,
+            summary,
+            profile,
+            jump_tables,
+            budget.clone(),
+            record,
+            types,
+        )
+    };
+    let printed = emit(types)?;
+    let lines = printed.0.decompilation.lines.iter();
+    match types
+        .and_then(|types| types.with_buffers_in_the_frame(lines.map(|line| line.text.as_str())))
+    {
+        Some(joined) => emit(Some(&joined)),
+        None => Ok(printed),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_once(
     ir: &FunctionIr,
     function: &Function,
     calls: &CallTable,

@@ -11,7 +11,9 @@ use crate::decompile::ssa_build::tests::{
     absolute, add, based, constant, instruction, load, location, memory, read, read_bits,
     straight_line, write,
 };
-use crate::ir::{ControlTarget, Effect, FunctionIr, LiftStatus, Value};
+use crate::ir::{
+    ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts, FunctionIr, LiftStatus, Value,
+};
 use crate::pe_import_calls::{PeImportTransfer, PeImportUse};
 use crate::pe_metadata::{PeImportTable, PeImportTarget, PeString};
 
@@ -943,9 +945,11 @@ fn readable_text_keeps_uint64_t_when_returns_disagree() {
 }
 
 #[test]
-fn readable_text_names_a_stack_buffer_and_drops_implicit_conversions() {
+fn readable_text_keeps_a_buffer_beside_other_slots_and_drops_implicit_conversions() {
     // The ReadFile fixture: `ReadFile(h, rsp - 0x18, 0x10, rsp - 0x20, 0)`,
-    // then the buffer's first two bytes and its third are read.
+    // then the buffer's first two bytes and its third are read. The slot
+    // below it is passed by its address too: the callee may be given one
+    // object that holds both, so the buffer is no array of its own.
     let mut program = Program::new();
     program
         .adjust("rsp", -0x58)
@@ -994,22 +998,16 @@ fn readable_text_names_a_stack_buffer_and_drops_implicit_conversions() {
     let old = before.decompilation.text();
     let text = after.decompilation.text();
     assert!(old.contains("rsp - 0x18, 0x10, rsp - 0x20, 0)"), "{old}");
-    assert!(
-        text.contains("uint8_t buf_18[0x10]; /* rsp - 0x18, inferred: ReadFile argument 1"),
-        "{text}"
-    );
-    assert!(text.contains("buf_18, 0x10, rsp - 0x20, 0)"), "{text}");
-    assert!(text.contains("*(uint16_t*)buf_18"), "{text}");
-    assert!(text.contains("*(uint8_t*)(buf_18 + 2)"), "{text}");
-    // Only the declaration's comment still names the frame address.
-    assert_eq!(text.matches("rsp - 0x18").count(), 1, "{text}");
+    assert!(!text.contains("buf_"), "{text}");
+    assert!(text.contains("rsp - 0x18, 0x10, rsp - 0x20, 0)"), "{text}");
+    assert!(text.contains("*(uint8_t*)(rsp - 0x16)"), "{text}");
     // A zero-extended value needs no cast where C converts it the same.
     assert!(
         old.contains("*(uint64_t*)0x140005000 = (uint64_t)*(uint16_t*)(rsp - 0x18);"),
         "{old}"
     );
     assert!(
-        text.contains("*(uint64_t*)0x140005000 = *(uint16_t*)buf_18;"),
+        text.contains("*(uint64_t*)0x140005000 = *(uint16_t*)(rsp - 0x18);"),
         "{text}"
     );
     // RBX and R12 are left changed (the program saves neither), so the
@@ -1017,11 +1015,52 @@ fn readable_text_names_a_stack_buffer_and_drops_implicit_conversions() {
     assert!(text.contains(" = *(uint32_t*)(rsp - 0x20);"), "{text}");
     assert!(!text.contains("(uint64_t)*(uint32_t*)"), "{text}");
     let report = report(&after);
-    let buffer = typed_name(report, "buf_18").expect("the buffer");
-    assert_eq!(buffer.kind, "stack_buffer");
-    assert_eq!(buffer.ty, "uint8_t[0x10]");
-    assert_eq!(buffer.via, ["ReadFile"]);
-    assert!(buffer.role.contains("rsp - 0x18"), "{buffer:?}");
+    assert!(typed_name(report, "buf_18").is_none(), "{report:?}");
+}
+
+/// `memset(buf, 0, 16)` of a buffer nothing else names is an array; where a
+/// line reaches its bytes from the stack pointer and an index, both write
+/// the same bytes, which two objects of C would not.
+#[test]
+fn a_buffer_the_frame_is_indexed_beside_is_no_array_of_its_own() {
+    let shown = |indexed: bool| {
+        let mut program = Program::new();
+        program.adjust("rsp", -0x58);
+        if indexed {
+            program.push(Effect::Write {
+                destination: memory(
+                    EffectiveAddress::from(EffectiveAddressParts {
+                        index: based("rsi", 0).into_parts().base,
+                        scale: 4,
+                        ..based("rsp", 0x38).into_parts()
+                    }),
+                    32,
+                ),
+                value: read_bits("rdi", 32),
+                zero_extend_upper: false,
+            });
+        }
+        program
+            .address("rcx", "rsp", 0x40)
+            .set("rdx", 0)
+            .set("r8", 0x10)
+            .import_call(0x1_4000_3008, "msvcrt.dll", "memset")
+            .set("rax", 0)
+            .adjust("rsp", 0x58)
+            .ret();
+        let source = Library::new("pe", "x86_64");
+        let (after, _) = readable("buffer", &program.ir(), &source);
+        after.decompilation.text()
+    };
+    let alone = shown(false);
+    assert!(
+        alone.contains("uint8_t buf_18[0x10]; /* rsp - 0x18"),
+        "{alone}"
+    );
+    assert!(alone.contains("memset(buf_18, 0, 0x10)"), "{alone}");
+    let indexed = shown(true);
+    assert!(!indexed.contains("buf_"), "{indexed}");
+    assert!(indexed.contains("memset(rsp - 0x18, 0, 0x10)"), "{indexed}");
 }
 
 #[test]

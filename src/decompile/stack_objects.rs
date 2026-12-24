@@ -567,17 +567,9 @@ fn only_measured(line: &str, name: &str) -> bool {
         })
 }
 
-/// Gives the buffers the text declares for its library calls back their
-/// addresses (`uint8_t buf_90[0x78]; /* rsp - 0x90, inferred: .. */`,
-/// `super::readable_text`), where the text also uses the stack pointer for
-/// bytes of the frame: a pointer to those may reach the buffer's, or a
-/// pointer computed from one of them be one into it, and as C a buffer of
-/// its own is another object. So are two buffers: they may be parts of one
-/// array or structure that is passed by the address of the first. And the
-/// size is that of one library call, the least the buffer has: a function
-/// that is given its address may use more. Only a buffer that nothing but
-/// such calls name is one of its own.
-pub(super) fn join_buffers(lines: &mut Vec<String>, declaration: usize) {
+/// The buffers the text declares for its library calls that are parts of the
+/// frame other lines use ([`join_buffers`]): line, name, offset.
+fn buffers_of_the_frame(lines: &[String], declaration: usize) -> Vec<(usize, String, i64)> {
     let buffers: Vec<(usize, String, i64)> = lines
         .iter()
         .enumerate()
@@ -594,7 +586,7 @@ pub(super) fn join_buffers(lines: &mut Vec<String>, declaration: usize) {
         })
         .collect();
     if buffers.is_empty() {
-        return;
+        return buffers;
     }
     let mut uses = Vec::new();
     for (index, line) in lines.iter().enumerate().skip(declaration) {
@@ -614,8 +606,39 @@ pub(super) fn join_buffers(lines: &mut Vec<String>, declaration: usize) {
             .skip(declaration)
             .all(|line| only_measured(line, name))
     {
-        return;
+        return Vec::new();
     }
+    buffers
+}
+
+/// Whether the text declares a buffer whose bytes other lines may reach by
+/// another name ([`join_buffers`]). `sp` is the stack pointer's name.
+pub(super) fn declares_a_part_of_the_frame<'t>(
+    lines: impl Iterator<Item = &'t str>,
+    sp: &str,
+) -> bool {
+    let lines: Vec<String> = lines
+        .map(|line| match sp {
+            "rsp" => line.to_owned(),
+            _ => line.replace(sp, "rsp"),
+        })
+        .collect();
+    let declaration = super::guesses::declaration(&lines).unwrap_or(0);
+    !buffers_of_the_frame(&lines, declaration).is_empty()
+}
+
+/// Gives the buffers the text declares for its library calls back their
+/// addresses (`uint8_t buf_90[0x78]; /* rsp - 0x90, inferred: .. */`,
+/// `super::readable_text`), where the text also uses the stack pointer for
+/// bytes of the frame: a pointer to those may reach the buffer's, or a
+/// pointer computed from one of them be one into it, and as C a buffer of
+/// its own is another object. So are two buffers: they may be parts of one
+/// array or structure that is passed by the address of the first. And the
+/// size is that of one library call, the least the buffer has: a function
+/// that is given its address may use more. Only a buffer that nothing but
+/// such calls name is one of its own.
+pub(super) fn join_buffers(lines: &mut Vec<String>, declaration: usize) {
+    let buffers = buffers_of_the_frame(lines, declaration);
     for (_, name, offset) in &buffers {
         for line in lines.iter_mut().skip(declaration) {
             let ranges = code_ranges(line);
