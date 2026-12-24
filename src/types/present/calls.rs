@@ -464,7 +464,7 @@ impl Context<'_> {
                 let end = name.find(|c: char| !c.is_ascii_alphanumeric() && c != '_');
                 atomic.extend(slot_offset(&name[..end.unwrap_or(name.len())]));
             }
-            for (at, _, _) in stack_addresses(&code, self.stack_pointer) {
+            for (at, end_at, _) in stack_addresses(&code, self.stack_pointer) {
                 let Sum {
                     from,
                     to,
@@ -487,6 +487,10 @@ impl Context<'_> {
                         Some((bits / 8, false))
                     }
                 });
+                // The operand of an operation shown by name keeps its address:
+                // `src=*(uint32_t*)(rsp - 8 - 8)`.
+                let named = (from, to) == (at, end_at)
+                    && read.is_some_and(|(before, _)| !before.ends_with('='));
                 let bytes = access.map_or(1, |(size, _)| size);
                 let end = offset.saturating_add(bytes);
                 let mut found = false;
@@ -494,7 +498,7 @@ impl Context<'_> {
                     if offset < start.saturating_add(size) && start < end {
                         // A scalar has no elements an index chooses from.
                         found |= !indexed || size > bytes;
-                        if indexed || offset != start || access != Some((size, float)) {
+                        if indexed || !named || offset != start || access != Some((size, float)) {
                             self.aliased_slots.insert(start);
                         }
                     }

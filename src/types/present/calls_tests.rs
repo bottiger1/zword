@@ -880,3 +880,19 @@ fn a_stated_void_leaves_no_return_type_open() {
     assert_eq!(text[0], unknown);
     assert_eq!(text[3], "    return /*?*/ rdx;");
 }
+
+/// The operand of an operation the text names stays an address, which the
+/// name of the slot would not stand for: `count` is not what it reads.
+#[test]
+fn a_slot_a_named_operation_reads_keeps_its_address() {
+    let store = "    *(uint32_t*)(rsp - 0x20) = 1;";
+    for read in [
+        "    __x86_op(src=*(uint32_t*)(rsp - 8 - 0x18), &xmm0=v2);",
+        "    __x86_op(src=*(uint32_t*)(rsp - 0x20), &xmm0=v2);",
+        "    v1 = *(uint32_t*)(rsp - 8 - 0x18);",
+    ] {
+        let shown = shown_lines(&set(), &[store, read]);
+        let named = shown.iter().filter(|line| line.contains("count")).count();
+        assert!(named == 0 || named == 2, "{shown:?}");
+    }
+}
