@@ -174,6 +174,13 @@ struct Types {
     signatures: HashMap<u64, Signature>,
     variables: HashMap<u64, HashMap<String, Ty>>,
     globals: HashMap<u64, Ty>,
+    /// The type of the bytes at an address inside a global.
+    inside: HashMap<u64, Ty>,
+    /// Results that come back in memory, by entry.
+    in_memory: Vec<u64>,
+    /// `Puppy` begins with a `Dog`, and the offsets of the virtual functions
+    /// only it has.
+    puppy_slots: Vec<i64>,
 }
 
 impl Types {
@@ -228,7 +235,44 @@ impl Stated for Types {
     }
 
     fn pointee_size(&self, pointer: &Ty) -> Option<u64> {
-        (*pointer == named("Dog")).then_some(16)
+        match pointer {
+            pointer if *pointer == named("Dog") => Some(16),
+            pointer if *pointer == named("Puppy") => Some(32),
+            _ => None,
+        }
+    }
+
+    fn begins(&self, outer: &Ty, inner: &Ty) -> bool {
+        *outer == named("Puppy") && *inner == named("Dog")
+    }
+
+    fn inside_global(&self, address: u64, _: Option<u64>) -> Option<Ty> {
+        self.inside.get(&address).cloned()
+    }
+
+    fn structure(&self, name: &str) -> Option<Ty> {
+        Some(named(name))
+    }
+
+    fn result(&self, signature: &Signature) -> Option<Ty> {
+        let ret = signature.ret.clone()?;
+        let in_memory = self
+            .in_memory
+            .iter()
+            .any(|entry| self.signatures.get(entry) == Some(signature));
+        Some(if in_memory {
+            Ty::Pointer {
+                to: Box::new(ret),
+                size: 8,
+                reference: false,
+            }
+        } else {
+            ret
+        })
+    }
+
+    fn has_virtual(&self, pointer: &Ty, offset: i64) -> bool {
+        *pointer == named("Puppy") && self.puppy_slots.contains(&offset)
     }
 
     fn global(&self, address: u64) -> Option<Ty> {
@@ -240,6 +284,10 @@ impl Stated for Types {
 struct Graph {
     bodies: HashMap<u64, Arc<Body>>,
     callers: HashMap<u64, Vec<(u64, u64)>>,
+    /// The classes whose objects begin with a table, by its address.
+    tables: HashMap<u64, &'static str>,
+    /// The classes type information describes, by its address.
+    described: HashMap<u64, &'static str>,
 }
 
 impl Graph {
@@ -264,6 +312,15 @@ impl World for Graph {
 
     fn callers(&self, entry: u64) -> Option<Vec<(u64, u64)>> {
         self.callers.get(&entry).cloned()
+    }
+
+    fn table_class(&self, address: u64) -> Option<String> {
+        self.tables.get(&address).map(|name| (*name).to_owned())
+    }
+
+    fn converted_class(&self, globals: &[Option<u64>]) -> Option<String> {
+        let to = globals.iter().flatten().last()?;
+        self.described.get(to).map(|name| (*name).to_owned())
     }
 }
 
@@ -840,4 +897,232 @@ fn globals_and_stores_carry_types() {
     let mut types = Types::default().sign(0x1000, None, &[named("Dog")]);
     let found = solved(&graph, &mut types, 0x1000, MAX_DEPTH);
     assert_eq!(found, one("v4", named("Dog")));
+}
+
+/// `&g` as the printer writes it: one token holds the `&`, and a conversion
+/// before it.
+fn with_addresses(text: &str) -> SourceLine {
+    let mut line = stored(text, None);
+    for token in &mut line.tokens {
+        if token.kind != TokenKind::Global {
+            continue;
+        }
+        let end = token.start as usize + usize::from(token.len);
+        for lead in ["(uint64_t)&", "&"] {
+            if text[..token.start as usize].ends_with(lead) {
+                let address = u64::from_str_radix(&text[token.start as usize + 2..end], 16);
+                token.start -= lead.len() as u32;
+                token.len += lead.len() as u16;
+                token.entity = Some(EntityRef::Address {
+                    address: address.unwrap(),
+                });
+                break;
+            }
+        }
+    }
+    line.tokens
+        .retain(|token| &text[token.start as usize..][..usize::from(token.len)] != "uint64_t");
+    line
+}
+
+/// The types found in a function of these lines, with addresses of globals
+/// in one token.
+fn solved_lines(mut graph: Graph, types: &mut Types, lines: &[&str]) -> Vec<(String, Ty)> {
+    let lines: Vec<SourceLine> = lines
+        .iter()
+        .map(|line| {
+            if line.contains('&') {
+                with_addresses(line)
+            } else {
+                stored(line, None)
+            }
+        })
+        .collect();
+    let body = Body::read(&lines, 0x1000, 8);
+    graph.bodies.insert(0x1000, Arc::new(body));
+    solved(&graph, types, 0x1000, MAX_DEPTH)
+}
+
+#[test]
+fn the_address_of_a_global_is_read_from_its_one_token() {
+    let line = with_addresses("    uint64_t v1 = (uint64_t)&g_5000;");
+    let body = Body::read(&[line], 0x1000, 8);
+    assert_eq!(
+        body.vars["v1"].writes,
+        [Write::Global {
+            at: 0x5000,
+            address: true
+        }]
+    );
+}
+
+#[test]
+fn a_member_of_a_global_structure_gives_its_type() {
+    let lines = [
+        "void sub_1000() {",
+        "    uint64_t v1 = g_5008;",
+        "    uint64_t v2 = g_5010;",
+        "}",
+    ];
+    let mut types = Types::default();
+    types.inside.insert(0x5008, named("Dog"));
+    // `int`: no pointer to a structure.
+    types.inside.insert(0x5010, int());
+    assert_eq!(
+        solved_lines(Graph::default(), &mut types, &lines),
+        one("v1", named("Dog"))
+    );
+}
+
+#[test]
+fn a_result_in_memory_is_a_pointer_to_it() {
+    let dog = Ty::Named {
+        kind: DefKind::Struct,
+        name: "Dog".into(),
+    };
+    let lines = ["void sub_1000() {", "    uint64_t v1 = sub_300();", "}"];
+    let mut types = Types::default().sign(0x300, Some(dog.clone()), &[]);
+    types.in_memory.push(0x300);
+    assert_eq!(
+        solved_lines(Graph::default(), &mut types, &lines),
+        one("v1", named("Dog"))
+    );
+    // In registers it is no pointer.
+    let mut types = Types::default().sign(0x300, Some(dog), &[]);
+    assert_eq!(
+        solved_lines(Graph::default(), &mut types, &lines),
+        Vec::new()
+    );
+}
+
+#[test]
+fn the_tables_stored_in_an_object_say_its_class() {
+    let graph = || Graph {
+        tables: HashMap::from([(0x7000, "Dog"), (0x7100, "Puppy"), (0x7200, "Cat")]),
+        ..Graph::default()
+    };
+    let object = |lines: &[&str]| solved_lines(graph(), &mut Types::default(), lines);
+    // The constructor of the base stores its table first; a destructor last.
+    for (first, second) in [("7000", "7100"), ("7100", "7000")] {
+        assert_eq!(
+            object(&[
+                "void sub_1000() {",
+                "    uint64_t v1 = sub_900(0x20);",
+                &format!("    *(uint64_t*)v1 = (uint64_t)&g_{first};"),
+                &format!("    *(uint64_t*)v1 = (uint64_t)&g_{second};"),
+                "}",
+            ]),
+            one("v1", named("Puppy"))
+        );
+    }
+    // Two classes that are no bases of each other, a table that is not at
+    // the start, an address that is no table, and a compare: nothing.
+    for lines in [
+        [
+            "    *(uint64_t*)v1 = (uint64_t)&g_7000;",
+            "    *(uint64_t*)v1 = (uint64_t)&g_7200;",
+        ],
+        ["    *(uint64_t*)(v1 + 8) = (uint64_t)&g_7000;", "    ;"],
+        ["    *(uint64_t*)v1 = (uint64_t)&g_7300;", "    ;"],
+        ["    *(uint64_t*)v1 == (uint64_t)&g_7000;", "    ;"],
+    ] {
+        assert_eq!(
+            object(&[
+                "void sub_1000() {",
+                "    uint64_t v1 = sub_900(0x20);",
+                lines[0],
+                lines[1],
+                "}",
+            ]),
+            Vec::new(),
+            "{lines:?}"
+        );
+    }
+    // One of two objects a variable holds says nothing of the other.
+    assert_eq!(
+        object(&[
+            "void sub_1000() {",
+            "    uint64_t v1 = sub_900(0x20);",
+            "    *(uint64_t*)v1 = (uint64_t)&g_7000;",
+            "    v1 = sub_900(0x20);",
+            "}",
+        ]),
+        Vec::new()
+    );
+}
+
+#[test]
+fn a_dynamic_cast_gives_the_class_it_converts_to() {
+    let graph = || Graph {
+        described: HashMap::from([(0x7000, "Cat"), (0x7100, "Dog")]),
+        ..Graph::default()
+    };
+    let lines = |callee: &str| {
+        [
+            "void sub_1000(uint64_t rdi) {".to_owned(),
+            format!("    uint64_t v1 = {callee}(rdi, &g_7000, &g_7100, 0);"),
+            "}".to_owned(),
+        ]
+    };
+    let found = |callee: &str| {
+        let lines = lines(callee);
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut body: Vec<SourceLine> = lines.iter().map(|line| stored(line, None)).collect();
+        body[1] = with_addresses(lines[1]);
+        // The import by the name the image gives it.
+        for token in &mut body[1].tokens {
+            if &lines[1][token.start as usize..][..usize::from(token.len)] == callee {
+                token.kind = TokenKind::Import;
+                token.entity = Some(EntityRef::Address { address: 0xf000 });
+            }
+        }
+        let mut graph = graph();
+        let body = Body::read(&body, 0x1000, 8);
+        graph.bodies.insert(0x1000, Arc::new(body));
+        solved(&graph, &mut Types::default(), 0x1000, MAX_DEPTH)
+    };
+    assert_eq!(found("__dynamic_cast"), one("v1", named("Dog")));
+    assert_eq!(found("__RTDynamicCast"), one("v1", named("Dog")));
+    // Another function of the same arguments.
+    assert_eq!(found("q_compare"), Vec::new());
+}
+
+#[test]
+fn a_downcast_goes_as_far_as_the_text_reads() {
+    // The variable holds the member of type `Dog *` and goes to a function
+    // of `Puppy *`.
+    let found = |line: &str, slots: &[i64]| {
+        let mut types =
+            Types::default()
+                .sign(FEED, None, &[named("Puppy")])
+                .sign(0x300, None, &[named("Dog")]);
+        types.puppy_slots = slots.to_vec();
+        types
+            .signatures
+            .insert(0x1000, types.signatures[&0x300].clone());
+        solved_lines(
+            Graph::default(),
+            &mut types,
+            &[
+                "void sub_1000(uint64_t rdi) {",
+                "    uint64_t v1 = *(uint64_t*)(rdi + 8);",
+                "    sub_100(v1);",
+                "    sub_300(v1);",
+                line,
+                "}",
+            ],
+        )
+    };
+    // Past the end of a `Dog`: a `Puppy`.
+    assert_eq!(
+        found("    v2 = *(uint64_t*)(v1 + 0x18);", &[]),
+        one("v1", named("Puppy"))
+    );
+    // Within a `Dog`, but a call of a virtual function that only a `Puppy`
+    // has; of one that neither is known to have, the class it certainly is.
+    let call = "    (**(uint64_t*)(*(uint64_t*)(v1) + 0x20))(v1);";
+    assert_eq!(found(call, &[0x20]), one("v1", named("Puppy")));
+    assert_eq!(found(call, &[]), one("v1", named("Dog")));
+    // Past the end of both: neither.
+    assert_eq!(found("    v2 = *(uint64_t*)(v1 + 0x40);", &[]), Vec::new());
 }

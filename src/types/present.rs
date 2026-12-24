@@ -2728,6 +2728,14 @@ impl flow::World for Here<'_> {
     fn callers(&self, entry: u64) -> Option<Vec<(u64, u64)>> {
         self.neighbours?.callers(entry)
     }
+
+    fn table_class(&self, address: u64) -> Option<String> {
+        self.neighbours?.table_class(address)
+    }
+
+    fn converted_class(&self, globals: &[Option<u64>]) -> Option<String> {
+        self.neighbours?.converted_class(globals)
+    }
 }
 
 /// Integer, pointer or enum: passed in an integer argument register.
@@ -6936,6 +6944,13 @@ impl Context<'_> {
         // The operand of `&` is the object, no value: a conversion of it
         // would name none (`*(uint8_t*)&s->flags`).
         if matches!(read, Read::Integer { .. } | Read::Float) && text[..start].ends_with('&') {
+            // What begins with a table's address is the object that has it.
+            if let Some(object) = member.strip_suffix(virtuals::TABLE) {
+                return Some(match object.strip_suffix("->") {
+                    Some(pointer) => format!("*{pointer}"),
+                    None => object.strip_suffix('.').unwrap_or(&member).to_owned(),
+                });
+            }
             return Some(member);
         }
         enum Fit {
@@ -10394,6 +10409,47 @@ impl flow::Stated for Context<'_> {
             .map(|(_, ty)| ty)
     }
 
+    fn inside_global(&self, address: u64, bytes: Option<u64>) -> Option<Ty> {
+        let (start, ty) = self.typed_global(address)?;
+        let offset = i64::try_from(address - start).ok()?;
+        self.scaled_member(&ty, offset, &[], bytes, &[], &[])
+            .map(|(_, ty)| ty)
+    }
+
+    fn structure(&self, name: &str) -> Option<Ty> {
+        let to = Ty::Named {
+            kind: DefKind::Struct,
+            name: name.to_owned(),
+        };
+        self.size_of(&to).filter(|size| *size > 0)?;
+        Some(Ty::Pointer {
+            to: Box::new(to),
+            size: self.abi.pointer_size,
+            reference: false,
+        })
+    }
+
+    fn result(&self, signature: &Signature) -> Option<Ty> {
+        match self.hidden_return(signature) {
+            Ok(None) => signature.ret.clone(),
+            Ok(Some(_)) => Some(Ty::Pointer {
+                to: Box::new(signature.ret.clone()?),
+                size: self.abi.pointer_size,
+                reference: false,
+            }),
+            Err(()) => None,
+        }
+    }
+
+    fn converts(&self, address: u64) -> bool {
+        self.function_name(address)
+            .is_some_and(|name| flow::converts(&name))
+    }
+
+    fn has_virtual(&self, pointer: &Ty, offset: i64) -> bool {
+        self.virtual_at(pointer, offset).is_some()
+    }
+
     fn virtual_function(&self, pointer: &Ty, offset: i64) -> Option<Signature> {
         self.virtual_at(pointer, offset)
             .map(|function| function.signature)
@@ -11188,7 +11244,12 @@ impl Context<'_> {
         size: u64,
     ) -> Option<(Vec<layout::PathStep>, Ty)> {
         match layout::member_at_checked(def, offset, size, &self.abi, &self.resolvers) {
-            Ok(found) => found.map(|(path, ty)| (self.without_bases(def, path), ty)),
+            // A class of nothing but its table is as large as that.
+            Ok(Some((path, ty))) => self
+                .aggregate(&ty)
+                .and_then(|_| self.table_member(def, offset, size))
+                .or_else(|| Some((self.without_bases(def, path), ty))),
+            Ok(None) => self.table_member(def, offset, size),
             Err(layout::MemberLookupCut) => {
                 self.member_lookups_cut += 1;
                 None

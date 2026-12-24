@@ -158,6 +158,9 @@ pub(crate) enum Sink {
     Global(u64),
     /// `<access through base at offset, pointer-wide> = v;`
     Store { base: String, offset: i64 },
+    /// `*(uint64_t*)v = &g;`: what `v` points to begins with the address of
+    /// the global, a class's table where it is one.
+    Begins(u64),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -221,6 +224,10 @@ pub(crate) struct Call {
     /// Each argument that is one variable (with at most a cast to a
     /// pointer-wide type), in printed order.
     pub args: Vec<Option<String>>,
+    /// The global each argument is the address of, in the same order.
+    pub globals: Vec<Option<u64>>,
+    /// The text calls the runtime's `dynamic_cast` by its name.
+    pub converts: bool,
     /// An argument is `?` or marked `/*?*/`: the callee may take fewer. What
     /// is marked is none of `args`.
     pub doubtful: bool,
@@ -472,6 +479,36 @@ impl<'l> Line<'l> {
         let name = self.text.get(self.span(index))?.strip_prefix("g_")?;
         u64::from_str_radix(name, 16).ok()
     }
+
+    /// The global `range` is the address of (`&g`). The token of an address
+    /// holds the `&`, and a conversion before it.
+    fn address(&self, range: &Range<usize>) -> Option<u64> {
+        let name = self.text.get(range.clone())?.strip_prefix('&')?;
+        let start = range.end - name.len();
+        let mut found = (0..self.tokens.len()).filter(|&index| {
+            let span = self.span(index);
+            span.start < range.end && range.start < span.end
+        });
+        let (Some(index), None) = (found.next(), found.next()) else {
+            return None;
+        };
+        let span = self.span(index);
+        if self.tokens[index].kind != TokenKind::Global
+            || span.end != range.end
+            || !matches!(self.text.get(span.start..start)?, "" | "&" | "(uint64_t)&")
+        {
+            return None;
+        }
+        match self.tokens[index].entity {
+            Some(EntityRef::Address { address }) => Some(address),
+            _ => u64::from_str_radix(name.strip_prefix("g_")?, 16).ok(),
+        }
+    }
+}
+
+/// Whether `name` is the runtime's function behind `dynamic_cast`.
+pub(crate) fn converts(name: &str) -> bool {
+    matches!(name, "__RTDynamicCast" | "__dynamic_cast")
 }
 
 impl Body {
@@ -627,6 +664,7 @@ impl Body {
             let mut doubtful = false;
             let mut open = false;
             let mut args = Vec::new();
+            let mut globals = Vec::new();
             for (at, part) in parts.iter().enumerate().filter(|_| !empty) {
                 let (range, unsure) = bare(text, part.clone());
                 if !unsure && at > 0 && at + 1 == parts.len() && &text[range.clone()] == "?" {
@@ -635,6 +673,7 @@ impl Body {
                 }
                 doubtful |= unsure || &text[range.clone()] == "?";
                 let range = line.uncast(range, pointer_bytes);
+                globals.push(line.address(&range).filter(|_| !unsure));
                 args.push(
                     line.lone(&range)
                         .filter(|&found| line.variable(found) && !unsure)
@@ -647,6 +686,8 @@ impl Body {
             self.calls.push(Call {
                 callee,
                 args,
+                globals,
+                converts: converts(&text[range.clone()]),
                 doubtful,
                 open,
                 sites: Vec::new(),
@@ -848,10 +889,11 @@ impl Body {
             return;
         }
         let value = line.uncast(value, pointer_bytes);
-        let Some(found) = line.lone(&value).filter(|&found| line.variable(found)) else {
+        let table = line.address(&value);
+        let found = line.lone(&value).filter(|&found| line.variable(found));
+        if found.is_none() && table.is_none() {
             return;
-        };
-        let name = text[line.span(found)].to_owned();
+        }
         let sink = if let Some(at) = line.lone(&place).and_then(|token| line.global(token)) {
             Sink::Global(at)
         } else {
@@ -883,7 +925,16 @@ impl Body {
                 _ => return,
             }
         };
-        self.var(&name).sinks.push(sink);
+        match (found, table, sink) {
+            (Some(found), _, sink) => {
+                let name = text[line.span(found)].to_owned();
+                self.var(&name).sinks.push(sink);
+            }
+            (None, Some(table), Sink::Store { base, offset: 0 }) => {
+                self.var(&base).sinks.push(Sink::Begins(table));
+            }
+            _ => {}
+        }
     }
 
     /// The value written by `v = <range>`.
@@ -908,12 +959,11 @@ impl Body {
             return Write::Copy(text[line.span(found)].to_owned());
         }
         // A global, or its address.
-        let (global, address) = match value.strip_prefix('&') {
-            Some(rest) => (range.end - rest.len()..range.end, true),
-            None => (range.clone(), false),
-        };
-        if let Some(at) = line.lone(&global).and_then(|found| line.global(found)) {
-            return Write::Global { at, address };
+        if let Some(at) = line.address(&range) {
+            return Write::Global { at, address: true };
+        }
+        if let Some(at) = line.lone(&range).and_then(|found| line.global(found)) {
+            return Write::Global { at, address: false };
         }
         if let Some(&(_, _, call)) = calls
             .iter()
@@ -1009,15 +1059,13 @@ impl Body {
         if sum.terms.len() < 2 && !load && sum.offset <= 0 {
             return None;
         }
-        let mut address = false;
-        let terms = sum
+        let terms: Vec<_> = sum
             .terms
             .iter()
             .map(|term| {
                 let write = (term.scale == 1 && term.wide)
                     .then(|| self.value(line, term.start..term.end, calls, pointer_bytes))
                     .filter(|write| !matches!(write, Write::Value | Write::Null));
-                address |= write.is_some();
                 let name = &line.text[term.start..term.end];
                 let bounds = self
                     .ranges
@@ -1025,7 +1073,10 @@ impl Body {
                 (term.scale, write, bounds)
             })
             .collect();
-        address.then_some(Write::Scaled {
+        // Multiples alone are no address: what adds one to an address reaches
+        // the elements by the values it is of.
+        let address = terms.iter().any(|(_, write, _)| write.is_some());
+        (address || !load && !terms.is_empty()).then_some(Write::Scaled {
             terms,
             offset: sum.offset,
             load,
@@ -1186,6 +1237,25 @@ pub(crate) trait Facts {
     fn pointee_size(&self, pointer: &Ty) -> Option<u64>;
     /// The type the set states for the global at `address`.
     fn global(&self, address: u64) -> Option<Ty>;
+    /// The type of the `bytes` bytes at `address` inside a global the set
+    /// types, or of the outermost element or member that starts there.
+    fn inside_global(&self, _address: u64, _bytes: Option<u64>) -> Option<Ty> {
+        None
+    }
+    /// A pointer to the class whose objects begin with the address of the
+    /// table at `address`.
+    fn object_of(&self, _address: u64) -> Option<Ty> {
+        None
+    }
+    /// What a call returns that is one of the runtime's `dynamic_cast`.
+    fn cast_result(&self, _call: &Call) -> Option<Ty> {
+        None
+    }
+    /// Whether the table an object of `pointer` begins with is known to have
+    /// a function at `offset`.
+    fn has_virtual(&self, _pointer: &Ty, _offset: i64) -> bool {
+        false
+    }
     /// Parameter `index` of the virtual function whose entry is at `offset`
     /// of the table an object of `pointer` begins with, for a call printed
     /// with `count` arguments.
@@ -1330,6 +1400,16 @@ impl Solver<'_, '_> {
             .facts
             .callee_return(callee)
             .filter(|fact| self.facts.travels(&fact.ty))
+            .or_else(|| {
+                let ty = self
+                    .facts
+                    .cast_result(&self.body.calls[call])
+                    .filter(|ty| self.facts.travels(ty))?;
+                Some(Fact {
+                    ty,
+                    chain: vec!["the class a dynamic_cast converts to".into()],
+                })
+            })
             .map(|fact| fact.then(format!("holds the result of 0x{callee:x}")));
         self.callee_returns.insert(call, found.clone());
         found
@@ -1338,7 +1418,15 @@ impl Solver<'_, '_> {
     /// The type of the global at `at` the set states (a pointer to it for
     /// its `address`), when that travels.
     fn global(&self, at: u64, address: bool) -> Option<Fact> {
-        let ty = self.facts.global(at)?;
+        let inside = |bytes| self.facts.inside_global(at, bytes);
+        let whole = self.facts.global(at);
+        let ty = if address {
+            whole.or_else(|| inside(None))?
+        } else {
+            whole
+                .filter(|ty| self.facts.travels(ty))
+                .or_else(|| inside(Some(self.pointer_bytes)))?
+        };
         let (ty, step) = if address {
             (
                 Ty::Pointer {
@@ -1566,6 +1654,94 @@ impl Solver<'_, '_> {
         .then_some(derived)
     }
 
+    /// The class of the object `var` points to, by the tables the text stores
+    /// at its start.
+    fn object(&self, var: &Evidence) -> Option<Fact> {
+        let mut found: Option<Fact> = None;
+        for sink in &var.sinks {
+            let Sink::Begins(at) = sink else {
+                continue;
+            };
+            let Some(ty) = self.facts.object_of(*at) else {
+                continue;
+            };
+            let derives = |outer: &Ty, inner: &Ty| {
+                self.facts.same(outer, inner) || self.facts.begins(outer, inner)
+            };
+            match &found {
+                Some(known) if derives(&known.ty, &ty) => {}
+                Some(known) if !derives(&ty, &known.ty) => return None,
+                _ => {
+                    found = Some(Fact {
+                        ty,
+                        chain: vec![format!("begins with the class's table at 0x{at:x}")],
+                    });
+                }
+            }
+        }
+        found.filter(|fact| self.facts.travels(&fact.ty))
+    }
+
+    /// Of `types` that are each the base at the start of the next, the first
+    /// that has all the text reads through the variable: the source converts
+    /// a pointer to a base class to one of a derived class on the way
+    /// (`static_cast<Derived *>(entry->base)`), and what the text reads says
+    /// how far.
+    fn on_one_line<'f>(
+        &self,
+        name: &str,
+        var: &Evidence,
+        types: &[&'f Fact],
+        written: &[Fact],
+    ) -> Option<&'f Fact> {
+        let mut line: Vec<&Fact> = types.to_vec();
+        line.sort_by_key(|fact| {
+            types
+                .iter()
+                .filter(|other| self.facts.begins(&fact.ty, &other.ty))
+                .count()
+        });
+        if !line
+            .windows(2)
+            .all(|pair| self.facts.begins(&pair[1].ty, &pair[0].ty))
+        {
+            return None;
+        }
+        // It is no base of all that is written to it.
+        line.retain(|fact| {
+            written.is_empty()
+                || written.iter().any(|given| {
+                    self.facts.same(&fact.ty, &given.ty) || self.facts.begins(&fact.ty, &given.ty)
+                })
+        });
+        let high = var.reach.map_or(0, |(_, high)| high);
+        let slots: Vec<i64> = self
+            .body
+            .calls
+            .iter()
+            .filter_map(|call| match &call.callee {
+                Callee::Slot { table, offset } => {
+                    (self.body.object(table)? == Write::Copy(name.to_owned())).then_some(*offset)
+                }
+                Callee::At(_) => None,
+            })
+            .collect();
+        let reads = |fact: &Fact| {
+            self.facts
+                .pointee_size(&fact.ty)
+                .is_some_and(|size| u64::try_from(high).is_ok_and(|high| high <= size))
+        };
+        let calls = |fact: &Fact| {
+            slots
+                .iter()
+                .all(|offset| self.facts.has_virtual(&fact.ty, *offset))
+        };
+        line.iter()
+            .find(|fact| reads(fact) && calls(fact))
+            .or_else(|| line.iter().find(|fact| reads(fact)))
+            .copied()
+    }
+
     /// One pass: each variable's type from the types `found` so far. With
     /// `strict`, a variable written by more than one value keeps a type
     /// only when every write gives it.
@@ -1606,9 +1782,15 @@ impl Solver<'_, '_> {
                     offered.push(fact.clone());
                 }
             }
+            // The most derived class whose table the text stores at it: its
+            // constructor stores those of its bases first.
+            if let Some(object) = self.object(var) {
+                offered.push(object);
+            }
             let written = offered.len();
             for sink in &var.sinks {
                 let fact = match sink {
+                    Sink::Begins(_) => None,
                     Sink::Argument { call, index } => self.argument(*call, *index, found),
                     Sink::Returned => self
                         .own_return
@@ -1660,6 +1842,11 @@ impl Solver<'_, '_> {
                     self.derived(name, var, &offered[..written], &offered[written..])
             {
                 types = vec![derived];
+                cast = true;
+            } else if types.len() > 1
+                && let Some(one) = self.on_one_line(name, var, &types, &offered[..written])
+            {
+                types = vec![one];
                 cast = true;
             }
             match types.as_slice() {
@@ -1816,6 +2003,16 @@ pub(crate) trait World {
     fn bound(&self, _address: u64) -> Option<u64> {
         None
     }
+    /// The type of the set that is the class whose objects begin with the
+    /// address of the table at `address`, by the image's type information.
+    fn table_class(&self, _address: u64) -> Option<String> {
+        None
+    }
+    /// The type of the set that is the class the runtime's `dynamic_cast`
+    /// converts to, called with the addresses of `globals`.
+    fn converted_class(&self, _globals: &[Option<u64>]) -> Option<String> {
+        None
+    }
     /// Whether the text is shown in the readable view, which marks its
     /// guesses (`crate::decompile::guesses`).
     fn readable(&self) -> bool {
@@ -1912,6 +2109,27 @@ pub(crate) trait Stated {
     /// The type the set states for the global at `address`.
     fn global(&self, _address: u64) -> Option<Ty> {
         None
+    }
+    /// See [`Facts::inside_global`].
+    fn inside_global(&self, _address: u64, _bytes: Option<u64>) -> Option<Ty> {
+        None
+    }
+    /// A pointer to the structure `name` of the set.
+    fn structure(&self, _name: &str) -> Option<Ty> {
+        None
+    }
+    /// What a call of a function of `signature` returns in the integer result
+    /// register: the address of the result where it comes back in memory.
+    fn result(&self, signature: &super::model::Signature) -> Option<Ty> {
+        signature.ret.clone()
+    }
+    /// Whether the function at `address` is the runtime's `dynamic_cast`.
+    fn converts(&self, _address: u64) -> bool {
+        false
+    }
+    /// See [`Facts::has_virtual`].
+    fn has_virtual(&self, _pointer: &Ty, _offset: i64) -> bool {
+        false
     }
     /// The prototype of the virtual function whose entry is at `offset` of
     /// the table an object of `pointer` begins with.
@@ -2150,7 +2368,11 @@ impl Facts for Function<'_, '_> {
     fn callee_return(&mut self, callee: u64) -> Option<Fact> {
         if let Some(signature) = self.propagator.stated.signature(callee) {
             return Some(Fact {
-                ty: signature.ret(),
+                ty: self
+                    .propagator
+                    .stated
+                    .result(&signature)
+                    .unwrap_or(Ty::Void),
                 chain: vec![format!("result of 0x{callee:x} as the set types it")],
             });
         }
@@ -2213,10 +2435,33 @@ impl Facts for Function<'_, '_> {
     }
 
     fn virtual_return(&self, pointer: &Ty, offset: i64) -> Option<Ty> {
-        self.propagator
-            .stated
-            .virtual_function(pointer, offset)?
-            .ret
+        let stated = &self.propagator.stated;
+        stated.result(&stated.virtual_function(pointer, offset)?)
+    }
+
+    fn inside_global(&self, address: u64, bytes: Option<u64>) -> Option<Ty> {
+        self.propagator.stated.inside_global(address, bytes)
+    }
+
+    fn object_of(&self, address: u64) -> Option<Ty> {
+        let class = self.propagator.world.table_class(address)?;
+        self.propagator.stated.structure(&class)
+    }
+
+    fn cast_result(&self, call: &Call) -> Option<Ty> {
+        let named = || {
+            let callee = call.callee.address();
+            callee.is_some_and(|callee| self.propagator.stated.converts(callee))
+        };
+        if !call.converts && !named() {
+            return None;
+        }
+        let class = self.propagator.world.converted_class(&call.globals)?;
+        self.propagator.stated.structure(&class)
+    }
+
+    fn has_virtual(&self, pointer: &Ty, offset: i64) -> bool {
+        self.propagator.stated.has_virtual(pointer, offset)
     }
 }
 
@@ -2385,6 +2630,14 @@ impl World for Stored<'_> {
             }
         };
         image.elf_bound_definition(&slots, address)
+    }
+
+    fn table_class(&self, address: u64) -> Option<String> {
+        crate::classes::fields::type_of_table(self.session, address)
+    }
+
+    fn converted_class(&self, globals: &[Option<u64>]) -> Option<String> {
+        crate::classes::fields::type_converted_to(self.session, globals)
     }
 
     fn text(&self, entry: u64) -> Option<Text> {

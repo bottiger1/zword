@@ -5,13 +5,18 @@
 //! the object, so the call reads `v5->__vftable->name(v5)`, by the member
 //! function that has the entry in the class `v5` points to.
 
-use super::{Context, LineEdit, fields, own};
+use super::bases::is_base;
+use super::{Context, LineEdit, PathStep, fields, own};
 use crate::annotations::inferred_names::{group, identifiers};
 use crate::types::flow;
+use crate::types::layout;
 use crate::types::model::{DefKind, Ty, TypeDef, Virtual};
 
 /// The most classes looked at for one table.
 const MAX_CLASSES: usize = 64;
+
+/// What the text calls the address of its class's table in an object.
+pub(super) const TABLE: &str = "__vftable";
 
 impl Context<'_> {
     /// The classes at the start of `ty`, itself first, down to the one that
@@ -38,6 +43,33 @@ impl Context<'_> {
     /// declares it does. A destructor has no prototype a call follows: the
     /// compiler passes it what the source does not say.
     pub(super) fn virtual_at(&self, pointer: &Ty, offset: i64) -> Option<Virtual> {
+        self.entry_at(pointer, offset)
+            .filter(|function| !function.name.starts_with('~'))
+    }
+
+    /// The name of the function the entry calls. The entry of a destructor
+    /// has no function of the source: cl puts there one that takes a flag,
+    /// destroys the object or an array of them and frees the memory, which
+    /// its debug information calls `__vecDelDtor`.
+    fn entry_name(&self, pointer: &Ty, offset: i64) -> Option<String> {
+        let function = self.entry_at(pointer, offset)?;
+        if !function.name.starts_with('~') {
+            return Some(function.name);
+        }
+        let Ty::Pointer { to, .. } = self.strip(pointer) else {
+            return None;
+        };
+        let classes = self.table_at_start(&to, &mut { MAX_CLASSES })?;
+        // GCC has two entries for it, and its member for the table.
+        let gcc = classes
+            .last()?
+            .fields
+            .iter()
+            .any(|field| field.name.starts_with("_vptr"));
+        (layout::is_windows(&self.abi) && !gcc).then(|| "__vecDelDtor".to_owned())
+    }
+
+    fn entry_at(&self, pointer: &Ty, offset: i64) -> Option<Virtual> {
         let offset = u64::try_from(offset).ok()?;
         let Ty::Pointer { to, .. } = self.strip(pointer) else {
             return None;
@@ -53,12 +85,85 @@ impl Context<'_> {
             let (function, more) = (here.next(), here.next());
             match (&named, function) {
                 _ if more.is_some() => return None,
-                (Some(known), Some(function)) if known.name != function.name => return None,
+                (Some(known), Some(function))
+                    if known.name != function.name
+                        // Each class names its destructor after itself.
+                        && !(known.name.starts_with('~') && function.name.starts_with('~')) =>
+                {
+                    return None;
+                }
                 (None, function) => named = function,
                 _ => {}
             }
         }
-        named.filter(|function| !function.name.starts_with('~'))
+        named
+    }
+
+    /// The object in a `def` that begins at `offset` with the address of its
+    /// class's virtual table, and its type; no path and no type for the `def`
+    /// itself. Without the bases that begin where the object does, whose
+    /// table it is too.
+    fn object_with_table(&self, def: &TypeDef, offset: u64) -> Option<(Vec<PathStep>, Option<Ty>)> {
+        let mut class = def.clone();
+        let mut offset = offset;
+        let mut path: Vec<PathStep> = Vec::new();
+        // The steps up to the last that leads past the start of a class.
+        let mut kept = 0;
+        let mut object = None;
+        for _ in 0..MAX_CLASSES {
+            if class.kind != DefKind::Struct {
+                return None;
+            }
+            if class.virtual_table && offset == 0 {
+                path.truncate(kept);
+                return Some((self.without_bases(def, path), object));
+            }
+            // One member there, no bytes of two.
+            let mut there = class.fields.iter().filter(|field| {
+                field.bits.is_none()
+                    && field.offset <= offset
+                    && self
+                        .size_of(&field.ty)
+                        .is_some_and(|size| offset - field.offset < size)
+            });
+            let (Some(field), None) = (there.next(), there.next()) else {
+                return None;
+            };
+            if !field.name.is_empty() {
+                path.push(PathStep::Field(field.name.clone()));
+            }
+            if field.offset != 0 || !is_base(&field.name) {
+                kept = path.len();
+                object = Some(field.ty.clone());
+            }
+            offset -= field.offset;
+            let next = self.aggregate(&field.ty)?;
+            class = next;
+        }
+        None
+    }
+
+    /// The address of a virtual table at `offset` of `def`. A PDB lists the
+    /// table and no member for it.
+    pub(super) fn table_member(
+        &self,
+        def: &TypeDef,
+        offset: u64,
+        size: u64,
+    ) -> Option<(Vec<PathStep>, Ty)> {
+        if size != u64::from(self.abi.pointer_size) {
+            return None;
+        }
+        let (mut path, _) = self.object_with_table(def, offset)?;
+        path.push(PathStep::Field(TABLE.to_owned()));
+        // Addresses of functions: a sum with it is one in bytes only as an
+        // integer.
+        let pointer = |to| Ty::Pointer {
+            to: Box::new(to),
+            size: self.abi.pointer_size,
+            reference: false,
+        };
+        Some((path, pointer(pointer(Ty::Void))))
     }
 
     /// Names the virtual functions `text` calls.
@@ -120,9 +225,13 @@ impl Context<'_> {
         let offset = offsets.pop()?;
         // Through a variable that holds the table, the object that is passed.
         let mut name = name;
+        // Where the object of the table is in what is pointed to.
+        let mut within = 0;
         let held = match offsets.pop() {
-            Some(0) => None,
-            Some(_) => return None,
+            Some(at) => {
+                within = at;
+                None
+            }
             None => Some(self.tables.get(name)?.clone()),
         };
         if let Some(object) = &held {
@@ -154,8 +263,23 @@ impl Context<'_> {
             object = format!("{object}{arrow}{path}");
             ty = member;
         }
-        let function = self.virtual_at(&ty, offset)?;
+        if within != 0
+            && let Ty::Pointer { to, .. } = self.strip(&ty)
+        {
+            let def = self.aggregate(&to)?;
+            let (path, inner) = self.object_with_table(&def, u64::try_from(within).ok()?)?;
+            let path = super::path_text(&object, &path, true);
+            self.note_type(&ty);
+            let pointer = Ty::Pointer {
+                to: Box::new(inner?),
+                size: self.abi.pointer_size,
+                reference: false,
+            };
+            let function = self.entry_name(&pointer, offset)?;
+            return Some((close + 1, format!("{path}.{TABLE}->{function}")));
+        }
+        let function = self.entry_name(&ty, offset)?;
         self.note_type(&ty);
-        Some((close + 1, format!("{object}->__vftable->{}", function.name)))
+        Some((close + 1, format!("{object}->{TABLE}->{function}")))
     }
 }
