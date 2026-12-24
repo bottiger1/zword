@@ -4072,6 +4072,10 @@ pub(crate) struct Frame {
     /// The lowest entry-relative offset to which a part that is not a
     /// constant is added: every byte from there up may be reached.
     indexed: Option<i64>,
+    /// The least offset the constants of a stack address with a variable part
+    /// give (`indexed_start`). An array starts there, or above where the index
+    /// is never zero (`text[c - '0']`).
+    array: Option<i64>,
 }
 
 impl Frame {
@@ -4102,6 +4106,14 @@ impl Frame {
     /// address plus a variable part may reach it: the slot may be read or
     /// written other than as an outgoing argument.
     fn reached(&self, offset: i64, bytes: i64) -> bool {
+        self.reached_from_base(offset, bytes)
+            || self
+                .array
+                .is_some_and(|start| offset.saturating_add(bytes) > start)
+    }
+
+    /// `reached`, but for the slots only an `array` may cover.
+    fn reached_from_base(&self, offset: i64, bytes: i64) -> bool {
         self.escapes_slot(offset, bytes)
             || self
                 .indexed
@@ -4123,6 +4135,7 @@ impl Frame {
             escaped: BTreeSet::new(),
             taken: BTreeSet::new(),
             indexed: None,
+            array: None,
         };
         let escape = |frame: &mut Self, id: ValueId| {
             if let Some(offset) = entry_stack_offset(function, id, sp)
@@ -4169,7 +4182,7 @@ impl Frame {
                         || matches!(function.value(*a).op, Op::Const(_)) =>
                 {
                     if let Some(start) = indexed_start(function, id as ValueId, sp, 0) {
-                        frame.indexed = Some(frame.indexed.map_or(start, |base| base.min(start)));
+                        frame.array = Some(frame.array.map_or(start, |base| base.min(start)));
                     }
                 }
                 // A stack address plus a variable part reaches the bytes
@@ -7078,7 +7091,10 @@ impl SlotWalk<'_> {
                         && (self
                             .frame
                             .passes_only(function, memory, offset, self.slot_bytes)
-                            || !self.frame.reached(offset, self.slot_bytes)
+                            // An array may only seem to start here: a slot
+                            // the callee reads is its argument. The store
+                            // stays in the text (`is_outgoing`).
+                            || !self.frame.reached_from_base(offset, self.slot_bytes)
                                 && (self.taken)() & (1 << slot) != 0
                                 && !computes_with_slot(
                                     function,

@@ -2326,6 +2326,42 @@ fn stack_arguments_the_callee_loads_are_not_marked() {
     );
 }
 
+/// `text[c - '0']` after a call: MSVC moves the `'0'` into the address, whose
+/// constant part then lies below the array, at the slot of the fifth argument.
+#[test]
+fn a_slot_an_index_may_reach_is_an_argument_only_where_the_callee_reads_it() {
+    let indexed = crate::ir::EffectiveAddress::from(crate::ir::EffectiveAddressParts {
+        index: Some(crate::decompile::ssa_build::tests::slice("rax", 0, 64)),
+        ..based("rbp", -0x18).into_parts()
+    });
+    let ir = program(vec![
+        write("rbp", read("rsp")),
+        adjust("rsp", -0x38),
+        store(based("rsp", 0x20), constant(5)),
+        set("r9", 4),
+        set("r8", 3),
+        set("rdx", 2),
+        set("rcx", 1),
+        call(CallConvention::MicrosoftX64, None),
+        write("rax", load(indexed)),
+        adjust("rsp", 0x38),
+        ret(),
+    ]);
+    // The index may reach the slot, so its store stays in the text either way.
+    for (stack, expected) in [
+        (0b1, "sub_9000(1, 2, 3, 4, 5)"),
+        (0, "sub_9000(1, 2, 3, 4)"),
+    ] {
+        let source = StackReads {
+            stack,
+            registers: 0b1111,
+        };
+        let printed = text(&native_with(ir.clone(), "pe", &source));
+        assert!(printed.contains(expected), "{printed}");
+        assert!(printed.contains("(rsp - 0x18) = 5;"), "{printed}");
+    }
+}
+
 #[test]
 fn a_callee_loading_a_stack_parameter_takes_every_register_position() {
     let shown = |source: &dyn CalleeSource| text(&native_with(add6_call(false), "pe", source));
