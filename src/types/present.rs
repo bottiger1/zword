@@ -4938,7 +4938,8 @@ impl Context<'_> {
         self.prototyped_call(text, after, callee, signature, out, removed);
         // A note after as many arguments as the prototype has parameters
         // goes, where the callee's own code, all of it, reads none of the
-        // registers it names.
+        // registers it names, or, in the readable view, as the guess that
+        // [`Self::beyond`] says.
         let noted = calls::note_entries(text, after).len();
         let parameters = signature.params.len();
         if noted != 0
@@ -4950,7 +4951,10 @@ impl Context<'_> {
             })
             && !self
                 .callee_reads(callee, parameters..parameters + noted, true)
-                .is_some_and(|reads| reads.count <= parameters && reads.whole)
+                .is_some_and(|reads| {
+                    reads.count <= parameters
+                        && (reads.whole || self.beyond((callee, line), after, signature).is_some())
+                })
         {
             removed.truncate(kept_removed);
         }
@@ -5078,11 +5082,6 @@ impl Context<'_> {
         let readable = self
             .neighbours
             .is_some_and(|neighbours| neighbours.readable());
-        // The registers that may pass more: the note after the arguments.
-        let noted = spans
-            .last()
-            .map(|&(_, to)| to)
-            .filter(|&to| readable && noted_registers(&text[to..close]) > 0);
         if spans.len() == 1 && text[spans[0].0..spans[0].1].trim().is_empty() {
             spans.clear();
         }
@@ -5149,11 +5148,6 @@ impl Context<'_> {
                 0 => spans[0].0,
                 kept => spans[kept - 1].1,
             };
-            removed.push((from, close));
-        } else if let Some(from) = noted
-            && spans.len() == params.len()
-            && count == listed
-        {
             removed.push((from, close));
         } else if count < params.len() {
             // The code passes fewer values than the prototype lists: which

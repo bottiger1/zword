@@ -350,3 +350,39 @@ fn a_result_left_in_a_number_register_is_no_proven_argument() {
         }
     }
 }
+
+/// `u5` passes `d4` four values and `u6` passes `d5` four. What stands in
+/// the registers after those is the callers' own: marked where the callee's
+/// code does not say, said to be unread where it does, and no parameter of
+/// the caller.
+#[test]
+fn registers_past_the_source_arguments_are_marked() {
+    for image in ["marks-o2.so", "marks-o3.so"] {
+        for fixture in [Fixture::of(image), Fixture::typed(image)] {
+            for view in [&[][..], &["--readable"]] {
+                let text = fixture.view("u5", view);
+                assert_eq!(parameters(&text, "u5").len(), 2, "{image}: {text}");
+                // Two integers, the marked rest, then the two numbers.
+                let (_, passed) = text.split_once("d4(").unwrap();
+                let (integers, numbers) = passed.split_once("/*double*/").unwrap();
+                let proven = integers
+                    .split_terminator(", ")
+                    .filter(|argument| !argument.starts_with("/*?*/"))
+                    .count();
+                assert_eq!(proven, 2, "{image} {view:?}: {text}");
+                assert!(numbers.contains("/*float*/"), "{image} {view:?}: {text}");
+
+                let text = fixture.view("u6", view);
+                assert_eq!(parameters(&text, "u6").len(), 2, "{image}: {text}");
+                assert!(
+                    arguments(&text, "d5").len() == 4 || view.is_empty(),
+                    "{image} {view:?}: {text}"
+                );
+                assert!(
+                    text.contains("the callee does not use") && text.contains("d5 r8"),
+                    "{image} {view:?}: {text}"
+                );
+            }
+        }
+    }
+}
