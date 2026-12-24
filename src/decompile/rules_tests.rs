@@ -58,6 +58,7 @@ impl Sketch {
                 sysv_float_returns: false,
                 sysv_float_shared: false,
                 rax_result: None,
+                float_result: None,
                 result_pair: None,
                 pair_declined: None,
                 zero_return_assumed: false,

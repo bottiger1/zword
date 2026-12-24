@@ -5020,6 +5020,16 @@ pub(crate) fn native(
                     callees,
                     calls::function_convention(&ir, side.as_ref()),
                 );
+                if renders_xmm_values
+                    && calls::function_convention(&ir, side.as_ref())
+                        == Some(CallConvention::MicrosoftX64)
+                {
+                    function.float_result = super::emit::float_result(
+                        &function,
+                        &table,
+                        super::xmm_results::written_for_return(&ir),
+                    );
+                }
                 // Under Microsoft x64, whatever the profile renders of XMM
                 // values: where XMM0 may hold a result the text does not
                 // show.

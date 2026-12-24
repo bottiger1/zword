@@ -355,6 +355,21 @@ pub(crate) fn sites_for(ir: &FunctionIr, abi: Abi) -> Sites {
             entry.kind == IssueKind::FloatReturnNotRendered && handed.contains(&entry.definition)
         }) || !written_at_returns(ir).is_subset(&unshown);
     }
+    // The function returns a value in XMM0 on every path, whatever the
+    // register holds there.
+    if abi == Abi::Microsoft && written_for_return(ir).is_some() {
+        sites.returns.extend(
+            ir.blocks
+                .iter()
+                .filter_map(|block| block.instructions.last())
+                .filter(|last| {
+                    last.effects
+                        .iter()
+                        .any(|effect| matches!(effect, Effect::Return { .. }))
+                })
+                .map(|last| last.address),
+        );
+    }
     for entry in all {
         sites.insert(&entry);
     }
@@ -2257,6 +2272,109 @@ pub(crate) fn written_at_returns(ir: &FunctionIr) -> BTreeSet<u64> {
     returns
 }
 
+/// Whether an instruction writes a value to XMM0 that reaches a return and
+/// that no instruction and no call reads on any path: the function returns
+/// it, since a compiler makes no value nothing uses. The answer is whether
+/// such a value is more than a load, which a volatile read makes as
+/// well.
+pub(crate) fn written_for_return(ir: &FunctionIr) -> Option<bool> {
+    let index: BTreeMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    let mut reaching: Vec<BTreeSet<u64>> = vec![BTreeSet::new(); ir.blocks.len()];
+    // By the writing instruction.
+    let mut computed: BTreeMap<u64, bool> = BTreeMap::new();
+    let (mut read, mut returned) = (BTreeSet::new(), BTreeSet::new());
+    for _ in 0..MAX_PASSES {
+        let mut changed = false;
+        for (position, block) in ir.blocks.iter().enumerate() {
+            let mut held = reaching[position].clone();
+            for instruction in &block.instructions {
+                // An instruction lifted in part may read what it does not say.
+                let partly = instruction
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::BoundedOpaque { .. }));
+                match step(instruction, ir.schema_version, &Sites::NONE) {
+                    Step::Plain { reads, writes, .. } if !partly => {
+                        if reads & 1 != 0 {
+                            read.extend(held.iter().copied());
+                        }
+                        if writes & 1 != 0 {
+                            held = BTreeSet::from([instruction.address]);
+                            computed
+                                .entry(instruction.address)
+                                .or_insert_with(|| computes(instruction, ir.schema_version));
+                        }
+                    }
+                    _ => {
+                        read.extend(held.iter().copied());
+                        held.clear();
+                    }
+                }
+            }
+            let last = block
+                .instructions
+                .last()
+                .map_or(&[][..], |last| &last.effects);
+            if last
+                .iter()
+                .any(|effect| matches!(effect, Effect::Return { .. }))
+            {
+                returned.extend(held.iter().copied());
+            } else if block.successors.is_empty()
+                || last.iter().any(|effect| {
+                    matches!(
+                        effect,
+                        Effect::Branch { target: ControlTarget::Direct { address }, .. }
+                            if !index.contains_key(address)
+                    )
+                })
+            {
+                // Code that is not here may read the register.
+                read.extend(held.iter().copied());
+            }
+            for start in &block.successors {
+                let Some(&next) = index.get(start) else {
+                    read.extend(held.iter().copied());
+                    continue;
+                };
+                for &from in &held {
+                    changed |= reaching[next].insert(from);
+                }
+            }
+        }
+        if !changed {
+            return returned
+                .difference(&read)
+                .map(|address| computed[address])
+                .reduce(|one, other| one || other);
+        }
+    }
+    None
+}
+
+/// Whether `instruction` computes what it writes from registers.
+fn computes(instruction: &InstructionIr, schema_version: u32) -> bool {
+    let mut read = false;
+    for effect in &instruction.effects {
+        // The value of an instruction lifted in part is not known.
+        let Some((reads, _)) = effect_variables(effect, schema_version) else {
+            return false;
+        };
+        if reads.iter().any(|variable| *variable == Variable::Memory)
+            && !reads.iter().any(|variable| xmm(variable).is_some())
+        {
+            return false;
+        }
+        read |= !reads.is_empty();
+    }
+    read
+}
+
 /// Whether some return of the function is reached with XMM0 still
 /// holding the value it had at entry (no instruction or call having
 /// written it on that path), and whether an instruction reads that entry
@@ -2719,6 +2837,32 @@ mod tests {
 
     use super::*;
     use crate::ir::lift_function_for_schema;
+
+    /// A value nothing reads before the return is the result; one a compare,
+    /// a store or a call reads as well may be left over from that.
+    #[test]
+    fn a_value_written_for_the_return_alone_is_the_result() {
+        let mul: &[u8] = &[0xf3, 0x0f, 0x59, 0xc1]; // mulss xmm0, xmm1
+        let load: &[u8] = &[0xf3, 0x0f, 0x10, 0x01]; // movss xmm0, [rcx]
+        let compare: &[u8] = &[0x0f, 0x2f, 0xc1]; // comiss xmm0, xmm1
+        let store: &[u8] = &[0xf3, 0x0f, 0x11, 0x01]; // movss [rcx], xmm0
+        let copy: &[u8] = &[0x0f, 0x28, 0xc2]; // movaps xmm0, xmm2
+        let ret: &[u8] = &[0xc3];
+        for (instructions, expected) in [
+            (vec![mul, ret], Some(true)),
+            (vec![load, ret], Some(false)),
+            (vec![mul, compare, ret], None),
+            (vec![mul, store, ret], None),
+            (vec![mul, store, copy, ret], Some(true)),
+            (vec![ret], None),
+        ] {
+            assert_eq!(
+                written_for_return(&lifted(&instructions)),
+                expected,
+                "{instructions:02x?}"
+            );
+        }
+    }
 
     /// The issues of one block of a PE32+ x86-64 graph at 0x1000 with
     /// these instructions.

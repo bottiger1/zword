@@ -1245,6 +1245,10 @@ pub struct Function {
     /// on every path to it (`return_type::rax_result`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rax_result: Option<super::return_type::RaxResult>,
+    /// Microsoft x64: the code settles that the result is a floating-point
+    /// one in XMM0 (`emit::float_result`), so every return shows XMM0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub float_result: Option<super::emit::SettledFloat>,
     /// System V: the result proven to span two registers
     /// (`xmm_results::Sites::pair`); its second register is observed at
     /// every return.

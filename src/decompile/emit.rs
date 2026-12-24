@@ -1236,6 +1236,10 @@ pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<
                     FloatResult::Certain => {}
                     FloatResult::Uncertain => uncertain = true,
                 }
+            } else if function.float_result.is_some() {
+                if !float_at_return(function, var, value) {
+                    return None;
+                }
             } else if !returned_value(function, var, value) {
                 return None;
             } else if sysv_float_result(function, var, value) == FloatResult::Uncertain {
@@ -1253,6 +1257,7 @@ pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<
     match (integer, float) {
         // A value in RAX keeps the return unless XMM0 surely holds the
         // result and RAX only what is left of other work.
+        (Some(_), Some(float)) if function.float_result.is_some() => Some(float),
         (Some((_, value)), Some(float)) => {
             if !uncertain
                 && function.rax_result != Some(super::return_type::RaxResult::Alone)
@@ -1266,6 +1271,101 @@ pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<
         (None, float) => float,
         (integer, None) => integer,
     }
+}
+
+/// What proves that a Microsoft x64 function returns a `float`, a `double`
+/// or a vector in XMM0 ([`float_result`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SettledFloat {
+    /// A value the function computed is one, not only values it loaded: a
+    /// volatile read nothing uses is made as well.
+    pub computed: bool,
+    /// The function does not take RCX, so what XMM0 holds at the entry is
+    /// its first parameter.
+    pub parameter: bool,
+}
+
+/// Whether the code settles that a Microsoft x64 function returns its
+/// result in XMM0: some path leaves there, at a return, a value made for it
+/// alone (`written`, [`super::xmm_results::written_for_return`]). A C
+/// function returns one type, so every other path returns what XMM0 holds
+/// as well: the function's first parameter unchanged, what a call returned,
+/// a value also used otherwise. Nothing is settled where a return holds a
+/// value in RAX made for it alone: the two contend.
+pub(crate) fn float_result(
+    function: &Function,
+    calls: &CallTable,
+    written: Option<bool>,
+) -> Option<SettledFloat> {
+    let computed = written?;
+    if function.sysv_float_returns || function.rax_result.is_some() {
+        return None;
+    }
+    for block in &function.blocks {
+        if let Terminator::Return {
+            values,
+            target: None,
+            ..
+        } = &block.term
+            && values.iter().any(|&(loc, value)| {
+                matches!(loc, RetLoc::Integer(var)
+                    if returned_value(function, var, value)
+                        && !super::calls::leftover(function, value, true))
+            })
+        {
+            return None;
+        }
+    }
+    let integer = |id: ValueId| matches!(function.value(id).op, Op::LiveIn(of) if function.var_name(of) == "rcx");
+    Some(SettledFloat {
+        computed,
+        parameter: !(0..function.values.len() as ValueId).any(|id| match &function.value(id).op {
+            Op::Phi { inputs, .. } => inputs.iter().any(|&(_, input)| integer(input)),
+            Op::LiveIn(_) => integer(id) && super::calls::read_by_an_instruction(function, id),
+            _ => false,
+        }) && !calls
+            .calls
+            .iter()
+            .any(|call| call.args.iter().any(|arg| integer(arg.value))),
+    })
+}
+
+/// The values `value` joins; `None` where they are too many to follow
+/// whole.
+fn float_sources(function: &Function, value: ValueId) -> Option<Vec<ValueId>> {
+    const MAX_JOINED: usize = 256;
+    let mut seen = HashSet::new();
+    let mut sources = Vec::new();
+    let mut work = vec![value];
+    while let Some(id) = work.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if seen.len() > MAX_JOINED {
+            return None;
+        }
+        match &function.value(id).op {
+            Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+            _ => sources.push(id),
+        }
+    }
+    Some(sources)
+}
+
+/// Whether XMM0 holds, on every path to a return of a function whose result
+/// is settled to be there ([`float_result`]), a value the text can name:
+/// not one an unmodeled instruction left. The value the function was
+/// entered with is its first parameter only where RCX is not.
+fn float_at_return(function: &Function, var: VarId, value: ValueId) -> bool {
+    float_sources(function, value).is_some_and(|sources| {
+        sources.iter().all(|&id| match function.value(id).op {
+            Op::Unknown { .. } => false,
+            Op::LiveIn(same) if same == var => function
+                .float_result
+                .is_some_and(|settled| settled.parameter),
+            _ => true,
+        })
+    })
 }
 
 /// What XMM0 holds at a System V return.

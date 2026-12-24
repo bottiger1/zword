@@ -610,6 +610,11 @@ pub(crate) fn classify(
                                 }
                             }
                         }
+                    } else if function
+                        .float_result
+                        .is_some_and(|settled| settled.computed)
+                    {
+                        certain = true;
                     } else if super::summary::returned_value(function, var, value) {
                         // What XMM0 holds is classified as under System V
                         // (the classification names no convention): a value
@@ -815,6 +820,18 @@ pub(crate) fn classify(
     // RAX set for the return while the text shows XMM0, written for it too.
     let contended_float = contended && shows_float && !unrendered;
     if contended_float && matches!(double, Double::No | Double::Argument) {
+        double = Double::Value;
+    }
+    // The result is in XMM0, but RAX holds a value too in code another
+    // function may start at: the callers decide.
+    if shared
+        && shown
+        && certain
+        && shows_float
+        && !unrendered
+        && function.float_result.is_some()
+        && matches!(double, Double::No | Double::Argument)
+    {
         double = Double::Value;
     }
     // RAX cleared alone after a call that may leave a double, in code that

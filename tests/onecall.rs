@@ -1042,8 +1042,8 @@ fn a_call_s_floating_point_result_is_handed_to_a_callee_that_reads_it() {
 /// XMM1 to XMM7 under AL is no read of a parameter, its fixed double still
 /// is; a join whose width the callee reads otherwise is shown without one;
 /// a parameter handed on in its own position is shown as the XMM
-/// register; and a function whose returns disagree on a floating-point
-/// result is partial.
+/// register; and where one return holds a double made for it alone, the
+/// others return what XMM0 holds.
 #[test]
 fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/float_result_proofs");
@@ -1155,13 +1155,16 @@ fn a_call_s_result_registers_are_its_result_only_where_its_code_writes_them() {
         &["    return /*?*/ (uint32_t)r8 + 1;\n"],
         &["/*double*/", "double sub_"],
     );
-    // A double on one return, nothing on the other.
+    // A double loaded for one return: the other returns the one it stores.
     expect(
         &pe,
         "0x140001240",
-        "partial",
-        &["floating-point return value is not rendered (at 0x140001261)"],
-        &[],
+        "complete",
+        &[
+            "    if (rcx != 0) return /*?*/ 3.0 /* 0x140002008 */;\n",
+            "    g_140003000 = v1;\n    return /*?*/ v1;\n",
+        ],
+        &["is not rendered"],
     );
     // A double a callee that keeps XMM0 reads, still there at the return:
     // the double or the callee's result may be the result.
@@ -1674,7 +1677,7 @@ fn calls_hand_on_results_through_chains_tail_calls_and_return_thunks() {
         "partial",
         &[
             "    double v2 = sub_1d90(?, /*xmm0*/ xmm0);\n",
-            "// partial: floating-point return value is not rendered (at 0x20db)\n",
+            "// partial: floating-point return value is not rendered (at 0x20db); any code that only computes it is left out\n",
         ],
         &["__result_xmm0();\n    *(uint32_t*)"],
     );
@@ -4744,7 +4747,7 @@ fn a_value_read_after_a_join_as_argument_or_result_keeps_its_variable() {
                     "0x1800010d4",
                     "float v1 = 2.0f",
                     "rcx[0xa] = v2;",
-                    "return /*?*/ v1;",
+                    "return v1;",
                 ),
             ][..],
         ),

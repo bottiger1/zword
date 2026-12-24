@@ -107,6 +107,11 @@ pub fn partial_line(first: &Unknown, more: usize) -> String {
     if let Some(address) = first.address {
         text.push_str(&format!(" (at {address:#x})"));
     }
+    // What the text leaves out with it: nothing shown needs the code that
+    // only computes the value, so that code is not shown either.
+    if first.reason == super::listing::issue_reason(super::hir::IssueKind::FloatReturnNotRendered) {
+        text.push_str("; any code that only computes it is left out");
+    }
     if more > 0 {
         text.push_str(&format!("; {more} more"));
     }
