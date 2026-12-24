@@ -153,9 +153,9 @@ const SNAPSHOT_FORMAT: &str = "zword-annotations-snapshot";
 
 pub const MAX_ENTRIES: usize = 1_000_000;
 /// Bytes of kinds, keys and serialized values one set may hold.
-pub const MAX_SET_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_SET_BYTES: usize = 512 * 1024 * 1024;
 /// Bytes of one revision, snapshot excluded.
-pub const MAX_REVISION_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_REVISION_BYTES: u64 = 272 * 1024 * 1024;
 const MAX_SNAPSHOT_BYTES: u64 = 2 * MAX_SET_BYTES as u64;
 pub const MAX_KIND_BYTES: usize = 48;
 pub const MAX_KEY_BYTES: usize = 512;
