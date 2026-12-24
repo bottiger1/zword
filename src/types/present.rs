@@ -14640,6 +14640,65 @@ mod tests {
         );
     }
 
+    /// The labels of a `switch` on a variable that holds a parameter of an
+    /// enum, or constants, are enumerators; not where the text computes with
+    /// the variable, or gives it something else.
+    #[test]
+    fn case_labels_of_a_variable_that_holds_an_enum_are_its_enumerators() {
+        let prototypes: &[(&str, &str)] = &[
+            ("0x2000", "long pick(enum mode m, long k)"),
+            ("0x2100", "enum mode next(long k)"),
+        ];
+        let texts = |given: &str, inner: &str| {
+            [
+                "uint64_t sub_2000(uint32_t rcx, uint32_t rdx) {",
+                given,
+                "    switch (v1) {",
+                "    case 0:",
+                "        v1 = 4;",
+                "        break;",
+                "    case 1: case 4:",
+                "        switch (rdx) {",
+                "        case 1:",
+                "            return 3;",
+                "        }",
+                "        break;",
+                "    case 5:",
+                inner,
+                "    }",
+                "    return sub_2000(v1, 1);",
+                "}",
+            ]
+            .map(str::to_owned)
+        };
+        let shown = |given: &str, inner: &str| {
+            let texts = texts(given, inner);
+            let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+            folded_texts(Abi::WIN64, prototypes, &[], 0x2000, &[], &texts).join("\n")
+        };
+        let named = shown("    uint32_t v1 = rcx;", "        return 2;");
+        for expected in [
+            "    case M_OFF:\n        v1 = M_WAIT;\n",
+            "    case M_ON: case M_WAIT:\n",
+            // On another value.
+            "        case 1:\n",
+            // No enumerator.
+            "    case (enum mode)5:\n        return 2;\n",
+        ] {
+            assert!(named.contains(expected), "{expected}\n{named}");
+        }
+        for (given, inner) in [
+            ("    uint32_t v1 = rcx + 1;", "        return 2;"),
+            ("    uint32_t v1 = rdx;", "        return 2;"),
+            ("    uint32_t v1 = rcx;", "        return v1 * 2;"),
+        ] {
+            let kept = shown(given, inner);
+            for expected in ["    case 0:\n", "    case 1: case 4:\n"] {
+                assert!(kept.contains(expected), "{expected}\n{kept}");
+            }
+        }
+    }
+
     /// A narrow integer parameter read beyond the bytes the convention
     /// defines (System V: 32 bits, Microsoft x64: its own) stays the
     /// register; read within them, or narrowed first, it is the parameter.

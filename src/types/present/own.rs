@@ -1558,6 +1558,61 @@ impl Context<'_> {
             .or_else(|| values.flags(value).map(|names| format!("({names})")))
     }
 
+    /// Names the case labels of each `switch (v1)` whose variable is one of
+    /// `selectors`, which holds four bytes.
+    fn selected_labels(
+        &self,
+        lines: &[SourceLine],
+        selectors: &BTreeMap<&str, EnumValues>,
+        taken: &HashSet<String>,
+        edits: &mut [Vec<LineEdit>],
+    ) {
+        let indent = |text: &str| text.len() - text.trim_start().len();
+        for (index, line) in lines.iter().enumerate() {
+            let Some(values) = line
+                .text
+                .trim()
+                .strip_prefix("switch (")
+                .and_then(|rest| rest.strip_suffix(") {"))
+                .and_then(|name| selectors.get(name))
+            else {
+                continue;
+            };
+            let own = indent(&line.text);
+            for (at, line) in lines.iter().enumerate().skip(index + 1) {
+                let text = line.text.as_str();
+                if text.trim().is_empty() || indent(text) > own {
+                    continue;
+                }
+                if !text.trim_start().starts_with("case ") {
+                    if text.trim() == "default:" || text.trim_end().ends_with(':') {
+                        continue;
+                    }
+                    break;
+                }
+                let mut from = own;
+                for word in text[own..].split_inclusive(' ') {
+                    let start = from;
+                    from += word.len();
+                    let number = word.trim_end().trim_end_matches(':');
+                    if let Some(value) = literal_value(number)
+                        && let Some(name) = values.name(value, Some(4))
+                        && !taken.contains(&name)
+                    {
+                        replace(
+                            &mut edits[at],
+                            text,
+                            start,
+                            start + number.len(),
+                            name,
+                            "enumerator",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// Names the constants that reach an enum through the function's own
     /// variables and through conditionals: `v1 = c ? RED : BLUE;` where
     /// `v1` is what the function returns as the enum, passes to a parameter
@@ -1630,6 +1685,8 @@ impl Context<'_> {
             /// Every value is a literal under 2^31 or a copy.
             constant: bool,
             sources: Vec<String>,
+            /// The enums of the parameters it is given.
+            given: Vec<Ty>,
         }
         let mut flows: BTreeMap<&str, Flow> = BTreeMap::new();
         let ret = returned.map(|values| values.ty.clone());
@@ -1659,6 +1716,15 @@ impl Context<'_> {
                     flow.sources.push(code[from..to].to_owned());
                     continue;
                 }
+                if let Some((values, _)) = self
+                    .stated
+                    .contains_key(&code[from..to])
+                    .then(|| self.enum_of(&code[from..to]))
+                    .flatten()
+                {
+                    flow.given.push(values.ty);
+                    continue;
+                }
                 let (found, whole) = literals(code, step.value.0, step.value.1);
                 literal |= !found.is_empty();
                 flow.constant &= whole
@@ -1666,7 +1732,7 @@ impl Context<'_> {
                         literal_value(&code[from..to]).is_some_and(|value| value <= i32::MAX as u64)
                     });
             }
-            if !literal && flow.sources.is_empty() {
+            if !literal && flow.sources.is_empty() && flow.given.is_empty() {
                 continue;
             }
             for &(line, start, end) in &uses.others {
@@ -1691,6 +1757,9 @@ impl Context<'_> {
                     continue;
                 }
                 let statement = code[..start].trim_end();
+                if statement.trim_start() == "switch (" && code[end..].trim() == ") {" {
+                    continue;
+                }
                 if (statement.ends_with(" return") || statement == "return")
                     && code[end..].trim() == ";"
                 {
@@ -1758,14 +1827,29 @@ impl Context<'_> {
         for (name, flow) in &flows {
             if let Some(first) = flow.takes.first()
                 && !flow.computed
-                && flow
-                    .takes
-                    .iter()
+                && (flow.takes.iter().chain(&flow.given))
                     .all(|ty| flow::Stated::same(self, ty, first))
             {
                 named.insert(name, self.strip(first));
             }
         }
+        // A `switch` on a variable that holds the enum a parameter has and
+        // constants alone.
+        let selectors: BTreeMap<&str, EnumValues> = flows
+            .iter()
+            .filter(|(_, flow)| flow.constant && !flow.computed && flow.sources.is_empty())
+            .filter_map(|(name, flow)| {
+                let first = flow.given.first()?;
+                flow.given
+                    .iter()
+                    .chain(&flow.takes)
+                    .all(|ty| flow::Stated::same(self, ty, first))
+                    .then_some(())?;
+                let values = self.enum_of_type(first)?;
+                (values.size == 4).then_some((*name, values))
+            })
+            .collect();
+        self.selected_labels(lines, &selectors, &taken, edits);
         // Declared as the enum: with everything it is copied from and to.
         let mut anew: BTreeMap<&str, Ty> = named
             .iter()
