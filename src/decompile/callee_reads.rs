@@ -44,7 +44,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::analysis::Limits;
 use crate::image::{Image, OwnedSnapshot};
-use crate::ir::{BinaryOp, CallConvention, ControlTarget, Effect, lift_function_for_schema};
+use crate::ir::{
+    BinaryOp, CallConvention, ControlTarget, Effect, FunctionIr, Location, Value,
+    lift_function_for_schema,
+};
 use crate::ssa::Variable;
 
 use super::argument_losses;
@@ -1692,6 +1695,86 @@ fn listed_numbers(function: &Function, used: &[bool]) -> u32 {
     joined
 }
 
+/// The XMM0 to XMM7 that `ir` copies whole to another XMM register while they
+/// hold their entry value on every path there (`double second(double a,
+/// double b) { return b; }`, `movapd xmm0, xmm1`): it took them, whatever it
+/// does with the copy, as no compiler makes one for nothing. The built
+/// function has no operation for a copy.
+fn copied_floats(ir: &FunctionIr) -> u8 {
+    let number = |root: &str| {
+        root.strip_prefix("xmm")
+            .and_then(|digits| digits.parse::<u8>().ok())
+            .filter(|&number| number < 8)
+    };
+    let whole = |location: &Location| match location {
+        Location::Register { slice } if slice.low_bit == 0 && slice.bits == 128 => {
+            number(&slice.root)
+        }
+        _ => None,
+    };
+    let positions: HashMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    let Some(&entry) = positions.get(&ir.entry) else {
+        return 0;
+    };
+    let mut held: Vec<Option<u8>> = vec![None; ir.blocks.len()];
+    held[entry] = Some(0xff);
+    let mut work = vec![entry];
+    // The last visit of a block has the least it holds: only what each of
+    // them finds is kept.
+    let mut found = vec![0u8; ir.blocks.len()];
+    while let Some(position) = work.pop() {
+        let mut state = held[position].unwrap_or(0);
+        found[position] = 0;
+        for instruction in &ir.blocks[position].instructions {
+            for effect in &instruction.effects {
+                if let Effect::Write {
+                    destination,
+                    value: Value::Read { location },
+                    ..
+                } = effect
+                    && let (Some(to), Some(from)) = (whole(destination), whole(location))
+                    && to != from
+                {
+                    found[position] |= state & 1 << from;
+                }
+            }
+            for effect in &instruction.effects {
+                match crate::ssa::effect_variables(effect, ir.schema_version) {
+                    _ if matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. }) => {
+                        state = 0;
+                    }
+                    Some((_, written)) => {
+                        for variable in &written {
+                            if let Variable::Register { root } = variable
+                                && let Some(number) = number(root)
+                            {
+                                state &= !(1 << number);
+                            }
+                        }
+                    }
+                    None => state = 0,
+                }
+            }
+        }
+        for next in &ir.blocks[position].successors {
+            let Some(&next) = positions.get(next) else {
+                continue;
+            };
+            let joined = held[next].map_or(state, |held| held & state);
+            if held[next] != Some(joined) {
+                held[next] = Some(joined);
+                work.push(next);
+            }
+        }
+    }
+    found.into_iter().fold(0, |all, mask| all | mask)
+}
+
 /// The XMM0 to XMM7 whose entry value the body reads as a number
 /// (`read_as_number`), among the values `used` marks.
 fn float_reads(function: &Function, used: &[bool], ignored: &[ValueId]) -> u8 {
@@ -2193,7 +2276,8 @@ fn stack_forwarded(
 }
 
 /// The stack parameter slots of `convention` a built function loads and
-/// never stores (see [`BodyReads::stack`]), and those it stores.
+/// never stores (see [`BodyReads::stack`]), with those a structure passed by
+/// value holds and it reads a part of, and those it stores.
 fn stack_reads(function: &Function, convention: CallConvention) -> (u32, u32, [u32; 3]) {
     let (Some(base), Some(root)) = (incoming_stack_base(convention), stack_pointer(convention))
     else {
@@ -2225,6 +2309,57 @@ fn stack_reads(function: &Function, convention: CallConvention) -> (u32, u32, [u
         (relative >= 0 && relative % word == 0 && relative / word < MAX_STACK_ARGUMENTS as i64)
             .then_some(relative / word)
     };
+    // The slots a load takes that starts inside one (a member of a structure
+    // passed by value) or adds an index that is not negative to one (an array
+    // in it): parameters where they are read as they came.
+    let mut parts = 0u32;
+    let offset_of = |id: ValueId| offsets.get(id as usize).copied().flatten();
+    let constant = |id: ValueId| match function.value(id).op {
+        Op::Const(constant) => Some(constant.get() as u64 as i64),
+        _ => None,
+    };
+    let start_of = |addr: ValueId| {
+        if let Some(at) = offset_of(addr) {
+            return Some((at, false));
+        }
+        // `[rsp + rax*4 + 8]` adds the constant last.
+        let (sum, step) = match function.value(addr).op {
+            Op::Bin(BinaryOp::Add, a, b) if constant(b).is_some() => (a, constant(b)?),
+            Op::Bin(BinaryOp::Add, a, b) if constant(a).is_some() => (b, constant(a)?),
+            _ => (addr, 0),
+        };
+        let Op::Bin(BinaryOp::Add, a, b) = function.value(sum).op else {
+            return None;
+        };
+        [(a, b), (b, a)]
+            .into_iter()
+            .find_map(|(at, index)| Some((offset_of(at)?, index)))
+            .filter(|&(_, index)| super::inferred_types::never_negative(function, index))
+            .and_then(|(at, _)| Some((at.checked_add(step)?, true)))
+    };
+    for value in &function.values {
+        let Op::Load { mem, addr } = value.op else {
+            continue;
+        };
+        let Some((relative, indexed)) =
+            start_of(addr).and_then(|(at, indexed)| Some((at.checked_sub(base)?, indexed)))
+        else {
+            continue;
+        };
+        if relative >= 0
+            && relative / word < MAX_STACK_ARGUMENTS as i64
+            && (indexed || relative % word != 0)
+            && reads_entry_memory(
+                function,
+                &offsets,
+                mem,
+                base + relative,
+                i64::from(value.bits.div_ceil(8)),
+            )
+        {
+            parts |= 1 << (relative / word);
+        }
+    }
     for value in &function.values {
         if let Op::Load { addr, .. } = &value.op
             && let Some(relative) = offsets
@@ -2261,7 +2396,7 @@ fn stack_reads(function: &Function, convention: CallConvention) -> (u32, u32, [u
             fresh |= 1 << slot;
         }
     }
-    ((loaded & !stored) | fresh, stored, wide)
+    ((loaded & !stored) | fresh | parts, stored, wide)
 }
 
 /// Adds to `reads` the stack parameters that vector instructions read whose
@@ -3257,6 +3392,11 @@ fn analyze_within(
     let lost = |address| argument_losses::over_call(image, address, convention);
     let lost = handed.then_some(&lost as &dyn Fn(u64) -> u32);
     let mut reads = body_reads(&build.function, convention, &tail_jumps, lost);
+    reads.direct |= match convention {
+        CallConvention::SysvAmd64 => u32::from(copied_floats(&ir)) << FLOAT_READS_SHIFT,
+        CallConvention::MicrosoftX64 => u32::from(copied_floats(&ir) & 0xf) << FLOAT_READS_SHIFT,
+        _ => 0,
+    };
     // Code that only an exception reaches finds what the function kept in a
     // saved register or in its frame, and is not part of `ir`.
     if handles && handed {

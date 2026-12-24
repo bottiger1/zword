@@ -10,7 +10,7 @@ use crate::decompile::ssa_build::tests::{
     absolute, add, based, block, branch, call, compare, constant, function, instruction, load,
     read, read_bits, store, straight_line, write,
 };
-use crate::ir::{Effect, EffectiveAddress, FunctionIr, LiftStatus, Value};
+use crate::ir::{Effect, EffectiveAddress, EffectiveAddressParts, FunctionIr, LiftStatus, Value};
 
 fn ret() -> Effect {
     Effect::Return { stack_pop_bytes: 0 }
@@ -74,6 +74,42 @@ fn stack_parameters_are_the_slots_loaded_and_never_stored() {
     // Under System V the stack parameters start at entry RSP + 8.
     let ir = program(vec![write("rax", load(based("rsp", 0x10))), ret()]);
     assert_eq!(reads(&ir, CallConvention::SysvAmd64).stack, 0b10);
+}
+
+/// `int f(struct { int v[6]; } m, int i) { return m.v[i & 3] + m.v[5]; }`
+/// with the structure on the stack: a load inside a slot and one with an
+/// index in its address read parameters, unless the function wrote there.
+#[test]
+fn parts_of_a_structure_on_the_stack_are_stack_parameters() {
+    // and rdi, 3; mov ecx, [rsp + rdi*4 + by]
+    let element = |by: i64| {
+        let mask = Value::Binary {
+            op: BinaryOp::And,
+            left: Box::new(read("rdi")),
+            right: Box::new(constant(3)),
+            bits: 64,
+        };
+        let address = EffectiveAddress::from(EffectiveAddressParts {
+            index: based("rdi", 0).into_parts().base,
+            scale: 4,
+            ..based("rsp", by).into_parts()
+        });
+        vec![write("rdi", mask), write("rcx", load(address))]
+    };
+    let member = || write("rax", load(based("rsp", 0x1c)));
+    let found = |body: Vec<Effect>| {
+        let mut body = body;
+        body.push(ret());
+        reads(&program(body), CallConvention::SysvAmd64).stack
+    };
+    assert_eq!(found(vec![member()]), 0b100);
+    assert_eq!(found(element(8)), 0b1);
+    // An array of the function's own, below its stack parameters.
+    assert_eq!(found(element(-0x18)), 0);
+    assert_eq!(
+        found(vec![store(based("rsp", 0x18), constant(0)), member()]),
+        0
+    );
 }
 
 #[test]
@@ -1105,6 +1141,26 @@ fn a_body_read_while_the_capture_failed_is_not_remembered() {
     assert!(reads.body(0x1000, convention).is_some());
     assert!(reads.argument_reads(0x1000, convention).is_some());
     assert!(!remembered(&reads));
+}
+
+#[test]
+fn an_argument_register_copied_to_another_is_read() {
+    use crate::decompile::ssa_build::tests::location;
+    // `double second(double a, double b) { return b; }` is movapd xmm0, xmm1;
+    // `return a;` has no instruction, and says nothing of XMM0.
+    let copy = |to: &str, from: &str| Effect::Write {
+        destination: location(to, 0, 128),
+        value: read_bits(from, 128),
+        zero_extend_upper: false,
+    };
+    assert_eq!(
+        copied_floats(&program(vec![copy("xmm0", "xmm1"), ret()])),
+        0b10
+    );
+    assert_eq!(copied_floats(&program(vec![ret()])), 0);
+    // XMM1 holds the function's own value.
+    let own = vec![copy("xmm1", "xmm2"), copy("xmm0", "xmm1"), ret()];
+    assert_eq!(copied_floats(&program(own)), 0b100);
 }
 
 #[test]

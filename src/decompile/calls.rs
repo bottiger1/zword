@@ -4245,9 +4245,9 @@ impl Frame {
                         if let Some(offset) = entry_stack_offset(function, operand, sp) {
                             if super::inferred_types::never_negative(function, index) {
                                 sums.push((id as ValueId, offset));
-                            } else {
-                                frame.index_from(offset);
+                                continue;
                             }
+                            frame.index_from(offset);
                         }
                         derive(&mut frame, operand);
                     }
@@ -4272,7 +4272,11 @@ impl Frame {
             }
         }
         for (sum, offset) in sums {
-            frame.index_from(offset.saturating_add(least_step(function, sum)));
+            // What is addressed starts there, not at the stack pointer the
+            // sum counts from: GCC's pushes leave that at an argument.
+            let start = offset.saturating_add(least_step(function, sum));
+            frame.index_from(start);
+            frame.escaped.insert(start);
         }
         frame
     }
@@ -6095,6 +6099,8 @@ fn walked_slots(
         budget: MAX_STORE_WALK,
         joins: Vec::new(),
         taken: &taken,
+        pops: convention == CallConvention::SysvAmd64
+            && told_arguments(function, site, None, callees).saved != 0,
         indexed: 0,
     };
     let (mut slots, _) = walk.walk(site.mem, vec![None; wanted], vec![false; wanted]);
@@ -7090,6 +7096,8 @@ struct SlotWalk<'a> {
     /// The slots the callee is known to take, as a mask, asked for only
     /// where a slot is loaded again after its store.
     taken: &'a dyn Fn() -> u32,
+    /// The call is of a variadic System V function.
+    pops: bool,
     /// The slots, as a mask, a store wrote that nothing reads but, it may be,
     /// a load or a call through an address with an index in it.
     indexed: u32,
@@ -7123,6 +7131,29 @@ fn computes_with_slot(function: &Function, sp: VarId, offset: i64, bytes: i64) -
         }
     }
     used
+}
+
+/// Whether every load from the `bytes` at `offset` of the frame is a pop
+/// (an instruction of one or two bytes: a load through RSP takes three)
+/// whose value nothing computes with.
+fn only_popped(function: &Function, sp: VarId, offset: i64, bytes: i64) -> bool {
+    let popped = function.values.iter().all(|value| {
+        let Op::Load { addr, .. } = value.op else {
+            return true;
+        };
+        let width = i64::from(value.bits.div_ceil(8));
+        entry_stack_offset(function, addr, sp).is_none_or(|start| {
+            start >= offset.saturating_add(bytes)
+                || offset >= start.saturating_add(width)
+                || function.origins.members(value.origin).iter().all(|&insn| {
+                    function
+                        .insns
+                        .get(insn as usize)
+                        .is_some_and(|insn| insn.size <= 2)
+                })
+        })
+    });
+    popped && !computes_with_slot(function, sp, offset, bytes)
 }
 
 impl SlotWalk<'_> {
@@ -7216,6 +7247,16 @@ impl SlotWalk<'_> {
                             || !self.frame.reached_from_base(offset, self.slot_bytes)
                                 && (self.taken)() & (1 << slot) != 0
                                 && !computes_with_slot(
+                                    function,
+                                    self.frame.sp,
+                                    offset,
+                                    self.slot_bytes,
+                                )
+                            // GCC's code gives the slots of a variadic call
+                            // back by popping them.
+                            || self.pops
+                                && !self.frame.reached(offset, self.slot_bytes)
+                                && only_popped(
                                     function,
                                     self.frame.sp,
                                     offset,

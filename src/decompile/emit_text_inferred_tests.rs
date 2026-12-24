@@ -1540,3 +1540,40 @@ fn a_register_set_for_the_return_wins_over_a_spent_float() {
         "{both}"
     );
 }
+
+/// GCC's `int a[4]; t = va(7, 1, 2, 3, 4, 5, 6, 7); return t + a[n & 3];`:
+/// sub rsp, 0x18; mov [rsp], esi; mov ebx, esi; and ebx, 3; six argument
+/// registers; push 7; push 6; call; add eax, [rsp+rbx*4+0x10]; add rsp, 0x28;
+/// ret. The array is indexed from the stack pointer the pushes left, which is
+/// the address of the seventh argument, and starts 0x10 bytes above it.
+#[test]
+fn an_index_counted_from_a_pushed_argument_does_not_reach_it() {
+    let text = |displacement: u8| {
+        let mut graph = block(&[
+            &[0x48, 0x83, 0xec, 0x18],
+            &[0x89, 0x34, 0x24],
+            &[0x89, 0xf3],
+            &[0x83, 0xe3, 0x03],
+            &[0xbf, 7, 0, 0, 0],
+            &[0xbe, 1, 0, 0, 0],
+            &[0xba, 2, 0, 0, 0],
+            &[0xb9, 3, 0, 0, 0],
+            &[0x41, 0xb8, 4, 0, 0, 0],
+            &[0x41, 0xb9, 5, 0, 0, 0],
+            &[0x6a, 7],
+            &[0x6a, 6],
+            &[0xe8, 0, 1, 0, 0],
+            &[0x03, 0x44, 0x9c, displacement],
+            &[0x48, 0x83, 0xc4, 0x28],
+            RET,
+        ]);
+        graph.format = "elf".to_owned();
+        graph.blocks[0].instructions[12].flow = "call".to_owned();
+        run_with(&graph, profile::current()).decompilation.text()
+    };
+    let above = text(0x10);
+    assert!(above.contains("(7, 1, 2, 3, 4, 5, "), "{above}");
+    // An array at the argument itself: the load may read it.
+    let at = text(0);
+    assert!(at.contains("(7, 1, 2, 3, 4, 5)"), "{at}");
+}
