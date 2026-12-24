@@ -477,7 +477,7 @@ impl Context<'_> {
             let param = self.carried_param(name);
             if held == Some(name)
                 || uses.declared != usize::from(!param)
-                || self.display(name) != *name
+                || !param && self.display(name) != *name
             {
                 continue;
             }
@@ -644,10 +644,14 @@ impl Context<'_> {
         self.retyped = plan;
     }
 
-    /// Whether `ident` is a parameter of the stored header that no prototype
-    /// types: what it points to is known from a variable's type or carried
-    /// from the calls it goes to.
+    /// Whether `ident` is a parameter the stored header declares and that has
+    /// a type of its own: one no prototype types, whose type is a variable's
+    /// or carried from the calls it goes to, or one of the prototype where
+    /// the stored header stays (`T::f(struct s_1000_1 *this, uint64_t n)`).
     pub(super) fn carried_param(&self, ident: &str) -> bool {
+        if self.typed_params.contains(&ident) {
+            return self.header == Header::Stored;
+        }
         self.typed_params.is_empty() && self.untyped_param(ident)
     }
 
@@ -681,15 +685,9 @@ impl Context<'_> {
                 continue;
             };
             let from = start - before[open + 1..].trim_start().len();
-            let shown = c::render(&ty, name);
+            let shown = c::render(&ty, &self.display(name));
             self.note_type(&ty);
-            edits.push(LineEdit {
-                start: from,
-                end,
-                text: shown,
-                kind: "variable",
-                was: line.text[from..end].to_owned(),
-            });
+            replace(edits, &line.text, from, end, shown, "variable");
         }
     }
 
