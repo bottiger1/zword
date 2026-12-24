@@ -960,6 +960,10 @@ fn convert_entries(
         });
         if let Some((size, _)) = layout::size_align(&global.ty, abi, &resolver) {
             value["size"] = json!(size);
+            let vtable = global.name.contains("`vftable'");
+            if let Some(room) = global.room.filter(|room| *room < size || vtable) {
+                value["extent"] = json!(room);
+            }
         }
         if let Some(linkage) = &global.linkage_name {
             value["linkage_name"] = json!(linkage);
@@ -1033,6 +1037,67 @@ fn convert_entries(
     import
 }
 
+/// The most slots of a vtable counted.
+const MAX_VTABLE_SLOTS: usize = 1 << 16;
+
+/// Says of each global how far it reaches at most ([`Global::room`]): to the
+/// next symbol of the file, and for a vtable over the slots of the image that
+/// hold a function's address. A PDB's type of one counts a slot more than it
+/// has.
+fn give_room<'d, R: object::ReadRef<'d>>(info: &mut DebugInfo, image: &object::File<'d, R>) {
+    use object::ObjectSection;
+    let mut placed = std::mem::take(&mut info.symbols);
+    placed.extend(info.functions.iter().map(|function| function.low));
+    placed.extend(
+        info.public_functions
+            .iter()
+            .map(|function| function.address),
+    );
+    placed.extend(info.globals.iter().map(|global| global.address));
+    placed.sort_unstable();
+    placed.dedup();
+    let code: Vec<(u64, u64)> = image
+        .sections()
+        .filter(|section| section.kind() == object::SectionKind::Text)
+        .map(|section| (section.address(), section.size()))
+        .collect();
+    let slot = if image.is_64() { 8 } else { 4 };
+    let slots = |address: u64, room: Option<u64>| -> Option<u64> {
+        let section = image.sections().find(|section| {
+            address
+                .checked_sub(section.address())
+                .is_some_and(|at| at < section.size())
+        })?;
+        let left = section.size() - (address - section.address());
+        let bytes = room.unwrap_or(left).min(left);
+        let bytes = bytes.min((MAX_VTABLE_SLOTS * slot) as u64);
+        let data = section.data_range(address, bytes).ok()??;
+        let functions = data.chunks_exact(slot).take_while(|value| {
+            let mut number = [0; 8];
+            for (at, byte) in value.iter().enumerate() {
+                let at = if image.is_little_endian() {
+                    at
+                } else {
+                    slot - 1 - at
+                };
+                number[at] = *byte;
+            }
+            let value = u64::from_le_bytes(number);
+            (code.iter())
+                .any(|(start, size)| value.checked_sub(*start).is_some_and(|at| at < *size))
+        });
+        Some((functions.count() * slot) as u64)
+    };
+    for global in &mut info.globals {
+        let next = placed.partition_point(|address| *address <= global.address);
+        let room = placed.get(next).map(|next| next - global.address);
+        global.room = match global.name.contains("`vftable'") {
+            true => Some(slots(global.address, room).unwrap_or(0)),
+            false => room,
+        };
+    }
+}
+
 /// The globals to store, one for each address: of several records there the
 /// first whose type has a size. `publics` of it is how many different names
 /// the debug information gives the place (at least the names of its own
@@ -1079,6 +1144,10 @@ fn placed_globals(globals: &[Global], abi: &Abi, resolver: &dyn Resolver) -> Vec
             for global in &group {
                 placed.linkage_name = placed.linkage_name.or_else(|| global.linkage_name.clone());
                 placed.publics = placed.publics.max(global.publics);
+                placed.room = match (placed.room, global.room) {
+                    (Some(one), Some(other)) => Some(one.min(other)),
+                    (one, other) => one.or(other),
+                };
             }
             if group
                 .iter()
@@ -1245,11 +1314,11 @@ pub fn load_debug_info_with_display(
                 "x86" | "i386" | "i686" => pdb::Machine::X86,
                 _ => pdb::Machine::Other,
             };
-            (
-                pdb::read(bytes, layout.as_ref(), machine, &limits),
-                file_identity,
-                Vec::new(),
-            )
+            let mut info = pdb::read(bytes, layout.as_ref(), machine, &limits);
+            if let Ok(image) = object::File::parse(&binary_file) {
+                give_room(&mut info, &image);
+            }
+            (info, file_identity, Vec::new())
         } else if head.starts_with(b"\x7fELF") {
             if target.format != "elf" {
                 return Ok(json!({
@@ -1317,7 +1386,19 @@ pub fn load_debug_info_with_display(
                 types: get(".debug_types"),
                 at_zero: &elf.at_zero,
             };
-            let info = dwarf::read(&sections, elf.little_endian, elf.arch, &limits);
+            let mut info = dwarf::read(&sections, elf.little_endian, elf.arch, &limits);
+            if let Ok(image) = object::File::parse(file) {
+                use object::ObjectSymbol;
+                let placed = image.symbols().filter(|symbol| {
+                    symbol.is_definition()
+                        && matches!(
+                            symbol.kind(),
+                            object::SymbolKind::Data | object::SymbolKind::Text
+                        )
+                });
+                info.symbols.extend(placed.map(|symbol| symbol.address()));
+                give_room(&mut info, &image);
+            }
             (info, file_identity, elf.problems)
         } else {
             return Ok(json!({
@@ -1666,6 +1747,7 @@ mod section_budget_tests {
             address: at,
             ty: int.clone(),
             publics: 0,
+            room: None,
         };
         let typedef = |name: &str| {
             let mut def = TypeDef::new(DefKind::Typedef, name);
@@ -2166,6 +2248,62 @@ mod fold_tests {
     use super::*;
     use crate::types::model::{Abi, Function, Signature, Ty};
 
+    /// What is in `places_O2.dll` from the table of `Shape` on: two slots,
+    /// a string literal and a number; the PDB's type has three slots.
+    #[test]
+    fn a_global_reaches_to_the_next_symbol_and_a_vtable_over_its_functions() {
+        use crate::types::model::{DebugInfo, Global, PublicFunction};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/types/pdb/places_O2.dll");
+        let bytes = std::fs::read(path).unwrap();
+        let image = object::File::parse(&*bytes).unwrap();
+        let global = |name: &str, address| Global {
+            name: name.into(),
+            linkage_name: None,
+            address,
+            ty: Ty::Unknown {
+                reason: "not read here".into(),
+                size: None,
+            },
+            publics: 0,
+            room: None,
+        };
+        let rooms = |symbols: &[u64], functions: &[u64]| {
+            let mut info = DebugInfo {
+                symbols: symbols.to_vec(),
+                globals: vec![
+                    global("Shape::`vftable'", 0x180002018),
+                    global("before_i", 0x180003000),
+                    global("after_i", 0x180003010),
+                ],
+                public_functions: (functions.iter())
+                    .map(|address| PublicFunction {
+                        name: "named".into(),
+                        linkage_name: "named".into(),
+                        address: *address,
+                        names: 1,
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            give_room(&mut info, &image);
+            info.globals
+                .iter()
+                .map(|global| global.room)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rooms(&[], &[]), [Some(16), Some(16), None]);
+        assert_eq!(
+            rooms(&[0x180002028, 0x180003008, 0x180003038], &[]),
+            [Some(16), Some(8), Some(0x28)]
+        );
+        // A name said to be of a function, in the data.
+        assert_eq!(
+            rooms(&[0x180002020], &[0x180003004]),
+            [Some(8), Some(4), None]
+        );
+    }
+
     /// One address has one name and one type in the store, and says so where
     /// the debug information gives it more.
     #[test]
@@ -2181,6 +2319,7 @@ mod fold_tests {
             address,
             ty,
             publics: 0,
+            room: None,
         };
         let untyped = || Ty::Unknown {
             reason: "public symbol".into(),

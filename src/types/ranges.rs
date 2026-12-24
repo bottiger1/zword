@@ -69,6 +69,9 @@ struct Known {
     bounds: Bounds,
     /// It is not this value.
     not: Option<i64>,
+    /// The low bytes of the variable this is said of: 4 where the text
+    /// compares `(uint32_t)v`, 8 for the variable as it is.
+    bytes: u64,
 }
 
 /// `var`, computed from `from`, neither changed since.
@@ -698,6 +701,7 @@ impl Ranges {
                             name: known.name.clone(),
                             bounds,
                             not: None,
+                            bytes: 8,
                         });
                     }
                 }
@@ -813,7 +817,12 @@ impl Ranges {
                     };
                     let name = name.to_owned();
                     let not = None;
-                    block.state.known.push(Known { name, bounds, not });
+                    block.state.known.push(Known {
+                        name,
+                        bounds,
+                        not,
+                        bytes: 8,
+                    });
                     shared = None;
                 }
                 let read = behind(&code[from..to])
@@ -1084,6 +1093,10 @@ impl Ranges {
             name: name.to_owned(),
             bounds: bounds.plus(-by),
             not,
+            bytes: match code[place.0..place.1].contains("int32_t)") {
+                true => 4,
+                false => 8,
+            },
         }]
     }
 
@@ -1208,6 +1221,149 @@ impl Ranges {
             }
         }
         bounds.plus(by)
+    }
+
+    /// The least and the greatest value `term` can have where it stands at
+    /// `at` of the line, as a number of 64 bits, where the text proves both.
+    /// `bytes` gives the bytes of a variable's integer type.
+    ///
+    /// Unlike [`Ranges::bounds`] this is a proof: a comparison of a part of
+    /// the variable says nothing of the whole, a type of 1 or 2 bytes bounds
+    /// what is converted to it, and what a loop only seems to end at bounds
+    /// nothing.
+    pub(crate) fn limits(
+        &self,
+        line: (&str, Option<u64>),
+        at: usize,
+        term: &str,
+        bytes: &dyn Fn(&str) -> Option<u64>,
+    ) -> Option<(i64, i64)> {
+        let code = operand::code(line.0)?;
+        let mut known = self.on_line(&code, at);
+        if let Some(state) = self.state(line) {
+            known.extend(state.known.iter().cloned());
+        }
+        self.extremes(term, 0, term.len(), 8, &known, bytes, 0)
+    }
+
+    /// [`Ranges::limits`] of `term[from..to]`, of which the low `low` bytes
+    /// are used.
+    #[allow(clippy::too_many_arguments)]
+    fn extremes(
+        &self,
+        term: &str,
+        from: usize,
+        to: usize,
+        low: u64,
+        known: &[Known],
+        bytes: &dyn Fn(&str) -> Option<u64>,
+        depth: usize,
+    ) -> Option<(i64, i64)> {
+        if depth > 16 {
+            return None;
+        }
+        let (from, to) = trim(term, from, to);
+        if from >= to {
+            return None;
+        }
+        if let Some(value) = constant(term, from, to) {
+            return Some((value, value));
+        }
+        let text = &term[from..to];
+        let of = |from, to, low| self.extremes(term, from, to, low, known, bytes, depth + 1);
+        // What an unsigned conversion or variable of so many bytes holds.
+        let holds = |bytes: u64, signed: bool| match (bytes, signed) {
+            (1, false) => Some((0, 0xff)),
+            (2, false) => Some((0, 0xffff)),
+            (4, false) => Some((0, 0xffff_ffff)),
+            (1, true) => Some((-0x80, 0x7f)),
+            (2, true) => Some((-0x8000, 0x7fff)),
+            (4, true) => Some((-0x8000_0000, 0x7fff_ffff)),
+            _ => None,
+        };
+        let operators = operand::operators(term, from, to);
+        let Some(lowest) = operators.iter().map(|operator| operator.precedence()).min() else {
+            if text.starts_with('!') {
+                return Some((0, 1));
+            }
+            if identifier(text) {
+                let declared = bytes(text)?;
+                let used = low.min(declared);
+                let mut bounds = self.counted.get(text).copied().unwrap_or_default();
+                for known in known.iter().filter(|known| known.name == text) {
+                    if known.bytes >= used {
+                        bounds = bounds.and(known.bounds);
+                    }
+                }
+                let own = holds(declared, self.signed.contains(text));
+                let least = bounds.least.max(own.map(|own| own.0));
+                let most = match (bounds.most, own) {
+                    (Some(most), Some(own)) => Some(most.min(own.1)),
+                    (most, own) => most.or(own.map(|own| own.1)),
+                };
+                return Some((least?, most?)).filter(|(least, most)| least <= most);
+            }
+            let (cast, _) = text.strip_prefix('(')?.split_once(')')?;
+            let converted = operand::integer(cast)?;
+            let own = holds(converted, cast.starts_with("int"));
+            let inner = of(from + cast.len() + 2, to, low.min(converted));
+            return match (inner, own) {
+                (inner, None) => inner,
+                (Some(inner), Some(own)) if own.0 <= inner.0 && inner.1 <= own.1 => Some(inner),
+                (_, own) => own,
+            };
+        };
+        if matches!(lowest, operand::RELATION | operand::EQUALITY)
+            || matches!(lowest, operand::BOTH | operand::EITHER)
+        {
+            return Some((0, 1));
+        }
+        if lowest == operand::CONDITION {
+            let mut chosen =
+                (operators.iter()).filter(|operator| operator.precedence() == operand::CONDITION);
+            let (question, colon) = (chosen.next()?, chosen.next()?);
+            if chosen.next().is_some() || question.text != "?" || colon.text != ":" {
+                return None;
+            }
+            let (one, other) = (
+                of(question.end(), colon.at, low)?,
+                of(colon.end(), to, low)?,
+            );
+            return Some((one.0.min(other.0), one.1.max(other.1)));
+        }
+        // One operator, and a constant.
+        let last = (operators.iter().rev()).find(|operator| operator.precedence() == lowest)?;
+        let by = constant(term, last.end(), to).filter(|by| *by >= 0)?;
+        // The result is computed in 4 bytes or 8: one below 0 may be read as
+        // a large one, and one past 32 bits be cut.
+        let kept = |(least, most): (i64, i64)| {
+            (least >= 0 && most <= 0x7fff_ffff).then_some((least, most))
+        };
+        let left = (from, last.at);
+        match last.text {
+            "&" => Some((0, by)),
+            "+" => {
+                let (least, most) = of(left.0, left.1, 8)?;
+                kept((least.checked_add(by)?, most.checked_add(by)?))
+            }
+            "-" => {
+                let (least, most) = of(left.0, left.1, 8)?;
+                kept((least.checked_sub(by)?, most.checked_sub(by)?))
+            }
+            "*" => {
+                let (least, most) = of(left.0, left.1, 8)?;
+                kept((least.checked_mul(by)?, most.checked_mul(by)?))
+            }
+            ">>" if by < 64 => {
+                let (least, most) = of(left.0, left.1, 8)?;
+                (least >= 0).then_some((least >> by, most >> by))
+            }
+            "%" if by > 0 => {
+                let (least, most) = of(left.0, left.1, 8)?;
+                (least >= 0).then_some((0, most.min(by - 1)))
+            }
+            _ => None,
+        }
     }
 
     /// Whether `name` was computed from `from`, and neither they nor what

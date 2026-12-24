@@ -178,3 +178,47 @@ fn a_loop_with_one_end_proves_its_values() {
         assert_eq!(within(text, "v1").1, None, "{text}");
     }
 }
+
+/// Limits are proven for every value the term can have: what is only
+/// guessed, or said of a part of the variable, gives none.
+#[test]
+fn limits_hold_for_every_value() {
+    let limits = |body: &str, term: &str| {
+        let (ranges, line, at) = read(body);
+        let bytes = |name: &str| ["a", "b", "n"].contains(&name).then_some(8);
+        ranges.limits((&line, None), at, term, &bytes)
+    };
+    let guarded = |guard: &str, term: &str| limits(&format!("if ({guard}) use(a);"), term);
+    for (guard, term, proven) in [
+        ("a <= 6", "a", Some((0, 6))),
+        ("a - 3 <= 3", "a - 3", Some((0, 3))),
+        ("a <= 6", "(uint32_t)a", Some((0, 6))),
+        ("a <= 6", "a * 2 + 1", Some((1, 13))),
+        ("a <= 6", "a >> 1", Some((0, 3))),
+        ("b == 0", "a & 7", Some((0, 7))),
+        ("b == 0", "(uint64_t)(uint8_t)a", Some((0, 255))),
+        ("b == 0", "(int64_t)(int8_t)a", Some((-128, 127))),
+        ("b == 0", "a % 10", None),
+        ("b == 0", "(uint32_t)a % 10", Some((0, 9))),
+        ("b == 0", "a > b", Some((0, 1))),
+        ("b == 0", "a != 0 ? 2 : 5", Some((2, 5))),
+        // Below 0 is a large number.
+        ("a <= 6", "a - 3", None),
+        // One end only, and nothing.
+        ("a >= 3", "a", None),
+        ("b == 0", "a", None),
+        ("n < 10", "n", None),
+        ("n >= 0 && n < 10", "n", Some((0, 9))),
+        // The low half is compared, the whole is used.
+        ("(uint32_t)a <= 6", "a", None),
+        ("(uint32_t)a <= 6", "(uint32_t)a", Some((0, 6))),
+        // Another variable, and a value from memory.
+        ("b <= 6", "a", None),
+        ("a <= 6", "a + b", None),
+        ("a <= 6", "*(uint32_t*)a", None),
+        ("a <= 6", "sub_1000(a)", None),
+    ] {
+        assert_eq!(guarded(guard, term), proven, "{guard}: {term}");
+    }
+    assert_eq!(limits("if (a > 6) return 1;\na = b;\nuse(a);", "a"), None);
+}

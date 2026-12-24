@@ -464,6 +464,10 @@ pub struct Global {
     /// linker leaves one place to identical read-only data, and each of
     /// its names. 0 where there are none.
     pub publics: usize,
+    /// How many bytes from the address on are the global's whatever its
+    /// type says: to the next symbol, and of a vtable the slots that hold a
+    /// function. None where nothing says so.
+    pub room: Option<u64>,
 }
 
 /// A function the debug information has no record of beside its public
@@ -508,6 +512,9 @@ pub struct DebugInfo {
     pub globals: Vec<Global>,
     /// The functions only the public symbols name.
     pub public_functions: Vec<PublicFunction>,
+    /// Where the file has any symbol at all, also ones that name nothing of
+    /// the source (a string literal's).
+    pub symbols: Vec<u64>,
     /// Compilation units (DWARF) or modules (PDB) read, and how many could
     /// not be read.
     pub units: usize,
