@@ -453,6 +453,28 @@ pub struct Function {
     /// functions there where identical code folding merged one without type
     /// information. None in any other debug file.
     pub publics: Option<usize>,
+    /// What else is known to use bytes of its frame.
+    pub held: Held,
+}
+
+/// Variables of a function that hold bytes of its frame and are not among
+/// its parameters and locals at one place: those of the functions inlined
+/// into it, and those a location list places there for a time.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Held {
+    pub vars: Vec<HeldVar>,
+    /// Another variable may be anywhere in the frame: its place could not
+    /// be read, or a bound left it out.
+    pub lost: bool,
+}
+
+/// One place of a variable that holds bytes of a frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeldVar {
+    pub var: Variable,
+    /// The bytes it has there, where not all of it (a part of a variable
+    /// that is split).
+    pub bytes: Option<u64>,
 }
 
 /// A global variable at a fixed address.
@@ -542,10 +564,14 @@ pub struct DebugInfo {
 pub struct Frame {
     /// One past the function's last byte.
     pub end: u64,
+    /// Every variable with a place in the frame, those of the functions
+    /// inlined here too.
     pub locals: Vec<FrameLocal>,
+    /// Another variable may be anywhere in the frame ([`Held::lost`]).
+    pub lost: bool,
 }
 
-/// A local variable at an offset from a register of the function's body.
+/// A variable at an offset from a register of the function's body.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameLocal {
     pub name: String,
@@ -553,8 +579,11 @@ pub struct FrameLocal {
     pub base: &'static str,
     pub offset: i64,
     /// The code (first byte, one past the last) in which the bytes hold it;
-    /// `None` for the whole function.
+    /// `None` where that is not known: it may be the whole function.
     pub live: Option<Vec<(u64, u64)>>,
+    /// The function's own local at this one place. Any other only holds
+    /// the bytes against such a one.
+    pub shown: bool,
 }
 
 /// A local variable at an offset from the stack pointer at entry.

@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use iced_x86::{Decoder, DecoderOptions, OpKind, Register};
+use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 
 use super::model::{Frame, FrameLocal, FrameSlot, Ty};
 
@@ -150,29 +150,100 @@ impl<'data> Functions<'data> {
     }
 
     /// The places in the frame of the function `low..high` its instructions
-    /// name after the prologue: the instruction, the first byte from the
-    /// entry stack pointer and one past the last.
+    /// name: the instruction, the first byte from the entry stack pointer and
+    /// one past the last. One that may stand for another place stands for
+    /// each: a register the function once gives a frame address is taken for
+    /// it everywhere.
     fn uses(&self, low: u64, high: u64, (body, prologue): &(Body, u64)) -> Option<Vec<Use>> {
-        let from = low.checked_add(*prologue)?;
-        let length = usize::try_from(high.checked_sub(from)?).ok()?;
-        let code = self.at(from)?.get(..length)?;
+        let length = usize::try_from(high.checked_sub(low)?).ok()?;
+        let code = self.at(low)?.get(..length)?;
+        let decoder = Decoder::with_ip(64, code, self.base + low, DecoderOptions::NONE);
+        let after = self.base + low.checked_add(*prologue)?;
+        // The stack pointer while the prologue moves it.
+        let mut depth = 0i64;
+        let mut stack = |instruction: &Instruction| {
+            if instruction.ip() >= after {
+                return -body.taken;
+            }
+            let before = depth;
+            let to_stack = instruction.op0_kind() == OpKind::Register
+                && instruction.op0_register() == Register::RSP;
+            depth = match instruction.mnemonic() {
+                Mnemonic::Push => depth - 8,
+                Mnemonic::Sub if to_stack => match instruction.try_immediate(1) {
+                    Ok(bytes) => depth.saturating_sub(bytes as i64),
+                    // Its size is in a register: the last step.
+                    Err(_) => -body.taken,
+                },
+                _ => depth,
+            };
+            before
+        };
+        // `mov` copies of the stack pointer, and `rbp` off one: a frame
+        // register the unwind codes need not name. Any other `lea` makes the
+        // address of a variable, and is itself the instruction that names it.
+        let mut copies: Vec<(Register, i64)> = Vec::new();
+        copies.extend(body.frame.and_then(|(number, at)| match number {
+            5 => Some((Register::RBP, at)),
+            13 => Some((Register::R13, at)),
+            _ => None,
+        }));
+        let instructions: Vec<(Instruction, i64)> = (decoder.into_iter())
+            .map(|instruction| (instruction, stack(&instruction)))
+            .collect();
+        for (instruction, depth) in &instructions {
+            let depth = *depth;
+            if instruction.op0_kind() != OpKind::Register {
+                continue;
+            }
+            let to = instruction.op0_register();
+            let copied: Vec<i64> = match instruction.mnemonic() {
+                Mnemonic::Mov
+                    if instruction.op1_kind() == OpKind::Register
+                        && instruction.op1_register() == Register::RSP =>
+                {
+                    vec![depth]
+                }
+                Mnemonic::Lea
+                    if to == Register::RBP && instruction.memory_index() == Register::None =>
+                {
+                    let add = instruction.memory_displacement64() as i64;
+                    let base = instruction.memory_base();
+                    let bases = (copies.iter())
+                        .filter(|(copy, _)| *copy == base)
+                        .map(|&(_, at)| at)
+                        .chain((base == Register::RSP).then_some(depth));
+                    bases.filter_map(|at| at.checked_add(add)).collect()
+                }
+                _ => continue,
+            };
+            for at in copied {
+                if !copies.contains(&(to, at)) {
+                    copies.push((to, at));
+                }
+            }
+            if copies.len() > 16 {
+                return None;
+            }
+        }
         let mut found = Vec::new();
-        let decoder = Decoder::with_ip(64, code, self.base + from, DecoderOptions::NONE);
-        for instruction in decoder {
+        for (instruction, at) in instructions {
             if !(0..instruction.op_count())
                 .any(|operand| instruction.op_kind(operand) == OpKind::Memory)
             {
                 continue;
             }
-            let base = match (instruction.memory_base(), body.frame) {
-                (Register::RSP, _) => -body.taken,
-                (Register::RBP, Some((5, frame))) | (Register::R13, Some((13, frame))) => frame,
-                _ => continue,
-            };
-            let from = base.checked_add(instruction.memory_displacement64() as i64)?;
             // An address, or an element: what it reaches is not said.
             let bytes = (instruction.memory_size().size() as i64).max(1);
-            found.push((instruction.ip(), from, from.checked_add(bytes)?));
+            let base = instruction.memory_base();
+            let bases = (copies.iter())
+                .filter(|(copy, _)| *copy == base)
+                .map(|&(_, at)| at)
+                .chain((base == Register::RSP).then_some(at));
+            for base in bases {
+                let from = base.checked_add(instruction.memory_displacement64() as i64)?;
+                found.push((instruction.ip(), from, from.checked_add(bytes)?));
+            }
         }
         Some(found)
     }
@@ -181,14 +252,14 @@ impl<'data> Functions<'data> {
 /// An instruction and the bytes of the frame it names.
 type Use = (u64, i64, i64);
 
-/// A local, one past its last byte in the frame, whether its size is known,
-/// and the code in which the bytes hold it.
-#[derive(PartialEq)]
+/// A variable, one past its last byte in the frame (the last there is where
+/// its size is not known), the code in which the bytes hold it, and whether
+/// it can have the slot.
 struct Placed {
     slot: FrameSlot,
     end: i64,
-    sized: bool,
     live: Option<Vec<(u64, u64)>>,
+    shown: bool,
 }
 
 impl Placed {
@@ -206,7 +277,7 @@ impl Placed {
 }
 
 /// Whether the bytes of `local` hold it wherever the function names them.
-/// Another of the function's `locals` in one of the bytes, whatever is known
+/// Another of the variables `locals` in one of the bytes, whatever is known
 /// of it, holds them in its own code: no instruction there may name them.
 /// Without the function's `uses` nothing tells the two apart.
 fn holds(local: &Placed, locals: &[Placed], uses: Option<&[Use]>) -> bool {
@@ -264,38 +335,57 @@ pub(super) fn place<'data, R: object::ReadRef<'data>>(
             .range((at, 0)..=(at, u64::MAX))
             .any(|&(_, part)| !(at..end).contains(&part));
         let mut locals: Vec<Placed> = Vec::new();
+        let mut lost = frame.lost;
         for local in frame.locals {
             let Some(offset) = slot(&local, &function.0) else {
-                continue;
+                lost = true;
+                break;
             };
-            // Of a type of unknown size at least the first byte is known.
             let bytes = size(&local.ty).and_then(|size| i64::try_from(size).ok());
-            let local = Placed {
-                end: offset.saturating_add(bytes.unwrap_or(1).max(1)),
-                sized: bytes.is_some_and(|bytes| bytes > 0),
-                live: local.live,
-                slot: FrameSlot {
-                    name: local.name,
-                    ty: local.ty,
-                    offset,
-                },
+            let end = bytes.map_or(i64::MAX, |bytes| offset.saturating_add(bytes.max(1)));
+            let shown = local.shown
+                && bytes.is_some_and(|bytes| bytes > 0)
+                && offset >= -function.0.taken
+                && end <= 0;
+            let slot = FrameSlot {
+                name: local.name,
+                ty: local.ty,
+                offset,
             };
-            if !locals.contains(&local) {
-                locals.push(local);
+            // Optimised output says one variable twice, once with the code it
+            // is there in and once without: the code holds. Two of one name
+            // and type say the same of the bytes, each in its code.
+            match locals.iter_mut().find(|known| known.slot == slot) {
+                Some(known) => {
+                    known.shown |= shown;
+                    known.live = match (known.live.take(), local.live) {
+                        (Some(mut live), Some(more)) => {
+                            live.extend(more);
+                            Some(live)
+                        }
+                        (one, other) => one.or(other),
+                    };
+                }
+                None => locals.push(Placed {
+                    slot,
+                    end,
+                    live: local.live,
+                    shown,
+                }),
             }
         }
-        if locals.is_empty() {
+        if lost || !locals.iter().any(|local| local.shown) {
             continue;
         }
         let shares = |local: &Placed| locals.iter().any(|other| local.overlaps(other));
         let uses = (!apart
             && locals
                 .iter()
-                .any(|local| local.live.is_some() || shares(local)))
+                .any(|local| local.shown && (local.live.is_some() || shares(local))))
         .then(|| functions.uses(at, end, function))
         .flatten();
         let alone: Vec<FrameSlot> = (locals.iter())
-            .filter(|local| local.sized && local.end <= 0 && holds(local, &locals, uses.as_deref()))
+            .filter(|local| local.shown && holds(local, &locals, uses.as_deref()))
             .map(|local| local.slot.clone())
             .collect();
         if !alone.is_empty() {
@@ -305,15 +395,15 @@ pub(super) fn place<'data, R: object::ReadRef<'data>>(
     placed
 }
 
-/// Where `local` starts, in the frame.
+/// Where `local` starts, from the stack pointer at entry; `None` from a
+/// register that is not known to stand at one place.
 fn slot(local: &FrameLocal, body: &Body) -> Option<i64> {
     let base = match (local.base, body.frame) {
         ("rsp", _) => -body.taken,
         ("rbp", Some((5, frame))) | ("r13", Some((13, frame))) => frame,
         _ => return None,
     };
-    let offset = base.checked_add(local.offset)?;
-    (offset >= -body.taken).then_some(offset)
+    base.checked_add(local.offset)
 }
 
 #[cfg(test)]
@@ -334,7 +424,7 @@ mod tests {
                 offset,
             },
             end: offset + bytes,
-            sized: true,
+            shown: true,
             live: live.map(|live| vec![live]),
         };
         let shown = |locals: &[Placed], uses: Option<&[Use]>| -> Vec<String> {
