@@ -158,3 +158,71 @@ API float copy_and_length(float *out, const float *in) {
     float r = 0.0f > sum ? other_root(sum) : sum;
     return r + _mm_cvtss_f32(y);
 }
+
+struct Block {
+    int count;
+    float low[4], high[4];
+    int mark;
+};
+
+/* A lane and its negative meet in a register that a comparison reads. */
+API int mirrored_lane(Block *b, int k) {
+    __m128 v = _mm_add_ps(_mm_loadu_ps(b->low), _mm_loadu_ps(b->high));
+    _mm_storeu_ps(b->low, v);
+    __m128 w = _mm_xor_ps(v, _mm_set1_ps(-0.0f));
+    _mm_storeu_ps(b->high, w);
+    if (k > 0) b->mark = k;
+    if (k == 0) {
+        b->count ^= 5;
+        v = w;
+    }
+    float left = _mm_cvtss_f32(_mm_shuffle_ps(v, v, 0x55));
+    return k + (left > _mm_cvtss_f32(_mm_shuffle_ps(w, w, 0xff)));
+}
+
+static inline int bits_of(float x) {
+    union {
+        float f;
+        int i;
+    } u;
+    u.f = x;
+    return u.i;
+}
+
+/* The bits of a product, in the register the other results are made in. */
+API int bits_of_a_product(Block *b, float x, float y, int which) {
+    float sum = y + 0.0f;
+    b->count = b->mark;
+    volatile float scale = 1e-42f;
+    ((volatile unsigned short *)&scale)[0] += (unsigned short)bits_of(x);
+    float product = scale * (b->low[2] + y);
+    b->high[3] = b->low[2] + 1.0f;
+    switch (which) {
+    case 0: return b->mark + 0;
+    case 2: return sum > y + 1.0f;
+    case 3: return bits_of(b->low[2]);
+    case 5: return bits_of(product);
+    }
+    return which;
+}
+
+/* A constant is one of the results; the last leaves three more lanes in XMM0. */
+API float constant_or_lane(Block *b, int which) {
+    __m128 v = _mm_loadu_ps(b->high);
+    _mm_storeu_ps(b->low, v);
+    float lane = _mm_cvtss_f32(_mm_shuffle_ps(v, v, 0xaa));
+    if (which == 1) return 5.0f;
+    if (which == 2) return (float)(b->count + 39);
+    if (which == 3) return (float)(b->count * 7);
+    return lane - b->low[1];
+}
+
+/* The lane handed to the callee is the result as well. */
+API float lane_handed_on(float *a, float x) {
+    __m128 v = _mm_mul_ps(_mm_loadu_ps(a), _mm_loadu_ps(a + 4));
+    _mm_storeu_ps(a, v);
+    v = _mm_sub_ps(_mm_mul_ps(v, v), v);
+    float lane = _mm_cvtss_f32(_mm_movehl_ps(v, v));
+    a[9] = other_root(lane) + x;
+    return lane;
+}

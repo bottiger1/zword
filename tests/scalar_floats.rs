@@ -164,3 +164,69 @@ fn what_is_left_in_a_register_at_a_call_keeps_no_vector() {
     assert_eq!(arguments.matches("/*float*/").count(), 1, "{text}");
     assert!(!arguments.contains(','), "{text}");
 }
+
+/// C converts a `float` to an integer by its value: where the bits of one are
+/// returned or kept in an integer the text says so, and a comparison takes
+/// the numbers.
+#[test]
+fn bits_and_numbers_are_told_apart() {
+    let store = fixtures::Scratch::new("scalar_floats_bits");
+    for image in IMAGES {
+        // `v` or `-v` against `-v`, whichever path a return is on.
+        let text = body(&store.0, image, "mirrored_lane").join("\n");
+        for line in text.lines().filter(|line| line.contains("return ")) {
+            assert!(line.contains(" > "), "{image}\n{text}");
+            assert!(!line.contains("_bits("), "{image}\n{text}");
+        }
+        // `case 5: return bits_of(scale * (b->low[2] + y));`
+        let text = body(&store.0, image, "bits_of_a_product").join("\n");
+        let product = text.lines().find(|line| line.contains(" * "));
+        let product = product.unwrap_or_else(|| panic!("no product\n{text}"));
+        assert!(product.contains("__float_bits("), "{image}\n{text}");
+        // `return 5.0f;`, whatever the header says XMM0 holds.
+        let text = body(&store.0, image, "constant_or_lane").join("\n");
+        let number = text.lines().next().is_some_and(|line| {
+            let head = line.split("constant_or_lane").next().unwrap_or_default();
+            head.contains("float") || head.contains("auto")
+        });
+        let constant = text.lines().find(|line| line.contains("5.0f"));
+        let constant = constant.unwrap_or_else(|| panic!("no constant\n{text}"));
+        assert!(
+            number || constant.contains("__float_bits(5.0f"),
+            "{image}\n{text}"
+        );
+    }
+    let text = body(&store.0, "kept_float.so", "clamped_over_a_call").join("\n");
+    let kept = text.lines().find(|line| line.ends_with("xmm0;"));
+    assert!(
+        kept.is_none_or(|line| line.trim_start().starts_with("float ")),
+        "{text}"
+    );
+}
+
+/// The lane a call takes and the function returns stays the result: that the
+/// call reads the register makes it no leftover.
+#[test]
+fn a_lane_handed_to_a_call_is_still_returned() {
+    let store = fixtures::Scratch::new("scalar_floats_handed");
+    for image in IMAGES {
+        let text = exports::body(&exports::decompile(
+            &store.0,
+            &format!("scalar_floats/{image}"),
+            "lane_handed_on",
+            &["--readable"],
+        ));
+        assert!(!text.contains("// partial"), "{image}\n{text}");
+        let text = body(&store.0, image, "lane_handed_on").join("\n");
+        let result = text.lines().find(|line| line.contains("return "));
+        let result = result.unwrap_or_else(|| panic!("no result\n{text}"));
+        assert!(!result.contains("/*?*/"), "{image}\n{text}");
+        let argument = text.lines().find(|line| line.contains("_root("));
+        let argument = argument.or_else(|| text.lines().find(|line| line.contains(" sub_")));
+        let lane = result.trim_end_matches(';').rsplit(' ').next();
+        assert!(
+            argument.is_some_and(|call| call.contains(lane.unwrap_or("?"))),
+            "{image}\n{text}"
+        );
+    }
+}

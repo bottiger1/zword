@@ -900,6 +900,21 @@ impl Printer<'_> {
         self.vectors.scalar_params.get(&var).copied()
     }
 
+    /// The entry value and the bits of a parameter declared `float` or
+    /// `double` ([`Self::scalar_param`]) whose low lane `id` reads: the
+    /// parameter is that number, which C converts by its value where an
+    /// integer is taken.
+    pub(super) fn scalar_param_lane(&self, id: ValueId) -> Option<(ValueId, u16)> {
+        let Op::Extract { lo: 0, v } = self.function.value(id).op else {
+            return None;
+        };
+        let Op::LiveIn(param) = self.function.value(v).op else {
+            return None;
+        };
+        let bits = self.scalar_param(param)?;
+        (bits == self.bits(id) && self.tree.var(v).is_none()).then_some((v, bits))
+    }
+
     /// A variable read where no vector is wanted.
     pub(super) fn note_other_read(&mut self, var: VarIx) {
         if let Some(reads) = self.reads.vars.get_mut(var as usize) {

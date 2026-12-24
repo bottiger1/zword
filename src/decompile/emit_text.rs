@@ -1315,8 +1315,8 @@ impl Printer<'_> {
             // A variable that is a number: the value as that number.
             if self.floats
                 && let Some(bits) = self.float_vars.get(var as usize).copied().flatten()
-                && bits < 80
-                && float::lane_bits(self.function, source) != Some(bits)
+                && (!operation
+                    || bits < 80 && float::lane_bits(self.function, source) != Some(bits))
             {
                 let parens = operation || self.is_inline(source);
                 if parens {
@@ -1349,6 +1349,19 @@ impl Printer<'_> {
                     line.text.push('(');
                     self.operand(line, source, TOP);
                     line.text.push(')');
+                }
+                // The variable holds the bits of the number.
+                Returned::Operation(_, source)
+                    if self.floats
+                        && float::lane_bits(self.function, source) == Some(self.bits(source))
+                        && self
+                            .float_vars
+                            .get(var as usize)
+                            .copied()
+                            .flatten()
+                            .is_none() =>
+                {
+                    self.float_as_bits(line, source, self.bits(source), true);
                 }
                 Returned::Operation(_, source) => {
                     line.text.push('(');
@@ -2131,6 +2144,22 @@ impl Printer<'_> {
         }
     }
 
+    /// The bits of the lane of `id` where an integer is taken (a member of a
+    /// pair of registers, a result the header declares as the whole
+    /// register), also of a number read-only data gives.
+    fn bits_operand(&mut self, line: &mut Line, id: ValueId, lane: FloatLane, origin: OriginId) {
+        let number = self.read_only_number(id, lane);
+        if number {
+            let name = float::bits_helper(lane.bits());
+            self.token(line, name, TokenKind::Intrinsic, origin, Basis::Derived);
+            line.text.push('(');
+        }
+        self.float_operand(line, id, lane, TOP);
+        if number {
+            line.text.push(')');
+        }
+    }
+
     /// Whether [`Self::float_operand`] prints the lane of `id` as the number
     /// read-only data holds, not as its bits.
     fn read_only_number(&self, id: ValueId, lane: FloatLane) -> bool {
@@ -2383,6 +2412,17 @@ impl Printer<'_> {
         };
         if let Some(bits) = lane {
             self.float_as_bits(line, id, bits, operation);
+            return;
+        }
+        if (operation || self.tree.var(id).is_none())
+            && let Some((param, bits)) = self.scalar_param_lane(id)
+        {
+            let value = self.function.value(id);
+            let name = float::bits_helper(bits);
+            self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
+            line.text.push('(');
+            self.low_lane(line, param, bits, TOP);
+            line.text.push(')');
             return;
         }
         // The inferred-types layer: a destination of M bits reads the low
@@ -6783,28 +6823,7 @@ impl Printer<'_> {
                             }
                             Some(lane) => {
                                 self.float_label(line, lane, name, origin, None);
-                                // The member holds the bits, of a number
-                                // read-only data gives too.
-                                let number = self.read_only_number(value, lane);
-                                if number {
-                                    let scalar = if lane == FloatLane::Float {
-                                        "__float_bits"
-                                    } else {
-                                        "__double_bits"
-                                    };
-                                    self.token(
-                                        line,
-                                        scalar,
-                                        TokenKind::Intrinsic,
-                                        origin,
-                                        Basis::Derived,
-                                    );
-                                    line.text.push('(');
-                                }
-                                self.float_operand(line, value, lane, TOP);
-                                if number {
-                                    line.text.push(')');
-                                }
+                                self.bits_operand(line, value, lane, origin);
                             }
                             None => self.operand(line, value, TOP),
                         }
@@ -6849,7 +6868,7 @@ impl Printer<'_> {
                         }
                         _ => {
                             self.float_label(line, lane, "xmm0", origin, None);
-                            self.float_operand(line, value, lane, TOP);
+                            self.bits_operand(line, value, lane, origin);
                         }
                     }
                 } else if let Some(value) = emit::returned(function, values) {
