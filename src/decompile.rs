@@ -68,6 +68,7 @@ mod guesses_tests;
 pub mod hir;
 pub mod home_space;
 pub mod inferred_types;
+mod inline_copy;
 pub(crate) mod insert_demand;
 mod joined_tests;
 #[cfg(test)]

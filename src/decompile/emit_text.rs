@@ -52,6 +52,7 @@ use super::hir::{
     BlockId, BlockKind, Class, CondCode, Elimination, Fate, Function, IntrinsicDef, IssueKind, Op,
     Pred, RetLoc, Target, Terminator, ValueId, VarId, X86Cc,
 };
+use super::inline_copy::Overlap;
 use super::joined_tests::{Arms, Joined, Test};
 use super::limits::Budget;
 use super::listing::issue_reason;
@@ -5060,9 +5061,10 @@ impl Printer<'_> {
     /// with the same effect: `memset(dst, 0, 0x100) /* inline: rep stosq
     /// */`. `rep stos` of a wider element is a `memset` only when the
     /// element's bytes are one constant byte; a byte element stores the
-    /// low byte of RAX. A forward `rep movs` copies element by element, so
-    /// overlapping ranges are not `memcpy`'s concern: the comment says the
-    /// copy is the instruction. Anything else keeps the effect form.
+    /// low byte of RAX. A forward `rep movs` copies element by element:
+    /// where its ranges may overlap it is `memmove` or the intrinsic
+    /// `__movsq(dst, src, count)` ([`super::inline_copy`]). Anything else
+    /// keeps the effect form.
     fn inline_memory(
         &mut self,
         line: &mut Line,
@@ -5102,6 +5104,14 @@ impl Printer<'_> {
         };
         let bytes = u128::from(element_bits / 8);
         let value = function.value(id);
+        let suffix = match element_bits {
+            8 => "b",
+            16 => "w",
+            32 => "d",
+            _ => "q",
+        };
+        let mut elements_of = false;
+        let mut note = String::new();
         let name = match op {
             X86StringOp::Store => {
                 let Some(fill) = read_of("rax") else {
@@ -5158,9 +5168,35 @@ impl Printer<'_> {
                 let Some(source) = read_of("rsi") else {
                     return false;
                 };
+                let copy = super::inline_copy::copy(
+                    function,
+                    destination,
+                    source,
+                    count,
+                    u64::from(element_bits / 8),
+                );
+                let called = match copy {
+                    Overlap::Apart => "memcpy".to_owned(),
+                    Overlap::Down => "memmove".to_owned(),
+                    Overlap::Repeats(_) | Overlap::Unknown => format!("__movs{suffix}"),
+                };
+                match copy {
+                    Overlap::Apart | Overlap::Down => {}
+                    Overlap::Repeats(distance) => {
+                        elements_of = true;
+                        note = format!(
+                            ", element by element: the ranges overlap past {} bytes",
+                            literal(u128::from(distance))
+                        );
+                    }
+                    Overlap::Unknown => {
+                        elements_of = true;
+                        note = ", element by element: the ranges may overlap".to_owned();
+                    }
+                }
                 self.token(
                     line,
-                    "memcpy",
+                    &called,
                     TokenKind::Intrinsic,
                     value.origin,
                     value.basis,
@@ -5173,6 +5209,8 @@ impl Printer<'_> {
             }
         };
         line.text.push_str(", ");
+        // The intrinsic counts elements, the C functions bytes.
+        let bytes = if elements_of { 1 } else { bytes };
         match self.constant(count) {
             Some(elements) => self.token(
                 line,
@@ -5188,13 +5226,7 @@ impl Printer<'_> {
             }
         }
         line.text.push(')');
-        let suffix = match element_bits {
-            8 => "b",
-            16 => "w",
-            32 => "d",
-            _ => "q",
-        };
-        self.trailing = Some(format!(" /* inline: rep {name}{suffix} */"));
+        self.trailing = Some(format!(" /* inline: rep {name}{suffix}{note} */"));
         true
     }
 
@@ -6138,7 +6170,7 @@ impl Printer<'_> {
                     self.push(line);
                     return;
                 };
-                // `rep stos` / `rep movs` as `memset` / `memcpy`, then the
+                // `rep stos` / `rep movs` as the C function, then the
                 // registers it leaves that something reads.
                 if !results.is_empty()
                     && let Some(lines) = self.inline_memory_results(indent, id, &results)

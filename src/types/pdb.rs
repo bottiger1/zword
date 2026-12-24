@@ -2649,10 +2649,15 @@ pub fn identity(bytes: &[u8]) -> Result<DebugIdentity, String> {
 }
 
 /// Adds a public symbol to those at its `address`: the first name by its
-/// bytes, however the file orders its records, and how many there are.
+/// bytes, however the file orders its records, and how many there are. The
+/// run-time library has one body for `memcpy` and `memmove`: `memmove` says
+/// what it does with ranges that overlap.
 fn note_public<'n>(at: &mut BTreeMap<u64, (&'n [u8], usize)>, address: u64, name: &'n [u8]) {
     let held = at.entry(address).or_insert((name, 0));
-    held.0 = held.0.min(name);
+    held.0 = match (held.0, name) {
+        (b"memcpy", b"memmove") | (b"memmove", b"memcpy") => b"memmove",
+        (first, name) => first.min(name),
+    };
     held.1 += 1;
 }
 
@@ -3599,6 +3604,23 @@ fn push_scope(stack: &mut Vec<(Scope, u32)>, next: &mut u32, s: Scope) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The one body of the run-time library's `memcpy` and `memmove` takes the
+    /// name that says what it does; other names go by their bytes.
+    #[test]
+    fn the_shared_body_of_memcpy_and_memmove_is_memmove() {
+        let shown = |names: &[&'static [u8]]| {
+            let mut at = BTreeMap::new();
+            for name in names {
+                note_public(&mut at, 0x1000, name);
+            }
+            at[&0x1000]
+        };
+        assert_eq!(shown(&[b"memcpy", b"memmove"]), (&b"memmove"[..], 2));
+        assert_eq!(shown(&[b"memmove", b"memcpy"]), (&b"memmove"[..], 2));
+        assert_eq!(shown(&[b"memcpy"]), (&b"memcpy"[..], 1));
+        assert_eq!(shown(&[b"second", b"first"]), (&b"first"[..], 2));
+    }
 
     #[test]
     fn long_function_names_keep_what_the_function_is() {
