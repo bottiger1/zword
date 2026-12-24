@@ -43,6 +43,17 @@ pub const MAX_STRING_BYTES: usize = 4096;
 const FIRST_READ_BYTES: usize = 256;
 /// Characters of a string printed; a longer one is cut and says so.
 pub const MAX_SHOWN_CHARS: usize = 200;
+/// The data a rendered address names, with the distance into it:
+/// `&table`, `(uint64_t)&table` and `((uint64_t)&table + 0x8)`.
+fn data_name(text: &str) -> Option<&str> {
+    let name = &text[text.find('&')? + 1..];
+    let name = name.strip_suffix(')').unwrap_or(name);
+    let (object, distance) = name.split_once(" + ").unwrap_or((name, "0x0"));
+    (identifier(object) && distance.starts_with("0x")).then_some(name)
+}
+
+/// Words of a pointer table whose strings are shown.
+const MAX_POINTED: u64 = 4;
 /// Uses followed from one constant through phis, selects and extensions.
 const MAX_FLOW_STEPS: usize = 256;
 /// Longest data name printed.
@@ -77,6 +88,11 @@ pub trait LiteralSource {
     /// `address`: its start and name. An interior address is answered only
     /// inside an object whose symbol gives its size.
     fn data_symbol(&self, address: u64) -> Option<(u64, String)>;
+    /// The address the word at `slot` holds when the image is loaded
+    /// (observed), and whether code may write another one there.
+    fn loaded_pointer(&self, _slot: u64) -> Option<(u64, bool)> {
+        None
+    }
     /// Exactly `len` bytes at `address` of a section that is neither
     /// writable nor executable (observed); `None` elsewhere.
     fn read_only_bytes(&self, _address: u64, _len: usize) -> Option<Vec<u8>> {
@@ -197,6 +213,11 @@ pub struct Constants {
     /// after the number: nothing shows that it is the address
     /// (`address_constants::needs_use`).
     notes: HashMap<ValueId, String>,
+    /// The constants the function only reads or writes through.
+    accessed: HashSet<ValueId>,
+    /// The strings behind the pointers of the data the function names, by
+    /// its address (`add_pointed`), after its name.
+    pointed: Vec<(u64, String)>,
 }
 
 impl Constants {
@@ -387,6 +408,85 @@ impl Constants {
         }
     }
 
+    /// What the text says of data it names whose words point to strings of
+    /// read-only sections: the first [`MAX_POINTED`] words from there, as
+    /// the image has them. A word code may write holds that string only
+    /// until it does, which the text says (`initially`).
+    pub(crate) fn add_pointed(&mut self, callees: &dyn CalleeSource) {
+        let Some(source) = callees.constant_literals() else {
+            return;
+        };
+        // A word the text only reads or writes is one pointer; an address it
+        // computes with may start a table, which ends where the next data
+        // it names starts.
+        let mut addresses = std::collections::BTreeMap::new();
+        for (id, shown) in self.places.iter().chain(&self.shown) {
+            if shown.shape != Shape::Name {
+                continue;
+            }
+            let Some(name) = data_name(&shown.text) else {
+                continue;
+            };
+            let accessed = self.accessed.contains(id) || self.places.contains_key(id);
+            let words = if accessed { 1 } else { MAX_POINTED };
+            let held = addresses.entry(shown.address).or_insert((words, name));
+            *held = (held.0.max(words), held.1.min(name));
+        }
+        let next: Vec<u64> = addresses.keys().copied().skip(1).collect();
+        for (at, (&address, (words, name))) in addresses.iter().take(MAX_CONSTANTS).enumerate() {
+            let room = next.get(at).map_or(u64::MAX, |next| (next - address) / 8);
+            // One word more than is shown says whether the table goes on.
+            let words = *words;
+            let end = if words > 1 && room > words {
+                words + 1
+            } else {
+                words.min(room)
+            };
+            let mut strings = Vec::new();
+            let mut written = false;
+            let mut length = 0;
+            let mut more = false;
+            for word in 0..end {
+                let string = address
+                    .checked_add(8 * word)
+                    .and_then(|slot| source.loaded_pointer(slot))
+                    .and_then(|(target, writable)| {
+                        let window = source.layer_string_window(target, FIRST_READ_BYTES)?;
+                        let literal = string_literal(&window, target)?;
+                        literal.truncated.is_none().then_some((literal, writable))
+                    });
+                let Some((literal, writable)) = string else {
+                    break;
+                };
+                length += literal.text.len();
+                if word == MAX_POINTED || word > 0 && length > MAX_SHOWN_CHARS {
+                    more = true;
+                    break;
+                }
+                written |= writable;
+                strings.push(literal.text);
+            }
+            if strings.is_empty() {
+                continue;
+            }
+            self.pointed.push((
+                address,
+                format!(
+                    "{name}: {} {}{}",
+                    if written { "initially" } else { "points to" },
+                    strings.join(", "),
+                    if more { ", ..." } else { "" },
+                ),
+            ));
+        }
+    }
+
+    /// The data the text names whose words point to strings: its address,
+    /// its name (first) and what the text says of it.
+    pub(crate) fn pointed(&self) -> &[(u64, String)] {
+        &self.pointed
+    }
+
     pub fn len(&self) -> usize {
         self.shown.len()
     }
@@ -437,7 +537,7 @@ pub(crate) type Hook<'a> = &'a dyn Fn(ValueId, u64, u16, Uses, &HashSet<String>)
 
 /// A reader of a value: a value of a block or a block's terminator.
 #[derive(Debug, Clone, Copy)]
-enum User {
+pub(super) enum User {
     Value(ValueId),
     Terminator(u32),
 }
@@ -501,6 +601,11 @@ pub(crate) fn resolve_hooked(
         if uses.address || uses.indexed {
             reached.insert(id);
         }
+        if uses.address
+            && !(uses.indexed || uses.argument || uses.value || uses.compare || uses.offset)
+        {
+            out.accessed.insert(id);
+        }
         if out.stats.examined as usize >= MAX_CONSTANTS
             || out.stats.bytes_read as usize >= MAX_BYTES
         {
@@ -509,7 +614,9 @@ pub(crate) fn resolve_hooked(
         }
         out.stats.examined += 1;
         let bits = function.value(id).bits;
-        let string = (!uses.address && !uses.offset && !uses.compare)
+        // A comparison alone may be with the address of anything; of an
+        // address the function also passes, it is the string.
+        let string = (!uses.address && !uses.offset && (!uses.compare || uses.argument))
             .then(|| {
                 // A short read first: most strings end within it.
                 let mut read = |max: usize| {
@@ -535,7 +642,7 @@ pub(crate) fn resolve_hooked(
             })
             .flatten();
         if let Some(literal) = string {
-            let text = if uses.value {
+            let text = if uses.value || uses.compare {
                 format!("(uint{bits}_t){}", literal.text)
             } else {
                 literal.text
@@ -668,7 +775,7 @@ fn candidate(function: &Function, id: ValueId) -> Option<u64> {
 }
 
 /// Every reader of every value the blocks hold.
-fn users(function: &Function) -> HashMap<ValueId, Vec<User>> {
+pub(super) fn users(function: &Function) -> HashMap<ValueId, Vec<User>> {
     let mut users: HashMap<ValueId, Vec<User>> = HashMap::new();
     for (index, block) in function.blocks.iter().enumerate() {
         for &id in block.phis.iter().chain(&block.body) {

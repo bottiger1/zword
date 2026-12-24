@@ -4508,7 +4508,28 @@ impl Printer<'_> {
             let boolean = self
                 .types
                 .is_some_and(|types| types.bool_argument(call.instruction, arg.value));
-            if !integer && self.string_choice(line, arg.value, TERNARY, false) {
+            let string = (self.calls.constants.get(arg.value))
+                .filter(|shown| !integer && shown.shape == super::literals::Shape::String)
+                .and_then(|shown| {
+                    let bare = without_integer_cast(&shown.text, value.bits)?;
+                    Some((bare, shown))
+                });
+            if let Some((bare, shown)) = string {
+                // Other uses of the constant take it as a number; a call
+                // takes the string.
+                let (kind, entity) = super::literals::token_of(shown);
+                let comment = shown.comment.clone();
+                self.token_with(
+                    line,
+                    bare,
+                    kind,
+                    value.origin,
+                    value.basis.weakest(Basis::Assumed),
+                    entity,
+                    None,
+                );
+                line.text.push_str(&comment);
+            } else if !integer && self.string_choice(line, arg.value, TERNARY, false) {
                 // The propagated-types layer: a choice between two strings
                 // passed where no prototype wants an integer.
             } else if boolean && value.class == Class::Int && value.bits > 8 {
@@ -9525,6 +9546,36 @@ impl Printer<'_> {
                 line.text.push(';');
                 lines.push(line);
             }
+        }
+        // The strings behind the pointers of the data the text names.
+        for (address, strings) in self.calls.constants.pointed() {
+            let (name, strings) = strings.split_at(
+                strings
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(strings.len()),
+            );
+            let named = |text: &str| {
+                text.match_indices(name).any(|(at, _)| {
+                    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+                    !text[..at].ends_with(word) && !text[at + name.len()..].starts_with(word)
+                })
+            };
+            if !self.lines.iter().any(|line| named(&line.text)) {
+                continue;
+            }
+            let mut line = Line::new(1);
+            line.text.push_str("// ");
+            self.token_with(
+                &mut line,
+                name,
+                TokenKind::Global,
+                EMPTY_ORIGIN,
+                Basis::Assumed,
+                Some(EntityRef::Address { address: *address }),
+                None,
+            );
+            line.text.push_str(strings);
+            lines.push(line);
         }
         // The stack buffers of the readable-text layer, first.
         let buffers = if self.readable_text {
