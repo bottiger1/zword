@@ -5,8 +5,10 @@
 use super::*;
 use crate::decompile::guesses;
 
-/// Starts the comment of the readable view that names the registers a call
-/// hands on past its prototype's parameters: ` /*~ also rdx, r8 */`.
+/// Starts the note on the registers a call hands on past its prototype's
+/// parameters: ` /*~ also rdx, r8 of f */`. The readable view counts them, says
+/// so in its `// assumes:` line and takes the notes out
+/// (`crate::decompile::guesses`).
 pub(crate) const BEYOND: &str = "/*~ also ";
 
 /// An argument of a call that its text names as only possible
@@ -1021,6 +1023,92 @@ impl Context<'_> {
         within.iter().all(same) && self.printed_kind(line, code, at, end) == Kind::Float(size)
     }
 
+    /// Whether the PDB's name for the function at `callee` is one of the C
+    /// runtime's, whose documented declaration has as many parameters as
+    /// `signature`: the other names a linker map has there are the runtime's
+    /// own for it (`stricmp`, `strcmpi`).
+    fn runtime_routine(&self, callee: u64, signature: &Signature) -> bool {
+        use crate::decompile::protos;
+        self.set
+            .get(store::SIGNATURE, &annotations::address_key(callee))
+            .and_then(|entry| entry.value["name"].as_str())
+            .and_then(|name| protos::lookup_exact(protos::Family::Windows, name))
+            .is_some_and(|known| {
+                !known.is_variadic()
+                    && !known.is_unprototyped()
+                    && known.param_count() == signature.params.len()
+            })
+    }
+
+    /// The declaration the C standard gives the runtime's routine at
+    /// `callee` that is written in assembly, of which its PDB says no more
+    /// than `void memcpy(void)`: the arguments are what the declaration
+    /// says, whatever other name of the same kind the routine has too
+    /// (`memmove`).
+    pub(super) fn assembly_prototype(&self, callee: u64) -> Option<Signature> {
+        let entry = self
+            .set
+            .get(store::SIGNATURE, &annotations::address_key(callee))
+            .filter(|_| self.abi.name == "win64")?;
+        let value = store::unpack(&entry.value);
+        if value["source"] != store::DEBUG_INFO {
+            return None;
+        }
+        let stated = store::signature_from_json(&value).ok()?;
+        if stated.ret.is_some() || !stated.params.is_empty() {
+            return None;
+        }
+        let name = entry.value["name"].as_str()?;
+        // One number, which the runtime's math routines take in XMM0.
+        let number = match name.strip_prefix("__libm_sse2_").unwrap_or(name) {
+            "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "exp" | "log" | "log10" | "sin_"
+            | "cos_" | "sincos_" => Some(8),
+            "sinf" | "cosf" | "tanf" | "asinf" | "acosf" | "atanf" | "expf" | "logf" | "log10f"
+            | "sincosf_" => Some(4),
+            _ => None,
+        };
+        let (pointers, size) = match name {
+            "strlen" => (1, false),
+            "strcmp" | "strcpy" | "strcat" => (2, false),
+            "memcpy" | "memmove" | "memcmp" | "strncmp" | "strncpy" | "strncat" => (2, true),
+            "memset" | "memchr" => (1, true),
+            _ if number.is_some() => (0, false),
+            _ => return None,
+        };
+        let pointer = || {
+            let ty = Ty::Pointer {
+                to: Box::new(Ty::Void),
+                size: self.abi.pointer_size,
+                reference: false,
+            };
+            (String::new(), ty)
+        };
+        let integer = |name: &str, encoding, size| {
+            let ty = Ty::Base {
+                name: name.to_owned(),
+                encoding,
+                size,
+            };
+            (String::new(), ty)
+        };
+        let mut params = vec![pointer(); pointers];
+        if let Some(number) = number {
+            let (name, bytes) = if number == 4 {
+                ("float", 4)
+            } else {
+                ("double", 8)
+            };
+            params = vec![integer(name, Encoding::Float, bytes)];
+        }
+        if matches!(name, "memset" | "memchr") {
+            params.push(integer("int", Encoding::Signed, 4));
+        }
+        if size {
+            params.push(integer("unsigned __int64", Encoding::Unsigned, 8));
+        }
+        Some(Signature { params, ..stated })
+    }
+
     /// Whether identical code folding merged the function at `callee` with
     /// one that passes its values otherwise.
     pub(super) fn folded(&self, callee: u64) -> bool {
@@ -1483,7 +1571,9 @@ impl Context<'_> {
             .set
             .get(store::SIGNATURE, &annotations::address_key(callee))?;
         let value = store::unpack(&entry.value);
-        if value["one_prototype"] != true || value["source"] != store::DEBUG_INFO {
+        if value["one_prototype"] != true && !self.runtime_routine(callee, signature)
+            || value["source"] != store::DEBUG_INFO
+        {
             return None;
         }
         let sites: Vec<u64> = line
@@ -1515,8 +1605,11 @@ impl Context<'_> {
                 }
             })
             .collect::<Option<_>>()?;
-        let note = format!("{BEYOND}{} */", names.join(", "));
-        // `f(/*~ also rcx */)`, `f(x /*~ also rdx */)`
+        // The name as the text has it, cut where a comment would end.
+        let callee = self.function_label(callee).unwrap_or_default();
+        let callee = callee.split("*/").next().unwrap_or_default();
+        let note = format!("{BEYOND}{} of {callee} */", names.join(", "));
+        // `f(/*~ also rcx of f */)`, `f(x /*~ also rdx of f */)`
         let space = if signature.params.is_empty() { "" } else { " " };
         (!names.is_empty()).then(|| format!("{space}{note}"))
     }

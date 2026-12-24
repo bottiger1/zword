@@ -89,17 +89,51 @@ fn calls(instruction: &Instruction) -> bool {
     )
 }
 
+/// Whether the indirect jump whose `bytes` are these is a call in tail
+/// position by its form. The Microsoft x64 convention has such a jump carry
+/// REX.W, a prefix that changes nothing in 64-bit mode, so that the unwinder
+/// knows it for the end of an epilogue; a `switch` jumps without it.
+fn leaves(bytes: &[u8]) -> bool {
+    // jmp r/m64
+    matches!(bytes, [0x48..=0x4f, 0xff, form, ..] if form >> 3 & 7 == 4)
+}
+
+/// Whether `instruction` writes `register` because it cannot do otherwise:
+/// the high half of a product, or the remainder or quotient, of which the
+/// code wanted the other.
+fn beside(instruction: &Instruction, register: Register) -> bool {
+    use iced_x86::Mnemonic;
+    let one = instruction.op_count() == 1;
+    register == Register::RDX
+        && one
+        && matches!(
+            instruction.mnemonic(),
+            Mnemonic::Mul | Mnemonic::Imul | Mnemonic::Div | Mnemonic::Idiv
+        )
+}
+
 impl Code {
     /// The code of `graph`; None where it is not all of the function's, as a
     /// way into a block may then be missing. What a debugger goes on with
     /// after `int3` is no such way: the program stops there.
     pub(crate) fn of(graph: &FunctionGraph) -> Option<Self> {
-        // Nothing says where a jump without a known target goes.
+        // Nothing says where a jump without a known target goes, but for one
+        // that leaves the function.
         let known = super::callee_reads::holds_all_code_but_traps(graph)
-            && !graph
+            && graph
                 .warnings
                 .iter()
-                .any(|warning| warning.starts_with("unresolved indirect branch at "));
+                .filter_map(|warning| warning.strip_prefix("unresolved indirect branch at 0x"))
+                .all(|address| {
+                    let address = u64::from_str_radix(address, 16).ok();
+                    graph
+                        .blocks
+                        .iter()
+                        .flat_map(|block| &block.instructions)
+                        .find(|instruction| Some(instruction.address) == address)
+                        .and_then(|instruction| crate::ir::decode_hex(&instruction.bytes))
+                        .is_some_and(|bytes| leaves(&bytes))
+                });
         if graph.architecture != "x86_64" || !known {
             return None;
         }
@@ -130,8 +164,9 @@ impl Code {
         Some(code)
     }
 
-    /// Whether every call and jump to `callee` at the addresses `sites` finds
-    /// in each of the argument registers `positions` something the function
+    /// Whether every call and jump to `callee` at the addresses `sites`, or
+    /// every one the function has where none is known (a text whose lines do
+    /// not record the calls they print), finds in each of the argument registers `positions` something the function
     /// did not put there for it, and in the XMM registers of those whose bit
     /// `floats` has. False where there is no such call.
     pub(crate) fn left_over(
@@ -153,8 +188,8 @@ impl Code {
         let mut found = false;
         for (&start, block) in &self.blocks {
             for (index, instruction) in block.iter().enumerate() {
-                if !sites.contains(&instruction.ip()) || instruction.near_branch_target() != callee
-                {
+                let here = sites.is_empty() || sites.contains(&instruction.ip());
+                if !here || instruction.near_branch_target() != callee {
                     continue;
                 }
                 found = true;
@@ -185,7 +220,11 @@ impl Code {
                 .find(|(_, instruction)| calls(instruction) || used(instruction, register).writes);
             if let Some((index, instruction)) = last {
                 // What a call left there, or took and kept.
-                if calls(instruction) || self.read_after(register, at, index + 1) {
+                if calls(instruction)
+                    || self.read_after(register, at, index + 1)
+                    || beside(instruction, register)
+                        && self.read_after(Register::RAX, at, index + 1)
+                {
                     continue;
                 }
                 return false;

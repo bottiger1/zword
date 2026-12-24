@@ -295,7 +295,7 @@ pub struct HandedOn {
     pub read: u32,
     /// Some exit is no return, no end of the path (a call or an instruction
     /// that does not come back) and no jump to an address the graph names as
-    /// another function's or through a fixed slot; or the body has an instruction that is not
+    /// another function's or through a pointer; or the body has an instruction that is not
     /// modeled, or takes its caller's registers as `...`.
     pub open: bool,
 }
@@ -1008,6 +1008,7 @@ fn handed_on(
         hand(*to, &mut args, untouched);
     }
     let mut open = false;
+    let mut copies = Vec::new();
     for (index, block) in function.blocks.iter().enumerate() {
         match &block.term {
             Terminator::Jump(_)
@@ -1021,8 +1022,21 @@ fn handed_on(
                 values,
             } if targets.is_empty() => {
                 let to = slot(*target);
-                open |= to == Destination::Unknown;
                 found.jumps.push(to);
+                // The jump may be a switch of this function whose cases are
+                // not known: they have every copy the code made.
+                if to == Destination::Unknown {
+                    let copied = values
+                        .iter()
+                        .fold(copied_arguments(function, bit_of), |copied, &(_, value)| {
+                            copied | origins(value)
+                        });
+                    for bit in (0..32).map(|index| 1 << index) {
+                        if copied & bit != 0 {
+                            copies.push((to, bit, bit));
+                        }
+                    }
+                }
                 let mut values = values
                     .iter()
                     .map(|&(loc, value)| (usize::from(loc.var()), value));
@@ -1048,11 +1062,34 @@ fn handed_on(
         }
     }
     found.open |= open;
+    found.registers.append(&mut copies);
     found.registers.sort_unstable();
     found.registers.dedup();
     found.jumps.sort_unstable();
     found.jumps.dedup();
     found
+}
+
+/// The argument registers (`bit_of`) whose entry value an instruction of
+/// `function` names, whatever it does with it, also where a call may have
+/// left it: another register or a frame slot may hold it from there on.
+fn copied_arguments(function: &Function, bit_of: &HashMap<usize, u32>) -> u32 {
+    let entry = |value: ValueId| match function.values.get(value as usize).map(|v| &v.op) {
+        Some(Op::LiveIn(var) | Op::Unknown { var, .. }) => {
+            bit_of.get(&usize::from(*var)).copied().unwrap_or(0)
+        }
+        Some(Op::CallResult { loc, .. }) => {
+            bit_of.get(&usize::from(loc.var())).copied().unwrap_or(0)
+        }
+        _ => 0,
+    };
+    let mut copied = 0;
+    for value in &function.values {
+        value
+            .op
+            .for_each_operand(|operand| copied |= entry(operand));
+    }
+    copied
 }
 
 /// What the modeled instructions of a built (unsimplified) function may do
@@ -4947,18 +4984,19 @@ pub(crate) fn resolve_all_reads(
 }
 
 /// Whether code that was not read may take one of the argument registers
-/// `registers` (or a stack argument) from the caller of the function at
-/// `entry`, or code that was read takes one of them. False only where every
+/// `registers` (or, with `stack`, a stack argument) from the caller of the
+/// function at `entry`, or code that was read takes one of them. False only where every
 /// way out of the function, and of every function it jumps to, is a return,
 /// an end that does not come back or a jump to a function whose code `body`
 /// has whole, and no call on the way can hand one of the registers to
-/// anything else ([`BodyReads::handed_on`]). `slot` answers for the function
+/// anything else ([`BodyReads::handed_on`]); or, without `stack`, a jump
+/// through a pointer that finds none of the registers' values anywhere. `slot` answers for the function
 /// a fixed slot points to, `None` where that is not known. `body` is asked at most
 /// [`MAX_BODIES`] times, at most `depth` steps away; what lies further is
 /// not read.
 pub(crate) fn unread_may_take(
     entry: u64,
-    registers: u32,
+    (registers, stack): (u32, bool),
     depth: usize,
     mut body: impl FnMut(u64) -> Option<BodyReads>,
     slot: impl Fn(u64) -> Option<Bound>,
@@ -4989,9 +5027,11 @@ pub(crate) fn unread_may_take(
                         Destination::Slot(at) => match slot(at) {
                             Some(Bound::Function(to)) => work.push_back((to, 0, step + 1)),
                             Some(Bound::Takes(_)) => {}
-                            None => return true,
+                            None if stack => return true,
+                            None => {}
                         },
-                        Destination::Unknown => return true,
+                        Destination::Unknown if stack => return true,
+                        Destination::Unknown => {}
                     }
                 }
                 bodies.insert(at, (reads, registers));

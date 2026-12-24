@@ -2674,7 +2674,8 @@ pub(crate) trait World {
         0
     }
     /// Whether every call of `callee` the function at `entry` makes at the
-    /// addresses `sites` finds in the argument registers `positions` only
+    /// addresses `sites` (every call of it, where none is given) finds in the
+    /// argument registers `positions` only
     /// what the function did not put there for it, and in the XMM registers
     /// of those `floats` has the bits of
     /// (`crate::decompile::call_leftovers`; Microsoft x64).
@@ -3378,6 +3379,7 @@ impl World for Stored<'_> {
         // Under Microsoft x64 a float takes its position's register, and an
         // argument passed in one is not looked for in unread code: calls
         // with one after the parameters keep it (`present`).
+        let on_stack = extra.end > registers;
         let registers_after = extra
             .take_while(|&position| position < registers)
             .fold(0u32, |mask, position| mask | 1 << position);
@@ -3402,7 +3404,14 @@ impl World for Stored<'_> {
                 .or_else(|| all.then(|| read(true)).flatten())
                 .map(|(reads, _)| reads)
         };
-        whole = whole && !callee_reads::unread_may_take(entry, registers_after, depth, read, slot);
+        whole = whole
+            && !callee_reads::unread_may_take(
+                entry,
+                (registers_after, on_stack),
+                depth,
+                read,
+                slot,
+            );
         let highest = |mask: u32| (32 - mask.leading_zeros()) as usize;
         let integers = (1u32 << registers) - 1;
         let floats = reads >> callee_reads::FLOAT_READS_SHIFT & 0xff;

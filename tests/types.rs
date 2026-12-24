@@ -2561,36 +2561,50 @@ fn registers_left_over_from_other_work_are_no_arguments() {
     let scratch = fixtures::Scratch::new("types-past");
     let [dll, pdb] =
         ["dll", "pdb"].map(|end| fixture(&format!("../typed_past/past.{end}"), &scratch.0));
-    let store = scratch.0.join("store");
-    let loaded = run(
-        &store,
-        &["types-load", dll.to_str().unwrap(), pdb.to_str().unwrap()],
-    );
-    let id = loaded["binary_id"].as_str().unwrap();
-    let text = |name: &str, view: &[&str]| {
-        let arguments = [&["decompile", id, name], view].concat();
-        run(&store, &arguments)["pseudocode"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    };
-    let picked = text("picked", &["--readable"]);
-    assert!(
-        picked.contains("picked(struct Item *i, unsigned int k) {"),
-        "{picked}"
-    );
-    assert!(picked.contains("step(i /*~ also rdx, r8 */)"), "{picked}");
-    assert!(
-        picked.contains("(arguments past a prototype 1)"),
-        "{picked}"
-    );
-    let plain = text("picked", &[]);
-    assert!(!plain.contains("also rdx"), "{plain}");
-    assert!(plain.contains("step(i /* rdx=v1, r8=i? */)"), "{plain}");
-    let forced = text("forced", &["--readable"]);
-    assert!(forced.contains("return step(i, 5) + 1;"), "{forced}");
-    let folded = text("folded", &["--readable"]);
-    assert!(!folded.contains("/*~ also"), "{folded}");
+    // An export keeps no evidence of the call sites a line prints.
+    for swept in [false, true] {
+        let store = scratch.0.join(format!("store{swept}"));
+        let loaded = run(
+            &store,
+            &["types-load", dll.to_str().unwrap(), pdb.to_str().unwrap()],
+        );
+        let id = loaded["binary_id"].as_str().unwrap();
+        if swept {
+            let output = scratch.0.join("rows.tsv");
+            let output = output.to_str().unwrap();
+            run(
+                &store,
+                &["sweep-export", dll.to_str().unwrap(), "--output", output],
+            );
+        }
+        let text = |name: &str, view: &[&str]| {
+            let arguments = [&["decompile", id, name], view].concat();
+            run(&store, &arguments)["pseudocode"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let picked = text("picked", &["--readable"]);
+        assert!(
+            picked.contains("picked(struct Item *i, unsigned int k) {"),
+            "{picked}"
+        );
+        assert!(picked.contains("step(i) "), "{picked}");
+        assert!(
+            picked.contains("though their code does not show it: step\n"),
+            "{picked}"
+        );
+        // The clause says so of the callee, no mark at the call.
+        assert!(!picked.contains("/*~"), "{picked}");
+        assert!(!picked.contains("// guesses: "), "{picked}");
+        let plain = text("picked", &[]);
+        assert!(!plain.contains("code does not show it"), "{plain}");
+        assert!(plain.contains("step(i /* rdx=v1, r8=i? */)"), "{plain}");
+        let forced = text("forced", &["--readable"]);
+        assert!(forced.contains("return step(i, 5) + 1;"), "{forced}");
+        let folded = text("folded", &["--readable"]);
+        assert!(!folded.contains("code does not show it"), "{folded}");
+    }
 }
 
 /// `left_values`: the caller's own numbers in registers at a call of `draw`,
@@ -2602,28 +2616,40 @@ fn a_function_without_parameters_is_passed_what_the_caller_sets_for_it() {
     let scratch = fixtures::Scratch::new("types-left");
     let [dll, pdb] =
         ["dll", "pdb"].map(|end| fixture(&format!("../left_values/left_O2.{end}"), &scratch.0));
-    let store = scratch.0.join("store");
-    let loaded = run(
-        &store,
-        &["types-load", dll.to_str().unwrap(), pdb.to_str().unwrap()],
-    );
-    let id = loaded["binary_id"].as_str().unwrap();
-    let text = |name: &str| {
-        run(&store, &["decompile", id, name, "--readable"])["pseudocode"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    };
-    let drawn = text("drawn");
-    assert!(drawn.contains("= draw(/*~ also "), "{drawn}");
-    let with = text("drawn_with");
-    assert!(with.contains("= draw(5, 7)"), "{with}");
-    let shaped = text("shaped");
-    assert!(
-        shaped.contains("shaped(struct Shape *s, int change) {"),
-        "{shaped}"
-    );
-    assert_eq!(shaped.matches("mark(s);").count(), 4, "{shaped}");
+    // An export keeps no evidence of the call sites a line prints.
+    for swept in [false, true] {
+        let store = scratch.0.join(format!("store{swept}"));
+        let loaded = run(
+            &store,
+            &["types-load", dll.to_str().unwrap(), pdb.to_str().unwrap()],
+        );
+        let id = loaded["binary_id"].as_str().unwrap();
+        if swept {
+            let output = scratch.0.join("rows.tsv");
+            let output = output.to_str().unwrap();
+            run(
+                &store,
+                &["sweep-export", dll.to_str().unwrap(), "--output", output],
+            );
+        }
+        let text = |name: &str| {
+            run(&store, &["decompile", id, name, "--readable"])["pseudocode"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let drawn = text("drawn");
+        assert!(drawn.contains("= draw()"), "{drawn}");
+        assert!(drawn.contains("code does not show it: draw"), "{drawn}");
+        let with = text("drawn_with");
+        assert!(with.contains("= draw(5, 7)"), "{with}");
+        let shaped = text("shaped");
+        assert!(
+            shaped.contains("shaped(struct Shape *s, int change) {"),
+            "{shaped}"
+        );
+        assert_eq!(shaped.matches("mark(s);").count(), 4, "{shaped}");
+    }
 }
 
 /// `typed_given`: `bare` and `bare_step` have no prototype of their own, but

@@ -53,6 +53,26 @@ fn a_register_written_for_the_call_alone_is_an_argument() {
     assert!(after(&taken));
 }
 
+/// `mul` writes RDX whether or not the code wants the high half: where it
+/// goes on with the low one, the high one is left over. Where it uses neither
+/// the call may be what they are for.
+#[test]
+fn the_other_half_of_a_product_is_left_over() {
+    let rdx = |bytes: &[u8]| {
+        let at = 0x1000 + bytes.len() as u64;
+        let bytes = [bytes, &call(at)].concat();
+        code(&[(0x1000, &bytes, &[])]).left_over(&[at], 0x2000, 1..2, 0)
+    };
+    // mul r9; mov rcx, rax
+    assert!(rdx(&[0x49, 0xf7, 0xe1, 0x48, 0x89, 0xc1]));
+    // mul r9
+    assert!(!rdx(&[0x49, 0xf7, 0xe1]));
+    // mul r9; mov rcx, rax; mov rdx, r9
+    assert!(!rdx(&[
+        0x49, 0xf7, 0xe1, 0x48, 0x89, 0xc1, 0x4c, 0x89, 0xca
+    ]));
+}
+
 #[test]
 fn every_way_to_the_call_counts() {
     let set: &[u8] = &[0x41, 0xb8, 5, 0, 0, 0]; // mov r8d, 5
@@ -75,7 +95,15 @@ fn every_way_to_the_call_counts() {
     assert!(one.left_over(&[0x1020], 0x2000, 1..4, 0));
     assert!(!one.left_over(&[0x1020], 0x3000, 2..3, 0));
     assert!(!one.left_over(&[0x1021], 0x2000, 2..3, 0));
-    assert!(!one.left_over(&[], 0x2000, 2..3, 0));
+    // Which calls the line prints is not known: all of them count.
+    assert!(one.left_over(&[], 0x2000, 2..3, 0));
+    assert!(!one.left_over(&[], 0x3000, 2..3, 0));
+    let two = |arm: &[u8]| {
+        let first = [arm, &self::call(0x1000 + arm.len() as u64)].concat();
+        code(&[(0x1000, &first, &[0x1020]), (0x1020, &call, &[])]).left_over(&[], 0x2000, 2..3, 0)
+    };
+    assert!(two(branch));
+    assert!(!two(set));
 }
 
 #[test]
@@ -97,4 +125,22 @@ fn numbers_left_in_xmm_registers_count_where_asked() {
     assert!(!left(&[&[0x0f, 0x57, 0xc0][..], &made].concat()));
     // addss xmm0, xmm0: a sum for the call.
     assert!(!left(&[&made[..], &[0xf3, 0x0f, 0x58, 0xc0]].concat()));
+}
+
+/// MSVC ends a function in `rex.W jmp [rax]` where it calls through a
+/// pointer last, and jumps to the cases of a `switch` without the prefix.
+#[test]
+fn a_jump_with_a_prefix_leaves_the_function() {
+    for (bytes, expected) in [
+        (&[0x48, 0xff, 0x20][..], true), // rex.W jmp [rax]
+        (&[0x49, 0xff, 0x21], true),     // rex.WB jmp [r9]
+        (&[0x48, 0xff, 0x60, 8], true),  // rex.W jmp [rax+8]
+        (&[0x48, 0xff, 0xe0], true),     // rex.W jmp rax
+        (&[0xff, 0xe0], false),          // jmp rax
+        (&[0xff, 0x20], false),          // jmp [rax]
+        (&[0x41, 0xff, 0xe0], false),    // jmp r8
+        (&[0x48, 0xff, 0x10], false),    // rex.W call [rax]
+    ] {
+        assert_eq!(super::leaves(bytes), expected, "{bytes:x?}");
+    }
 }

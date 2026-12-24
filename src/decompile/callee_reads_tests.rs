@@ -1364,12 +1364,13 @@ fn a_register_may_be_taken_unless_every_way_out_is_read() {
         link_address: None,
         go_evidence: None,
     };
+    let stack = std::cell::Cell::new(true);
     // 0x10 does not read the second register, 0x20 does, 0x30 has no body.
     let taken = |ir: &FunctionIr, jumps: &[u64]| {
         let own = jump_reads(ir, REGISTERS, jumps);
         unread_may_take(
             0x1000,
-            0b10,
+            (0b10, stack.get()),
             MAX_DEPTH,
             |address| match address {
                 0x1000 => Some(own.clone()),
@@ -1510,6 +1511,17 @@ fn a_register_may_be_taken_unless_every_way_out_is_read() {
     };
     assert!(taken(&through(absolute(0x4000), vec![eight()]), &[]));
     assert!(taken(&through(based("rdi", 0x10), vec![eight()]), &[]));
+    // Not asked about a stack argument: where another value is in the
+    // register and nothing copied its own, which a switch may go on with.
+    stack.set(false);
+    let slot = |before: Vec<Effect>| through(absolute(0x4000), before);
+    assert!(!taken(&slot(vec![eight()]), &[]));
+    assert!(!taken(&through(based("rdi", 0x10), vec![eight()]), &[]));
+    assert!(taken(&slot(vec![]), &[]));
+    assert!(taken(&through(based("rdi", 0x10), vec![]), &[]));
+    let copied = || vec![write("rbx", read("rsi")), eight()];
+    assert!(taken(&through(based("rdi", 0x10), copied()), &[]));
+    stack.set(true);
     // Through a slot the loader binds to a function of one parameter.
     assert!(!taken(&through(absolute(0x5000), vec![]), &[]));
     let moved = vec![write("rdi", read("rsi"))];

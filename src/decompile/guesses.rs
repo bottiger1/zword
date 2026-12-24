@@ -110,6 +110,11 @@ pub const ASSUMED_VTABLES: &str = "assumed_vtables";
 const VTABLES_BY_FORM: &str = "tables of the form {offset, typeinfo of a class, code...} are the \
      classes' vtables";
 
+/// The `// assumes:` clause on the callees whose calls hand on registers that
+/// [`Candidate::PrototypeArguments`] leaves out, before their list.
+const PAST_PROTOTYPE: &str = "callees that take only the parameters their debug information lists, \
+     though their code does not show it";
+
 /// The `// assumes:` clause listing the callees whose own code is proven
 /// not to use argument registers their calls list, with values the
 /// function read before: `<UNREAD>: sub_X r9, sub_Y r8 r9`.
@@ -280,6 +285,10 @@ pub struct Guesses {
     /// (`Dog::vftable (g_4038)`). The `// assumes:` line lists them; they
     /// are not marked and not counted.
     assumed_vtables: Vec<String>,
+    /// The callees whose calls hand on registers past their prototype's
+    /// parameters, which the text leaves out. The `// assumes:` line lists
+    /// them.
+    bounded_callees: Vec<String>,
 }
 
 impl Guesses {
@@ -330,13 +339,16 @@ impl Guesses {
     /// The line printed before the declaration: `// guesses: 3 marked
     /// /*~*/ (likely void 1, compare without NaNs 2)`.
     pub fn count_line(&self) -> Option<String> {
-        let total = self.total();
+        // The `// assumes:` line lists the callees of those.
+        let unmarked = Candidate::PrototypeArguments;
+        let total = self.total() - self.count(unmarked);
         if total == 0 {
             return None;
         }
         let parts: Vec<String> = self
             .counts
             .iter()
+            .filter(|(candidate, _)| **candidate != unmarked)
             .map(|(candidate, count)| format!("{} {count}", candidate.label()))
             .collect();
         Some(format!(
@@ -417,14 +429,9 @@ pub fn apply_framed_with(
         guesses.add(Candidate::TablePointer, table_pointers(lines, convention));
         guesses.add(Candidate::ByteArgument, byte_arguments(lines));
         guesses.add(Candidate::FloatResult, float_results(lines));
-        guesses.add(
-            Candidate::PrototypeArguments,
-            lines
-                .iter()
-                .filter(|line| !line.starts_with("//"))
-                .map(|line| line.matches(crate::types::present::BEYOND).count())
-                .sum(),
-        );
+        let (count, callees) = past_prototypes(lines);
+        guesses.add(Candidate::PrototypeArguments, count);
+        guesses.bounded_callees = callees;
         super::unread_text::drop_unread_values(lines);
         super::unread_text::drop_last_return(lines);
         guesses.add(Candidate::NoIntegerArguments, no_integer_arguments(lines));
@@ -437,18 +444,44 @@ pub fn apply_framed_with(
         let at = declaration(lines).unwrap_or(0);
         lines.insert(at, line);
     }
-    assume_vtables(lines, &guesses.assumed_vtables);
+    assume(lines, VTABLES_BY_FORM, &guesses.assumed_vtables);
+    assume(lines, PAST_PROTOTYPE, &guesses.bounded_callees);
     guesses
 }
 
-/// Say in the `// assumes:` line which tables the text names as vtables by
-/// their form: at the end of the one the text has, or in a line of its own
-/// before the count of guesses, or the declaration, or a page's first line.
-fn assume_vtables(lines: &mut Vec<String>, tables: &[String]) {
-    if tables.is_empty() {
+/// Takes the notes on registers a call hands on past its callee's prototype
+/// (`crate::types::present::BEYOND`) out of `lines`: how many there were, and
+/// the callees they name.
+fn past_prototypes(lines: &mut [String]) -> (usize, Vec<String>) {
+    let mut count = 0;
+    let mut callees: Vec<String> = Vec::new();
+    for line in lines.iter_mut().filter(|line| !line.starts_with("//")) {
+        while let Some(at) = line.find(crate::types::present::BEYOND) {
+            let Some(end) = line[at..].find(" */").map(|end| at + end) else {
+                break;
+            };
+            count += 1;
+            let callee = line[at..end].split_once(" of ").map(|(_, name)| name);
+            if let Some(callee) = callee.filter(|&name| !callees.iter().any(|known| known == name))
+            {
+                callees.push(callee.to_owned());
+            }
+            let from = line[..at].trim_end().len();
+            line.replace_range(from..end + " */".len(), "");
+        }
+    }
+    (count, callees)
+}
+
+/// Say in the `// assumes:` line what `clause` says of each of `names` (the
+/// tables the text names as vtables by their form): at the end of the one the
+/// text has, or in a line of its own before the count of guesses, or the
+/// declaration, or a page's first line.
+fn assume(lines: &mut Vec<String>, clause: &str, names: &[String]) {
+    if names.is_empty() {
         return;
     }
-    let clause = format!("{VTABLES_BY_FORM}: {}", tables.join(", "));
+    let clause = format!("{clause}: {}", names.join(", "));
     let declared = declaration(lines);
     let head = declared.unwrap_or(lines.len());
     if let Some(line) = lines[..head]

@@ -4142,11 +4142,12 @@ impl Context<'_> {
                             &mut forwarded,
                         );
                         if let Some(callee) = callee {
+                            let routine = self.assembly_prototype(callee);
                             self.call_prototype(
                                 text,
                                 start + original.len(),
                                 (callee, line),
-                                &signature,
+                                routine.as_ref().unwrap_or(&signature),
                                 &mut prototyped,
                                 &mut removed,
                             );
@@ -6469,6 +6470,8 @@ impl Context<'_> {
             && operand::enclosing(code, at + 1, at + 1) == Ok(Some((at, end - 1)))
         {
             (at, end) = (at + 1, end - 1);
+            // `((*f)(x)   )`: a comment stood there.
+            end -= code[at..end].len() - code[at..end].trim_end().len();
         }
         if !code[at..end].ends_with(')') || !operand::operators(code, at, end).is_empty() {
             return false;
@@ -12816,9 +12819,9 @@ mod tests {
             .unwrap();
             let mut value = store::signature_to_json(Some(&name), &sig, store::DECLARED);
             for (_, flag) in flags.iter().filter(|(key, _)| key == entry_key) {
-                if *flag == "one_prototype" {
+                if matches!(*flag, "one_prototype" | "debug_info") {
                     value["source"] = json!(store::DEBUG_INFO);
-                    value[*flag] = json!(true);
+                    value["one_prototype"] = json!(*flag == "one_prototype");
                     continue;
                 }
                 value["folded"] = json!(2);

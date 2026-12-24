@@ -598,16 +598,22 @@ fn what_a_callee_may_take_past_a_pdb_prototype_is_a_guess() {
     let pdb = [("0x6000", "one_prototype")];
     let all = Left(0b1110, true);
     for (call, wanted) in [
-        ("    sub_6000(v4, ?);", "step(v4 /*~ also rdx, r8, r9 */);"),
+        (
+            "    sub_6000(v4, ?);",
+            "step(v4 /*~ also rdx, r8, r9 of step */);",
+        ),
         (
             "    sub_6000(v4, /*?*/ v4, ?);",
-            "step(v4 /*~ also rdx, r8, r9 */);",
+            "step(v4 /*~ also rdx, r8, r9 of step */);",
         ),
-        ("    sub_6000(v4, rcx);", "step(v4 /*~ also rdx */);"),
+        (
+            "    sub_6000(v4, rcx);",
+            "step(v4 /*~ also rdx of step */);",
+        ),
         // Registers that may pass more.
         (
             "    sub_6000(v4 /* rdx, r8=v4? */);",
-            "step(v4 /*~ also rdx, r8 */);",
+            "step(v4 /*~ also rdx, r8 of step */);",
         ),
         // A load is work the source may name.
         (
@@ -626,12 +632,12 @@ fn what_a_callee_may_take_past_a_pdb_prototype_is_a_guess() {
     assert_eq!(line(&set, &pdb, "    sub_6000(v4, ?);"), "step(v4, ?);");
     assert_eq!(
         line(&set, &pdb, "    sub_6000(v4, rcx);"),
-        "step(v4 /*~ also rdx */);"
+        "step(v4 /*~ also rdx of step */);"
     );
     // A number of the caller's own in XMM1, and one in XMM2.
     assert_eq!(
         line(&all, &pdb, "    sub_6000(v4, /*?*/ /*float*/ v5);"),
-        "step(v4 /*~ also xmm1 */);"
+        "step(v4 /*~ also xmm1 of step */);"
     );
     assert_eq!(
         line(&all, &pdb, "    sub_6000(v4, rcx, /*?*/ /*float*/ v5);"),
@@ -658,7 +664,7 @@ fn a_prototype_without_parameters_takes_none() {
     let call = "    sub_6000(?);";
     assert_eq!(
         line(&all, "int draw(void);", call),
-        "draw(/*~ also rcx, rdx, r8, r9 */);"
+        "draw(/*~ also rcx, rdx, r8, r9 of draw */);"
     );
     // RCX is set for the call; the default text; `...` takes any.
     assert_eq!(
@@ -692,4 +698,51 @@ fn a_slot_an_index_reaches_keeps_its_address() {
         assert_eq!(store(other), plain, "{other}");
     }
     assert_eq!(store("    v1 = v2 * 4 + 0x38;"), "    count = 1;");
+}
+
+/// The linker map has several names for `_stricmp`; its documented
+/// declaration has the PDB's two parameters. The PDB says `void f(void)` of
+/// a routine in assembly: C's own declaration has its parameters.
+#[test]
+fn a_function_of_the_c_runtime_has_its_documented_parameters() {
+    let line = |prototype: &str, call: &str, left: u32| {
+        flagged_texts(
+            Abi::WIN64,
+            &[("0x6000", prototype)],
+            &[("0x6000", "debug_info")],
+            0x5000,
+            &[],
+            &["void sub_5000(uint64_t rcx) {", call, "}"],
+            Some(&Left(left, true)),
+        )[1]
+        .trim()
+        .to_owned()
+    };
+    let two = "    sub_6000(rcx, rcx, ?);";
+    let compare = "int _stricmp(const char *a, const char *b);";
+    assert_eq!(
+        line(compare, two, 0b1100),
+        "_stricmp(rcx, rcx /*~ also r8, r9 of _stricmp */);"
+    );
+    // R8 is set for the call.
+    assert_eq!(line(compare, two, 0b1000), "_stricmp(rcx, rcx, ?);");
+    // Another function of two parameters, and one of the runtime's names
+    // with other parameters.
+    assert_eq!(
+        line("int same(const char *a, const char *b);", two, 0b1100),
+        "same(rcx, rcx, ?);"
+    );
+    assert_eq!(
+        line("int _stricmp(const char *a);", two, 0b1110),
+        "_stricmp(rcx, rcx, ?);"
+    );
+    assert_eq!(
+        line("void strlen(void);", "    sub_6000(rcx, ?);", 0b1110),
+        "strlen(rcx /*~ also rdx, r8, r9 of strlen */);"
+    );
+    // Of a routine C does not know it says nothing.
+    assert_eq!(
+        line("void scan(void);", "    sub_6000(rcx, ?);", 0b1110),
+        "scan(rcx, ?);"
+    );
 }
