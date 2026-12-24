@@ -101,6 +101,7 @@ mod globals;
 mod own;
 mod parked;
 mod references;
+mod results;
 mod stack;
 mod sums;
 mod virtuals;
@@ -4338,6 +4339,7 @@ impl Context<'_> {
             edits.extend(prototyped);
             edits.sort_by_key(|edit| (edit.start, edit.end));
         }
+        self.result_places(line, edits);
         self.computed_places(text, edits);
         self.virtual_calls(text, edits);
         for change in cut {
@@ -12033,7 +12035,7 @@ mod tests {
         }
     }
 
-    fn entry(value: Value) -> Entry {
+    pub(super) fn entry(value: Value) -> Entry {
         Entry {
             value,
             by: Source::Agent,
@@ -16356,8 +16358,13 @@ mod tests {
                 "    v1 = (uint64_t)next(s) /* arguments inferred */ + 0x18;",
             ),
             (
+                "    v1 = *(uint64_t*)(sub_2100(rdi) + 0x1c);",
+                "    v1 = *(uint64_t*)((uint64_t)next(s) + 0x1c);",
+            ),
+            // The whole of one member through the result is that member.
+            (
                 "    v1 = *(uint64_t*)(sub_2100(rdi) + 0x18);",
-                "    v1 = *(uint64_t*)((uint64_t)next(s) + 0x18);",
+                "    v1 = next(s)->ul;",
             ),
             // No arithmetic: nothing to convert.
             ("    v1 = sub_2100(rdi);", "    v1 = next(s);"),

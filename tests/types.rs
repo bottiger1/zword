@@ -2239,7 +2239,7 @@ fn a_pointer_given_to_a_reference_is_its_object() {
             ("of_number", "total(*(const struct Item *)(n + 8), 1)"),
             // A pointer parameter takes the pointer.
             ("still", "settle(p)"),
-            ("kind_of", "&chosen("),
+            ("kind_of", "chosen(*a, *b, which).kind"),
             ("address_of", "return (uint64_t)&chosen("),
         ] {
             let text = text(name);
@@ -2254,7 +2254,8 @@ fn a_pointer_given_to_a_reference_is_its_object() {
 
 /// `typed_results`: a callee that returns `T &` gives an address, which C
 /// steps by the size of a `T`. The text counts in bytes, so it computes with
-/// the number, through any member, element or cast the source reads it by.
+/// the number, through any element or cast the source reads it by; the whole
+/// of a member is that member.
 #[test]
 fn a_returned_reference_is_a_number_in_byte_arithmetic() {
     let scratch = fixtures::Scratch::new("types-results");
@@ -2265,7 +2266,7 @@ fn a_returned_reference_is_a_number_in_byte_arithmetic() {
         // The callee, what stands before the call and what after it.
         for (name, callee, before, after) in [
             // `Item` is 32 bytes: `b` at 8, `c` at 12, `next` at 24.
-            ("member", "pick", "*(uint32_t*)((uint64_t)&", " + 8)"),
+            ("member", "pick", "return /*?*/ (uint32_t)", ".b;"),
             ("chain", "pick", "*(uint64_t*)((uint64_t)&", " + 0x18)"),
             ("address", "pick", "return (uint64_t)&", " + 8;"),
             ("element", "slot", "*(uint64_t*)((uint64_t)&", " + 8)"),
@@ -2273,9 +2274,9 @@ fn a_returned_reference_is_a_number_in_byte_arithmetic() {
             ("scaled", "pick", "*(uint16_t*)((uint64_t)&", " + "),
             ("byte", "octet", "*(uint8_t*)((uint64_t)&", " + 3)"),
             ("distance", "slot", "return (uint64_t)&", " - "),
-            ("method", "Box::at", "*(uint32_t*)((uint64_t)&", " + 8)"),
+            ("method", "Box::at", "return /*?*/ (uint32_t)", ".b;"),
             // No arithmetic: the pointer is the address.
-            ("first", "pick", "*(uint64_t*)&", " + 1;"),
+            ("first", "pick", "return (uint64_t)", ".a + 1;"),
             ("passed", "pick", passed.0, passed.1),
             ("plain", "pick", "return &", ";"),
         ] {
