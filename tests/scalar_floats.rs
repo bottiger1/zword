@@ -301,3 +301,39 @@ fn half_of_two_numbers_is_a_number() {
         assert!(!text.contains("float"), "{image}\n{text}");
     }
 }
+
+/// `__float_bits` gives an unsigned integer. The bits of a number compared or
+/// shifted as a signed one need a cast, and their sign is `signbit`.
+#[test]
+fn the_bits_of_a_number_are_signed_where_the_code_reads_them_so() {
+    let store = fixtures::Scratch::new("scalar_floats_signed_bits");
+    for image in IMAGES {
+        for name in ["below_zero", "sign_spread", "bits_below"] {
+            let text = body(&store.0, image, name).join("\n");
+            assert!(
+                text.contains("__float_bits(") || text.contains("signbit("),
+                "{image}\n{text}"
+            );
+            for (at, _) in text.match_indices("__float_bits(") {
+                assert!(text[..at].ends_with("(int32_t)"), "{image}\n{text}");
+            }
+        }
+    }
+}
+
+/// The sign of a pair of lanes is taken from the number they are made of; the
+/// register with the pair is read all the same, so it is not the result.
+#[test]
+fn a_register_whose_sign_is_taken_is_not_the_result() {
+    let store = fixtures::Scratch::new("scalar_floats_sign_read");
+    for image in IMAGES {
+        let text = body(&store.0, image, "sign_counted").join("\n");
+        assert!(text.contains("signbit("), "{image}\n{text}");
+        assert!(!text.contains("return /*?*/ /*xmm0*/"), "{image}\n{text}");
+        let header = text.lines().next().unwrap_or_default();
+        assert!(
+            !header.contains("uint128_t sign_counted"),
+            "{image}\n{text}"
+        );
+    }
+}

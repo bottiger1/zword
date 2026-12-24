@@ -2956,6 +2956,9 @@ impl Printer<'_> {
             Pred::Ugt | Pred::Sgt => (">", RELATION),
             Pred::Uge | Pred::Sge => (">=", RELATION),
         };
+        if self.sign_compare(line, id, pred, a, b, min) {
+            return;
+        }
         let parens = precedence < min;
         if parens {
             line.text.push('(');
@@ -3196,7 +3199,8 @@ impl Printer<'_> {
                 self.compare(line, id, *pred, *a, *b, min);
                 self.integer128 = outer;
             }
-            Op::Not(_) | Op::Extract { .. } if bits == 1 && self.sign_test(line, id, min) => {}
+            Op::Not(_) | Op::Extract { .. }
+                if bits == 1 && self.sign_test(line, id, false, min) => {}
             Op::Not(v) | Op::Neg(v) => {
                 let not = matches!(value.op, Op::Not(_));
                 if bits == 1 && not {
@@ -4053,6 +4057,12 @@ impl Printer<'_> {
         if self.is_inline(cond.value)
             && let Op::FloatCmp { pred, .. } = value.op
             && self.float_relation(line, cond.value, pred.inverse(), min)
+        {
+            return;
+        }
+        if self.is_inline(cond.value)
+            && self.bits(cond.value) == 1
+            && self.sign_test(line, cond.value, true, min)
         {
             return;
         }

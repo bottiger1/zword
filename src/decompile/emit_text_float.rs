@@ -723,25 +723,82 @@ impl Printer<'_> {
     }
 
     /// The bit `id` as `signbit(x) != 0`, or its complement as
-    /// `signbit(x) == 0`, where it is the sign of the number `x`. `false`
-    /// for another value.
-    pub(super) fn sign_test(&mut self, line: &mut Line, id: ValueId, min: u8) -> bool {
-        let (bit, relation) = match self.function.value(id).op {
-            Op::Not(v) if self.tree.var(v).is_none() => (v, "=="),
-            _ => (id, "!="),
+    /// `signbit(x) == 0`, where it is the sign of the number `x`; the other
+    /// way round with `negate`. `false` for another value.
+    pub(super) fn sign_test(
+        &mut self,
+        line: &mut Line,
+        id: ValueId,
+        negate: bool,
+        min: u8,
+    ) -> bool {
+        let (bit, set) = match self.function.value(id).op {
+            Op::Not(v) if self.tree.var(v).is_none() => (v, negate),
+            _ => (id, !negate),
         };
         let Op::Extract { lo, v } = self.function.value(bit).op else {
             return false;
         };
-        let lane = u16::from(lo) + 1;
+        if self.bits(bit) != 1 || !self.sign_of(line, bit, v, u16::from(lo) + 1, set, min) {
+            return false;
+        }
+        self.cite(line, id);
+        true
+    }
+
+    /// A signed comparison of a number's bits with zero that asks for their
+    /// sign, `__float_bits(x) < 0` as an integer, as `signbit(x) != 0`.
+    /// `false`, printing nothing, for another one.
+    pub(super) fn sign_compare(
+        &mut self,
+        line: &mut Line,
+        id: ValueId,
+        pred: Pred,
+        a: ValueId,
+        b: ValueId,
+        min: u8,
+    ) -> bool {
+        let bits = self.bits(a);
+        let set = match (pred, self.constant(b)) {
+            (Pred::Slt, Some(0)) => true,
+            (Pred::Sge, Some(0)) => false,
+            (Pred::Sgt | Pred::Sle, Some(ones)) if ones == mask(bits) => pred == Pred::Sle,
+            _ => return false,
+        };
+        let v = match self.function.value(a).op {
+            Op::Extract { lo: 0, v }
+                if self.tree.var(a).is_none() && self.float_bits(a) != Some(bits) =>
+            {
+                v
+            }
+            _ => a,
+        };
+        if self.float_bits(v) != Some(bits) || !self.sign_of(line, id, v, bits, set, min) {
+            return false;
+        }
+        self.cite(line, a);
+        true
+    }
+
+    /// `signbit(x) != 0` (or `== 0` without `set`) for the number `x` of
+    /// `lane` bits in the low lane of `v`, citing `id`. `false`, printing
+    /// nothing, where `v` holds none.
+    fn sign_of(
+        &mut self,
+        line: &mut Line,
+        id: ValueId,
+        v: ValueId,
+        lane: u16,
+        set: bool,
+        min: u8,
+    ) -> bool {
         if !self.floats
             || !matches!(lane, 32 | 64)
-            || self.bits(bit) != 1
             || self.float_bits(v) != Some(lane) && !self.entry_xmm(v)
         {
             return false;
         }
-        let value = self.function.value(bit);
+        let value = self.function.value(id);
         let parens = EQUAL < min;
         if parens {
             line.text.push('(');
@@ -759,8 +816,7 @@ impl Printer<'_> {
         } else {
             self.low_lane(line, v, lane, TOP);
         }
-        let _ = write!(line.text, ") {relation} 0");
-        self.cite(line, id);
+        line.text.push_str(if set { ") != 0" } else { ") == 0" });
         if parens {
             line.text.push(')');
         }

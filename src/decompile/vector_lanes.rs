@@ -1659,6 +1659,11 @@ fn sign_lanes(function: &mut Function) {
             if value.bits != 1 || function.value(v).bits != 128 {
                 continue;
             }
+            // The code reads the register, although the lane may turn out to
+            // be some other value: what it leaves behind is not a result.
+            if !function.split_reads.contains(&v) {
+                function.split_reads.push(v);
+            }
             let start = lo + 1 - lane as u8;
             let read = super::remainder_branches::add(
                 function,

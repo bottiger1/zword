@@ -286,3 +286,30 @@ API void length_of_copy(const Point *p, Point *kept, float *out) {
 API void copy_pair(const Point *p, Point *kept) {
     memcpy(kept, p, 8);
 }
+
+/* The bits of a number as a signed integer. */
+API int below_zero(float *out, float a, float b) {
+    float v = a - b;
+    out[0] = v;
+    return bits_of(v) < 0 ? 7 : 1;
+}
+API int sign_spread(float *out, float a, float b, int k) {
+    float v = a - b;
+    out[0] = v;
+    return (bits_of(v) >> 31) & k;
+}
+API int bits_below(float a, float b, int limit) {
+    int bits = bits_of(a * b);
+    if (bits < limit) return limit;
+    return bits >> 31;
+}
+
+/* The pair whose sign is taken stays in XMM0 over the call: the result is
+   the integer. */
+INNER int stepped(int k) { return k * 3 + 1; }
+API int sign_counted(int *out, const float *p) {
+    __m128d v = _mm_set1_pd((double)(p[0] - 2.0f));
+    int r = stepped((_mm_movemask_pd(v) >> 1) & 1);
+    out[0] = r;
+    return r;
+}

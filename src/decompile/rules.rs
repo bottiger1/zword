@@ -385,6 +385,7 @@ pub(super) const fn reads_through(id: RuleId) -> bool {
             | CONSTANT_MULTIPLE
             | EXTRACT_CONSTANT_MULTIPLE
             | X86_SHIFT_COUNT
+            | EXTRACT_PARTS
     )
 }
 

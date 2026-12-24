@@ -201,6 +201,14 @@ impl Printer<'_> {
             return CTy::Other;
         }
         if !operation && let Some(var) = self.tree.var(id) {
+            // The bits of a number are read by `__float_bits(v)`, an
+            // unsigned integer, whatever the integer reads voted for.
+            if let Some(Some(width)) = self.float_vars.get(var as usize)
+                && self.floats
+                && self.substitute.is_none_or(|returned| returned.var() != var)
+            {
+                return promoted(*width);
+            }
             // A signed library type (named-types layer) is read as the
             // signed number its bits stand for, as `int32_t` is.
             if let Some(width) = self.types.and_then(|types| types.var_signed(var)) {
