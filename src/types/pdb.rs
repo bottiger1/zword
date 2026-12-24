@@ -1019,6 +1019,8 @@ enum Member<'a> {
     },
     /// The table pointer the type itself brings.
     Table,
+    /// A virtual base, direct or not.
+    VirtualBase,
 }
 
 /// Converts type indices to the model.
@@ -1505,6 +1507,7 @@ impl<'a> Conv<'a> {
                 c.skip(2 + 4 + 4)?;
                 c.numeric()?;
                 c.numeric()?;
+                out.push(Member::VirtualBase);
             }
             LF_ENUMERATE => {
                 let _attr = c.u16()?;
@@ -1589,6 +1592,7 @@ fn virtual_print(members: &[Member], mut type_print: impl FnMut(u32) -> (u64, Op
                 (type_print(*ty), offset, name).hash(&mut hasher);
             }
             Member::Table => 1u8.hash(&mut hasher),
+            Member::VirtualBase => 2u8.hash(&mut hasher),
             _ => {}
         }
     }
@@ -1992,6 +1996,9 @@ struct Ctx<'a> {
     /// Member functions' code: the class type index their procedure type
     /// names and the address ([`attach_member_addresses`]).
     member_procs: Vec<(u32, u64)>,
+    /// The classes with one definition, read whole, that has no virtual
+    /// base and at most one other, and that base.
+    one_base: HashMap<String, Option<String>>,
     /// The module being read was compiled for link-time code generation:
     /// its functions may have lost parameters, and the parameter records
     /// need not come in the prototype's order.
@@ -3155,6 +3162,7 @@ fn read_bounded(
         items_cut: false,
         unresolved_ids: 0,
         member_procs: Vec::new(),
+        one_base: HashMap::new(),
         ltcg: false,
         assembly: false,
         blocks: HashMap::new(),
@@ -3336,7 +3344,9 @@ fn read_bounded(
         .map(|(raw, _)| String::from_utf8_lossy(raw).into_owned())
         .collect();
     let mut decoded = crate::demangle_display::msvc_names(&raw).into_iter();
-    let stated = super::decorated::prototypes(&raw[untyped.len()..]);
+    let stated = super::decorated::prototypes(&raw[untyped.len()..], &|class| {
+        has_one_table(&ctx.one_base, class)
+    });
     let mut names_of = |ctx: &mut Ctx, raw: &[u8]| {
         let linkage = ctx.name(raw);
         match decoded.next().flatten() {
@@ -3453,6 +3463,21 @@ fn attach_member_addresses(ctx: &mut Ctx<'_>) {
     }
 }
 
+/// Whether neither `class` nor any of its bases, all of them known, has a
+/// second base or a virtual one: every virtual function of the class is then
+/// called with the address of the whole object.
+fn has_one_table(one_base: &HashMap<String, Option<String>>, class: &str) -> bool {
+    let mut class = class;
+    for _ in 0..MAX_TYPE_DEPTH {
+        match one_base.get(class) {
+            Some(Some(base)) => class = base,
+            Some(None) => return true,
+            None => return false,
+        }
+    }
+    false
+}
+
 fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
     let Some(range) = ctx.conv.tpi.as_ref().map(|t| t.indices()) else {
         return;
@@ -3498,6 +3523,8 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
     let mut virtuals: HashMap<String, (u64, u64)> = HashMap::new();
     let mut mixed: HashSet<String> = HashSet::new();
     let mut mixed_names: HashSet<String> = HashSet::new();
+    // The names with more than one definition.
+    let mut several: HashSet<String> = HashSet::new();
     let mut emit: Vec<(u32, String, bool)> = Vec::new();
     let mut renamed = 0usize;
     let mut examples: Vec<String> = Vec::new();
@@ -3543,6 +3570,7 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
             let mut b = base_name.clone();
             b.push_str(&suffix);
             renamed += 1;
+            several.insert(base_name.clone());
             if examples.len() < 8 {
                 examples.push(format!("{} {b}", u.kind.keyword()));
             }
@@ -3642,6 +3670,7 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
         } else {
             td.size = u.size;
             let mut nbase = 0usize;
+            let mut virtual_base = false;
             for m in members {
                 match m {
                     Member::Data { ty, offset, name } => {
@@ -3690,6 +3719,24 @@ fn build_types(ctx: &mut Ctx<'_>, udts: &[(&[u8], u32)]) {
                         }
                     }
                     Member::Table => td.virtual_table = true,
+                    Member::VirtualBase => virtual_base = true,
+                }
+            }
+            if u.kind == DefKind::Struct
+                && others.is_some()
+                && !virtual_base
+                && !mixed.contains(&name)
+                && !several.contains(&name)
+            {
+                let mut bases = td.fields.iter().filter(|field| {
+                    (field.name.strip_prefix("__base_")).is_some_and(|n| n.parse::<u32>().is_ok())
+                });
+                match (bases.next().map(|base| &base.ty), bases.next()) {
+                    (None, _) => _ = ctx.one_base.insert(name.clone(), None),
+                    (Some(Ty::Named { name: base, .. }), None) => {
+                        ctx.one_base.insert(name.clone(), Some(base.clone()));
+                    }
+                    _ => {}
                 }
             }
             if let Some(others) = others.filter(|_| !mixed_names.contains(&name)) {
@@ -3823,7 +3870,7 @@ impl Fingerprinter {
                     }
                     Member::Enumerate { value, name } => (2u8, value, name).hash(&mut h),
                     // Compared apart ([`virtual_print`]).
-                    Member::Virtual { .. } | Member::Table => {}
+                    Member::Virtual { .. } | Member::Table | Member::VirtualBase => {}
                 }
             }
         }

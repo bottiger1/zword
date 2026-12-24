@@ -2773,6 +2773,65 @@ fn a_decorated_name_gives_a_prototype() {
     }
 }
 
+/// `typed_public`, `bases`: a function that overrides one of a second base
+/// or of a virtual one is called with the address of that base in the
+/// object. Its decorated name gives its class, not that: `this` has no
+/// class unless the class has one table, and the name's other types stay.
+#[test]
+fn a_virtual_members_name_does_not_type_this() {
+    let scratch = fixtures::Scratch::new("types-public-bases");
+    let [dll, pdb] =
+        ["dll", "pdb"].map(|end| fixture(&format!("../typed_public/bases.{end}"), &scratch.0));
+    let store = scratch.0.join("store");
+    let loaded = run(
+        &store,
+        &["types-load", dll.to_str().unwrap(), pdb.to_str().unwrap()],
+    );
+    let id = loaded["binary_id"].as_str().unwrap();
+    for view in [&[][..], &["--readable"]] {
+        for (name, header) in [
+            ("Both::right", "int Both::right(void *this, "),
+            ("Both::set", "void Both::set(void *this, "),
+            ("Below::set", "void Below::set(void *this, "),
+            ("Shared::set", "void Shared::set(void *this, "),
+        ] {
+            let text = text(&store, id, name, view);
+            assert!(text.contains(header), "{text}");
+            // The members of `Both` are not at these offsets.
+            for member in ["a0", "a1", "p0", "p1", "d0", "d1", "e0", "s0"] {
+                assert!(!text.contains(&format!("->{member}")), "{text}");
+            }
+        }
+        for (name, header, members) in [
+            // Not virtual.
+            (
+                "Both::plain",
+                "int Both::plain(struct Both *this, ",
+                ["this->a0", "this->p0"],
+            ),
+            // Virtual, with one table.
+            (
+                "Only::left",
+                "int Only::left(struct Only *this, ",
+                ["this->a1", "this->o0"],
+            ),
+        ] {
+            let text = text(&store, id, name, view);
+            assert!(text.contains(header), "{text}");
+            assert!(members.iter().all(|member| text.contains(member)), "{text}");
+        }
+        for (caller, call) in [
+            ("use_right", "Both::right(&both->__base_1, 3)"),
+            ("use_set", "Both::set(&both->__base_1, 4)"),
+            ("use_below", "Below::set(&below->__base_0.__base_1, 8)"),
+            ("use_left", "Only::left(only, 6)"),
+        ] {
+            let text = text(&store, id, caller, view);
+            assert!(text.contains(call), "{text}");
+        }
+    }
+}
+
 /// `typed_given`: `bare` and `bare_step` have no prototype of their own, but
 /// a call types their parameter: the header declares what the body reads.
 #[test]

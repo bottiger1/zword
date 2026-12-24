@@ -9,6 +9,11 @@
 //! thunk, a structure by value (whether it is returned through a hidden
 //! pointer depends on its size and members), a pointer to a member (its size
 //! depends on the class), and any form the decoder does not know.
+//!
+//! A virtual member may override a function of a base that is not at the
+//! start of its class. It is then called with the address of that base in
+//! the object, and the name does not say so: its `this` has the class only
+//! where the class has one table.
 
 use super::model::{DefKind, Encoding, Signature, Ty};
 use crate::demangle_display::{NAME_FLAGS, with_deep_stack};
@@ -22,13 +27,17 @@ const MAX_NAME_BYTES: usize = 4096;
 const MAX_TYPE_NAME_BYTES: usize = 512;
 const POINTER: u32 = 8;
 
-/// The prototype each of `names` states, of an x64 image.
-pub(super) fn prototypes(names: &[String]) -> Vec<Option<Signature>> {
-    with_deep_stack(|| names.iter().map(|name| prototype(name)).collect())
+/// The prototype each of `names` states, of an x64 image. `one_table` tells
+/// whether a class is known to have no second base and no virtual one.
+pub(super) fn prototypes(
+    names: &[String],
+    one_table: &(dyn Fn(&str) -> bool + Sync),
+) -> Vec<Option<Signature>> {
+    with_deep_stack(|| (names.iter().map(|name| prototype(name, one_table))).collect())
         .unwrap_or_else(|| vec![None; names.len()])
 }
 
-fn prototype(name: &str) -> Option<Signature> {
+fn prototype(name: &str, one_table: &dyn Fn(&str) -> bool) -> Option<Signature> {
     // The decoder reads no further than it needs to: its last byte is the
     // name's where it cannot do without it.
     let short = name.strip_suffix('Z')?;
@@ -58,12 +67,13 @@ fn prototype(name: &str) -> Option<Signature> {
                 return None;
             }
             let object = (!class.contains(FuncClass::STATIC)).then_some(object);
+            let object = object.map(|object| (object, class.contains(FuncClass::VIRTUAL)));
             (object, parameters, result)
         }
         _ => return None,
     };
     let mut signature = Signature::default();
-    if let Some(object) = member {
+    if let Some((object, is_virtual)) = member {
         // The innermost scope is the class.
         let (class, scope) = parsed.symbol.scope.names.split_first()?;
         let class = Symbol {
@@ -72,8 +82,11 @@ fn prototype(name: &str) -> Option<Signature> {
                 names: scope.to_vec(),
             },
         };
-        let class = named(DefKind::Struct, &class).unwrap_or(Ty::Void);
-        let this = pointer(qualified(class, *object), false);
+        let this = match named(DefKind::Struct, &class) {
+            Some(Ty::Named { name, .. }) if is_virtual && !one_table(&name) => Ty::Void,
+            class => qualified(class.unwrap_or(Ty::Void), *object),
+        };
+        let this = pointer(this, false);
         signature.params.push(("this".to_owned(), this));
     }
     let types = match parameters.types.as_slice() {
@@ -212,7 +225,8 @@ mod tests {
     #[test]
     fn a_decorated_name_states_what_was_declared() {
         let text = |name: &str| {
-            let signature = prototypes(&[name.to_owned()]).remove(0)?;
+            let one_table = |class: &str| class == "Pool::Node";
+            let signature = prototypes(&[name.to_owned()], &one_table).remove(0)?;
             let of = |ty: &Ty| crate::types::c::render(ty, "");
             let mut params: Vec<String> = signature.params.iter().map(|(_, ty)| of(ty)).collect();
             if signature.variadic {
@@ -243,6 +257,12 @@ mod tests {
                 "int * (struct Pool::Node *, const struct Pool &, unsigned long long)",
             ),
             ("??1Pool@@QEAA@XZ", "void (struct Pool *)"),
+            // virtual: private, protected and public, of a class that may
+            // have a second base.
+            ("?f@Pool@@EEAAHH@Z", "int (void *, int)"),
+            ("?f@Pool@@MEBAHH@Z", "int (void *, int)"),
+            ("?f@Pool@@UEAAHH@Z", "int (void *, int)"),
+            ("??1Pool@@UEAA@XZ", "void (void *)"),
         ] {
             assert_eq!(text(name).as_deref(), Some(declared), "{name}");
         }
