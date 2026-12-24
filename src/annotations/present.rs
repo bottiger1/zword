@@ -143,7 +143,7 @@ fn shown_comment(text: &str) -> (String, bool) {
 
 /// What one answer shows of the set.
 #[derive(Default)]
-struct Summary {
+pub(super) struct Summary {
     /// The page's function has no variable names (set when known).
     no_variables: bool,
     substitutions: Vec<Value>,
@@ -272,6 +272,12 @@ pub fn finish_view(
     session.annotations_shown.set(view.annotations);
     session.types_shown.set(view.annotations && view.types);
     session.readable_shown.set(view.readable);
+    session.given_way.replace(None);
+    let answer = if view.annotations {
+        super::value_names::give_way(session, answer, view.types)
+    } else {
+        answer
+    };
     let mut page = QuietPage::of(&answer);
     let stack = view
         .readable
@@ -300,6 +306,11 @@ pub fn finish_view(
     } else {
         shape(answer)
     };
+    if let Some(given) = session.given_way.borrow().as_deref()
+        && shaped.is_object()
+    {
+        shaped["renumbered"] = given.summary();
+    }
     leave_out_structures(&mut shaped);
     if let Some(named) = named {
         named.apply(session, &mut shaped);
@@ -902,7 +913,7 @@ fn annotate_rows(set: &AnnotationSet, value: &mut Value, depth: usize) -> usize 
 
 /// Rewrite the pseudocode of a [`onecall::decompile`] answer.
 #[allow(clippy::too_many_arguments)]
-fn rewrite_decompilation(
+pub(super) fn rewrite_decompilation(
     root: &Path,
     binary_id: &str,
     session: Option<&Session<'_>>,

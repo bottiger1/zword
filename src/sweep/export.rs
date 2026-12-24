@@ -1469,10 +1469,12 @@ fn read_row_text<'a>(
     });
     let super::view::Shown {
         texts: shown,
+        stored,
         definition,
         guesses: prior,
         partial: typed,
     } = presenter.shown(&artifact, lines.clone());
+    let lines = stored.unwrap_or(lines);
     // The stored text's own reason, or the one the types add.
     let partial = partial.or_else(|| {
         typed

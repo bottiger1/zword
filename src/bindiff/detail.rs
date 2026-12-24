@@ -183,6 +183,7 @@ impl<'a> Labeller<'a> {
         if self.shown().get(&printed) == Some(&1)
             && !self.imports().contains_key(&printed)
             && !printed.starts_with("fn_")
+            && numbered(&printed).is_none()
         {
             name
         } else {

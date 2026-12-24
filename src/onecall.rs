@@ -972,6 +972,10 @@ pub struct Session<'a> {
     /// The types the saved types give the stack objects of the function
     /// shown last, for its readable view.
     pub stack_types: RefCell<Option<(u64, StackTypes)>>,
+    /// The values of the function shown last whose stored names the program
+    /// uses itself, by the names they are shown by: [`answer_lines`] gives
+    /// every read-time layer the lines with those.
+    pub given_way: RefCell<Option<Arc<crate::annotations::value_names::GivenWay>>>,
 }
 
 /// The stored lines (with their tokens and call sites) that a
@@ -1009,6 +1013,26 @@ impl std::ops::Deref for AnswerLines {
 /// returned exactly them, otherwise read from the store. Fewer lines when
 /// the stored pseudocode ends early.
 pub fn answer_lines(
+    root: &Path,
+    binary_id: &str,
+    session: Option<&Session<'_>>,
+    entry: u64,
+    artifact_id: &str,
+    offset: usize,
+    count: usize,
+) -> Result<AnswerLines> {
+    let lines = stored_lines(root, binary_id, session, entry, artifact_id, offset, count)?;
+    let given = session.and_then(|session| session.given_way.borrow().clone());
+    Ok(match given {
+        Some(given) if given.is_of(entry, artifact_id) => {
+            AnswerLines::Read(lines.iter().map(|line| given.line(line)).collect())
+        }
+        _ => lines,
+    })
+}
+
+/// [`answer_lines`] with the names as stored.
+fn stored_lines(
     root: &Path,
     binary_id: &str,
     session: Option<&Session<'_>>,
@@ -1092,6 +1116,7 @@ impl<'a> Session<'a> {
             types_shown: Cell::new(false),
             readable_shown: Cell::new(false),
             stack_types: RefCell::new(None),
+            given_way: RefCell::new(None),
         }
     }
 

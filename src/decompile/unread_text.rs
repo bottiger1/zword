@@ -24,9 +24,74 @@ use super::text_flow::{Flow, Step};
 /// Values followed to their readers in one body.
 const MAX_FOLLOWED: usize = 256;
 
+/// Ends the name of an object of the program called as a value is, `v8`,
+/// while this module reads the text: a store to it is no value's.
+const OF_PROGRAM: &str = "__of_program";
+
+/// The objects the `extern` lines of `lines` declare whose names are those of
+/// values.
+fn program_values(lines: &[String]) -> Vec<String> {
+    lines
+        .iter()
+        .filter_map(|line| line.trim_start().strip_prefix("extern "))
+        .flat_map(|line| words(line).map(|(_, word)| word))
+        .filter(|word| numbered(word))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Marks the `objects` in `lines`, where there are any.
+fn mark(lines: &mut [String], objects: &[String]) {
+    if objects.is_empty() {
+        return;
+    }
+    for line in lines {
+        let places: Vec<usize> = words(line)
+            .filter(|(_, word)| objects.iter().any(|object| object == word))
+            .map(|(at, word)| at + word.len())
+            .collect();
+        for at in places.into_iter().rev() {
+            line.insert_str(at, OF_PROGRAM);
+        }
+    }
+}
+
+/// `lines` as this module's readers take them: see [`mark`].
+fn marked(lines: &[String]) -> std::borrow::Cow<'_, [String]> {
+    let objects = program_values(lines);
+    if objects.is_empty() {
+        return lines.into();
+    }
+    let mut lines = lines.to_vec();
+    mark(&mut lines, &objects);
+    lines.into()
+}
+
+/// What `change` makes of `lines` where it reads them as [`marked`].
+fn with_marks<T>(lines: &mut Vec<String>, change: impl FnOnce(&mut Vec<String>) -> T) -> T {
+    let objects = program_values(lines);
+    mark(lines, &objects);
+    let out = change(lines);
+    if !objects.is_empty() {
+        for line in lines.iter_mut().filter(|line| line.contains(OF_PROGRAM)) {
+            *line = line.replace(OF_PROGRAM, "");
+        }
+    }
+    out
+}
+
+/// Whether `name` is an object the function `lines` declares `extern`.
+pub(super) fn of_program(lines: &[String], name: &str) -> bool {
+    program_values(lines).iter().any(|object| object == name)
+}
+
 /// Make the function whose declaration is `lines[at]` return nothing:
 /// false, with nothing changed, where a return's value cannot go.
 pub(super) fn drop_results(lines: &mut Vec<String>, at: usize) -> bool {
+    with_marks(lines, |lines| drop_marked_results(lines, at))
+}
+
+fn drop_marked_results(lines: &mut Vec<String>, at: usize) -> bool {
     let Some(end) = lines[at + 1..].iter().position(|line| line == "}") else {
         return false;
     };
@@ -479,6 +544,10 @@ fn without_noted(line: &str, name: &str) -> String {
 ///   unless it is the 128-bit copy of a global the printer made for a
 ///   vector operation.
 pub(super) fn drop_unread_values(lines: &mut Vec<String>) {
+    with_marks(lines, drop_marked_values);
+}
+
+fn drop_marked_values(lines: &mut Vec<String>) {
     let Some(at) = super::guesses::declaration(lines) else {
         return;
     };
@@ -559,6 +628,7 @@ fn shorter_header(header: &str, before: &[String], after: &[String]) -> Option<S
 /// The lines of the function `lines` whose value [`drop_unread_values`]
 /// narrows to the low byte.
 pub(crate) fn merged_bytes(lines: &[String]) -> Vec<usize> {
+    let lines = &*marked(lines);
     let Some(at) = super::guesses::declaration(lines) else {
         return Vec::new();
     };
@@ -591,6 +661,7 @@ pub(super) fn drop_last_return(lines: &mut Vec<String>) {
 /// whole: assignments of a value that does nothing else to a variable
 /// nothing reads, or only such lines do.
 pub(crate) fn unread_assignments(lines: &[String]) -> std::collections::BTreeSet<usize> {
+    let lines = &*marked(lines);
     let mut out = std::collections::BTreeSet::new();
     let Some(at) = super::guesses::declaration(lines) else {
         return out;

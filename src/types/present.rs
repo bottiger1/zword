@@ -385,6 +385,7 @@ struct Loaded {
     vars: HashMap<String, Var>,
     slots: BTreeMap<i64, Var>,
     shared_slots: HashSet<i64>,
+    stated_result: bool,
 }
 
 /// What a page of one function shows of the types.
@@ -1452,11 +1453,13 @@ fn apply_under(
             vars: std::mem::take(&mut context.vars),
             slots: std::mem::take(&mut context.slots),
             shared_slots: std::mem::take(&mut context.shared_slots),
+            stated_result: context.stated_result,
         }
     });
     context.vars = loaded.vars.clone();
     context.slots = loaded.slots.clone();
     context.shared_slots = loaded.shared_slots.clone();
+    context.stated_result = loaded.stated_result;
     context.plan_slots(if function.is_empty() { lines } else { function });
     let signature = loaded.signature.clone();
     let result = signature
@@ -1520,8 +1523,11 @@ fn apply_under(
     // found missing) is still the text the store holds for it.
     let travelled = set.memo_while(
         &format!(
-            "types.flow/{entry:x}/{artifact}/{}/{}/{}",
+            "types.flow/{entry:x}/{artifact}/{}/{}/{}/{}",
             function.len(),
+            // One text with other numbers for some values
+            // (`annotations::value_names`) is longer than the stored one.
+            function.iter().map(|line| line.text.len()).sum::<usize>(),
             neighbours.is_some(),
             held.unwrap_or("")
         ),

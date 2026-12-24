@@ -864,6 +864,9 @@ struct Printer<'a> {
     /// Printed number of each variable, or zero.
     names: Vec<u32>,
     next_name: u32,
+    /// The numbers left out: names of the image the text shows
+    /// ([`numbers_of_names`]).
+    named_numbers: &'a std::collections::HashSet<u32>,
     /// The register parameters the header shows: variable, name, type.
     params_shown: Vec<(VarId, String, String)>,
     /// The type each variable is declared with, once declared.
@@ -1233,6 +1236,9 @@ impl Printer<'_> {
         let slot = var as usize;
         if self.names[slot] == 0 {
             self.next_name += 1;
+            while self.named_numbers.contains(&self.next_name) {
+                self.next_name += 1;
+            }
             self.names[slot] = self.next_name;
         }
         self.names[slot]
@@ -9712,6 +9718,36 @@ pub(crate) fn case_labels(values: &[u64]) -> String {
     labels.join(" ")
 }
 
+/// The numbers `n` where `v<n>` is a name of the image the text may show: a
+/// callee's, the function's own, or that of what a constant points at. A
+/// value of that number would read as the function or the object.
+fn numbers_of_names(calls: &CallTable) -> std::collections::HashSet<u32> {
+    let mut numbers = std::collections::HashSet::new();
+    let mut note = |name: &str| {
+        let number = name
+            .strip_prefix('v')
+            .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|digits| digits.parse::<u32>().ok());
+        numbers.extend(number);
+    };
+    let own = calls.own_name.as_ref().map(|(name, _)| name);
+    for name in own.into_iter().chain(&calls.definition_name).chain(
+        calls
+            .calls
+            .iter()
+            .flat_map(|call| [&call.name, &call.via])
+            .flatten(),
+    ) {
+        note(name.split('(').next().unwrap_or(name));
+    }
+    for text in calls.constants.names() {
+        for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            note(word);
+        }
+    }
+    numbers
+}
+
 /// Where a register stands among Go's further integer result registers
 /// (`ssa_build::go_further_result_registers`), on either architecture.
 fn go_result_position(register: &str) -> usize {
@@ -10148,6 +10184,7 @@ fn emit_tree(
     } else {
         Vec::new()
     };
+    let named_numbers = numbers_of_names(calls);
     let print = |hoisted: Vec<bool>,
                  condensed: condense::Plan,
                  vectors: vector::Vectors,
@@ -10173,6 +10210,7 @@ fn emit_tree(
             qualified_abi_header: profile.has_qualified_abi_header(),
             names: vec![0; tree.vars.len()],
             next_name: function.var_number_base,
+            named_numbers: &named_numbers,
             params_shown: Vec::new(),
             var_types: vec![None; tree.vars.len()],
             declared: vec![false; tree.vars.len()],

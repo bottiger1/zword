@@ -1031,6 +1031,7 @@ fn lines_after(lines: &[String], load: usize, name: &str) -> Option<Range<usize>
     });
     let address = format!("&{name}");
     if !own
+        || super::unread_text::of_program(lines, name)
         || lines.iter().any(|line| {
             line.match_indices(&address).any(|(at, _)| {
                 !line[at + address.len()..]

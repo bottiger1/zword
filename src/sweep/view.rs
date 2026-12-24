@@ -192,8 +192,16 @@ impl<'a> Presenter<'a> {
                     .collect::<Vec<_>>()
             })
             .filter(|texts| texts.len() == lines.lines.len());
+        let given = session.given_way.borrow().clone();
         Shown {
             texts,
+            stored: given.map(|given| {
+                Arc::new(ReturnedLines {
+                    lines: lines.lines.iter().map(|line| given.line(line)).collect(),
+                    artifact_id: lines.artifact_id.clone(),
+                    ..*lines
+                })
+            }),
             definition: crate::classes::present::lines_before(&shown["classes"])
                 .into_iter()
                 .map(str::to_owned)
@@ -209,6 +217,9 @@ impl<'a> Presenter<'a> {
 pub(super) struct Shown {
     /// The text of each stored line, where a layer changed one.
     pub(super) texts: Option<Vec<String>>,
+    /// The stored lines with the names `texts` has for the values whose own
+    /// the program uses (`annotations::value_names`), where it has others.
+    pub(super) stored: Option<Arc<ReturnedLines>>,
     /// The lines before the function.
     pub(super) definition: Vec<String>,
     pub(super) guesses: Guesses,
