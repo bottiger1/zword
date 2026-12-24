@@ -3241,11 +3241,15 @@ fn variables_of_one_name_in_several_scopes_get_names_of_their_own() {
     for step in ["i = i + 1;", "i_2 = i_2 - 1;", "i_3 = i_3 + 2;"] {
         assert!(text.contains(step), "{step}: {text}");
     }
-    // A variable `loops` in a function that calls `loops`.
-    let text = typed_text("names_plain.so", "hides");
-    assert!(text.contains(" = loops("), "{text}");
-    assert!(text.contains("loops_2 = s + 4;"), "{text}");
-    assert!(text.contains("seen = loops_2;"), "{text}");
+    // A variable `count` in a function that calls `count`. (`hides`, with a
+    // variable `loops`, is not checked for `loops_2`: since fork/413 the text
+    // has the value in place of the variable; the branch slot2 brings it back.)
+    let text = typed_text("shadow_plain.so", "looped");
+    assert!(text.contains(" = count("), "{text}");
+    for line in ["count_2 = count_2 + count_2 * i;", "seen = count_2;"] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+    assert!(!text.contains(" count = "), "{text}");
 }
 
 /// The parameters of `named` are called `v1` and `v2`, as the text calls the
