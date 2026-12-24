@@ -1,7 +1,7 @@
-//! Copies of ranges that overlap, a switch far from its bounds check, and
-//! the strings of comparisons and pointer tables, on
-//! `tests/fixtures/fresh_shapes`. What is expected follows from
-//! `shapes.cpp` and the instructions the compilers made of it.
+//! Copies of ranges that overlap, a switch far from its bounds check, the
+//! strings of comparisons and pointer tables, and the type descriptors of a
+//! cast, on `tests/fixtures/fresh_shapes`. What is expected follows from
+//! `shapes.cpp`, `cast.cpp` and the instructions the compilers made of it.
 
 #[path = "common/named_exports.rs"]
 mod exports;
@@ -107,4 +107,18 @@ fn pointers_to_strings_say_what_they_point_to() {
         constant.contains(": points to \"delta text\", \"epsilon text\", \"zeta text\""),
         "{constant}"
     );
+}
+
+/// `dynamic_cast<Square *>(shape)` passes the descriptors of both classes:
+/// the source class first.
+#[test]
+fn type_descriptors_of_a_cast_name_their_classes() {
+    let store = fixtures::Scratch::new("fresh_cast");
+    for image in ["fresh_shapes/cast.dll", "fresh_shapes/cast.so"] {
+        let text = text(&store.0, image, "edge_of");
+        assert!(
+            text.contains(", &typeid(Shape), &typeid(Square), "),
+            "{image}:\n{text}"
+        );
+    }
 }
