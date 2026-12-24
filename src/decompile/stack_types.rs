@@ -39,7 +39,7 @@ pub struct ObjectType {
 
 /// The bytes of an object's place that the alignment of the frame can leave
 /// free after it.
-const PADDING: i64 = 16;
+pub(super) const PADDING: i64 = 16;
 
 /// One scalar member.
 #[derive(Debug, Clone, PartialEq, Eq)]

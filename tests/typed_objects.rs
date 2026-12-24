@@ -204,19 +204,16 @@ fn a_store_over_several_members_clears_each() {
         "id", "weight", "open", "sold", "lent", "lost", "row", "column", "name", "next", "tag",
     ] {
         assert!(
-            body.contains(&format!("frame.record.{member} = ")),
+            body.contains(&format!("record.{member} = ")),
             "{member}:\n{text}"
         );
     }
     for pointer in ["name", "next"] {
-        let line = format!("\n    frame.record.{pointer} = 0;\n");
+        let line = format!("\n    record.{pointer} = 0;\n");
         assert!(body.contains(&line), "{pointer}:\n{text}");
     }
-    assert_eq!(body.matches("*)&frame.record").count(), 1, "{text}");
-    assert!(
-        body.contains("*(uint32_t*)&frame.record.level = 0;"),
-        "{text}"
-    );
+    assert_eq!(body.matches("*)&record").count(), 1, "{text}");
+    assert!(body.contains("*(uint32_t*)&record.level = 0;"), "{text}");
 }
 
 /// A store to one member of a union stays one store, whatever the other
@@ -226,10 +223,7 @@ fn a_store_to_a_union_is_not_split_over_its_members() {
     for (file, stores) in [
         (
             "notes_od.dll",
-            &[
-                "*(uint32_t*)&frame.packet.kind = 0x12345678;",
-                ") = 0x20001;",
-            ][..],
+            &["*(uint32_t*)&packet.kind = 0x12345678;", ") = 0x20001;"][..],
         ),
         (
             "notes_o2.dll",

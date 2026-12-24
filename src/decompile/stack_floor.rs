@@ -94,6 +94,13 @@ pub struct StackFacts {
     /// bytes it computes (`alloca`): the bottom of the part of the frame
     /// whose size is known, below which the text names no byte.
     pub variable: BTreeSet<i64>,
+    /// The bytes below the return address (offset, size) it stores in at
+    /// addresses known exactly: with the saves of the registers it must give
+    /// back, but no other push, which may only make room.
+    pub stored: BTreeSet<(i64, i64)>,
+    /// Whether it calls anything, which has the 32 bytes above its return
+    /// address on Windows.
+    pub calls: bool,
     /// The slots it may have stored in when it jumps out of its graph: they
     /// are the arguments of a tail call then, which the target reads. The
     /// home space is the target's own.
@@ -374,6 +381,18 @@ fn walk(graph: &FunctionGraph, mut facts: Option<&mut StackFacts>) -> Option<i64
     Some(lowest)
 }
 
+/// Whether `instruction` saves a register the function must give back, as
+/// its caller left it, by a push.
+fn pushes_saved(state: &State, instruction: &Instruction, microsoft: bool) -> bool {
+    instruction.code() == Code::Push_r64
+        && PRESERVED.iter().enumerate().any(|(at, &register)| {
+            register == instruction.op0_register()
+                && state.preserved >> at & 1 != 0
+                // System V callees may change these two.
+                && (microsoft || !matches!(register, Register::RSI | Register::RDI))
+        })
+}
+
 /// Record what `instruction` reads and writes above the return address, and
 /// the argument registers it leaves changed.
 fn follow_memory(
@@ -435,6 +454,22 @@ fn follow_memory(
                 && PRESERVED.iter().enumerate().any(|(at, &register)| {
                     state.preserved >> at & 1 != 0 && instruction.op1_register() == register
                 });
+            let pushes = matches!(
+                instruction.code(),
+                Code::Push_r64
+                    | Code::Pushq_imm8
+                    | Code::Pushq_imm32
+                    | Code::Push_rm64
+                    | Code::Pushfq
+                    | Code::Call_rel32_64
+                    | Code::Call_rm64
+            );
+            if offset < 0
+                && bytes > 0
+                && (!pushes || pushes_saved(state, instruction, facts.microsoft))
+            {
+                facts.stored.insert((offset, bytes));
+            }
             if own && whole {
                 facts.homed.insert(offset);
             } else if saves {
@@ -455,6 +490,7 @@ fn follow_memory(
     let taken = plain_lea(instruction)
         .and_then(|(base, displacement)| Some(state.get(base)?.wrapping_add(displacement)));
     let called = matches!(instruction.code(), Code::Call_rel32_64 | Code::Call_rm64);
+    facts.calls |= called;
     let held = state.registers.iter().flatten().filter(|_| called);
     for offset in held.copied().chain(taken) {
         if (8..TRACKED as i64).contains(&offset) {

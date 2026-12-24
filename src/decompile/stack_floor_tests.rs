@@ -295,3 +295,25 @@ fn a_computed_allocation_leaves_the_frame_above_it_known() {
     // Who asks for the lowest stack pointer alone is told there is none.
     assert_eq!(lowest_stack_pointer(&graph), None);
 }
+
+/// Only the saves among the pushes are stores of the compiler's: `push rcx`
+/// may make room for a variable.
+#[test]
+fn the_stores_in_the_frame_are_known() {
+    let facts = stack_facts(&graph(&[
+        &[0x53],                   // push rbx
+        &[0x51],                   // push rcx
+        &[0x48, 0x83, 0xec, 0x20], // sub rsp, 0x20
+        &[0x89, 0x54, 0x24, 0x18], // mov [rsp + 0x18], edx
+        &[0x33, 0xdb],             // xor ebx, ebx
+        &[0x53],                   // push rbx
+        &[0x5b],                   // pop rbx
+        CALL,
+        &[0x48, 0x83, 0xc4, 0x28], // add rsp, 0x28
+        &[0x5b],                   // pop rbx
+        &[0xc3],                   // ret
+    ]))
+    .unwrap();
+    assert!(facts.calls);
+    assert_eq!(facts.stored, [(-8, 8), (-0x18, 4)].into());
+}

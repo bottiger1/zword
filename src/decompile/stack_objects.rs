@@ -903,6 +903,197 @@ fn settle_clauses(lines: &mut Vec<String>, added: &[&str]) {
     }
 }
 
+/// The one object of a frame, which is a variable of its own.
+struct Lone {
+    /// What the frame's structure would call it, and what the text does.
+    member: String,
+    name: String,
+    start: i64,
+    /// Where the bytes nothing else uses end.
+    end: i64,
+    /// The declaration of a type a prototype or the debug information gives;
+    /// `None` for one the accesses make up.
+    declared: Option<String>,
+    /// The bytes the accesses show, when they show a structure.
+    shown: Option<i64>,
+}
+
+/// The only object of the frame, where the function names no byte outside of
+/// it: every address it makes is the object's, given whole to a call (an
+/// index or a pointer kept in a variable may step out of it). A callee may
+/// reach other bytes of an object that is larger than what the function
+/// names, on either side (`fill(&a[4])`), so the bytes beside this one have
+/// to be known as something else: what the function stores without the text
+/// showing it (saved registers, the stack cookie, arguments), or the space
+/// its callees own. What is left below has to be less than one more element
+/// of a known type, and none where the type is not known. What is left above
+/// is part of the variable; one of a known type has none, or less than an
+/// element while nothing is known to take more than the type.
+fn lone(
+    lines: &[String],
+    found: &[&Occurrence],
+    facts: &StackFacts,
+    private_slots: &[i64],
+    fields: &[(i64, String, i64)],
+    named: &BTreeMap<i64, super::stack_types::ObjectType>,
+) -> Option<Lone> {
+    let [(start, declaration, bytes)] = fields else {
+        return None;
+    };
+    let object = named.get(start);
+    let shown = declaration.starts_with("struct ");
+    // A byte array ends where the function names the next byte, or not at
+    // all.
+    let bytes = if object.is_none() && !shown {
+        1
+    } else {
+        *bytes
+    };
+    let start = *start;
+    // The bytes only the compiler's own code uses.
+    let home = if facts.microsoft && facts.calls {
+        0x20
+    } else {
+        0
+    };
+    let mut own: Vec<(i64, i64)> = facts
+        .stored
+        .iter()
+        .copied()
+        .chain(private_slots.iter().map(|&slot| (slot, 8)))
+        .chain(std::iter::once((facts.lowest, home)))
+        .filter(|&(at, wide)| at + wide <= start || at >= start + bytes)
+        .collect();
+    own.sort_unstable();
+    let end = own
+        .iter()
+        .map(|&(at, _)| at)
+        .find(|&at| at >= start + bytes)
+        .unwrap_or(0);
+    let mut below = 0;
+    let mut reached = facts.lowest;
+    for &(at, wide) in own.iter().filter(|&&(at, _)| at < start) {
+        below += (at - reached).max(0);
+        reached = reached.max(at + wide);
+    }
+    below += (start - reached).max(0);
+    let inside = |at: i64, bytes: i64| at >= start && at + bytes <= end;
+    let whole = found.iter().all(|occurrence| match occurrence.kind {
+        Kind::Access { bytes: wide, .. } => match wide {
+            Some(wide) => inside(occurrence.offset, wide),
+            // A structure of a type the text knows.
+            None => !named.is_empty() && inside(occurrence.offset, 1),
+        },
+        Kind::Address {
+            argument, reach, ..
+        } => argument && reach == occurrence.offset && inside(reach, 1),
+        Kind::Register { .. } => false,
+    });
+    if !whole
+        || facts.lowest > start
+        || !facts.variable.is_empty()
+        || stack_locals::has_opaque(lines)
+        || facts
+            .addresses
+            .iter()
+            .any(|&at| at < 0 && !inside(at, 1))
+        // A slot of its own is no object: nothing takes its address.
+        || declaration.contains(" slot_")
+    {
+        return None;
+    }
+    let after = end - start - bytes;
+    if let Some(object) = object {
+        let room = object.bytes.min(super::stack_types::PADDING);
+        let fits = object.variable.is_some()
+            || below < room && (after == 0 || object.settled && after < room);
+        if !fits {
+            return None;
+        }
+    } else if below > 0 {
+        return None;
+    }
+    let member = match object {
+        Some(object) => object.name(&offset_name(start)),
+        None => format!("obj_{}", offset_name(start)),
+    };
+    let own = object.filter(|object| object.variable.is_some());
+    let name = if own.is_some() {
+        member.clone()
+    } else {
+        format!("local_{}", offset_name(start))
+    };
+    if names(lines, &name) {
+        return None;
+    }
+    Some(Lone {
+        member,
+        name: name.clone(),
+        start,
+        end,
+        declared: object.map(|object| match own {
+            Some(own) => own.declaration(&offset_name(start)),
+            None => format!("{} {name}", object.spelled),
+        }),
+        shown: shown.then_some(bytes),
+    })
+}
+
+impl Lone {
+    /// Make the variable of what `edits` say about the frame's member.
+    fn declare(&self, edits: &mut Edits, found: &[&Occurrence], lines: &[String]) {
+        let path = format!("frame.{}", self.member);
+        let bytes = self.end - self.start;
+        let array = self.declared.is_none() && self.shown.is_none();
+        for (_, _, text) in &mut edits.replacements {
+            if array {
+                *text = text
+                    .replace(&format!("(uint8_t*)&{path}"), &self.name)
+                    .replace(&format!("&{path}"), &self.name);
+            }
+            *text = text.replace(&path, &self.name);
+        }
+        for (name, _) in &mut edits.objects {
+            name.clone_from(&self.name);
+        }
+        // Vector instructions want the alignment of the frame.
+        let vectors = found.iter().any(|occurrence| {
+            matches!(occurrence.kind, Kind::Access { bytes, .. } if bytes.is_none_or(|bytes| bytes >= 16))
+                && lines[occurrence.line][occurrence.span.clone()].contains("128")
+        });
+        let aligned = if vectors || self.declared.is_none() && bytes >= 16 {
+            " __attribute__((aligned(16)))"
+        } else {
+            ""
+        };
+        let declaration = match (&self.declared, self.shown) {
+            // The debug information gives the variable.
+            (Some(declared), _) if self.member == self.name => format!("{declared}{aligned};"),
+            (Some(declared), _) => format!("{declared}{aligned} {MARKER};"),
+            (None, Some(shown)) => {
+                if bytes > shown
+                    && let Some(last) = edits
+                        .definitions
+                        .iter()
+                        .rposition(|line| line.starts_with('}'))
+                {
+                    let pad = format!("    uint8_t pad_{shown:x}[{}];", hex(bytes - shown));
+                    edits.definitions.insert(last, pad);
+                }
+                format!("struct {} {}{aligned} {MARKER};", self.member, self.name)
+            }
+            (None, None) => format!(
+                "uint8_t {}[{}]{aligned} {MARKER}; /*~ its size is not proven */",
+                self.name,
+                hex(bytes)
+            ),
+        };
+        if let Some((ty, declarator)) = declaration.split_once(' ') {
+            edits.locals.push((ty.to_owned(), declarator.to_owned()));
+        }
+    }
+}
+
 /// The frame bytes `found` names as one structure local.
 fn structure_of(
     lines: &[String],
@@ -1048,6 +1239,7 @@ fn structure_of(
         ));
     }
     fields.sort_by_key(|field| field.0);
+    let alone = lone(lines, found, facts, private_slots, &fields, &named);
     let taken = objects
         .iter()
         .map(|&(start, _)| start)
@@ -1067,13 +1259,15 @@ fn structure_of(
     if taken {
         return None;
     }
-    let fields: Vec<(i64, String, i64)> = fields
-        .into_iter()
-        .map(|(offset, declaration, bytes)| (offset - low, declaration, bytes))
-        .collect();
-    edits
-        .definitions
-        .extend(structure(&structure_name, top - low, &fields));
+    if alone.is_none() {
+        let fields: Vec<(i64, String, i64)> = fields
+            .iter()
+            .map(|(offset, declaration, bytes)| (offset - low, declaration.clone(), *bytes))
+            .collect();
+        edits
+            .definitions
+            .extend(structure(&structure_name, top - low, &fields));
+    }
     // The spelling of each use.
     let relative = |offset: i64| offset - low;
     // The member that holds the bytes, and its name.
@@ -1180,6 +1374,10 @@ fn structure_of(
         edits
             .replacements
             .push((occurrence.line, occurrence.span.clone(), text));
+    }
+    if let Some(alone) = alone {
+        alone.declare(&mut edits, found, lines);
+        return Some(edits);
     }
     let gaps = if sized {
         "; a byte array ends where the code names the next byte, its size is not proven"

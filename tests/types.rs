@@ -2345,7 +2345,7 @@ fn a_frame_object_has_the_type_its_callee_takes() {
     for text in [&msvc, &gcc] {
         let guard = text("guard");
         assert!(guard.contains("    struct Lock lock;"), "{guard}");
-        assert!(guard.contains("Lock::Lock(&frame.lock, r)"), "{guard}");
+        assert!(guard.contains("Lock::Lock(&lock, r)"), "{guard}");
         let draw = text("draw");
         assert!(draw.contains("    struct Vec a;"), "{draw}");
         assert!(draw.contains("    struct Vec b;"), "{draw}");

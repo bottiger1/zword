@@ -541,3 +541,148 @@ uint32_t f() {
         "{shown}"
     );
 }
+
+/// The readable text of a function with `facts`.
+fn with(text: &str, facts: &StackFacts) -> String {
+    let mut shown: Vec<String> = text.lines().map(str::to_owned).collect();
+    apply_framed_with(
+        &mut shown,
+        true,
+        &Guesses::default(),
+        Some(facts),
+        None,
+        &[],
+    );
+    shown.join("\n")
+}
+
+/// A Windows function with a frame of 0x48 bytes, whose home space ends at
+/// rsp - 0x28, and a register saved in the highest slot.
+fn small_frame() -> StackFacts {
+    StackFacts {
+        entered_by_call: true,
+        microsoft: true,
+        calls: true,
+        lowest: -0x48,
+        stored: [(-8, 8)].into(),
+        ..StackFacts::default()
+    }
+}
+
+/// `long a[4]; a[0] = x; f(a); return a[0];`: the one object of the frame,
+/// between the space of its callees and the saved register, is a variable
+/// with all the bytes there.
+#[test]
+fn the_only_object_of_a_frame_is_a_variable() {
+    let text = "uint64_t f(uint64_t rcx) {\n\
+         \x20   *(uint64_t*)(rsp - 0x28) = rcx;\n\
+         \x20   fill(rsp - 0x28);\n\
+         \x20   return *(uint64_t*)(rsp - 0x28);\n\
+         }";
+    assert_eq!(
+        with(text, &small_frame()),
+        "struct obj_28 {\n\
+         \x20   uint64_t f_0;\n\
+         \x20   uint8_t pad_8[0x18];\n\
+         } __attribute__((packed));\n\
+         // guesses: 1 marked /*~*/ (stack frame 1)\n\
+         uint64_t f(uint64_t rcx) {\n\
+         \x20   struct obj_28 local_28 __attribute__((aligned(16))) /*~*/;\n\
+         \x20   local_28.f_0 = rcx;\n\
+         \x20   fill(&local_28);\n\
+         \x20   return local_28.f_0;\n\
+         }"
+    );
+    let bytes = with(
+        "void f() {\n\
+         \x20   fill(rsp - 0x28);\n\
+         \x20   show(rsp - 0x28);\n\
+         }",
+        &small_frame(),
+    );
+    assert!(
+        bytes.contains("    uint8_t local_28[0x20] __attribute__((aligned(16))) /*~*/;")
+            && bytes.contains("    fill(local_28);\n    show(local_28);\n"),
+        "{bytes}"
+    );
+}
+
+/// What may reach a byte beside the object keeps the frame in one piece:
+/// `fill(&a[1])`, whose callee may use `a[0]`; another object; an index; a
+/// pointer kept in a variable; an address the text does not show.
+#[test]
+fn an_object_with_bytes_beside_it_stays_in_the_frame() {
+    let body = |rest: &str, at: &str| {
+        format!(
+            "uint64_t f(uint64_t rcx) {{\n\
+             \x20   fill(rsp - {at});\n{rest}\
+             \x20   return *(uint64_t*)(rsp - {at});\n\
+             }}"
+        )
+    };
+    let framed = |text: &str, facts: &StackFacts| {
+        let shown = with(text, facts);
+        assert!(shown.contains("struct frame_f frame"), "{shown}");
+        assert!(!shown.contains("local_"), "{shown}");
+    };
+    framed(&body("", "0x20"), &small_frame());
+    framed(&body("    show(rsp - 0x18);\n", "0x28"), &small_frame());
+    framed(
+        &body("    *(uint64_t*)(rsp - 0x28 + rcx * 8) = 1;\n", "0x28"),
+        &small_frame(),
+    );
+    framed(
+        &body(
+            "    uint64_t v1 = rsp - 0x28;\n    *(uint64_t*)(v1 - 8) = 1;\n",
+            "0x28",
+        ),
+        &small_frame(),
+    );
+    let hidden = StackFacts {
+        addresses: [-0x28, -0x30].into(),
+        ..small_frame()
+    };
+    framed(&body("", "0x28"), &hidden);
+    // Without a call of its own the space below is no callee's.
+    let leaf = StackFacts {
+        calls: false,
+        ..small_frame()
+    };
+    framed(&body("", "0x28"), &leaf);
+}
+
+/// A type a callee takes: the object is one where nothing else can lie
+/// beside it, `struct Pair a[2]; f(a, n)` is not.
+#[test]
+fn the_only_object_has_its_type_where_no_second_one_fits() {
+    let pair = super::stack_types::ObjectType {
+        spelled: "struct Pair".to_owned(),
+        bytes: 0x10,
+        scalars: Default::default(),
+        shared: Vec::new(),
+        parts: Vec::new(),
+        settled: true,
+        variable: None,
+    };
+    let text = "void f() {\n\
+         \x20   fill(rsp - 0x28);\n\
+         \x20   show(rsp - 0x28);\n\
+         }";
+    let mut facts = small_frame();
+    facts.typed.insert(-0x28, pair);
+    let shown = with(text, &facts);
+    assert!(shown.contains("    struct Pair obj_28;\n"), "{shown}");
+    // A second saved register: 8 bytes are left.
+    facts.stored.insert((-0x10, 8));
+    let shown = with(text, &facts);
+    assert!(
+        shown.contains("    struct Pair local_28 /*~*/;\n")
+            && shown.contains("    fill(&local_28);\n"),
+        "{shown}"
+    );
+    // Something is given the address without a type.
+    facts.typed.get_mut(&-0x28).unwrap().settled = false;
+    assert!(with(text, &facts).contains("    struct Pair obj_28;\n"));
+    facts.stored.insert((-0x18, 8));
+    assert!(with(text, &facts).contains("    struct Pair local_28 /*~*/;\n"));
+}

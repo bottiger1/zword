@@ -11865,7 +11865,7 @@ fn the_msvc_stack_probe_makes_a_fixed_frame() {
     );
     let big = complete_row(&readable, "probe.dll", "0x180001000");
     assert!(
-        big.contains("struct frame_big frame __attribute__((aligned(16))) /*~*/; /*~ 0x2038 bytes from rsp - 0x2038; a byte array ends where the code names the next byte, its size is not proven */"),
+        big.contains("    uint8_t local_2018[0x2000] __attribute__((aligned(16))) /*~*/; /*~ its size is not proven */\n"),
         "{big}"
     );
     let near = complete_row(&readable, "probe.dll", "0x18000104c");
@@ -13854,9 +13854,10 @@ fn the_readable_view_names_stack_slots_as_variables() {
         (
             "escaped_struct",
             &[
-                "frame.obj_28.f_8 = rdx;",
-                "uint8_t pad_2c[0x1c];",
-                "use(&frame.obj_28)",
+                "struct obj_28 local_28 ",
+                "local_28.f_8 = rdx;",
+                "uint8_t pad_c[0x14];",
+                "use(&local_28)",
             ],
             false,
         ),

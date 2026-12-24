@@ -887,7 +887,11 @@ pub(super) fn declarations(locals: &[(String, String)]) -> Vec<String> {
         .iter()
         .map(|(ty, list)| {
             let list = list.join(", ");
-            let end = if list.ends_with("*/") { "" } else { ";" };
+            let end = if list.ends_with("*/") || list.ends_with(';') {
+                ""
+            } else {
+                ";"
+            };
             format!("    {ty} {list}{end}")
         })
         .collect()
