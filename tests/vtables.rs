@@ -425,7 +425,8 @@ fn a_class_with_a_long_type_name_is_listed() {
 #[test]
 fn an_array_of_functions_is_no_vtable() {
     let scratch = fixtures::Scratch::new("vtables-arrays");
-    for (file, arrays) in [("arrays.so", 1), ("arrays.dll", 2)] {
+    // In arrays.so a zero that nothing refers to follows the table.
+    for (file, arrays, end) in [("arrays.so", 1, "unsure"), ("arrays.dll", 2, "inferred")] {
         let path = exported(file);
         let (all, comments, reply) = full_export(&scratch.0, &path, &[]);
         let own: Vec<&Row> = all.iter().filter(|row| row.source != "msvc_rtti").collect();
@@ -434,7 +435,7 @@ fn an_array_of_functions_is_no_vtable() {
             assert_eq!(row.slot, slot);
             assert_eq!(row.table, own[0].table);
             assert_eq!(row.source, "vtable_store");
-            assert_eq!((&*row.entry, &*row.end), ("inferred", "inferred"));
+            assert_eq!((&*row.entry, &*row.end), ("inferred", end));
         }
         assert_eq!(reply["status"], "partial", "{file}");
         assert_eq!(reply["left_out"], arrays, "{file}");
@@ -632,6 +633,37 @@ fn an_array_that_code_only_indexes_ends_the_table() {
     assert_eq!(typed[0].end, "unsure");
     assert_eq!(reply["possible_slots"], 3, "{comments:?}");
     assert_eq!(reply["status"], "partial");
+}
+
+/// `beside.cpp`: what follows a table is constant data that begins with a
+/// function. Code reads it straight from memory (`HOOK`), or only refers to
+/// what is behind the first function and number (`PAIRS`).
+#[test]
+fn a_function_pointer_behind_a_table_is_said() {
+    let scratch = fixtures::Scratch::new("vtables-beside");
+    for (file, listed, possible) in [
+        ("beside-HOOK.so", 2, 1),
+        ("beside-HOOK.dll", 2, 1),
+        // g++ -fPIC takes the address of the first pair from the GOT.
+        ("beside-PAIRS.so", 2, 1),
+        ("beside-PAIRS.dll", 3, 0),
+    ] {
+        let (all, comments, reply) = full_export(&scratch.0, &exported(file), &[]);
+        let typed = table(&all, "Typed", "0");
+        // Where nothing says that the third word is none of the two slots,
+        // the end is not certain.
+        assert_eq!(typed.len(), listed, "{file}");
+        assert!(typed.iter().all(|row| row.end == "unsure"), "{file}");
+        assert_eq!(reply["status"], "partial", "{file}");
+        assert_eq!(reply["tables_with_unsure_end"], 1, "{file}");
+        assert_eq!(reply["possible_slots"], possible, "{file}");
+        assert!(
+            comments
+                .iter()
+                .any(|line| line.contains("the last slots listed may be part of the data")),
+            "{comments:?}"
+        );
+    }
 }
 
 /// `stream.cpp`: tables that hold only zeros are listed or counted. The

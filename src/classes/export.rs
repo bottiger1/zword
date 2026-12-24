@@ -20,6 +20,7 @@ use super::{
 };
 use crate::{
     function_index::{FunctionIndex, MAX_NAME_BYTES},
+    image::Image,
     onecall::{Session, hex},
     quick_refs::RefKind,
 };
@@ -106,6 +107,56 @@ struct Listed {
     /// The function addresses behind the last slot, where the end of the
     /// table is not certain ([`evidence::possible_slots`]).
     possible: Vec<SlotTarget>,
+    /// The end is not certain: also where the last slots may be part of the
+    /// data that follows.
+    unsure: bool,
+}
+
+/// What tells whether a table can end where its function addresses end.
+struct Ends<'a> {
+    image: &'a Image,
+    data: &'a Data,
+    starts: &'a Starts,
+    /// The tables listed.
+    begins: &'a BTreeSet<u64>,
+    /// Words behind functions that code or data refers to.
+    used: HashSet<u64>,
+    /// Tables have the Itanium header.
+    headers: bool,
+}
+
+impl Ends<'_> {
+    /// Whether something is known to begin at the word behind the slots: the
+    /// header of a table, data that is referred to or named, or nothing up
+    /// to the end of the section. Any other word can be the second one of a
+    /// structure that starts with a function.
+    fn certain(&self, table: &Vtable) -> bool {
+        let limit = self.starts.limit(self.image, table.address);
+        let end = table.address.saturating_add(8 * table.slots.len() as u64);
+        if self.used.contains(&end) || self.starts.named(end) {
+            return true;
+        }
+        let number = |at: u64| !self.data.relocated(at) && self.data.raw64(at).is_some();
+        let mut zeros = true;
+        for at in (0..=super::MAX_SLOTS as u64).map(|word| end.saturating_add(8 * word)) {
+            if at >= limit {
+                return zeros;
+            }
+            if self.headers {
+                // Offsets, the offset to the top and the typeinfo.
+                if self.begins.contains(&at.saturating_add(16)) {
+                    return true;
+                }
+            } else if self.begins.contains(&at.saturating_add(8)) {
+                return zeros || at == end;
+            }
+            zeros &= self.data.raw64(at) == Some(0);
+            if !number(at) || !self.headers && !zeros {
+                return false;
+            }
+        }
+        false
+    }
 }
 
 /// The tables in address order, those of the model and those only their
@@ -252,14 +303,28 @@ fn tables(
     };
     // A table of its own, a counted one or other data starts at an address
     // in use, whatever precedes it.
+    // The words behind functions, too: whether something begins there.
+    let end_word = |address: u64| {
+        address.is_multiple_of(8)
+            && address
+                .checked_sub(8)
+                .is_some_and(|before| evidence::function_word(&data, before))
+    };
     let wanted = |address: u64| {
         address.is_multiple_of(8)
             && (evidence::function_word(&data, address) || data.raw64(address) == Some(0))
     };
     let mut starts = Starts::read(image, &data, &symbols, Some(refs), &wanted);
-    let (indexed, read) = evidence::indexed_addresses(image, index, data.loader.is_some(), &wanted);
-    starts.add(indexed);
-    if !read {
+    let uses = evidence::code_uses(image, index, refs, data.loader.is_some(), &|address| {
+        wanted(address) || end_word(address)
+    });
+    starts.add(
+        uses.words
+            .iter()
+            .copied()
+            .filter(|&address| wanted(address)),
+    );
+    if !uses.complete {
         reasons.push(
             "not all code was read for the addresses it uses: slots of other data after a table \
              may be listed"
@@ -335,6 +400,7 @@ fn tables(
             extent: extent(image, &groups, table),
             source: tools::source_name(table.source),
             possible: Vec::new(),
+            unsure: false,
         })
         .collect();
     listed.extend(extra.into_iter().map(|extra| Listed {
@@ -344,6 +410,7 @@ fn tables(
         source: tools::source_name(extra.table.source),
         table: extra.table,
         possible: Vec::new(),
+        unsure: false,
     }));
     if listed.is_empty() {
         reasons.push(
@@ -393,6 +460,7 @@ fn tables(
         source,
         table,
         possible: Vec::new(),
+        unsure: false,
     };
     listed.extend(
         stores
@@ -408,6 +476,19 @@ fn tables(
         .map(|table| stored(table, "pointer_store"))
         .collect::<Vec<_>>();
     let begins: BTreeSet<u64> = listed.iter().map(|listed| listed.table.address).collect();
+    let ends = Ends {
+        image,
+        data: &data,
+        starts: &starts,
+        begins: &begins,
+        used: uses
+            .words
+            .iter()
+            .copied()
+            .chain(data.pointers(&end_word))
+            .collect(),
+        headers: model.format != "pe",
+    };
     for listed in listed.iter_mut().chain(&mut doubtful) {
         let table = &mut listed.table;
         // The class model does not know all addresses that code uses.
@@ -428,6 +509,15 @@ fn tables(
         {
             table.end = "zero_words";
         }
+        let counted = (0..=2).any(|before| {
+            uses.indexed
+                .contains(&table.address.wrapping_sub(8 * before))
+        });
+        listed.unsure = !listed.possible.is_empty()
+            || groups.end_of(table.address).is_none()
+                // The one slot each Microsoft table has is no other data.
+                && table.slots.len() > usize::from(table.source == Source::MsvcRtti)
+                && (counted || table.end == "non_code_word" && !ends.certain(table));
     }
     // The function index keeps the first bytes of a longer name.
     let indexed = |function: u64| {
@@ -529,10 +619,10 @@ fn write_tables(
             continue;
         }
         counts.unreadable += usize::from(table.end == "unreadable");
-        let unsure = !listed.possible.is_empty();
+        let unsure = listed.unsure;
         counts.unsure += usize::from(unsure);
         counts.possible += listed.possible.len();
-        if table.slots.is_empty() && !(unsure && args.inferred) {
+        if table.slots.is_empty() && (listed.possible.is_empty() || !args.inferred) {
             counts.without_slots += 1;
             // Whether it has none is certain where a header or other data
             // follows its own header.
@@ -659,11 +749,11 @@ fn routine(name: &str) -> Option<&'static str> {
 
 /// What no count can tell, for an image whose symbols do not state the sizes
 /// of its tables. `zword vtables --help` says it too.
-const NOT_SEEN: &str = "no symbol states the size of these tables, so two kinds of table without \
-                        RTTI cannot be seen or counted, whatever the status: one that holds only \
-                        zeros, and one right after another table when no code or data refers to \
-                        it (its functions are then listed as inferred slots of the table before \
-                        it)";
+const NOT_SEEN: &str = "no symbol states the size of these tables, so two things cannot be seen or \
+                        counted, whatever the status: a table without RTTI that holds only zeros, \
+                        and a table without RTTI or other function addresses right after a table, \
+                        when no code or data refers to them (they are then listed as inferred \
+                        slots of the table before them)";
 
 /// `zword vtables`: the lines on standard output, or in `args.out` with a
 /// reply that counts them. What a bound left out is said in `# partial:`
@@ -760,15 +850,15 @@ pub fn vtables(session: &Session<'_>, args: &VtablesArgs) -> Result<Value> {
         }
         if counts.unsure > 0 {
             reasons.push(format!(
-                "{} tables (table_end unsure) end only because code or data uses the address \
-                 there: the {} function addresses behind them may be more of their slots, or \
-                 another table or array; {}",
+                "{} tables (table_end unsure) have no certain end: the {} function addresses \
+                 behind them may be more of their slots, and the last slots listed may be part \
+                 of the data behind them; {}",
                 counts.unsure,
                 counts.possible,
                 if args.inferred {
-                    "they have the entry possible"
+                    "what is behind has the entry possible"
                 } else {
-                    "--inferred lists them"
+                    "--inferred lists what is behind"
                 }
             ));
         }

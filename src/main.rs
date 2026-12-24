@@ -2340,13 +2340,13 @@ enum Command {
     /// path; without --budget-ms the preparation may take up to 10 minutes.
     ///
     /// Lines that start with `# partial:` at the end say what was left out
-    /// or may be missing. Two kinds of table without RTTI cannot be seen or
-    /// counted in an image whose symbols do not state the sizes of its
-    /// tables, whatever the status: one that holds only zeros, and one right
-    /// after another table when no code or data refers to it (its functions
-    /// are then listed as `inferred` slots of the table before it). Tables
-    /// without RTTI in a section that the program can write are counted, and
-    /// listed with --inferred.
+    /// or may be missing. Two things cannot be seen or counted in an image
+    /// whose symbols do not state the sizes of its tables, whatever the
+    /// status: a table without RTTI that holds only zeros, and a table
+    /// without RTTI or other function addresses right after a table, when no
+    /// code or data refers to them (they are then listed as `inferred` slots
+    /// of the table before them). Tables without RTTI in a section that the
+    /// program can write are counted, and listed with --inferred.
     Vtables {
         #[command(flatten)]
         target: OneCallTarget,
