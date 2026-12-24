@@ -22,6 +22,7 @@ mod address_constants_tests;
 pub(crate) mod argument_losses;
 #[cfg(test)]
 mod array_types_tests;
+mod assigned_tests;
 pub mod ast;
 pub mod atomic;
 #[cfg(test)]

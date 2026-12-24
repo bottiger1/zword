@@ -9157,6 +9157,14 @@ fn build_layout(
             stats.gotos = stats.gotos.saturating_sub(dropped);
         }
     }
+    if structured {
+        let kept = indirect_targets(function);
+        let var_of = &builder.plan.var_of;
+        if super::assigned_tests::folded(function, var_of, &mut nodes, &label_used, &kept) > 0 {
+            super::block_order::unname(&mut nodes, &mut label_used, &kept);
+            stats.gotos = super::block_order::gotos(&nodes);
+        }
+    }
     let silent = |value: ValueId| left_out_call(function, calls, value);
     let folds = |statement: &Stmt| may_fold(function, statement);
     let var_of = &builder.plan.var_of;

@@ -279,17 +279,17 @@ fn without_argument(line: &str, name: &str) -> String {
 /// its address is taken.
 type Named = (Vec<usize>, Option<HashMap<usize, Line>>);
 
-/// The lines `v1 = r8;` and `v1 = v2;` of `body` whose value no line reads
-/// before another takes its place: what a register held on a way where only
-/// an argument the text no longer shows took it. `own` are the names of the
+/// The lines `v1 = r8;`, `v1 = v2;` and `v1 = 0;` of `body` whose value no
+/// line reads before another takes its place: what a register held on a way
+/// where only an argument the text no longer shows took it, or a constant
+/// that decided a test left out (`assigned_tests`). `own` are the names of the
 /// function's parameters.
 fn unread_copies(body: &[String], own: &[String]) -> Vec<usize> {
     let copied = |line: &str| -> Option<String> {
         let (name, value) = line.trim().strip_suffix(';')?.split_once(" = ")?;
-        (numbered(name)
-            && identifier(value)
-            && (numbered(value) || register(value) || own.iter().any(|own| own == value)))
-        .then(|| name.to_owned())
+        let copy = identifier(value)
+            && (numbered(value) || register(value) || own.iter().any(|own| own == value));
+        (numbered(name) && (copy || number(value))).then(|| name.to_owned())
     };
     let copies: Vec<(usize, String)> = body
         .iter()
@@ -329,6 +329,17 @@ fn unread_copies(body: &[String], own: &[String]) -> Vec<usize> {
         })
         .map(|&(at, _)| at)
         .collect()
+}
+
+/// Whether `text` is an integer constant: `0`, `0xffffffff`.
+fn number(text: &str) -> bool {
+    let digits = text.strip_prefix("0x").unwrap_or(text);
+    let hex = digits.len() < text.len();
+    !digits.is_empty()
+        && digits.bytes().all(|byte| match hex {
+            true => byte.is_ascii_hexdigit(),
+            false => byte.is_ascii_digit(),
+        })
 }
 
 /// Whether the text takes the address of `name`: it may be read without its

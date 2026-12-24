@@ -417,6 +417,50 @@ fn a_copy_nothing_reads_goes_and_one_read_on_a_way_stays() {
 }
 
 #[test]
+fn a_constant_nothing_reads_goes_and_one_read_on_a_way_stays() {
+    assert_eq!(
+        left_with(
+            "uint64_t rcx",
+            "    if (rcx == 0) {
+        v2 = 0;
+        v3 = 0xffffffff;
+    } else {
+        v2 = sub_1000(1);
+        v3 = v2 + 1;
+    }
+    return v3;"
+        ),
+        "void f(uint64_t rcx) {
+    if (rcx == 0) {
+        v3 = 0xffffffff;
+    } else {
+        v2 = sub_1000(1);
+        v3 = v2 + 1;
+    }
+    return v3;
+}"
+    );
+    // Read behind the `if`, and by the next round of the loop.
+    for kept in [
+        "    if (rcx == 0) {
+        v2 = 0;
+    } else {
+        v2 = sub_1000(1);
+    }
+    return v2;",
+        "    while (rcx != 0) {
+        sub_1000(v2);
+        v2 = 0;
+    }",
+    ] {
+        assert_eq!(
+            left_with("uint64_t rcx", kept),
+            format!("void f(uint64_t rcx) {{\n{kept}\n}}")
+        );
+    }
+}
+
+#[test]
 fn a_note_names_the_register_where_only_it_names_the_value() {
     // v3 and v4 hold values for nothing but the notes.
     assert_eq!(
