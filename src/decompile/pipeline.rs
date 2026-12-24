@@ -5199,6 +5199,8 @@ pub(crate) fn native(
                     function.result_pair = None;
                     function.pair_declined = Some(proof.pair);
                 }
+                function.kept_tail_results =
+                    super::return_type::kept_over_tail_calls(&function, callees);
                 function.return_claim = super::return_type::classify(
                     &function,
                     &ir,

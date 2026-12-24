@@ -105,6 +105,24 @@ impl Claim {
         }
     }
 
+    /// The claim of a function whose returns show XMM0 from before a call
+    /// that writes RAX alone ([`rax_of_a_later_call`]).
+    fn rax_of_the_last_call() -> Self {
+        let evidence = "XMM0 as it was before a call that does not write it, or RAX as that \
+                        call leaves it"
+            .to_owned();
+        Self {
+            line: Some(format!("// return type: unknown ({evidence})")),
+            stored: ReturnType {
+                status: ReturnTypeStatus::Unknown,
+                ty: None,
+                evidence,
+            },
+            mark: true,
+            floats: true,
+        }
+    }
+
     fn proven() -> Self {
         Self::proven_by(String::new())
     }
@@ -154,6 +172,109 @@ pub(crate) fn returns_rax_of_another(function: &Function, callees: &dyn CalleeSo
         };
         super::tail_results::left_alone(callees, address, convention).0
     })
+}
+
+/// The tail calls of `function` to a callee that never writes XMM0
+/// (`CalleeSource::left_alone`): `if (c) note(p); return x;` jumps to `note`
+/// with `x` in XMM0. What the function returns there is no result of the
+/// callee.
+pub(crate) fn kept_over_tail_calls(
+    function: &Function,
+    callees: &dyn CalleeSource,
+) -> Vec<super::hir::BlockId> {
+    let kept = |term: &Terminator| {
+        let Terminator::TailCall { site, .. } = term else {
+            return false;
+        };
+        let (super::hir::Target::Direct { address }, Some(convention)) =
+            (site.target, site.convention)
+        else {
+            return false;
+        };
+        super::tail_results::left_alone(callees, address, convention).1
+    };
+    (function.blocks.iter().zip(0..))
+        .filter(|(block, _)| kept(&block.term))
+        .map(|(_, id)| id)
+        .collect()
+}
+
+/// Whether on every path to the return that ends `block` the last call that
+/// may write RAX writes no XMM0, and nothing writes either register after it:
+/// RAX is that call's result, which `return g(k);` hands on, and XMM0 a value
+/// from before it, which `g(k); return x;` returns.
+fn rax_of_a_later_call(function: &Function, ir: &FunctionIr, block: &super::hir::Block) -> bool {
+    const BOUND: usize = 512;
+    let Some(last) = (block.insn_count.checked_sub(1))
+        .and_then(|last| function.insns.get((block.first_insn + last) as usize))
+    else {
+        return false;
+    };
+    let mut work = vec![(last.ir_block as usize, last.ir_index as usize + 1)];
+    let mut seen = HashSet::new();
+    let mut steps = 0;
+    while let Some((at, before)) = work.pop() {
+        if !seen.insert((at, before)) {
+            continue;
+        }
+        let Some(this) = ir.blocks.get(at) else {
+            return false;
+        };
+        let mut found = false;
+        for instruction in this.instructions[..before.min(this.instructions.len())]
+            .iter()
+            .rev()
+        {
+            steps += 1;
+            if steps > BOUND {
+                return false;
+            }
+            let calls = (instruction.effects.iter())
+                .any(|effect| matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. }));
+            if calls {
+                let kept = match crate::callee_effects::kept_call(&instruction.effects) {
+                    Some(_) => crate::callee_effects::kept_registers(&instruction.effects),
+                    None => return false,
+                };
+                if !kept.contains(&"xmm0") {
+                    return false;
+                }
+                if kept.contains(&"rax") {
+                    continue;
+                }
+                found = true;
+                break;
+            }
+            for effect in &instruction.effects {
+                let Some((_, writes)) = crate::ssa::effect_variables(effect, ir.schema_version)
+                else {
+                    return false;
+                };
+                if writes.iter().any(|variable| {
+                    matches!(variable, crate::ssa::Variable::Register { root }
+                        if root == "rax" || root == "xmm0")
+                }) {
+                    return false;
+                }
+            }
+        }
+        if found {
+            continue;
+        }
+        if this.start == ir.entry {
+            return false;
+        }
+        let from = work.len();
+        work.extend(
+            (ir.blocks.iter().enumerate())
+                .filter(|(_, earlier)| earlier.successors.contains(&this.start))
+                .map(|(position, _)| (position, usize::MAX)),
+        );
+        if work.len() == from {
+            return false;
+        }
+    }
+    true
 }
 
 /// The C runtime alone calls the function, as `void (*)(void)`
@@ -674,6 +795,25 @@ pub(crate) fn classify(
     } else {
         None
     };
+    // Every return that shows XMM0 comes after a call that writes RAX and not
+    // XMM0, whose value the code also used for something else.
+    let handed_on = certain && !shows_integer && {
+        let mut shown = function.blocks.iter().filter(|block| {
+            matches!(&block.term, Terminator::Return { values, target: None, .. }
+            if matches!(
+                super::emit::returned_at(function, values),
+                Some((RetLoc::Vector(_), _))
+            ))
+        });
+        shows_float
+            && shown.all(|block| {
+                rax_of_a_later_call(function, ir, block)
+                    && super::pipeline::xmm0_spent(function, ir, block)
+            })
+    };
+    if !unrendered && !shared && pair.is_none() && handed_on {
+        return Some(Claim::rax_of_the_last_call());
+    }
     if !unrendered
         && !shared
         && pair.is_none()

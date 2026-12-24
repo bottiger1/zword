@@ -1374,6 +1374,11 @@ pub struct Function {
     /// (`pipeline::unknown_float_returns`). Not stored.
     #[serde(skip)]
     pub ambiguous_returns: Vec<(BlockId, String)>,
+    /// The tail calls whose callee leaves XMM0 as it was: a floating-point
+    /// result of the function is what it held there before, not the callee's
+    /// (`return_type::kept_over_tail_calls`). Not stored.
+    #[serde(skip)]
+    pub kept_tail_results: Vec<BlockId>,
     /// The entry stack pointer a return finds in RAX is what a Microsoft
     /// x64 prologue left there (`callee_effects::prologue_copy_returned`),
     /// not a result. Not stored.

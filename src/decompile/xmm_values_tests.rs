@@ -1851,3 +1851,87 @@ fn a_value_left_in_xmm0_across_a_call_that_the_function_used_is_no_certain_resul
         "{text}"
     );
 }
+
+/// A source whose every callee takes RCX and XMM1, writes RAX and never XMM0.
+struct Leaves;
+
+impl CalleeSource for Leaves {
+    fn argument_reads(&self, _address: u64, _convention: crate::ir::CallConvention) -> Option<u32> {
+        Some(0b1 | 0b10 << super::callee_reads::FLOAT_READS_SHIFT)
+    }
+
+    fn float_results(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<FloatResults> {
+        Keeps.float_results(address, convention)
+    }
+
+    fn left_alone(&self, _address: u64, _convention: crate::ir::CallConvention) -> u32 {
+        super::register_flow::number("xmm0").map_or(0, |number| 1 << number)
+    }
+}
+
+#[test]
+fn an_argument_left_in_xmm0_by_a_call_that_writes_rax_alone_may_be_no_result() {
+    // sub rsp, 0x28; movaps xmm0, xmm1; mulss xmm0, xmm2;
+    // movaps xmm1, xmm0; call f; add rsp, 0x28; ret.
+    // `int g(S *s, float x, float y) { return f(s, x * y); }` and
+    // `float g(S *s, float x, float y) { float r = x * y; f(s, r); return r; }`
+    // (once the compiler knows that f never writes XMM0) compile alike.
+    let graph = block(&[
+        &[0x48, 0x83, 0xec, 0x28],
+        &[0x0f, 0x28, 0xc1],
+        &[0xf3, 0x0f, 0x59, 0xc2],
+        &[0x0f, 0x28, 0xc8],
+        CALL,
+        &[0x48, 0x83, 0xc4, 0x28],
+        RET,
+    ]);
+    let run = run_with_callees(
+        &graph,
+        profile::for_graph(profile::current(), &graph),
+        &Leaves,
+    );
+    let text = run.text();
+    assert!(run.signature().starts_with("/*?*/ "), "{text}");
+    assert!(text.contains("// return type: unknown ("), "{text}");
+    assert!(text.contains("return /*?*/ "), "{text}");
+}
+
+#[test]
+fn a_tail_call_of_a_function_that_never_writes_xmm0_has_no_certain_float_result() {
+    // movss xmm0, [rcx+4]; comiss xmm1, [rcx]; ja A; ret; A: jmp f.
+    // `float g(S *s, float x) { float r = s->b; if (x > s->a) f(s); return r; }`:
+    // f gives no float, whatever the text calls XMM0 after it.
+    let mut graph = graph(&[
+        (
+            &[
+                &[0xf3, 0x0f, 0x10, 0x41, 0x04],
+                &[0x0f, 0x2f, 0x09],
+                &[0x77, 0x01],
+            ],
+            &[1, 2],
+        ),
+        (&[RET], &[]),
+        (&[&[0xe9, 0x00, 0x10, 0x00, 0x00]], &[]),
+    ]);
+    // The jump follows five, three, two and one bytes.
+    graph.warnings.push(format!(
+        "{}jump at 0x{:x} leaves the function",
+        crate::analysis::TAIL_JUMP_WARNING_PREFIX,
+        ENTRY + 11
+    ));
+    let selected = profile::for_graph(profile::current(), &graph);
+    let text = run_with_callees(&graph, selected, &Leaves).text();
+    let jump = text.lines().find(|line| line.contains("tail call"));
+    assert!(
+        jump.is_some_and(|line| line.contains("return /*?*/ ")),
+        "{text}"
+    );
+    // One that writes it returns it.
+    let text = run_with_callees(&graph, selected, &Writes).text();
+    let jump = text.lines().find(|line| line.contains("tail call"));
+    assert!(jump.is_some_and(|line| !line.contains("/*?*/")), "{text}");
+}

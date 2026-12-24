@@ -7012,7 +7012,8 @@ impl Printer<'_> {
                 } else if let Some(lane) = scalar {
                     line.text.push(' ');
                     // A System V header whose XMM0 may be no result.
-                    if self.header_uncertain {
+                    // The callee may not write the register at all.
+                    if self.header_uncertain || function.kept_tail_results.contains(&block) {
                         line.text.push_str("/*?*/ ");
                     }
                     if lane == FloatLane::Register {

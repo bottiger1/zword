@@ -77,6 +77,7 @@ impl Sketch {
                 entry_held: None,
                 forwarded_returns: Vec::new(),
                 ambiguous_returns: Vec::new(),
+                kept_tail_results: Vec::new(),
                 parked_stores: Vec::new(),
                 forwarded_slots: Vec::new(),
                 parked_in: Vec::new(),
