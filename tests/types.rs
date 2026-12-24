@@ -2532,6 +2532,78 @@ fn a_computed_index_names_the_element() {
     assert!(walk.contains("extern struct List *g_list;"), "{walk}");
 }
 
+/// `typed_loads`: a value loaded from a member is of the type the member is
+/// declared with, the member of a union the one the bytes are read as, and a
+/// computed address in a global array the element. Where the code reads
+/// something else, or two arrays have the address, it stays as it was.
+#[test]
+fn loaded_values_have_the_declared_type() {
+    let scratch = fixtures::Scratch::new("types-loads");
+    let [msvc, gcc] = both_images_as(&scratch.0, "loads", true);
+    let check = |image: &str, text: &TextOf, name: &str, holds: &[&str], never: &[&str]| {
+        let text = text(name);
+        assert!(
+            text.contains(&format!("{name}(")),
+            "{image} {name}:\n{text}"
+        );
+        for holds in holds {
+            assert!(
+                text.contains(holds),
+                "{image} {name}: no `{holds}` in\n{text}"
+            );
+        }
+        for never in never {
+            assert!(
+                !text.contains(never),
+                "{image} {name}: `{never}` in\n{text}"
+            );
+        }
+    };
+    for (image, text) in [("msvc", &msvc), ("gcc", &gcc)] {
+        for (name, holds, never) in [
+            // `(T *)*p`, the first member of a structure.
+            (
+                "detach_first",
+                &["struct Step *v1 = c->first;", "->room", "->flags = "][..],
+                &["struct s_", "field_"][..],
+            ),
+            ("detach", &["struct Step *v1 = r->first;"], &["struct s_"]),
+            ("label_length", &["char *v1 = s->label;"], &[]),
+            // The source reads other numbers through it, or one variable
+            // holds pointers to both.
+            ("bytes_as_longs", &["s->bytes"], &["char *v"]),
+            ("two_kinds", &["uint8_t*)"], &["int *v", "char *v"]),
+            // One place, three members.
+            ("value_real", &["v->real"], &["number", "text"]),
+            ("value_number", &["v->number"], &["real", "text"]),
+            ("set_number", &["v->number = "], &["real", "text"]),
+            ("number_as_real", &["v->number"], &["v->real", "text"]),
+            // Bytes moved: the first member of that size, as before.
+            ("move_value", &["a->number = "], &["real", "text"]),
+            // The table of functions is no array of data.
+            ("shape_sum", &[], &["void **"]),
+            // `g_low[i]` is `g_high[i - 4]`.
+            ("low", &["(uint64_t)&g_"], &["g_high[", "g_low["]),
+            ("high", &["(uint64_t)&g_"], &["g_high[", "g_low["]),
+        ] {
+            check(image, text, name, holds, never);
+        }
+    }
+    check("gcc", &gcc, "set_real", &["v->real = "], &["number"]);
+    for (name, holds, never) in [
+        ("push", &["g_step = &g_spare_step;"][..], &[][..]),
+        ("push_behind", &["s->next = &g_spare_step;"], &[]),
+        ("rate_factor", &["g_rates[i].factor"], &[]),
+        ("set_other", &["g_others[(uint64_t)i].c = v;"], &[]),
+        // Eight bytes before the array.
+        ("rate_step", &[], &["g_rates["]),
+        // An `int` read as a `float` is not named as one.
+        ("rate_step_as_float", &[], &["return /*?*/ g_rates"]),
+    ] {
+        check("msvc", &msvc, name, holds, never);
+    }
+}
+
 /// `pair_number`: a member of a two-register result holds the bits of its
 /// register (`include/zword.h`), so a number stands in it as its bits: C
 /// would convert `1.5` to the integer 1.
@@ -3913,7 +3985,7 @@ fn an_address_that_may_be_of_another_object_keeps_its_number() {
         // Where an array ends another object begins, or none.
         for function in ["end_of", "is_end"] {
             let text = shown(function);
-            let named = text.contains("(uint64_t)&") && !text.contains("(uint64_t)&g_");
+            let named = text.contains('&') && !text.contains("&g_");
             assert_eq!(
                 named,
                 text.contains("; also the end of before_i */"),

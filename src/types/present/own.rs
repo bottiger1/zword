@@ -519,7 +519,28 @@ impl Context<'_> {
                     size,
                     reference: false,
                 };
+                // A pointer to numbers that other numbers are read through
+                // was converted: what it points to is not what the text
+                // reads.
+                let number = match self.strip(&ty) {
+                    Ty::Pointer { to, .. } if !flow::Stated::travels(self, &ty) => {
+                        let element = self.decls.get(name).and_then(|decl| decl.declared.clone());
+                        let element = match element {
+                            Some(fields::Declared::Pointer { bytes, .. }) => bytes,
+                            Some(fields::Declared::Struct(_)) => 0,
+                            _ => 8,
+                        };
+                        let size = self.size_of(&to);
+                        !param
+                            && uses.others.iter().any(|&(line, start, end)| {
+                                read_through(&codes[line], start, end, element)
+                                    .is_some_and(|bytes| Some(bytes) != size)
+                            })
+                    }
+                    _ => false,
+                };
                 if wide
+                    && !number
                     && self.abi.pointer_size == 8
                     && !c::render(&ty, "").contains(['(', '['])
                     && uses
@@ -1122,7 +1143,8 @@ impl Context<'_> {
         if self.abi.pointer_size == 8
             && matches!(self.strip(ty), Ty::Pointer { .. })
             && code[from..to].starts_with(CAST)
-            && self.has_type(line, code, (value, to), places, ty)
+            && (self.has_type(line, code, (value, to), places, ty)
+                || self.is_address_of(code, (value, to), ty, edits))
         {
             replace(edits, &line.text, from, value, String::new(), "variable");
         }
@@ -1181,6 +1203,15 @@ impl Context<'_> {
             {
                 continue;
             }
+            // The address of a global of that type, as an integer.
+            let cast = "(uint64_t)";
+            if value.starts_with(cast)
+                && let at = from + code[from..to].find(cast).unwrap_or(0) + cast.len()
+                && self.is_address_of(code, (at, to), ty, edits)
+            {
+                replace(edits, text, at - cast.len(), at, String::new(), "variable");
+                continue;
+            }
             // The conversion to what the stored text declares it as.
             let mut was = 0;
             if let Some(decl) = self.decls.get(name).and_then(|decl| decl.declared.as_ref())
@@ -1233,6 +1264,42 @@ impl Context<'_> {
             }
             edits.sort_by_key(|edit| (edit.start, edit.end));
         }
+    }
+
+    /// Whether the value `from..to` of the line is `&g`, shown as the address
+    /// of a global of the type `ty` points to, and of nothing else.
+    fn is_address_of(
+        &self,
+        code: &str,
+        (from, to): (usize, usize),
+        ty: &Ty,
+        edits: &[LineEdit],
+    ) -> bool {
+        let value = code[from..to].trim();
+        let Some(address) = value
+            .strip_prefix("&g_")
+            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        else {
+            return false;
+        };
+        let Ty::Pointer { to: pointee, .. } = self.strip(ty) else {
+            return false;
+        };
+        let (Some(global), Some(label)) = (self.globals.get(&address), self.global_label(address))
+        else {
+            return false;
+        };
+        let first = match self.strip(&global.ty) {
+            Ty::Array { of, .. } => Some(*of),
+            _ => None,
+        };
+        let shown = format!("&{label}{}", if first.is_some() { "[0]" } else { "" });
+        let ty = first.as_ref().unwrap_or(&global.ty);
+        // Not where the text says that it may be the end of another object.
+        edits
+            .iter()
+            .any(|edit| edit.start == from && edit.was == value && edit.text == shown)
+            && self.canonical(ty, 0) == self.canonical(&pointee, 0)
     }
 
     /// Whether C has the value `from..to` of the line as a pointer of type
@@ -2153,6 +2220,42 @@ fn pointer_reads(code: &str, start: usize, end: usize) -> bool {
     // An arm: `? v`, `: v`, `v :`.
     let before = before.trim_end();
     !(before.ends_with(['?', ':']) || after.starts_with(':'))
+}
+
+/// The bytes the text reads or writes through the pointer `start..end` of
+/// `code`, at it or at a sum with it; 0 where it names a field. `element` is
+/// what `p[k]` and `*p` are of. None where the line does neither.
+fn read_through(code: &str, start: usize, end: usize, element: u64) -> Option<u64> {
+    let after = &code[end..];
+    if after.starts_with("->") {
+        return Some(0);
+    }
+    if after.starts_with('[') || code[..start].ends_with('*') && unary_star(&code[..start]) {
+        return Some(element);
+    }
+    let (mut from, mut to) = (start, end);
+    loop {
+        while let Some((open, spelled)) = operand::conversion(code, from) {
+            if let Some(pointee) = spelled.strip_suffix('*')
+                && code[..open].ends_with('*')
+            {
+                return Some(fields::spelling_bytes(pointee.trim_end()).unwrap_or(0));
+            }
+            if cast_size(spelled).is_none() && !spelled.ends_with('*') {
+                return None;
+            }
+            from = open;
+        }
+        let (open, close) = operand::enclosing(code, from, to).ok()??;
+        let sum = |operator: &operand::Operator| matches!(operator.text, "+" | "-");
+        if code[open..].starts_with('[')
+            || code[..open].bytes().last().is_some_and(word)
+            || !(operand::operators(code, open + 1, close).iter()).all(sum)
+        {
+            return None;
+        }
+        (from, to) = (open, close + 1);
+    }
 }
 
 /// Whether only the low `bits` bits of the value at `start..end` of `text`

@@ -1423,6 +1423,10 @@ pub(crate) trait Facts {
     }
     /// Whether a type travels (a pointer to a structure or union).
     fn travels(&self, ty: &Ty) -> bool;
+    /// Whether `ty` is a pointer to a number, a pointer or `void`.
+    fn to_number(&self, _ty: &Ty) -> bool {
+        false
+    }
     /// Whether two types are the same type.
     fn same(&self, a: &Ty, b: &Ty) -> bool;
     /// Whether `inner` points to a base class at the start of what `outer`
@@ -1495,6 +1499,12 @@ pub struct Solved {
     /// The type every value of a variable is shown to be of: what is written
     /// says it, or each run takes it as one afterwards.
     pub always: BTreeMap<String, Fact>,
+    /// Variables with no type in `facts` that hold a pointer to a number, to
+    /// a pointer or to nothing known (`char *`, `int *`, `void *`), by what
+    /// is written to them alone: every write loads one of that type, copies
+    /// such a variable or is null. What takes the variable says nothing, as
+    /// any of these converts to `void *`.
+    pub numbers: BTreeMap<String, Fact>,
 }
 
 enum Evaluated {
@@ -1517,6 +1527,9 @@ struct Solver<'b, 'f> {
     callee_params: HashMap<(usize, usize), Option<Fact>>,
     callee_returns: HashMap<usize, Option<Fact>>,
     ways: HashMap<String, Option<std::rc::Rc<Ways>>>,
+    /// The variables that hold pointers to numbers, while those are looked
+    /// for ([`Solved::numbers`]).
+    numbers: Option<BTreeMap<String, Fact>>,
 }
 
 /// The types found so far: of whole variables, and of the lines a stronger
@@ -1567,7 +1580,14 @@ impl Solver<'_, '_> {
             .get(var)
             .or_else(|| found.lines.get(var).and_then(|lines| lines.get(&line)))
             .or_else(|| found.vars.get(var))
+            .or_else(|| self.numbers.as_ref()?.get(var))
             .cloned()
+    }
+
+    /// Whether a type is looked for: a pointer to a structure, and once
+    /// those are found ([`Solver::numbers`]) any pointer to a number.
+    fn wanted(&self, ty: &Ty) -> bool {
+        self.facts.travels(ty) || self.numbers.is_some() && self.facts.to_number(ty)
     }
 
     fn seed(&mut self, index: usize) -> Option<Fact> {
@@ -1678,7 +1698,7 @@ impl Solver<'_, '_> {
             whole.or_else(|| inside(None))?
         } else {
             whole
-                .filter(|ty| self.facts.travels(ty))
+                .filter(|ty| self.wanted(ty))
                 .or_else(|| inside(Some(self.pointer_bytes)))?
         };
         let (ty, step) = if address {
@@ -1693,7 +1713,12 @@ impl Solver<'_, '_> {
         } else {
             (ty, format!("the global at 0x{at:x} as the set types it"))
         };
-        self.facts.travels(&ty).then(|| Fact {
+        // The address of a number may be the end of what stands before it.
+        let wanted = match address {
+            true => self.facts.travels(&ty),
+            false => self.wanted(&ty),
+        };
+        wanted.then(|| Fact {
             ty,
             chain: vec![step],
         })
@@ -1768,7 +1793,7 @@ impl Solver<'_, '_> {
                     return self.evaluate(&load, found, line);
                 };
                 match self.facts.member(&fact.ty, *offset, self.pointer_bytes) {
-                    Some((ty, name)) if self.facts.travels(&ty) => Evaluated::Typed(Fact {
+                    Some((ty, name)) if self.wanted(&ty) => Evaluated::Typed(Fact {
                         ty,
                         chain: fact.then(format!("member {name} of {base}")).chain,
                     }),
@@ -1792,7 +1817,7 @@ impl Solver<'_, '_> {
                     };
                     of = name;
                 }
-                if self.facts.travels(&fact.ty) {
+                if self.wanted(&fact.ty) {
                     Evaluated::Typed(fact)
                 } else {
                     Evaluated::Unknown
@@ -1843,7 +1868,7 @@ impl Solver<'_, '_> {
                     };
                     (ty, "the address of an element it reaches")
                 };
-                if !self.facts.travels(&ty) {
+                if !self.wanted(&ty) {
                     return Evaluated::Unknown;
                 }
                 Evaluated::Typed(Fact {
@@ -2253,6 +2278,69 @@ impl Solver<'_, '_> {
         found
     }
 
+    /// See [`Solved::numbers`].
+    fn pointers_to_numbers(
+        &mut self,
+        found: &Found,
+        conflicts: &BTreeMap<String, Vec<Ty>>,
+    ) -> BTreeMap<String, Fact> {
+        let body = self.body;
+        let open: Vec<(&String, &Evidence)> = body
+            .vars
+            .iter()
+            .filter(|(name, var)| {
+                !(var.mixed
+                    || var.param.is_some()
+                    || var.kind == Some(TokenKind::Param)
+                    || var.writes.is_empty()
+                    || self.typed.contains(*name)
+                    || found.vars.contains_key(*name)
+                    || found.lines.contains_key(*name)
+                    || conflicts.contains_key(*name))
+                    && body.holds_pointer(name)
+            })
+            .collect();
+        self.numbers = Some(BTreeMap::new());
+        // Each round types what is written from those typed before.
+        for _ in 0..MAX_ROUNDS {
+            let mut added = Vec::new();
+            for (name, var) in &open {
+                if self
+                    .numbers
+                    .as_ref()
+                    .is_some_and(|known| known.contains_key(*name))
+                {
+                    continue;
+                }
+                let mut one: Option<Fact> = None;
+                let every = var.writes.iter().all(|write| {
+                    if matches!(write, Write::Result(_)) {
+                        return false;
+                    }
+                    match self.evaluate(write, found, 0) {
+                        Evaluated::Null => true,
+                        Evaluated::Typed(fact) if self.facts.to_number(&fact.ty) => match &one {
+                            Some(known) => self.facts.same(&known.ty, &fact.ty),
+                            None => {
+                                one = Some(fact);
+                                true
+                            }
+                        },
+                        _ => false,
+                    }
+                });
+                if every && let Some(fact) = one {
+                    added.push(((*name).clone(), fact));
+                }
+            }
+            if added.is_empty() {
+                break;
+            }
+            self.numbers.get_or_insert_default().extend(added);
+        }
+        self.numbers.take().unwrap_or_default()
+    }
+
     /// One pass: each variable's type from the types `found` so far. With
     /// `strict`, a variable written by more than one value keeps a type
     /// only when every write gives it.
@@ -2530,6 +2618,7 @@ pub(crate) fn solve(body: &Body, facts: &mut dyn Facts, pointer_bytes: u64) -> S
         callee_params: HashMap::new(),
         callee_returns: HashMap::new(),
         ways: HashMap::new(),
+        numbers: None,
     };
     // Grow from nothing, trusting writes not yet typed; then drop every
     // type a write of its variable does not give, until none is dropped.
@@ -2608,9 +2697,11 @@ pub(crate) fn solve(body: &Body, facts: &mut dyn Facts, pointer_bytes: u64) -> S
             Returned::Other => every = false,
         }
     }
+    let numbers = solver.pointers_to_numbers(&found, &conflicts);
     Solved {
         facts: found.vars,
         lines: found.lines,
+        numbers,
         conflicts,
         returned: returned.filter(|_| every),
         always,
@@ -2740,6 +2831,10 @@ pub(crate) trait Stated {
         None
     }
     fn travels(&self, ty: &Ty) -> bool;
+    /// Whether `ty` is a pointer to a number, a pointer or `void`.
+    fn to_number(&self, _ty: &Ty) -> bool {
+        false
+    }
     fn same(&self, a: &Ty, b: &Ty) -> bool;
     /// See [`Facts::begins`].
     fn begins(&self, _outer: &Ty, _inner: &Ty) -> bool {
@@ -3068,6 +3163,10 @@ impl Facts for Function<'_, '_> {
 
     fn travels(&self, ty: &Ty) -> bool {
         self.propagator.stated.travels(ty)
+    }
+
+    fn to_number(&self, ty: &Ty) -> bool {
+        self.propagator.stated.to_number(ty)
     }
 
     fn same(&self, a: &Ty, b: &Ty) -> bool {

@@ -710,7 +710,7 @@ pub(crate) fn occurrence(
         && !star
             .bytes()
             .next_back()
-            .is_some_and(|b| ident_byte(b) || b == b')' || b == b']')
+            .is_some_and(|b| ident_byte(b) || b == b')' && !ends_with_cast(star) || b == b']')
     {
         return Occurrence {
             start: start - 1,

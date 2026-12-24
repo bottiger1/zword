@@ -317,11 +317,7 @@ fn globals(set: &AnnotationSet, abi: &Abi, resolver: &dyn Resolver) -> Arc<Globa
 fn build_globals(set: &AnnotationSet, abi: &Abi, resolver: &dyn Resolver) -> GlobalIndex {
     let mut index = GlobalIndex::new();
     // Whatever has a name begins where another object ends.
-    let starts: BTreeSet<u64> = [store::GLOBAL, store::PUBLIC]
-        .into_iter()
-        .flat_map(|kind| set.kind(kind))
-        .filter_map(|(key, _)| annotations::parse_address_key(key))
-        .collect();
+    let starts = sums::global_starts(set);
     for (key, entry) in set.kind(store::GLOBAL).take(MAX_GLOBALS) {
         let value = store::unpack(&entry.value);
         let (Some(address), Ok(ty)) = (
@@ -427,6 +423,9 @@ struct Context<'a> {
     variable_names: bool,
     /// Member lookups given up at the layout step budget on this page.
     member_lookups_cut: usize,
+    /// What the access at hand takes its bytes as, which says the member of
+    /// a union ([`Context::read_as`]).
+    read_as: Option<layout::ReadAs>,
     /// The image's own definitions the page's calls through a PLT stub or
     /// GOT slot reach, by the address the call names.
     bound_callees: HashMap<u64, u64>,
@@ -1393,6 +1392,7 @@ fn apply_under(
             .next()
             .is_some(),
         member_lookups_cut: 0,
+        read_as: None,
         bound_callees: HashMap::new(),
         clones: lines
             .iter()
@@ -1693,7 +1693,26 @@ fn apply_under(
             }
         }
     }
+    // A pointer to numbers says nothing that a cast could: only what is
+    // declared as one is.
+    let numbers: Vec<&String> = (travelled.solved.numbers.iter())
+        .filter(|(name, _)| held != Some(name.as_str()) && !context.vars.contains_key(*name))
+        .map(|(name, _)| name)
+        .collect();
+    for name in &numbers {
+        let var = Var {
+            name: None,
+            ty: travelled.solved.numbers[*name].ty.clone(),
+            source: PROPAGATED.to_owned(),
+        };
+        context.vars.insert((*name).clone(), var);
+    }
     context.plan_locals(function, &body, held);
+    for name in numbers {
+        if !context.retyped.contains_key(name) {
+            context.vars.remove(name);
+        }
+    }
     if function.len() == lines.len() {
         let void = kept == Header::Prototype
             && signature
@@ -3995,6 +4014,7 @@ impl Context<'_> {
             // A field of an inferred structure through a typed pointer.
             if matches!(token.kind, TokenKind::Param | TokenKind::Local)
                 && let Some(edit) = self.inferred_field(text, &tokens, index)
+                && edits.last().is_none_or(|last| last.end <= edit.start)
             {
                 covered = edit.end;
                 edits.push(edit);
@@ -4056,7 +4076,13 @@ impl Context<'_> {
                     continue;
                 }
                 if let Some((end, node)) = Parser::new(text, start, self.abi.pointer_size).deref(0)
-                    && let Some(value) = self.eval(&node, 0).or_else(|| {
+                    && let Some(value) = {
+                        self.read_as = access_spelling(text, start)
+                            .and_then(|spelled| self.read_of(spelled))
+                            .and_then(|read| self.read_as(text, start, end, read));
+                        self.eval(&node, 0)
+                    }
+                    .or_else(|| {
                         self.float_read(start, end, node);
                         None
                     })
@@ -7266,7 +7292,17 @@ impl Context<'_> {
                 _ => fields::spelling_bytes(spelled).unwrap_or(0),
             },
         });
-        let through = || format!("*({spelled}*)&{member}");
+        // `&*p` is `p`.
+        let pointer = member.strip_prefix('*').filter(|name| {
+            self.vars.iter().any(|(ident, var)| {
+                matches!(self.strip(&var.ty), Ty::Pointer { reference, .. } if !reference)
+                    && self.display(ident) == *name
+            })
+        });
+        let through = || match pointer {
+            Some(pointer) => format!("*({spelled} *){pointer}"),
+            None => format!("*({spelled}*)&{member}"),
+        };
         let converted = |indexed: bool| {
             if indexed {
                 format!("(({spelled}){member})")
@@ -7629,7 +7665,10 @@ impl Context<'_> {
                         was: original.to_owned(),
                     });
                 }
-                let (shown, ty) = self.global(address, size)?;
+                self.read_as = self.read_as(line_text, start, start + original.len(), read);
+                let named = self.global(address, size);
+                self.read_as = None;
+                let (shown, ty) = named?;
                 if let Some(edit) = self.global_target(line_text, original, start, &shown, &ty) {
                     return Some(edit);
                 }
@@ -7740,7 +7779,10 @@ impl Context<'_> {
         let size = fields::spelling_bytes(&element)?;
         let read = self.read_of(&element)?;
         let start = start - 1;
-        let (member, ty) = self.member(shown, &to, 0, size)?;
+        self.read_as = self.read_as(text, start, end, read);
+        let member = self.member(shown, &to, 0, size);
+        self.read_as = None;
+        let (member, ty) = member?;
         if self.is_bool(&ty) {
             return None;
         }
@@ -7827,7 +7869,11 @@ impl Context<'_> {
         } else {
             shown
         };
-        let (member, member_ty) = self.member(&base_text, &pointee, access.offset, bytes)?;
+        self.read_as = (self.read_of(spelling))
+            .and_then(|read| self.read_as(text, found.start, found.end, read));
+        let member = self.member(&base_text, &pointee, access.offset, bytes);
+        self.read_as = None;
+        let (member, member_ty) = member?;
         if spelling.ends_with('*') && !matches!(self.strip(&member_ty), Ty::Pointer { .. }) {
             return None;
         }
@@ -7887,6 +7933,19 @@ impl Context<'_> {
         let name = text.get(field_at..end)?;
         let offset = i64::from_str_radix(name.strip_prefix("field_")?, 16).ok()?;
         let (size, read) = self.inferred(ident, name)?;
+        // `*(uint32_t*)&p->field_18` of a `float` field: the whole field,
+        // read as something else than the text declares it as.
+        let cast = text[..start].strip_suffix('&').and_then(|before| {
+            let (open, spelled) = operand::conversion(before, before.len())?;
+            let pointee = spelled.strip_suffix('*')?.trim_end();
+            let read = self.read_of(pointee)?;
+            (before[..open].ends_with('*')
+                && unary_star(&before[..open])
+                && fields::spelling_bytes(pointee) == Some(size)
+                && !matches!(read, Read::Pointer { .. }))
+            .then_some((open - 1, read))
+        });
+        let (start, read) = cast.unwrap_or((start, read));
         let ty = self.vars.get(ident)?.ty.clone();
         let pointee = match self.strip(&ty) {
             Ty::Pointer { to, .. } => *to,
@@ -7898,7 +7957,10 @@ impl Context<'_> {
         } else {
             shown
         };
-        let (member, member_ty) = self.member(&base_text, &pointee, offset, size)?;
+        self.read_as = self.read_as(text, start, end, read);
+        let member = self.member(&base_text, &pointee, offset, size);
+        self.read_as = None;
+        let (member, member_ty) = member?;
         let spelled = declared_spelling(size, read);
         let shown = self.exact(text, start, end, member, &member_ty, read, &spelled)?;
         Some(LineEdit {
@@ -10724,6 +10786,20 @@ impl flow::Stated for Context<'_> {
         false
     }
 
+    fn to_number(&self, ty: &Ty) -> bool {
+        let Ty::Pointer { to, .. } = self.strip(ty) else {
+            return false;
+        };
+        match self.strip(&to) {
+            // `void **` is how a table of functions is declared: it says
+            // nothing of what stands there.
+            Ty::Pointer { to, .. } => !matches!(self.strip(&to), Ty::Void),
+            Ty::Base { .. } | Ty::Void => true,
+            Ty::Named { kind, .. } => kind == DefKind::Enum,
+            _ => false,
+        }
+    }
+
     fn same(&self, a: &Ty, b: &Ty) -> bool {
         self.canonical(a, 0) == self.canonical(b, 0)
     }
@@ -11459,6 +11535,51 @@ impl Context<'_> {
         (!path.is_empty()).then(|| (path_text(&name, &path, false), ty))
     }
 
+    /// What the access `start..end` of `text`, which reads or writes its
+    /// bytes as `read`, says of the member of a union it is of. Bytes that
+    /// are only moved as an integer may be a number too: they say nothing.
+    fn read_as(&self, text: &str, start: usize, end: usize, read: Read) -> Option<layout::ReadAs> {
+        match read {
+            // The address of it may be read as anything.
+            _ if text[..start].ends_with('&') && !text[..start].ends_with("&&") => None,
+            Read::Float => Some(layout::ReadAs::Float),
+            Read::Integer { .. } => {
+                let code = operand::code(text)?;
+                let (mut from, mut to) = (start, end);
+                // The conversions and parentheses around it.
+                while let Some((open, spelled)) = operand::conversion(&code, from)
+                    && cast_size(spelled).is_some()
+                {
+                    from = open;
+                }
+                if code[..from].ends_with('(') && code[to..].starts_with(')') {
+                    (from, to) = (from - 1, to + 1);
+                }
+                let computed = matches!(pointer_use(&code, from, to), Some(PointerUse::Value))
+                    || operand::enclosing(&code, from, to)
+                        .ok()
+                        .is_some_and(|around| {
+                            let (first, last) =
+                                around.map_or((0, code.len()), |(open, close)| (open + 1, close));
+                            operand::operators(&code, first, last)
+                                .iter()
+                                .any(|operator| {
+                                    matches!(
+                                        operator.precedence(),
+                                        operand::EQUALITY | operand::RELATION
+                                    ) && (operator.end() <= from || operator.at >= to)
+                                })
+                        })
+                    || code[..from].ends_with(')') && {
+                        let before = &code[..from];
+                        before.ends_with("(float)") || before.ends_with("(double)")
+                    };
+                computed.then_some(layout::ReadAs::Integer)
+            }
+            Read::Pointer { .. } => None,
+        }
+    }
+
     /// The member of `def` at `offset` with `size` bytes. A lookup given up
     /// because the type's members overlap too much to search
     /// ([`layout::MAX_MEMBER_STEPS`]) leaves the access as printed, like no
@@ -11470,7 +11591,19 @@ impl Context<'_> {
         offset: u64,
         size: u64,
     ) -> Option<(Vec<layout::PathStep>, Ty)> {
-        match layout::member_at_checked(def, offset, size, &self.abi, &self.resolvers) {
+        let find =
+            |read| layout::member_read_as(def, offset, size, read, &self.abi, &self.resolvers);
+        let first = find(None);
+        // An integer as wide as an address may be one: a pointer keeps it.
+        let other = match (self.read_as, &first) {
+            (Some(layout::ReadAs::Integer), Ok(Some((_, ty)))) if !self.floating(ty) => None,
+            (read, _) => read,
+        };
+        let found = match other.map(|read| find(Some(read))) {
+            Some(Ok(Some(found))) => Ok(Some(found)),
+            _ => first,
+        };
+        match found {
             // A class of nothing but its table is as large as that.
             Ok(Some((path, ty))) => self
                 .aggregate(&ty)
@@ -11577,6 +11710,8 @@ impl Context<'_> {
                 float,
                 operand,
             } => {
+                // Of this access alone, not of those it loads its address by.
+                let read_as = self.read_as.take();
                 let (base, offset) = match operand.as_ref() {
                     Node::Offset(base, offset) => (base.as_ref(), *offset),
                     other => (other, 0),
@@ -11649,7 +11784,10 @@ impl Context<'_> {
                 let inner = self.eval(base, depth + 1)?;
                 if let Some(address) = inner.address {
                     let address = address.checked_add_signed(offset)?;
-                    let (text, ty) = self.global(address, *size)?;
+                    self.read_as = read_as;
+                    let global = self.global(address, *size);
+                    self.read_as = None;
+                    let (text, ty) = global?;
                     return Some(Shown {
                         text,
                         ty: Some(ty),
@@ -11670,7 +11808,10 @@ impl Context<'_> {
                 } else {
                     inner.text
                 };
-                let (text, ty) = self.member(&base_text, &pointee, offset, *size)?;
+                self.read_as = read_as;
+                let member = self.member(&base_text, &pointee, offset, *size);
+                self.read_as = None;
+                let (text, ty) = member?;
                 Some(Shown {
                     text,
                     ty: Some(ty),
@@ -12663,7 +12804,13 @@ mod tests {
                         "    return (uint32_t)*(rcx + 2);",
                     ],
                     &[
-                        &format!("    v1 = (uint64_t)*({stored}{star})p;"),
+                        // The value of an integer is converted, not read anew.
+                        &match pointee {
+                            "unsigned" if stored == "int32_t" => {
+                                "    v1 = (uint64_t)(int32_t)*p;".to_owned()
+                            }
+                            _ => format!("    v1 = (uint64_t)*({stored}{star})p;"),
+                        },
                         &format!("    return (uint32_t)*(({stored}{star})p + 2);"),
                     ],
                 )],
@@ -13689,7 +13836,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            shown[1], "    return (uint32_t)*(uint16_t *)p * 0xaaab >> 0x11;",
+            shown[1], "    return (uint32_t)(uint16_t)*p * 0xaaab >> 0x11;",
             "{shown:#?}"
         );
         let shown = run(
@@ -13701,7 +13848,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            shown[1], "    g_180001000 = (float)(int32_t)(uint32_t)*(uint16_t *)p;",
+            shown[1], "    g_180001000 = (float)(int32_t)(uint32_t)(uint16_t)*p;",
             "{shown:#?}"
         );
     }

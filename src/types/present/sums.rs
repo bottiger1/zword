@@ -258,6 +258,37 @@ fn handed(code: &str, start: usize, end: usize) -> bool {
         && code[end..].trim_start().starts_with([')', ',', ';'])
 }
 
+/// How many elements before the start of an array the address its index is
+/// added to is looked for: `names[kind - 1000]`.
+const NEAR_ELEMENTS: u64 = 1024;
+
+/// The same for data that only may have an array in it.
+const NEAR_UNKNOWN: u64 = 64;
+
+/// How many elements before the end of an array's first one an address is
+/// taken as that of the array: the indices of one mostly start at 0 or 1.
+const FIRST_ELEMENTS: u64 = 9;
+
+/// Whether these are the ends of an integer type.
+fn whole_width((low, high): (i64, i64)) -> bool {
+    let unsigned = low == 0 && [8, 16, 32].iter().any(|bits| high == (1 << bits) - 1);
+    unsigned
+        || [7, 15, 31]
+            .iter()
+            .any(|bits| low == -(1 << bits) && high == (1 << bits) - 1)
+}
+
+/// Where anything with a name starts, whether or not its type is known.
+pub(super) fn global_starts(set: &AnnotationSet) -> Arc<BTreeSet<u64>> {
+    set.memo("types.global_starts", || {
+        [store::GLOBAL, store::PUBLIC]
+            .into_iter()
+            .flat_map(|kind| set.kind(kind))
+            .filter_map(|(key, _)| annotations::parse_address_key(key))
+            .collect()
+    })
+}
+
 impl Context<'_> {
     /// [`layout::scaled_member_at`]; for an address, the first element of an
     /// array rather than the array.
@@ -325,6 +356,123 @@ impl Context<'_> {
         let (_, global) = self.enclosing(address)?;
         let left = i64::try_from(global.size).ok()?.checked_sub(into)?;
         Some((name, ty, into, array, left))
+    }
+
+    /// Where the one global array starts that `address` can be of, when the
+    /// code adds an index of `scale` bytes a step to it that it does not
+    /// bound. That of `b[i - k]` is `k` elements before `b`, wherever that
+    /// is, and that of `b[i]` with `i` counted up to 0 is the end of `b`. So
+    /// none is told from its place alone: another array near enough that has
+    /// such elements with such a member, or data nothing is known of, leaves
+    /// the address a number.
+    fn only_array(&self, address: u64, scale: i64, size: u64, touched: &[Touched]) -> Option<u64> {
+        let stride = u64::try_from(scale).ok()?;
+        if stride < 2 || size > stride {
+            return None;
+        }
+        let two = stride.checked_mul(2)?;
+        let float = touched
+            .iter()
+            .any(|touched| touched.delta == 0 && touched.float);
+        let near = address.checked_add(stride.checked_mul(NEAR_ELEMENTS)?)?;
+        let starts = global_starts(self.set);
+        // The debug information has every array this function's source sees.
+        let recorded = (self.set)
+            .get(store::SIGNATURE, &annotations::address_key(self.entry))
+            .is_some_and(|entry| store::unpack(&entry.value)["source"] == store::DEBUG_INFO);
+        // Some(true) for such an array, None for what may have one.
+        let array = |from: u64, to: u64| {
+            if to.saturating_sub(from) < two {
+                return Some(false);
+            }
+            let other = self.globals.get(&from)?;
+            // What has no name there is of code without debug information,
+            // or a string or a table of a `switch`.
+            let behind = from.saturating_add(other.size);
+            // Less than 16 bytes before a multiple of 16 are padding.
+            let padding = to.is_multiple_of(16) && to.saturating_sub(behind) < 16;
+            if to.saturating_sub(behind) >= two
+                && !padding
+                && !(recorded && stride > 4 && !(behind..to).contains(&address))
+            {
+                return None;
+            }
+            if other.size < two {
+                return Some(false);
+            }
+            match self.strip(&other.ty) {
+                Ty::Array { of, .. } if self.size_of(&of) == Some(stride) => {
+                    let into = (i128::from(address) - i128::from(from)).rem_euclid(scale.into());
+                    let member = layout::scaled_member_at(
+                        &of,
+                        i64::try_from(into).ok()?,
+                        &[scale],
+                        Some(size),
+                        touched,
+                        &[],
+                        &self.abi,
+                        &self.resolvers,
+                    );
+                    Some(member.is_some())
+                }
+                _ if self.has_array(&other.ty, (stride, size, float), &mut 0) => None,
+                _ => Some(false),
+            }
+        };
+        let first = *starts.range(..=address).next_back()?;
+        // The end of the one before.
+        let first = match starts.range(..first).next_back() {
+            Some(&before) if address - first < stride => before,
+            _ => first,
+        };
+        let mut found = None;
+        let mut starts = starts.range(first..near).copied().peekable();
+        while let Some(from) = starts.next() {
+            let to = starts.peek().copied().unwrap_or(near);
+            let one = match array(from, to) {
+                None if from.saturating_sub(address) > stride * NEAR_UNKNOWN => false,
+                one => one?,
+            };
+            if one && found.replace(from).is_some() {
+                return None;
+            }
+        }
+        let start = found?;
+        let global = self.globals.get(&start)?;
+        // Elements the code can have an index from: it is in the first one,
+        // or a few before.
+        let last = start.checked_add(stride)?;
+        (address < last && last - address <= stride * FIRST_ELEMENTS && global.size == global.whole)
+            .then_some(start)
+    }
+
+    /// Whether `ty` has an array in it an index of `stride` bytes a step may
+    /// be of, where `size` bytes are read, a floating number with `float`.
+    fn has_array(&self, ty: &Ty, (stride, size, float): (u64, u64, bool), steps: &mut u32) -> bool {
+        *steps += 1;
+        if *steps > 256 {
+            return true;
+        }
+        match self.strip(ty) {
+            Ty::Array { of, .. } => {
+                let steps_over = self
+                    .size_of(&of)
+                    .is_none_or(|size| size != 0 && stride.is_multiple_of(size));
+                // A table of pointers is not read as a `float`.
+                let read = self.aggregate(&of).is_some()
+                    || self.size_of(&of) == Some(size) && self.floating(&of) == float;
+                steps_over && read || self.has_array(&of, (stride, size, float), steps)
+            }
+            ty @ Ty::Named {
+                kind: DefKind::Struct | DefKind::Union,
+                ..
+            } => self.aggregate(&ty).is_none_or(|def| {
+                def.members_cut
+                    || (def.fields.iter())
+                        .any(|field| self.has_array(&field.ty, (stride, size, float), steps))
+            }),
+            _ => false,
+        }
     }
 
     /// The least and the greatest value of a term, where the text proves
@@ -497,6 +645,42 @@ impl Context<'_> {
         self.ranges.bounds((text, self.source), at, &part.name)
     }
 
+    /// The first byte the sum of `offset` and `parts` can be the address of,
+    /// and the one behind the last of the `size` there.
+    fn span(
+        &self,
+        text: &str,
+        at: usize,
+        (offset, size): (i64, Option<u64>),
+        parts: &[Part],
+    ) -> Option<(i64, i64)> {
+        let (mut least, mut most) = (offset, offset);
+        for part in parts {
+            let (low, high) = self.limits(text, at, part)?;
+            let ends = (low.checked_mul(part.scale)?, high.checked_mul(part.scale)?);
+            least = least.checked_add(ends.0.min(ends.1))?;
+            most = most.checked_add(ends.0.max(ends.1))?;
+        }
+        let last = most.checked_add(i64::try_from(size.unwrap_or(1)).ok()?)?;
+        Some((least, last))
+    }
+
+    /// Whether that is in an object which `reach` has the bytes before and
+    /// behind of.
+    fn stays(
+        &self,
+        text: &str,
+        at: usize,
+        what: (i64, Option<u64>),
+        parts: &[Part],
+        reach: Option<(i64, i64)>,
+    ) -> bool {
+        reach.is_some_and(|(into, left)| {
+            self.span(text, at, what, parts)
+                .is_some_and(|(least, last)| least >= -into && last <= left)
+        })
+    }
+
     /// The place `sum` is the address of, and its type: of `size` bytes, or
     /// the outermost one there.
     /// With `open`, what is done with the address is not all known: without a
@@ -529,6 +713,12 @@ impl Context<'_> {
                 return None;
             }
         }
+        // A number in no object with a type may be that of an array behind it.
+        let base = base.or_else(|| {
+            let number = |part: &Part| part.scale == 1 && part.wide && part.name.starts_with("&g_");
+            let index = parts.iter().position(number)?;
+            Some((index, (String::new(), Ty::Void)))
+        });
         let (base, (mut name, mut pointee)) = base?;
         let number = parts.remove(base);
         let at_number =
@@ -536,27 +726,37 @@ impl Context<'_> {
         let at = sum.terms.first()?.start;
         // The number in an indexed address is that of `a[i - 3]` as well as
         // of `b[i]`: the object is only known where every index the code can
-        // have here stays in it.
-        if let Some((into, left)) = reach {
-            let (mut least, mut most) = (offset, offset);
-            for part in &parts {
-                let (low, high) = self.limits(lines.0, at, part)?;
-                let ends = (low.checked_mul(part.scale)?, high.checked_mul(part.scale)?);
-                least = least.checked_add(ends.0.min(ends.1))?;
-                most = most.checked_add(ends.0.max(ends.1))?;
-            }
-            let last = most.checked_add(i64::try_from(size.unwrap_or(1)).ok()?)?;
-            if least < -into || last > left {
-                // They may all stay in the object the number was folded from.
-                let (first, reached) = (at_number?.checked_add_signed(least)?, last - least);
-                let (other, ty, into, array) = self.global_object(first)?;
-                let (_, global) = self.enclosing(first)?;
-                if into.checked_add(reached)? > i64::try_from(global.size).ok()? {
-                    return None;
+        // have here stays in it, or where nothing else there is an array
+        // the number could be meant for.
+        if let Some(address) = at_number
+            && !self.stays(lines.0, at, (offset, size), &parts, reach)
+        {
+            let limits = parts.iter().map(|part| self.limits(lines.0, at, part));
+            let limits: Vec<Option<(i64, i64)>> = limits.collect();
+            let (into, array);
+            (name, pointee, into, array) = match (limits.as_slice(), parts.as_slice()) {
+                // All an integer of that width can be: the code says nothing.
+                ([limit], [index]) if limit.is_none_or(whole_width) => {
+                    let first = address.checked_add_signed(offset)?;
+                    let start = self.only_array(first, index.scale, size?, touched)?;
+                    let into = i128::from(address) - i128::from(start);
+                    let (name, ty, _, array) = self.global_object(start)?;
+                    (name, ty, i64::try_from(into).ok()?, array)
                 }
-                object = Some((into.checked_sub(least)?, array));
-                (name, pointee) = (other, ty);
-            }
+                // They may all stay in the object the number was folded from.
+                _ => {
+                    reach?;
+                    let (least, last) = self.span(lines.0, at, (offset, size), &parts)?;
+                    let first = address.checked_add_signed(least)?;
+                    let (name, ty, into, array) = self.global_object(first)?;
+                    let (_, global) = self.enclosing(first)?;
+                    if into.checked_add(last - least)? > i64::try_from(global.size).ok()? {
+                        return None;
+                    }
+                    (name, ty, into.checked_sub(least)?, array)
+                }
+            };
+            object = Some((into, array));
         }
         let offset = offset.checked_add(object.map_or(0, |(into, _)| into))?;
         let scales: Vec<i64> = parts.iter().map(|part| part.scale).collect();

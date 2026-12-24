@@ -582,8 +582,62 @@ pub fn member_at_checked(
     abi: &Abi,
     resolver: &dyn Resolver,
 ) -> Result<Option<(Vec<PathStep>, Ty)>, MemberLookupCut> {
+    member_read_as(def, offset, size, None, abi, resolver)
+}
+
+/// What an access takes the bytes it reads or writes as, which says which of
+/// the members of a union it is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadAs {
+    /// A floating-point number: the first member that is one.
+    Float,
+    /// An integer that is computed with: the first member that is an
+    /// integer, an enum or a `bool`.
+    Integer,
+}
+
+impl ReadAs {
+    fn fits(self, ty: &Ty, r: &dyn Resolver) -> bool {
+        match (self, scalar_of(ty, r)) {
+            (Self::Float, Some(Ty::Base { encoding, .. })) => encoding == Encoding::Float,
+            (Self::Integer, Some(Ty::Base { encoding, .. })) => {
+                !matches!(encoding, Encoding::Float | Encoding::Other)
+            }
+            (Self::Integer, Some(Ty::Named { kind, .. })) => kind == DefKind::Enum,
+            _ => false,
+        }
+    }
+}
+
+/// `ty` without its qualifiers and typedefs.
+fn scalar_of(ty: &Ty, r: &dyn Resolver) -> Option<Ty> {
+    let mut t = ty.clone();
+    for _ in 0..=MAX_RESOLVE_DEPTH {
+        match t {
+            Ty::Qualified { ty, .. } => t = *ty,
+            Ty::Named {
+                kind: DefKind::Typedef,
+                ref name,
+            } => t = r.lookup(DefKind::Typedef, name)?.target?,
+            other => return Some(other),
+        }
+    }
+    None
+}
+
+/// [`member_at_checked`] of the members `read` can be of alone: in a union
+/// the first of those, elsewhere the one there is or none.
+pub fn member_read_as(
+    def: &TypeDef,
+    offset: u64,
+    size: u64,
+    read: Option<ReadAs>,
+    abi: &Abi,
+    resolver: &dyn Resolver,
+) -> Result<Option<(Vec<PathStep>, Ty)>, MemberLookupCut> {
     let mut search = Search {
         size,
+        read,
         abi,
         r: resolver,
         steps: MAX_MEMBER_STEPS,
@@ -698,9 +752,12 @@ pub fn scaled_member_at(
     if scales.iter().any(|scale| *scale <= 0) {
         return None;
     }
+    let number =
+        |touched: &Touched| touched.delta == 0 && Some(touched.size) == size && touched.float;
     let mut scaled = Scaled {
         scales,
         size,
+        read: touched.iter().any(number).then_some(ReadAs::Float),
         abi,
         r: resolver,
         steps: MAX_MEMBER_STEPS,
@@ -1013,28 +1070,15 @@ impl Reached {
 
 /// Whether `ty` is a floating-point type, through typedefs and qualifiers.
 fn is_float(ty: &Ty, r: &dyn Resolver) -> bool {
-    let mut t = ty.clone();
-    for _ in 0..=MAX_RESOLVE_DEPTH {
-        match t {
-            Ty::Qualified { ty, .. } => t = *ty,
-            Ty::Named {
-                kind: DefKind::Typedef,
-                ref name,
-            } => match r.lookup(DefKind::Typedef, name).and_then(|def| def.target) {
-                Some(target) => t = target,
-                None => return false,
-            },
-            Ty::Base { encoding, .. } => return encoding == Encoding::Float,
-            _ => return false,
-        }
-    }
-    false
+    ReadAs::Float.fits(ty, r)
 }
 
 /// State of one [`scaled_member_at`] lookup.
 struct Scaled<'a> {
     scales: &'a [i64],
     size: Option<u64>,
+    /// What the member is read as, where that is known.
+    read: Option<ReadAs>,
     abi: &'a Abi,
     r: &'a dyn Resolver,
     steps: u32,
@@ -1072,7 +1116,13 @@ impl Scaled<'_> {
             offset: 0,
             bits: None,
         });
-        let (steps, ty) = member_at(&wrapper, rel, size, self.abi, self.r)?;
+        let as_read = self.read.and_then(|read| {
+            member_read_as(&wrapper, rel, size, Some(read), self.abi, self.r).ok()?
+        });
+        let (steps, ty) = match as_read {
+            Some(found) => found,
+            None => member_at(&wrapper, rel, size, self.abi, self.r)?,
+        };
         path.extend(steps.into_iter().map(|step| match step {
             PathStep::Field(name) => ScaledStep::Field(name),
             PathStep::Index(at) => ScaledStep::Index {
@@ -1311,6 +1361,7 @@ impl Scaled<'_> {
         let mut inner = Scaled {
             scales: self.scales,
             size: self.size,
+            read: self.read,
             abi: self.abi,
             r: self.r,
             steps: self.steps,
@@ -1371,6 +1422,8 @@ fn aggregate_of(ty: &Ty, r: &dyn Resolver) -> Option<TypeDef> {
 /// what the memos do not catch (k distinct overlapping aggregates a level).
 struct Search<'a> {
     size: u64,
+    /// Only a member that fits is found.
+    read: Option<ReadAs>,
     abi: &'a Abi,
     r: &'a dyn Resolver,
     /// Members left to look at (`MAX_MEMBER_STEPS`).
@@ -1498,6 +1551,7 @@ impl Search<'_> {
         if rel == 0
             && let Some((ts, _)) = size_align(ty, self.abi, self.r)
             && ts == self.size
+            && self.read.is_none_or(|read| read.fits(ty, self.r))
         {
             return Some(ty.clone());
         }
