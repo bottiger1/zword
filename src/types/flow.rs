@@ -381,6 +381,29 @@ fn top_level_assignment(text: &str, start: usize) -> Option<usize> {
     None
 }
 
+/// Whether the token at `start` of `text` stands in a comment that says a
+/// callee may read it (`f(a /* rdx=v2? */)`). `code` is the text without its
+/// comments. A note that names a further result of a call (`&rdx=v3`) writes
+/// the variable.
+fn only_read_in_note(text: &str, code: &str, start: usize) -> bool {
+    if code.as_bytes().get(start) == text.as_bytes().get(start) {
+        return false;
+    }
+    let register = text[..start]
+        .strip_suffix('=')
+        .map(|before| before.trim_end_matches(|c: char| c.is_ascii_alphanumeric()));
+    register.is_some_and(|before| !before.ends_with('&'))
+}
+
+/// Whether the variable at `start..end` of `text` stands in the address of
+/// something it points to (`&p->f`, `&p[k]`): the variable is read, and its
+/// own address is not taken.
+fn member_address(text: &str, start: usize, end: usize) -> bool {
+    let before = text[..start].trim_end();
+    let after = &text[end..];
+    before.ends_with('&') && (after.starts_with("->") || after.starts_with('['))
+}
+
 struct Line<'l> {
     text: &'l str,
     /// The address it cites.
@@ -495,12 +518,17 @@ impl Body {
 
     fn line(&mut self, source: &SourceLine, pointer_bytes: u64) {
         let text = source.text.as_str();
+        let code = operand::code(text);
         let mut tokens: Vec<&Token> = source
             .tokens
             .iter()
             .filter(|token| {
                 let start = token.start as usize;
-                token.len > 0 && text.get(start..start + usize::from(token.len)).is_some()
+                token.len > 0
+                    && text.get(start..start + usize::from(token.len)).is_some()
+                    && !code
+                        .as_deref()
+                        .is_some_and(|code| only_read_in_note(text, code, start))
             })
             .collect();
         tokens.sort_by_key(|token| token.start);
@@ -656,7 +684,15 @@ impl Body {
             }
             let range = line.span(index);
             let is_declared = declared.contains(&index);
-            if !written(text, range.start, range.end, is_declared) {
+            if !written(text, range.start, range.end, is_declared)
+                || member_address(text, range.start, range.end)
+                    && matches!(
+                        self.decls
+                            .get(&text[range.clone()])
+                            .and_then(|decl| decl.declared.as_ref()),
+                        Some(Declared::Struct(_) | Declared::Pointer { .. })
+                    )
+            {
                 continue;
             }
             let after = &text[range.end..];
