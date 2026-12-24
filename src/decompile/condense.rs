@@ -1013,8 +1013,9 @@ impl Planner<'_> {
     /// Mark the stores that only pass a call its stack argument: a store
     /// into the frame of the very value the next call of the block shows
     /// as a stack-passed argument, into a slot nothing printed loads and no
-    /// address at or below which is used as a value. The call prints the
-    /// value; the store runs where it stands.
+    /// address at or below which is used as a value, but for the stack pointer
+    /// at the call mixed with the stack cookie. The call prints the value; the
+    /// store runs where it stands.
     fn quiet_argument_stores(&mut self, convention: Option<CallConvention>) {
         let function = self.function;
         let Some(sp) = convention.and_then(stack_pointer).and_then(|root| {
@@ -1036,6 +1037,9 @@ impl Planner<'_> {
                 *lowest = (*lowest).min(offset);
             }
         };
+        // The frame addresses a loaded value is mixed with by exclusive or, as
+        // the stack cookie with the stack pointer (`xor rax, rsp`).
+        let mut mixed: Vec<i64> = Vec::new();
         for (id, value) in function.values.iter().enumerate() {
             match &value.op {
                 Op::Load { addr, .. } => {
@@ -1061,6 +1065,16 @@ impl Planner<'_> {
                 Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b)
                     if matches!(function.value(*b).op, Op::Const(_))
                         || matches!(function.value(*a).op, Op::Const(_)) => {}
+                Op::Bin(BinaryOp::Xor, a, b)
+                    if matches!(function.value(*a).op, Op::Load { .. })
+                        || matches!(function.value(*b).op, Op::Load { .. }) =>
+                {
+                    mixed.extend(
+                        [a, b]
+                            .into_iter()
+                            .filter_map(|&part| entry_stack_offset(function, part, sp)),
+                    );
+                }
                 op => op.for_each_operand(|operand| escape(operand, &mut lowest_escape)),
             }
         }
@@ -1130,6 +1144,16 @@ impl Planner<'_> {
                 else {
                     continue;
                 };
+                // The stack pointer at the call is the address of no object:
+                // the call's own argument area starts there. Any other
+                // address mixed with a loaded value may be a pointer the
+                // program keeps so.
+                if mixed
+                    .iter()
+                    .any(|&at| at != sp_at_call && at < offset.saturating_add(bytes))
+                {
+                    continue;
+                }
                 // The very slot the argument is read from, with the value
                 // stored there: a store of the same value elsewhere in the
                 // frame is not what the call shows.
@@ -1163,7 +1187,7 @@ impl Planner<'_> {
     /// an address may point to where it is given away.
     fn computed_frame_reads(&self, sp: VarId) -> Vec<(i64, i64)> {
         let function = self.function;
-        let Some(spans) = super::parked_values::frame_spans(function, sp) else {
+        let Some(spans) = super::parked_values::frame_spans(function, sp, true) else {
             return vec![(i64::MIN, i64::MAX)];
         };
         let span = |id: ValueId| {
