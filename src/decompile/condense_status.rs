@@ -11,7 +11,7 @@
 //! call left unknown are not counted as read. Every other input and output
 //! of the operation stays as it is.
 
-use super::hir::{Function, IntrinsicDef, Op, ValueId, VarId};
+use super::hir::{Function, IntrinsicDef, Op, RetLoc, Terminator, ValueId, VarId};
 use crate::ssa::Variable;
 
 /// The cumulative status registers this pass drops when their update is
@@ -38,6 +38,11 @@ fn is_status_var(function: &Function, id: VarId) -> bool {
     function.vars.get(usize::from(id)).is_some_and(|var| {
         matches!(&var.variable, Variable::Register { root } if STATUS.contains(&root.as_str()))
     })
+}
+
+/// Whether an exit lists the MXCSR flags here.
+fn is_mxcsr_status(function: &Function, loc: RetLoc) -> bool {
+    matches!(loc, RetLoc::Live(var) if function.var_name(var) == "mxcsr_status")
 }
 
 fn status_io(function: &Function, def: &IntrinsicDef) -> Option<(usize, u8)> {
@@ -125,6 +130,22 @@ fn run_once(function: &mut Function) -> bool {
                 }
             });
         }
+        // The caller of a return is not listed as a reader of the MXCSR
+        // flags, and neither is what an indirect jump goes on to: a block of
+        // this function that reads them reads them through its own join.
+        if let Terminator::IndirectJump { target, values, .. } = &block.term {
+            for operand in std::iter::once(*target).chain(
+                values
+                    .iter()
+                    .filter(|&&(loc, _)| !is_mxcsr_status(function, loc))
+                    .map(|&(_, value)| value),
+            ) {
+                if is_status_value(operand) {
+                    need(operand, &mut needed, &mut work);
+                }
+            }
+            continue;
+        }
         block.term.for_each_operand(|operand| {
             if is_status_value(operand) {
                 need(operand, &mut needed, &mut work);
@@ -202,6 +223,22 @@ fn run_once(function: &mut Function) -> bool {
             *args = list.into_boxed_slice();
         }
         changed = true;
+    }
+    // A dropped update leaves no flags for an indirect jump to hand on.
+    if changed {
+        for index in 0..function.blocks.len() {
+            let Terminator::IndirectJump { values, .. } = &function.blocks[index].term else {
+                continue;
+            };
+            let kept: Vec<_> = values
+                .iter()
+                .filter(|&&(loc, _)| !is_mxcsr_status(function, loc))
+                .copied()
+                .collect();
+            if let Terminator::IndirectJump { values, .. } = &mut function.blocks[index].term {
+                *values = kept;
+            }
+        }
     }
     changed
 }
@@ -288,5 +325,62 @@ mod tests {
             }
         );
         assert_eq!(dead.value(next_status).op, Op::constant(0));
+    }
+
+    /// The MXCSR flags an indirect jump lists have no reader; those a block
+    /// it goes to reads through its join have one.
+    #[test]
+    fn an_indirect_jump_reads_no_mxcsr_status() {
+        for read in [false, true] {
+            let mut sketch = Sketch::new();
+            let (value, previous) = (sketch.int(32), sketch.int(32));
+            let Op::LiveIn(status) = sketch.function.value(previous).op else {
+                panic!("expected the incoming status value");
+            };
+            sketch.function.vars[usize::from(status)].variable = Variable::Register {
+                root: "mxcsr_status".into(),
+            };
+            sketch.function.intrinsics.push(IntrinsicDef::Effect {
+                effect: Box::new(Effect::Aarch64Float {
+                    op: Aarch64FloatOp::Add,
+                    bits: 32,
+                    operands: Vec::new(),
+                    destination: None,
+                    merge_from: None,
+                }),
+                reads: vec![0, status],
+                writes: vec![0, status],
+                side_effect: false,
+            });
+            let args = Box::new([value, previous]);
+            let of = sketch.place(Op::Intrinsic { name: 0, args }, 0, Class::Tuple);
+            let sum = sketch.op(Op::Result { of, index: 0 }, 32);
+            let flags = sketch.op(Op::Result { of, index: 1 }, 32);
+            let target = sketch.int(64);
+            let next = sketch.block();
+            let joined = sketch.op(
+                Op::Phi {
+                    var: status,
+                    inputs: vec![(0, flags)].into(),
+                },
+                32,
+            );
+            sketch.returns(next, &[if read { joined } else { target }]);
+            sketch.terminate(
+                0,
+                Terminator::IndirectJump {
+                    target,
+                    targets: vec![next],
+                    values: vec![(RetLoc::Live(0), sum), (RetLoc::Live(status), flags)],
+                },
+            );
+            let mut function = sketch.finish();
+            assert_eq!(run(&mut function), !read);
+            let Terminator::IndirectJump { values, .. } = &function.blocks[0].term else {
+                panic!("the jump stays");
+            };
+            assert_eq!(values.len(), if read { 2 } else { 1 });
+            assert!(values.contains(&(RetLoc::Live(0), sum)));
+        }
     }
 }
