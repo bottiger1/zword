@@ -1508,6 +1508,8 @@ pub fn run(function: &mut Function, options: &Options) -> Stats {
         }
         // So does a signed remainder by a power of two computed with one.
         super::remainder_branches::run(function);
+        // And a conversion from an unsigned integer.
+        super::unsigned_conversions::run(function);
         // The rules run first: constant propagation reads comparisons, and
         // most conditions are comparisons only once the rules have turned
         // them into one. Another round is worth it only when propagation

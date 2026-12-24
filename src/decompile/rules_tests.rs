@@ -1912,7 +1912,60 @@ fn all_cases() -> Vec<Case> {
     cases.extend(compare_cases());
     cases.extend(flag_cases());
     cases.push(move_mask_case());
+    cases.extend(sign_bit_cases());
     cases
+}
+
+/// One bit of two gathered as `x86_move_mask` reads them, and the complement
+/// of a sign bit.
+fn sign_bit_cases() -> Vec<Case> {
+    fn bit(s: &mut Sketch, lo: u16, v: ValueId, bits: u16) -> Option<ValueId> {
+        let lo = u8::try_from(lo).ok()?;
+        let bit = s.op(Op::Extract { lo, v }, 1);
+        Some(s.op(
+            Op::Ext {
+                signed: false,
+                v: bit,
+            },
+            bits,
+        ))
+    }
+    vec![
+        case(AND_PARTS, "one of two bits", 1, |s, bits, c| {
+            let (x, y) = (s.int(bits), s.int(bits));
+            let (low, high) = (bit(s, bits - 1, x, bits)?, bit(s, bits - 1, y, bits)?);
+            let one = s.k(1, bits);
+            let high = s.bin(BinaryOp::ShiftLeft, high, one, bits);
+            let both = s.bin(BinaryOp::Or, low, high, bits);
+            let mask = s.k(1 + (c[0] & 1), bits);
+            Some(s.bin(BinaryOp::And, both, mask, bits))
+        }),
+        case(
+            EXTRACT_PARTS,
+            "a bit of one of two parts",
+            1,
+            |s, bits, c| {
+                if bits < 8 {
+                    return None;
+                }
+                let half = bits / 2;
+                let (x, y) = (s.int(half), s.int(half));
+                let mut wide = |v| s.op(Op::Ext { signed: false, v }, bits);
+                let (low, high) = (wide(x), wide(y));
+                let count = s.k(u128::from(half), bits);
+                let high = s.bin(BinaryOp::ShiftLeft, high, count, bits);
+                let both = s.bin(BinaryOp::Or, low, high, bits);
+                let lo = u8::try_from(half - 1 + (c[0] & 1) as u16 * half).ok()?;
+                Some(s.op(Op::Extract { lo, v: both }, 1))
+            },
+        ),
+        case(XOR_SIGN, "the complement of a sign bit", 0, |s, bits, _| {
+            let x = s.int(bits);
+            let sign = bit(s, bits - 1, x, bits)?;
+            let one = s.k(1, bits);
+            Some(s.bin(BinaryOp::Xor, sign, one, bits))
+        }),
+    ]
 }
 
 /// The sign bits of a vector's lanes gathered into an integer, one shifted

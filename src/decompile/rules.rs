@@ -224,9 +224,18 @@ pub const SIGNED_REMAINDER_JOIN: RuleId = 125;
 /// `(x >> 31) == 0` on 32 bits, tested whole or as its low byte.
 pub const COMPARE_SIGN_BIT: RuleId = 126;
 pub const INSERT_EXTENSION: RuleId = 127;
+/// A mask of a value some parts of which it leaves out (`and_parts`).
+pub const AND_PARTS: RuleId = 128;
+/// The complement of a sign bit (`xor_sign`).
+pub const XOR_SIGN: RuleId = 129;
+/// The conversion of an unsigned integer to a floating-point number that a
+/// compiler makes of the signed one (`unsigned_conversions`).
+pub const UNSIGNED_CONVERSION: RuleId = 130;
+/// Bits only one side of an `|` can have.
+pub const EXTRACT_PARTS: RuleId = 131;
 
 /// One past the largest rule identifier.
-pub const RULE_ID_LIMIT: usize = 128;
+pub const RULE_ID_LIMIT: usize = 132;
 
 macro_rules! rule {
     ($id:ident, $kind:ident, $apply:ident) => {
@@ -353,6 +362,9 @@ pub static RULES: &[Rule] = &[
         narrowed_constant_multiple
     ),
     rule!(X86_MOVE_MASK, Bin, x86_move_mask),
+    rule!(AND_PARTS, Bin, and_parts),
+    rule!(XOR_SIGN, Bin, xor_sign),
+    rule!(EXTRACT_PARTS, Extract, extract_parts),
     rule!(X86_PACKED_LANE, Extract, x86_packed_lane, condition),
     rule!(
         X86_PACKED_ZERO_UPPER,
@@ -384,6 +396,7 @@ pub fn rule_name(id: RuleId) -> &'static str {
         VALUE_NUMBERING => "value_numbering",
         PHI_CYCLE => "phi_cycle",
         SIGNED_REMAINDER_JOIN => "signed_remainder_join",
+        UNSIGNED_CONVERSION => "unsigned_conversion",
         _ => RULES
             .iter()
             .find(|rule| rule.id == id)
@@ -2239,6 +2252,142 @@ fn x86_move_mask(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
         name,
         args: Box::new([source]),
     }))
+}
+
+/// `(a | b) & c` where `b` has no bit of `c`: `a & c`. And the lowest sign
+/// bit of a vector's lanes gathered into an integer (MOVMSKPD, AND 1) is
+/// that bit alone.
+fn and_parts(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let (a, mask) = binary_with_right_constant(cx, v, BinaryOp::And)?;
+    let bits = cx.bits(v);
+    match cx.op(a) {
+        Op::Bin(BinaryOp::Or, x, y) => {
+            let kept = if possible_bits(cx, y) & mask == 0 {
+                x
+            } else if possible_bits(cx, x) & mask == 0 {
+                y
+            } else {
+                return None;
+            };
+            let mask = cx.make_const(mask, bits)?;
+            Some(Action::Rewrite(Op::Bin(BinaryOp::And, kept, mask)))
+        }
+        // `~m & 1`, which compilers write for `(m & 1) ^ 1`.
+        Op::Bin(BinaryOp::Xor, ..) | Op::Not(_) if mask == 1 => {
+            let flipped = match cx.op(a) {
+                Op::Not(of) => of,
+                _ => match binary_with_right_constant(cx, a, BinaryOp::Xor)? {
+                    (of, by) if by & 1 != 0 => of,
+                    _ => return None,
+                },
+            };
+            let kept = match cx.op(flipped) {
+                Op::Bin(BinaryOp::Or, x, y) if possible_bits(cx, y) & 1 == 0 => x,
+                Op::Bin(BinaryOp::Or, x, y) if possible_bits(cx, x) & 1 == 0 => y,
+                _ => flipped,
+            };
+            let Op::Ext {
+                signed: false,
+                v: bit,
+            } = cx.op(kept)
+            else {
+                return None;
+            };
+            let clear = complement_of_sign(cx, bit)?;
+            Some(Action::Rewrite(clear))
+        }
+        Op::Intrinsic { name, .. } if mask == 1 => {
+            let Some(IntrinsicDef::Value {
+                op: ValueOp::MoveMask { lane_bits },
+            }) = cx.intrinsic(name)
+            else {
+                return None;
+            };
+            let lo = u8::try_from(lane_bits - 1).ok()?;
+            let [source] = cx.intrinsic_args(a)?[..] else {
+                return None;
+            };
+            let sign = cx.make(Op::Extract { lo, v: source }, 1, Class::Int)?;
+            Some(Action::Rewrite(Op::Ext {
+                signed: false,
+                v: sign,
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// One bit of `x | y` where one of them cannot have it: that bit of the
+/// other. MOVLHPS and the like put the sign bits of two lanes together.
+fn extract_parts(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let Op::Extract { lo, v: a } = cx.op(v) else {
+        return None;
+    };
+    let Op::Bin(BinaryOp::Or, x, y) = cx.op(a) else {
+        return None;
+    };
+    if cx.bits(v) != 1 {
+        return None;
+    }
+    let taken = 1 << lo;
+    let kept = if possible_bits(cx, y) & taken == 0 {
+        x
+    } else if possible_bits(cx, x) & taken == 0 {
+        y
+    } else {
+        return None;
+    };
+    cx.consume(a);
+    Some(Action::Rewrite(Op::Extract { lo, v: kept }))
+}
+
+/// The bits `id` may have set, by the operation that gives it alone.
+fn possible_bits(cx: &mut Cx<'_>, id: ValueId) -> u128 {
+    let all = low_mask(cx.bits(id));
+    match cx.op(id) {
+        Op::Ext { signed: false, v } => low_mask(cx.bits(v)),
+        Op::Bin(BinaryOp::ShiftLeft, a, count) => match cx.constant(count) {
+            Some(count) if count < u128::from(cx.bits(id)) => {
+                let of = match cx.op(a) {
+                    Op::Ext { signed: false, v } => low_mask(cx.bits(v)),
+                    _ => all,
+                };
+                of << count & all
+            }
+            _ => all,
+        },
+        _ => all,
+    }
+}
+
+/// `b ^ 1` of a sign bit `b`, zero-extended: `!b`, zero-extended.
+fn xor_sign(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let (a, 1) = binary_with_right_constant(cx, v, BinaryOp::Xor)? else {
+        return None;
+    };
+    let Op::Ext {
+        signed: false,
+        v: bit,
+    } = cx.op(a)
+    else {
+        return None;
+    };
+    complement_of_sign(cx, bit).map(Action::Rewrite)
+}
+
+/// The complement of `bit`, zero-extended, if it is the top bit of a lane.
+fn complement_of_sign(cx: &mut Cx<'_>, bit: ValueId) -> Option<Op> {
+    let Op::Extract { lo, .. } = cx.op(bit) else {
+        return None;
+    };
+    if cx.bits(bit) != 1 || lo == 0 || !(u16::from(lo) + 1).is_multiple_of(8) {
+        return None;
+    }
+    let clear = cx.make(Op::Not(bit), 1, Class::Int)?;
+    Some(Op::Ext {
+        signed: false,
+        v: clear,
+    })
 }
 
 /// Whether the 128-bit `id` is put together from scalars (a zero-extended

@@ -3196,6 +3196,7 @@ impl Printer<'_> {
                 self.compare(line, id, *pred, *a, *b, min);
                 self.integer128 = outer;
             }
+            Op::Not(_) | Op::Extract { .. } if bits == 1 && self.sign_test(line, id, min) => {}
             Op::Not(v) | Op::Neg(v) => {
                 let not = matches!(value.op, Op::Not(_));
                 if bits == 1 && not {

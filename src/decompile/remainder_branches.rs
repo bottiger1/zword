@@ -110,7 +110,7 @@ fn skippable(function: &Function, block: BlockId, from: BlockId) -> bool {
 }
 
 /// The value input `phi` has from `block`.
-fn input_from(function: &Function, phi: ValueId, block: BlockId) -> Option<ValueId> {
+pub(super) fn input_from(function: &Function, phi: ValueId, block: BlockId) -> Option<ValueId> {
     let Op::Phi { inputs, .. } = &function.value(phi).op else {
         return None;
     };
@@ -120,7 +120,14 @@ fn input_from(function: &Function, phi: ValueId, block: BlockId) -> Option<Value
         .map(|&(_, input)| input)
 }
 
-fn add(function: &mut Function, op: Op, bits: u16, like: ValueId) -> ValueId {
+/// A new value `op`, which `rule` makes of `like`.
+pub(super) fn add(
+    function: &mut Function,
+    op: Op,
+    bits: u16,
+    like: ValueId,
+    rule: super::origin::RuleId,
+) -> ValueId {
     let id = function.values.len() as ValueId;
     let origin = function.value(like).origin;
     function.values.push(Value {
@@ -133,7 +140,7 @@ fn add(function: &mut Function, op: Op, bits: u16, like: ValueId) -> ValueId {
         tainted: false,
         address: 0,
         for_effect: false,
-        rule: Some(SIGNED_REMAINDER_JOIN),
+        rule: Some(rule),
     });
     id
 }
@@ -306,7 +313,13 @@ pub fn run(function: &mut Function) -> bool {
             function.intrinsics.push(IntrinsicDef::Value { op });
         }
         let bits = function.value(masked).bits;
-        let divisor = add(function, Op::constant(d), bits, masked);
+        let divisor = add(
+            function,
+            Op::constant(d),
+            bits,
+            masked,
+            SIGNED_REMAINDER_JOIN,
+        );
         let value = add(
             function,
             Op::Intrinsic {
@@ -315,6 +328,7 @@ pub fn run(function: &mut Function) -> bool {
             },
             bits,
             masked,
+            SIGNED_REMAINDER_JOIN,
         );
         let mut origin = function.value(value).origin;
         for id in [masked, fixed, cond] {
@@ -326,7 +340,13 @@ pub fn run(function: &mut Function) -> bool {
             None => value,
             Some(signed) => {
                 let width = function.value(from_a).bits;
-                let wide = add(function, Op::Ext { signed, v: value }, width, value);
+                let wide = add(
+                    function,
+                    Op::Ext { signed, v: value },
+                    width,
+                    value,
+                    SIGNED_REMAINDER_JOIN,
+                );
                 function.blocks[a as usize].body.push(wide);
                 wide
             }
@@ -349,7 +369,13 @@ pub fn run(function: &mut Function) -> bool {
             }
         }
         // Past the arm, whichever way the branch names that.
-        let always = add(function, Op::constant(u128::from(other == then_)), 1, cond);
+        let always = add(
+            function,
+            Op::constant(u128::from(other == then_)),
+            1,
+            cond,
+            SIGNED_REMAINDER_JOIN,
+        );
         if let Terminator::Branch { cond, .. } = &mut function.blocks[a as usize].term {
             *cond = always;
         }

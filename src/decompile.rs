@@ -153,6 +153,7 @@ mod unread_loads;
 pub(crate) mod unread_text;
 #[cfg(test)]
 mod unread_text_tests;
+mod unsigned_conversions;
 mod vector_lanes;
 mod wide_stores;
 pub mod x86_atomic;

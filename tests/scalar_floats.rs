@@ -253,3 +253,34 @@ fn numbers_on_the_stack_are_handed_over_as_numbers() {
     assert_eq!(text.matches("/*float*/").count(), 4, "{text}");
     assert_eq!(text.matches("__float_bits(").count(), 1, "{text}");
 }
+
+/// `(float)x` of an unsigned integer is one conversion, not the sum of two
+/// halves the compiler writes for the integers a signed one would misread.
+#[test]
+fn an_unsigned_integer_is_converted_as_one() {
+    let store = fixtures::Scratch::new("scalar_floats_unsigned");
+    for image in IMAGES {
+        for (function, cast) in [
+            ("unsigned_to_float", "(float)(uint64_t)"),
+            ("unsigned_to_double", "(double)(uint64_t)"),
+        ] {
+            let text = body(&store.0, image, function).join("\n");
+            assert!(text.contains(cast), "{image}\n{text}");
+            assert!(!text.contains(" + "), "{image}\n{text}");
+        }
+    }
+}
+
+/// The sign MOVMSKPD takes from the lower of two equal lanes.
+#[test]
+fn the_sign_of_a_lane_is_a_test_of_the_number() {
+    let store = fixtures::Scratch::new("scalar_floats_sign");
+    for image in IMAGES {
+        let text = body(&store.0, image, "step_up").join("\n");
+        assert_eq!(text.matches("signbit(").count(), 1, "{image}\n{text}");
+        assert!(text.contains(") == 0)"), "{image}\n{text}");
+        for form in ["_mm_movelh_ps", "_mm_srli_si128", "movemask"] {
+            assert!(!text.contains(form), "{image}\n{text}");
+        }
+    }
+}

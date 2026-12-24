@@ -24,11 +24,9 @@ pub struct Outcome {
     pub never_executed: u32,
 }
 
-/// Remove what nothing observable depends on. `records` describes the
-/// instructions before simplification.
-pub fn run(function: &mut Function, records: &Records) -> Outcome {
-    let count = function.values.len();
-    let mut live = vec![false; count];
+/// Which values something observable depends on.
+pub(super) fn live(function: &Function) -> Vec<bool> {
+    let mut live = vec![false; function.values.len()];
     let mut pending: Vec<ValueId> = Vec::new();
     fn mark(id: ValueId, live: &mut [bool], pending: &mut Vec<ValueId>) {
         if let Some(seen) = live.get_mut(id as usize)
@@ -52,6 +50,14 @@ pub fn run(function: &mut Function, records: &Records) -> Outcome {
             .op
             .for_each_operand(|operand| mark(operand, &mut live, &mut pending));
     }
+    live
+}
+
+/// Remove what nothing observable depends on. `records` describes the
+/// instructions before simplification.
+pub fn run(function: &mut Function, records: &Records) -> Outcome {
+    let count = function.values.len();
+    let live = live(function);
 
     // Renumber the survivors densely, keeping their order.
     let mut remap = vec![ValueId::MAX; count];

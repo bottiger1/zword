@@ -722,6 +722,59 @@ impl Printer<'_> {
         true
     }
 
+    /// The bit `id` as `signbit(x) != 0`, or its complement as
+    /// `signbit(x) == 0`, where it is the sign of the number `x`. `false`
+    /// for another value.
+    pub(super) fn sign_test(&mut self, line: &mut Line, id: ValueId, min: u8) -> bool {
+        let (bit, relation) = match self.function.value(id).op {
+            Op::Not(v) if self.tree.var(v).is_none() => (v, "=="),
+            _ => (id, "!="),
+        };
+        let Op::Extract { lo, v } = self.function.value(bit).op else {
+            return false;
+        };
+        let lane = u16::from(lo) + 1;
+        if !self.floats
+            || !matches!(lane, 32 | 64)
+            || self.bits(bit) != 1
+            || self.float_bits(v) != Some(lane) && !self.entry_xmm(v)
+        {
+            return false;
+        }
+        let value = self.function.value(bit);
+        let parens = EQUAL < min;
+        if parens {
+            line.text.push('(');
+        }
+        self.token(
+            line,
+            "signbit",
+            TokenKind::Intrinsic,
+            value.origin,
+            value.basis,
+        );
+        line.text.push('(');
+        if self.bits(v) == lane {
+            self.lane_operand(line, v, lane, TOP);
+        } else {
+            self.low_lane(line, v, lane, TOP);
+        }
+        let _ = write!(line.text, ") {relation} 0");
+        self.cite(line, id);
+        if parens {
+            line.text.push(')');
+        }
+        true
+    }
+
+    /// Whether `id` is what an XMM register holds at the entry.
+    fn entry_xmm(&self, id: ValueId) -> bool {
+        self.bits(id) == 128
+            && matches!(self.function.value(id).op, Op::LiveIn(var)
+                if matches!(&self.function.vars[usize::from(var)].variable,
+                    Variable::Register { root } if root.starts_with("xmm")))
+    }
+
     /// The low lane of `bits` of the XMM register value `id`: `-x` and
     /// `fabsf(x)` for the sign idioms (`calls::sign_idiom`), the lane an
     /// instruction wrote, else `_mm_cvtss_f32(id)` / `_mm_cvtsd_f64(id)`.
@@ -1164,6 +1217,18 @@ impl Printer<'_> {
                     line.text.push('(');
                 }
                 self.cast(line, id, float_type(bits));
+                // `unsigned_conversions`: of an unsigned integer.
+                if let Op::Ext { signed: false, v } = self.function.value(a).op
+                    && width == 128
+                {
+                    self.cast(line, id, &type_name(self.bits(v)));
+                    self.operand(line, v, UNARY);
+                    self.note_integer_lane(v);
+                    if parens {
+                        line.text.push(')');
+                    }
+                    return true;
+                }
                 self.cast(line, id, &format!("int{width}_t"));
                 if !self.signed_truncation(line, a, width) {
                     self.operand(line, a, UNARY);
