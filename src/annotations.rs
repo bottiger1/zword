@@ -115,6 +115,7 @@ pub mod cli;
 pub mod inferred_names;
 pub mod present;
 pub mod tools;
+pub mod value_names;
 
 /// A name for the function that starts at the key's address.
 pub const FUNCTION_NAME: &str = "function_name";

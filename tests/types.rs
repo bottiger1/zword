@@ -3250,13 +3250,13 @@ fn variables_of_one_name_in_several_scopes_get_names_of_their_own() {
     assert!(!text.contains(" count = "), "{text}");
 }
 
-/// The parameters of `named` are called `v1` and `v2`, as the text calls the
-/// results of its calls.
+/// The parameters of `named` are called `v1` and `v2`, as the text numbers
+/// the results of its calls: the parameters keep their names.
 #[test]
 fn a_parameter_does_not_take_the_name_of_a_value() {
     let text = typed_text("names_fast.so", "named");
-    assert!(text.contains("int named(int v1_2, int v2_2) {"), "{text}");
-    for name in ["v1", "v2"] {
+    assert!(text.contains("int named(int v1, int v2) {"), "{text}");
+    for name in ["v101", "v102"] {
         assert_eq!(
             text.matches(&format!(" {name} = loops(")).count(),
             1,
@@ -3268,7 +3268,10 @@ fn a_parameter_does_not_take_the_name_of_a_value() {
         .find(|line| line.trim_start().starts_with("return "))
         .unwrap();
     // `r * q + z + v1`: the parameter, not `r`.
-    assert!(last.trim_end_matches(';').ends_with("v1_2"), "{text}");
+    assert!(
+        last.trim_end_matches(';').ends_with("(uint32_t)v1"),
+        "{text}"
+    );
     // Nothing else is renamed.
     let text = typed_text("names_plain.so", "hides");
     assert!(text.contains("int s = loops("), "{text}");

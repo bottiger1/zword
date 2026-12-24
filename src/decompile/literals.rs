@@ -240,6 +240,17 @@ impl Constants {
         self.shown.get(&value)
     }
 
+    /// The texts of the constants printed as a name, and the notes after
+    /// numbers.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.shown
+            .values()
+            .chain(self.places.values())
+            .filter(|shown| shown.shape == Shape::Name)
+            .map(|shown| shown.text.as_str())
+            .chain(self.notes.values().map(String::as_str))
+    }
+
     pub fn contains(&self, value: ValueId) -> bool {
         self.shown.contains_key(&value)
     }

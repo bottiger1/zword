@@ -1401,7 +1401,7 @@ mod signature {
         let all = crate::onecall::answer_lines(
             session.root,
             session.binary_id,
-            None,
+            Some(session),
             entry,
             artifact,
             0,
