@@ -2350,28 +2350,30 @@ fn a_call_reads_as_its_prototype_declares_it() {
 }
 
 /// `typed_calls`: an object of the frame whose address a call passes to a
-/// `T *` or `T &`, or a constructor receives, is a `T` of the readable view.
+/// `T *` or `T &`, or a constructor receives, is a `T` of the readable view,
+/// under the name the source declares it with.
 #[test]
 fn a_frame_object_has_the_type_its_callee_takes() {
     let scratch = fixtures::Scratch::new("types-objects");
     let [msvc, gcc] = both_images_as(&scratch.0, "calls", true);
     for text in [&msvc, &gcc] {
         let guard = text("guard");
-        assert!(guard.contains("    struct Lock obj_"), "{guard}");
-        assert!(guard.contains("Lock::Lock(&frame.obj_"), "{guard}");
+        assert!(guard.contains("    struct Lock lock;"), "{guard}");
+        assert!(guard.contains("Lock::Lock(&frame.lock, r)"), "{guard}");
         let draw = text("draw");
-        assert_eq!(draw.matches("    struct Vec obj_").count(), 2, "{draw}");
+        assert!(draw.contains("    struct Vec a;"), "{draw}");
+        assert!(draw.contains("    struct Vec b;"), "{draw}");
         // `z` is stored by itself in both objects.
         assert_eq!(draw.matches(".z = ").count(), 2, "{draw}");
-        assert!(draw.contains("line(frame.obj_"), "{draw}");
+        assert!(draw.contains("line(frame.a, frame.b)"), "{draw}");
         let look = text("look");
-        assert!(look.contains("    struct Hit "), "{look}");
-        assert!(look.contains(".gait"), "{look}");
+        assert!(look.contains("    struct Hit hit;"), "{look}");
+        assert!(look.contains("hit.gait"), "{look}");
     }
 }
 
-/// `typed_rooms`: `post` fills the 0x40 bytes of an object that starts with a
-/// `Head` of 8, and the constructor `plant` calls is the one of a base: no
+/// `typed_rooms`: `post` fills the 0x40 bytes of a `Letter` that starts with
+/// a `Head` of 8, and the constructor `plant` calls is the one of a base: no
 /// variable has fewer bytes than the functions called write.
 #[test]
 fn a_frame_object_is_as_large_as_its_callees_use() {
@@ -2379,14 +2381,50 @@ fn a_frame_object_is_as_large_as_its_callees_use() {
     let [msvc, gcc] = both_images_as(&scratch.0, "rooms", true);
     for text in [&msvc, &gcc] {
         let post = text("post");
-        assert!(!post.contains("struct Head local_"), "{post}");
-        assert!(post.contains("    struct Head obj"), "{post}");
-        assert!(post.contains("    uint8_t pad_8[0x40];"), "{post}");
-        assert!(post.contains(".length = 0x40;"), "{post}");
+        assert!(!post.contains("struct Head "), "{post}");
+        assert!(post.contains("    struct Letter l;"), "{post}");
+        assert!(post.contains("l.head.length = 0x40;"), "{post}");
         let plant = text("plant");
         assert!(!plant.contains("struct Plant "), "{plant}");
-        assert!(plant.contains("struct Tree "), "{plant}");
+        assert!(plant.contains("    struct Tree t;"), "{plant}");
     }
+    // Without the types of the locals only the prototype of `start` types
+    // the object, and `fill` and `mail` say that it is larger.
+    let input = scratch.0.join("in");
+    let store = scratch.0.join("given");
+    let image = fixture("../typed_rooms/rooms_lines.so", &input);
+    let image = image.to_str().unwrap();
+    let defined = run(
+        &store,
+        &[
+            "types-define",
+            image,
+            "--c",
+            "struct Head { int kind; int length; };",
+        ],
+    );
+    assert_eq!(defined["status"], "applied", "{defined}");
+    let found = run(&store, &["decompile", image, "start"]);
+    let applied = run(
+        &store,
+        &[
+            "types-apply",
+            image,
+            "--address",
+            found["address"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{found}")),
+            "--signature",
+            "void start(struct Head *h, int kind)",
+        ],
+    );
+    assert_eq!(applied["status"], "applied", "{applied}");
+    let shown = run(&store, &["decompile", "--readable", image, "post"]);
+    let post = shown["pseudocode"].as_str().unwrap();
+    assert!(!post.contains("struct Head local_"), "{post}");
+    assert!(post.contains("    struct Head obj"), "{post}");
+    assert!(post.contains("    uint8_t pad_8[0x40];"), "{post}");
+    assert!(post.contains(".length = 0x40;"), "{post}");
 }
 
 /// `typed_rooms`: a prototype without parameters (`-g1`, `int64_t (*)()`) and
@@ -4043,5 +4081,302 @@ fn a_vtable_keeps_the_name_rtti_gives_it_when_types_are_loaded() {
     ] {
         let text = text(&store, binary, function, &[]);
         assert!(text.contains(table), "{function}: {table}\n{text}");
+    }
+}
+
+/// Load the debug information of a build of `typed_frame` (from
+/// `frame.cpp`) into the store `store` and return the id of the image.
+fn typed_frame(input: &Path, store: &Path, build: &str) -> String {
+    let files = if build.ends_with(".so") {
+        vec![fixture(&format!("../typed_frame/{build}"), input)]
+    } else {
+        ["dll", "pdb"]
+            .iter()
+            .map(|kind| fixture(&format!("../typed_frame/{build}.{kind}"), input))
+            .collect()
+    };
+    let mut arguments = vec!["types-load"];
+    arguments.extend(files.iter().map(|path| path.to_str().unwrap()));
+    let loaded = run(store, &arguments);
+    assert!(
+        matches!(
+            loaded["status"].as_str(),
+            Some("applied" | "partial" | "unchanged")
+        ),
+        "{loaded}"
+    );
+    loaded["binary_id"].as_str().unwrap().to_owned()
+}
+
+/// The readable text of `name`, without its notes.
+fn readable(store: &Path, id: &str, name: &str) -> String {
+    let shown = run(store, &["decompile", "--readable", id, name]);
+    shown["pseudocode"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{shown}"))
+        .lines()
+        .filter(|line| !line.starts_with("//"))
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
+/// A local the debug information places in the frame is an object of its
+/// type and name, declared once: `box`, `values`, `both` and `three` of
+/// `frame.cpp`. The builds at `/Od` and `-O0` keep them all in the frame.
+#[test]
+fn frame_locals_have_their_types() {
+    let scratch = fixtures::Scratch::new("types-typed-frame");
+    let input = scratch.0.join("in");
+    let store = scratch.0.join("store");
+    for build in ["frame_od", "frame_o1", "frame_o2", "frame_o0.so"] {
+        let id = typed_frame(&input, &store, build);
+        let text = readable(&store, &id, "boxed");
+        assert_eq!(text.matches("struct Box box;").count(), 1, "{text}");
+        assert!(text.contains("Box::Box(&"), "{text}");
+        assert!(
+            text.contains("box.width") && text.contains("box.height"),
+            "{text}"
+        );
+        assert!(!text.contains("obj_"), "{text}");
+    }
+    for build in ["frame_od", "frame_o0.so"] {
+        let id = typed_frame(&input, &store, build);
+        let text = readable(&store, &id, "array");
+        assert_eq!(text.matches("float values[2];").count(), 1, "{text}");
+        // An array is passed as its first element's address.
+        assert!(
+            text.contains("fill(values)") || text.contains("fill(frame.values)"),
+            "{text}"
+        );
+        let text = readable(&store, &id, "shared");
+        for declared in ["struct Pair both;", "struct Trio three;", "float result;"] {
+            assert_eq!(text.matches(declared).count(), 1, "{declared}: {text}");
+        }
+        assert!(text.contains("pair(&frame.both)"), "{text}");
+        assert!(text.contains("trio(&frame.three)"), "{text}");
+        for member in ["both.a", "both.b", "three.x", "three.y", "three.z"] {
+            assert!(text.contains(member), "{member}: {text}");
+        }
+    }
+}
+
+/// Two locals of two scopes in the same bytes, which g++ makes of `both`
+/// and `three` at `-O2`, and the members of a union have no one type: the
+/// text names none of them.
+#[test]
+fn frame_bytes_of_two_types_stay_raw() {
+    let scratch = fixtures::Scratch::new("types-typed-frame-shared");
+    let input = scratch.0.join("in");
+    let store = scratch.0.join("store");
+    let id = typed_frame(&input, &store, "frame_o2.so");
+    let text = readable(&store, &id, "shared");
+    assert!(text.contains("pair(") && text.contains("trio("), "{text}");
+    for name in ["both", "three", "struct Pair", "struct Trio"] {
+        assert!(!text.contains(name), "{name}: {text}");
+    }
+    for build in [
+        "frame_od",
+        "frame_o1",
+        "frame_o2",
+        "frame_o0.so",
+        "frame_o2.so",
+    ] {
+        let id = typed_frame(&input, &store, build);
+        let text = readable(&store, &id, "either");
+        assert!(
+            !text.contains(".whole") && !text.contains(".real"),
+            "{text}"
+        );
+    }
+}
+
+/// A variable the debug information names is declared where the text uses
+/// it, once: `i` and `sum` of `total`, which the text of a build without
+/// optimization reads from their slots.
+#[test]
+fn a_named_frame_variable_is_declared() {
+    let scratch = fixtures::Scratch::new("types-typed-frame-declared");
+    let input = scratch.0.join("in");
+    let store = scratch.0.join("store");
+    for build in ["frame_od", "frame_o0.so"] {
+        let id = typed_frame(&input, &store, build);
+        for flags in [&[][..], &["--readable"][..]] {
+            for (name, variables) in [
+                ("total", &["int i;", "int sum;"][..]),
+                ("shared", &["float result;"][..]),
+            ] {
+                let mut arguments = vec!["decompile"];
+                arguments.extend_from_slice(flags);
+                arguments.extend([id.as_str(), name]);
+                let shown = run(&store, &arguments);
+                let text = shown["pseudocode"].as_str().unwrap();
+                for variable in variables {
+                    let count = text.lines().filter(|line| line.trim() == *variable).count();
+                    assert_eq!(count, 1, "{variable}: {text}");
+                }
+            }
+        }
+    }
+}
+
+/// `pair(&next->at)` does not change `next`, which stays an `Item *`.
+#[test]
+fn the_address_of_a_member_keeps_the_pointer_typed() {
+    let scratch = fixtures::Scratch::new("types-typed-frame-member");
+    let input = scratch.0.join("in");
+    let store = scratch.0.join("store");
+    for build in [
+        "frame_od",
+        "frame_o1",
+        "frame_o2",
+        "frame_o0.so",
+        "frame_o2.so",
+    ] {
+        let id = typed_frame(&input, &store, build);
+        let text = readable(&store, &id, "linked");
+        for part in ["struct Item *", "->next", "->at)", "->count = 3;", "->id"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+    }
+}
+
+/// A prototype that lacks a parameter the code reads: the text keeps the
+/// header the code shows, on which the parameters the prototype has still
+/// have their types.
+#[test]
+fn a_prototype_that_lacks_a_parameter_still_types_the_others() {
+    let scratch = fixtures::Scratch::new("types-typed-frame-lacks");
+    let input = scratch.0.join("in");
+    let store = scratch.0.join("store");
+    let id = typed_frame(&input, &store, "frame_o2");
+    let found = run(&store, &["decompile", &id, "counted"]);
+    let address = found["address"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{found}"))
+        .to_owned();
+    let applied = run(
+        &store,
+        &[
+            "types-apply",
+            &id,
+            "--address",
+            &address,
+            "--signature",
+            "int counted(struct Item *item)",
+        ],
+    );
+    assert_eq!(applied["status"], "applied", "{applied}");
+    let text = readable(&store, &id, "counted");
+    assert!(text.contains("struct Item *"), "{text}");
+    assert!(text.contains("->count") && text.contains("->id"), "{text}");
+    // The second parameter is read and stays a parameter.
+    let header = text.lines().find(|line| line.ends_with(") {")).unwrap();
+    assert_eq!(header.matches(',').count(), 1, "{text}");
+}
+
+/// The rows of `sweep-export` have the declarations `decompile` shows.
+#[test]
+fn the_export_declares_frame_locals() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let scratch = fixtures::Scratch::new("types-typed-frame-export");
+    let input = scratch.0.join("in");
+    let store = scratch.0.join("store");
+    for build in ["frame_od", "frame_o0.so"] {
+        let id = typed_frame(&input, &store, build);
+        let image = if build.ends_with(".so") {
+            input.join(build)
+        } else {
+            input.join(format!("{build}.dll"))
+        };
+        for (view, declared) in [
+            (
+                &["--readable"][..],
+                &["struct Box box;", "float values[2];"][..],
+            ),
+            (&[][..], &["int sum;", "float result;"][..]),
+        ] {
+            let output = scratch.0.join(format!("{build}{}.tsv", view.len()));
+            let mut arguments = vec!["sweep-export", image.to_str().unwrap()];
+            arguments.extend(["--output", output.to_str().unwrap()]);
+            arguments.extend_from_slice(view);
+            run(&store, &arguments);
+            let rows: Vec<String> = std::fs::read_to_string(&output)
+                .unwrap()
+                .lines()
+                .map(|row| {
+                    let text = row.split('\t').nth(2).unwrap();
+                    String::from_utf8(STANDARD.decode(text).unwrap()).unwrap()
+                })
+                .collect();
+            for line in declared {
+                assert!(
+                    rows.iter()
+                        .any(|text| text.lines().any(|shown| shown.trim() == *line)),
+                    "{line}: {rows:?}"
+                );
+            }
+        }
+        assert!(!id.is_empty());
+    }
+}
+
+/// Where the prototype does not replace the stored header, a parameter it
+/// types is declared with that type: `this` and the result's address of
+/// `Vec::add` (`typed_byref`), and `i` of `folded` and `picked`
+/// (`typed_past`), which pass or store through what it points to.
+#[test]
+fn a_parameter_of_the_stored_header_is_declared_with_its_type() {
+    let scratch = fixtures::Scratch::new("types-stored-header");
+    let input = scratch.0.join("in");
+    let store = scratch.0.join("store");
+    for (image, name, declared, member, cast) in [
+        (
+            "byref",
+            "Vec::add",
+            "struct Vec *this,",
+            "this->y",
+            "struct Vec *)this",
+        ),
+        (
+            "byref",
+            "Vec::add",
+            "struct Vec *__return_storage_ptr",
+            "__return_storage_ptr->x = ",
+            "struct Vec *)__return_storage_ptr",
+        ),
+        (
+            "past",
+            "folded",
+            "struct Item *i",
+            "i->id = 0x11;",
+            "struct Item *)i",
+        ),
+        (
+            "past",
+            "picked",
+            "struct Item *i",
+            "i->id = 0x11;",
+            "struct Item *)i",
+        ),
+    ] {
+        let files =
+            ["dll", "pdb"].map(|kind| fixture(&format!("../typed_{image}/{image}.{kind}"), &input));
+        run(
+            &store,
+            &[
+                "types-load",
+                files[0].to_str().unwrap(),
+                files[1].to_str().unwrap(),
+            ],
+        );
+        for flags in [&[][..], &["--readable"][..]] {
+            let mut arguments = vec!["decompile", files[0].to_str().unwrap(), name];
+            arguments.extend_from_slice(flags);
+            let shown = run(&store, &arguments);
+            let text = shown["pseudocode"].as_str().unwrap();
+            assert!(text.contains(declared), "{declared}: {text}");
+            assert!(text.contains(member), "{member}: {text}");
+            assert!(!text.contains(cast), "{cast}: {text}");
+        }
     }
 }

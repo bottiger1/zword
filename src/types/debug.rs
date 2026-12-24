@@ -22,7 +22,7 @@ use super::{
     dwarf, layout,
     model::{
         Abi, DebugIdentity, DebugInfo, DebugLimits, DefKind, Encoding, Global, Location, Signature,
-        Ty, TypeDef,
+        Ty, TypeDef, Variable,
     },
     pdb,
     store::{self},
@@ -909,17 +909,37 @@ fn convert_entries(
         }
         let mut slots = Vec::new();
         let mut assumed = false;
-        for variable in function.params.iter().chain(&function.locals) {
-            if let Some((offset, base)) = entry_slot(abi, &variable.location)
-                && !variable.name.is_empty()
-            {
+        let named: Vec<(&Variable, i64, Option<i64>)> = function
+            .params
+            .iter()
+            .chain(&function.locals)
+            .filter(|variable| !variable.name.is_empty())
+            .filter_map(|variable| {
+                let (offset, base) = entry_slot(abi, &variable.location)?;
                 assumed |= base != "cfa";
-                slots.push(json!({
-                    "offset": offset,
-                    "name": variable.name,
-                    "type": store::ty_to_json(&variable.ty),
-                }));
-            }
+                let size = layout::size_align(&variable.ty, abi, &resolver)
+                    .and_then(|(size, _)| i64::try_from(size).ok());
+                Some((variable, offset, size))
+            })
+            .collect();
+        // Variables of two scopes in the same bytes: the text names neither.
+        // (At most as many as the reader's variables of one function.)
+        let shared = |&(variable, offset, size): &(&Variable, i64, Option<i64>)| {
+            size.is_some_and(|size| {
+                named.iter().any(|&(other, at, bytes)| {
+                    (&other.name, &other.ty, at) != (&variable.name, &variable.ty, offset)
+                        && at < offset.saturating_add(size)
+                        && offset < at.saturating_add(bytes.unwrap_or(1))
+                })
+            })
+        };
+        for slot in named.iter().filter(|slot| !shared(slot)) {
+            let (variable, offset, _) = slot;
+            slots.push(json!({
+                "offset": offset,
+                "name": variable.name,
+                "type": store::ty_to_json(&variable.ty),
+            }));
         }
         if functions == 1 {
             for slot in info.frame_slots.get(&function.low).into_iter().flatten() {
