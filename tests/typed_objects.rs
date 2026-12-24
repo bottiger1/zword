@@ -165,3 +165,43 @@ fn virtual_calls_of_every_table_have_names() {
     let text = elf.text("drop", &["--no-pdb"]);
     assert!(!text.contains("__vecDelDtor"), "{text}");
 }
+
+/// The compiler left no type record of `Note`'s functions, only their
+/// decorated names: `shop::Note::Note(enum shop::Level, const char *, int)`.
+/// The object they are given is a `Note`, and the constants are the levels
+/// the source names.
+#[test]
+fn decorated_names_say_what_a_stack_object_is() {
+    for file in ["notes_od.dll", "notes_o2.dll"] {
+        let text = Fixture::typed(file).text("report", &["--no-pdb", "--readable"]);
+        for part in [
+            "struct shop::Note obj_",
+            ", LEVEL_HIGH, \"report\", 0xb)",
+            ", LEVEL_MID, \"report\", 0xe)",
+            ", 0xf, LEVEL_HIGH",
+            "is the function its PDB names",
+        ] {
+            assert!(text.contains(part), "{part} in {file}:\n{text}");
+        }
+    }
+}
+
+/// `/O2` puts the `Note` and the `Shelf<int>` in one place: the bytes are
+/// neither. `/Od` gives each its own.
+#[test]
+fn a_place_two_objects_share_has_no_type() {
+    let shared = Fixture::typed("notes_o2.dll").text("either", &["--no-pdb", "--readable"]);
+    assert!(!shared.contains("struct shop::"), "{shared}");
+    assert!(shared.contains("Shelf<int>(") && shared.contains("Note(&frame.obj_"));
+    let own = Fixture::typed("notes_od.dll").text("either", &["--no-pdb", "--readable"]);
+    assert!(own.contains("struct shop::Note obj_"), "{own}");
+}
+
+/// 7 is no level. The level after a `double` and an `int` is not named:
+/// which registers the call passes is not the text's order.
+#[test]
+fn a_constant_without_a_proven_place_has_no_name() {
+    let text = Fixture::typed("notes_o2.dll").text("stray", &["--no-pdb", "--readable"]);
+    assert!(text.contains("(enum shop::Level)7"), "{text}");
+    assert!(!text.contains("LEVEL_"), "{text}");
+}
