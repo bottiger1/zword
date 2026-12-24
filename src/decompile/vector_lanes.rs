@@ -790,6 +790,13 @@ struct Plan {
 /// memory that is only copied.
 fn separate_numbers(lanes: &mut Lanes<'_>) -> HashSet<ValueId> {
     let function = lanes.function;
+    // Only a load that is stored as it is asks for this.
+    if !function.values.iter().any(|value| {
+        matches!(value.op, Op::Store { v, .. } if function.value(v).bits >= 64
+            && matches!(function.value(v).op, Op::Load { .. }))
+    }) {
+        return HashSet::new();
+    }
     let mut read: HashMap<ValueId, u8> = HashMap::new();
     let mut seen: HashSet<Lane> = HashSet::new();
     let mut pending: Vec<Lane> = Vec::new();
@@ -840,6 +847,20 @@ fn tested_masks(function: &Function) -> HashSet<ValueId> {
                 op: ValueOp::X86Float { op: X86FloatOp::PackedCompareMask { .. }, .. },
             })))
     };
+    // Most functions have none.
+    if !function.intrinsics.iter().any(|intrinsic| {
+        matches!(
+            intrinsic,
+            IntrinsicDef::Value {
+                op: ValueOp::X86Float {
+                    op: X86FloatOp::PackedCompareMask { .. },
+                    ..
+                },
+            }
+        )
+    }) {
+        return HashSet::new();
+    }
     let mut masks: HashSet<ValueId> = (0..function.values.len() as ValueId)
         .filter(|&id| compares(id))
         .collect();

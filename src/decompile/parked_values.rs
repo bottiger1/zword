@@ -991,6 +991,12 @@ struct Found {
     stores: HashMap<ValueId, ValueId>,
 }
 
+/// Whether an intrinsic computes with floating-point operands.
+fn reads_floats(intrinsic: &IntrinsicDef) -> bool {
+    matches!(intrinsic, IntrinsicDef::Value { op: ValueOp::X86Float { op, .. } }
+        if *op != X86FloatOp::FromSigned)
+}
+
 /// Whether scalar floating-point operations read the value `id`, and nothing
 /// reads it as anything else: through moves, joins and selections alone.
 fn read_as_number(function: &Function, users: &[Vec<ValueId>], id: ValueId) -> bool {
@@ -1007,12 +1013,10 @@ fn read_as_number(function: &Function, users: &[Vec<ValueId>], id: ValueId) -> b
             }
             match &function.value(user).op {
                 Op::Intrinsic { name, .. }
-                    if matches!(
-                        function.intrinsics.get(*name as usize),
-                        Some(IntrinsicDef::Value {
-                            op: ValueOp::X86Float { op, .. }
-                        }) if *op != X86FloatOp::FromSigned
-                    ) =>
+                    if function
+                        .intrinsics
+                        .get(*name as usize)
+                        .is_some_and(reads_floats) =>
                 {
                     computed = true;
                 }
@@ -1472,7 +1476,8 @@ pub(crate) fn run(
     // Loads of constants as numbers.
     let mut numbers: HashSet<ValueId> = HashSet::new();
     let mut readers = None;
-    for slot in &slots {
+    let computes = function.intrinsics.iter().any(reads_floats);
+    for slot in slots.iter().filter(|_| computes) {
         if !slot.accesses.iter().any(|access| {
             matches!(function.value(access.id).op, Op::Store { v, .. }
                 if matches!(function.value(v).op, Op::Const(_)))
