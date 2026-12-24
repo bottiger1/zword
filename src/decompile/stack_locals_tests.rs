@@ -371,3 +371,40 @@ fn a_zero_of_a_chain_of_eight_bytes_is_converted() {
         "{text}"
     );
 }
+
+/// `log(Color(..), "%s")`: the object a callee takes by reference is spelled
+/// by its type, whose size the text does not say; the other slots stay
+/// variables too.
+#[test]
+fn an_object_a_call_takes_by_reference_has_its_home_slot() {
+    let text = "uint64_t f(uint64_t rcx) {\n\
+         \x20   *(uint64_t*)(rsp + 0x18) = 5;\n\
+         \x20   *(uint32_t*)(rsp + 8) = 0xff00ff00;\n\
+         \x20   g(rcx, *(const struct Tint *)(rsp + 8), \"x\");\n\
+         \x20   return *(uint64_t*)(rsp + 0x18);\n\
+         }";
+    let shown = readable(text, &windows(&[8], &[8, 0x18]));
+    for line in [
+        "    home_8[0] = 0xff00ff00;\n",
+        "    g(rcx, *(const struct Tint*)home_8, \"x\");\n",
+        "    home_18 = 5;\n",
+        "    return home_18;\n",
+    ] {
+        assert!(shown.contains(line), "{shown}");
+    }
+    // Its address is not made: the type may be one of more bytes.
+    unchanged(text, &windows(&[], &[8, 0x18]));
+}
+
+/// A result that points to a structure starts the line with `struct`.
+#[test]
+fn a_function_that_returns_a_structure_has_its_slots() {
+    let shown = readable(
+        "struct Node *f(uint64_t rcx) {\n\
+         \x20   *(uint64_t*)(rsp - 0x18) = rcx;\n\
+         \x20   return g(rsp - 0x18);\n\
+         }",
+        &windows(&[-0x18], &[]),
+    );
+    assert!(shown.contains("return g(&frame.obj_18);"), "{shown}");
+}
