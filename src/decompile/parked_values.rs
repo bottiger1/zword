@@ -37,7 +37,11 @@
 //! it that overlap in another way, or when a register's entry value is stored
 //! that the function has to restore. A constant is no parked value: a
 //! compiler loads it again instead, so a stored one is a variable of the
-//! source (`volatile int x = 1`). Nor is what `pop` loads after a call: that
+//! source (`volatile int x = 1`). But for one only scalar floating-point
+//! operations read: MSVC gives `std::max(x, 0.0f)` a temporary for the
+//! reference and reads it back. In the home space such a constant is the value
+//! of a load right after its store whatever becomes of the slot later
+//! (`constants_read_back`). Nor is what `pop` loads after a call: that
 //! gives back the stack of an argument, which its callee may have changed.
 //! A slot that may be a stack argument of a call is one unless its loads tell
 //! otherwise, so those of one read only before the call stay
@@ -63,9 +67,10 @@ use std::collections::{HashMap, HashSet};
 use super::calls::{CalleeSource, entry_stack_offset_through as entry_stack_offset};
 use super::condense_alias::Aliasing;
 use super::hir::{
-    ArgLoc, CallSite, Class, Function, Insn, Op, RetLoc, Target, Terminator, ValueId, VarId,
+    ArgLoc, CallSite, Class, Function, Insn, IntrinsicDef, Op, RetLoc, Target, Terminator, ValueId,
+    ValueOp, VarId,
 };
-use crate::ir::{BinaryOp, CallConvention, FunctionIr};
+use crate::ir::{BinaryOp, CallConvention, FunctionIr, X86FloatOp};
 
 /// Memory states followed in one function, over all slots.
 const MAX_STEPS: usize = 400_000;
@@ -269,9 +274,14 @@ fn loads_in(function: &Function, mut work: Vec<ValueId>) -> HashSet<ValueId> {
 /// a value: as anything but the address of a load or store, or a part of
 /// another constant frame address.
 fn lowest_used_address(function: &Function, sp: VarId) -> Option<i64> {
+    lowest_used(function, sp, i64::MIN..0)
+}
+
+/// The lowest frame address in `among` that `function` uses as a value.
+fn lowest_used(function: &Function, sp: VarId, among: std::ops::Range<i64>) -> Option<i64> {
     let mut lowest: Option<i64> = None;
     let mut escape = |id: ValueId| {
-        if let Some(offset) = entry_stack_offset(function, id, sp).filter(|&offset| offset < 0) {
+        if let Some(offset) = entry_stack_offset(function, id, sp).filter(|at| among.contains(at)) {
             lowest = Some(lowest.map_or(offset, |low| low.min(offset)));
         }
     };
@@ -981,7 +991,202 @@ struct Found {
     stores: HashMap<ValueId, ValueId>,
 }
 
-fn find(search: &mut Search, slots: &[Slot]) -> Found {
+/// Whether scalar floating-point operations read the value `id`, and nothing
+/// reads it as anything else: through moves, joins and selections alone.
+fn read_as_number(function: &Function, users: &[Vec<ValueId>], id: ValueId) -> bool {
+    let mut work = vec![id];
+    let mut seen = HashSet::new();
+    let mut computed = false;
+    while let Some(id) = work.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        for &user in &users[id as usize] {
+            if user == ValueId::MAX {
+                return false;
+            }
+            match &function.value(user).op {
+                Op::Intrinsic { name, .. }
+                    if matches!(
+                        function.intrinsics.get(*name as usize),
+                        Some(IntrinsicDef::Value {
+                            op: ValueOp::X86Float { op, .. }
+                        }) if *op != X86FloatOp::FromSigned
+                    ) =>
+                {
+                    computed = true;
+                }
+                Op::Select { c, .. } if *c != id => work.push(user),
+                // Left in, or handed on in, a vector register.
+                Op::Call(site)
+                    if site.stack.iter().all(|&value| value != id)
+                        && !matches!(site.target, Target::Indirect { value } if value == id)
+                        && site.args.iter().all(|arg| {
+                            let ArgLoc::Register(var) = arg.loc;
+                            arg.value != id || function.var_name(var).starts_with("xmm")
+                        }) => {}
+                Op::Phi { .. }
+                | Op::Ext { signed: false, .. }
+                | Op::Extract { lo: 0, .. }
+                | Op::Insert { lo: 0, .. } => work.push(user),
+                _ => return false,
+            }
+        }
+    }
+    computed
+}
+
+/// The values that read each value; `ValueId::MAX` for the end of a block.
+fn users(function: &Function) -> Vec<Vec<ValueId>> {
+    let mut users: Vec<Vec<ValueId>> = vec![Vec::new(); function.values.len()];
+    for block in &function.blocks {
+        for &id in block.phis.iter().chain(&block.body) {
+            function
+                .value(id)
+                .op
+                .for_each_operand(|operand| users[operand as usize].push(id));
+        }
+        block
+            .term
+            .for_each_operand(|operand| users[operand as usize].push(ValueId::MAX));
+    }
+    users
+}
+
+/// Loads of the home space that read back the constant stored just before:
+/// between the two are only stores to other known frame addresses. A store
+/// that is overwritten in its block before anything else may read it is
+/// left out.
+fn constants_read_back(search: &mut Search, slots: &[Slot], numbers: &HashSet<ValueId>) -> Found {
+    let function = search.function;
+    let mut found = Found::default();
+    if search.convention != CallConvention::MicrosoftX64 {
+        return found;
+    }
+    for slot in slots {
+        if slot.at < 8 || slot.end > HOME_END {
+            continue;
+        }
+        for load in slot.accesses.iter().filter(|access| !access.store) {
+            let value = function.value(load.id);
+            let Op::Load {
+                mem: mut memory, ..
+            } = value.op
+            else {
+                continue;
+            };
+            if value.for_effect || !numbers.contains(&load.id) {
+                continue;
+            }
+            while let Step::Frame(before, at, bytes) = search.step(memory) {
+                if (at, bytes) == (load.at, load.bytes) {
+                    if let Some(v) = search.stored(memory)
+                        && matches!(function.value(v).op, Op::Const(_))
+                        && function.value(v).bits == value.bits
+                    {
+                        found.loads.insert(load.id, v);
+                        found.stores.insert(memory, before);
+                    }
+                    break;
+                }
+                if at < load.at + load.bytes && load.at < at + bytes {
+                    break;
+                }
+                memory = before;
+            }
+        }
+    }
+    let overwritten = |store: ValueId| {
+        let Op::Store { addr, v, .. } = function.value(store).op else {
+            return false;
+        };
+        let Some(at) = entry_stack_offset(function, addr, search.sp) else {
+            return false;
+        };
+        let end = at + i64::from(function.value(v).bits.div_ceil(8));
+        let Some(body) = function.blocks.iter().find_map(|block| {
+            let index = block.body.iter().position(|&id| id == store)?;
+            Some(&block.body[index + 1..])
+        }) else {
+            return false;
+        };
+        for &id in body {
+            let value = function.value(id);
+            match &value.op {
+                Op::Load { .. } if found.loads.contains_key(&id) => {}
+                Op::Load { addr, .. } if matches!(function.value(*addr).op, Op::Const(_)) => {}
+                Op::Load { addr, .. } => {
+                    let Some(from) = entry_stack_offset(function, *addr, search.sp) else {
+                        return false;
+                    };
+                    if from < end && at < from + i64::from(value.bits.div_ceil(8)) {
+                        return false;
+                    }
+                }
+                Op::Store { addr, v, .. } => {
+                    if let Some(from) = entry_stack_offset(function, *addr, search.sp)
+                        && from <= at
+                        && end <= from + i64::from(function.value(*v).bits.div_ceil(8))
+                    {
+                        return true;
+                    }
+                }
+                op => {
+                    // Anything else that takes a memory state may read it.
+                    let mut reads = matches!(op, Op::Call(_) | Op::OpaqueEffect { .. });
+                    op.for_each_operand(|operand| {
+                        reads |= function.value(operand).class == Class::Mem;
+                    });
+                    if reads {
+                        return false;
+                    }
+                }
+            }
+        }
+        false
+    };
+    let kept: Vec<ValueId> = found
+        .stores
+        .keys()
+        .copied()
+        .filter(|&store| !overwritten(store))
+        .collect();
+    for store in kept {
+        found.stores.remove(&store);
+    }
+    found
+}
+
+/// The constants still stored in slots of the home space all of whose loads
+/// were replaced, below every address of that space used as a value: no object
+/// starts there, so only code that steps down from the one it is given reads
+/// them.
+fn unread_constants(function: &Function, sp: VarId, slots: &[Slot], found: &Found) -> Vec<ValueId> {
+    let lowest = lowest_used(function, sp, 0..i64::MAX);
+    slots
+        .iter()
+        .filter(|slot| {
+            slot.at >= 8
+                && slot.end <= HOME_END
+                && lowest.is_none_or(|lowest| slot.end <= lowest)
+                && slot.accesses.iter().any(|access| !access.store)
+                && slot
+                    .accesses
+                    .iter()
+                    .all(|access| access.store || found.loads.contains_key(&access.id))
+        })
+        .flat_map(|slot| &slot.accesses)
+        .filter(|access| {
+            access.store
+                && !found.stores.contains_key(&access.id)
+                && matches!(function.value(access.id).op, Op::Store { v, .. }
+                    if matches!(function.value(v).op, Op::Const(_)))
+        })
+        .map(|access| access.id)
+        .collect()
+}
+
+fn find(search: &mut Search, slots: &[Slot], numbers: &HashSet<ValueId>) -> Found {
     let function = search.function;
     let mut found = Found::default();
     for slot in slots {
@@ -1031,7 +1236,9 @@ fn find(search: &mut Search, slots: &[Slot]) -> Found {
             .map(|(load, stores, held)| {
                 let plain = stores.iter().all(|&store| {
                     search.stored(store).is_some_and(|v| {
-                        !matches!(function.value(v).op, Op::Const(_) | Op::Unknown { .. })
+                        let constant = matches!(function.value(v).op, Op::Const(_));
+                        !matches!(function.value(v).op, Op::Unknown { .. })
+                            && (!constant || numbers.contains(&load.id))
                             && !restored_register(function, search.convention, v)
                     })
                 });
@@ -1067,6 +1274,22 @@ fn find(search: &mut Search, slots: &[Slot]) -> Found {
             }
             if kept.len() == before {
                 break;
+            }
+        }
+        // A constant was read back, and a store no load reads is overwritten or
+        // left behind.
+        if kept.is_empty()
+            && slot.argument_of.is_empty()
+            && web.reached.iter().zip(&values).any(|(_, value)| {
+                value.is_some_and(|v| matches!(function.value(v).op, Op::Const(_)))
+            })
+        {
+            for access in slot.accesses.iter().filter(|access| access.store) {
+                if let Op::Store { mem_in, v, .. } = function.value(access.id).op
+                    && !of_entry(function, v)
+                {
+                    found.stores.insert(access.id, mem_in);
+                }
             }
         }
         for ((load, stores, _), value) in web.reached.iter().zip(&values) {
@@ -1246,6 +1469,29 @@ pub(crate) fn run(
                         && !matches!(function.value(v).op, Op::Const(_)))
             })
     });
+    // Loads of constants as numbers.
+    let mut numbers: HashSet<ValueId> = HashSet::new();
+    let mut readers = None;
+    for slot in &slots {
+        if !slot.accesses.iter().any(|access| {
+            matches!(function.value(access.id).op, Op::Store { v, .. }
+                if matches!(function.value(v).op, Op::Const(_)))
+        }) {
+            continue;
+        }
+        for load in slot.accesses.iter().filter(|access| !access.store) {
+            if matches!(function.value(load.id).bits, 32 | 64)
+                && read_as_number(
+                    function,
+                    readers.get_or_insert_with(|| users(function)),
+                    load.id,
+                )
+            {
+                numbers.insert(load.id);
+            }
+        }
+    }
+    let worth = worth || !numbers.is_empty();
     if !worth {
         return false;
     }
@@ -1301,7 +1547,16 @@ pub(crate) fn run(
     // With an address of the frame handed on, the slots may be read there.
     let handed = lowest.is_some();
     mark_arguments(&search, &mut slots, callees);
-    let found = find(&mut search, &slots);
+    let mut found = find(&mut search, &slots, &numbers);
+    let mut unread = Vec::new();
+    if !numbers.is_empty() {
+        let back = constants_read_back(&mut search, &slots, &numbers);
+        for (load, value) in back.loads {
+            found.loads.entry(load).or_insert(value);
+        }
+        found.stores.extend(back.stores);
+        unread = unread_constants(function, sp, &slots, &found);
+    }
     if found.loads.is_empty() {
         return false;
     }
@@ -1323,6 +1578,7 @@ pub(crate) fn run(
         .copied()
         .filter(|store| !removed.contains_key(store))
         .collect();
+    stays.append(&mut unread);
     stays.sort_unstable();
     let target = |mut id: ValueId| {
         while let Some(&value) = found.loads.get(&id).or_else(|| removed.get(&id)) {

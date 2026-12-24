@@ -969,6 +969,26 @@ fn width_cases() -> Vec<Case> {
             },
         ));
     }
+    // A field over all a zero extension put into a register, or over zero.
+    for (name, under) in [("a field", Some(2u16)), ("less", Some(1)), ("zero", None)] {
+        cases.push(case(
+            INSERT_EXTENSION,
+            format!("insert at 0 over {name} zero-extended"),
+            0,
+            move |s, bits, _| {
+                let quarter = bits / 4;
+                let into = match under {
+                    Some(width) => {
+                        let v = s.int(width * quarter);
+                        s.op(Op::Ext { signed: false, v }, bits)
+                    }
+                    None => s.k(0, bits),
+                };
+                let v = s.int(2 * quarter);
+                Some(s.op(Op::Insert { lo: 0, into, v }, bits))
+            },
+        ));
+    }
     cases
 }
 
@@ -2531,6 +2551,17 @@ fn rules_do_not_fire_outside_their_patterns() {
         )
     });
     assert_eq!(stats.fired(INSERT_INSERT), 0);
+
+    // Nor is one over a part of a zero extension, over a sign extension, or
+    // above bit 0 the extension of its field.
+    for (signed, width, lo) in [(false, 16, 0), (true, 8, 0), (false, 8, 8)] {
+        let (_, stats) = fired_on(|s| {
+            let (under, v) = (s.int(width), s.int(8));
+            let into = s.op(Op::Ext { signed, v: under }, 32);
+            s.op(Op::Insert { lo, into, v }, 32)
+        });
+        assert_eq!(stats.fired(INSERT_EXTENSION), 0, "{signed} {width} {lo}");
+    }
 
     // A mask that clears a bit the extension can set is not redundant.
     let (after, stats) = fired_on(|s| {

@@ -223,9 +223,10 @@ pub const SIGNED_POWER_REMAINDER: RuleId = 124;
 pub const SIGNED_REMAINDER_JOIN: RuleId = 125;
 /// `(x >> 31) == 0` on 32 bits, tested whole or as its low byte.
 pub const COMPARE_SIGN_BIT: RuleId = 126;
+pub const INSERT_EXTENSION: RuleId = 127;
 
 /// One past the largest rule identifier.
-pub const RULE_ID_LIMIT: usize = 127;
+pub const RULE_ID_LIMIT: usize = 128;
 
 macro_rules! rule {
     ($id:ident, $kind:ident, $apply:ident) => {
@@ -288,6 +289,7 @@ pub static RULES: &[Rule] = &[
     rule!(INSERT_WHOLE, Insert, insert_whole),
     rule!(INSERT_SAME_BITS, Insert, insert_same_bits),
     rule!(INSERT_INSERT, Insert, insert_insert),
+    rule!(INSERT_EXTENSION, Insert, insert_extension),
     rule!(FOLD_COMPARE, Cmp, fold_compare_constants),
     rule!(COMPARE_SELF, Cmp, compare_self),
     rule!(COMPARE_CONSTANT_LEFT, Cmp, compare_constant_left),
@@ -1050,6 +1052,39 @@ fn insert_insert(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     Some(Action::Rewrite(Op::Insert {
         lo,
         into: base,
+        v: field,
+    }))
+}
+
+/// A field written at bit 0 over everything a zero extension put there, or
+/// into zero: the field zero-extended. A scalar operation on a value just
+/// loaded (`movss xmm0, [m]; mulss xmm0, xmm1`) writes its result so.
+fn insert_extension(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let Op::Insert {
+        lo: 0,
+        into,
+        v: field,
+    } = cx.op(v)
+    else {
+        return None;
+    };
+    if cx.class(v) != Class::Int
+        || cx.class(field) != Class::Int
+        || cx.bits(into) != cx.bits(v)
+        || cx.bits(field) >= cx.bits(v)
+    {
+        return None;
+    }
+    match cx.op(into) {
+        Op::Ext {
+            signed: false,
+            v: under,
+        } if cx.bits(under) <= cx.bits(field) => cx.consume(into),
+        Op::Const(constant) if constant.get() == 0 => {}
+        _ => return None,
+    }
+    Some(Action::Rewrite(Op::Ext {
+        signed: false,
         v: field,
     }))
 }
