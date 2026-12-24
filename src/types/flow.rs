@@ -28,7 +28,8 @@
 //! null constant); one written by `++`, `+=` or through its address never.
 //!
 //! What a place takes a variable as holds on the lines every way to which
-//! passes that place ([`places`]), not before it nor on another way. A
+//! passes that place, but for a call that may only ask what the object is
+//! ([`Call::decides`]) or is given a declared base class as a derived one ([`places`]), not before it nor on another way. A
 //! variable has the strongest type that holds at every use; where a stronger
 //! one holds on a line, the line shows it with a cast ([`Solved::lines`]).
 //!
@@ -58,6 +59,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::{
+    decides::Flows,
     linear,
     model::Ty,
     operand,
@@ -248,6 +250,9 @@ pub(crate) struct Call {
     /// What the callee does to the object its first argument points to, by
     /// the name the text has.
     pub life: Option<Life>,
+    /// Its result, or what it writes to, decides how the run goes on
+    /// ([`super::decides`]): it may ask what an argument is.
+    pub decides: bool,
     /// The call instructions the line cites, when the line holds no other
     /// call.
     pub sites: Vec<u64>,
@@ -285,6 +290,7 @@ pub(crate) struct Body {
     pub order: Option<places::Lines>,
     /// While it is read.
     ranges: Ranges,
+    flows: Flows,
     line: usize,
 }
 
@@ -606,6 +612,17 @@ impl Body {
             structs: fields::local_structs(lines.iter().map(|line| line.text.as_str())),
             ..Body::default()
         };
+        let codes: Vec<Option<String>> = lines
+            .iter()
+            .take(MAX_LINES)
+            .map(|line| operand::code(&line.text))
+            .collect();
+        body.flows = Flows::read(
+            codes
+                .iter()
+                .zip(lines)
+                .map(|(code, line)| code.as_deref().unwrap_or(&line.text)),
+        );
         let mut header = false;
         for (at, line) in lines.iter().take(MAX_LINES).enumerate() {
             body.line = at;
@@ -623,6 +640,7 @@ impl Body {
             body.line(line, pointer_bytes);
         }
         body.ranges = Ranges::default();
+        body.flows = Flows::default();
         body
     }
 
@@ -791,6 +809,9 @@ impl Body {
                 open,
                 line: self.line,
                 life: life(&text[range.clone()]),
+                decides: self
+                    .flows
+                    .decides(self.line, &text[range.end + 1..close], statement),
                 sites: Vec::new(),
                 kept: if statement {
                     Kept::Discarded
@@ -1436,6 +1457,11 @@ pub(crate) trait Facts {
     fn life(&self, _address: u64) -> Option<Life> {
         None
     }
+    /// Whether the virtual function at `offset` of the table of what
+    /// `pointer` points to is the destructor.
+    fn virtual_ends(&self, _pointer: &Ty, _offset: i64) -> bool {
+        false
+    }
     /// Parameter `index` of the virtual function whose entry is at `offset`
     /// of the table an object of `pointer` begins with, for a call printed
     /// with `count` arguments.
@@ -1527,6 +1553,9 @@ struct Known<'k> {
     writes: Vec<Evaluated>,
     /// What each sink takes it as.
     sinks: Vec<Option<Fact>>,
+    /// The sinks whose type holds for the line only: the call may ask what
+    /// the object is, or takes a value of a base class as a derived one.
+    asks: Vec<bool>,
     /// A write not typed so far may be of a type yet to be found.
     trusting: bool,
 }
@@ -2087,8 +2116,30 @@ impl Solver<'_, '_> {
                 lines: Vec::new(),
             };
         };
-        let takes =
-            |at: usize| matches!(known.sinks.get(at), Some(Some(fact)) if self.is_a(&fact.ty, ty));
+        let takes = |at: usize| {
+            !known.asks[at]
+                && matches!(known.sinks.get(at), Some(Some(fact)) if self.is_a(&fact.ty, ty))
+        };
+        // The table of a base stored where the object was one of a derived
+        // class: what is left of it once that class's destructor ran.
+        let ended = ways.after(
+            &|event| match event {
+                Event::Write(at) => match known.writes.get(*at) {
+                    Some(Evaluated::Typed(fact)) => Some(&fact.ty),
+                    _ => None,
+                },
+                Event::Sink(at) if !known.asks[*at] => {
+                    known.sinks[*at].as_ref().map(|fact| &fact.ty)
+                }
+                _ => None,
+            },
+            &|before, at| {
+                matches!(known.var.sinks.get(at), Some(Sink::Begins(_)))
+                    && known.sinks[at].as_ref().is_some_and(|base| {
+                        !self.facts.same(before, &base.ty) && self.facts.begins(before, &base.ty)
+                    })
+            },
+        );
         let of = |event: &Event| -> Option<bool> {
             match event {
                 Event::Write(at) => Some(write(*at)),
@@ -2102,13 +2153,18 @@ impl Solver<'_, '_> {
                                 .life
                                 .or_else(|| callee.and_then(|callee| self.facts.life(callee)));
                             match life {
+                                _ if matches!(call.callee, Callee::Slot { offset, .. }
+                                    if self.facts.virtual_ends(ty, offset)) =>
+                                {
+                                    true
+                                }
                                 Some(Life::Ends) => true,
                                 Some(Life::Begins) => !takes(*at),
                                 None => false,
                             }
                         }
                         // It is of that class from there on.
-                        Some(Sink::Begins(_)) => !takes(*at),
+                        Some(Sink::Begins(_)) => !takes(*at) || ended.contains(at),
                         _ => false,
                     };
                     (!ended && fact.is_none_or(related)).then(|| takes(*at))
@@ -2244,11 +2300,28 @@ impl Solver<'_, '_> {
                 .zip(&lines.1)
                 .map(|(sink, &line)| self.taken(name, sink, found, line))
                 .collect();
+            let asks = var
+                .sinks
+                .iter()
+                .zip(&sinks)
+                .map(|(sink, fact)| {
+                    let (Sink::Argument { call, .. }, Some(fact)) = (sink, fact) else {
+                        return false;
+                    };
+                    body.calls[*call].decides
+                        || start.iter().chain(&writes).any(|value| {
+                            matches!(value, Evaluated::Typed(given)
+                                if !self.facts.same(&fact.ty, &given.ty)
+                                    && self.facts.begins(&fact.ty, &given.ty))
+                        })
+                })
+                .collect();
             let known = Known {
                 var,
                 start,
                 writes,
                 sinks,
+                asks,
                 trusting: !strict,
             };
             let writes: Vec<&Evaluated> = known.start.iter().chain(&known.writes).collect();
@@ -2686,6 +2759,10 @@ pub(crate) trait Stated {
     fn life(&self, _address: u64) -> Option<Life> {
         None
     }
+    /// See [`Facts::virtual_ends`].
+    fn virtual_ends(&self, _pointer: &Ty, _offset: i64) -> bool {
+        false
+    }
     /// Whether the function at `address` is the runtime's `dynamic_cast`.
     fn converts(&self, _address: u64) -> bool {
         false
@@ -3041,6 +3118,10 @@ impl Facts for Function<'_, '_> {
 
     fn life(&self, address: u64) -> Option<Life> {
         self.propagator.stated.life(address)
+    }
+
+    fn virtual_ends(&self, pointer: &Ty, offset: i64) -> bool {
+        self.propagator.stated.virtual_ends(pointer, offset)
     }
 }
 

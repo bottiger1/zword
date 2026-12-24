@@ -1100,9 +1100,9 @@ fn a_dynamic_cast_gives_the_class_it_converts_to() {
 }
 
 #[test]
-fn a_downcast_goes_as_far_as_the_text_reads() {
+fn an_argument_does_not_make_a_declared_base_a_derived_class() {
     // The variable holds the member of type `Dog *` and goes to a function
-    // of `Puppy *`.
+    // of `Puppy *`: a conversion the source may have made for the call alone.
     let found = |line: &str, slots: &[i64]| {
         let mut types =
             Types::default()
@@ -1125,15 +1125,12 @@ fn a_downcast_goes_as_far_as_the_text_reads() {
             ],
         )
     };
-    // Past the end of a `Dog`: a `Puppy`.
-    assert_eq!(
-        found("    v2 = *(uint64_t*)(v1 + 0x18);", &[]),
-        one("v1", named("Puppy"))
-    );
+    // Past the end of a `Dog`, which it then is not.
+    assert_eq!(found("    v2 = *(uint64_t*)(v1 + 0x18);", &[]), Vec::new());
     // Within a `Dog`, but a call of a virtual function that only a `Puppy`
-    // has; of one that neither is known to have, the class it certainly is.
+    // has, or that neither is known to have: the class it certainly is.
     let call = "    (**(uint64_t*)(*(uint64_t*)(v1) + 0x20))(v1);";
-    assert_eq!(found(call, &[0x20]), one("v1", named("Puppy")));
+    assert_eq!(found(call, &[0x20]), one("v1", named("Dog")));
     assert_eq!(found(call, &[]), one("v1", named("Dog")));
     // Past the end of both: neither.
     assert_eq!(found("    v2 = *(uint64_t*)(v1 + 0x40);", &[]), Vec::new());
@@ -1251,6 +1248,21 @@ fn a_call_on_one_way_or_in_a_condition_types_nothing_after_it() {
 /// variable is what it is at every use.
 #[test]
 fn a_variable_has_the_type_all_its_uses_have() {
+    let (lines, whole) = placed(
+        &mut takers(),
+        &[
+            "void sub_1000(uint64_t rdi) {",
+            "    uint64_t v1 = sub_900(1);",
+            "    sub_100(v1);",
+            "    *(uint32_t*)(v1 + 0xc) = 1;",
+            "    sub_300(v1);",
+            "    *(uint32_t*)(v1 + 0x1c) = 2;",
+            "}",
+        ],
+    );
+    assert_eq!(whole, one("v1", named("Dog")));
+    assert_eq!(lines, [("v1".into(), 5, named("Puppy"))]);
+    // Not where the global it is read from is declared a `Dog *`.
     let mut types = takers();
     types.inside.insert(0x5008, named("Dog"));
     let (lines, whole) = placed(
@@ -1260,12 +1272,11 @@ fn a_variable_has_the_type_all_its_uses_have() {
             "    uint64_t v1 = g_5008;",
             "    *(uint32_t*)(v1 + 0xc) = 1;",
             "    sub_300(v1);",
-            "    *(uint32_t*)(v1 + 0x1c) = 2;",
+            "    *(uint32_t*)(v1 + 0x8) = 2;",
             "}",
         ],
     );
-    assert_eq!(whole, one("v1", named("Dog")));
-    assert_eq!(lines, [("v1".into(), 4, named("Puppy"))]);
+    assert_eq!((lines, whole), (vec![], one("v1", named("Dog"))));
 }
 
 /// The allocation is a `Dog` on one way only.
@@ -1456,4 +1467,42 @@ fn a_name_says_that_an_object_begins_or_ends() {
     ] {
         assert_eq!(life(name), expected, "{name}");
     }
+}
+
+/// `if (is_dog((Dog *)a)) ... else ...`: the call that asks takes it as what
+/// it asks for on both ways.
+#[test]
+fn a_call_whose_result_decides_says_nothing_of_the_ways_after_it() {
+    for lines in [
+        &["    if ((uint32_t)sub_100(rdi) == 0) {"][..],
+        &["    v2 = sub_100(rdi);", "    if (v2 == 0) {"],
+        &[
+            "    *(uint32_t*)(rsi) = sub_100(rdi);",
+            "    if (rdx == 0) {",
+        ],
+    ] {
+        let mut text = vec!["uint64_t sub_1000(uint64_t rdi, uint64_t rsi, uint64_t rdx) {"];
+        text.extend(lines);
+        text.extend([
+            "        *(uint32_t*)(rdi + 0xc) = 1;",
+            "        return 0;",
+            "    }",
+            "    *(uint32_t*)(rdi + 0xc) = 2;",
+            "    return 1;",
+            "}",
+        ]);
+        assert_eq!(placed(&mut takers(), &text), (vec![], vec![]), "{lines:?}");
+    }
+    // Nothing asks for the result.
+    let (_, whole) = placed(
+        &mut takers(),
+        &[
+            "uint64_t sub_1000(uint64_t rdi) {",
+            "    v2 = sub_100(rdi);",
+            "    *(uint32_t*)(rdi + 0xc) = 2;",
+            "    return v2;",
+            "}",
+        ],
+    );
+    assert_eq!(whole, [("rdi".into(), named("Dog"))]);
 }

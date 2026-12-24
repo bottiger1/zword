@@ -23,6 +23,7 @@ pub mod builtin;
 pub mod c;
 pub mod cli;
 pub mod debug;
+mod decides;
 pub mod dwarf;
 pub mod flow;
 mod frame_slots;
