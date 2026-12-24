@@ -1686,6 +1686,7 @@ fn apply_under(
             context.float_return(line, &mut line_edits);
             context.float_argument_values(line, &mut line_edits);
             context.placed_floats(line, &mut line_edits);
+            context.left_over_integers(line, &mut line_edits);
             if context.void_calls.contains_key(&edits.len()) {
                 context.void_call(line, edits.len(), &mut line_edits);
             } else {
