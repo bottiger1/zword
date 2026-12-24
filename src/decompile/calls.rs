@@ -4023,6 +4023,36 @@ fn unplaced_stack_address(function: &Function, value: ValueId, sp: VarId) -> boo
     false
 }
 
+/// The entry-relative offset an address made of a stack address, parts that
+/// are not constants and constants has when the former are all zero. `None`
+/// for a stack address without a variable part or less one.
+fn indexed_start(function: &Function, id: ValueId, sp: VarId, depth: usize) -> Option<i64> {
+    let (add, a, b) = match function.value(id).op {
+        Op::Bin(BinaryOp::Add, a, b) => (true, a, b),
+        Op::Bin(BinaryOp::Subtract, a, b) => (false, a, b),
+        _ => return None,
+    };
+    // Sums followed back from an address.
+    if depth == 16 {
+        return None;
+    }
+    let constant = |id: ValueId| match function.value(id).op {
+        Op::Const(c) if function.value(id).bits == 64 => Some(c.get() as u64 as i64),
+        _ => None,
+    };
+    let start = |id| indexed_start(function, id, sp, depth + 1);
+    match (constant(a), constant(b)) {
+        (_, Some(c)) if add => start(a).map(|at| at.wrapping_add(c)),
+        (_, Some(c)) => start(a).map(|at| at.wrapping_sub(c)),
+        (Some(c), _) if add => start(b).map(|at| at.wrapping_add(c)),
+        _ if add => [a, b]
+            .into_iter()
+            .find_map(|part| entry_stack_offset(function, part, sp).or_else(|| start(part))),
+        // Less a variable part (`alloca`): the bytes below the address.
+        _ => None,
+    }
+}
+
 /// Stack bytes the function itself reads back or whose address it uses as
 /// a value. A slot among them is a local, not an outgoing argument.
 pub(crate) struct Frame {
@@ -4131,10 +4161,17 @@ impl Frame {
                         }
                     }
                 }
-                // The parts of a stack address are not uses of it.
+                // The parts of a stack address are not uses of it. A constant
+                // after a variable part says where the bytes start
+                // (`[rbp + rax*4 - 20h]`).
                 Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b)
                     if matches!(function.value(*b).op, Op::Const(_))
-                        || matches!(function.value(*a).op, Op::Const(_)) => {}
+                        || matches!(function.value(*a).op, Op::Const(_)) =>
+                {
+                    if let Some(start) = indexed_start(function, id as ValueId, sp, 0) {
+                        frame.indexed = Some(frame.indexed.map_or(start, |base| base.min(start)));
+                    }
+                }
                 // A stack address plus a variable part reaches the bytes
                 // above it, not only the address itself.
                 Op::Bin(BinaryOp::Add, a, b) => {
