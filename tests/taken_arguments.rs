@@ -280,4 +280,6 @@ fn a_result_and_arguments_beside_a_call_are_the_callers() {
     );
     let text = kept.text("indexed", &[]);
     assert!(text.contains("(7, 1, 2, 3, 4, 5, v3, 0x4d)"), "{text}");
+    let text = kept.text("joined", &[]);
+    assert!(text.contains("(7, 1, 2, 3, 4, 5, rsi, "), "{text}");
 }

@@ -7117,17 +7117,40 @@ fn computes_with_slot(function: &Function, sp: VarId, offset: i64, bytes: i64) -
             start < offset.saturating_add(bytes) && offset < start.saturating_add(width)
         })
     };
+    let mut held: BTreeSet<ValueId> = (0..function.values.len() as ValueId)
+        .filter(|&id| loads(id))
+        .collect();
+    if held.is_empty() {
+        return false;
+    }
+    // A register popped on one path only still holds the value where the
+    // paths join, though nothing may read it there.
+    loop {
+        let before = held.len();
+        for (id, value) in function.values.iter().enumerate() {
+            if let Op::Phi { inputs, .. } = &value.op
+                && inputs.iter().any(|(_, input)| held.contains(input))
+            {
+                held.insert(id as ValueId);
+            }
+        }
+        if held.len() == before {
+            break;
+        }
+    }
     let mut used = false;
     for value in &function.values {
-        if !matches!(value.op, Op::Call(_)) {
-            value.op.for_each_operand(|operand| used |= loads(operand));
+        if !matches!(value.op, Op::Call(_) | Op::Phi { .. }) {
+            value
+                .op
+                .for_each_operand(|operand| used |= held.contains(&operand));
         }
     }
     for block in &function.blocks {
         if let Terminator::Branch { cond: value, .. } | Terminator::Switch { sel: value, .. } =
             &block.term
         {
-            used |= loads(*value);
+            used |= held.contains(value);
         }
     }
     used

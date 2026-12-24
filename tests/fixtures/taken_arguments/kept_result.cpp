@@ -10,6 +10,7 @@ extern "C" {
 /* Writes XMM0 and never RAX. */
 NOINLINE static void note(State *s, float y) { s->total += y; }
 NOINLINE static void note_two(State *s, float x, float y) { s->total += x * y; }
+NOINLINE static void set_count(State *s, int n) { s->count ^= n; }
 NOINLINE static int sum(int n, ...) {
     __builtin_va_list list;
     __builtin_va_start(list, n);
@@ -46,4 +47,11 @@ EXPORT int indexed(int k) {
     int a[4] = {k, k + 1, k + 2, k + 3};
     a[k & 3] += 5;
     return sum(7, 1, 2, 3, 4, 5, a[(k + 1) & 3], 77) + a[(k + 2) & 3];
+}
+/* Two pushed arguments are popped on one path alone: pop rdx; pop rcx. */
+EXPORT int joined(State *s, int k) {
+    int result = k * 3;
+    if (s->count > k) result = sum(7, 1, 2, 3, 4, 5, k, s->count);
+    set_count(s, result);
+    return sum(3, k, result, s->count);
 }
