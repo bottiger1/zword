@@ -713,6 +713,101 @@ impl Context<'_> {
         }
     }
 
+    /// Shows `/*xmm1*/ ?` for an argument of a direct Microsoft x64 call the
+    /// text reads from the integer register of a position whose parameter is
+    /// a `float` or `double`. The convention passes that one in the XMM
+    /// register of the position, and what the integer register holds is left
+    /// over: the stored text, which has no prototype, lists it where the
+    /// callee does not read the parameter. What the XMM register holds is
+    /// not known here. An argument that calls or assigns stays, marked.
+    pub(super) fn left_over_integers(&self, line: &SourceLine, edits: &mut Vec<LineEdit>) {
+        let text = line.text.as_str();
+        let start = text.trim_start();
+        if self.abi.name != "win64"
+            || start.starts_with("//")
+            || start.starts_with("extern ")
+            || own_header(line, self.entry)
+        {
+            return;
+        }
+        let mut code = None;
+        for token in &line.tokens {
+            let Some(address) = called(token) else {
+                continue;
+            };
+            let after = token.start as usize + usize::from(token.len);
+            let Some(signature) = self.callee_signature(address) else {
+                continue;
+            };
+            // A callee with `...` takes a number in both registers.
+            if signature.variadic || self.folded(address) {
+                continue;
+            }
+            let Some(spans) = call_arguments(text, after) else {
+                continue;
+            };
+            for (register, index) in self.parameter_registers(&signature) {
+                let Some(&(from, to)) = register
+                    .strip_prefix("xmm")
+                    .and_then(|position| position.parse::<usize>().ok())
+                    .and_then(|position| spans.get(position))
+                else {
+                    continue;
+                };
+                if self.scalar(&signature.params[index].1).is_none() {
+                    continue;
+                }
+                let argument = text[from..to].trim();
+                if matches!(argument, "" | "?")
+                    || ["/*xmm", "/*float*/", "/*double*/", "xmm"]
+                        .iter()
+                        .any(|form| argument.starts_with(form))
+                {
+                    continue;
+                }
+                let start = to - text[from..to].trim_start().len();
+                let end = start + argument.len();
+                if code.is_none() {
+                    code = operand::code(text);
+                }
+                let Some(code) = &code else {
+                    return;
+                };
+                if matches!(
+                    self.printed_kind(line, code, start, end),
+                    Kind::Float(_) | Kind::Vector
+                ) {
+                    continue;
+                }
+                let within = |edit: &LineEdit| start <= edit.start && edit.end <= end;
+                let part = |edit: &LineEdit| !within(edit) && edit.start < end && start < edit.end;
+                if pure_argument(argument) && !edits.iter().any(part) {
+                    // An insertion at either end is of this argument too.
+                    edits.retain(|edit| !within(edit));
+                    own::replace(
+                        edits,
+                        text,
+                        start,
+                        end,
+                        format!("/*{register}*/ ?"),
+                        "argument",
+                    );
+                } else if !argument.starts_with("/*?*/") {
+                    surround(
+                        edits,
+                        vec![LineEdit {
+                            start,
+                            end: start,
+                            text: "/*?*/ ".to_owned(),
+                            kind: "argument",
+                            was: String::new(),
+                        }],
+                    );
+                }
+            }
+        }
+    }
+
     /// Whether `at..end` of `line` is a number of `size` bytes as `edits`
     /// show it.
     fn shown_number(
