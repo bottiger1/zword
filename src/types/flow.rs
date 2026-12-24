@@ -27,6 +27,11 @@
 //! once is typed only when every write it is given is of that type (or a
 //! null constant); one written by `++`, `+=` or through its address never.
 //!
+//! What a place takes a variable as holds on the lines every way to which
+//! passes that place ([`places`]), not before it nor on another way. A
+//! variable has the strongest type that holds at every use; where a stronger
+//! one holds on a line, the line shows it with a cast ([`Solved::lines`]).
+//!
 //! Only pointers to structures and unions travel (the types that change
 //! how the text reads: `p->member`); integers do not.
 //!
@@ -34,6 +39,7 @@
 //! come from what the set states for the callee or, a level down, from the
 //! callee's own body (never from another caller: a helper that returns
 //! different types to different callers is not typed by one of them); a
+//! parameter's only what each run of the callee takes it as; a
 //! function's parameter takes the type every direct caller passes in it,
 //! and its result the type every caller that keeps it gives the variable
 //! it lands in, when the image enters the function only through those
@@ -55,6 +61,7 @@ use super::{
     linear,
     model::Ty,
     operand,
+    places::{self, Event, Place, Ways},
     ranges::{Bounds, Ranges},
 };
 use crate::{
@@ -175,6 +182,8 @@ pub(crate) struct Evidence {
     /// The bytes accessed through the variable, from the lowest offset to
     /// the highest end (addresses taken count as accesses of no bytes).
     pub reach: Option<(i64, i64)>,
+    /// What each line does with it.
+    pub places: Vec<Place>,
     kind: Option<TokenKind>,
     entity: Option<EntityRef>,
 }
@@ -234,6 +243,11 @@ pub(crate) struct Call {
     /// The list ends with `?`: the callee may take more. What stands before
     /// it is in its place.
     pub open: bool,
+    /// The line it is on.
+    pub line: usize,
+    /// What the callee does to the object its first argument points to, by
+    /// the name the text has.
+    pub life: Option<Life>,
     /// The call instructions the line cites, when the line holds no other
     /// call.
     pub sites: Vec<u64>,
@@ -265,8 +279,13 @@ pub(crate) struct Body {
     /// Whether the text is `complete`: it prints every call the function's
     /// graph holds.
     pub complete: bool,
+    /// The lines of `returns`.
+    return_lines: Vec<usize>,
+    /// The order its lines run in, where that is known.
+    pub order: Option<places::Lines>,
     /// While it is read.
     ranges: Ranges,
+    line: usize,
 }
 
 fn ident_byte(byte: u8) -> bool {
@@ -480,6 +499,22 @@ impl<'l> Line<'l> {
         u64::from_str_radix(name, 16).ok()
     }
 
+    /// The address inside a global that is all of `range`
+    /// (`((uint64_t)&_ZTV1T + 0x10)`, one token).
+    fn inside(&self, range: &Range<usize>) -> Option<u64> {
+        let index = (0..self.tokens.len()).find(|&index| self.span(index) == *range)?;
+        let token = &self.tokens[index];
+        match token.entity {
+            Some(EntityRef::Address { address })
+                if token.kind == TokenKind::Global
+                    && self.text[range.clone()].starts_with("((uint64_t)&") =>
+            {
+                Some(address)
+            }
+            _ => None,
+        }
+    }
+
     /// The global `range` is the address of (`&g`). The token of an address
     /// holds the `&`, and a conversion before it.
     fn address(&self, range: &Range<usize>) -> Option<u64> {
@@ -511,6 +546,58 @@ pub(crate) fn converts(name: &str) -> bool {
     matches!(name, "__RTDynamicCast" | "__dynamic_cast")
 }
 
+/// What a function does to the object its first argument points to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Life {
+    /// A constructor: it is one of that class from there on.
+    Begins,
+    /// A destructor or a deallocation.
+    Ends,
+}
+
+/// What the function called `name` does to the object it is given.
+pub(crate) fn life(name: &str) -> Option<Life> {
+    if name.contains("::~")
+        || name.starts_with("operator delete")
+        || matches!(
+            name,
+            "free" | "_free_base" | "_free_dbg" | "_ZdlPv" | "_ZdlPvm"
+        )
+    {
+        return Some(Life::Ends);
+    }
+    // `N::T<A>::T<A>`, by the names without the arguments.
+    let mut depth = 0usize;
+    let plain: String = name
+        .chars()
+        .filter(|&c| {
+            depth += usize::from(c == '<');
+            let shown = depth == 0;
+            depth -= usize::from(c == '>' && depth > 0);
+            shown
+        })
+        .collect();
+    let (scope, last) = plain.rsplit_once("::")?;
+    (scope.rsplit("::").next() == Some(last)).then_some(Life::Begins)
+}
+
+/// Whether the variable at `range` of `text` is only asked to be null.
+fn null_test(text: &str, range: &Range<usize>) -> bool {
+    let (before, after) = (&text[..range.start], &text[range.end..]);
+    let ended = |rest: &str| rest.starts_with([')', ' ', ';', ',']);
+    let compared = [" == 0", " != 0"]
+        .iter()
+        .any(|test| after.strip_prefix(test).is_some_and(ended));
+    let operand = before.ends_with(['(', '!'])
+        || before.ends_with("&& ")
+        || before.ends_with("|| ")
+        || before.ends_with("= ")
+        || before.ends_with("return ");
+    let whole = (before.ends_with('!') || before.ends_with("if (") || before.ends_with("while ("))
+        && after.starts_with(')');
+    operand && compared || whole
+}
+
 impl Body {
     /// The evidence in `lines`, the stored lines of the function at
     /// `entry`. `pointer_bytes` is the ABI's pointer size.
@@ -520,12 +607,17 @@ impl Body {
             ..Body::default()
         };
         let mut header = false;
-        for line in lines.iter().take(MAX_LINES) {
+        for (at, line) in lines.iter().take(MAX_LINES).enumerate() {
+            body.line = at;
             if !header && let Some(ends) = fields::parameter_ends(line, entry) {
                 header = true;
                 body.declared = true;
                 body.header(line, &ends, pointer_bytes);
                 body.ranges = Ranges::read(&lines[..lines.len().min(MAX_LINES)], &body.params);
+                if lines.len() <= MAX_LINES {
+                    let text: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+                    body.order = places::Lines::read(&text, at);
+                }
                 continue;
             }
             body.line(line, pointer_bytes);
@@ -639,6 +731,9 @@ impl Body {
         }
         // Calls, by the start of their callee.
         let mut calls: Vec<(usize, usize, usize)> = Vec::new();
+        // What each variable of the line is there for.
+        let mut events: BTreeMap<usize, Event> = BTreeMap::new();
+        let mut passed: Vec<(usize, usize, usize)> = Vec::new();
         let mut found: Vec<(Range<usize>, Callee)> = Vec::new();
         for index in 0..line.tokens.len() {
             let token = line.tokens[index];
@@ -674,11 +769,15 @@ impl Body {
                 doubtful |= unsure || &text[range.clone()] == "?";
                 let range = line.uncast(range, pointer_bytes);
                 globals.push(line.address(&range).filter(|_| !unsure));
-                args.push(
-                    line.lone(&range)
-                        .filter(|&found| line.variable(found) && !unsure)
-                        .map(|found| text[line.span(found)].to_owned()),
-                );
+                let lone = line.lone(&range).filter(|&found| line.variable(found));
+                if let Some(found) = lone {
+                    events.insert(found, Event::Passed);
+                }
+                let lone = lone.filter(|_| !unsure);
+                if let Some(found) = lone {
+                    passed.push((self.calls.len(), args.len(), found));
+                }
+                args.push(lone.map(|found| text[line.span(found)].to_owned()));
             }
             let statement = text[close + 1..].trim_start().starts_with(';')
                 && statement_start(text[..range.start].trim_end());
@@ -690,6 +789,8 @@ impl Body {
                 converts: converts(&text[range.clone()]),
                 doubtful,
                 open,
+                line: self.line,
+                life: life(&text[range.clone()]),
                 sites: Vec::new(),
                 kept: if statement {
                     Kept::Discarded
@@ -711,14 +812,13 @@ impl Body {
         {
             self.calls[call].sites = direct;
         }
-        for &(_, _, call) in &calls {
-            for (index, arg) in self.calls[call].args.clone().into_iter().enumerate() {
-                if let Some(name) = arg {
-                    self.var(&name).sinks.push(Sink::Argument { call, index });
-                }
-            }
+        for (call, index, token) in passed {
+            let var = self.var(&text[line.span(token)]);
+            events.insert(token, Event::Sink(var.sinks.len()));
+            var.sinks.push(Sink::Argument { call, index });
         }
         // Writes.
+        let mut nested = std::collections::BTreeSet::new();
         for index in 0..line.tokens.len() {
             if !line.variable(index) {
                 continue;
@@ -754,10 +854,17 @@ impl Body {
             if let Write::Result(call) = write {
                 self.calls[call].kept = Kept::Assigned(name.clone());
             }
-            self.var(&name).writes.push(write);
+            if !is_declared && !text[..line.span(index).start].trim().is_empty() {
+                nested.insert(index);
+            }
+            let var = self.var(&name);
+            events.insert(index, Event::Write(var.writes.len()));
+            var.writes.push(write);
         }
         // `g = v;` and `<access through w> = v;`.
-        self.store(&line, indent, pointer_bytes);
+        if let Some((token, event)) = self.store(&line, indent, pointer_bytes) {
+            events.insert(token, event);
+        }
         // What is accessed through each variable.
         for index in 0..line.tokens.len() {
             if !line.variable(index) || declared.contains(&index) {
@@ -774,6 +881,27 @@ impl Body {
             };
             let found =
                 fields::occurrence(text, range.start, range.len(), &declared, &self.structs);
+            if let Use::Access { access, .. } | Use::Address(access) = &found.shown {
+                let bytes = match &found.shown {
+                    Use::Access { address: false, .. } => fields::spelling_bytes(&access.spelling),
+                    _ => Some(0),
+                };
+                let end = bytes
+                    .and_then(|bytes| access.offset.checked_add(i64::try_from(bytes).ok()?))
+                    .unwrap_or(i64::MAX);
+                let started = access.offset < 8
+                    && end > 0
+                    && matches!(&found.shown, Use::Access { address: false, .. })
+                    && written(text, found.start, found.end, false);
+                let event = if started {
+                    Event::Started
+                } else if access.offset < 0 {
+                    Event::Use(i64::MAX)
+                } else {
+                    Event::Use(end)
+                };
+                events.entry(index).or_insert(event);
+            }
             let (offset, bytes) = match &found.shown {
                 Use::Access {
                     access,
@@ -813,12 +941,47 @@ impl Body {
                 Returned::Null
             } else if let Some(found) = line.lone(&value).filter(|&found| line.variable(found)) {
                 let name = text[line.span(found)].to_owned();
-                self.var(&name).sinks.push(Sink::Returned);
+                let var = self.var(&name);
+                events.insert(found, Event::Sink(var.sinks.len()));
+                var.sinks.push(Sink::Returned);
                 Returned::Var(name)
             } else {
                 Returned::Other
             };
             self.returns.push(returned);
+            self.return_lines.push(self.line);
+        }
+        let sure = places::runs_whole(code.as_deref().unwrap_or(text));
+        for index in 0..line.tokens.len() {
+            let range = line.span(index);
+            if !line.variable(index) || declared.contains(&index) && !events.contains_key(&index) {
+                continue;
+            }
+            if !events.contains_key(&index) && null_test(text, &range) {
+                let code = code.as_deref().unwrap_or(text);
+                if let Some(event) = places::null_branch(code, &text[range.clone()]) {
+                    events.insert(index, event);
+                } else {
+                    continue;
+                }
+            }
+            // Where its value is copied to, and what is computed from it, the
+            // type goes along. `x = v = f();` writes it.
+            let event = events.remove(&index).unwrap_or_else(|| {
+                let after = text[range.end..].trim_start();
+                if after.starts_with("= ") {
+                    Event::Write(usize::MAX)
+                } else {
+                    Event::Use(i64::MAX)
+                }
+            });
+            let place = Place {
+                line: self.line,
+                sure,
+                nested: nested.contains(&index),
+                event,
+            };
+            self.var(&text[range]).places.push(place);
         }
     }
 
@@ -873,26 +1036,30 @@ impl Body {
 
     /// The sink of a statement `<place> = v;` whose place is a global or
     /// a pointer-wide access through one variable, and `v` one variable.
-    fn store(&mut self, line: &Line<'_>, indent: usize, pointer_bytes: u64) {
+    /// Which variable that is a sink of, by its token.
+    fn store(
+        &mut self,
+        line: &Line<'_>,
+        indent: usize,
+        pointer_bytes: u64,
+    ) -> Option<(usize, Event)> {
         let text = line.text;
-        let Some(equals) = top_level_assignment(text, indent) else {
-            return;
-        };
+        let equals = top_level_assignment(text, indent)?;
         let place = indent..text[..equals].trim_end().len();
         let start = equals + 1;
         let end = expression_end(text, start);
         if !text[end..].trim_start().starts_with(';') {
-            return;
+            return None;
         }
         let (value, doubtful) = bare(text, start..end);
         if doubtful || value.is_empty() {
-            return;
+            return None;
         }
         let value = line.uncast(value, pointer_bytes);
-        let table = line.address(&value);
+        let table = line.address(&value).or_else(|| line.inside(&value));
         let found = line.lone(&value).filter(|&found| line.variable(found));
         if found.is_none() && table.is_none() {
-            return;
+            return None;
         }
         let sink = if let Some(at) = line.lone(&place).and_then(|token| line.global(token)) {
             Sink::Global(at)
@@ -900,12 +1067,12 @@ impl Body {
             let mut inside = (0..line.tokens.len())
                 .filter(|&index| line.variable(index) && place.contains(&line.span(index).start));
             let (Some(base), None) = (inside.next(), inside.next()) else {
-                return;
+                return None;
             };
             let span = line.span(base);
             let base = &text[span.clone()];
             let Some(declared) = self.decls.get(base).and_then(|decl| decl.declared.clone()) else {
-                return;
+                return None;
             };
             let found = fields::occurrence(text, span.start, span.len(), &declared, &self.structs);
             match found.shown {
@@ -922,18 +1089,26 @@ impl Body {
                         offset: access.offset,
                     }
                 }
-                _ => return,
+                _ => return None,
             }
         };
         match (found, table, sink) {
             (Some(found), _, sink) => {
-                let name = text[line.span(found)].to_owned();
-                self.var(&name).sinks.push(sink);
+                let var = self.var(&text[line.span(found)]);
+                var.sinks.push(sink);
+                Some((found, Event::Sink(var.sinks.len() - 1)))
             }
             (None, Some(table), Sink::Store { base, offset: 0 }) => {
-                self.var(&base).sinks.push(Sink::Begins(table));
+                let token = (0..line.tokens.len()).find(|&index| {
+                    line.variable(index)
+                        && text[line.span(index)] == base
+                        && line.span(index).start < equals
+                })?;
+                let var = self.var(&base);
+                var.sinks.push(Sink::Begins(table));
+                Some((token, Event::Sink(var.sinks.len() - 1)))
             }
-            _ => {}
+            _ => None,
         }
     }
 
@@ -1256,6 +1431,11 @@ pub(crate) trait Facts {
     fn has_virtual(&self, _pointer: &Ty, _offset: i64) -> bool {
         false
     }
+    /// What the function at `address` does to the object its first argument
+    /// points to.
+    fn life(&self, _address: u64) -> Option<Life> {
+        None
+    }
     /// Parameter `index` of the virtual function whose entry is at `offset`
     /// of the table an object of `pointer` begins with, for a call printed
     /// with `count` arguments.
@@ -1283,6 +1463,11 @@ pub struct Solved {
     pub conflicts: BTreeMap<String, Vec<Ty>>,
     /// The function's result, from its own `return` statements.
     pub returned: Option<Fact>,
+    /// The types shown for single lines only, stronger than the variable's.
+    pub lines: BTreeMap<String, BTreeMap<usize, Fact>>,
+    /// The type every value of a variable is shown to be of: what is written
+    /// says it, or each run takes it as one afterwards.
+    pub always: BTreeMap<String, Fact>,
 }
 
 enum Evaluated {
@@ -1304,11 +1489,55 @@ struct Solver<'b, 'f> {
     seeds: HashMap<usize, Option<Fact>>,
     callee_params: HashMap<(usize, usize), Option<Fact>>,
     callee_returns: HashMap<usize, Option<Fact>>,
+    ways: HashMap<String, Option<std::rc::Rc<Ways>>>,
+}
+
+/// The types found so far: of whole variables, and of the lines a stronger
+/// one is shown for.
+#[derive(Default)]
+struct Found {
+    vars: BTreeMap<String, Fact>,
+    lines: BTreeMap<String, BTreeMap<usize, Fact>>,
+}
+
+/// What one pass finds, with the types that disagree and [`Solved::always`].
+#[derive(Default)]
+struct Pass {
+    found: Found,
+    conflicts: BTreeMap<String, Vec<Ty>>,
+    always: BTreeMap<String, Fact>,
+}
+
+/// Where a type is shown to hold of a variable.
+struct Held {
+    ty: Ty,
+    /// At every use.
+    used: bool,
+    /// Of each value written to it.
+    always: bool,
+    /// On each line of its [`Ways`].
+    lines: Vec<bool>,
+}
+
+/// What is known of a variable in one pass.
+struct Known<'k> {
+    var: &'k Evidence,
+    /// What the value it starts with gives, for a parameter, and each write.
+    start: Option<Evaluated>,
+    writes: Vec<Evaluated>,
+    /// What each sink takes it as.
+    sinks: Vec<Option<Fact>>,
+    /// A write not typed so far may be of a type yet to be found.
+    trusting: bool,
 }
 
 impl Solver<'_, '_> {
-    fn known(&self, var: &str, found: &BTreeMap<String, Fact>) -> Option<Fact> {
-        self.stated.get(var).or_else(|| found.get(var)).cloned()
+    fn known(&self, var: &str, found: &Found, line: usize) -> Option<Fact> {
+        self.stated
+            .get(var)
+            .or_else(|| found.lines.get(var).and_then(|lines| lines.get(&line)))
+            .or_else(|| found.vars.get(var))
+            .cloned()
     }
 
     fn seed(&mut self, index: usize) -> Option<Fact> {
@@ -1323,12 +1552,7 @@ impl Solver<'_, '_> {
         found
     }
 
-    fn argument(
-        &mut self,
-        call: usize,
-        index: usize,
-        found: &BTreeMap<String, Fact>,
-    ) -> Option<Fact> {
+    fn argument(&mut self, call: usize, index: usize, found: &Found, line: usize) -> Option<Fact> {
         if let Some(known) = self.callee_params.get(&(call, index)) {
             return known.clone();
         }
@@ -1339,7 +1563,7 @@ impl Solver<'_, '_> {
             // By what the object is found to be so far.
             Callee::Slot { table, offset } => {
                 let object = self.body.object(table)?;
-                let Evaluated::Typed(object) = self.evaluate(&object, found) else {
+                let Evaluated::Typed(object) = self.evaluate(&object, found, line) else {
                     return None;
                 };
                 let ty = self
@@ -1373,7 +1597,7 @@ impl Solver<'_, '_> {
         found
     }
 
-    fn result(&mut self, call: usize, found: &BTreeMap<String, Fact>) -> Option<Fact> {
+    fn result(&mut self, call: usize, found: &Found, line: usize) -> Option<Fact> {
         if let Some(known) = self.callee_returns.get(&call) {
             return known.clone();
         }
@@ -1381,7 +1605,7 @@ impl Solver<'_, '_> {
             Callee::At(address) => *address,
             slot @ Callee::Slot { table, offset } => {
                 let object = self.body.object(table)?;
-                let Evaluated::Typed(object) = self.evaluate(&object, found) else {
+                let Evaluated::Typed(object) = self.evaluate(&object, found, line) else {
                     return None;
                 };
                 let ty = self
@@ -1451,7 +1675,8 @@ impl Solver<'_, '_> {
         &self,
         terms: &[(i64, Option<Write>, Bounds)],
         offset: i64,
-        found: &BTreeMap<String, Fact>,
+        found: &Found,
+        line: usize,
     ) -> (Vec<(i64, Option<Write>, Bounds)>, i64) {
         let mut terms = terms.to_vec();
         let mut total = offset;
@@ -1463,7 +1688,7 @@ impl Solver<'_, '_> {
                     let Some(Write::Copy(name)) = write else {
                         return None;
                     };
-                    if *scale != 1 || self.known(name, found).is_some() {
+                    if *scale != 1 || self.known(name, found, line).is_some() {
                         return None;
                     }
                     let var = self.body.vars.get(name).filter(|var| !var.mixed)?;
@@ -1491,17 +1716,17 @@ impl Solver<'_, '_> {
         (terms, total)
     }
 
-    fn evaluate(&mut self, write: &Write, found: &BTreeMap<String, Fact>) -> Evaluated {
+    fn evaluate(&mut self, write: &Write, found: &Found, line: usize) -> Evaluated {
         match write {
-            Write::Copy(source) => match self.known(source, found) {
+            Write::Copy(source) => match self.known(source, found, line) {
                 Some(fact) => Evaluated::Typed(fact.then(format!("copy of {source}"))),
                 None => Evaluated::Unknown,
             },
             Write::Load { base, offset } => {
-                let Some(fact) = self.known(base, found) else {
+                let Some(fact) = self.known(base, found, line) else {
                     // Through a variable that holds a sum.
                     let terms = [(1, Some(Write::Copy(base.clone())), Bounds::default())];
-                    let (terms, offset) = self.spread(&terms, *offset, found);
+                    let (terms, offset) = self.spread(&terms, *offset, found, line);
                     if terms.len() < 2 {
                         return Evaluated::Unknown;
                     }
@@ -1510,7 +1735,7 @@ impl Solver<'_, '_> {
                         offset,
                         load: true,
                     };
-                    return self.evaluate(&load, found);
+                    return self.evaluate(&load, found, line);
                 };
                 match self.facts.member(&fact.ty, *offset, self.pointer_bytes) {
                     Some((ty, name)) if self.facts.travels(&ty) => Evaluated::Typed(Fact {
@@ -1521,7 +1746,7 @@ impl Solver<'_, '_> {
                 }
             }
             Write::Through { base, offsets } => {
-                let Some(fact) = self.known(base, found) else {
+                let Some(fact) = self.known(base, found, line) else {
                     return Evaluated::Unknown;
                 };
                 let mut fact = fact.clone();
@@ -1548,12 +1773,12 @@ impl Solver<'_, '_> {
                 offset,
                 load,
             } => {
-                let (terms, offset) = self.spread(terms, *offset, found);
+                let (terms, offset) = self.spread(terms, *offset, found, line);
                 let (terms, offset) = (&terms, &offset);
                 let mut base: Option<(usize, Fact)> = None;
                 for (index, (_, write, _)) in terms.iter().enumerate() {
                     if let Some(write) = write
-                        && let Evaluated::Typed(fact) = self.evaluate(write, found)
+                        && let Evaluated::Typed(fact) = self.evaluate(write, found, line)
                     {
                         // Two addresses: which one the other is added to
                         // is not said.
@@ -1596,7 +1821,7 @@ impl Solver<'_, '_> {
                     chain: fact.then(step.to_owned()).chain,
                 })
             }
-            Write::Result(call) => match self.result(*call, found) {
+            Write::Result(call) => match self.result(*call, found, line) {
                 Some(fact) => Evaluated::Typed(fact),
                 None => Evaluated::Unknown,
             },
@@ -1652,6 +1877,48 @@ impl Solver<'_, '_> {
                     .is_some_and(|size| self.facts.member(&derived.ty, *offset, size).is_some())
             }))
         .then_some(derived)
+    }
+
+    /// What the place `sink` takes the variable `name` as.
+    fn taken(&mut self, name: &str, sink: &Sink, found: &Found, line: usize) -> Option<Fact> {
+        match sink {
+            Sink::Begins(at) => {
+                let ty = self.facts.object_of(*at)?;
+                self.facts.travels(&ty).then(|| Fact {
+                    ty,
+                    chain: vec![format!("begins with the class's table at 0x{at:x}")],
+                })
+            }
+            Sink::Argument { call, index } => {
+                // A virtual function takes the object as what the variable
+                // was found to be: that shows nothing of it.
+                if let Callee::Slot { table, .. } = &self.body.calls[*call].callee
+                    && self.body.object(table) == Some(Write::Copy(name.to_owned()))
+                {
+                    return None;
+                }
+                self.argument(*call, *index, found, line)
+            }
+            Sink::Returned => self
+                .own_return
+                .as_ref()
+                .map(|fact| fact.then("returned".into())),
+            Sink::Global(at) => self
+                .global(*at, false)
+                .map(|fact| fact.then("stored into it".into())),
+            Sink::Store { base, offset } => {
+                let fact = self.known(base, found, line)?;
+                match self.facts.member(&fact.ty, *offset, self.pointer_bytes) {
+                    Some((ty, member)) if self.facts.travels(&ty) => Some(Fact {
+                        ty,
+                        chain: fact
+                            .then(format!("stored into member {member} of {base}"))
+                            .chain,
+                    }),
+                    _ => None,
+                }
+            }
+        }
     }
 
     /// The class of the object `var` points to, by the tables the text stores
@@ -1742,82 +2009,314 @@ impl Solver<'_, '_> {
             .copied()
     }
 
+    /// Whether `outer` is `inner`, or a class that begins with it.
+    fn is_a(&self, outer: &Ty, inner: &Ty) -> bool {
+        self.facts.same(outer, inner) || self.facts.begins(outer, inner)
+    }
+
+    /// Whether the write `write` gives a value of `ty`.
+    fn gives(&self, known: &Known<'_>, value: &Evaluated, write: Option<&Write>, ty: &Ty) -> bool {
+        match value {
+            Evaluated::Typed(fact) => self.is_a(&fact.ty, ty),
+            Evaluated::Null => true,
+            Evaluated::Unknown => {
+                known.trusting
+                    && matches!(
+                        write,
+                        Some(
+                            Write::Copy(_)
+                                | Write::Load { .. }
+                                | Write::Through { .. }
+                                | Write::Scaled { .. }
+                        )
+                    )
+            }
+            Evaluated::Modified => false,
+        }
+    }
+
+    /// The lines with the variable, where their order is known.
+    fn ways(&mut self, name: &str, var: &Evidence) -> Option<std::rc::Rc<Ways>> {
+        if let Some(ways) = self.ways.get(name) {
+            return ways.clone();
+        }
+        let order = self.body.order.as_ref();
+        let ways = order
+            .and_then(|order| Ways::of(&var.places, order))
+            .map(std::rc::Rc::new);
+        self.ways.insert(name.to_owned(), ways.clone());
+        ways
+    }
+
+    /// Where the type `ty` is shown to hold of the variable: by what is
+    /// written to it, or by the places that take it as one, each for the
+    /// lines every way to which passes it ([`places`]).
+    fn held(&mut self, known: &Known<'_>, ways: Option<&Ways>, ty: &Ty) -> Held {
+        // An object that begins with the address of its class's table.
+        let starts = self.facts.has_virtual(ty, 0)
+            || self
+                .facts
+                .member(ty, 0, self.pointer_bytes)
+                .is_some_and(|(_, name)| name.ends_with("__vftable") || name.contains("_vptr"));
+        // Two classes of which neither is the other's base are said of two
+        // objects.
+        let related = |fact: &Fact| self.is_a(&fact.ty, ty) || self.is_a(ty, &fact.ty);
+        let given = known.start.iter().chain(&known.writes);
+        let given = given.filter_map(|value| match value {
+            Evaluated::Typed(fact) => Some(fact),
+            _ => None,
+        });
+        let one = known.sinks.iter().flatten().chain(given).all(related);
+        let write = |at: usize| {
+            known
+                .writes
+                .get(at)
+                .is_some_and(|value| self.gives(known, value, known.var.writes.get(at), ty))
+        };
+        let start = known
+            .start
+            .as_ref()
+            .is_none_or(|value| self.gives(known, value, None, ty));
+        // It is one whatever the places say.
+        let written = start && (0..known.writes.len()).all(write);
+        let Some(ways) = ways else {
+            return Held {
+                ty: ty.clone(),
+                used: one && written,
+                always: one && written,
+                lines: Vec::new(),
+            };
+        };
+        let takes =
+            |at: usize| matches!(known.sinks.get(at), Some(Some(fact)) if self.is_a(&fact.ty, ty));
+        let of = |event: &Event| -> Option<bool> {
+            match event {
+                Event::Write(at) => Some(write(*at)),
+                Event::Sink(at) => {
+                    let fact = known.sinks.get(*at).and_then(Option::as_ref);
+                    let ended = match known.var.sinks.get(*at) {
+                        Some(Sink::Argument { call, index: 0 }) => {
+                            let call = &self.body.calls[*call];
+                            let callee = call.callee.address();
+                            let life = call
+                                .life
+                                .or_else(|| callee.and_then(|callee| self.facts.life(callee)));
+                            match life {
+                                Some(Life::Ends) => true,
+                                Some(Life::Begins) => !takes(*at),
+                                None => false,
+                            }
+                        }
+                        // It is of that class from there on.
+                        Some(Sink::Begins(_)) => !takes(*at),
+                        _ => false,
+                    };
+                    (!ended && fact.is_none_or(related)).then(|| takes(*at))
+                }
+                _ => Some(false),
+            }
+        };
+        let holds = ways.holds(start, starts, &of);
+        let becomes = ways.becomes(&takes, &|event| match event {
+            Event::Sink(at) => {
+                matches!(known.var.sinks.get(*at), Some(Sink::Begins(_)))
+                    && !matches!(known.sinks.get(*at), Some(Some(fact)) if related(fact))
+            }
+            Event::Started => starts,
+            _ => false,
+        });
+        let comes = ways.comes(&takes);
+        let mut lines = Vec::new();
+        let mut used = one;
+        let mut always = one && (start || ways.entered(&comes));
+        for (at, line) in ways.lines().iter().enumerate() {
+            // `if ((v = f()) != 0 && v->x)`: the uses may follow the write.
+            let nested = line
+                .iter()
+                .filter(|place| place.nested)
+                .all(|place| of(&place.event) == Some(true));
+            // Something other than a table is stored where its table is.
+            let over = starts && line.iter().any(|place| place.event == Event::Started);
+            let held = holds[at] && nested && !over && (written || !becomes[at]);
+            lines.push(held);
+            for place in line {
+                match &place.event {
+                    Event::Write(_) => {
+                        always &= of(&place.event) == Some(true) || comes[at].1;
+                    }
+                    Event::Null { .. } => {}
+                    Event::Sink(sink) => used &= held || takes(*sink),
+                    Event::Use(_) | Event::Passed | Event::Started => used &= held,
+                }
+            }
+        }
+        Held {
+            ty: ty.clone(),
+            used: used || one && written,
+            always: always || one && written,
+            lines,
+        }
+    }
+
+    /// The strongest type that holds on each line the variable is read on,
+    /// where one has all that the line reads of it.
+    fn by_line(&self, ways: &Ways, held: &[Held], everything: &[Fact]) -> BTreeMap<usize, Fact> {
+        let mut found = BTreeMap::new();
+        for (at, line) in ways.lines().iter().enumerate() {
+            let read = line
+                .iter()
+                .any(|place| !matches!(place.event, Event::Null { .. }));
+            let written = |place: &Place| matches!(place.event, Event::Write(_));
+            if !read || line.iter().any(written) {
+                continue;
+            }
+            let here: Vec<&Held> = held.iter().filter(|held| held.lines[at]).collect();
+            let Some(best) = here
+                .iter()
+                .find(|best| here.iter().all(|other| self.is_a(&best.ty, &other.ty)))
+            else {
+                continue;
+            };
+            let size = self.facts.pointee_size(&best.ty);
+            let has = |place: &Place| match place.event {
+                Event::Use(i64::MAX) => true,
+                Event::Use(high) => {
+                    size.is_none_or(|size| u64::try_from(high).is_ok_and(|high| high <= size))
+                }
+                _ => true,
+            };
+            if let Some(fact) = everything
+                .iter()
+                .find(|fact| self.facts.same(&fact.ty, &best.ty))
+                .filter(|_| line.iter().all(has))
+            {
+                found.insert(line[0].line, fact.clone());
+            }
+        }
+        found
+    }
+
     /// One pass: each variable's type from the types `found` so far. With
     /// `strict`, a variable written by more than one value keeps a type
     /// only when every write gives it.
-    fn pass(
-        &mut self,
-        found: &BTreeMap<String, Fact>,
-        strict: bool,
-    ) -> (BTreeMap<String, Fact>, BTreeMap<String, Vec<Ty>>) {
-        let mut next = BTreeMap::new();
-        let mut conflicts = BTreeMap::new();
+    fn pass(&mut self, found: &Found, strict: bool) -> Pass {
+        let mut next = Pass::default();
         let body = self.body;
         for (name, var) in &body.vars {
             if var.mixed || self.typed.contains(name) || !body.holds_pointer(name) {
                 continue;
             }
-            let mut offered: Vec<Fact> = Vec::new();
-            let mut writes: Vec<Evaluated> = Vec::new();
             // A parameter holds the value its callers pass before any
             // write.
             let seed = var.param.and_then(|index| self.seed(index));
-            if var.param.is_some() || var.kind == Some(TokenKind::Param) {
-                writes.push(match seed {
+            let start =
+                (var.param.is_some() || var.kind == Some(TokenKind::Param)).then(|| match seed {
                     Some(fact) => Evaluated::Typed(fact.then("passed by every caller".into())),
                     None => Evaluated::Unknown,
                 });
+            // The lines of the writes and the sinks.
+            let mut lines = (vec![0; var.writes.len()], vec![0; var.sinks.len()]);
+            for place in &var.places {
+                let line = match place.event {
+                    Event::Write(at) => lines.0.get_mut(at),
+                    Event::Sink(at) => lines.1.get_mut(at),
+                    _ => None,
+                };
+                if let Some(line) = line {
+                    *line = place.line;
+                }
             }
-            for write in &var.writes {
-                writes.push(self.evaluate(write, found));
-            }
+            let writes: Vec<Evaluated> = var
+                .writes
+                .iter()
+                .zip(&lines.0)
+                .map(|(write, &line)| self.evaluate(write, found, line))
+                .collect();
             if writes
                 .iter()
                 .any(|write| matches!(write, Evaluated::Modified))
             {
                 continue;
             }
+            let sinks: Vec<Option<Fact>> = var
+                .sinks
+                .iter()
+                .zip(&lines.1)
+                .map(|(sink, &line)| self.taken(name, sink, found, line))
+                .collect();
+            let known = Known {
+                var,
+                start,
+                writes,
+                sinks,
+                trusting: !strict,
+            };
+            let writes: Vec<&Evaluated> = known.start.iter().chain(&known.writes).collect();
+            let mut offered: Vec<Fact> = Vec::new();
             for write in &writes {
                 if let Evaluated::Typed(fact) = write {
                     offered.push(fact.clone());
                 }
             }
+            let everything: Vec<Fact> = offered
+                .iter()
+                .chain(known.sinks.iter().flatten())
+                .cloned()
+                .collect();
+            let ways = self.ways(name, var);
+            let mut held: Vec<Held> = Vec::new();
+            for fact in &everything {
+                if !held.iter().any(|held| self.facts.same(&held.ty, &fact.ty)) {
+                    held.push(self.held(&known, ways.as_deref(), &fact.ty));
+                }
+            }
+            let mut by_line = ways
+                .as_deref()
+                .map(|ways| self.by_line(ways, &held, &everything))
+                .unwrap_or_default();
+            // The one all its values are of. A variable the text reads
+            // before the start or past the end of what the type points to
+            // holds something else (a larger structure that begins with it,
+            // say).
+            let whole = |facts: &dyn Facts, ty: &Ty| {
+                var.reach.is_none_or(|(low, high)| {
+                    low >= 0
+                        && facts
+                            .pointee_size(ty)
+                            .is_none_or(|size| u64::try_from(high).is_ok_and(|high| high <= size))
+                })
+            };
+            let certain: Vec<&Held> = held.iter().filter(|held| held.always).collect();
+            if let Some(best) = certain
+                .iter()
+                .find(|best| certain.iter().all(|other| self.is_a(&best.ty, &other.ty)))
+                && whole(self.facts, &best.ty)
+                && let Some(fact) = everything
+                    .iter()
+                    .find(|fact| self.facts.same(&fact.ty, &best.ty))
+            {
+                next.always.insert(name.clone(), fact.clone());
+            }
+            // The types that hold wherever the variable is used.
+            let holding = |facts: &dyn Facts, ty: &Ty| {
+                held.iter()
+                    .any(|held| held.used && facts.same(&held.ty, ty))
+            };
             // The most derived class whose table the text stores at it: its
             // constructor stores those of its bases first.
-            if let Some(object) = self.object(var) {
+            if let Some(object) = self.object(var)
+                && holding(self.facts, &object.ty)
+            {
                 offered.push(object);
             }
             let written = offered.len();
-            for sink in &var.sinks {
-                let fact = match sink {
-                    Sink::Begins(_) => None,
-                    Sink::Argument { call, index } => self.argument(*call, *index, found),
-                    Sink::Returned => self
-                        .own_return
-                        .as_ref()
-                        .map(|fact| fact.then("returned".into())),
-                    Sink::Global(at) => self
-                        .global(*at, false)
-                        .map(|fact| fact.then("stored into it".into())),
-                    Sink::Store { base, offset } => self.known(base, found).and_then(|fact| {
-                        match self.facts.member(&fact.ty, *offset, self.pointer_bytes) {
-                            Some((ty, member)) if self.facts.travels(&ty) => Some(Fact {
-                                ty,
-                                chain: fact
-                                    .then(format!("stored into member {member} of {base}"))
-                                    .chain,
-                            }),
-                            _ => None,
-                        }
-                    }),
-                };
-                offered.extend(fact);
-            }
+            offered.extend(known.sinks.iter().flatten().cloned());
             let mut types: Vec<&Fact> = Vec::new();
             for fact in &offered {
-                if !types
-                    .iter()
-                    .any(|known| self.facts.same(&known.ty, &fact.ty))
+                if holding(self.facts, &fact.ty)
+                    && !types
+                        .iter()
+                        .any(|known| self.facts.same(&known.ty, &fact.ty))
                 {
                     types.push(fact);
                 }
@@ -1828,6 +2327,9 @@ impl Solver<'_, '_> {
             // asked for.
             if types.len() > 1
                 && let Some(given) = offered[..written].iter().find(|given| {
+                    if !holding(self.facts, &given.ty) {
+                        return false;
+                    }
                     let holds = |outer: &Fact, inner: &Fact| {
                         self.facts.same(&outer.ty, &inner.ty)
                             || self.facts.begins(&outer.ty, &inner.ty)
@@ -1840,6 +2342,7 @@ impl Solver<'_, '_> {
             } else if types.len() > 1
                 && let Some(derived) =
                     self.derived(name, var, &offered[..written], &offered[written..])
+                && holding(self.facts, &derived.ty)
             {
                 types = vec![derived];
                 cast = true;
@@ -1848,9 +2351,21 @@ impl Solver<'_, '_> {
             {
                 types = vec![one];
                 cast = true;
+            } else if types.len() > 1 {
+                // The one all are.
+                let base = types
+                    .iter()
+                    .copied()
+                    .find(|base| types.iter().all(|other| self.is_a(&other.ty, &base.ty)));
+                types = base.map_or(types, |base| vec![base]);
             }
             match types.as_slice() {
-                [] => {}
+                [] => {
+                    if held.len() > 1 {
+                        next.conflicts
+                            .insert(name.clone(), held.into_iter().map(|held| held.ty).collect());
+                    }
+                }
                 [one] => {
                     let values = writes
                         .iter()
@@ -1865,28 +2380,42 @@ impl Solver<'_, '_> {
                         Evaluated::Null => true,
                         _ => false,
                     });
-                    // A variable the text reads before the start or past
-                    // the end of what the type points to holds something
-                    // else (a larger structure that begins with it, say).
-                    let fits = var.reach.is_none_or(|(low, high)| {
-                        low >= 0
-                            && self.facts.pointee_size(&one.ty).is_none_or(|size| {
-                                u64::try_from(high).is_ok_and(|high| high <= size)
-                            })
-                    });
+                    // What it is too small for is read where a stronger
+                    // type is shown.
+                    let fits = whole(self.facts, &one.ty)
+                        || var.reach.is_some_and(|(low, _)| low >= 0)
+                            && ways.is_some()
+                            && var.places.iter().all(|place| {
+                                let Event::Use(high) = place.event else {
+                                    return true;
+                                };
+                                let size = |ty: &Ty| self.facts.pointee_size(ty).unwrap_or(0);
+                                let has = |ty: &Ty| {
+                                    u64::try_from(high).is_ok_and(|high| high <= size(ty))
+                                };
+                                high == i64::MAX
+                                    || has(&one.ty)
+                                    || by_line.get(&place.line).is_some_and(|fact| has(&fact.ty))
+                            });
                     if fits && (!strict || values <= 1 || every) {
-                        next.insert(name.clone(), (*one).clone());
+                        next.found.vars.insert(name.clone(), (*one).clone());
                     }
                 }
                 more => {
-                    conflicts.insert(
+                    next.conflicts.insert(
                         name.clone(),
                         more.iter().map(|fact| fact.ty.clone()).collect(),
                     );
                 }
             }
+            if let Some(whole) = next.found.vars.get(name) {
+                by_line.retain(|_, fact| self.facts.begins(&fact.ty, &whole.ty));
+            }
+            if !by_line.is_empty() {
+                next.found.lines.insert(name.clone(), by_line);
+            }
         }
-        (next, conflicts)
+        next
     }
 }
 
@@ -1926,36 +2455,64 @@ pub(crate) fn solve(body: &Body, facts: &mut dyn Facts, pointer_bytes: u64) -> S
         seeds: HashMap::new(),
         callee_params: HashMap::new(),
         callee_returns: HashMap::new(),
+        ways: HashMap::new(),
     };
     // Grow from nothing, trusting writes not yet typed; then drop every
     // type a write of its variable does not give, until none is dropped.
-    let mut found = BTreeMap::new();
-    for _ in 0..MAX_ROUNDS {
-        let (next, _) = solver.pass(&found, false);
-        let same = next.len() == found.len()
-            && next
+    let mut found = Found::default();
+    let same = |facts: &dyn Facts, one: &BTreeMap<String, Fact>, two: &BTreeMap<String, Fact>| {
+        one.len() == two.len()
+            && one
                 .iter()
-                .zip(&found)
-                .all(|((a, x), (b, y))| a == b && solver.facts.same(&x.ty, &y.ty));
+                .zip(two)
+                .all(|((a, x), (b, y))| a == b && facts.same(&x.ty, &y.ty))
+    };
+    let same_lines = |facts: &dyn Facts, one: &Found, two: &Found| {
+        one.lines.len() == two.lines.len()
+            && one.lines.iter().zip(&two.lines).all(|((a, x), (b, y))| {
+                a == b
+                    && x.len() == y.len()
+                    && x.iter()
+                        .zip(y)
+                        .all(|((a, x), (b, y))| a == b && facts.same(&x.ty, &y.ty))
+            })
+    };
+    for _ in 0..MAX_ROUNDS {
+        let next = solver.pass(&found, false).found;
+        let done =
+            same(solver.facts, &next.vars, &found.vars) && same_lines(solver.facts, &next, &found);
         found = next;
-        if same {
+        if done {
             break;
         }
     }
     let mut conflicts;
+    let mut always;
     loop {
-        let (next, offered) = solver.pass(&found, true);
-        conflicts = offered;
-        let kept: BTreeMap<String, Fact> = next
-            .into_iter()
-            .filter(|(name, fact)| {
-                found
-                    .get(name)
-                    .is_some_and(|known| solver.facts.same(&known.ty, &fact.ty))
-            })
-            .collect();
-        let done = kept.len() == found.len();
-        found = kept;
+        let mut next = solver.pass(&found, true);
+        conflicts = next.conflicts;
+        always = next.always;
+        next.found.vars.retain(|name, fact| {
+            found
+                .vars
+                .get(name)
+                .is_some_and(|known| solver.facts.same(&known.ty, &fact.ty))
+        });
+        // What a line was found to have, or a base of it.
+        for (name, lines) in &mut next.found.lines {
+            let before = found.lines.get(name);
+            let whole = found.vars.get(name);
+            lines.retain(|line, fact| {
+                before
+                    .and_then(|before| before.get(line))
+                    .or(whole)
+                    .is_some_and(|known| solver.is_a(&known.ty, &fact.ty))
+            });
+        }
+        next.found.lines.retain(|_, lines| !lines.is_empty());
+        let done = same(solver.facts, &next.found.vars, &found.vars)
+            && same_lines(solver.facts, &next.found, &found);
+        found = next.found;
         if done {
             break;
         }
@@ -1963,10 +2520,10 @@ pub(crate) fn solve(body: &Body, facts: &mut dyn Facts, pointer_bytes: u64) -> S
     // The result: every `return` gives a typed variable or a null.
     let mut returned: Option<Fact> = None;
     let mut every = !body.returns.is_empty();
-    for value in &body.returns {
+    for (value, &line) in body.returns.iter().zip(&body.return_lines) {
         match value {
             Returned::Null => {}
-            Returned::Var(name) => match solver.known(name, &found) {
+            Returned::Var(name) => match solver.known(name, &found, line) {
                 Some(fact) => match &returned {
                     Some(known) if !solver.facts.same(&known.ty, &fact.ty) => every = false,
                     Some(_) => {}
@@ -1978,9 +2535,11 @@ pub(crate) fn solve(body: &Body, facts: &mut dyn Facts, pointer_bytes: u64) -> S
         }
     }
     Solved {
-        facts: found,
+        facts: found.vars,
+        lines: found.lines,
         conflicts,
         returned: returned.filter(|_| every),
+        always,
     }
 }
 
@@ -2122,6 +2681,10 @@ pub(crate) trait Stated {
     /// register: the address of the result where it comes back in memory.
     fn result(&self, signature: &super::model::Signature) -> Option<Ty> {
         signature.ret.clone()
+    }
+    /// See [`Facts::life`].
+    fn life(&self, _address: u64) -> Option<Life> {
+        None
     }
     /// Whether the function at `address` is the runtime's `dynamic_cast`.
     fn converts(&self, _address: u64) -> bool {
@@ -2269,7 +2832,17 @@ impl<'w> Propagator<'w> {
                 },
             };
             let solved = self.solve(caller, Mode::Full, depth)?;
-            let fact = match solved.facts.get(&var) {
+            // What it is when the call is made, and of a result what each
+            // run of the caller takes it as.
+            let shown = match index {
+                Some(_) => solved
+                    .lines
+                    .get(&var)
+                    .and_then(|lines| lines.get(&call.line))
+                    .or_else(|| solved.facts.get(&var)),
+                None => solved.always.get(&var),
+            };
+            let fact = match shown {
                 Some(fact) => fact.clone(),
                 None => {
                     let ty = self.stated.variables(caller, &text.artifact).remove(&var)?;
@@ -2359,8 +2932,10 @@ impl Facts for Function<'_, '_> {
         }
         let param = text.body.params.get(index)?.clone();
         let solved = self.propagator.solve(callee, Mode::Body, self.depth - 1)?;
+        // What the code takes it as on some ways only says nothing of what
+        // every caller passes.
         solved
-            .facts
+            .always
             .get(&param)
             .map(|fact| fact.then(format!("parameter {} of 0x{callee:x}", index + 1)))
     }
@@ -2462,6 +3037,10 @@ impl Facts for Function<'_, '_> {
 
     fn has_virtual(&self, pointer: &Ty, offset: i64) -> bool {
         self.propagator.stated.has_virtual(pointer, offset)
+    }
+
+    fn life(&self, address: u64) -> Option<Life> {
+        self.propagator.stated.life(address)
     }
 }
 

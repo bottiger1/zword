@@ -674,26 +674,24 @@ fn a_pdb_is_matched_by_guid_and_age() {
 
 /// `tests/fixtures/type_flow` (see its README): a type applied to one
 /// function's parameter is carried to the variables that hold the same
-/// value in its callers, to the result of a function a caller keeps in
-/// one, to the parameter every caller passes it in, and to a member loaded
-/// through it; removing the type removes all of it.
+/// value in its callers and to a member loaded through it, on the lines
+/// after the call that shows it; removing the type removes all of it.
+/// `make_dog` stores into the object before it returns it, and `groom`
+/// passes `pet` a pointer it did not pass to `feed` on one way: neither is
+/// shown to hold a `Dog` there.
 #[test]
 fn applied_types_travel_to_other_functions() {
     let struct_dog = "struct Dog { int legs; int age; struct Dog *next; long weight; };";
-    for (file, feed, functions, shown, register) in [
+    for (file, feed, functions, shown) in [
         (
             "../type_flow/dogs.so",
             "0x15e0",
             ["0x1610", "0x1600", "0x14d0", "0x1570", "0x15b0", "0x1520"],
             [
-                ("0x1610", "        v1->legs = 4;"),
-                ("0x1610", "        v1->age = rdi;"),
                 ("0x15e0", "    if (v1 != 0) v1->legs = 3;"),
-                ("0x1600", "    rdi->age = rdi->age + rsi;"),
                 ("0x14d0", "        v2->age = v2->age + 1;"),
                 ("0x1570", "    return /*?*/ (uint32_t)v1->legs;"),
             ],
-            "rdi",
         ),
         (
             "../type_flow/dogs.dll",
@@ -707,14 +705,10 @@ fn applied_types_travel_to_other_functions() {
                 "0x1800010a0",
             ],
             [
-                ("0x180001180", "        v1->legs = 4;"),
-                ("0x180001180", "        v1->age = rcx;"),
                 ("0x180001150", "    if (v1 != 0) v1->legs = 3;"),
-                ("0x180001170", "    rcx->age = rcx->age + rdx;"),
                 ("0x180001050", "        v2->age = v2->age + 1;"),
                 ("0x1800010e0", "    return /*?*/ (uint32_t)v1->legs;"),
             ],
-            "rcx",
         ),
     ] {
         let scratch = fixtures::Scratch::new("types-flow");
@@ -787,18 +781,11 @@ fn applied_types_travel_to_other_functions() {
                 "{answer}"
             );
         }
-        // The parameter every caller passes: the chain names the stated
-        // parameter first.
-        let pet = run(&store, &["decompile", &id, functions[1]]);
-        let row = &pet["types"]["propagated"]["variables"][0];
-        assert_eq!(row["variable"], register, "{pet}");
-        assert!(
-            row["chain"][0]
-                .as_str()
-                .unwrap()
-                .starts_with("parameter 1 of"),
-            "{pet}"
-        );
+        for unproven in &functions[..2] {
+            let answer = run(&store, &["decompile", &id, unproven]);
+            let text = answer["pseudocode"].as_str().unwrap();
+            assert!(!text.contains("struct Dog"), "{file} {unproven}: {text}");
+        }
         // A loaded member passed on is not a variable: nothing travels.
         let walk = run(&store, &["decompile", &id, functions[4]]);
         assert!(walk["types"].get("propagated").is_none(), "{walk}");
@@ -1050,7 +1037,7 @@ fn types_do_not_travel_through_what_happens_to_be_stored() {
             .map(|address| (*address, text(&store, path, address, &[])))
             .collect();
         texts.sort();
-        let answer = run(&store, &["decompile", path, "0x1610"]);
+        let answer = run(&store, &["decompile", path, "0x1570"]);
         assert!(
             answer["types"]["other_functions"]
                 .as_str()
@@ -1059,7 +1046,7 @@ fn types_do_not_travel_through_what_happens_to_be_stored() {
         );
         let id = answer["binary_id"].as_str().unwrap().to_owned();
         sweep(&store, &id);
-        let answer = run(&store, &["decompile", path, "0x1610"]);
+        let answer = run(&store, &["decompile", path, "0x1570"]);
         assert!(
             answer["types"]["other_functions"]["sweep_id"].is_string(),
             "{answer}"
@@ -2530,14 +2517,11 @@ fn a_computed_index_names_the_element() {
             }
         }
     }
-    // The pointer to the base class is used as the derived class: every
-    // call takes it so, and what is read are its members.
+    // The pointer to the base class goes to a function of the derived class
+    // after its last use: nothing says before that what it points to.
     let walk = msvc("walk");
-    assert!(
-        walk.contains("struct Thing *v1 = (struct Thing *)"),
-        "{walk}"
-    );
-    assert!(walk.contains("v1->flag == 3"), "{walk}");
+    assert!(!walk.contains("struct Thing"), "{walk}");
+    assert!(walk.contains("touch(v1, "), "{walk}");
     let before = msvc("at_before");
     let address = "float *v1 = (float *)&c->at[i - 1][slot];";
     assert!(before.contains(address), "{before}");

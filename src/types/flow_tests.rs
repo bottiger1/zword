@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::{Body, Kept, MAX_DEPTH, Mode, Propagator, Returned, Sink, Stated, Text, World, Write};
+use super::{
+    Body, Kept, Life, MAX_DEPTH, Mode, Propagator, Returned, Sink, Stated, Text, World, Write, life,
+};
 use crate::decompile::{
     CallSiteEvidence, SourceLine, SourceSpan,
     origin::Basis,
@@ -271,6 +273,14 @@ impl Stated for Types {
         })
     }
 
+    fn life(&self, address: u64) -> Option<Life> {
+        match address {
+            0x500 => Some(Life::Ends),
+            0x600 => Some(Life::Begins),
+            _ => None,
+        }
+    }
+
     fn has_virtual(&self, pointer: &Ty, offset: i64) -> bool {
         *pointer == named("Puppy") && self.puppy_slots.contains(&offset)
     }
@@ -405,9 +415,10 @@ fn a_callee_parameter_types_the_variable_passed_and_what_it_loads() {
         0x1000,
         &[
             ("void sub_1000(uint64_t rdi) {", None),
+            // What the call shows of it holds after it.
+            ("    sub_100(rdi);", Some(0x1010)),
             ("    uint64_t v1 = *(uint64_t*)(rdi + 8);", None),
             ("    uint64_t v2 = v1;", None),
-            ("    sub_100(rdi);", Some(0x1010)),
             ("}", None),
         ],
     );
@@ -473,8 +484,8 @@ fn a_variable_read_past_the_type_it_is_offered_stays_untyped() {
             0x1000,
             &[
                 (header, None),
-                (access, None),
                 ("    sub_100(rdi);", Some(0x1010)),
+                (access, None),
                 ("}", None),
             ],
         );
@@ -490,8 +501,8 @@ fn a_variable_read_past_the_type_it_is_offered_stays_untyped() {
         0x1000,
         &[
             ("void sub_1000(uint64_t rdi) {", None),
-            ("    uint32_t v1 = *(uint32_t*)(rdi + 0xc);", None),
             ("    sub_100(rdi);", Some(0x1010)),
+            ("    uint32_t v1 = *(uint32_t*)(rdi + 0xc);", None),
             ("}", None),
         ],
     );
@@ -1003,7 +1014,8 @@ fn the_tables_stored_in_an_object_say_its_class() {
     };
     let object = |lines: &[&str]| solved_lines(graph(), &mut Types::default(), lines);
     // The constructor of the base stores its table first; a destructor last.
-    for (first, second) in [("7000", "7100"), ("7100", "7000")] {
+    // The variable is what it is at each use: when the last one is stored.
+    for (first, second, class) in [("7000", "7100", "Dog"), ("7100", "7000", "Puppy")] {
         assert_eq!(
             object(&[
                 "void sub_1000() {",
@@ -1012,7 +1024,7 @@ fn the_tables_stored_in_an_object_say_its_class() {
                 &format!("    *(uint64_t*)v1 = (uint64_t)&g_{second};"),
                 "}",
             ]),
-            one("v1", named("Puppy"))
+            one("v1", named(class))
         );
     }
     // Two classes that are no bases of each other, a table that is not at
@@ -1125,4 +1137,323 @@ fn a_downcast_goes_as_far_as_the_text_reads() {
     assert_eq!(found(call, &[]), one("v1", named("Dog")));
     // Past the end of both: neither.
     assert_eq!(found("    v2 = *(uint64_t*)(v1 + 0x40);", &[]), Vec::new());
+}
+
+/// The variable, the line and the type that holds there.
+type LineTypes = Vec<(String, usize, Ty)>;
+
+/// The types shown for single lines of a function of these lines, and those
+/// of whole variables.
+fn placed(types: &mut Types, lines: &[&str]) -> (LineTypes, Vec<(String, Ty)>) {
+    let mut graph = Graph {
+        tables: HashMap::from([(0x7000, "Dog"), (0x7100, "Puppy"), (0x7200, "Cat")]),
+        ..Graph::default()
+    };
+    let read: Vec<SourceLine> = lines
+        .iter()
+        .map(|line| {
+            if let Some(start) = line.find("((uint64_t)&_ZTV") {
+                // One token, with the address the comment has.
+                let mut read = stored(line, None);
+                let end = start + line[start..].find(" /*").unwrap();
+                read.tokens.retain(|token| (token.start as usize) < start);
+                let mut token = read.tokens[0].clone();
+                token.kind = TokenKind::Global;
+                token.start = start as u32;
+                token.len = (end - start) as u16;
+                token.entity = Some(EntityRef::Address { address: 0x7200 });
+                read.tokens.push(token);
+                read
+            } else if line.contains("&g_") {
+                with_addresses(line)
+            } else {
+                stored(line, None)
+            }
+        })
+        .collect();
+    graph
+        .bodies
+        .insert(0x1000, Arc::new(Body::read(&read, 0x1000, 8)));
+    let mut propagator = Propagator::new(&graph, types, 8);
+    let solved = propagator.solve(0x1000, Mode::Full, MAX_DEPTH).unwrap();
+    let lines = solved.lines.iter().flat_map(|(name, lines)| {
+        lines
+            .iter()
+            .map(|(line, fact)| (name.clone(), *line, fact.ty.clone()))
+    });
+    let whole = solved
+        .facts
+        .iter()
+        .map(|(name, fact)| (name.clone(), fact.ty.clone()))
+        .collect();
+    (lines.collect(), whole)
+}
+
+/// `sub_100` takes a `Dog *`, `sub_200` a `Cat *`, `sub_300` a `Puppy *`.
+fn takers() -> Types {
+    Types::default()
+        .sign(FEED, None, &[named("Dog")])
+        .sign(PET, None, &[named("Cat")])
+        .sign(0x300, None, &[named("Puppy")])
+}
+
+/// `switch (a->kind)`: each arm converts the pointer to another class, and
+/// what one arm does says nothing of the others.
+#[test]
+fn an_argument_types_the_lines_it_is_on_every_way_to() {
+    let (lines, whole) = placed(
+        &mut takers(),
+        &[
+            "void sub_1000(uint64_t rdi) {",
+            "    if (*(uint32_t*)(rdi + 8) == 1) {",
+            "        sub_100(rdi);",
+            "        *(uint32_t*)(rdi + 0xc) = 1;",
+            "    } else {",
+            "        *(uint32_t*)(rdi + 0xc) = 2;",
+            "        sub_200(rdi);",
+            "        *(uint32_t*)(rdi + 0xc) = 3;",
+            "    }",
+            "    *(uint32_t*)(rdi + 0xc) = 4;",
+            "}",
+        ],
+    );
+    assert_eq!(whole, []);
+    assert_eq!(
+        lines,
+        [
+            ("rdi".into(), 3, named("Dog")),
+            ("rdi".into(), 7, named("Cat"))
+        ]
+    );
+}
+
+#[test]
+fn a_call_on_one_way_or_in_a_condition_types_nothing_after_it() {
+    for call in [
+        "    if (rsi != 0) sub_100(rdi);",
+        "    rsi = rsi != 0 && sub_100(rdi) != 0;",
+        "    rsi = rsi != 0 ? sub_100(rdi) : 0;",
+    ] {
+        let found = placed(
+            &mut takers(),
+            &[
+                "void sub_1000(uint64_t rdi, uint64_t rsi) {",
+                call,
+                "    *(uint32_t*)(rdi + 0xc) = 4;",
+                "}",
+            ],
+        );
+        assert_eq!(found, (vec![], vec![]), "{call}");
+    }
+}
+
+/// A stronger class shows on the lines after the call that asks for it; the
+/// variable is what it is at every use.
+#[test]
+fn a_variable_has_the_type_all_its_uses_have() {
+    let mut types = takers();
+    types.inside.insert(0x5008, named("Dog"));
+    let (lines, whole) = placed(
+        &mut types,
+        &[
+            "void sub_1000(uint64_t rdi) {",
+            "    uint64_t v1 = g_5008;",
+            "    *(uint32_t*)(v1 + 0xc) = 1;",
+            "    sub_300(v1);",
+            "    *(uint32_t*)(v1 + 0x1c) = 2;",
+            "}",
+        ],
+    );
+    assert_eq!(whole, one("v1", named("Dog")));
+    assert_eq!(lines, [("v1".into(), 4, named("Puppy"))]);
+}
+
+/// The allocation is a `Dog` on one way only.
+#[test]
+fn a_table_types_the_lines_after_its_store() {
+    let (lines, whole) = placed(
+        &mut Types::default(),
+        &[
+            "void sub_1000(uint64_t rdi) {",
+            "    uint64_t v1 = sub_900(rdi);",
+            "    if (rdi != 0) {",
+            "        *(uint32_t*)(v1 + 0xc) = 1;",
+            "        *(uint64_t*)v1 = (uint64_t)&g_7000;",
+            "        *(uint32_t*)(v1 + 0xc) = 2;",
+            "    }",
+            "    *(uint32_t*)(v1 + 0xc) = 3;",
+            "}",
+        ],
+    );
+    assert_eq!(whole, []);
+    assert_eq!(lines, [("v1".into(), 5, named("Dog"))]);
+}
+
+/// `new (p) Cat` over a `Dog`: the compiler leaves out the table of the
+/// `Animal` in the `Cat`, so what is stored before that of the `Cat` may
+/// be either's.
+#[test]
+fn a_table_of_another_class_ends_the_type() {
+    for (over, after) in [
+        ("    *(uint64_t*)v1 = (uint64_t)&g_7200;", Some("Cat")),
+        // As g++ has it, whose text names the group of tables.
+        (
+            "    *(uint64_t*)v1 = ((uint64_t)&_ZTV3Cat + 0x10) /* 0x7200 */;",
+            Some("Cat"),
+        ),
+        // A table the set has no class of.
+        ("    *(uint64_t*)v1 = (uint64_t)&g_7300;", None),
+    ] {
+        let (lines, whole) = placed(
+            &mut Types::default(),
+            &[
+                "void sub_1000(uint64_t rdi) {",
+                "    uint64_t v1 = sub_900(rdi);",
+                "    *(uint64_t*)v1 = (uint64_t)&g_7000;",
+                "    *(uint32_t*)(v1 + 0xc) = 1;",
+                over,
+                "    *(uint32_t*)(v1 + 0xc) = 2;",
+                "}",
+            ],
+        );
+        assert_eq!(whole, []);
+        let expected: Vec<_> = after
+            .map(|name| ("v1".to_owned(), 5, named(name)))
+            .into_iter()
+            .collect();
+        assert_eq!(lines, expected);
+    }
+}
+
+/// `union { Puppy p; Tag t; }`: a store where the table was ends the object.
+#[test]
+fn a_store_over_the_table_ends_the_type() {
+    let mut types = takers();
+    types.puppy_slots = vec![0];
+    let (lines, whole) = placed(
+        &mut types,
+        &[
+            "void sub_1000(uint64_t rdi) {",
+            "    sub_300(rdi);",
+            "    *(uint32_t*)(rdi + 0x1c) = 1;",
+            "    sub_300(rdi);",
+            // The compiler may store the members of the other one in any
+            // order.
+            "    *(uint32_t*)(rdi + 0x1c) = 2;",
+            "    *(uint32_t*)rdi = 3;",
+            "    *(uint32_t*)(rdi + 0x1c) = 4;",
+            "}",
+        ],
+    );
+    assert_eq!(whole, []);
+    assert_eq!(
+        lines,
+        [
+            ("rdi".into(), 2, named("Puppy")),
+            ("rdi".into(), 3, named("Puppy"))
+        ]
+    );
+}
+
+#[test]
+fn a_write_a_free_and_a_constructor_end_the_type() {
+    for between in [
+        "    rdi = sub_900(1);",
+        "    sub_500(rdi);",
+        // The constructor of a class nothing is known of.
+        "    sub_600(rdi);",
+    ] {
+        let (lines, whole) = placed(
+            &mut takers(),
+            &[
+                "void sub_1000(uint64_t rdi) {",
+                "    sub_100(rdi);",
+                "    *(uint32_t*)(rdi + 0xc) = 1;",
+                between,
+                "    *(uint32_t*)(rdi + 0xc) = 2;",
+                "}",
+            ],
+        );
+        assert_eq!(whole, [], "{between}");
+        assert!(
+            lines.contains(&("rdi".into(), 2, named("Dog"))),
+            "{between}"
+        );
+        assert!(lines.iter().all(|(_, line, _)| *line != 4), "{between}");
+    }
+}
+
+/// A null pointer is one of any class: `p = q ? new Dog : 0;`.
+#[test]
+fn where_the_variable_is_null_its_type_is_kept() {
+    let (_, whole) = placed(
+        &mut takers(),
+        &[
+            "uint64_t sub_1000(uint64_t rdi) {",
+            "    uint64_t v1 = sub_900(rdi);",
+            "    if (v1 != 0) {",
+            "        sub_100(v1);",
+            "    }",
+            "    *(uint64_t*)(rdi + 8) = v1;",
+            "    return v1;",
+            "}",
+        ],
+    );
+    assert_eq!(whole, one("v1", named("Dog")));
+}
+
+/// What a callee passes on after a return on another way is not what each
+/// caller passes it.
+#[test]
+fn a_parameter_is_of_the_type_each_run_takes_it_as() {
+    for (first, expected) in [
+        ("    if (rsi == 1) return;", None),
+        ("    if (rdi == 0) return;", Some("Dog")),
+        ("    rsi = 1;", Some("Dog")),
+        ("    rdi = sub_900(1);", None),
+    ] {
+        let graph = Graph::default()
+            .add(
+                0x1000,
+                &[
+                    ("void sub_1000(uint64_t rdi, uint64_t rsi) {", None),
+                    ("    sub_2000(rdi, rsi);", Some(0x1010)),
+                    ("    *(uint32_t*)(rdi + 0xc) = 1;", None),
+                    ("}", None),
+                ],
+            )
+            .add(
+                0x2000,
+                &[
+                    ("void sub_2000(uint64_t rdi, uint64_t rsi) {", None),
+                    (first, None),
+                    ("    sub_100(rdi);", Some(0x2010)),
+                    ("}", None),
+                ],
+            );
+        let expected = expected.map(|name| ("rdi".to_owned(), named(name)));
+        assert_eq!(
+            solved(&graph, &mut takers(), 0x1000, MAX_DEPTH),
+            expected.into_iter().collect::<Vec<_>>(),
+            "{first}"
+        );
+    }
+}
+
+#[test]
+fn a_name_says_that_an_object_begins_or_ends() {
+    for (name, expected) in [
+        ("Dog::Dog", Some(Life::Begins)),
+        ("zoo::Dog::Dog", Some(Life::Begins)),
+        ("List<zoo::Dog>::List<zoo::Dog>", Some(Life::Begins)),
+        ("Dog::~Dog", Some(Life::Ends)),
+        ("operator delete", Some(Life::Ends)),
+        ("free", Some(Life::Ends)),
+        ("Dog::feed", None),
+        ("Dog", None),
+        ("List<Dog::Dog>::size", None),
+        ("operator new", None),
+    ] {
+        assert_eq!(life(name), expected, "{name}");
+    }
 }

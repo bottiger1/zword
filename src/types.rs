@@ -31,6 +31,7 @@ mod linear;
 pub mod model;
 pub(crate) mod operand;
 pub mod pdb;
+mod places;
 pub mod present;
 mod ranges;
 pub mod store;
