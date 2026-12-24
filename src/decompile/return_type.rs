@@ -134,7 +134,11 @@ pub(crate) fn returns_rax_of_another(function: &Function, callees: &dyn CalleeSo
         let Some((RetLoc::Integer(_), value)) = super::emit::returned_at(function, values) else {
             return false;
         };
-        let Op::Call(site) = &function.value(value).op else {
+        let (Op::CallResult { call, .. } | Op::Result { of: call, .. }) = function.value(value).op
+        else {
+            return false;
+        };
+        let Op::Call(site) = &function.value(call).op else {
             return false;
         };
         let (super::hir::Target::Direct { address }, Some(convention)) =

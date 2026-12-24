@@ -55,3 +55,11 @@ EXPORT int joined(State *s, int k) {
     set_count(s, result);
     return sum(3, k, result, s->count);
 }
+/* EAX is loaded for all paths; esi is returned on one. */
+EXPORT int loaded(State *s, float, float y, int k) {
+    int count = s->count;
+    if (k > 2) return count + count;
+    if (k > 0) return k;
+    note(s, y);
+    return count;
+}

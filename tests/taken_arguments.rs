@@ -270,8 +270,9 @@ fn a_result_and_arguments_beside_a_call_are_the_callers() {
     assert!(!text.contains("return note("), "{text}");
     assert_eq!(text.matches("return 3;").count(), 2, "{text}");
     let text = kept.text("counted", &[]);
+    assert!(text.contains("return /*?*/ note_two("), "{text}");
     assert!(
-        text.contains("return 2;") || text.contains("return /*?*/ note_two("),
+        text.contains("unknown (RAX as it was before a call that does not write it"),
         "{text}"
     );
     kept.check(
@@ -282,4 +283,7 @@ fn a_result_and_arguments_beside_a_call_are_the_callers() {
     assert!(text.contains("(7, 1, 2, 3, 4, 5, v3, 0x4d)"), "{text}");
     let text = kept.text("joined", &[]);
     assert!(text.contains("(7, 1, 2, 3, 4, 5, rsi, "), "{text}");
+    let text = kept.text("loaded", &[]);
+    assert!(!text.contains("return note("), "{text}");
+    assert!(text.contains("\n    note(rdi, /*xmm0*/ xmm1);"), "{text}");
 }
