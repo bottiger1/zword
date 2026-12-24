@@ -1630,9 +1630,9 @@ fn decide(
     let row = |scored: &Scored<'_>, status: &str, score: u32| MatchRow {
         address,
         status: status.to_owned(),
-        name: (status == "matched").then(|| scored.signature.name.clone()),
+        name: (status == "matched").then(|| names_of(scored.signature).0),
         aliases: if status == "matched" {
-            scored.signature.aliases.clone()
+            names_of(scored.signature).1
         } else {
             Vec::new()
         },
@@ -1746,6 +1746,23 @@ fn decide(
     }
 }
 
+/// The name a match shows and the other names of its body. Run-time
+/// libraries have one body for `memcpy` and `memmove`, which copies ranges
+/// that overlap as `memmove` does: a call of it is shown as that one, since
+/// `memcpy` of such ranges would mean nothing.
+fn names_of(signature: &Signature) -> (String, Vec<String>) {
+    let mut name = signature.name.clone();
+    let mut aliases = signature.aliases.clone();
+    for (copy, moves) in [("memcpy", "memmove"), ("wmemcpy", "wmemmove")] {
+        if normalize(&name) == copy
+            && let Some(alias) = (aliases.iter_mut()).find(|alias| normalize(alias) == moves)
+        {
+            std::mem::swap(&mut name, alias);
+        }
+    }
+    (name, aliases)
+}
+
 /// Signatures longer than this are never read whole by [`Memory::code`].
 pub const MAX_READ: usize = MAX_FUNCTION_BYTES as usize;
 
@@ -1825,6 +1842,26 @@ mod tests {
         }
         body.extend([0x90, 0xc3]);
         body
+    }
+
+    /// One body for `memcpy` and `memmove` does what `memmove` does; a body of
+    /// `memcpy` alone, or of other names, keeps its name.
+    #[test]
+    fn a_body_of_memcpy_and_memmove_is_shown_as_memmove() {
+        let shown = |name: &str, aliases: &[&str]| {
+            let mut signature = signature(name, &body(3), Vec::new(), Vec::new());
+            signature.aliases = aliases.iter().map(|alias| (*alias).to_owned()).collect();
+            let (name, aliases) = names_of(&signature);
+            (name, aliases.join(","))
+        };
+        let pair = |name: &str, aliases: &str| (name.to_owned(), aliases.to_owned());
+        assert_eq!(shown("memcpy", &["memmove"]), pair("memmove", "memcpy"));
+        assert_eq!(shown("memmove", &["memcpy"]), pair("memmove", "memcpy"));
+        assert_eq!(shown("memcpy", &[]), pair("memcpy", ""));
+        assert_eq!(
+            shown("memcpy", &["memcpy_fast"]),
+            pair("memcpy", "memcpy_fast")
+        );
     }
 
     #[test]
