@@ -412,7 +412,7 @@ fn bounds(function: &Function, id: ValueId, depth: u32) -> Option<Span> {
 /// Where in the frame each value that is computed from the stack pointer may
 /// point, through moves, joins, sums and the slots it is kept in. `None` when
 /// no end was found.
-fn frame_spans(function: &Function, sp: VarId) -> Option<Vec<Option<Span>>> {
+pub(super) fn frame_spans(function: &Function, sp: VarId) -> Option<Vec<Option<Span>>> {
     let mut spans: Vec<Option<Span>> = vec![None; function.values.len()];
     let index = |id: ValueId| {
         let value = function.value(id);
