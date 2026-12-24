@@ -1122,6 +1122,17 @@ impl Context<'_> {
         Some(Signature { params, ..stated })
     }
 
+    /// The prototype the decorated name of the function at `callee` states,
+    /// where a PDB has no record of the function but its one public symbol.
+    pub(super) fn public_prototype(&self, callee: u64) -> Option<Signature> {
+        let entry = self
+            .set
+            .get(store::PUBLIC, &annotations::address_key(callee))
+            .filter(|_| self.abi.name == "win64")?;
+        let value = store::unpack(&entry.value);
+        store::signature_from_json(value.get("signature")?).ok()
+    }
+
     /// Whether identical code folding merged the function at `callee` with
     /// one that passes its values otherwise.
     pub(super) fn folded(&self, callee: u64) -> bool {
@@ -1572,14 +1583,20 @@ impl Context<'_> {
     ) -> Option<String> {
         let entry = self
             .set
-            .get(store::SIGNATURE, &annotations::address_key(callee))?;
-        let value = store::unpack(&entry.value);
-        if value["one_prototype"] != true && !self.runtime_routine(callee, signature)
-            || value["source"] != store::DEBUG_INFO
-            // `void f(void)` is said of every routine in assembly, one that
-            // hands its registers on (`_guard_dispatch_icall`) included.
-            || value["assembly"] == true && signature.params.is_empty()
-        {
+            .get(store::SIGNATURE, &annotations::address_key(callee));
+        let stated = match entry {
+            Some(entry) => {
+                let value = store::unpack(&entry.value);
+                (value["one_prototype"] == true || self.runtime_routine(callee, signature))
+                    && value["source"] == store::DEBUG_INFO
+                    // `void f(void)` is said of every routine in assembly, one
+                    // that hands its registers on (`_guard_dispatch_icall`)
+                    // included.
+                    && !(value["assembly"] == true && signature.params.is_empty())
+            }
+            None => self.public_prototype(callee).as_ref() == Some(signature),
+        };
+        if !stated {
             return None;
         }
         let sites: Vec<u64> = line

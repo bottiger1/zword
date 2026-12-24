@@ -92,7 +92,7 @@ fn msvc(name: &str) -> Option<String> {
 /// parameters, of the Microsoft-mangled `names`; None for a name that does
 /// not decode, or that is no variable's or function's own (`??_C@`,
 /// `??_R0`, a thunk, a virtual table: one class may have several).
-pub fn msvc_names(names: Vec<String>) -> Vec<Option<String>> {
+pub fn msvc_names(names: &[String]) -> Vec<Option<String>> {
     use msvc_demangler::DemangleFlags;
     let count = names.len();
     let decode = |name: &String| {
@@ -103,25 +103,37 @@ pub fn msvc_names(names: Vec<String>) -> Vec<Option<String>> {
         {
             return None;
         }
-        let flags = DemangleFlags::NAME_ONLY
-            | DemangleFlags::NO_CLASS_TYPE
-            | DemangleFlags::NO_MS_KEYWORDS
-            | DemangleFlags::MS_TYPENAMES
-            | DemangleFlags::SPACE_BEFORE_POINTER;
         let parsed = msvc_demangler::parse(name).ok()?;
         if msvc_demangler::serialize(&parsed, DemangleFlags::llvm()).starts_with("[thunk]") {
             return None;
         }
-        let text = msvc_demangler::serialize(&parsed, flags);
+        let text = msvc_demangler::serialize(&parsed, NAME_FLAGS);
         (!text.is_empty() && !text.contains('?') && text.len() <= MAX_OUTPUT_BYTES).then_some(text)
     };
-    // One thread for all of them, with the stack [`msvc`] gives one.
-    std::thread::Builder::new()
-        .stack_size(MSVC_STACK_BYTES)
-        .spawn(move || names.iter().map(decode).collect::<Vec<_>>())
-        .ok()
-        .and_then(|thread| thread.join().ok())
-        .unwrap_or_else(|| vec![None; count])
+    with_deep_stack(|| names.iter().map(decode).collect()).unwrap_or_else(|| vec![None; count])
+}
+
+/// A name alone, spelled as a PDB spells it.
+pub(crate) const NAME_FLAGS: msvc_demangler::DemangleFlags = {
+    use msvc_demangler::DemangleFlags;
+    DemangleFlags::NAME_ONLY
+        .union(DemangleFlags::NO_CLASS_TYPE)
+        .union(DemangleFlags::NO_MS_KEYWORDS)
+        .union(DemangleFlags::MS_TYPENAMES)
+        .union(DemangleFlags::SPACE_BEFORE_POINTER)
+};
+
+/// What `read` gives on a thread with the stack [`msvc`] gives one name, for
+/// any number of them; None where it panics or there is no thread.
+pub(crate) fn with_deep_stack<T: Send>(read: impl FnOnce() -> T + Send) -> Option<T> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(MSVC_STACK_BYTES)
+            .spawn_scoped(scope, read)
+            .ok()?
+            .join()
+            .ok()
+    })
 }
 
 #[cfg(test)]
@@ -140,7 +152,8 @@ mod tests {
             ("?", None),
             ("total", None),
         ];
-        let shown = msvc_names(names.iter().map(|(raw, _)| (*raw).to_owned()).collect());
+        let raw: Vec<String> = names.iter().map(|(raw, _)| (*raw).to_owned()).collect();
+        let shown = msvc_names(&raw);
         let shown: Vec<Option<&str>> = shown.iter().map(Option::as_deref).collect();
         assert_eq!(shown, names.map(|(_, name)| name));
     }

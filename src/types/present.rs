@@ -2863,8 +2863,21 @@ impl Context<'_> {
     fn load_signature(&mut self) -> Option<(Option<String>, Signature, String)> {
         let entry = self
             .set
-            .get(store::SIGNATURE, &annotations::address_key(self.entry))?;
-        let value = store::unpack(&entry.value);
+            .get(store::SIGNATURE, &annotations::address_key(self.entry));
+        // Its decorated name may be all a PDB has.
+        let public = || {
+            self.set
+                .get(store::PUBLIC, &annotations::address_key(self.entry))
+                .filter(|_| self.public_prototype(self.entry).is_some())
+        };
+        let stated = entry.is_some();
+        let entry = entry.or_else(public)?;
+        let mut value = store::unpack(&entry.value);
+        if !stated && let Some(signature) = value["signature"].as_object().cloned() {
+            for (key, part) in signature {
+                value.to_mut()[key.as_str()] = part;
+            }
+        }
         // A compiler's copy of a function takes its values otherwise than
         // the source function's prototype (its debug entry may list one
         // parameter once for each piece the copy takes).
@@ -10555,10 +10568,14 @@ impl flow::Stated for Context<'_> {
 
     fn signature(&self, entry: u64) -> Option<Signature> {
         let callee = entry != self.entry;
+        let address = entry;
         let entry = self
             .set
             .get(store::SIGNATURE, &annotations::address_key(entry))
-            .filter(|_| !(callee && self.clones.contains(&entry)))?;
+            .filter(|_| !(callee && self.clones.contains(&entry)));
+        let Some(entry) = entry else {
+            return callee.then(|| self.public_prototype(address)).flatten();
+        };
         let value = store::unpack(&entry.value);
         // Another function's prototype is not applied where it belongs to
         // the source function of a compiler's copy, or where functions

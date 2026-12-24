@@ -3332,10 +3332,11 @@ fn read_bounded(
         function.publics = Some(names_at.get(&function.low).copied().unwrap_or(0));
     }
     // Decoded whole: the shown names are cut after a bound.
-    let raw = (untyped.values().chain(unrecorded.values()))
+    let raw: Vec<String> = (untyped.values().chain(unrecorded.values()))
         .map(|(raw, _)| String::from_utf8_lossy(raw).into_owned())
         .collect();
-    let mut decoded = crate::demangle_display::msvc_names(raw).into_iter();
+    let mut decoded = crate::demangle_display::msvc_names(&raw).into_iter();
+    let stated = super::decorated::prototypes(&raw[untyped.len()..]);
     let mut names_of = |ctx: &mut Ctx, raw: &[u8]| {
         let linkage = ctx.name(raw);
         match decoded.next().flatten() {
@@ -3360,7 +3361,7 @@ fn read_bounded(
             room: None,
         });
     }
-    for (address, (raw, names)) in unrecorded {
+    for ((address, (raw, names)), signature) in unrecorded.into_iter().zip(stated) {
         let (name, linkage) = names_of(&mut ctx, raw);
         if !ctx.room() {
             break;
@@ -3370,6 +3371,8 @@ fn read_bounded(
             name,
             address,
             names,
+            // Merged functions may have other prototypes.
+            signature: signature.filter(|_| names == 1),
         });
     }
 

@@ -2700,6 +2700,79 @@ fn a_function_declared_void_returns_nothing() {
     }
 }
 
+/// `typed_public`: of the library's functions the PDB has only decorated
+/// names. A call takes what the name states, though registers behind it
+/// hold values too, and the function's header declares it. Where the name
+/// leaves the parameters or the way of the result open, or stands for two
+/// functions the linker made one, the call keeps all it may take.
+#[test]
+fn a_decorated_name_gives_a_prototype() {
+    let scratch = fixtures::Scratch::new("types-public");
+    let [dll, pdb] =
+        ["dll", "pdb"].map(|end| fixture(&format!("../typed_public/public.{end}"), &scratch.0));
+    let store = scratch.0.join("store");
+    let loaded = run(
+        &store,
+        &["types-load", dll.to_str().unwrap(), pdb.to_str().unwrap()],
+    );
+    let id = loaded["binary_id"].as_str().unwrap();
+    let calls = |caller: &str, callee: &str| {
+        let text = text(&store, id, caller, &["--readable"]);
+        let found: Vec<String> = text
+            .lines()
+            .filter(|line| line.starts_with("    "))
+            .filter_map(|line| line.split_once(callee))
+            .filter(|(_, rest)| rest.starts_with('('))
+            .map(|(_, rest)| rest.split(';').next().unwrap().to_owned())
+            .collect();
+        assert!(!found.is_empty(), "{text}");
+        found
+    };
+    for (caller, callee, call) in [
+        ("use_one", "one", "(7)"),
+        ("use_add", "Pool::add", "(p, i)"),
+        ("use_count", "Pool::count", "(p)"),
+        ("use_trim", "Pool::trim", "(8)"),
+        ("use_link", "link", "(i, i, \"ab\", i)"),
+        ("use_mode", "mode", "(Fast, done)"),
+    ] {
+        assert_eq!(calls(caller, callee), [call], "{caller}");
+    }
+    for (caller, callee, least) in [
+        // Variadic; two functions in one; structures; a pointer to a
+        // member; `__restrict`; `__vectorcall`.
+        ("use_logged", "logged", 1),
+        ("use_same_a", "same_a", 1),
+        ("use_large", "large", 2),
+        ("use_small", "small", 1),
+        ("use_sizes", "Pool::sizes", 3),
+        ("use_through", "through", 1),
+        ("use_copy", "copy", 2),
+        ("use_fast", "sub_1800010a0", 1),
+        // The flag for the virtual base.
+        ("use_joined", "Joined::Joined", 2),
+    ] {
+        let call = calls(caller, callee).pop().unwrap();
+        assert!(call.matches(", ").count() >= least, "{caller}: {call}");
+    }
+    for view in [&[][..], &["--readable"]] {
+        for (name, header) in [
+            ("one", "void one(uint32_t rcx) {"),
+            (
+                "Pool::add",
+                "void Pool::add(struct Pool *this, struct Item *rdx) {",
+            ),
+            ("Pool::count", "int Pool::count(const struct Pool *this) {"),
+        ] {
+            let text = text(&store, id, name, view);
+            assert!(text.contains(header), "{text}");
+        }
+        // Another name of the same code may have other parameters.
+        let text = text(&store, id, "same_a", view);
+        assert!(!text.contains("void same_a("), "{text}");
+    }
+}
+
 /// `typed_given`: `bare` and `bare_step` have no prototype of their own, but
 /// a call types their parameter: the header declares what the body reads.
 #[test]

@@ -529,6 +529,8 @@ pub struct PublicFunction {
     pub address: u64,
     /// The symbols there: more than one where the linker merged functions.
     pub names: usize,
+    /// The prototype its one name states ([`super::decorated`]).
+    pub signature: Option<Signature>,
 }
 
 /// Facts that tie a debug file to an image.

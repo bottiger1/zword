@@ -1111,6 +1111,13 @@ fn convert_entries(
             "names": function.names,
             "debug_file": debug_file,
         });
+        // The name states an x64 function's; what it says of a structure
+        // is not used.
+        if abi.name == "win64"
+            && let Some(signature) = &function.signature
+        {
+            value["signature"] = store::signature_to_json(None, signature, store::DEBUG_INFO);
+        }
         mark(&mut value);
         import.push(store::PUBLIC, key, value);
     }
@@ -2564,6 +2571,7 @@ mod fold_tests {
                         linkage_name: "named".into(),
                         address: *address,
                         names: 1,
+                        signature: None,
                     })
                     .collect(),
                 ..Default::default()
