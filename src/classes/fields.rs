@@ -2973,6 +2973,94 @@ fn loaded_types(session: &Session<'_>, class_name: &str) -> Vec<KnownLayout> {
         .unwrap_or_default()
 }
 
+/// The loaded structures that are classes of the image.
+#[derive(Default)]
+struct ClassTypes {
+    /// By the address the class's objects begin with.
+    tables: HashMap<u64, String>,
+    /// By the address of its type information; None where two classes share
+    /// one.
+    described: HashMap<u64, Option<String>>,
+}
+
+/// The classes of the image that are one loaded structure each, by the name
+/// their type information gives; none where another class or another type has
+/// the name.
+fn class_types(session: &Session<'_>) -> Option<std::sync::Arc<ClassTypes>> {
+    if !session.annotations_shown.get() || !session.types_shown.get() {
+        return None;
+    }
+    let (_, model) = super::tools::prepared(session, false).ok()?.ok()?;
+    let set = crate::annotations::load(session.root, session.binary_id).ok()?;
+    Some(set.memo("classes.class_types", || {
+        let mut classes: HashMap<&str, usize> = HashMap::new();
+        for class in &model.classes {
+            *classes.entry(class.name.as_str()).or_default() += 1;
+        }
+        let types: Vec<Option<String>> = model
+            .classes
+            .iter()
+            .map(|class| {
+                if !class.demangled
+                    || class.source.inferred()
+                    || internal_linkage(&class.name)
+                    || classes[class.name.as_str()] != 1
+                {
+                    return None;
+                }
+                let mut found = loaded_types(session, &class.name).into_iter();
+                let (Some(known), None) = (found.next(), found.next()) else {
+                    return None;
+                };
+                let exact = canonical_spelling(&class.name, true);
+                let named = |name: &str| canonical_spelling(name, true) == exact;
+                (known.kind == crate::types::model::DefKind::Struct
+                    && known.identity.as_deref().is_none_or(named)
+                    && (!has_literal(&class.name) || named(&known.name)))
+                .then_some(known.name)
+            })
+            .collect();
+        let mut out = ClassTypes::default();
+        for table in &model.vtables {
+            if table.offset == 0
+                && !table.source.inferred()
+                && let Some(name) = table.class.and_then(|class| types[class].clone())
+            {
+                out.tables.insert(table.address, name);
+            }
+        }
+        for (class, name) in model.classes.iter().zip(&types) {
+            if let Some(at) = class.type_info {
+                out.described
+                    .entry(at)
+                    .and_modify(|known| *known = None)
+                    .or_insert_with(|| name.clone());
+            }
+        }
+        out
+    }))
+}
+
+/// The loaded structure whose objects begin with the address of the table at
+/// `address`: the class the type information before the table names. The
+/// table a base's constructor gives an object of a derived class while it
+/// runs is the base's too.
+pub(crate) fn type_of_table(session: &Session<'_>, address: u64) -> Option<String> {
+    class_types(session)?.tables.get(&address).cloned()
+}
+
+/// The loaded structure a call of the runtime's `dynamic_cast` with the
+/// addresses of `globals` returns a pointer to: the last of the two classes
+/// whose type information it is given
+/// (`__RTDynamicCast(p, 0, &from, &to, 0)`, `__dynamic_cast(p, &from, &to, n)`).
+pub(crate) fn type_converted_to(session: &Session<'_>, globals: &[Option<u64>]) -> Option<String> {
+    let mut given = globals.iter().flatten();
+    let (Some(_), Some(to), None) = (given.next(), given.next(), given.next()) else {
+        return None;
+    };
+    class_types(session)?.described.get(to).cloned()?
+}
+
 /// The loaded type that may be the class `class_name`, or what the text
 /// says instead (`Err`), before its accesses are compared with it; None
 /// when no loaded type has its name.

@@ -270,7 +270,7 @@ impl Context<'_> {
         touched: &[Touched],
         bounds: &[Bounds],
     ) -> Option<(Vec<ScaledStep>, Ty)> {
-        let (mut path, mut ty) = layout::scaled_member_at(
+        let found = layout::scaled_member_at(
             pointee,
             offset,
             scales,
@@ -279,7 +279,27 @@ impl Context<'_> {
             bounds,
             &self.abi,
             &self.resolvers,
-        )?;
+        );
+        // A class of nothing but its table is as large as that.
+        if scales.is_empty()
+            && let Some(size) = size
+            && found
+                .as_ref()
+                .is_none_or(|(_, ty)| self.aggregate(ty).is_some())
+            && let Some(def) = self.aggregate(pointee)
+            && let Ok(offset) = u64::try_from(offset)
+            && let Some((path, ty)) = self.table_member(&def, offset, size)
+        {
+            let step = |step| match step {
+                layout::PathStep::Field(name) => ScaledStep::Field(name),
+                layout::PathStep::Index(at) => ScaledStep::Index {
+                    at: at.cast_signed(),
+                    terms: Vec::new(),
+                },
+            };
+            return Some((path.into_iter().map(step).collect(), ty));
+        }
+        let (mut path, mut ty) = found?;
         while size.is_none()
             && let Ty::Array { of, .. } = self.strip(&ty)
         {

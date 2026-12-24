@@ -2040,6 +2040,16 @@ pub(super) fn replace(
     true
 }
 
+/// Whether `text` ends in a load through a conversion (`*(uint64_t*)`).
+fn cast_star(text: &str) -> bool {
+    text.strip_suffix("*)")
+        .and_then(|rest| {
+            Some(&rest[..rest.rfind(['(', ')'])?])
+                .filter(|open| rest[open.len()..].starts_with('('))
+        })
+        .is_some_and(unary_star)
+}
+
 /// Whether the variable at `start..end` of `code` stands where a pointer in
 /// place of an integer of its width gives C the same value: not updated, no
 /// address taken, no arm of a conditional (whose other arm may be an
@@ -2055,11 +2065,14 @@ fn pointer_reads(code: &str, start: usize, end: usize) -> bool {
             && !after.starts_with('[')
         || before.ends_with('[')
         || before.ends_with("switch (")
-        || ["(float)", "(double)", "(long double)"]
-            .iter()
-            .any(|cast| before.ends_with(cast))
-        // `*p = v;` stores through `p`.
-        || after.starts_with("= ") && !unary_star(before)
+        // `(double)p[3]` converts what `p` points to.
+        || !after.starts_with("->")
+            && !after.starts_with('[')
+            && ["(float)", "(double)", "(long double)"]
+                .iter()
+                .any(|cast| before.ends_with(cast))
+        // `*p = v;` and `*(uint64_t*)p = v;` store through `p`.
+        || after.starts_with("= ") && !unary_star(before) && !cast_star(before)
     {
         return false;
     }

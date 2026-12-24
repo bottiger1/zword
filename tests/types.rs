@@ -686,9 +686,9 @@ fn applied_types_travel_to_other_functions() {
             "0x15e0",
             ["0x1610", "0x1600", "0x14d0", "0x1570", "0x15b0", "0x1520"],
             [
-                ("0x1610", "        ((struct Dog *)v1)->legs = 4;"),
-                ("0x1610", "        ((struct Dog *)v1)->age = rdi;"),
-                ("0x15e0", "    if (v1 != 0) ((struct Dog *)v1)->legs = 3;"),
+                ("0x1610", "        v1->legs = 4;"),
+                ("0x1610", "        v1->age = rdi;"),
+                ("0x15e0", "    if (v1 != 0) v1->legs = 3;"),
                 ("0x1600", "    rdi->age = rdi->age + rsi;"),
                 ("0x14d0", "        v2->age = v2->age + 1;"),
                 ("0x1570", "    return /*?*/ (uint32_t)v1->legs;"),
@@ -707,12 +707,9 @@ fn applied_types_travel_to_other_functions() {
                 "0x1800010a0",
             ],
             [
-                ("0x180001180", "        ((struct Dog *)v1)->legs = 4;"),
-                ("0x180001180", "        ((struct Dog *)v1)->age = rcx;"),
-                (
-                    "0x180001150",
-                    "    if (v1 != 0) ((struct Dog *)v1)->legs = 3;",
-                ),
+                ("0x180001180", "        v1->legs = 4;"),
+                ("0x180001180", "        v1->age = rcx;"),
+                ("0x180001150", "    if (v1 != 0) v1->legs = 3;"),
                 ("0x180001170", "    rcx->age = rcx->age + rdx;"),
                 ("0x180001050", "        v2->age = v2->age + 1;"),
                 ("0x1800010e0", "    return /*?*/ (uint32_t)v1->legs;"),
@@ -1802,10 +1799,11 @@ fn a_prototype_declares_what_the_text_names() {
         assert!(shown.contains(element), "{shown}");
         assert!(shown.contains("->y = rdx["), "{shown}");
     }
-    // A pointer the stored header declares otherwise is converted.
+    // A pointer the stored header declares otherwise has its own type.
     let kept = text(&ids[1], "kept");
     assert!(
-        kept.contains("((struct Big *)__return_storage_ptr)->x[1] ="),
+        kept.contains("(struct Big *__return_storage_ptr,")
+            && kept.contains("    __return_storage_ptr->x[1] ="),
         "{kept}"
     );
     // The prototype stays where it declares everything.
@@ -3035,13 +3033,16 @@ fn a_virtual_call_names_the_function_of_the_table() {
                 "{image} {name}: no `{holds}` in\n{text}"
             );
         }
-        // A table of functions that is no class's, and a destructor, which
-        // the compiler passes more than the source says.
-        for name in ["table_call", "destroy"] {
-            let text = text(name);
-            assert!(!text.contains("__vftable"), "{image} {name}: {text}");
-        }
+        // A table of functions that is no class's.
+        let text = text("table_call");
+        assert!(!text.contains("__vftable"), "{image}: {text}");
     }
+    // The destructor's entry is the compiler's own function, which takes
+    // more than the source says. The other ABI has two.
+    let text = msvc("destroy");
+    assert!(text.contains("s->__vftable->__vecDelDtor(s, 0)"), "{text}");
+    let text = gcc("destroy");
+    assert!(!text.contains("__vftable"), "{text}");
     // The classes MSVC gives no place for an override: it calls it through
     // the base that brings the function, the second one's table included.
     let words = gcc("both_words");
@@ -3196,11 +3197,11 @@ fn a_table_that_may_be_written_since_names_nothing() {
             image,
             text,
             &[
-                ("after_call", "[1])(", &["__vftable", "scale"]),
-                ("after_store", "[1])(", &["__vftable", "scale"]),
-                ("after_one_way", "[1])(", &["__vftable", "scale"]),
-                ("in_loop", "[1])(", &["__vftable", "scale"]),
-                ("as_argument", "(shape, v2)", &["__vftable", "scale"]),
+                ("after_call", "[1])(", &["__vftable->", "scale"]),
+                ("after_store", "[1])(", &["__vftable->", "scale"]),
+                ("after_one_way", "[1])(", &["__vftable->", "scale"]),
+                ("in_loop", "[1])(", &["__vftable->", "scale"]),
+                ("as_argument", "(shape, v2)", &["__vftable->", "scale"]),
                 ("plain_call", "shape->__vftable->scale(", &[]),
             ],
         );
