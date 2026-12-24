@@ -17,6 +17,8 @@ run. SHA-256:
 | `frame_o2.so` | `00ac8a17b3a29b24f6f7f74c2a18e36138425d3faf7d76ea1f5620ec07fdd00f` |
 | `packed_o0.so` | `dc535ee3d7321eb950070b57d5367795279c87011ba7010479b084a03955bd3f` |
 | `shared_o0.so` | `61d7f45d0b21a7a4643d26e85d3d8ce37c1dc8f7a93c3546fa037318270cbeae` |
+| `hard_o0.so` | `7fd70a07fadb27342f60c2a80493ae8c4d323f1a022d27a8ad8796a85429f077` |
+| `part_o0.so` | `cba37a94ea3f3f8f96302aa29c84c062eb9dd304d933a08d965d0e3bfa0a9bed` |
 | `shared_o1.dll` | `adeb97ad23fc64a1e0c31ac669ca047817fd577a90259036d78edadace5e67d8` |
 | `shared_o1.pdb` | `8b19555ef7a5061cd880abde2233087a8d17819bad11563af0a3eb6d4675ca16` |
 | `shared_o1.so` | `bcf7bd7bea9ef295d4bc67df6e1ace561913674a847aaf88d3a48817342d1f94` |
@@ -33,3 +35,5 @@ is and is not taken, and a pointer of which the address of a member is passed on
 `shared.cpp`, built the same way as `shared_*`, and as `shared_o1.so` too: one variable after another
 in the same bytes of the frame, those of two blocks and those of a block and of an inlined function.
 `packed_o0.so` is `shared.cpp` at `-O0` with `-fstack-protector-strong`, for which g++ packs the frame.
+`hard_o0.so` and `part_o0.so` are `hard.cpp` at `-O0`: with `-fhardened` (g++-14), which turns the protector on and
+is not recorded, and with `-fno-stack-protector` and `o_void` optimized by its attribute.

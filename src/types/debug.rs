@@ -647,16 +647,43 @@ fn location_json(location: &Location) -> Value {
     }
 }
 
+/// Whether the x86-64 function at `low` starts as GCC's code does at `-O0`,
+/// `push rbp; mov rbp, rsp`. Its optimized code does only for an option, or
+/// for a frame of variable size or alignment (`and rsp, -64`).
+fn has_frame_pointer<'d>(image: &object::File<'d, impl object::ReadRef<'d>>, low: u64) -> bool {
+    use object::{Object, ObjectSection, SectionKind};
+    if image.architecture() != object::Architecture::X86_64 {
+        return false;
+    }
+    let mut sections = image
+        .sections()
+        .filter(|section| section.kind() == SectionKind::Text);
+    let Some(code) = sections.find_map(|section| {
+        let at = usize::try_from(low.checked_sub(section.address())?).ok()?;
+        section.data().ok()?.get(at..)
+    }) else {
+        return false;
+    };
+    let code = code.strip_prefix(&[0xf3, 0x0f, 0x1e, 0xfa]).unwrap_or(code);
+    code.strip_prefix(&[0x55, 0x48, 0x89, 0xe5])
+        .is_some_and(|rest| {
+            !rest.starts_with(&[0x48, 0x83, 0xe4]) && !rest.starts_with(&[0x48, 0x81, 0xe4])
+        })
+}
+
 /// Whether a variable of the type `ty` is one value, which GCC keeps as one
-/// where nothing takes its address: no object, array or `volatile`.
-fn one_value(ty: &Ty, resolver: &dyn Resolver, depth: usize) -> bool {
+/// where nothing takes its address: no object or array, no complex number
+/// (its halves are written apart), and a `volatile` one only
+/// where `volatile`.
+fn one_value(ty: &Ty, volatile: bool, resolver: &dyn Resolver, depth: usize) -> bool {
     match ty {
-        Ty::Base { .. } | Ty::Pointer { .. } => true,
+        Ty::Base { encoding, .. } => *encoding != Encoding::Other,
+        Ty::Pointer { .. } => true,
         Ty::Qualified {
-            ty,
-            is_volatile: false,
-            ..
-        } if depth < 32 => one_value(ty, resolver, depth + 1),
+            ty, is_volatile, ..
+        } if depth < 32 => {
+            (volatile || !is_volatile) && one_value(ty, volatile, resolver, depth + 1)
+        }
         Ty::Named {
             kind: DefKind::Enum,
             ..
@@ -667,7 +694,7 @@ fn one_value(ty: &Ty, resolver: &dyn Resolver, depth: usize) -> bool {
         } if depth < 32 => resolver
             .lookup(DefKind::Typedef, name)
             .and_then(|typedef| typedef.target)
-            .is_some_and(|target| one_value(&target, resolver, depth + 1)),
+            .is_some_and(|target| one_value(&target, volatile, resolver, depth + 1)),
         _ => false,
     }
 }
@@ -984,7 +1011,8 @@ fn convert_entries(
         let own = params.chain(locals.map(|(at, local)| {
             let alone = match sharing {
                 Sharing::Never => true,
-                Sharing::Objects => one_value(&local.ty, &resolver, 0),
+                Sharing::Unoptimized => one_value(&local.ty, true, &resolver, 0),
+                Sharing::Objects => one_value(&local.ty, false, &resolver, 0),
                 Sharing::Blocks => function.held.inner.binary_search(&at).is_err(),
             };
             (local, alone)
@@ -1028,7 +1056,7 @@ fn convert_entries(
                 "type": store::ty_to_json(&variable.ty),
             });
             // Its name holds while nothing takes its address.
-            if sharing == Sharing::Objects {
+            if matches!(sharing, Sharing::Unoptimized | Sharing::Objects) {
                 row["value"] = json!(true);
             }
             slots.push(row);
@@ -1557,6 +1585,18 @@ pub fn load_debug_info_with_display(
                 info.symbols.extend(placed.map(|symbol| symbol.address()));
                 give_room(&mut info, &image);
             }
+            // The code is the binary's: a separate debug file has none.
+            let image = object::File::parse(&binary_file).ok();
+            let image = image.filter(|_| own || matches(&binary, &file_identity, "dwarf").is_ok());
+            for function in &mut info.functions {
+                if function.held.sharing == Sharing::Unoptimized
+                    && !image
+                        .as_ref()
+                        .is_some_and(|image| has_frame_pointer(image, function.low))
+                {
+                    function.held.sharing = Sharing::Objects;
+                }
+            }
             (info, file_identity, elf.problems)
         } else {
             return Ok(json!({
@@ -1875,9 +1915,7 @@ mod section_budget_tests {
     /// entries of a matched debug file in place.
     #[test]
     fn an_import_past_its_bound_counts_what_it_did_not_store() {
-        use crate::types::model::{
-            Abi, DefKind, Function, Global, Sharing, Signature, Ty, TypeDef,
-        };
+        use crate::types::model::{Abi, DefKind, Function, Global, Signature, Ty, TypeDef};
         let int = Ty::Base {
             name: "int".into(),
             size: 4,

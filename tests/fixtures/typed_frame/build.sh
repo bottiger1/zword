@@ -2,7 +2,8 @@
 # frame_o{d,1,2}.dll and .pdb: frame.cpp built by MSVC 14.50 (cl.exe, x64)
 # under Wine with msvc-wine, without the C runtime; frame_o{0,2}.so: by g++ 13
 # with its DWARF; shared_o{d,1,2} and shared_o{0,1,2}.so: shared.cpp the same
-# way; packed_o0.so: shared.cpp by g++ -O0 with the stack protector. MSVC needs its bin/x64 on PATH and WINEPREFIX set. Run from
+# way; packed_o0.so: shared.cpp by g++ -O0 with the stack protector;
+# hard_o0.so and part_o0.so: hard.cpp, see there. MSVC needs its bin/x64 on PATH and WINEPREFIX set. Run from
 # a copy of this directory at /tmp/zword-fixtures/typed_frame (the PDB records
 # the path).
 set -eu
@@ -14,6 +15,9 @@ for level in 0 1 2; do
         -Dnoinline=__noinline__ '-Ddllexport=visibility("default")' \
         -o shared_o$level.so shared.cpp
 done
+g++-14 -w -O0 -g -fPIC -shared -nostdlib -fhardened '-DATT=extern "C"' -o hard_o0.so hard.cpp
+g++-13 -w -O0 -g -fPIC -shared -nostdlib -fno-stack-protector \
+    '-DATT=extern "C" __attribute__((optimize("O2")))' -o part_o0.so hard.cpp
 g++-13 -O0 -g -fPIC -shared -nostdlib -fno-exceptions -fstack-protector-strong \
     '-D__forceinline=inline __attribute__((always_inline))' '-D__declspec(x)=__attribute__((x))' \
     -Dnoinline=__noinline__ '-Ddllexport=visibility("default")' \

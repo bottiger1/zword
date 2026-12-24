@@ -4122,13 +4122,14 @@ fn readable(store: &Path, id: &str, name: &str) -> String {
 
 /// A local the debug information places in the frame is an object of its
 /// type and name, declared once: `box`, `values`, `both` and `three` of
-/// `frame.cpp`. The builds at `/Od` and `-O0` keep them all in the frame.
+/// `frame.cpp`. `/Od` keeps them all in the frame. An ELF does not say for
+/// sure that nothing else is in the bytes of an object, at `-O0` either.
 #[test]
 fn frame_locals_have_their_types() {
     let scratch = fixtures::Scratch::new("types-typed-frame");
     let input = scratch.0.join("in");
     let store = scratch.0.join("store");
-    for build in ["frame_od", "frame_o1", "frame_o2", "frame_o0.so"] {
+    for build in ["frame_od", "frame_o1", "frame_o2"] {
         let id = typed_frame(&input, &store, build);
         let text = readable(&store, &id, "boxed");
         assert_eq!(text.matches("struct Box box;").count(), 1, "{text}");
@@ -4139,24 +4140,28 @@ fn frame_locals_have_their_types() {
         );
         assert!(!text.contains("obj_"), "{text}");
     }
-    for build in ["frame_od", "frame_o0.so"] {
-        let id = typed_frame(&input, &store, build);
-        let text = readable(&store, &id, "array");
-        assert_eq!(text.matches("float values[2];").count(), 1, "{text}");
-        // An array is passed as its first element's address.
-        assert!(
-            text.contains("fill(values)") || text.contains("fill(frame.values)"),
-            "{text}"
-        );
-        let text = readable(&store, &id, "shared");
-        for declared in ["struct Pair both;", "struct Trio three;", "float result;"] {
-            assert_eq!(text.matches(declared).count(), 1, "{declared}: {text}");
-        }
-        assert!(text.contains("pair(&frame.both)"), "{text}");
-        assert!(text.contains("trio(&frame.three)"), "{text}");
-        for member in ["both.a", "both.b", "three.x", "three.y", "three.z"] {
-            assert!(text.contains(member), "{member}: {text}");
-        }
+    let id = typed_frame(&input, &store, "frame_od");
+    let text = readable(&store, &id, "array");
+    assert_eq!(text.matches("float values[2];").count(), 1, "{text}");
+    // An array is passed as its first element's address.
+    assert!(
+        text.contains("fill(values)") || text.contains("fill(frame.values)"),
+        "{text}"
+    );
+    let text = readable(&store, &id, "shared");
+    for declared in ["struct Pair both;", "struct Trio three;", "float result;"] {
+        assert_eq!(text.matches(declared).count(), 1, "{declared}: {text}");
+    }
+    assert!(text.contains("pair(&frame.both)"), "{text}");
+    assert!(text.contains("trio(&frame.three)"), "{text}");
+    for member in ["both.a", "both.b", "three.x", "three.y", "three.z"] {
+        assert!(text.contains(member), "{member}: {text}");
+    }
+    let id = typed_frame(&input, &store, "frame_o0.so");
+    let text = readable(&store, &id, "shared");
+    assert_eq!(text.matches("float result;").count(), 1, "{text}");
+    for name in ["both", "three"] {
+        assert!(!text.contains(name), "{name}: {text}");
     }
 }
 
@@ -4236,8 +4241,12 @@ fn shared_frame_bytes_have_the_name_of_their_variable() {
             }
         }
         assert_eq!(calls, 5, "{build}: {text}");
-        // Nothing else is in its bytes.
-        assert!(text.contains("lk(&frame.whole, "), "{build}: {text}");
+        // Nothing else is in its bytes, which at `-O0` is not known.
+        assert_eq!(
+            text.contains("lk(&frame.whole, "),
+            build != "shared_o0.so",
+            "{build}: {text}"
+        );
     }
 }
 
@@ -4276,10 +4285,43 @@ fn a_packed_frame_without_optimization_names_only_plain_variables() {
             assert!(found, "{function}, {name}: {text}");
         }
     }
-    // Without the protector each has bytes of its own.
-    for (function, name) in [("r_temp", "spot"), ("r_late", "late")] {
-        let (found, text) = shown("shared_o0.so", function, name, &["--readable"]);
-        assert!(found, "{function}: {text}");
+}
+
+/// `hard.cpp` at `-O0` with the protector on that no option names
+/// (`-fhardened`), and with `o_*` optimized in a unit that is not: an unnamed
+/// temporary is in the bytes of `first`. So is a large one of a block without
+/// either (`t_list`). A `volatile` scalar has bytes of its own there (`t_vol`).
+#[test]
+fn an_unoptimized_unit_names_no_local_that_shares_its_bytes() {
+    let scratch = fixtures::Scratch::new("types-typed-frame-hard");
+    let input = scratch.0.join("in");
+    let store = scratch.0.join("store");
+    for build in ["hard_o0.so", "part_o0.so"] {
+        let id = typed_frame(&input, &store, build);
+        for function in [
+            "t_block", "t_own", "t_list", "t_atom", "t_vol", "o_void", "o_atom", "o_vol",
+        ] {
+            let alone = build == "part_o0.so" && function == "t_vol";
+            for view in [&[][..], &["--readable"][..]] {
+                let mut arguments = vec!["decompile", id.as_str(), function];
+                arguments.extend(view);
+                let answer = run(&store, &arguments);
+                let text = answer["pseudocode"].as_str().unwrap();
+                let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+                let named = text.split(|c| !word(c)).any(|name| name == "first");
+                assert!(
+                    if alone {
+                        named || view.is_empty()
+                    } else {
+                        !named
+                    },
+                    "{build}, {function}: {text}"
+                );
+            }
+        }
+        // Nothing takes the address of `r`.
+        let text = readable(&store, &id, "t_block");
+        assert!(text.contains(" r = "), "{build}: {text}");
     }
 }
 
@@ -4414,7 +4456,10 @@ fn the_export_declares_frame_locals() {
         for (view, declared) in [
             (
                 &["--readable"][..],
-                &["struct Box box;", "float values[2];"][..],
+                match build {
+                    "frame_od" => &["struct Box box;", "float values[2];"][..],
+                    _ => &["float result;"],
+                },
             ),
             (&[][..], &["int sum;", "float result;"][..]),
         ] {

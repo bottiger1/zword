@@ -365,7 +365,9 @@ impl Context<'_> {
     /// Finds the frame slots with a name whose bytes the text also reaches
     /// otherwise: by the address, which a call or an index takes, or by an
     /// access of another size. `count = 1; f(rsp - 0x20);` does not say that
-    /// `f` sees `count`.
+    /// `f` sees `count`. A name that holds while nothing takes the address
+    /// (`value_slots`) goes for an atomic operation on its bytes too, of which
+    /// the source has the address.
     pub(super) fn plan_slots(&mut self, function: &[SourceLine]) {
         self.aliased_slots.clear();
         if self.slots.is_empty() {
@@ -382,7 +384,7 @@ impl Context<'_> {
             })
             .map(|(&offset, _)| offset)
             .collect();
-        let named: Vec<(i64, i64, bool)> = self
+        let sized: Vec<(i64, i64, bool)> = self
             .slots
             .iter()
             .filter_map(|(&offset, var)| {
@@ -390,29 +392,39 @@ impl Context<'_> {
                 Some((offset, size, self.floating(&var.ty)))
             })
             .collect();
+        let mut atomic = HashSet::new();
         for line in function {
-            if line.text.starts_with("//") || !line.text.contains(self.stack_pointer) {
+            let named = line.text.contains("&local_");
+            if line.text.starts_with("//") || !named && !line.text.contains(self.stack_pointer) {
                 continue;
             }
             let Some(code) = operand::code(&line.text) else {
                 continue;
             };
+            for (at, _) in code.match_indices("&local_") {
+                let name = &code[at + 1..];
+                let end = name.find(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+                atomic.extend(slot_offset(&name[..end.unwrap_or(name.len())]));
+            }
             for (from, to, offset) in stack_addresses(&code, self.stack_pointer) {
-                let access = code[..from]
+                let read = code[..from]
                     .strip_suffix("*)(")
                     .filter(|_| code[to..].starts_with(')'))
-                    .and_then(|before| before.rsplit_once("*("))
-                    .and_then(|(_, ty)| match ty {
-                        "float" => Some((4, true)),
-                        "double" => Some((8, true)),
-                        _ => {
-                            let bits = ty.trim_start_matches('u').strip_prefix("int")?;
-                            let bits: i64 = bits.strip_suffix("_t")?.parse().ok()?;
-                            Some((bits / 8, false))
-                        }
-                    });
+                    .and_then(|before| before.rsplit_once("*("));
+                if read.is_some_and(|(before, _)| before.ends_with('&')) {
+                    atomic.insert(offset);
+                }
+                let access = read.and_then(|(_, ty)| match ty {
+                    "float" => Some((4, true)),
+                    "double" => Some((8, true)),
+                    _ => {
+                        let bits = ty.trim_start_matches('u').strip_prefix("int")?;
+                        let bits: i64 = bits.strip_suffix("_t")?.parse().ok()?;
+                        Some((bits / 8, false))
+                    }
+                });
                 let end = offset.saturating_add(access.map_or(1, |(size, _)| size));
-                for &(start, size, float) in &named {
+                for &(start, size, float) in &sized {
                     if offset < start.saturating_add(size)
                         && start < end
                         && !(offset == start && access == Some((size, float)))
@@ -423,8 +435,9 @@ impl Context<'_> {
             }
         }
         let (values, aliased) = (&self.value_slots, &self.aliased_slots);
-        self.slots
-            .retain(|offset, _| !(values.contains(offset) && aliased.contains(offset)));
+        self.slots.retain(|offset, _| {
+            !values.contains(offset) || !aliased.contains(offset) && !atomic.contains(offset)
+        });
     }
 
     /// Gives parameters and frame slots names of their own where the text

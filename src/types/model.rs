@@ -465,7 +465,11 @@ pub enum Sharing {
     /// code).
     #[default]
     Never,
-    /// Those of a local that is an object, or whose address is taken.
+    /// As `Objects`, but no `volatile` local's if the function's code is not
+    /// optimized, which its debug entries do not say for sure.
+    Unoptimized,
+    /// Those of a local that is an object or `volatile`, or whose address is
+    /// taken.
     Objects,
     /// Those of a local of a block inside the function's body.
     Blocks,

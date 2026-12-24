@@ -199,6 +199,8 @@ mod tag {
     pub const INHERITANCE: u16 = 0x1c;
     #[allow(dead_code)]
     pub const INLINED_SUBROUTINE: u16 = 0x1d;
+    pub const CALL_SITE: u16 = 0x48;
+    pub const GNU_CALL_SITE: u16 = 0x4109;
     pub const PTR_TO_MEMBER_TYPE: u16 = 0x1f;
     pub const SUBRANGE_TYPE: u16 = 0x21;
     pub const BASE_TYPE: u16 = 0x24;
@@ -1353,12 +1355,16 @@ fn location(rd: &Reader, u: &Unit, attrs: &[Attr], fb: &FrameBase) -> Location {
 }
 
 /// What the locals of a unit of `producer` share their bytes with. GCC packs
-/// the frame when it optimizes, and for the stack protector at every level.
-/// At `-O0` a variable nothing takes the address of has bytes of its own even
-/// then (`stack_var_conflict_p`), and without the protector so has every
-/// unnamed temporary. A producer without options
-/// (`-gno-record-gcc-switches`) and that of link-time code (`GNU GIMPLE`) do
-/// not say how they were compiled.
+/// the frame where it optimizes or the stack protector is on. A variable
+/// nothing takes the address of has bytes of its own even then
+/// (`stack_var_conflict_p`), but for a `volatile` one. At `-O0` without the
+/// protector that has too, and so has an object of less than 32 bytes
+/// (`defer_stack_allocation`), but a function of the unit may be optimized
+/// (`__attribute__((optimize))`): the function's code shows whether it has a
+/// frame pointer, unless an option gives optimized code one (`-pg` too). The
+/// protector may be on and not recorded: by `-fhardened`, or where GCC was
+/// configured so. A producer without options (`-gno-record-gcc-switches`) and
+/// that of link-time code (`GNU GIMPLE`) do not say how they were compiled.
 fn sharing(producer: &[u8]) -> Sharing {
     let last = |starts: &[&str]| {
         let mut words = producer.rsplit(|&byte| byte == b' ');
@@ -1372,11 +1378,16 @@ fn sharing(producer: &[u8]) -> Sharing {
     if !known || last(&["-O"]).is_some_and(|level| level != b"-O0") || last(&["-flto"]).is_some() {
         return Sharing::Blocks;
     }
-    let protector = last(&["-fstack-protector", "-fno-stack-protector"]);
-    match protector.is_none_or(|word| word == b"-fno-stack-protector")
-        && last(&["-fsanitize"]).is_none()
-    {
-        true => Sharing::Never,
+    let off = last(&["-fstack-protector", "-fno-stack-protector"]) == Some(b"-fno-stack-protector");
+    let other = [
+        "-fhardened",
+        "-fsanitize",
+        "-fno-omit-frame-pointer",
+        "-mno-omit",
+        "-p",
+    ];
+    match off && last(&other).is_none() {
+        true => Sharing::Unoptimized,
         false => Sharing::Objects,
     }
 }
@@ -1650,9 +1661,9 @@ struct RawFunc {
     held: Vec<(RawVar, FramePieces)>,
     held_lost: bool,
     inner: Vec<usize>,
-    /// A variable has a location list: the function is optimized, whatever
-    /// its unit is (`__attribute__((optimize))`).
-    listed: bool,
+    /// A variable has a location list, or a call an entry: the function is
+    /// optimized, whatever its unit is.
+    optimized: bool,
     frame_base: FrameBase,
     vars_cut: bool,
     /// A concrete instance of an abstract origin, or artificial.
@@ -2752,7 +2763,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                             held: Vec::new(),
                             held_lost: false,
                             inner: Vec::new(),
-                            listed: false,
+                            optimized: false,
                             frame_base: frame_base(&self.rd, attrs),
                             vars_cut: false,
                             clone,
@@ -2805,6 +2816,11 @@ impl<'a, 'l> Ctx<'a, 'l> {
             tag::INLINED_SUBROUTINE => {
                 frame.inlined = parent.func.or(parent.inlined);
             }
+            tag::CALL_SITE | tag::GNU_CALL_SITE => {
+                if let Some(fi) = parent.func.or(parent.inlined) {
+                    self.funcs[fi].optimized = true;
+                }
+            }
             tag::FORMAL_PARAMETER | tag::VARIABLE if parent.inlined.is_some() => {
                 if let Some(fi) = parent.inlined {
                     self.hold(u, attrs, fi);
@@ -2851,7 +2867,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     }
                     let max = self.limits.max_variables_per_function;
                     let f = &mut self.funcs[fi];
-                    f.listed |= find(attrs, at::LOCATION)
+                    f.optimized |= find(attrs, at::LOCATION)
                         .is_some_and(|location| !matches!(location.val, Val::Block(_)));
                     if f.params.len() + f.locals.len() >= max {
                         f.vars_cut = true;
@@ -3522,9 +3538,9 @@ impl<'a, 'l> Ctx<'a, 'l> {
             let mut held = Held {
                 vars: Vec::new(),
                 inner: f.inner,
-                sharing: match f.listed {
-                    true => Sharing::Blocks,
-                    false => self.unit_sharing,
+                sharing: match self.unit_sharing {
+                    Sharing::Unoptimized if f.optimized => Sharing::Objects,
+                    sharing => sharing,
                 },
                 lost: f.held_lost || f.vars_cut,
             };
@@ -6033,15 +6049,25 @@ mod tests {
     #[test]
     fn a_producer_says_how_the_frame_is_laid_out() {
         let cxx = |options: &str| sharing(format!("GNU C++17 13.3.0 {options}").as_bytes());
-        assert_eq!(cxx("-mtune=generic -g -O0 -fPIC"), Sharing::Never);
-        assert_eq!(cxx("-mtune=generic -g"), Sharing::Never);
-        assert_eq!(cxx("-g -O2 -O0"), Sharing::Never);
-        assert_eq!(cxx("-g -O0 -fstack-protector-strong"), Sharing::Objects);
-        assert_eq!(
-            cxx("-O0 -fstack-protector-strong -fno-stack-protector"),
-            Sharing::Never
-        );
-        assert_eq!(cxx("-g -O0 -fsanitize=address"), Sharing::Objects);
+        for off in [
+            "-g -O0 -fno-stack-protector",
+            "-g -fno-stack-protector",
+            "-g -O2 -O0 -fstack-protector-strong -fno-stack-protector",
+        ] {
+            assert_eq!(cxx(off), Sharing::Unoptimized, "{off}");
+        }
+        for on in [
+            "-mtune=generic -g -O0 -fPIC",
+            "-mtune=generic -g",
+            "-g -O0 -fstack-protector-strong",
+            "-g -O0 -fno-stack-protector -fstack-protector",
+            "-g -O0 -fhardened",
+            "-g -O0 -fno-stack-protector -fhardened",
+            "-g -O0 -fno-stack-protector -fsanitize=address",
+            "-g -O0 -fno-stack-protector -fno-omit-frame-pointer",
+        ] {
+            assert_eq!(cxx(on), Sharing::Objects, "{on}");
+        }
         for optimized in ["-g -O0 -O2", "-g -O", "-g -Og", "-g -Os", "-g -O0 -flto"] {
             assert_eq!(cxx(optimized), Sharing::Blocks, "{optimized}");
         }

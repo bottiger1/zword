@@ -551,7 +551,7 @@ struct Context<'a> {
     /// The frame slots the debug information gives to several variables.
     shared_slots: HashSet<i64>,
     /// The frame slots that hold their variable alone only where nothing
-    /// takes its address (`model::Sharing::Objects`).
+    /// takes its address (`model::Sharing`).
     value_slots: HashSet<i64>,
     /// By line, the `v1 = ` before a call that returns nothing, where
     /// nothing reads the variable ([`Self::plan_void_results`]).
