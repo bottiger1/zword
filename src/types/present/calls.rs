@@ -719,7 +719,9 @@ impl Context<'_> {
     /// register of the position, and what the integer register holds is left
     /// over: the stored text, which has no prototype, lists it where the
     /// callee does not read the parameter. What the XMM register holds is
-    /// not known here. An argument that calls or assigns stays, marked.
+    /// not known here. An argument that calls or loads stays, marked, and so
+    /// does each under a prototype no debug information gives: that one is
+    /// not checked against the code.
     pub(super) fn left_over_integers(&self, line: &SourceLine, edits: &mut Vec<LineEdit>) {
         let text = line.text.as_str();
         let start = text.trim_start();
@@ -746,6 +748,10 @@ impl Context<'_> {
             let Some(spans) = call_arguments(text, after) else {
                 continue;
             };
+            let debug_info = self
+                .set
+                .get(store::SIGNATURE, &annotations::address_key(address))
+                .is_some_and(|entry| store::unpack(&entry.value)["source"] == store::DEBUG_INFO);
             for (register, index) in self.parameter_registers(&signature) {
                 let Some(&(from, to)) = register
                     .strip_prefix("xmm")
@@ -781,7 +787,7 @@ impl Context<'_> {
                 }
                 let within = |edit: &LineEdit| start <= edit.start && edit.end <= end;
                 let part = |edit: &LineEdit| !within(edit) && edit.start < end && start < edit.end;
-                if pure_argument(argument) && !edits.iter().any(part) {
+                if debug_info && pure_argument(argument) && !edits.iter().any(part) {
                     // An insertion at either end is of this argument too.
                     edits.retain(|edit| !within(edit));
                     own::replace(
