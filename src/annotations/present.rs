@@ -401,14 +401,19 @@ pub(crate) fn declare_in(lines: &mut Vec<String>, variables: &serde_json::Map<St
         return;
     };
     let mut used: BTreeSet<&str> = BTreeSet::new();
+    let mut stated: BTreeSet<&str> = BTreeSet::new();
     for line in &lines[header + 1..] {
-        for range in super::inferred_names::identifiers(line) {
-            used.insert(&line[range]);
+        let ranges = super::inferred_names::identifiers(line);
+        // `float result;`, which the inferred types name `local_28`.
+        let code = line.trim();
+        if code.ends_with(';') && !code.contains(['=', '(']) && !code.starts_with("return") {
+            stated.extend(ranges.iter().skip(1).map(|range| &line[range.clone()]));
         }
+        used.extend(ranges.into_iter().map(|range| &line[range]));
     }
     let declared: Vec<String> = variables
         .iter()
-        .filter(|(name, _)| used.contains(name.as_str()))
+        .filter(|(name, _)| used.contains(name.as_str()) && !stated.contains(name.as_str()))
         .filter_map(|(_, declaration)| Some(format!("    {};", declaration.as_str()?)))
         .collect();
     lines.splice(header + 1..header + 1, declared);
