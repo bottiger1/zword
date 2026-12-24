@@ -17,13 +17,123 @@ pub(super) struct Named {
     /// The names the debug information gives the address, where it gives
     /// more than one: the linker merged them, and the code says not which.
     several: Option<u64>,
+    /// The function whose static local it is, and its entry.
+    owner: Option<(String, u64)>,
+}
+
+/// The names one text has for globals and functions: an identifier each, no
+/// two alike.
+#[derive(Default)]
+pub(super) struct Labels {
+    given: BTreeMap<u64, String>,
+    /// What else the text names.
+    others: HashSet<String>,
+}
+
+impl Labels {
+    /// Gives the object at `start` its `name`, or that with a number where
+    /// the text has it for something else.
+    fn give(&mut self, start: u64, name: &str, index: &Names) -> String {
+        if let Some(label) = self.given.get(&start) {
+            return label.clone();
+        }
+        let label = std::iter::once(name.to_owned())
+            .chain((2u32..).map(|number| format!("{name}_{number}")))
+            .find(|label| {
+                !self.others.contains(label)
+                    && !self.given.values().any(|given| given == label)
+                    // Given back to zword it must not be another's name.
+                    && (label == name || !index.numbered.contains(&label.to_lowercase()))
+            })
+            .unwrap_or_default();
+        self.given.insert(start, label.clone());
+        label
+    }
+}
+
+/// How the whole text of a function names globals and functions, for a page
+/// of it.
+#[derive(Clone, Default)]
+pub(super) struct Naming {
+    labels: BTreeMap<u64, String>,
+    /// What the `extern` lines read as.
+    externs: HashMap<String, String>,
+    /// What stands behind a line, by its text and place in the code.
+    notes: HashMap<(String, Option<u64>), String>,
+}
+
+impl Naming {
+    /// Adds the edits of the `extern` lines and the notes to `edits`.
+    pub(super) fn apply(&self, lines: &[SourceLine], edits: &mut [Vec<LineEdit>]) {
+        if self.externs.is_empty() && self.notes.is_empty() {
+            return;
+        }
+        let mut noted = HashSet::new();
+        for (line, edits) in lines.iter().zip(edits) {
+            if let Some(shown) = self.externs.get(&line.text) {
+                *edits = vec![LineEdit {
+                    start: 0,
+                    end: line.text.len(),
+                    text: shown.clone(),
+                    kind: "declaration",
+                    was: line.text.clone(),
+                }];
+                continue;
+            }
+            if self.notes.is_empty() {
+                continue;
+            }
+            let place = place_of_line(line);
+            if let Some(note) = self.notes.get(&place)
+                && noted.insert(place)
+            {
+                let end = line.text.trim_end().len();
+                edits.push(LineEdit {
+                    start: end,
+                    end,
+                    text: format!(" /* {note} */"),
+                    kind: "note",
+                    was: String::new(),
+                });
+            }
+        }
+    }
+}
+
+fn place_of_line(line: &SourceLine) -> (String, Option<u64>) {
+    let address = line.source.as_ref().map(|source| source.address);
+    (line.text.clone(), address)
+}
+
+/// Where `text` has `name`, not as a part of another.
+fn places_of<'t>(text: &'t str, name: &'t str) -> impl Iterator<Item = usize> + 't {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.match_indices(name)
+        .map(|(at, _)| at)
+        .filter(move |at| {
+            !text[..*at].ends_with(|c| word(c) || matches!(c, ':' | '.' | '>'))
+                && !text[at + name.len()..].starts_with(|c| word(c) || c == ':')
+        })
+}
+
+/// The words of `text` that end in a number, as `count_2`.
+fn numbered_words(text: &str) -> impl Iterator<Item = &str> {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.split(move |c| !word(c)).filter(|name| numbered(name))
+}
+
+fn numbered(name: &str) -> bool {
+    let bare = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    bare.len() < name.len() && bare.ends_with('_')
 }
 
 /// How a constant address is one of the object it lies in.
 enum Stands {
     In,
-    /// Or it is the end of the array of that name.
+    /// Or it is the end of the object of this name, which the text has too.
     OrEnd(String),
+    /// Or it is the end of the object of this name, which the text has not.
+    AtEnd(String),
 }
 
 pub(super) type NameIndex = HashMap<u64, Named>;
@@ -33,9 +143,12 @@ pub(super) type NameIndex = HashMap<u64, Named>;
 pub(super) struct Names {
     globals: NameIndex,
     functions: NameIndex,
-    /// The names of several functions or variables: overloads, and statics
-    /// of one name.
-    shared: HashSet<String>,
+    /// The names of several functions or variables, and of how many:
+    /// overloads, and statics of one name.
+    shared: HashMap<String, usize>,
+    /// The names that end in a number, in lower case: the lookup of a name
+    /// may ignore its case.
+    numbered: HashSet<String>,
 }
 
 /// Whether a public symbol's `name` is one the source gives a variable or
@@ -68,6 +181,12 @@ fn names(set: &AnnotationSet) -> Arc<Names> {
                         Named {
                             name: crate::ident::display(name).into_owned(),
                             several: value["names"].as_u64().filter(|names| *names > 1),
+                            owner: (value["static_of"]["address"].as_str())
+                                .and_then(annotations::parse_address_key)
+                                .and_then(|entry| {
+                                    let name = value["static_of"]["name"].as_str()?;
+                                    Some((crate::ident::display(name).into_owned(), entry))
+                                }),
                         },
                     ))
                 })
@@ -75,30 +194,33 @@ fn names(set: &AnnotationSet) -> Arc<Names> {
         };
         let (globals, functions): (NameIndex, NameIndex) =
             (index(store::GLOBAL), index(store::PUBLIC));
-        let mut first: HashMap<String, u64> = HashMap::new();
-        let mut shared = HashSet::new();
         let known = names_by_entry(set);
         let signatures = known
             .iter()
             .map(|(address, (name, _))| (*address, crate::ident::display(name).into_owned()));
         let placed = globals.iter().chain(&functions);
         let placed = placed.map(|(address, named)| (*address, named.name.clone()));
-        for (address, name) in signatures.chain(placed) {
-            match first.entry(name) {
-                std::collections::hash_map::Entry::Occupied(known) => {
-                    if *known.get() != address {
-                        shared.insert(known.key().clone());
-                    }
-                }
-                std::collections::hash_map::Entry::Vacant(place) => {
-                    place.insert(address);
-                }
-            }
-        }
+        let mut all: Vec<(String, u64)> = signatures
+            .chain(placed)
+            .map(|(address, name)| (name, address))
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        let shared = all
+            .chunk_by(|one, other| one.0 == other.0)
+            .filter(|places| places.len() > 1)
+            .map(|places| (places[0].0.clone(), places.len()))
+            .collect();
+        let numbered = all
+            .iter()
+            .filter(|(name, _)| numbered(name))
+            .map(|(name, _)| name.to_lowercase())
+            .collect();
         Names {
             globals,
             functions,
             shared,
+            numbered,
         }
     })
 }
@@ -169,6 +291,23 @@ fn plain(code: &str, mut from: usize, mut to: usize) -> (usize, usize) {
     }
 }
 
+/// `text` for a comment.
+fn comment(text: &str) -> String {
+    let text = text.replace("*/", "* /").replace("/*", "/ *");
+    match text.char_indices().nth(MAX_NOTE) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text,
+    }
+}
+
+/// The most characters of a comment on a name.
+const MAX_NOTE: usize = 240;
+
+/// `note` as the comment behind a name.
+fn noted(note: Option<String>) -> String {
+    note.map_or_else(String::new, |note| format!(" /* {note} */"))
+}
+
 /// The last word of `name`: what [`names_of`] has of it.
 fn last_word(name: &str) -> &str {
     let name = name.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
@@ -232,13 +371,50 @@ impl Context<'_> {
         (address - start < global.size).then_some((start, global))
     }
 
-    /// Gives two globals of one name the function uses, and one whose name
-    /// is a parameter's, a variable's or a function's there, their address:
-    /// `count@140005000`. A static local of a function inlined here may have
-    /// the name of another.
-    pub(super) fn plan_global_names(&mut self, lines: &[SourceLine]) {
+    /// Gives every function and global the text names a name of its own, an
+    /// identifier: the source's, and with a number (`count_2`) where the
+    /// text has two of one name, or a parameter, variable or function is
+    /// called so. The function's own name and its own static locals come
+    /// first. `whole` has the names of the whole function for a page of it.
+    pub(super) fn plan_global_names(&mut self, lines: &[SourceLine], whole: &Naming) {
         let index = names(self.set);
+        let mut labels = Labels::default();
+        for line in lines {
+            labels
+                .others
+                .extend(numbered_words(&line.text).map(str::to_owned));
+        }
+        let mut called: BTreeSet<u64> = BTreeSet::new();
+        for line in lines {
+            for token in &line.tokens {
+                if let (
+                    TokenKind::Function | TokenKind::Import | TokenKind::Global,
+                    Some(EntityRef::Address { address }),
+                ) = (token.kind, token.entity)
+                {
+                    let at = token.start as usize;
+                    let text = line.text.get(at..at + usize::from(token.len));
+                    if token.kind == TokenKind::Global
+                        && !text.is_some_and(|text| text.contains("sub_"))
+                    {
+                        continue;
+                    }
+                    if self.function_name(address).is_some() {
+                        called.insert(address);
+                    } else {
+                        labels.others.extend(text.map(str::to_owned));
+                    }
+                }
+            }
+        }
+        labels.given = whole.labels.clone();
+        for address in std::iter::once(self.entry).chain(called) {
+            if let Some(name) = self.function_name(address) {
+                labels.give(address, &name, &index);
+            }
+        }
         if index.globals.is_empty() && self.globals.is_empty() {
+            self.labels = labels.into();
             return;
         }
         if lines.iter().any(|line| line.text.contains("&g_")) {
@@ -255,56 +431,200 @@ impl Context<'_> {
             spelled_addresses(&line.text).chain(tokens)
         }) {
             let start = self.enclosing(address).map_or(address, |(start, _)| start);
-            if used.contains_key(&start) || self.set.global_name(start).is_some() {
+            self.used.insert(start);
+            if used.contains_key(&start) {
                 continue;
             }
-            if let Some(name) = self.name_at(start, &index) {
+            if let Some(name) = self.set.global_name(start) {
+                labels.others.insert(name.to_owned());
+            } else if let Some(name) = self.name_at(start, &index) {
                 used.insert(start, name);
             }
         }
-        if used.is_empty() {
-            return;
-        }
-        let mut others: HashSet<String> = HashSet::new();
         for line in lines {
             for token in &line.tokens {
                 let at = token.start as usize;
-                match (token.kind, token.entity) {
-                    (TokenKind::Param | TokenKind::Local, _) => others.extend(
-                        line.text
-                            .get(at..at + usize::from(token.len))
-                            .map(str::to_owned),
-                    ),
-                    (
-                        TokenKind::Function | TokenKind::Import,
-                        Some(EntityRef::Address { address }),
-                    ) => others.extend(self.function_name(address)),
-                    _ => {}
+                if matches!(token.kind, TokenKind::Param | TokenKind::Local)
+                    && let Some(name) = line.text.get(at..at + usize::from(token.len))
+                    && !labels.others.contains(name)
+                {
+                    labels.others.insert(name.to_owned());
                 }
             }
         }
-        let named = self.vars.values().chain(self.slots.values());
-        others.extend(named.filter_map(|var| {
-            let name = var.name.as_deref()?;
-            Some(crate::ident::display(name).into_owned())
-        }));
+        // The names the variables are shown by: `plan_names` may have given
+        // one a number for a global's sake.
+        let display = |name: &str| crate::ident::display(name).into_owned();
+        let moved: HashSet<String> = (self.parameter_names.keys())
+            .map(|register| display(&self.stated_name(register)))
+            .collect();
+        let variables = self.vars.keys().map(|register| self.display(register));
+        let slots = (self.slots.iter()).filter_map(|(offset, var)| self.shown_slot(*offset, var));
+        labels
+            .others
+            .extend(variables.chain(slots).map(|name| display(&name)));
         if let Some(entry) = self
             .set
             .get(store::SIGNATURE, &annotations::address_key(self.entry))
             && let Some(params) = store::unpack(&entry.value)["params"].as_array()
         {
             let names = params.iter().filter_map(|param| param["name"].as_str());
-            others.extend(names.map(|name| crate::ident::display(name).into_owned()));
+            let names = names.map(display).filter(|name| !moved.contains(name));
+            labels.others.extend(names);
         }
-        let mut count: HashMap<&str, usize> = HashMap::new();
-        for name in used.values() {
-            *count.entry(name).or_default() += 1;
+        let own = |start: &u64| self.owner(*start, &index) != Some(self.entry);
+        let mut order: Vec<(&u64, &String)> = used.iter().collect();
+        order.sort_by_key(|(start, _)| own(start));
+        for (start, name) in order {
+            labels.give(*start, name, &index);
         }
-        self.apart = used
-            .iter()
-            .filter(|(_, name)| count[name.as_str()] > 1 || others.contains(*name))
-            .map(|(start, name)| (*start, format!("{name}@{start:x}")))
+        self.labels = labels.into();
+    }
+
+    /// The entry of the function whose static local is at `start`.
+    fn owner(&self, start: u64, index: &Names) -> Option<u64> {
+        Some(index.globals.get(&start)?.owner.as_ref()?.1)
+    }
+
+    /// The name the text shows the function at `address` by.
+    pub(super) fn function_label(&self, address: u64) -> Option<String> {
+        let name = self.function_name(address)?;
+        let index = names(self.set);
+        Some(self.labels.borrow_mut().give(address, &name, &index))
+    }
+
+    /// Takes the number from a global's name where the text, now it is
+    /// known, does not show what had the plain name.
+    pub(super) fn settle_names(&self, edits: &mut [Vec<LineEdit>]) {
+        let index = names(self.set);
+        let mut labels = self.labels.borrow_mut();
+        let mut apart: Vec<(u64, String, String)> = (labels.given.iter())
+            .filter_map(|(start, label)| {
+                let name = self.name_at(*start, &index)?;
+                (*label != name && !labels.others.contains(&name))
+                    .then(|| (*start, label.clone(), name))
+            })
             .collect();
+        apart.sort_by_key(|(start, ..)| self.owner(*start, &index) != Some(self.entry));
+        for (start, label, name) in apart {
+            let shown = |label: &str| {
+                (edits.iter().flatten()).any(|edit| places_of(&edit.text, label).next().is_some())
+            };
+            let holder = (labels.given.iter()).find(|(_, other)| **other == name);
+            let Some(holder) = holder.map(|(holder, _)| *holder) else {
+                continue;
+            };
+            if self.name_at(holder, &index).is_none() || shown(&name) || !shown(&label) {
+                continue;
+            }
+            labels.given.insert(holder, label.clone());
+            labels.given.insert(start, name.clone());
+            for edit in edits.iter_mut().flatten() {
+                let places: Vec<usize> = places_of(&edit.text, &label).collect();
+                for at in places.into_iter().rev() {
+                    edit.text.replace_range(at..at + label.len(), &name);
+                }
+            }
+        }
+    }
+
+    /// What tells the global at `start` from others of its name: None where
+    /// it has the name alone, or is this function's own.
+    fn global_note(&self, start: u64) -> Option<String> {
+        let index = names(self.set);
+        let name = self.name_at(start, &index)?;
+        let label = self.global_label(start)?;
+        let shared = index.shared.get(&name);
+        let named = index.globals.get(&start);
+        let owner = named.and_then(|named| named.owner.as_ref());
+        let ends = self.ends.borrow().get(&start).cloned();
+        let ends = ends.map_or_else(String::new, |front| format!("; also the end of {front}"));
+        if label == name && (shared.is_none() || owner.is_some_and(|(_, of)| *of == self.entry)) {
+            return (!ends.is_empty()).then(|| comment(&format!("0x{start:x}{ends}")));
+        }
+        let at = match label == name {
+            true => format!("0x{start:x}"),
+            false => format!("{name} at 0x{start:x}"),
+        };
+        Some(comment(&match (owner, shared) {
+            (Some((owner, _)), _) => format!("{at}, static in {owner}{ends}"),
+            (None, Some(count)) => format!("{at}, one of {count} of this name{ends}"),
+            (None, None) => at + &ends,
+        }))
+    }
+
+    /// The names of the text under `edits`, the whole of a function, with
+    /// the `extern` lines and what the text says of names that are not one
+    /// object's.
+    pub(super) fn naming(&mut self, lines: &[SourceLine], edits: &[Vec<LineEdit>]) -> Naming {
+        let mut said = BTreeSet::new();
+        let externs = self.extern_lines(lines, edits, &mut said);
+        let index = names(self.set);
+        let labels = self.labels.borrow().given.clone();
+        let mut notes: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+        // Functions: two of one name, and one of several as a value.
+        let mut called: HashMap<String, Vec<u64>> = HashMap::new();
+        for address in labels.keys() {
+            if self.name_at(*address, &index).is_none()
+                && let Some(name) = self.function_name(*address)
+                && index.shared.contains_key(&name)
+            {
+                called.entry(name).or_default().push(*address);
+            }
+        }
+        for (name, places) in &called {
+            for address in places {
+                let value = self.function_values.borrow().contains(address);
+                if *address == self.entry || places.len() == 1 && !value {
+                    continue;
+                }
+                let line = lines.iter().position(|line| {
+                    !line.text.starts_with("//")
+                        && line.tokens.iter().any(|token| {
+                            token.entity == Some(EntityRef::Address { address: *address })
+                        })
+                });
+                if let (Some(line), Some(label)) = (line, labels.get(address)) {
+                    let signature = self.callee_signature(*address);
+                    let says = signature.map_or_else(
+                        || name.clone(),
+                        |signature| c::render_signature(name, &signature),
+                    );
+                    let note = format!("{label}: {says} at 0x{address:x}");
+                    notes.entry(line).or_default().push(comment(&note));
+                }
+            }
+        }
+        // Globals no `extern` line declares.
+        for (start, label) in &labels {
+            if said.contains(start)
+                || self.name_at(*start, &index).is_none()
+                || self.function_name(*start).is_some()
+            {
+                continue;
+            }
+            let Some(note) = self.global_note(*start) else {
+                continue;
+            };
+            let line = edits.iter().position(|edits| {
+                (edits.iter()).any(|edit| places_of(&edit.text, label).next().is_some())
+            });
+            if let Some(line) = line.filter(|line| !externs.contains_key(&lines[*line].text)) {
+                let note = format!("{label}: {note}");
+                notes.entry(line).or_default().push(note);
+            }
+        }
+        let notes = (notes.into_iter())
+            .map(|(line, mut notes)| {
+                notes.sort();
+                (place_of_line(&lines[line]), notes.join("; "))
+            })
+            .collect();
+        Naming {
+            labels,
+            externs,
+            notes,
+        }
     }
 
     fn name_at(&self, start: u64, index: &Names) -> Option<String> {
@@ -320,15 +640,9 @@ impl Context<'_> {
         if let Some(name) = self.set.global_name(start) {
             return Some(name.to_owned());
         }
-        if let Some(name) = self.apart.get(&start) {
-            return Some(name.clone());
-        }
         let index = names(self.set);
         let name = self.name_at(start, &index)?;
-        Some(match index.shared.contains(&name) {
-            true => format!("{name}@{start:x}"),
-            false => name,
-        })
+        Some(self.labels.borrow_mut().give(start, &name, &index))
     }
 
     /// The name of the global at `address` of which the set has no type.
@@ -369,8 +683,8 @@ impl Context<'_> {
         }
         // The classes layer names a vtable, with the subobject it is of.
         if self
-            .global_label(address)
-            .is_some_and(|name| name.ends_with("`vftable'") || name.contains("`vftable'@"))
+            .name_at(address, &names(self.set))
+            .is_some_and(|name| name.ends_with("`vftable'"))
         {
             return None;
         }
@@ -385,8 +699,15 @@ impl Context<'_> {
             return None;
         }
         let either = match self.address_stands(text, start, end, address)? {
-            Stands::In => String::new(),
+            Stands::OrEnd(_) | Stands::AtEnd(_) if self.is_its_object(text, start, address) => {
+                String::new()
+            }
             Stands::OrEnd(name) => format!(" /* or the end of {name} */"),
+            Stands::AtEnd(name) => {
+                self.ends.borrow_mut().insert(address, name);
+                String::new()
+            }
+            Stands::In => String::new(),
         };
         let shown = match self.enclosing(address) {
             Some((at, global)) if at == address => {
@@ -510,7 +831,7 @@ impl Context<'_> {
     fn address_stands(&self, text: &str, start: usize, end: usize, address: u64) -> Option<Stands> {
         let code = operand::code(text)?;
         let (mut from, mut to) = (start, end);
-        let own = || Some(self.array_before(address));
+        let own = || self.array_before(address);
         for _ in 0..32 {
             // The conversions of it.
             while let Some((open, spelled)) = operand::conversion(&code, from)
@@ -641,18 +962,134 @@ impl Context<'_> {
         None
     }
 
-    /// `address` as one of the object it lies in, or the end of the array
-    /// that ends there: one past its end is an address of an array.
-    fn array_before(&self, address: u64) -> Stands {
+    /// `address`, a value of the program's, as one of the object it lies in,
+    /// or the end of the object in front where that ends there: one past its
+    /// end is an address of an array, of an array in a structure and of any
+    /// object. For a number or a pointer in front only where the text has
+    /// its address too: few programs step over one.
+    ///
+    /// None for the last element of an array, or a last member, right before
+    /// an array: it may be meant as the element before the first of that.
+    fn array_before(&self, address: u64) -> Option<Stands> {
+        let element = |global: &GlobalEntry| match self.strip(&global.ty) {
+            Ty::Array { of, .. } => {
+                size_align(&of, &self.abi, &self.resolvers).map(|(size, _)| size)
+            }
+            _ => None,
+        };
+        if let Some((start, global)) = self.enclosing(address)
+            && element(global).map_or(address > start, |size| {
+                start + global.size - address <= size
+            })
+            && let Some((next, after)) = self.globals.range(start + global.size..).next()
+            && element(after).is_some_and(|size| next - address <= size)
+        {
+            return None;
+        }
+        let scalar = |global: &GlobalEntry| {
+            matches!(
+                self.strip(&global.ty),
+                Ty::Base { .. }
+                    | Ty::Pointer { .. }
+                    | Ty::Named {
+                        kind: DefKind::Enum,
+                        ..
+                    }
+            )
+        };
         let ends = (self.globals.range(..address).next_back()).filter(|(start, global)| {
             global.size == global.whole
                 && address - **start == global.size
-                && matches!(self.strip(&global.ty), Ty::Array { .. })
+                && (!scalar(global) || self.has_address(**start))
         });
-        match ends.and_then(|(start, _)| self.global_label(*start)) {
-            Some(name) if !name.contains('`') => Stands::OrEnd(name),
-            _ => Stands::In,
+        let Some((&front, _)) = ends else {
+            return Some(Stands::In);
+        };
+        let used = self.used.contains(&front);
+        let name = match used {
+            true => self.global_label(front),
+            false => self.name_at(front, &names(self.set)),
+        };
+        Some(match name {
+            Some(name) if name.contains('`') => Stands::In,
+            Some(name) if used => Stands::OrEnd(name),
+            Some(name) => Stands::AtEnd(name),
+            None => Stands::In,
+        })
+    }
+
+    /// Whether the address at `start` of `text` is the object that starts
+    /// there and not the end of the one in front: the `this` of a member
+    /// function of its class or of a base of it, and the object in front
+    /// does not end with one of that class.
+    fn is_its_object(&self, text: &str, start: usize, address: u64) -> bool {
+        let of_class = || {
+            let code = operand::code(text)?;
+            let mut from = start;
+            while let Some((open, _)) = operand::conversion(&code, from) {
+                from = open;
+            }
+            let called = code[..from].strip_suffix('(')?;
+            let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+            let callee = called[called.trim_end_matches(word).len()..].strip_prefix("sub_")?;
+            let signature = self.callee_signature(u64::from_str_radix(callee, 16).ok()?)?;
+            let (name, ty) = signature.params.first()?;
+            let Ty::Pointer { to, .. } = self.strip(ty) else {
+                return None;
+            };
+            let class = self.strip(&to);
+            if name != "this" || !matches!(class, Ty::Named { .. }) {
+                return None;
+            }
+            let object = self.globals.get(&address)?;
+            let (_, front) = self.globals.range(..address).next_back()?;
+            Some(self.starts_with(&object.ty, &class, 0) && !self.ends_with(&front.ty, &class, 0))
+        };
+        of_class().unwrap_or(false)
+    }
+
+    /// Whether `ty` is `class`, or has it as its first base.
+    fn starts_with(&self, ty: &Ty, class: &Ty, depth: usize) -> bool {
+        let ty = self.strip(ty);
+        ty == *class
+            || depth < 16
+                && self.aggregate(&ty).is_some_and(|def| {
+                    (def.fields.iter()).any(|field| {
+                        field.offset == 0
+                            && bases::is_base(&field.name)
+                            && self.starts_with(&field.ty, class, depth + 1)
+                    })
+                })
+    }
+
+    /// Whether the last bytes of `ty` may be a `class`.
+    fn ends_with(&self, ty: &Ty, class: &Ty, depth: usize) -> bool {
+        let ty = self.strip(ty);
+        if depth > 16 || self.starts_with(&ty, class, 0) {
+            return true;
         }
+        if let Ty::Array { of, .. } = &ty {
+            return self.ends_with(of, class, depth + 1);
+        }
+        let Some(def) = self.aggregate(&ty) else {
+            // Not known what is in it.
+            let kinds = [DefKind::Struct, DefKind::Union];
+            return matches!(ty, Ty::Named { kind, .. } if kinds.contains(&kind));
+        };
+        def.fields.iter().any(|field| {
+            let size = size_align(&field.ty, &self.abi, &self.resolvers);
+            size.is_none_or(|(size, _)| Some(field.offset + size) == def.size)
+                && self.ends_with(&field.ty, class, depth + 1)
+        })
+    }
+
+    /// Whether the text has `&g_X` of the object at `start`.
+    fn has_address(&self, start: u64) -> bool {
+        let named = format!("&g_{start:x}");
+        self.codes.iter().any(|code| {
+            (code.match_indices(&named))
+                .any(|(at, _)| !code[at + named.len()..].starts_with(|c: char| c.is_alphanumeric()))
+        })
     }
 
     /// Whether the constant `address` given to `place` is one of the object
@@ -676,7 +1113,7 @@ impl Context<'_> {
             if spilled && self.codes.iter().filter(again).count() > 1 {
                 return None;
             }
-            return Some(self.array_before(address));
+            return self.array_before(address);
         }
         if self.stepped.contains(name) {
             return None;
@@ -690,7 +1127,7 @@ impl Context<'_> {
             return None;
         }
         if touched.is_empty() {
-            return Some(self.array_before(address));
+            return self.array_before(address);
         }
         let (start, global) = self.enclosing(address)?;
         let into = i64::try_from(address - start).ok()?;
@@ -780,12 +1217,7 @@ impl Context<'_> {
         {
             return None;
         }
-        // As a value it is only told from another function by its name: of
-        // two overloads each has its address.
-        let mut name = self.function_name(address)?;
-        if names(self.set).shared.contains(&name) {
-            name = format!("{name}@{address:x}");
-        }
+        let name = self.function_label(address)?;
         self.function_values.borrow_mut().insert(address);
         Some(LineEdit {
             start,
@@ -849,7 +1281,7 @@ impl Context<'_> {
                 false => public,
             };
             if let Some(names) = several
-                && let Some(name) = self.function_name(address)
+                && let Some(name) = self.function_label(address)
             {
                 merged.insert(address, (name, names));
             }
@@ -867,13 +1299,14 @@ impl Context<'_> {
     /// The `extern` lines of `lines`, the whole text of the function, for
     /// what the text under `edits` names: the globals shown through their
     /// types declared once each with the type, the placeholders still used
-    /// as they were. By the line's place; empty for a line with nothing left
-    /// to declare.
-    pub(super) fn extern_lines(
+    /// as they were. By the line's text; empty for a line with nothing left
+    /// to declare. `said` gets the globals declared.
+    fn extern_lines(
         &mut self,
         lines: &[SourceLine],
         edits: &[Vec<LineEdit>],
-    ) -> HashMap<usize, String> {
+        said: &mut BTreeSet<u64>,
+    ) -> HashMap<String, String> {
         let mut out = HashMap::new();
         let external = |line: &SourceLine| line.text.trim_start().starts_with("extern ");
         let named = |address: u64, index: &Names| {
@@ -898,7 +1331,7 @@ impl Context<'_> {
             words.extend(names_of(&code).into_iter().map(str::to_owned));
         }
         let mut declared: BTreeSet<u64> = BTreeSet::new();
-        for (at, line) in lines.iter().enumerate() {
+        for line in lines {
             if !external(line) {
                 continue;
             }
@@ -925,7 +1358,13 @@ impl Context<'_> {
                             changed = true;
                             if declared.insert(start) {
                                 self.note_type(&ty);
-                                objects.push(format!("extern {};", c::render(&ty, &label)));
+                                said.insert(start);
+                                let note = self.global_note(start);
+                                objects.push(format!(
+                                    "extern {}{};",
+                                    c::render(&ty, &label),
+                                    noted(note)
+                                ));
                             }
                             if raw {
                                 kept.push(format!("{stars}{name}{array}"));
@@ -934,7 +1373,9 @@ impl Context<'_> {
                         (Some(address), None) if !raw && self.untyped_global(address).is_some() => {
                             changed = true;
                             let label = self.untyped_global(address).unwrap_or_default();
-                            kept.push(format!("{stars}{label}{array}"));
+                            said.insert(address);
+                            let note = noted(self.global_note(address));
+                            kept.push(format!("{stars}{label}{array}{note}"));
                         }
                         _ => kept.push(format!("{stars}{name}{array}")),
                     }
@@ -950,7 +1391,7 @@ impl Context<'_> {
                     true => String::new(),
                     false => format!("{}{}", &line.text[..lead], shown.join(" ")),
                 };
-                out.insert(at, text);
+                out.insert(line.text.clone(), text);
             }
         }
         out

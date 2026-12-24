@@ -781,6 +781,22 @@ fn convert_entries(
     } else {
         (&info.functions[..], &info.globals[..])
     };
+    // The function a static local is of; None where several names are said.
+    let mut statics: HashMap<u64, Option<(&str, u64)>> = HashMap::new();
+    for function in functions {
+        for local in &function.locals {
+            if let Location::Static { address } = local.location {
+                let of = (function.name.as_str(), function.low);
+                statics
+                    .entry(address)
+                    .and_modify(|known| {
+                        *known = (known.filter(|known| known.0 == of.0))
+                            .map(|known| (known.0, known.1.min(of.1)));
+                    })
+                    .or_insert(Some(of));
+            }
+        }
+    }
     // The functions identical code folding left at one address: their
     // signatures are told apart by how they pass their values.
     let mut at: HashMap<u64, Vec<Option<Vec<String>>>> = HashMap::new();
@@ -967,6 +983,9 @@ fn convert_entries(
         }
         if let Some(linkage) = &global.linkage_name {
             value["linkage_name"] = json!(linkage);
+        }
+        if let Some(Some((name, low))) = statics.get(&global.address) {
+            value["static_of"] = json!({"name": name, "address": address_key(*low)});
         }
         if global.publics > 1 {
             value["names"] = json!(global.publics);

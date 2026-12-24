@@ -1418,12 +1418,28 @@ pub fn by_name(
     let Subject::Name(name) = subject else {
         return Ok(answer);
     };
-    if !enabled || answer["status"] != "not_found" {
+    if !enabled || answer["status"] == "ambiguous" {
         return Ok(answer);
     }
     let Ok(set) = super::load(session.root, session.binary_id) else {
         return Ok(answer);
     };
+    if answer["status"] != "not_found" {
+        // The image's tables have the name once; the types may have it more
+        // often (statics of several files, overloads).
+        let mut places = crate::types::present::places_named(&set, name);
+        places.retain(|place| place.2 != crate::types::store::GLOBAL);
+        let found = answer["address"]
+            .as_str()
+            .and_then(super::parse_address_key);
+        if places.len() > 1 || found.is_some_and(|found| places.iter().any(|at| at.0 != found)) {
+            if let Some(found) = found.filter(|found| places.iter().all(|at| at.0 != *found)) {
+                places.insert(0, (found, name.clone(), FUNCTION_NAME, "image".to_owned()));
+            }
+            return Ok(ambiguous_places(session, name, &places, SEVERAL_PLACES));
+        }
+        return Ok(answer);
+    }
     // A name an import told apart by address (`name@0x<address>`) at
     // several addresses: one is the answer; several are listed.
     let named = set
@@ -1469,20 +1485,36 @@ pub fn by_name(
         }));
     }
     let Some((address, function)) = named else {
-        // A function name from a saved signature (types track).
-        let found = crate::types::present::signature_names(&set, name, false, false, 2);
-        let [(address, _, source)] = found.as_slice() else {
-            return by_library_name(session, name, answer, run);
+        // The name of a function or global of the types.
+        let found = crate::types::present::places_named(&set, name);
+        let [(address, _, kind, source)] = found.as_slice() else {
+            if found.len() > 1 {
+                return Ok(ambiguous_places(session, name, &found, SEVERAL_PLACES));
+            }
+            let answer = by_library_name(session, name, answer, run)?;
+            // `count_2`, as a text tells a second `count` from the first.
+            if answer["status"] == "not_found"
+                && let Some((bare, number)) = name.rsplit_once('_')
+                && number.parse::<u32>().is_ok_and(|number| number > 1)
+            {
+                let places = crate::types::present::places_named(&set, bare);
+                if !places.is_empty() {
+                    return Ok(ambiguous_places(session, name, &places, NUMBERED_PLACE));
+                }
+            }
+            return Ok(answer);
         };
-        let (address, source) = (*address, source.clone());
+        let (address, kind, source) = (*address, *kind, source.clone());
         let mut answer = run(&Subject::Address(address))?;
         if answer.is_object() {
             answer["annotation_match"] = json!({
                 "name": name,
                 "address": hex(address),
-                "name_kind": crate::types::store::SIGNATURE,
+                "name_kind": kind,
                 "source": source,
-                "note": if source == crate::types::store::IMPORTED {
+                "note": if kind != crate::types::store::SIGNATURE {
+                    "No name in the image's tables matched. The name is one the loaded debug information gives a global or a function, resolved to its address."
+                } else if source == crate::types::store::IMPORTED {
                     "No name in the image's tables matched. The name is a saved function signature's with source imported: another tool's export stated it (interop_import); zword neither observed nor inferred it. Resolved to its address."
                 } else {
                     "No name in the image's tables matched. The name is a saved function signature's (source debug_info: a loaded debug file; declared: a user or an agent), resolved to its address."
@@ -1507,6 +1539,38 @@ pub fn by_name(
         }
     }
     Ok(answer)
+}
+
+const SEVERAL_PLACES: &str = "The types name several places so. Repeat the call with the address \
+     of the one you mean; a text says the address beside the name.";
+const NUMBERED_PLACE: &str = "Nothing has this name. A text numbers a name it has for a second \
+     place; the comment beside it says the address. These have the name without the number: repeat \
+     the call with the address of the one you mean.";
+
+/// The answer to a name that several places have.
+fn ambiguous_places(
+    session: &Session<'_>,
+    name: &str,
+    places: &[crate::types::present::NamedPlace],
+    message: &str,
+) -> Value {
+    json!({
+        "status": "ambiguous",
+        "binary_id": session.binary_id,
+        "name": name,
+        "candidates": places
+            .iter()
+            .take(32)
+            .map(|(address, name, kind, source)| json!({
+                "address": hex(*address),
+                "name": name,
+                "name_kind": kind,
+                "source": source,
+            }))
+            .collect::<Vec<_>>(),
+        "total": places.len(),
+        "message": message,
+    })
 }
 
 /// When a name is a shown library name, run again on its start and say so
