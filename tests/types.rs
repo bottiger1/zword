@@ -2374,7 +2374,8 @@ fn a_frame_object_is_as_large_as_its_callees_use() {
         assert!(plant.contains("    struct Tree t;"), "{plant}");
     }
     // Without the types of the locals only the prototype of `start` types
-    // the object, and `fill` and `mail` say that it is larger.
+    // the object. `fill` is given the address before it and says no type:
+    // the bytes are no `Head`, and as many as the functions write.
     let input = scratch.0.join("in");
     let store = scratch.0.join("given");
     let image = fixture("../typed_rooms/rooms_lines.so", &input);
@@ -2407,9 +2408,9 @@ fn a_frame_object_is_as_large_as_its_callees_use() {
     let shown = run(&store, &["decompile", "--readable", image, "post"]);
     let post = shown["pseudocode"].as_str().unwrap();
     assert!(!post.contains("struct Head local_"), "{post}");
-    assert!(post.contains("    struct Head obj"), "{post}");
+    assert!(!post.contains("struct Head obj"), "{post}");
     assert!(post.contains("    uint8_t pad_8[0x40];"), "{post}");
-    assert!(post.contains(".length = 0x40;"), "{post}");
+    assert!(post.contains(".f_4 = 0x40;"), "{post}");
 }
 
 /// `typed_rooms`: a prototype without parameters (`-g1`, `int64_t (*)()`) and

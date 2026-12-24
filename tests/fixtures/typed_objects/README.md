@@ -9,10 +9,10 @@ ever run. SHA-256:
 
 | File | SHA-256 |
 |---|---|
-| `notes_o2.dll` | `1961fab294b4db4e64a82d4b4290e9339dbeb245befefd349f7270eb16603620` |
-| `notes_o2.pdb` | `4c3d9892b65505d527fe23b39c8d232df5ec0af584b07cb394ad90837807722d` |
-| `notes_od.dll` | `1addf61035baaa59641610567338653737b039bc7eadfd13695c4809fdf13c00` |
-| `notes_od.pdb` | `be98b8babba689d9733e99151f752e82c2a7724c686688109c7734533aedd6d9` |
+| `notes_o2.dll` | `6294fe7262ed7ae9bebca088663c35d450d71f646ef3c4475ddf5a06d62eafa4` |
+| `notes_o2.pdb` | `01b9bb9339c16657ecef6c05a68a80dafcf9f21a87fdc2a1a8d4f27b58fe2696` |
+| `notes_od.dll` | `ed36f52c1d8f262784659cd31b96f29c5e840be42fb5028311f8f72429466b3e` |
+| `notes_od.pdb` | `a54e7926c106efab67ce160f2f2ca3f849fd3e82f50ef45adee9ed519a77fada` |
 | `objects_o0.so` | `8e5f11015377f549490f86029156bba90eb56936482ecbe223d8807354c0cb24` |
 | `objects_o2.dll` | `9f7e5d1acbc564a36ae43c5051d1e902a0ba91f0c18fefb0b508ac176605eadc` |
 | `objects_o2.pdb` | `17d8bbbf23f29ded267e48e927a2ef01b5e0910cec32c48ea4ce3f0bde9c5f05` |

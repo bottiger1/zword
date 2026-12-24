@@ -2,6 +2,7 @@
 //! that passes the address `rsp - 0x28` to a parameter of type `T *` or
 //! `T &` is given a `T` there (`crate::decompile::stack_types`).
 
+use super::stack_life::{self, Event, Mention, What};
 use super::*;
 use crate::decompile::stack_types::{ObjectType, Scalar};
 use crate::types::decorated_params::{self, Decorated};
@@ -30,6 +31,12 @@ struct Claim {
     /// It may lie inside the object it is a part of, by an offset the type
     /// does not say (`this` of a virtual function).
     moved: bool,
+    /// The line, and where on it the argument starts and the call ends.
+    line: usize,
+    start: usize,
+    at: usize,
+    /// The object starts or ends there; `None` where the type says no more.
+    life: Option<What>,
 }
 
 impl Context<'_> {
@@ -148,32 +155,46 @@ impl Context<'_> {
     /// function pass, by their offset from the entry stack pointer. A place
     /// that is said to hold objects of two types anywhere in the function,
     /// neither of which is a part of the other, was used twice, and has
-    /// neither. `table_class` is the class whose objects begin with the
-    /// address of a table.
+    /// neither; so has one that is used where the object it is said to hold
+    /// has not begun or has ended (`stack_life`). `order` is that of the
+    /// lines, `table_class` the class whose objects begin with the address of
+    /// a table.
     pub(super) fn stack_types(
         &self,
         function: &[SourceLine],
+        order: Option<&crate::types::places::Lines>,
         table_class: &dyn Fn(u64) -> Option<String>,
     ) -> BTreeMap<i64, ObjectType> {
         if !matches!(self.abi.name, "sysv-x86_64" | "win64") {
             return BTreeMap::new();
         }
-        let code: Vec<&SourceLine> = function
+        let code: Vec<(usize, &SourceLine)> = function
             .iter()
-            .filter(|line| !line.text.starts_with("//"))
+            .enumerate()
+            .filter(|(_, line)| !line.text.starts_with("//"))
             .collect();
         if !code
             .iter()
-            .any(|line| line.text.contains("rsp - ") || line.text.contains("&local_"))
+            .any(|(_, line)| line.text.contains("rsp - ") || line.text.contains("&local_"))
         {
             return BTreeMap::new();
         }
         let mut given: BTreeMap<i64, Vec<Given>> = BTreeMap::new();
         let mut claims: Vec<(i64, Claim)> = Vec::new();
-        let held = held_addresses(&code);
-        for line in code {
+        let held = self.held_addresses(&code);
+        let mut mentions: Vec<Mention> = Vec::new();
+        for (index, line) in code {
+            stack_life::mentions(index, line, &held, &mut mentions);
             if let Some((offset, class)) = stored_table(line, table_class) {
-                claims.push((offset, Claim::of(structure(&class))));
+                let claim = Claim {
+                    ty: Some(structure(&class)),
+                    moved: false,
+                    line: index,
+                    start: line.text.len() - line.text.trim_start().len(),
+                    at: line.text.len(),
+                    life: Some(What::Base),
+                };
+                claims.push((offset, claim));
             }
             for token in &line.tokens {
                 let Some(callee) = called(token) else {
@@ -183,7 +204,7 @@ impl Context<'_> {
                 let Some(spans) = call_arguments(&line.text, after) else {
                     continue;
                 };
-                self.claimed(callee, &line.text, &spans, &held, &mut claims);
+                self.claimed(callee, (index, &line.text), &spans, &held, &mut claims);
                 if self.folded(callee) {
                     continue;
                 }
@@ -265,6 +286,13 @@ impl Context<'_> {
                 {
                     return None;
                 }
+                if !order.is_some_and(|order| {
+                    let mut events =
+                        self.events(&given[index].ty, offset, function, &claims, &mentions);
+                    stack_life::one_object(&mut events, order)
+                }) {
+                    return None;
+                }
                 let ran = types
                     .iter()
                     .zip(&given)
@@ -304,7 +332,7 @@ impl Context<'_> {
     fn claimed(
         &self,
         callee: u64,
-        text: &str,
+        (line, text): (usize, &str),
         spans: &[(usize, usize)],
         held: &HashMap<&str, Vec<i64>>,
         claims: &mut Vec<(i64, Claim)>,
@@ -322,12 +350,6 @@ impl Context<'_> {
         if places.iter().all(Vec::is_empty) {
             return;
         }
-        let mut claim = |position: usize, ty: Option<Ty>, moved: bool| {
-            for &offset in places.get(position).into_iter().flatten() {
-                let ty = ty.clone();
-                claims.push((offset, Claim { ty, moved }));
-            }
-        };
         let recorded = self.callee_signature(callee);
         let decorated = match recorded {
             Some(_) => None,
@@ -335,6 +357,35 @@ impl Context<'_> {
         };
         let whole = recorded.is_some() || decorated.as_ref().is_some_and(|name| name.whole);
         let signature = recorded.or_else(|| decorated.map(|name| name.signature));
+        let lives = self
+            .function_name(callee)
+            .and_then(|name| flow::life(&name))
+            .map(|life| match life {
+                flow::Life::Begins => What::Begins,
+                flow::Life::Ends => What::Ends,
+            });
+        let result = signature
+            .as_ref()
+            .and_then(|signature| self.hidden_return(signature).ok()?);
+        let mut claim = |position: usize, ty: Option<Ty>, moved: bool| {
+            for &offset in places.get(position).into_iter().flatten() {
+                let (from, to) = spans[position];
+                let life = match position {
+                    _ if result == Some(position) => Some(What::Begins),
+                    0 => lives,
+                    _ => None,
+                };
+                let claim = Claim {
+                    ty: ty.clone(),
+                    moved,
+                    line,
+                    start: from,
+                    at: stack_life::call_end(text, to),
+                    life,
+                };
+                claims.push((offset, claim));
+            }
+        };
         let mut read = 0;
         if let Some(signature) = &signature {
             if let (Ok(Some(position)), Some(ret)) = (self.hidden_return(signature), &signature.ret)
@@ -378,6 +429,116 @@ impl Context<'_> {
         for position in read..spans.len() {
             claim(position, None, false);
         }
+    }
+
+    /// What the lines of `function` do with an object of type `ty` at
+    /// `offset`, by the calls that state a type and by the rest of the uses.
+    fn events(
+        &self,
+        ty: &Ty,
+        offset: i64,
+        function: &[SourceLine],
+        claims: &[(i64, Claim)],
+        mentions: &[Mention],
+    ) -> Vec<Event> {
+        let end = offset.saturating_add_unsigned(self.size_of(ty).unwrap_or(1).max(1));
+        let sure = |line: usize, at: usize| stack_life::sure(&function[line].text, at);
+        let mut events = Vec::new();
+        for (at, claim) in claims {
+            let whole = *at == offset;
+            let before = *at < offset
+                && claim.ty.as_ref().is_some_and(|ty| {
+                    at.saturating_add_unsigned(self.size_of(ty).unwrap_or(1)) > offset
+                });
+            if !whole && !before && !(offset..end).contains(at) {
+                continue;
+            }
+            let own = claim
+                .ty
+                .as_ref()
+                .is_some_and(|claimed| self.canonical(claimed, 0) == self.canonical(ty, 0));
+            let what = match claim.life {
+                Some(What::Base) if own => What::Begins,
+                Some(life) if whole => life,
+                _ if whole || before => What::Claims,
+                _ => What::Uses,
+            };
+            events.push(Event {
+                line: claim.line,
+                at: claim.at,
+                sure: sure(claim.line, claim.at),
+                what,
+            });
+        }
+        for mention in mentions {
+            let last = mention.offset.saturating_add(mention.reach);
+            let text = &function[mention.line].text;
+            let given = |claim: &Claim| {
+                claim.line == mention.line
+                    && claim.start <= mention.start
+                    && mention.start < claim.at
+                    // The whole argument, or the store of a table.
+                    && !text[claim.start..mention.start].contains(',')
+                    && (mention.bytes.is_none() || claim.life == Some(What::Base))
+            };
+            if last <= offset
+                || mention.offset >= end
+                || claims
+                    .iter()
+                    .any(|(at, claim)| *at == mention.offset && given(claim))
+            {
+                continue;
+            }
+            events.push(Event {
+                line: mention.line,
+                at: mention.at,
+                sure: sure(mention.line, mention.at),
+                what: match mention.bytes {
+                    Some(_) => What::Uses,
+                    None => What::Loose,
+                },
+            });
+        }
+        events
+    }
+
+    /// The variables of `code` that are given the address of a place of the
+    /// frame, each with every such place: by an assignment, or as what a
+    /// constructor returns.
+    fn held_addresses<'c>(&self, code: &[(usize, &'c SourceLine)]) -> HashMap<&'c str, Vec<i64>> {
+        let mut held: HashMap<&str, Vec<i64>> = HashMap::new();
+        for (_, line) in code {
+            let Some((target, value)) = line
+                .text
+                .trim()
+                .strip_suffix(';')
+                .and_then(|text| text.split_once(" = "))
+            else {
+                continue;
+            };
+            let name = target.rsplit([' ', '*', ')']).next().unwrap_or_default();
+            if target.starts_with('*')
+                || !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                || name.starts_with("local_")
+            {
+                continue;
+            }
+            let built = || {
+                let token = line.tokens.iter().find(|token| called(token).is_some())?;
+                let callee = self.function_name(called(token)?)?;
+                if self.abi.name != "win64" || flow::life(&callee) != Some(flow::Life::Begins) {
+                    return None;
+                }
+                let after = token.start as usize + usize::from(token.len);
+                let &(from, to) = call_arguments(&line.text, after)?.first()?;
+                stack_address(without_casts(&line.text[from..to]))
+            };
+            if let Some(offset) = stack_address(without_casts(value)).or_else(built) {
+                held.entry(name).or_default().push(offset);
+            }
+        }
+        held
     }
 
     /// Whether a PDB has only the decorated name of the C++ function at
@@ -652,15 +813,6 @@ fn overlaps(mut ranges: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
         .collect()
 }
 
-impl Claim {
-    fn of(ty: Ty) -> Self {
-        Self {
-            ty: Some(ty),
-            moved: false,
-        }
-    }
-}
-
 fn structure(name: &str) -> Ty {
     Ty::Named {
         kind: DefKind::Struct,
@@ -669,7 +821,7 @@ fn structure(name: &str) -> Ty {
 }
 
 /// `text` without the casts and parentheses around all of it.
-fn without_casts(text: &str) -> &str {
+pub(super) fn without_casts(text: &str) -> &str {
     let mut text = text.trim();
     loop {
         if let Some(inner) = text
@@ -694,31 +846,6 @@ fn without_casts(text: &str) -> &str {
         };
         text = rest.trim();
     }
-}
-
-/// The variables of `code` that are given the address of a place of the
-/// frame, each with every such place.
-fn held_addresses<'c>(code: &[&'c SourceLine]) -> HashMap<&'c str, Vec<i64>> {
-    let mut held: HashMap<&str, Vec<i64>> = HashMap::new();
-    for line in code {
-        let Some((target, value)) = line
-            .text
-            .trim()
-            .strip_suffix(';')
-            .and_then(|text| text.split_once(" = "))
-        else {
-            continue;
-        };
-        let name = target.rsplit([' ', '*', ')']).next().unwrap_or_default();
-        if !target.starts_with('*')
-            && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            && let Some(offset) = stack_address(without_casts(value))
-        {
-            held.entry(name).or_default().push(offset);
-        }
-    }
-    held
 }
 
 /// The place of the frame `line` stores the table of a class in, and the
@@ -824,7 +951,7 @@ fn table_stored(function: &[SourceLine], at: i64) -> bool {
 
 /// The offset of `rsp - 0x28` or of the variable `&local_28`, where that is
 /// all of the argument.
-fn stack_address(argument: &str) -> Option<i64> {
+pub(super) fn stack_address(argument: &str) -> Option<i64> {
     let argument = argument.trim();
     let value = match argument.strip_prefix("&local_") {
         Some(digits) => u64::from_str_radix(digits, 16).ok()?,
