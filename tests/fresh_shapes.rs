@@ -1,7 +1,8 @@
 //! Copies of ranges that overlap, a switch far from its bounds check, the
 //! strings of comparisons and pointer tables, and the type descriptors of a
 //! cast, on `tests/fixtures/fresh_shapes`. What is expected follows from
-//! `shapes.cpp`, `cast.cpp` and the instructions the compilers made of it.
+//! `shapes.cpp`, `cast.cpp`, `sentinel.cpp` and the instructions the compilers
+//! made of them.
 
 #[path = "common/named_exports.rs"]
 mod exports;
@@ -55,26 +56,93 @@ fn a_switch_far_from_its_bounds_check_has_its_cases() {
     }
 }
 
-/// `name == "..." || differ(name, "...") == 0`: the address compared is the
-/// string's that the call takes. The comparison is of two numbers.
+/// `name == "..." || differ(name, "...") == 0`: the call takes the string;
+/// the comparison is with the object the compiler put it in, which another
+/// literal is not.
 #[test]
-fn a_string_compared_by_address_and_passed_prints_as_the_string() {
+fn a_string_compared_by_address_and_passed_keeps_its_address_in_the_comparison() {
     let store = fixtures::Scratch::new("fresh_compared");
     for image in BOTH {
         let text = text(&store.0, image, "command");
         assert!(
-            text.contains(" == (uint64_t)\"second command\"")
-                && text.contains("differ(\"second command\""),
+            text.contains("differ(\"second command\""),
+            "{image}:\n{text}"
+        );
+        assert_eq!(compared_literals(&text), 0, "{image}:\n{text}");
+        assert!(text.contains(" == (uint64_t)&g_"), "{image}:\n{text}");
+        assert!(
+            text.contains(" /* \"second command\" */"),
             "{image}:\n{text}"
         );
     }
     let text = text(&store.0, DLL, "command");
+    assert!(text.contains(", \"first command\""), "{text}");
+}
+
+/// The string literals of a text that stand outside comments and are no
+/// argument: `(uint64_t)"..."`.
+fn compared_literals(text: &str) -> usize {
+    text.matches("(uint64_t)\"").count()
+}
+
+/// How often `sentinel.cpp`'s string `characters` stands in a comment after
+/// an address.
+fn addressed(text: &str, characters: &str) -> usize {
+    text.matches(&format!("\"{characters}\" */")).count()
+}
+
+/// Two arrays of the same characters are two objects: whatever compares,
+/// orders, subtracts, stores or returns an address prints it, and only a call
+/// that reads the characters takes the literal.
+#[test]
+fn a_string_whose_address_is_a_value_prints_as_the_address() {
+    let store = fixtures::Scratch::new("fresh_sentinel");
+    for image in ["fresh_shapes/sentinel.so", "fresh_shapes/sentinel.dll"] {
+        // The addresses each function of the source reads as values, at least,
+        // and a call that keeps the literal. g++ passes `p` where cl passes
+        // the constant it equals.
+        for (function, addresses, call) in [
+            ("tells_apart", 2, None),
+            ("replaces", 2, None),
+            ("chosen", 1, None),
+            ("distance", 1, Some("length(\"none\"")),
+            ("above", 1, Some("length(\"none\"")),
+            ("stored", 1, None),
+            // `find` may give the address back.
+            ("missing", 2, None),
+        ] {
+            let text = text(&store.0, image, function);
+            assert_eq!(compared_literals(&text), 0, "{image} {function}:\n{text}");
+            assert!(
+                addressed(&text, "none") >= addresses,
+                "{image} {function}:\n{text}"
+            );
+            if let Some(call) = call {
+                assert!(text.contains(call), "{image} {function}:\n{text}");
+            }
+        }
+        let missing = text(&store.0, image, "missing");
+        assert!(!missing.contains(", \"none\" /*"), "{image}:\n{missing}");
+        // Two objects, two addresses.
+        let apart = text(&store.0, image, "tells_apart");
+        let objects: std::collections::BTreeSet<&str> = (apart.split("(uint64_t)&").skip(1))
+            .filter_map(|rest| rest.split(' ').next())
+            .collect();
+        assert_eq!(objects.len(), 2, "{image}:\n{apart}");
+        // Nothing reads an address: the strings.
+        let plain = text(&store.0, image, "plain");
+        for literal in ["? \"none\"", ": \"second\"", "\"third\""] {
+            assert!(plain.contains(literal), "{image}:\n{plain}");
+        }
+    }
+    // The empty string as a mark, and the characters of it.
+    let marked = text(&store.0, "fresh_shapes/sentinel.dll", "marked");
     assert!(
-        text.contains(" == (uint64_t)\"first command\"")
-            && text.contains(", \"first command\"")
-            && !text.contains("&g_"),
-        "{text}"
+        marked.contains(" == (uint64_t)&g_") && marked.contains(", \"\" /* 0x"),
+        "{marked}"
     );
+    let marked = text(&store.0, "fresh_shapes/sentinel.so", "marked");
+    assert!(marked.contains(" == (uint64_t)&EMPTY"), "{marked}");
 }
 
 /// A table in writable data held its strings when the image was loaded; one in
