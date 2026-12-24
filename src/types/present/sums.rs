@@ -293,14 +293,25 @@ impl Context<'_> {
     }
 
     /// The global whose address a term is: the object the sum's path starts
-    /// in, the type there, the bytes into it, and whether the object is an
-    /// array of the type.
-    fn global_part(&self, part: &Part) -> Option<(String, Ty, i64, bool)> {
+    /// in, the type there, the bytes into it, whether the object is an array
+    /// of the type, and how many bytes of it are left.
+    fn global_part(&self, part: &Part) -> Option<(String, Ty, i64, bool, i64)> {
         if part.scale != 1 || !part.wide {
             return None;
         }
         let hex = part.name.strip_prefix("&g_")?;
-        self.global_object(u64::from_str_radix(hex, 16).ok()?)
+        let address = u64::from_str_radix(hex, 16).ok()?;
+        let (name, ty, into, array) = self.global_object(address)?;
+        let (_, global) = self.enclosing(address)?;
+        let left = i64::try_from(global.size).ok()?.checked_sub(into)?;
+        Some((name, ty, into, array, left))
+    }
+
+    /// The least and the greatest value of a term, where the text proves
+    /// them ([`ranges::Ranges::limits`](crate::types::ranges::Ranges)).
+    fn limits(&self, text: &str, at: usize, part: &Part) -> Option<(i64, i64)> {
+        let bytes = |name: &str| linear::Names::integer(self, name);
+        (self.ranges).limits((text, self.source), at, &part.name, &bytes)
     }
 
     /// The pointer a term is, as it is shown, and what it points to.
@@ -482,10 +493,12 @@ impl Context<'_> {
         let Held { offset, mut parts } = self.parts(lines, sum, edits)?;
         let mut base = None;
         let mut object = None;
+        let mut reach = None;
         for (index, part) in parts.iter().enumerate() {
             let pointer = match self.global_part(part) {
-                Some((name, ty, into, array)) => {
+                Some((name, ty, into, array, left)) => {
                     object = Some((into, array));
+                    reach = Some((into, left));
                     Some((name, ty))
                 }
                 None => self.pointer_part(part),
@@ -496,11 +509,37 @@ impl Context<'_> {
                 return None;
             }
         }
-        let (base, (name, pointee)) = base?;
-        parts.remove(base);
+        let (base, (mut name, mut pointee)) = base?;
+        let number = parts.remove(base);
+        let at_number =
+            (number.name.strip_prefix("&g_")).and_then(|hex| u64::from_str_radix(hex, 16).ok());
+        let at = sum.terms.first()?.start;
+        // The number in an indexed address is that of `a[i - 3]` as well as
+        // of `b[i]`: the object is only known where every index the code can
+        // have here stays in it.
+        if let Some((into, left)) = reach {
+            let (mut least, mut most) = (offset, offset);
+            for part in &parts {
+                let (low, high) = self.limits(lines.0, at, part)?;
+                let ends = (low.checked_mul(part.scale)?, high.checked_mul(part.scale)?);
+                least = least.checked_add(ends.0.min(ends.1))?;
+                most = most.checked_add(ends.0.max(ends.1))?;
+            }
+            let last = most.checked_add(i64::try_from(size.unwrap_or(1)).ok()?)?;
+            if least < -into || last > left {
+                // They may all stay in the object the number was folded from.
+                let (first, reached) = (at_number?.checked_add_signed(least)?, last - least);
+                let (other, ty, into, array) = self.global_object(first)?;
+                let (_, global) = self.enclosing(first)?;
+                if into.checked_add(reached)? > i64::try_from(global.size).ok()? {
+                    return None;
+                }
+                object = Some((into.checked_sub(least)?, array));
+                (name, pointee) = (other, ty);
+            }
+        }
         let offset = offset.checked_add(object.map_or(0, |(into, _)| into))?;
         let scales: Vec<i64> = parts.iter().map(|part| part.scale).collect();
-        let at = sum.terms.first()?.start;
         let bounds: Vec<Bounds> = parts
             .iter()
             .map(|part| self.bounds(lines.0, at, part))
@@ -696,6 +735,18 @@ impl Context<'_> {
     /// What the loads and stores through the variable `name` read and write,
     /// and whether the text does nothing else with it but hand it on.
     fn touched_through(&self, name: &str, codes: &[String]) -> (Vec<Touched>, bool) {
+        let (out, uses, known) = self.uses_through(name, codes);
+        // One of the uses is the declaration.
+        (out, uses > 1 && uses == known + 1)
+    }
+
+    /// What is read and written through the variable `name`, how often the
+    /// text has it, and how many of these are such accesses or hand it on.
+    pub(super) fn uses_through(
+        &self,
+        name: &str,
+        codes: &[String],
+    ) -> (Vec<Touched>, usize, usize) {
         let mut out: Vec<Touched> = Vec::new();
         let (mut uses, mut known) = (0, 0);
         for code in codes.iter().filter(|code| code.contains(name)) {
@@ -739,8 +790,7 @@ impl Context<'_> {
                 }
             }
         }
-        // One of the uses is the declaration.
-        (out, uses > 1 && uses == known + 1)
+        (out, uses, known)
     }
 
     /// The access through a variable that holds a sum in the forms

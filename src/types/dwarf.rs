@@ -3248,6 +3248,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 address: g.address,
                 ty,
                 publics: 0,
+                room: None,
             });
             out_globals_hits.push(self.decl_hits.split_off(mark));
         }

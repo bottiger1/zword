@@ -47,6 +47,8 @@ use `clang-18` and `clang++-18` and add these target arguments.
 | `ret_gcc_O2.so` | `g++ "$map" -std=c++17 -gdwarf-5 -O2 -fPIC -shared -fvisibility=hidden -o ret_gcc_O2.so ret.cpp` (GCC 13.3.0 on Ubuntu 24.04 x86-64) |
 | `globals_gcc_O2.so`, `globals_gcc_O2.debug` | `../globals.cpp` with `-g`, `../globals_bare.cpp` without: `g++ "$map" -fvisibility=hidden -fPIC -O2 -g -c globals.cpp`, the same without `-g` for `globals_bare.cpp`, `g++ -shared -nostdlib -Wl,-Bsymbolic` of both, `objcopy --only-keep-debug`, `strip` (GCC 13.3.0) |
 | `globals_gcc_O0.so`, `globals_gcc_O0.debug` | the same with `-O0` |
+| `places_gcc_O2.so`, `places_gcc_O2.debug` | `../globals_places.cpp` and `../globals_places_b.cpp`: `gcc "$map" -fvisibility=hidden -fPIC -O2 -g -c` of each, `gcc -shared -nostdlib -Wl,-Bsymbolic` of both, `objcopy --only-keep-debug`, `strip` (GCC 13.3.0) |
+| `places_gcc_O0.so`, `places_gcc_O0.debug` | the same with `-O0` |
 | `trivial_gcc_O2.so` | `g++ "$map" -std=c++17 -gdwarf-5 -O2 -fPIC -shared -fvisibility=hidden -o trivial_gcc_O2.so trivial.cpp` (GCC 11.4.0 on Ubuntu 22.04 x86-64) |
 | `trivial_clang_O2.so` | `clang++ "$map" -std=c++17 -gdwarf-5 -O2 -fPIC -shared -fvisibility=hidden -o trivial_clang_O2.so trivial.cpp` (clang 20.1.8 on Ubuntu 22.04 x86-64) |
 | `vec_gcc_O2.so` | `g++ "$map" -std=c++17 -gdwarf-5 -O2 -mavx -fPIC -shared -fvisibility=hidden -o vec_gcc_O2.so vec.cpp` (GCC 11.4.0) |
