@@ -1481,3 +1481,62 @@ fn an_index_into_an_array_does_not_reach_the_arguments_below_it() {
     let at = text(0x20);
     assert!(!at.contains("(1, 2, 3, 4, "), "{at}");
 }
+
+/// `int f(int *p, float x, float y, int k) { float w, h = *(float *)(p + 1);
+/// do { w = x; x = y * h; y = w; k++; } while (k < *p); return k; }`:
+/// movss xmm3, [rcx+4]; loop: movaps xmm0, xmm1; movaps xmm1, xmm2;
+/// mulss xmm1, xmm3; movaps xmm2, xmm0; inc r9d; cmp r9d, [rcx]; jl loop;
+/// mov eax, r9d; ret. XMM0 holds `w`, which the loop has read, and nothing
+/// but the return reads what the last move sets: the result is `k`.
+/// With movaps xmm0, xmm2; mulss xmm0, xmm3 after the loop, both registers
+/// hold a value only a return reads, and the text claims neither.
+#[test]
+fn a_register_set_for_the_return_wins_over_a_spent_float() {
+    let text = |after: &[&[u8]]| {
+        let mut code: Vec<&[u8]> = vec![
+            &[0xf3, 0x0f, 0x10, 0x59, 0x04],
+            &[0x0f, 0x28, 0xc1],
+            &[0x0f, 0x28, 0xca],
+            &[0xf3, 0x0f, 0x59, 0xcb],
+            &[0x0f, 0x28, 0xd0],
+            &[0x41, 0xff, 0xc1],
+            &[0x44, 0x3b, 0x09],
+            &[0x7c, 0xeb],
+        ];
+        code.extend(after);
+        code.extend([&[0x44, 0x89, 0xc8][..], RET]);
+        let mut graph = block(&code);
+        let mut head = std::mem::take(&mut graph.blocks[0].instructions);
+        let (again, out) = (head[1].address, head[8].address);
+        head[7].flow = "conditional_branch".to_owned();
+        head[7].successors = vec![out, again];
+        let last = head.split_off(8);
+        let body = head.split_off(1);
+        graph.blocks = [
+            (head, vec![again]),
+            (body, vec![out, again]),
+            (last, Vec::new()),
+        ]
+        .into_iter()
+        .map(|(instructions, successors)| Block {
+            start: instructions[0].address,
+            instructions,
+            successors,
+        })
+        .collect();
+        run_with(&graph, profile::current()).decompilation.text()
+    };
+    let header = |text: &str| {
+        text.lines()
+            .find(|line| line.ends_with(") {") && line.contains("sub_"))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let spent = text(&[]);
+    assert!(header(&spent).starts_with("uint64_t "), "{spent}");
+    let both = text(&[&[0x0f, 0x28, 0xc2], &[0xf3, 0x0f, 0x59, 0xc3]]);
+    assert!(
+        header(&both).starts_with("/*?*/") || both.contains("// partial"),
+        "{both}"
+    );
+}

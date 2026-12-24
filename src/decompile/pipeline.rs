@@ -3054,6 +3054,90 @@ pub(crate) fn rax_set_for_the_return(
     Some(!by_call)
 }
 
+/// Whether XMM0, at the return that ends block `block` of `function`, holds
+/// on every path nothing written for the return: what the function
+/// received, what a call left, or a value an instruction between its write
+/// and the return reads. Past the bound, or at an instruction not lifted
+/// exactly, no.
+pub(crate) fn xmm0_spent(function: &hir::Function, ir: &FunctionIr, block: &hir::Block) -> bool {
+    const BOUND: usize = 512;
+    let xmm0 = Variable::Register {
+        root: "xmm0".into(),
+    };
+    let Some(last) = block
+        .insn_count
+        .checked_sub(1)
+        .and_then(|last| function.insns.get((block.first_insn + last) as usize))
+    else {
+        return false;
+    };
+    let mut work = vec![(last.ir_block as usize, last.ir_index as usize, false)];
+    let mut seen = BTreeSet::new();
+    let mut steps = 0;
+    while let Some((at, before, mut read)) = work.pop() {
+        if !seen.insert((at, before, read)) {
+            continue;
+        }
+        let Some(this) = ir.blocks.get(at) else {
+            return false;
+        };
+        let mut found = false;
+        for instruction in this.instructions[..before.min(this.instructions.len())]
+            .iter()
+            .rev()
+        {
+            steps += 1;
+            if steps > BOUND {
+                return false;
+            }
+            if instruction
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. }))
+            {
+                // A callee shown to keep XMM0 leaves what was there.
+                if crate::callee_effects::kept_call(&instruction.effects).is_some()
+                    && crate::callee_effects::kept_registers(&instruction.effects).contains(&"xmm0")
+                {
+                    continue;
+                }
+                found = true;
+                break;
+            }
+            if instruction.status != LiftStatus::Exact {
+                return false;
+            }
+            let (mut reads, mut writes) = (false, false);
+            for effect in &instruction.effects {
+                let Some((read, written)) = effect_variables(effect, ir.schema_version) else {
+                    return false;
+                };
+                reads |= read.contains(&xmm0);
+                writes |= written.contains(&xmm0);
+            }
+            if writes {
+                if !read {
+                    return false;
+                }
+                found = true;
+                break;
+            }
+            read |= reads;
+        }
+        if !found {
+            let start = this.start;
+            work.extend(
+                ir.blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, block)| block.successors.contains(&start))
+                    .map(|(index, _)| (index, usize::MAX, read)),
+            );
+        }
+    }
+    true
+}
+
 /// Whether an instruction may read the value that instruction `index` of
 /// IR block `at` writes to RAX: on some path from it, one that reads RAX,
 /// a call (which may read AL), one not lifted exactly or an exit other
@@ -4915,6 +4999,13 @@ pub(crate) fn native(
                             .get(&at)
                             .copied()
                     },
+                );
+                function.rax_result = super::return_type::rax_result(
+                    &function,
+                    &ir,
+                    &table,
+                    callees,
+                    calls::function_convention(&ir, side.as_ref()),
                 );
                 // Under Microsoft x64, whatever the profile renders of XMM
                 // values: where XMM0 may hold a result the text does not

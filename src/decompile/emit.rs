@@ -1216,6 +1216,11 @@ pub fn returned(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<Val
 /// ([`sysv_float_result`]); where it is not certainly one the value is
 /// marked uncertain ([`float_return_uncertain`]) and gives way to a value
 /// the function made in RAX.
+///
+/// `mov eax, ebx` before the return copies a value the function also reads,
+/// and yet sets RAX for the return alone: where every path to a return has
+/// such an instruction and XMM0 holds only what the code read already
+/// (`return_type::rax_result`), RAX is the result.
 pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<(RetLoc, ValueId)> {
     let integer = values.iter().find_map(|&(loc, value)| match loc {
         RetLoc::Integer(var) if returned_value(function, var, value) => Some((loc, value)),
@@ -1249,7 +1254,10 @@ pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<
         // A value in RAX keeps the return unless XMM0 surely holds the
         // result and RAX only what is left of other work.
         (Some((_, value)), Some(float)) => {
-            if !uncertain && super::calls::leftover(function, value, true) {
+            if !uncertain
+                && function.rax_result != Some(super::return_type::RaxResult::Alone)
+                && super::calls::leftover(function, value, true)
+            {
                 Some(float)
             } else {
                 integer

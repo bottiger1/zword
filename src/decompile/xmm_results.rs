@@ -2404,7 +2404,8 @@ pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTa
     let untouched = masked(|call| call.float_untouched);
     // Nor one past the numbers its symbols say it takes.
     let past = masked(|call| call.float_past);
-    if shown.is_empty() && untouched.is_empty() && past.is_empty() {
+    let alone = function.rax_result == Some(super::return_type::RaxResult::Alone);
+    if shown.is_empty() && untouched.is_empty() && past.is_empty() && !alone {
         return;
     }
     // A place the text shows needs nothing more. A register an
@@ -2423,7 +2424,11 @@ pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTa
     let remaining: Vec<Issue> = hidden(ir, &Sites::NONE, abi)
         .iter()
         .filter(|entry| match entry.kind {
-            IssueKind::FloatReturnNotRendered => !shown.returns.contains(&entry.site),
+            // Nor is a value the code read already a result where RAX is
+            // set for the return alone.
+            IssueKind::FloatReturnNotRendered => {
+                !shown.returns.contains(&entry.site) && !(alone && entry.read)
+            }
             _ if untouched.contains(&(entry.site, entry.register)) => false,
             _ => {
                 withheld.contains(&(entry.site, entry.register))

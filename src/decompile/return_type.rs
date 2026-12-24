@@ -188,6 +188,64 @@ enum Double {
     Value,
 }
 
+/// The result of a function that sets RAX for a return alone, against what
+/// XMM0 holds at that return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RaxResult {
+    /// XMM0 holds nothing written for the return: RAX is the result.
+    Alone,
+    /// On some path nothing reads what the code wrote to XMM0 either: one
+    /// of the two is the result and the code does not say which.
+    Contended,
+}
+
+/// What a return that shows a value in RAX and that every path reaches with
+/// RAX set for it alone (`pipeline::rax_set_for_the_return`) says of the
+/// function's result: a compiler computes no value nothing reads, and a C
+/// function returns one type. `None` where no return is so.
+pub(crate) fn rax_result(
+    function: &Function,
+    ir: &FunctionIr,
+    table: &super::calls::CallTable,
+    callees: &dyn CalleeSource,
+    convention: Option<CallConvention>,
+) -> Option<RaxResult> {
+    // MSVC leaves a copy of a value it stores in RAX of a function that
+    // returns nothing (`stored_too`); GCC and clang write no register
+    // nothing reads, so under System V such a copy is a result.
+    let microsoft = match convention? {
+        CallConvention::MicrosoftX64 => true,
+        CallConvention::SysvAmd64 => false,
+        _ => return None,
+    };
+    let mut found = None;
+    for block in &function.blocks {
+        let Terminator::Return {
+            values,
+            target: None,
+            ..
+        } = &block.term
+        else {
+            continue;
+        };
+        let set = values.iter().any(|&(loc, value)| {
+            matches!(loc, RetLoc::Integer(var)
+                if super::summary::returned_value(function, var, value)
+                    && !(microsoft && stored_too(function, value)))
+        }) && super::pipeline::rax_set_for_the_return(
+            function, ir, table, callees, block,
+        ) == Some(true);
+        if set {
+            if !super::pipeline::xmm0_spent(function, ir, block) {
+                return Some(RaxResult::Contended);
+            }
+            found = Some(RaxResult::Alone);
+        }
+    }
+    found
+}
+
 /// The return type of `function` (x86-64 System V or Microsoft x64 only):
 /// see the module documentation. `answer` is the callers' answer
 /// (`CallerIndex::result_use`).
@@ -377,30 +435,12 @@ pub(crate) fn classify(
     {
         return Some(Claim::proven_by(evidence.clone()));
     }
-    // MSVC leaves a copy of a value it stores in RAX of a function that
-    // returns nothing (`stored_too`); GCC and clang write no register
-    // nothing reads, so under System V such a copy is a result.
     let microsoft = convention == Some(CallConvention::MicrosoftX64);
-    // RAX set for the return alone on every path to some return that
-    // shows it, and read on no other path (`pipeline::rax_set_for_the_return`):
-    // a compiler computes no value nothing reads, so RAX is the result
-    // there, and a C function returns one type.
-    let settled = integer
-        && function.blocks.iter().any(|block| match &block.term {
-            Terminator::Return {
-                values,
-                target: None,
-                ..
-            } => {
-                values.iter().any(|&(loc, value)| {
-                    matches!(loc, RetLoc::Integer(var)
-                        if super::summary::returned_value(function, var, value)
-                            && !(microsoft && stored_too(function, value)))
-                }) && super::pipeline::rax_set_for_the_return(function, ir, table, callees, block)
-                    == Some(true)
-            }
-            _ => false,
-        });
+    // RAX set for the return alone on every path to some return that shows
+    // it ([`rax_result`]).
+    let settled = integer && function.rax_result.is_some();
+    // XMM0 written for the same return: the type is one of two.
+    let contended = function.rax_result == Some(RaxResult::Contended);
     // A value the function wrote to RAX for a return alone is a result
     // (`return_uses::writes_dedicated_result`): a compiler removes such a
     // write from a function that returns nothing. A value it computed for
@@ -538,6 +578,11 @@ pub(crate) fn classify(
     if certain && shows_integer && !unrendered && matches!(double, Double::No | Double::Argument) {
         double = Double::Value;
     }
+    // RAX set for the return while the text shows XMM0, written for it too.
+    let contended_float = contended && shows_float && !unrendered;
+    if contended_float && matches!(double, Double::No | Double::Argument) {
+        double = Double::Value;
+    }
     // RAX cleared alone after a call that may leave a double, in code that
     // clears call-used registers, proves no result
     // (`return_uses::unproven_rax_zeroes`).
@@ -576,7 +621,7 @@ pub(crate) fn classify(
     if !unrendered
         && !shared
         && pair.is_none()
-        && ((integer_proof && !shows_float) || (certain && !shows_integer))
+        && ((integer_proof && !shows_float) || (certain && !shows_integer && !contended))
     {
         return Some(Claim::proven());
     }
@@ -756,7 +801,7 @@ pub(crate) fn classify(
         stored,
         line: Some(line),
         mark: true,
-        floats: pair.is_some(),
+        floats: pair.is_some() || contended_float,
     })
 }
 
