@@ -4683,6 +4683,26 @@ fn returned_literals(code: &str) -> Vec<(usize, usize, Option<u64>)> {
     out
 }
 
+/// The bits of the `float` constant `text` is: `0.5f`, `-1e+10f`.
+fn literal_bits(text: &str) -> Option<u64> {
+    let digits = text.strip_suffix('f')?;
+    let first = digits.strip_prefix('-').unwrap_or(digits);
+    if !first.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let value: f32 = digits.parse().ok()?;
+    value.is_finite().then_some(value.to_bits().into())
+}
+
+/// `value` as the text writes a constant.
+fn c_literal(value: u64) -> String {
+    if value < 10 {
+        value.to_string()
+    } else {
+        format!("{value:#x}")
+    }
+}
+
 /// The value of an integer literal as the text prints it (`7`, `0x1f`).
 fn literal_value(text: &str) -> Option<u64> {
     match text.strip_prefix("0x") {
@@ -5505,6 +5525,31 @@ impl Context<'_> {
         }
     }
 
+    /// The enumerator `value` is, of an argument with `width` bytes. A name
+    /// the text gives something else would read as that.
+    fn enumerator(
+        &self,
+        values: &EnumValues,
+        value: u64,
+        width: u64,
+        text: &str,
+    ) -> Option<String> {
+        values.name(value, Some(width)).filter(|name| {
+            !self.vars.contains_key(name)
+                && !self
+                    .vars
+                    .values()
+                    .any(|var| var.name.as_ref() == Some(name))
+                && !self.parameter_names.values().any(|shown| shown == name)
+                && !text.match_indices(name.as_str()).any(|(at, _)| {
+                    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+                    let bytes = text.as_bytes();
+                    !(at > 0 && word(bytes[at - 1]))
+                        && !bytes.get(at + name.len()).is_some_and(|&b| word(b))
+                })
+        })
+    }
+
     /// The changes of [`Self::call_prototype`], but for what the callee's
     /// code says.
     fn prototyped_call(
@@ -5603,8 +5648,12 @@ impl Context<'_> {
         if self.abi.name == "win64" {
             if spans[..listed].iter().zip(&params).enumerate().any(
                 |(index, (span, (_, float, _, _)))| {
-                    // A stack slot holds the number's bits.
-                    floats(span) != *float && !(*float && index >= 4)
+                    // A stack slot holds the number's bits, or is shown as
+                    // a number the prototype does not declare.
+                    floats(span) != *float
+                        && !(index >= 4
+                            && (*float
+                                || text[span.0..span.1].trim_start().starts_with("/*float*/ ")))
                 },
             ) {
                 // A stack slot has its own place whatever the registers hold.
@@ -5729,22 +5778,7 @@ impl Context<'_> {
             if let Some(value) = literal_value(argument) {
                 if let Some(values) = values {
                     let width = written.map_or(values.size, |bytes| bytes.min(values.size));
-                    if let Some(name) = values.name(value, Some(width)).filter(|name| {
-                        // A name the text gives something else would read
-                        // as that.
-                        !self.vars.contains_key(name)
-                            && !self
-                                .vars
-                                .values()
-                                .any(|var| var.name.as_ref() == Some(name))
-                            && !self.parameter_names.values().any(|shown| shown == name)
-                            && !text.match_indices(name.as_str()).any(|(at, _)| {
-                                let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-                                let bytes = text.as_bytes();
-                                !(at > 0 && word(bytes[at - 1]))
-                                    && !bytes.get(at + name.len()).is_some_and(|&b| word(b))
-                            })
-                    }) {
+                    if let Some(name) = self.enumerator(&values, value, width, text) {
                         self.note_unseen_fold(callee);
                         out.push(LineEdit {
                             start: at,
@@ -6396,6 +6430,7 @@ impl Context<'_> {
         let Some(code) = operand::code(text) else {
             return;
         };
+        let integers = self.stack_integers(line);
         for (note, size) in [("/*float*/ ", 4), ("/*double*/ ", 8)] {
             for (notes, _) in text.match_indices(note) {
                 if !code[..notes].trim_end().ends_with(['(', ',']) {
@@ -6416,6 +6451,10 @@ impl Context<'_> {
                 };
                 let end = at + code[at..at + close].trim_end().len();
                 let expression = &text[at..end];
+                if let Some(slot) = integers.get(&notes) {
+                    self.slot_bits(line, &code, (notes, at, end), slot, edits);
+                    continue;
+                }
                 // The name of a parameter of the type stands for the bits.
                 let named = edits.iter().any(|edit| {
                     (edit.start, edit.end) == (at, end)
@@ -6481,6 +6520,110 @@ impl Context<'_> {
                 };
                 surround(edits, added);
             }
+        }
+    }
+
+    /// The argument at `at..end` of `line`, noted at `notes` as a `float`
+    /// whose parameter is something else ([`Self::stack_integers`]): the
+    /// bits of the number.
+    fn slot_bits(
+        &self,
+        line: &SourceLine,
+        code: &str,
+        (notes, at, end): (usize, usize, usize),
+        slot: &calls::SlotBits,
+        edits: &mut Vec<LineEdit>,
+    ) {
+        let text = line.text.as_str();
+        let edit = |start: usize, end: usize, new: &str| LineEdit {
+            start,
+            end,
+            text: new.to_owned(),
+            kind: "argument",
+            was: text[start..end].to_owned(),
+        };
+        let unsure = |edits: &mut Vec<LineEdit>| {
+            surround(edits, vec![edit(notes, notes, "/*?*/ ")]);
+        };
+        let calls::SlotBits::Known(ty) = slot else {
+            unsure(edits);
+            return;
+        };
+        let boolean = |ty: &Ty| {
+            matches!(
+                self.strip(ty),
+                Ty::Base {
+                    encoding: Encoding::Bool,
+                    ..
+                }
+            )
+        };
+        let ty = ty
+            .as_ref()
+            .filter(|ty| self.size_of(ty).is_some_and(|size| size <= 4) && !boolean(ty));
+        // More than 32 bits, not known, or a byte of them: what the caller
+        // wrote.
+        let note = if ty.is_some() { "" } else { "/*low 32*/ " };
+        let expression = &text[at..end];
+        let from_bits = "__float_from_bits(";
+        let inner = (expression.starts_with(from_bits)
+            && operand::enclosing(code, end - 1, end - 1)
+                == Ok(Some((at + from_bits.len() - 1, end - 1))))
+        .then(|| (at + from_bits.len(), end - 1));
+        let constant = match inner {
+            Some((from, to)) => literal_value(&text[from..to]),
+            None => literal_bits(expression),
+        };
+        let values = ty.and_then(|ty| self.enum_of_type(ty));
+        if let Some(value) = constant
+            && let Some(values) = values
+            && let Some(name) = self.enumerator(&values, value, values.size.min(4), text)
+        {
+            let mut named = edit(notes, end, &name);
+            named.kind = "enumerator";
+            if !surround(edits, vec![named]) {
+                unsure(edits);
+            }
+            return;
+        }
+        // The type states what the bits are converted to, as for any other
+        // argument ([`Self::prototyped_call`]).
+        let cast = ty
+            .filter(|_| constant.is_none())
+            .filter(|ty| match self.strip(ty) {
+                Ty::Base { encoding, .. } => !matches!(encoding, Encoding::Float | Encoding::Other),
+                Ty::Named { kind, .. } => kind == DefKind::Enum,
+                _ => false,
+            })
+            .map(|ty| format!("({})(", c::render(ty, "")));
+        let (cast, closed) = match &cast {
+            Some(cast) => (cast.as_str(), ")"),
+            None => ("", ""),
+        };
+        let added = if let Some((from, to)) = inner {
+            vec![
+                edit(notes, from, &format!("{note}{cast}")),
+                edit(to, end, closed),
+            ]
+        } else if let Some(value) = constant {
+            vec![edit(notes, end, &format!("{note}{}", c_literal(value)))]
+        } else {
+            let (open, close) = match self.printed_kind(line, code, at, end) {
+                Kind::Float(_) => ("__float_bits(", ")"),
+                Kind::Vector => ("__float_bits(_mm_cvtss_f32((__m128)(", ")))"),
+                Kind::Integer => ("", ""),
+                Kind::Unknown => {
+                    unsure(edits);
+                    return;
+                }
+            };
+            vec![
+                edit(notes, at, &format!("{note}{cast}{open}")),
+                edit(end, end, &format!("{close}{closed}")),
+            ]
+        };
+        if !surround(edits, added) {
+            unsure(edits);
         }
     }
 

@@ -4942,3 +4942,59 @@ fn a_parameter_of_the_stored_header_is_declared_with_its_type() {
         }
     }
 }
+
+/// `typed_slots`: each callee computes with the bits of its stack parameter
+/// as a `float`, and only some declare one. What is declared decides, in the
+/// PDB or by a decorated name: a `float` parameter takes the number, any
+/// other the bits of it, as the number converted to an integer is another
+/// value.
+#[test]
+fn a_stack_argument_is_what_its_parameter_is_declared_as() {
+    let scratch = fixtures::Scratch::new("types-slots");
+    let [dll, pdb] =
+        ["dll", "pdb"].map(|end| fixture(&format!("../typed_slots/slots.{end}"), &scratch.0));
+    let store = scratch.0.join("store");
+    let loaded = run(
+        &store,
+        &["types-load", dll.to_str().unwrap(), pdb.to_str().unwrap()],
+    );
+    let id = loaded["binary_id"].as_str().unwrap();
+    for (caller, calls) in [
+        (
+            "call_bits",
+            &["by_bits(p, 3, 5, 8, (unsigned long)(__float_bits(v1)));"][..],
+        ),
+        ("call_int", &["by_int(p, 3, 5, 9, (int)((uint32_t)k));"]),
+        (
+            "call_mode",
+            &["by_mode(p, 3, 5, 0xa, (enum Mode)(__float_bits(v1)));"],
+        ),
+        ("call_pair", &["by_pair(p, 3, 5, 0xb, __float_bits(v1));"]),
+        ("call_value", &["by_value(p, 3, 5, 0xc, v1);"]),
+        (
+            "call_big_bits",
+            &[", p, 3, 5, (unsigned long)(__float_bits(v1)))"],
+        ),
+        ("call_big_value", &[", p, 3, 5, /*float*/ v1)"]),
+        (
+            "call_named_bits",
+            &["named_bits(p, 3, 5, 8, (unsigned long)(__float_bits(v1)));"],
+        ),
+        ("call_named_value", &["named_value(p, 3, 5, 8, v1);"]),
+        (
+            "call_constants",
+            &[
+                "by_bits(p, 3, 5, 8, 7);",
+                "by_bits(p, 3, 5, 8, 0x3f000000);",
+                "by_bits(p, 3, 5, 8, 0);",
+                "by_mode(p, 3, 5, 0xa, MODE_ON);",
+                "by_value(p, 3, 5, 0xc, 0.5f",
+            ],
+        ),
+    ] {
+        let text = text(&store, id, caller, &["--readable"]);
+        for call in calls {
+            assert!(text.contains(call), "{caller}: {call}\n{text}");
+        }
+    }
+}

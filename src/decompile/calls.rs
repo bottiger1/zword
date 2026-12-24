@@ -5901,8 +5901,10 @@ fn ordered_arguments(
 /// or a callee nothing is known of, which the convention says reads no
 /// more of an 8-, 16- or 32-bit argument than its width.
 /// A store narrower than the slot leaves the bytes above it as they were,
-/// which nothing here knows. A slot the callee computes with as a `float`
-/// takes one: its position becomes a floating-point argument. Also the
+/// which nothing here knows. A slot a Microsoft x64 callee computes with as a
+/// `float` takes one: its position becomes a floating-point argument (a type
+/// stated for the parameter decides over that where the text is shown,
+/// `types::present`). Also the
 /// positions before the one returned that the second rule admits, which the text marks with the width the callee reads
 /// (`RecoveredCall::low_stack`).
 fn narrow_stack_argument(
@@ -5966,7 +5968,10 @@ fn narrow_stack_argument(
             reads_address(function, site, convention)
                 .and_then(|address| callees.stack_argument_widths(address, convention))
         });
+        // Under System V the first eight floating-point arguments travel in
+        // XMM registers: a slot is next to never a `float` parameter.
         if bits == 32
+            && convention == CallConvention::MicrosoftX64
             && widths.is_some_and(|widths| super::callee_reads::stack_slot_single(widths, index))
         {
             arg.float = Some(FloatLane::Float);

@@ -366,6 +366,15 @@ fn in_number_register(argument: &str) -> bool {
     rest.starts_with("xmm")
 }
 
+/// What a stack slot noted `float` holds by the callee's prototype
+/// ([`Context::stack_integers`]).
+pub(super) enum SlotBits {
+    /// A parameter that is no `float`, with its type where that is known.
+    Known(Option<Ty>),
+    /// Which parameter it is cannot be told.
+    Open,
+}
+
 /// An address in the frame: `rsp - 8 + v1 * 4 - 0x30`.
 struct Sum {
     from: usize,
@@ -811,7 +820,9 @@ impl Context<'_> {
                 .iter()
                 .map(|(_, ty)| self.scalar(ty))
                 .collect();
+            let integers = self.stack_integers(line);
             let noted = |&(from, to): &(usize, usize)| match text[from..to].trim_start() {
+                argument if integers.contains_key(&(to - argument.len())) => None,
                 argument if argument.starts_with("/*float*/ ") => Some(4),
                 argument if argument.starts_with("/*double*/ ") => Some(8),
                 _ => None,
@@ -855,6 +866,66 @@ impl Context<'_> {
                 }
             }
         }
+    }
+
+    /// The notes `/*float*/ ` of `line` on arguments a direct Microsoft x64
+    /// call passes in a stack slot whose parameter the callee's prototype
+    /// declares as something else, each with what it is then. The stored
+    /// text says `float` where the callee's code computes with the slot as
+    /// one, which it also does with the bits it takes from an integer; what
+    /// is stated of the parameter decides.
+    pub(super) fn stack_integers(&self, line: &SourceLine) -> BTreeMap<usize, SlotBits> {
+        const NOTE: &str = "/*float*/ ";
+        let text = line.text.as_str();
+        let mut found = BTreeMap::new();
+        if self.abi.name != "win64" || !text.contains(NOTE) {
+            return found;
+        }
+        for token in &line.tokens {
+            let Some(signature) = called(token).and_then(|address| self.callee_signature(address))
+            else {
+                continue;
+            };
+            let after = token.start as usize + usize::from(token.len);
+            let Some((spans, _)) = argument_list(text, after) else {
+                continue;
+            };
+            let folded = called(token).is_some_and(|address| self.folded(address));
+            let hidden = self.hidden_return(&signature);
+            for (position, &(from, to)) in spans.iter().enumerate().skip(4) {
+                let argument = text[from..to].trim_start();
+                if !argument.starts_with(NOTE) {
+                    continue;
+                }
+                let declared = |index: usize| signature.params.get(index).map(|(_, ty)| ty);
+                let number = |ty: &Ty| self.scalar(ty) == Some(4);
+                // Of functions the linker made one, the type is one's.
+                let bits = |ty: &Ty| SlotBits::Known((!folded).then(|| ty.clone()));
+                let slot = match hidden {
+                    // The result's pointer takes a place before it.
+                    Ok(place) => {
+                        let before = place.is_some_and(|place| place < position);
+                        declared(position - usize::from(before))
+                            .filter(|ty| !number(ty))
+                            .map(bits)
+                    }
+                    // Whether there is one is not known.
+                    Err(()) => match (declared(position), declared(position - 1)) {
+                        (Some(ty), Some(before)) if !number(ty) && !number(before) => {
+                            Some(SlotBits::Known(None))
+                        }
+                        (Some(ty), Some(before)) if number(ty) && number(before) => None,
+                        (None, Some(before)) if number(before) => None,
+                        (None, None) => None,
+                        _ => Some(SlotBits::Open),
+                    },
+                };
+                if let Some(slot) = slot {
+                    found.insert(to - argument.len(), slot);
+                }
+            }
+        }
+        found
     }
 
     /// Shows `/*xmm1*/ ?` for an argument of a direct Microsoft x64 call the
