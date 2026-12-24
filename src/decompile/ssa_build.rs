@@ -5417,6 +5417,9 @@ impl<'a> Builder<'a> {
                 continue;
             }
             let mut causes = BTreeSet::new();
+            // The registers the unknowns are of: one a copy moved into the
+            // phi's register is still what the call left in the other.
+            let mut of = BTreeSet::new();
             let mut pending = vec![phi];
             stamp[phi as usize] = phi;
             while let Some(current) = pending.pop() {
@@ -5425,11 +5428,13 @@ impl<'a> Builder<'a> {
                 for &(_, reach) in inputs {
                     match reach {
                         Reach::Dropped(_) => {}
-                        Reach::Lazy { cause, .. } => {
+                        Reach::Lazy { cause, var } => {
                             causes.insert(cause);
+                            of.insert(var);
                         }
                         Reach::Value(id) => match &self.function.values[id as usize].op {
-                            Op::Unknown { .. } => {
+                            Op::Unknown { var, .. } => {
+                                of.insert(*var);
                                 let origin = self.function.values[id as usize].origin;
                                 causes.extend(self.function.origins.members(origin));
                             }
@@ -5455,6 +5460,17 @@ impl<'a> Builder<'a> {
             let Some(&cause) = causes.first() else {
                 merged.insert(phi, false);
                 continue;
+            };
+            // Of one instruction and one register, it is that unknown. Of
+            // one instruction and several, its register alone names none of
+            // them, so the phi stays.
+            let var = match (causes.len(), of.len()) {
+                (1, 1) => of.first().copied().unwrap_or(var),
+                (1, _) => {
+                    merged.insert(phi, false);
+                    continue;
+                }
+                _ => var,
             };
             let value = &mut self.function.values[phi as usize];
             value.op = Op::Unknown { var, cause };

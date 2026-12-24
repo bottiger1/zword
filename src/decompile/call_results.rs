@@ -177,6 +177,7 @@ pub(super) fn name_extra_results_with_objc_arc(
             named.push((id as ValueId, *call, *block, var));
         }
     }
+    one_value_a_result(function, &mut named);
     let mut count = 0;
     // The callees that leave a scalar in XMM0, asked once each.
     let mut scalars: BTreeSet<u64> = BTreeSet::new();
@@ -216,6 +217,34 @@ pub(super) fn name_extra_results_with_objc_arc(
         function.recount();
     }
     count
+}
+
+/// Leave one value of `named` for each register of each call, read wherever
+/// another stood for the same one (a join of what the call left, with
+/// itself).
+fn one_value_a_result(function: &mut Function, named: &mut Vec<(ValueId, ValueId, usize, VarId)>) {
+    let mut first: HashMap<(ValueId, VarId), ValueId> = HashMap::new();
+    let mut same: HashMap<ValueId, ValueId> = HashMap::new();
+    named.retain(|&(id, call, _, var)| match first.get(&(call, var)) {
+        Some(&earlier) => {
+            same.insert(id, earlier);
+            false
+        }
+        None => {
+            first.insert((call, var), id);
+            true
+        }
+    });
+    if same.is_empty() {
+        return;
+    }
+    let map = |id: ValueId| same.get(&id).copied().unwrap_or(id);
+    for value in &mut function.values {
+        value.op.map_operands(map);
+    }
+    for block in &mut function.blocks {
+        block.term.map_operands(map);
+    }
 }
 
 /// Make the integer result of each of `calls` that nothing but the
