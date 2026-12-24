@@ -556,6 +556,18 @@ struct DebugResolver<'a> {
     defs: HashMap<(DefKind, &'a str), &'a TypeDef>,
 }
 
+impl<'a> DebugResolver<'a> {
+    fn of(info: &'a DebugInfo) -> Self {
+        DebugResolver {
+            defs: info
+                .types
+                .iter()
+                .map(|def| ((def.kind, def.name.as_str()), def))
+                .collect(),
+        }
+    }
+}
+
 impl Resolver for DebugResolver<'_> {
     fn lookup(&self, kind: DefKind, name: &str) -> Option<TypeDef> {
         self.defs.get(&(kind, name)).map(|def| (*def).clone())
@@ -715,13 +727,7 @@ fn convert_entries(
     bound: usize,
     virtuals: bool,
 ) -> Import {
-    let resolver = DebugResolver {
-        defs: info
-            .types
-            .iter()
-            .map(|def| ((def.kind, def.name.as_str()), def))
-            .collect(),
-    };
+    let resolver = DebugResolver::of(info);
     let mut import = Import {
         edits: Vec::new(),
         bytes: 0,
@@ -917,13 +923,11 @@ fn convert_entries(
         }
         if functions == 1 {
             for slot in info.frame_slots.get(&function.low).into_iter().flatten() {
-                let mut row = json!({
+                slots.push(json!({
                     "offset": slot.offset,
                     "name": slot.name,
                     "type": store::ty_to_json(&slot.ty),
-                });
-                row["live"] = json!(slot.live.as_deref().unwrap_or_default());
-                slots.push(row);
+                }));
             }
         }
         if !slots.is_empty() {
@@ -1348,7 +1352,16 @@ pub fn load_debug_info_with_display(
             if let Ok(image) = object::File::parse(&binary_file) {
                 give_room(&mut info, &image);
             }
-            super::frame_slots::place(&mut info, &binary_file);
+            // A file of another build says nothing of this one's frames.
+            info.frame_slots = if matches(&binary, &file_identity, "pdb").is_err() {
+                Default::default()
+            } else {
+                let frames = std::mem::take(&mut info.frames);
+                let resolver = DebugResolver::of(&info);
+                super::frame_slots::place(frames, &binary_file, &|ty| {
+                    layout::size_align(ty, &Abi::WIN64, &resolver).map(|(size, _)| size)
+                })
+            };
             (info, file_identity, Vec::new())
         } else if head.starts_with(b"\x7fELF") {
             if target.format != "elf" {
