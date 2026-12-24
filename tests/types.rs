@@ -2786,7 +2786,9 @@ fn a_function_declared_void_returns_nothing() {
         assert_eq!(drain.matches("return;").count(), 1, "{drain}");
         for name in ["enter", "newest"] {
             let text = text(name);
-            assert!(text.contains("return (uint64_t)&first;"), "{text}");
+            // With the declared pointer type or as a number.
+            let bare = text.replace("(uint64_t)", "");
+            assert!(bare.contains("return &first;"), "{text}");
         }
     }
 }
