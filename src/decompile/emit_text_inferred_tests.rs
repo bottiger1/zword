@@ -1401,3 +1401,83 @@ fn a_parameter_whose_end_pointer_is_passed_stays_memory() {
     assert!(!text.contains("return rcx"), "{text}");
     assert!(text.contains("*(uint64_t*)(rsp + 8);"), "{text}");
 }
+
+/// `int a[4] = {n, n, n, n}; for (int *p = a; p != a + 4; p++) t += *p;`:
+/// sub rsp, 0x38; mov [rsp+0x10], ecx; mov [rsp+0x14], ecx;
+/// mov [rsp+0x18], ecx; mov [rsp+0x1c], ecx; lea rax, [rsp+0x10];
+/// lea rdx, [rsp+0x20]; loop: add ecx, [rax]; add rax, 4; cmp rax, rdx;
+/// jne loop; mov eax, ecx; add rsp, 0x38; ret. The end is a distance from
+/// the stack pointer, so the array has to be memory at its place there: an
+/// object with a name of its own is not 0x10 bytes below `rsp - 0x18`.
+#[test]
+fn an_array_walked_to_an_end_address_stays_memory() {
+    let mut graph = block(&[
+        &[0x48, 0x83, 0xec, 0x38],
+        &[0x89, 0x4c, 0x24, 0x10],
+        &[0x89, 0x4c, 0x24, 0x14],
+        &[0x89, 0x4c, 0x24, 0x18],
+        &[0x89, 0x4c, 0x24, 0x1c],
+        &[0x48, 0x8d, 0x44, 0x24, 0x10],
+        &[0x48, 0x8d, 0x54, 0x24, 0x20],
+        &[0x03, 0x08],
+        &[0x48, 0x83, 0xc0, 0x04],
+        &[0x48, 0x39, 0xd0],
+        &[0x75, 0xf5],
+        &[0x89, 0xc8],
+        &[0x48, 0x83, 0xc4, 0x38],
+        RET,
+    ]);
+    let mut head = std::mem::take(&mut graph.blocks[0].instructions);
+    let (again, after) = (head[7].address, head[11].address);
+    head[10].flow = "conditional_branch".to_owned();
+    head[10].successors = vec![after, again];
+    let last = head.split_off(11);
+    let body = head.split_off(7);
+    graph.blocks = [
+        (head, vec![again]),
+        (body, vec![after, again]),
+        (last, Vec::new()),
+    ]
+    .into_iter()
+    .map(|(instructions, successors)| Block {
+        start: instructions[0].address,
+        instructions,
+        successors,
+    })
+    .collect();
+    let text = run_with(&graph, profile::current()).decompilation.text();
+    assert!(text.contains("rsp - 0x18"), "{text}");
+    assert!(!text.contains("local_"), "{text}");
+}
+
+/// `int a[4]; f(1, 2, 3, 4, a[k & 3]);`: sub rsp, 0x58;
+/// mov [rsp+0x44], ecx; and ecx, 3; mov eax, [rsp+rcx*4+0x40];
+/// mov [rsp+0x20], eax; mov ecx, 1; mov edx, 2; mov r8d, 3; mov r9d, 4;
+/// call; add rsp, 0x58; ret. The array starts at `rsp + 0x40`, above the
+/// slot of the fifth argument, which no index into it reaches.
+#[test]
+fn an_index_into_an_array_does_not_reach_the_arguments_below_it() {
+    let text = |displacement: u8| {
+        let mut graph = block(&[
+            &[0x48, 0x83, 0xec, 0x58],
+            &[0x89, 0x4c, 0x24, 0x44],
+            &[0x83, 0xe1, 0x03],
+            &[0x8b, 0x44, 0x8c, displacement],
+            &[0x89, 0x44, 0x24, 0x20],
+            &[0xb9, 1, 0, 0, 0],
+            &[0xba, 2, 0, 0, 0],
+            &[0x41, 0xb8, 3, 0, 0, 0],
+            &[0x41, 0xb9, 4, 0, 0, 0],
+            &[0xe8, 0, 1, 0, 0],
+            &[0x48, 0x83, 0xc4, 0x58],
+            RET,
+        ]);
+        graph.blocks[0].instructions[9].flow = "call".to_owned();
+        run_with(&graph, profile::current()).decompilation.text()
+    };
+    let above = text(0x40);
+    assert!(above.contains("(1, 2, 3, 4, "), "{above}");
+    // An array at the slot itself: a load through the index may read it.
+    let at = text(0x20);
+    assert!(!at.contains("(1, 2, 3, 4, "), "{at}");
+}

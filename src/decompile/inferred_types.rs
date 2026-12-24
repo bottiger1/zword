@@ -2511,6 +2511,9 @@ impl Pass<'_> {
                 }
             }
         }
+        // Frame addresses variables start from, and those compared with.
+        let mut walked: Vec<i64> = Vec::new();
+        let mut ends: Vec<i64> = Vec::new();
         // Every frame address and how it is used.
         if let (Some(sp), Some(frame)) = (sp, frame) {
             // A frame address kept in a frame slot and loaded back (a pointer
@@ -2582,6 +2585,7 @@ impl Pass<'_> {
                             if matches!(function.value(reader).op, Op::Phi { .. }) {
                                 match self.derived(reader, id) {
                                     Some((low, _)) if low >= 0 => {
+                                        walked.push(offset);
                                         if !(frame.in_buffer)(id) {
                                             escapes.push((offset, id));
                                         }
@@ -2606,6 +2610,9 @@ impl Pass<'_> {
                                 }
                                 continue;
                             }
+                            if matches!(function.value(reader).op, Op::Cmp { .. }) {
+                                ends.push(offset);
+                            }
                             // Arithmetic or a comparison: only the object
                             // the computed pointers point into stays
                             // memory. Anything else may reach any slot.
@@ -2623,6 +2630,14 @@ impl Pass<'_> {
                         }
                         User::Whole(_) => arith.push((offset, offset)),
                     }
+                }
+            }
+            // `for (p = a; p != a + 4; p++)`: where a pointer stops is no
+            // other object, and it may read there before it does. No name
+            // stands for bytes the comparison counts from the stack pointer.
+            for &end in &ends {
+                if let Some(&start) = walked.iter().filter(|&&start| start <= end).min() {
+                    arith.push((start, end));
                 }
             }
             // A slot promoted to a value of its own is no plain memory, and
