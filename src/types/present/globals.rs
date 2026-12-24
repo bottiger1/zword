@@ -19,6 +19,13 @@ pub(super) struct Named {
     several: Option<u64>,
 }
 
+/// How a constant address is one of the object it lies in.
+enum Stands {
+    In,
+    /// Or it is the end of the array of that name.
+    OrEnd(String),
+}
+
 pub(super) type NameIndex = HashMap<u64, Named>;
 
 /// The names of the set's globals and of the functions only public symbols
@@ -26,6 +33,9 @@ pub(super) type NameIndex = HashMap<u64, Named>;
 pub(super) struct Names {
     globals: NameIndex,
     functions: NameIndex,
+    /// The names of several functions or variables: overloads, and statics
+    /// of one name.
+    shared: HashSet<String>,
 }
 
 /// Whether a public symbol's `name` is one the source gives a variable or
@@ -63,9 +73,32 @@ fn names(set: &AnnotationSet) -> Arc<Names> {
                 })
                 .collect()
         };
+        let (globals, functions): (NameIndex, NameIndex) =
+            (index(store::GLOBAL), index(store::PUBLIC));
+        let mut first: HashMap<String, u64> = HashMap::new();
+        let mut shared = HashSet::new();
+        let known = names_by_entry(set);
+        let signatures = known
+            .iter()
+            .map(|(address, (name, _))| (*address, crate::ident::display(name).into_owned()));
+        let placed = globals.iter().chain(&functions);
+        let placed = placed.map(|(address, named)| (*address, named.name.clone()));
+        for (address, name) in signatures.chain(placed) {
+            match first.entry(name) {
+                std::collections::hash_map::Entry::Occupied(known) => {
+                    if *known.get() != address {
+                        shared.insert(known.key().clone());
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(place) => {
+                    place.insert(address);
+                }
+            }
+        }
         Names {
-            globals: index(store::GLOBAL),
-            functions: index(store::PUBLIC),
+            globals,
+            functions,
+            shared,
         }
     })
 }
@@ -74,6 +107,66 @@ fn names(set: &AnnotationSet) -> Arc<Names> {
 pub(super) fn public_function(set: &AnnotationSet, address: u64) -> Option<String> {
     let names = names(set);
     Some(names.functions.get(&address)?.name.clone())
+}
+
+/// Whether the variable of `length` bytes at `start` of `code` is declared or
+/// assigned there, or stored in memory as it is.
+fn given(code: &str, start: usize, length: usize) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let (before, after) = (&code[..start], &code[start + length..]);
+    if before.ends_with(word) || after.starts_with(word) {
+        return false;
+    }
+    let ahead = before.trim();
+    if after.starts_with(" = ") {
+        // `v = x`, `uint64_t v = x`, `uint8_t *v = x`; not `*v = x`.
+        let spelled = ahead.trim_end_matches('*').trim_end();
+        return ahead.is_empty()
+            || !spelled.is_empty() && spelled.chars().all(|c| word(c) || c == ' ');
+    }
+    if !after.starts_with(';') {
+        return false;
+    }
+    if let Some((place, mut value)) = ahead.split_once(" =") {
+        while let Some((cast, rest)) =
+            (value.trim_start().strip_prefix('(')).and_then(|value| value.split_once(')'))
+        {
+            if cast_size(cast).is_none() && !cast.ends_with('*') {
+                return false;
+            }
+            value = rest;
+        }
+        let memory = place.starts_with("g_") || place.starts_with("*(") || place.contains("->");
+        return value.trim().is_empty() && memory && !place.contains("rsp");
+    }
+    // `uint64_t v;`
+    let spelled = ahead.trim_end_matches('*').trim_end();
+    spelled != "return" && !spelled.is_empty() && spelled.chars().all(|c| word(c) || c == ' ')
+}
+
+/// `from..to` of `code` without the parentheses and conversions around it.
+fn plain(code: &str, mut from: usize, mut to: usize) -> (usize, usize) {
+    loop {
+        to = from + code[from..to].trim_end().len();
+        from = to - code[from..to].trim_start().len();
+        if !code[from..to].starts_with('(') || !operand::operators(code, from, to).is_empty() {
+            return (from, to);
+        }
+        let Ok(Some((open, close))) = operand::enclosing(code, from + 1, from + 1) else {
+            return (from, to);
+        };
+        if open != from || close >= to {
+            return (from, to);
+        }
+        let inside = &code[from + 1..close];
+        if close + 1 == to {
+            (from, to) = (from + 1, to - 1);
+        } else if cast_size(inside).is_some() || inside.ends_with('*') {
+            from = close + 1;
+        } else {
+            return (from, to);
+        }
+    }
 }
 
 /// The last word of `name`: what [`names_of`] has of it.
@@ -134,7 +227,7 @@ fn declarations(code: &str) -> Option<Vec<Declaration<'_>>> {
 
 impl Context<'_> {
     /// The global whose bytes include `address`, and where it starts.
-    fn enclosing(&self, address: u64) -> Option<(u64, &GlobalEntry)> {
+    pub(super) fn enclosing(&self, address: u64) -> Option<(u64, &GlobalEntry)> {
         let (&start, global) = self.globals.range(..=address).next_back()?;
         (address - start < global.size).then_some((start, global))
     }
@@ -147,6 +240,9 @@ impl Context<'_> {
         let index = names(self.set);
         if index.globals.is_empty() && self.globals.is_empty() {
             return;
+        }
+        if lines.iter().any(|line| line.text.contains("&g_")) {
+            self.plan_addresses(lines);
         }
         let mut used: BTreeMap<u64, String> = BTreeMap::new();
         for address in lines.iter().flat_map(|line| {
@@ -227,7 +323,12 @@ impl Context<'_> {
         if let Some(name) = self.apart.get(&start) {
             return Some(name.clone());
         }
-        self.name_at(start, &names(self.set))
+        let index = names(self.set);
+        let name = self.name_at(start, &index)?;
+        Some(match index.shared.contains(&name) {
+            true => format!("{name}@{start:x}"),
+            false => name,
+        })
     }
 
     /// The name of the global at `address` of which the set has no type.
@@ -269,7 +370,7 @@ impl Context<'_> {
         // The classes layer names a vtable, with the subobject it is of.
         if self
             .global_label(address)
-            .is_some_and(|name| name.ends_with("`vftable'"))
+            .is_some_and(|name| name.ends_with("`vftable'") || name.contains("`vftable'@"))
         {
             return None;
         }
@@ -283,6 +384,10 @@ impl Context<'_> {
         if !cast && pointer_use(text, start, end).is_some() {
             return None;
         }
+        let either = match self.address_stands(text, start, end, address)? {
+            Stands::In => String::new(),
+            Stands::OrEnd(name) => format!(" /* or the end of {name} */"),
+        };
         let shown = match self.enclosing(address) {
             Some((at, global)) if at == address => {
                 let ty = global.ty.clone();
@@ -331,10 +436,273 @@ impl Context<'_> {
         Some(LineEdit {
             start,
             end,
-            text: shown,
+            text: shown + &either,
             kind: "global",
             was: original.to_owned(),
         })
+    }
+
+    /// Whether `[..]` at `open` of `text`, an index into elements of `bytes`
+    /// bytes, stays in the `left` bytes of the object the array's name is
+    /// the address in: another object may be meant by an index that does not
+    /// (`b[i - 3]`, where the third element before `b` is in this one).
+    fn element_within(&self, text: &str, open: usize, bytes: i64, left: i64) -> bool {
+        let within = || {
+            let code = operand::code(text)?;
+            let (_, close) = operand::enclosing(&code, open + 1, open + 1).ok()??;
+            let integer = |name: &str| crate::types::linear::Names::integer(self, name);
+            let (least, most) = (self.ranges).limits(
+                (text, self.source),
+                open + 1,
+                &code[open + 1..close],
+                &integer,
+            )?;
+            Some(least >= 0 && most.checked_add(1)?.checked_mul(bytes)? <= left)
+        };
+        within().unwrap_or(false)
+    }
+
+    /// Notes what [`Context::address_stands`] asks of the function's text.
+    fn plan_addresses(&mut self, lines: &[SourceLine]) {
+        let Some(codes) = (lines.iter())
+            .map(|line| operand::code(&line.text))
+            .collect::<Option<Vec<String>>>()
+        else {
+            return;
+        };
+        let mut stepped: HashSet<String> = HashSet::new();
+        let mut copies: Vec<(String, String)> = Vec::new();
+        for code in &codes {
+            for (name, (from, to), combined) in assignments(code) {
+                let (from, to) = plain(code, from, to);
+                let value = &code[from..to];
+                if combined || !operand::operators(code, from, to).is_empty() {
+                    stepped.insert(name.to_owned());
+                } else if is_identifier(value) {
+                    copies.push((name.to_owned(), value.to_owned()));
+                }
+            }
+        }
+        loop {
+            let before = stepped.len();
+            for (name, of) in &copies {
+                if stepped.contains(of) {
+                    stepped.insert(name.clone());
+                }
+            }
+            if stepped.len() == before {
+                break;
+            }
+        }
+        self.stepped = stepped;
+        self.codes = codes;
+    }
+
+    /// Whether the constant `address`, `start..end` of `text`, is one of the
+    /// object it lies in. The compiler folds constants into addresses: one a
+    /// value is added to may be `a - 12`, one a loop ends at may be behind
+    /// the array, and both lie in some other object.
+    ///
+    /// It is one where the program reads or writes there, and where the
+    /// address itself is what the program has: an argument, a result, a value
+    /// in memory. Even then it may be the end of the array in front. None
+    /// where it is not known to be one.
+    fn address_stands(&self, text: &str, start: usize, end: usize, address: u64) -> Option<Stands> {
+        let code = operand::code(text)?;
+        let (mut from, mut to) = (start, end);
+        let own = || Some(self.array_before(address));
+        for _ in 0..32 {
+            // The conversions of it.
+            while let Some((open, spelled)) = operand::conversion(&code, from)
+                && (cast_size(spelled).is_some() || spelled.ends_with('*'))
+            {
+                if code[..open].ends_with('*') && spelled.ends_with('*') {
+                    // `*(uint32_t*)&g`: read or written there.
+                    let bytes = fields::spelling_bytes(spelled.strip_suffix('*')?.trim_end())?;
+                    let last = address.checked_add(bytes.max(1) - 1)?;
+                    let first = self.enclosing(address)?.0;
+                    return (self.enclosing(last)?.0 == first).then_some(Stands::In);
+                }
+                from = open;
+            }
+            if code[..from].ends_with(['!', '~', '-', '*', '&'])
+                || code[to..].starts_with(['[', '.'])
+                || code[to..].starts_with("->")
+            {
+                return None;
+            }
+            let around = operand::enclosing(&code, from, to).ok()?;
+            let (first, last) = around.map_or((0, code.len()), |(open, close)| (open + 1, close));
+            let operators = operand::operators(&code, first, last);
+            let before = operators.iter().rfind(|operator| operator.end() <= from);
+            let after = operators.iter().find(|operator| operator.at >= to);
+            let next = [before, after]
+                .into_iter()
+                .flatten()
+                .max_by_key(|operator| operator.precedence());
+            match next {
+                Some(operator) if operator.precedence() == operand::CONDITION => {
+                    if after.is_some_and(|after| after.text == "?") {
+                        return own();
+                    }
+                    // An arm: what is done with the whole.
+                    let looser = |one: &&operand::Operator| one.precedence() < operand::CONDITION;
+                    (from, to) = (
+                        (operators.iter().filter(looser))
+                            .rfind(|one| one.end() <= from)
+                            .map_or(first, |one| one.end()),
+                        (operators.iter().filter(looser))
+                            .find(|one| one.at >= to)
+                            .map_or(last, |one| one.at),
+                    );
+                    from += code[from..to].len() - code[from..to].trim_start().len();
+                    if code[from..to].starts_with("return ") {
+                        from += "return ".len();
+                    }
+                    to = from + code[from..to].trim_end_matches([';', ' ']).len();
+                }
+                Some(operator)
+                    if operator.precedence() > operand::EQUALITY.max(operand::RELATION) =>
+                {
+                    return None;
+                }
+                Some(operator)
+                    if matches!(operator.precedence(), operand::EQUALITY | operand::RELATION) =>
+                {
+                    // Where a loop ends is no place of an object.
+                    let (left, right) = match operator.at >= to {
+                        true => (to, last),
+                        false => (first, from),
+                    };
+                    let steps = names_of(&code[left..right])
+                        .into_iter()
+                        .any(|name| self.stepped.contains(name));
+                    return if steps { None } else { own() };
+                }
+                Some(operator)
+                    if matches!(operator.precedence(), operand::BOTH | operand::EITHER) =>
+                {
+                    return own();
+                }
+                Some(operator) if operator.precedence() == operand::ASSIGN => {
+                    if operator.at >= to || operator.text != "=" {
+                        return None;
+                    }
+                    let place = code[first..operator.at].trim();
+                    return self.given_to(place, address);
+                }
+                Some(operator) if operator.precedence() != operand::COMMA => return None,
+                _ => {
+                    let Some((open, close)) = around else {
+                        // `return &g;`
+                        let before = code[..from].trim_end();
+                        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+                        return match &before[before.trim_end_matches(word).len()..] {
+                            // What a register is left with, which may be the
+                            // number a sum elsewhere starts from.
+                            "return" if text[..start].contains("/*?*/") => {
+                                let named = &text[start..end];
+                                let stands = |code: &String| {
+                                    code.match_indices(named).all(|(at, _)| {
+                                        let end = at + named.len();
+                                        self.address_stands(code, at, end, address).is_some()
+                                    })
+                                };
+                                if self.codes.iter().all(stands) {
+                                    own()
+                                } else {
+                                    None
+                                }
+                            }
+                            "return" => own(),
+                            _ => None,
+                        };
+                    };
+                    let called = code[..open].ends_with(|last: char| {
+                        last.is_ascii_alphanumeric() || "_)>'".contains(last)
+                    });
+                    if code[open..].starts_with('[') {
+                        return None;
+                    }
+                    if called || next.is_some() {
+                        return own();
+                    }
+                    let word = code[..open].trim_end();
+                    if ["if", "while", "switch"]
+                        .iter()
+                        .any(|one| word.ends_with(one))
+                    {
+                        return own();
+                    }
+                    (from, to) = (open, close + 1);
+                }
+            }
+        }
+        None
+    }
+
+    /// `address` as one of the object it lies in, or the end of the array
+    /// that ends there: one past its end is an address of an array.
+    fn array_before(&self, address: u64) -> Stands {
+        let ends = (self.globals.range(..address).next_back()).filter(|(start, global)| {
+            global.size == global.whole
+                && address - **start == global.size
+                && matches!(self.strip(&global.ty), Ty::Array { .. })
+        });
+        match ends.and_then(|(start, _)| self.global_label(*start)) {
+            Some(name) if !name.contains('`') => Stands::OrEnd(name),
+            _ => Stands::In,
+        }
+    }
+
+    /// Whether the constant `address` given to `place` is one of the object
+    /// it lies in ([`Context::address_stands`]): in memory it is a value of
+    /// the program's, in a variable it may be the start of a sum.
+    fn given_to(&self, place: &str, address: u64) -> Option<Stands> {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let name = &place[place.trim_end_matches(word).len()..];
+        let before = &place[..place.len() - name.len()];
+        let variable = is_identifier(name)
+            && !name.starts_with("g_")
+            && !before.ends_with(['.', '>'])
+            && (before.is_empty() || before.ends_with([' ', '*']))
+            && !before.trim_start().starts_with('*');
+        let spilled = place.contains("rsp");
+        if !variable {
+            // The compiler may keep a sum in the frame.
+            let again = |code: &&String| {
+                (code.trim().strip_prefix(place)).is_some_and(|rest| rest.starts_with(" = "))
+            };
+            if spilled && self.codes.iter().filter(again).count() > 1 {
+                return None;
+            }
+            return Some(self.array_before(address));
+        }
+        if self.stepped.contains(name) {
+            return None;
+        }
+        let (touched, uses, known) = self.uses_through(name, &self.codes);
+        let given: usize = (self.codes.iter())
+            .map(|code| (code.match_indices(name)).filter(|(at, _)| given(code, *at, name.len())))
+            .map(Iterator::count)
+            .sum();
+        if uses != known + given {
+            return None;
+        }
+        if touched.is_empty() {
+            return Some(self.array_before(address));
+        }
+        let (start, global) = self.enclosing(address)?;
+        let into = i64::try_from(address - start).ok()?;
+        let within = touched.iter().all(|touched| {
+            let first = into.checked_add(touched.delta);
+            first.is_some_and(|first| {
+                first >= 0
+                    && (first.checked_add_unsigned(touched.size))
+                        .is_some_and(|end| end <= global.size as i64)
+            })
+        });
+        within.then_some(Stands::In)
     }
 
     /// `g_140005000[i]`, an element of an array the text declares: of the
@@ -360,6 +728,10 @@ impl Context<'_> {
         }
         let bytes = fields::spelling_bytes(&element)?;
         let (at, global) = self.enclosing(address)?;
+        let left = i64::try_from(global.size - (address - at)).ok()?;
+        if !self.element_within(text, end, i64::try_from(bytes).ok()?, left) {
+            return None;
+        }
         let ty = global.ty.clone();
         let name = self.global_label(address).filter(|_| at == address)?;
         self.note_type(&ty);
@@ -408,7 +780,12 @@ impl Context<'_> {
         {
             return None;
         }
-        let name = self.function_name(address)?;
+        // As a value it is only told from another function by its name: of
+        // two overloads each has its address.
+        let mut name = self.function_name(address)?;
+        if names(self.set).shared.contains(&name) {
+            name = format!("{name}@{address:x}");
+        }
         self.function_values.borrow_mut().insert(address);
         Some(LineEdit {
             start,

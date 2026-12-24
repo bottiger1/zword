@@ -3345,8 +3345,8 @@ fn globals_and_function_addresses_print_as_the_source_names_them() {
             ],
             &["g_"],
         ),
-        ("next_even", &["extern int count;", "+ 2"], &["g_"]),
-        ("next_odd", &["extern int count;", "+ 2"], &["g_"]),
+        ("next_even", &["extern int count@", "+ 2"], &["g_"]),
+        ("next_odd", &["extern int count@", "+ 2"], &["g_"]),
         ("shadow", &["last.x = ", "origin.y", "last.y"], &["g_"]),
         ("install", &["(uint64_t)twice"], &["sub_"]),
     ];
@@ -3441,6 +3441,220 @@ fn globals_and_function_addresses_print_as_the_source_names_them() {
         run(&other, &load);
         assert_eq!(rows(&other), first, "{image}");
     }
+}
+
+/// `tests/fixtures/types/globals_places.cpp` (see the READMEs): an address
+/// is only given a name the source can mean. What the text may have is read
+/// off the source and the addresses of the objects.
+#[test]
+fn an_address_that_may_be_of_another_object_keeps_its_number() {
+    // What every build must show, and what none may.
+    let everywhere: &[(&str, &[&str], &[&str])] = &[
+        // `after_*[i - n]`, whose number is in another object.
+        ("bias_load", &["g_"], &["before_", "lone", "numbers"]),
+        ("bias_store", &["g_"], &["before_i[", "before_t", "lone"]),
+        ("bias_member", &["g_"], &["before_", "after_i", "lone"]),
+        ("bias_width", &["g_"], &["before_", "after_i", "lone"]),
+        ("bias_address", &["g_"], &["before_", "after_t", "lone"]),
+        ("bias_item", &["g_"], &["before_", "after_i", "lone"]),
+        ("bias_guard", &[], &["before_", "after_t", "lone"]),
+        ("bias_part", &["g_"], &["before_", "after_t", "lone"]),
+        ("plain_index", &["* 4"], &["before_", "after_t", "lone"]),
+        // Every index is in the array.
+        ("near_mask", &["after_i[", " & 7]"], &["g_"]),
+        ("near_guard", &["after_i["], &["g_"]),
+        ("near_item", &["after_t[", "].width"], &["g_"]),
+        ("near_store", &["before_i["], &["g_"]),
+        ("far_guard", &["g_"], &["before_i", "after_"]),
+        // The loop ends behind its array.
+        (
+            "sum_items",
+            &["g_"],
+            &["after_", "before_i", "lone", "numbers"],
+        ),
+        ("is_name", &["g_"], &["Shape"]),
+        ("real_of", &["reals->real"], &["g_"]),
+        ("real_past", &["reals->real > 3.0f"], &["g_"]),
+        ("wide_int", &["wides->real"], &["g_"]),
+        ("number_bits", &["numbers", "* 3"], &["g_", "float"]),
+        ("number_real", &["*(float *)numbers"], &["g_"]),
+    ];
+    let mut images = Vec::new();
+    for build in ["Od", "O1", "O2"] {
+        let file = |kind| format!("pdb/places_{build}.{kind}");
+        images.push((file("dll"), file("pdb")));
+    }
+    for build in ["O0", "O2"] {
+        let file = |kind| format!("dwarf/places_gcc_{build}.{kind}");
+        images.push((file("so"), file("debug")));
+    }
+    for (image, debug) in &images {
+        let scratch = fixtures::Scratch::new("types-places");
+        let store = scratch.0.join("store");
+        let binary = fixture(image, &scratch.0.join("in"));
+        let debug = fixture(debug, &scratch.0.join("debug-files"));
+        let binary = binary.to_str().unwrap();
+        let loaded = run(&store, &["types-load", binary, debug.to_str().unwrap()]);
+        assert_eq!(loaded["status"], "applied", "{loaded}");
+        let shown = |function: &str| text(&store, binary, function, &[]);
+        for (function, parts, absent) in everywhere {
+            let mut text = shown(function);
+            while let Some((before, comment)) = text.split_once("/*") {
+                text = format!("{before}{}", comment.split_once("*/").unwrap().1);
+            }
+            for part in *parts {
+                assert!(text.contains(part), "{image} {function}: {part}\n{text}");
+            }
+            // The header has the function's own name.
+            let word = |c: char| !c.is_ascii_alphanumeric() && c != '_';
+            for part in *absent {
+                assert!(
+                    !text.split(word).any(|word| word.starts_with(part)),
+                    "{image} {function}: {part}\n{text}"
+                );
+            }
+        }
+        // Where an array ends another object begins, or none.
+        for function in ["end_of", "is_end"] {
+            let text = shown(function);
+            let named = text.contains("(uint64_t)&") && !text.contains("(uint64_t)&g_");
+            assert_eq!(
+                named,
+                text.contains("[0] /* or the end of before_i */")
+                    || text.contains("&numbers /* or the end of before_i */"),
+                "{image} {function}\n{text}"
+            );
+            assert!(named || text.contains("&g_"), "{image}\n{text}");
+        }
+        // Two functions or variables of one name are two values.
+        let names = |function: &str, name: &str| {
+            let text = shown(function);
+            let word = |c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '@';
+            text.split(word)
+                .filter(|word| {
+                    word.strip_prefix(name)
+                        .is_some_and(|at| at.starts_with('@'))
+                })
+                .map(str::to_owned)
+                .collect::<std::collections::BTreeSet<String>>()
+        };
+        let bare = |function: &str, name: &str| {
+            let text = shown(function);
+            text.contains(&format!("(uint64_t){name} ")) || text.contains(&format!("&{name};"))
+        };
+        // At /O1 one of the two may have no place in the listing: an address.
+        let whole = !image.contains("_O1");
+        if whole {
+            assert_eq!(names("pick_twin", "twin").len(), 2, "{image}");
+        }
+        for (one, other, name) in [
+            ("pick_handler", "other_handler", "handle"),
+            ("pick_total", "other_total", "total"),
+        ] {
+            let (one, other) = (names(one, name), names(other, name));
+            if whole || name == "total" {
+                let all: std::collections::BTreeSet<_> = one.union(&other).collect();
+                assert_eq!(all.len(), 2, "{image} {name}: {one:?} {other:?}");
+            }
+        }
+        for (function, name) in [
+            ("pick_twin", "twin"),
+            ("pick_handler", "handle"),
+            ("pick_total", "total"),
+        ] {
+            assert!(
+                !bare(function, name),
+                "{image} {function}\n{}",
+                shown(function)
+            );
+        }
+    }
+}
+
+/// Type records that contain themselves. A type record of a PDB names
+/// earlier ones, a file need not: each pointer, array and modifier of
+/// `places_O2.pdb` in turn is made its own element, and all of them at once.
+#[test]
+fn types_that_contain_themselves_are_read_to_an_end() {
+    let scratch = fixtures::Scratch::new("types-cycle");
+    let binary = fixture("pdb/places_O2.dll", &scratch.0.join("in"));
+    let whole = fixture("pdb/places_O2.pdb", &scratch.0.join("whole"));
+    let whole = std::fs::read(whole).unwrap();
+    let records = type_records(&whole);
+    let chosen: Vec<(u32, usize)> = (records.iter())
+        .filter(|(_, leaf, _)| [0x1001, 0x1002, 0x1503].contains(leaf))
+        .map(|(index, _, at)| (*index, *at))
+        .collect();
+    assert!(chosen.len() > 20, "{}", chosen.len());
+    let mut sets: Vec<Vec<(usize, u32)>> = Vec::new();
+    // Itself; and the next of them, the last one the first.
+    sets.push(chosen.iter().map(|(index, at)| (*at, *index)).collect());
+    let next = chosen.iter().cycle().skip(1);
+    sets.push(
+        (chosen.iter().zip(next))
+            .map(|((_, at), (index, _))| (*at, *index))
+            .collect(),
+    );
+    for (index, at) in chosen.iter().step_by(chosen.len() / 6) {
+        sets.push(vec![(*at, *index)]);
+    }
+    for (number, set) in sets.iter().enumerate() {
+        let mut bytes = whole.clone();
+        for (at, index) in set {
+            bytes[*at..at + 4].copy_from_slice(&index.to_le_bytes());
+        }
+        let debug = scratch.0.join(format!("cycle{number}.pdb"));
+        std::fs::write(&debug, bytes).unwrap();
+        let store = scratch.0.join(format!("store{number}"));
+        let binary = binary.to_str().unwrap();
+        let loaded = run(&store, &["types-load", binary, debug.to_str().unwrap()]);
+        assert_eq!(loaded["status"], "applied", "{number}: {loaded}");
+        for function in [
+            "bias_load",
+            "near_item",
+            "real_of",
+            "sum_items",
+            "pick_total",
+        ] {
+            assert!(text(&store, binary, function, &[]).contains(function));
+        }
+    }
+}
+
+/// The type records of a PDB: index, leaf and where in the file the record's
+/// first field is.
+fn type_records(pdb: &[u8]) -> Vec<(u32, u16, usize)> {
+    let word = |at: usize| u32::from_le_bytes(pdb[at..at + 4].try_into().unwrap()) as usize;
+    let (block, directory, map) = (word(32), word(44), word(52));
+    let blocks = |bytes: usize| bytes.div_ceil(block);
+    // The directory, then stream 2 of it, as the places of their bytes.
+    let places = |list: &[usize]| -> Vec<usize> {
+        (list.iter())
+            .flat_map(|at| at * block..(at + 1) * block)
+            .collect()
+    };
+    let listed: Vec<usize> = (0..blocks(directory))
+        .map(|entry| word(map * block + 4 * entry))
+        .collect();
+    let directory = places(&listed);
+    let entry = |number: usize| word(directory[4 * number]);
+    let streams = entry(0);
+    let before: usize = (1..3).map(|stream| blocks(entry(stream))).sum();
+    let first = 1 + streams + before;
+    let listed: Vec<usize> = (first..first + blocks(entry(3))).map(entry).collect();
+    let stream = places(&listed);
+    let half = |at: usize| u16::from_le_bytes([pdb[stream[at]], pdb[stream[at + 1]]]);
+    let long = |at: usize| u32::from(half(at)) | u32::from(half(at + 2)) << 16;
+    let mut at = long(4) as usize;
+    let mut records = Vec::new();
+    for index in long(8)..long(12) {
+        // A field over two blocks is left out.
+        if stream[at + 7] == stream[at + 4] + 3 {
+            records.push((index, half(at + 2), stream[at + 4]));
+        }
+        at += 2 + usize::from(half(at));
+    }
+    records
 }
 
 /// The names of another build's PDB are not this image's.

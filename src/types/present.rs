@@ -226,10 +226,42 @@ struct Var {
 struct GlobalEntry {
     name: Option<String>,
     ty: Ty,
+    /// The bytes that are its own: those of its type, but none behind the
+    /// next symbol.
     size: u64,
+    /// The bytes of its type.
+    whole: u64,
 }
 
 type GlobalIndex = BTreeMap<u64, GlobalEntry>;
+
+/// The name of each saved signature by the function's entry, and whether the
+/// function is a compiler's copy ([`Context::function_name`]); kept with the
+/// set.
+fn names_by_entry(set: &AnnotationSet) -> Arc<HashMap<u64, (String, bool)>> {
+    set.memo("types.signature_names", || {
+        set.kind(store::SIGNATURE)
+            .filter_map(|(key, entry)| {
+                let address = annotations::parse_address_key(key)?;
+                if annotations::address_key(address) != key {
+                    return None;
+                }
+                let name = entry.value["name"].as_str()?;
+                // Without unpacking every function's entry.
+                let copy = entry.value["clone"] == true
+                    || entry.value["packed"]
+                        .as_str()
+                        .is_some_and(|packed| packed.contains("\"clone\":true"));
+                let name = match entry.value["linkage_name"].as_str() {
+                    _ if !copy || store::clone_symbol(name) => name.to_owned(),
+                    Some(symbol) if store::clone_symbol(symbol) => symbol.to_owned(),
+                    _ => format!("{name}_copy_{address:x}"),
+                };
+                Some((address, (name, copy)))
+            })
+            .collect::<HashMap<u64, (String, bool)>>()
+    })
+}
 
 /// Index of typed globals, kept with the (immutable) set it is built from.
 fn globals(set: &AnnotationSet, abi: &Abi, resolver: &dyn Resolver) -> Arc<GlobalIndex> {
@@ -238,6 +270,12 @@ fn globals(set: &AnnotationSet, abi: &Abi, resolver: &dyn Resolver) -> Arc<Globa
 
 fn build_globals(set: &AnnotationSet, abi: &Abi, resolver: &dyn Resolver) -> GlobalIndex {
     let mut index = GlobalIndex::new();
+    // Whatever has a name begins where another object ends.
+    let starts: BTreeSet<u64> = [store::GLOBAL, store::PUBLIC]
+        .into_iter()
+        .flat_map(|kind| set.kind(kind))
+        .filter_map(|(key, _)| annotations::parse_address_key(key))
+        .collect();
     for (key, entry) in set.kind(store::GLOBAL).take(MAX_GLOBALS) {
         let value = store::unpack(&entry.value);
         let (Some(address), Ok(ty)) = (
@@ -252,6 +290,33 @@ fn build_globals(set: &AnnotationSet, abi: &Abi, resolver: &dyn Resolver) -> Glo
         if size == 0 {
             continue;
         }
+        let whole = size;
+        // The type of a vtable counts more slots than it has.
+        let slots = value["name"]
+            .as_str()
+            .filter(|name| name.contains("`vftable'"));
+        let size = [
+            value["extent"].as_u64(),
+            slots.and_then(|_| {
+                value["extent"]
+                    .as_u64()
+                    .is_none()
+                    .then_some(abi.pointer_size.into())
+            }),
+            (starts
+                .range((
+                    std::ops::Bound::Excluded(address),
+                    std::ops::Bound::Unbounded,
+                ))
+                .next())
+            .map(|next| next - address),
+        ]
+        .into_iter()
+        .flatten()
+        .fold(size, u64::min);
+        if size == 0 {
+            continue;
+        }
         index.insert(
             address,
             GlobalEntry {
@@ -261,6 +326,7 @@ fn build_globals(set: &AnnotationSet, abi: &Abi, resolver: &dyn Resolver) -> Glo
                     .map(|name| crate::ident::display(name).into_owned()),
                 ty,
                 size,
+                whole,
             },
         );
     }
@@ -460,6 +526,10 @@ struct Context<'a> {
     /// The globals shown with their address, by where they start
     /// ([`Context::plan_global_names`]).
     apart: HashMap<u64, String>,
+    /// The code of the function's lines, for what is done with an address
+    /// ([`Context::address_stands`]), and the variables that step.
+    codes: Vec<String>,
+    stepped: HashSet<String>,
     /// The functions whose address is named as a value.
     function_values: std::cell::RefCell<BTreeSet<u64>>,
     /// The callees whose prototype's enum result named a constant.
@@ -1277,6 +1347,8 @@ fn apply_under(
         touched: HashMap::new(),
         planning: false,
         apart: HashMap::new(),
+        codes: Vec::new(),
+        stepped: HashSet::new(),
         function_values: Default::default(),
         result_enums: std::cell::RefCell::new(BTreeSet::new()),
         spellings: spellings(
@@ -3411,30 +3483,7 @@ impl Context<'_> {
         if self.set.function_name(address).is_some() {
             return None;
         }
-        // Names of saved signatures by entry, kept with the set.
-        let names = self.set.memo("types.signature_names", || {
-            self.set
-                .kind(store::SIGNATURE)
-                .filter_map(|(key, entry)| {
-                    let address = annotations::parse_address_key(key)?;
-                    if annotations::address_key(address) != key {
-                        return None;
-                    }
-                    let name = entry.value["name"].as_str()?;
-                    // Without unpacking every function's entry.
-                    let copy = entry.value["clone"] == true
-                        || entry.value["packed"]
-                            .as_str()
-                            .is_some_and(|packed| packed.contains("\"clone\":true"));
-                    let name = match entry.value["linkage_name"].as_str() {
-                        _ if !copy || store::clone_symbol(name) => name.to_owned(),
-                        Some(symbol) if store::clone_symbol(symbol) => symbol.to_owned(),
-                        _ => format!("{name}_copy_{address:x}"),
-                    };
-                    Some((address, (name, copy)))
-                })
-                .collect::<HashMap<u64, (String, bool)>>()
-        });
+        let names = names_by_entry(self.set);
         // Replaces a call-site token: one identifier, never other code.
         match names.get(&address) {
             Some((name, copy)) => Some((crate::ident::display(name).into_owned(), *copy)),
@@ -7222,6 +7271,9 @@ impl Context<'_> {
                     });
                 }
                 let (shown, ty) = self.global(address, size)?;
+                if let Some(edit) = self.global_target(line_text, original, start, &shown, &ty) {
+                    return Some(edit);
+                }
                 (shown, ty, "global")
             }
             _ => return None,
@@ -7239,6 +7291,10 @@ impl Context<'_> {
                     let element = spelled.trim_end_matches('*').trim_end();
                     let step = match element.trim_start_matches("const ") {
                         "void" => Some(1),
+                        // Read through, it reads what it points to.
+                        element if self.reads_through(line_text, start, original.len()) => {
+                            Some(self.same_element(element, &ty).unwrap_or(0))
+                        }
                         // Of a structure the text lays out itself: no other
                         // pointer reads through it alike.
                         element => Some(fields::spelling_bytes(element).unwrap_or(0)),
@@ -7263,6 +7319,79 @@ impl Context<'_> {
             text,
             kind,
             was: original.to_owned(),
+        })
+    }
+
+    /// Whether the text reads or writes through the pointer of `length` bytes
+    /// at `start`: `*p`, `p[i]`.
+    fn reads_through(&self, text: &str, start: usize, length: usize) -> bool {
+        unary_star(&text[..start]) || text[start + length..].starts_with('[')
+    }
+
+    /// The bytes of `element`, where the pointer `ty` points to a number of
+    /// just that kind.
+    fn same_element(&self, element: &str, ty: &Ty) -> Option<u64> {
+        let Ty::Pointer { to, .. } = self.strip(ty) else {
+            return None;
+        };
+        let Ty::Base { encoding, size, .. } = self.strip(&to) else {
+            return None;
+        };
+        let same = match self.read_of(element)? {
+            Read::Float => encoding == Encoding::Float,
+            Read::Integer { signed: true } => {
+                matches!(encoding, Encoding::Signed | Encoding::SignedChar)
+            }
+            Read::Integer { signed: false } => {
+                matches!(encoding, Encoding::Unsigned | Encoding::UnsignedChar)
+            }
+            _ => false,
+        };
+        (same && fields::spelling_bytes(element) == Some(size.into())).then_some(size.into())
+    }
+
+    /// `*g_140005000` of a global the text declares as a pointer to numbers
+    /// and the set as one to a structure or union: the member the number is,
+    /// `gu->f`.
+    fn global_target(
+        &mut self,
+        text: &str,
+        original: &str,
+        start: usize,
+        shown: &str,
+        ty: &Ty,
+    ) -> Option<LineEdit> {
+        let element = (self.spellings.get(original)?.strip_suffix('*')?)
+            .trim_end()
+            .to_owned();
+        let end = start + original.len();
+        if !text[..start].ends_with('*')
+            || !unary_star(&text[..start])
+            || text[..start].ends_with("**")
+            || text[end..].starts_with(['[', '(', '.'])
+            || text[end..].starts_with("->")
+            || declarator(text, start, end)
+        {
+            return None;
+        }
+        let Ty::Pointer { to, .. } = self.strip(ty) else {
+            return None;
+        };
+        self.aggregate(&to)?;
+        let size = fields::spelling_bytes(&element)?;
+        let read = self.read_of(&element)?;
+        let start = start - 1;
+        let (member, ty) = self.member(shown, &to, 0, size)?;
+        if self.is_bool(&ty) {
+            return None;
+        }
+        let shown = self.exact(text, start, end, member, &ty, read, &element)?;
+        Some(LineEdit {
+            start,
+            end,
+            text: shown,
+            kind: "field",
+            was: text[start..end].to_owned(),
         })
     }
 
@@ -10888,7 +11017,7 @@ impl Context<'_> {
     fn global(&mut self, address: u64, size: u64) -> Option<(String, Ty)> {
         let (&start, global) = self.globals.range(..=address).next_back()?;
         let offset = address - start;
-        if offset >= global.size {
+        if offset.checked_add(size)? > global.size {
             return None;
         }
         let global = global.clone();
@@ -10896,13 +11025,13 @@ impl Context<'_> {
             .global_label(start)
             .unwrap_or_else(|| format!("g_{start:x}"));
         self.note_type(&global.ty);
-        if offset == 0 && size == global.size {
+        if offset == 0 && size == global.whole {
             return Some((name, global.ty));
         }
         // The global as the only, unnamed member of a wrapper, so arrays,
         // structs and their nesting are searched alike (`g[2][4]`, `g.a.b`).
         let mut wrapper = TypeDef::new(DefKind::Struct, "");
-        wrapper.size = Some(global.size);
+        wrapper.size = Some(global.whole);
         wrapper.fields.push(super::model::Field {
             name: String::new(),
             ty: global.ty.clone(),
@@ -11393,6 +11522,41 @@ mod tests {
             entry(store::config_value(&abi, Platform::Posix, "elf", "x86_64")),
         );
         set
+    }
+
+    /// A name inside a typed object, of data or of a function, ends what its
+    /// type covers; so does what the loader read ends it at.
+    #[test]
+    fn an_object_ends_where_another_name_begins() {
+        // `g_conns` is four of 0x28 bytes.
+        let texts = ["5004", "502c", "5054"]
+            .map(|at| format!("    extern uint32_t g_{at};\n    v1 = g_{at};"));
+        let texts: Vec<&str> = texts.iter().flat_map(|text| text.lines()).collect();
+        let named = |set: &AnnotationSet| {
+            let shown = shown_lines(set, &texts);
+            let kept = |(shown, text): (&String, &&str)| shown != text;
+            let named: Vec<bool> = shown.iter().zip(&texts).map(kept).collect();
+            [named[1], named[3], named[5]]
+        };
+        assert_eq!(named(&set()), [true, true, true]);
+        for kind in [store::PUBLIC, store::GLOBAL] {
+            let mut set = set();
+            let inside =
+                json!({"source": "debug_info", "name": "inside", "linkage_name": "inside"});
+            set.insert_for_tests(kind, "0x5050", entry(inside));
+            assert_eq!(named(&set), [true, true, false], "{kind}");
+        }
+        let mut set = set();
+        let mut value = set
+            .kind(store::GLOBAL)
+            .find(|(key, _)| *key == "0x5000")
+            .unwrap()
+            .1
+            .value
+            .clone();
+        value["extent"] = json!(0x28);
+        set.insert_for_tests(store::GLOBAL, "0x5000", entry(value));
+        assert_eq!(named(&set), [true, false, false]);
     }
 
     /// An address takes all 64 bits of its index, so a signed member read
