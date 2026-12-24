@@ -15,7 +15,7 @@
 //! across units.
 
 use crate::types::model::{
-    DebugInfo, DebugLimits, DefKind, Encoding, Field, Function, Global, Location,
+    DebugInfo, DebugLimits, DefKind, Encoding, Field, Function, Global, Held, HeldVar, Location,
     MAX_MEMBER_ADDRESSES, MAX_MEMBERS, MAX_TYPE_DEPTH, MAX_VIRTUALS, Signature, Ty, TypeDef,
     Variable, Virtual, cut_debug_name, debug_name,
 };
@@ -34,6 +34,10 @@ pub struct Sections<'a> {
     pub addr: Option<&'a [u8]>,
     pub ranges: Option<&'a [u8]>,
     pub rnglists: Option<&'a [u8]>,
+    /// The location lists of DWARF 2 to 4 (`.debug_loc`) and 5
+    /// (`.debug_loclists`).
+    pub loc: Option<&'a [u8]>,
+    pub loclists: Option<&'a [u8]>,
     /// DWARF 4 `.debug_types`.
     pub types: Option<&'a [u8]>,
     /// The functions and variables the image's symbol tables define at
@@ -240,6 +244,7 @@ mod at {
     pub const STR_OFFSETS_BASE: u16 = 0x72;
     pub const ADDR_BASE: u16 = 0x73;
     pub const RNGLISTS_BASE: u16 = 0x74;
+    pub const LOCLISTS_BASE: u16 = 0x8c;
     pub const DWO_NAME: u16 = 0x76;
     pub const ALIGNMENT: u16 = 0x88;
     pub const MIPS_LINKAGE_NAME: u16 = 0x2007;
@@ -299,6 +304,7 @@ mod form {
 }
 
 mod op {
+    pub const DEREF: u8 = 0x06;
     pub const CONSTU: u8 = 0x10;
     pub const ADDR: u8 = 0x03;
     pub const PLUS_UCONST: u8 = 0x23;
@@ -309,7 +315,16 @@ mod op {
     pub const REGX: u8 = 0x90;
     pub const FBREG: u8 = 0x91;
     pub const BREGX: u8 = 0x92;
+    pub const PIECE: u8 = 0x93;
+    pub const NOP: u8 = 0x96;
     pub const CALL_FRAME_CFA: u8 = 0x9c;
+    pub const IMPLICIT_VALUE: u8 = 0x9e;
+    pub const STACK_VALUE: u8 = 0x9f;
+    pub const IMPLICIT_POINTER: u8 = 0xa0;
+    pub const ENTRY_VALUE: u8 = 0xa3;
+    pub const GNU_UNINIT: u8 = 0xf0;
+    pub const GNU_IMPLICIT_POINTER: u8 = 0xf2;
+    pub const GNU_ENTRY_VALUE: u8 = 0xf3;
     pub const ADDRX: u8 = 0xa1;
     pub const GNU_ADDR_INDEX: u8 = 0xfb;
 }
@@ -454,6 +469,7 @@ struct Unit {
     str_offsets_base: Option<u64>,
     addr_base: Option<u64>,
     rnglists_base: Option<u64>,
+    loclists_base: Option<u64>,
     base_addr: Option<u64>,
     type_die: Option<u64>,
     signature: Option<u64>,
@@ -593,7 +609,7 @@ enum Val<'a> {
     Block(&'a [u8]),
     Flag(bool),
     SecOff(u64),
-    LocX(#[allow(dead_code)] u64),
+    LocX(u64),
     RngX(u64),
     /// A form whose value lives elsewhere (supplementary file) or is not
     /// used (data16).
@@ -1320,6 +1336,226 @@ fn location(rd: &Reader, u: &Unit, attrs: &[Attr], fb: &FrameBase) -> Location {
     if r.at_end() { loc } else { complex() }
 }
 
+/// Where the pieces of a variable are in the frame: the start of the piece
+/// and its bytes, `None` for all of the variable.
+type FramePieces = Vec<(Location, Option<u64>)>;
+
+/// The bytes of the frame a variable holds anywhere in the function, by its
+/// location or by any entry of its location list. `None` where one of them
+/// cannot be read or may be anywhere.
+fn frame_pieces(rd: &Reader, u: &Unit, attrs: &[Attr], fb: &FrameBase) -> Option<FramePieces> {
+    let mut pieces = Vec::new();
+    let Some(a) = find(attrs, at::LOCATION) else {
+        return Some(pieces);
+    };
+    match a.val {
+        Val::Block(expression) => expression_pieces(rd, u, expression, fb, &mut pieces)?,
+        Val::SecOff(at) => list_pieces(rd, u, at, fb, &mut pieces)?,
+        Val::U(at) if u.version < 4 && (a.form == form::DATA4 || a.form == form::DATA8) => {
+            list_pieces(rd, u, at, fb, &mut pieces)?;
+        }
+        Val::LocX(index) => {
+            let base = u.loclists_base?;
+            let bytes = if u.dwarf64 { 8 } else { 4 };
+            let at = usize::try_from(base.checked_add(index.checked_mul(bytes)?)?).ok()?;
+            let at = Rd::new(rd.s.loclists?, at, rd.le).offset(u.dwarf64).ok()?;
+            list_pieces(rd, u, base.checked_add(at)?, fb, &mut pieces)?;
+        }
+        _ => return None,
+    }
+    Some(pieces)
+}
+
+/// [`frame_pieces`] of every entry of the location list at `at`.
+fn list_pieces(
+    rd: &Reader,
+    u: &Unit,
+    at: u64,
+    fb: &FrameBase,
+    pieces: &mut FramePieces,
+) -> Option<()> {
+    let at = usize::try_from(at).ok()?;
+    let address = u.addr_size as usize;
+    let new = u.version >= 5;
+    let mut r = Rd::new(if new { rd.s.loclists? } else { rd.s.loc? }, at, rd.le);
+    for _ in 0..MAX_RANGES {
+        let length = if new {
+            match r.u8().ok()? {
+                0 => return Some(()),
+                1 => {
+                    r.uleb().ok()?;
+                    continue;
+                }
+                // Two of `startx`, `length` and `offset`, or GNU's views.
+                kind @ (2 | 3 | 4 | 9) => {
+                    r.uleb().ok()?;
+                    r.uleb().ok()?;
+                    if kind == 9 {
+                        continue;
+                    }
+                }
+                5 => {}
+                6 => {
+                    r.un(address).ok()?;
+                    continue;
+                }
+                7 => {
+                    r.un(address).ok()?;
+                    r.un(address).ok()?;
+                }
+                8 => {
+                    r.un(address).ok()?;
+                    r.uleb().ok()?;
+                }
+                _ => return None,
+            }
+            r.uleb().ok()?
+        } else {
+            let (from, to) = (r.un(address).ok()?, r.un(address).ok()?);
+            if (from, to) == (0, 0) {
+                return Some(());
+            }
+            // A new base address.
+            if from == u64::MAX >> (64 - 8 * address.clamp(1, 8)) {
+                continue;
+            }
+            r.un(2).ok()?
+        };
+        let expression = r.take(usize::try_from(length).ok()?).ok()?;
+        expression_pieces(rd, u, expression, fb, pieces)?;
+    }
+    None
+}
+
+/// [`frame_pieces`] of one expression.
+fn expression_pieces(
+    rd: &Reader,
+    u: &Unit,
+    expression: &[u8],
+    fb: &FrameBase,
+    pieces: &mut FramePieces,
+) -> Option<()> {
+    let mut r = Rd::new(expression, 0, rd.le);
+    // Of the piece being read: its place in the frame, whether it depends on
+    // a register, and whether it is a value and no place.
+    let mut place: Option<(String, i64)> = None;
+    let (mut register, mut value, mut plain) = (false, false, true);
+    let mut end =
+        |place: &mut Option<(String, i64)>, plain: bool, register: bool, value: bool, bytes| {
+            match place.take() {
+                _ if value || !register => {}
+                Some((base, offset)) if plain => {
+                    let place = (Location::Frame { base, offset }, bytes);
+                    if !pieces.contains(&place) {
+                        pieces.push(place);
+                    }
+                }
+                _ => return None,
+            }
+            Some(())
+        };
+    while !r.at_end() {
+        let o = r.u8().ok()?;
+        let first = place.is_none() && !register;
+        let mut stands = |base: Option<(String, i64)>| {
+            register = true;
+            plain &= first;
+            place = base;
+        };
+        match o {
+            op::REG0..=op::REG31 => {}
+            op::REGX => _ = r.uleb().ok()?,
+            op::BREG0..=op::BREG31 | op::BREGX => {
+                let number = match o {
+                    op::BREGX => r.uleb().ok()?,
+                    _ => u64::from(o - op::BREG0),
+                };
+                let (base, offset) = (reg_loc(rd.arch, number), r.sleb().ok()?);
+                // Another register is a pointer: a variable the compiler
+                // finds through one has no bytes of its own in the frame.
+                if ["rsp", "rbp", "esp", "ebp", "sp", "x29"].contains(&base.as_str()) {
+                    stands(Some((base, offset)));
+                }
+            }
+            op::FBREG => {
+                let offset = r.sleb().ok()?;
+                stands(match fb {
+                    FrameBase::Reg(base, add) => Some((base.clone(), offset.checked_add(*add)?)),
+                    FrameBase::Cfa => Some(("cfa".into(), offset)),
+                    FrameBase::Unknown => None,
+                });
+            }
+            op::CALL_FRAME_CFA => stands(Some(("cfa".into(), 0))),
+            op::PLUS_UCONST => {
+                let add = i64::try_from(r.uleb().ok()?).ok();
+                place = place.and_then(|(base, at)| Some((base, at.checked_add(add?)?)));
+            }
+            op::PIECE => {
+                let bytes = r.uleb().ok()?;
+                end(&mut place, plain, register, value, Some(bytes))?;
+                (register, value, plain) = (false, false, true);
+            }
+            // Through a pointer, as from another register.
+            op::DEREF => {
+                (register, plain) = (false, true);
+                place = None;
+            }
+            op::STACK_VALUE => value = true,
+            op::IMPLICIT_VALUE => {
+                let bytes = usize::try_from(r.uleb().ok()?).ok()?;
+                r.take(bytes).ok()?;
+                value = true;
+            }
+            op::IMPLICIT_POINTER | op::GNU_IMPLICIT_POINTER => {
+                r.offset(u.dwarf64).ok()?;
+                r.sleb().ok()?;
+                value = true;
+            }
+            // What a register held at entry: no address of this frame.
+            op::ENTRY_VALUE | op::GNU_ENTRY_VALUE => {
+                let bytes = usize::try_from(r.uleb().ok()?).ok()?;
+                r.take(bytes).ok()?;
+            }
+            op::NOP | op::GNU_UNINIT => {}
+            // Any other operation: the result is no place this can tell.
+            _ => {
+                plain = false;
+                match o {
+                    op::ADDR => _ = r.un(u.addr_size as usize).ok()?,
+                    0x08 | 0x09 | 0x15 | 0x94 | 0x95 => _ = r.u8().ok()?,
+                    0x0a | 0x0b | 0x28 | 0x2f => _ = r.un(2).ok()?,
+                    0x0c | 0x0d => _ = r.un(4).ok()?,
+                    0x0e | 0x0f => _ = r.un(8).ok()?,
+                    0x11 => _ = r.sleb().ok()?,
+                    0x10 | op::ADDRX | 0xa2 | 0xa8 | 0xa9 => _ = r.uleb().ok()?,
+                    // A value of a caller's parameter: its entry.
+                    0xfa => _ = r.un(4).ok()?,
+                    op::GNU_ADDR_INDEX | 0xfc | 0xf7 | 0xf9 => _ = r.uleb().ok()?,
+                    // A typed constant, register or load.
+                    0xa4 | 0xf4 => {
+                        r.uleb().ok()?;
+                        let bytes = r.u8().ok()?;
+                        r.take(usize::from(bytes)).ok()?;
+                    }
+                    0xa5 | 0xf5 => {
+                        r.uleb().ok()?;
+                        r.uleb().ok()?;
+                        (register, place) = (true, None);
+                    }
+                    0xa6 | 0xf6 => {
+                        r.u8().ok()?;
+                        r.uleb().ok()?;
+                    }
+                    0x12..=0x14 | 0x16..=0x22 | 0x24..=0x27 | 0x29..=0x2e | 0x30..=0x4f => {}
+                    0x9b | 0xe0 => {}
+                    _ => return None,
+                }
+            }
+        }
+    }
+    end(&mut place, plain, register, value, None)
+}
+
 /// An address a linker writes in place of code or data it removed or folded
 /// away (ld.lld --gc-sections and --icf: 0; the -1 and -2 of other linkers
 /// and of lld's own options), which no image places code or a variable at:
@@ -1356,6 +1592,10 @@ struct RawFunc {
     variadic: bool,
     params: Vec<RawVar>,
     locals: Vec<RawVar>,
+    /// Other variables with bytes of the frame, and whether one may be
+    /// missing ([`Held`]).
+    held: Vec<(RawVar, FramePieces)>,
+    held_lost: bool,
     frame_base: FrameBase,
     vars_cut: bool,
     /// A concrete instance of an abstract origin, or artificial.
@@ -1434,6 +1674,8 @@ struct Frame {
     /// one before is on `Ctx::saved_prefixes`.
     saved: bool,
     func: Option<usize>,
+    /// Inside a function inlined into this one.
+    inlined: Option<usize>,
     direct: bool,
     def: Option<usize>,
     top: bool,
@@ -1614,6 +1856,8 @@ pub fn read(
     cut(".debug_ranges", &mut s.ranges, &mut out);
     cut(".debug_rnglists", &mut s.rnglists, &mut out);
     cut(".debug_types", &mut s.types, &mut out);
+    cut(".debug_loc", &mut s.loc, &mut out);
+    cut(".debug_loclists", &mut s.loclists, &mut out);
 
     if s.info.is_none() && s.types.is_none() {
         out.problem("no .debug_info section");
@@ -1794,6 +2038,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 str_offsets_base: None,
                 addr_base: None,
                 rnglists_base: None,
+                loclists_base: None,
                 base_addr: None,
                 type_die: None,
                 signature: None,
@@ -1936,6 +2181,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
             m.str_offsets_base = get_off(at::STR_OFFSETS_BASE);
             m.addr_base = get_off(at::ADDR_BASE).or_else(|| get_off(at::GNU_ADDR_BASE));
             m.rnglists_base = get_off(at::RNGLISTS_BASE).or_else(|| get_off(at::GNU_RANGES_BASE));
+            m.loclists_base = get_off(at::LOCLISTS_BASE);
             if let Some(lo) = find(&attrs, at::LOW_PC) {
                 m.base_addr = self.rd.address(&m, lo.val);
             }
@@ -1962,6 +2208,10 @@ impl<'a, 'l> Ctx<'a, 'l> {
         self.unit_file = None;
         self.unit_typed = false;
         if let Err(e) = self.walk(&u) {
+            // The variables after the error were not seen.
+            if let Some(f) = self.funcs.last_mut() {
+                f.held_lost = true;
+            }
             self.unit_typed = true;
             self.out.units_failed += 1;
             self.unit_problem(u.sect, u.off, &format!("{e}; the DIEs before it were kept"));
@@ -1977,6 +2227,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
             restore: 0,
             saved: false,
             func: None,
+            inlined: None,
             direct: false,
             def: None,
             top: true,
@@ -2123,6 +2374,27 @@ impl<'a, 'l> Ctx<'a, 'l> {
         }
     }
 
+    /// Notes the bytes of the frame of function `fi` the variable with
+    /// `attrs` holds there.
+    fn hold(&mut self, u: &Unit, attrs: &[Attr<'a>], fi: usize) {
+        let f = &mut self.funcs[fi];
+        // Many functions are inlined into one.
+        let max = self.limits.max_variables_per_function.saturating_mul(16);
+        match frame_pieces(&self.rd, u, attrs, &f.frame_base) {
+            Some(pieces) if pieces.is_empty() => {}
+            Some(pieces) if f.held.len() < max => {
+                let var = RawVar {
+                    name: self.rd.name(u, attrs, at::NAME),
+                    ty: ref_of(attrs, at::TYPE),
+                    origin: ref_of(attrs, at::ABSTRACT_ORIGIN).and_then(|r| self.rd.resolve_ref(r)),
+                    loc: Location::None,
+                };
+                f.held.push((var, pieces));
+            }
+            _ => f.held_lost = true,
+        }
+    }
+
     /// Handle one DIE; returns the frame for its children.
     fn die(&mut self, u: &Unit, d: DieRef, tg: u16, attrs: &[Attr<'a>], parent: Frame) -> Frame {
         let restore = self.prefix.len();
@@ -2130,6 +2402,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
             restore,
             saved: false,
             func: None,
+            inlined: None,
             direct: false,
             def: None,
             top: false,
@@ -2411,6 +2684,8 @@ impl<'a, 'l> Ctx<'a, 'l> {
                             variadic: false,
                             params: Vec::new(),
                             locals: Vec::new(),
+                            held: Vec::new(),
+                            held_lost: false,
                             frame_base: frame_base(&self.rd, attrs),
                             vars_cut: false,
                             clone,
@@ -2458,6 +2733,15 @@ impl<'a, 'l> Ctx<'a, 'l> {
             }
             tag::LEXICAL_BLOCK => {
                 frame.func = parent.func;
+                frame.inlined = parent.inlined;
+            }
+            tag::INLINED_SUBROUTINE => {
+                frame.inlined = parent.func.or(parent.inlined);
+            }
+            tag::FORMAL_PARAMETER | tag::VARIABLE if parent.inlined.is_some() => {
+                if let Some(fi) = parent.inlined {
+                    self.hold(u, attrs, fi);
+                }
             }
             tag::FORMAL_PARAMETER | tag::VARIABLE => {
                 if let Some(fi) = parent.func {
@@ -2466,6 +2750,9 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     }
                     let fb = self.funcs[fi].frame_base.clone();
                     let loc = location(&self.rd, u, attrs, &fb);
+                    if matches!(loc, Location::Complex { .. }) {
+                        self.hold(u, attrs, fi);
+                    }
                     let origin =
                         ref_of(attrs, at::ABSTRACT_ORIGIN).and_then(|r| self.rd.resolve_ref(r));
                     let v = RawVar {
@@ -3160,6 +3447,21 @@ impl<'a, 'l> Ctx<'a, 'l> {
             }
             let params: Vec<Variable> = f.params.into_iter().map(|v| self.var(v)).collect();
             let locals: Vec<Variable> = f.locals.into_iter().map(|v| self.var(v)).collect();
+            let mut held = Held {
+                vars: Vec::new(),
+                lost: f.held_lost || f.vars_cut,
+            };
+            for (var, pieces) in f.held {
+                let var = self.var(var);
+                held.vars
+                    .extend(pieces.into_iter().map(|(location, bytes)| HeldVar {
+                        var: Variable {
+                            location,
+                            ..var.clone()
+                        },
+                        bytes,
+                    }));
+            }
             let signature = Signature {
                 ret,
                 params: params
@@ -3203,6 +3505,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 params_unpaired: false,
                 param_records: None,
                 publics: None,
+                held,
             });
             out_funcs_hits.push(self.decl_hits.split_off(mark));
         }
@@ -3316,7 +3619,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                 for p in &mut f.signature.params {
                     rename_ty(&mut p.1, &rename);
                 }
-                for v in f.params.iter_mut().chain(f.locals.iter_mut()) {
+                for v in variables(f) {
                     rename_ty(&mut v.ty, &rename);
                 }
             }
@@ -3409,6 +3712,8 @@ impl<'a, 'l> Ctx<'a, 'l> {
             let mut f = f;
             rename_function(&mut f, &stored);
             resolve_function(&mut f, &placed);
+            // How many bytes such a variable has is not known.
+            f.held.lost |= (f.held.vars.iter()).any(|held| ty_names(&held.var.ty, &unresolved));
             if function_names(&f, &unresolved) {
                 self.out.problem(format!(
                     "function {}: a type its signature or variables name could not be told \
@@ -3903,6 +4208,12 @@ fn rename_def(td: &mut TypeDef, map: &HashMap<String, String>) {
     }
 }
 
+/// Every variable of `f`, those that only hold bytes of its frame too.
+fn variables(f: &mut Function) -> impl Iterator<Item = &mut Variable> {
+    let held = f.held.vars.iter_mut().map(|held| &mut held.var);
+    f.params.iter_mut().chain(&mut f.locals).chain(held)
+}
+
 fn rename_function(f: &mut Function, map: &HashMap<String, String>) {
     if map.is_empty() {
         return;
@@ -3913,7 +4224,7 @@ fn rename_function(f: &mut Function, map: &HashMap<String, String>) {
     for p in &mut f.signature.params {
         rename_ty(&mut p.1, map);
     }
-    for v in f.params.iter_mut().chain(f.locals.iter_mut()) {
+    for v in variables(f) {
         rename_ty(&mut v.ty, map);
     }
 }
@@ -4011,7 +4322,7 @@ fn resolve_function(f: &mut Function, placed: &HashMap<NameRef, String>) {
     for p in &mut f.signature.params {
         resolve_declared(&mut p.1, placed);
     }
-    for v in f.params.iter_mut().chain(f.locals.iter_mut()) {
+    for v in variables(f) {
         resolve_declared(&mut v.ty, placed);
     }
 }
@@ -4248,6 +4559,8 @@ mod tests {
                 ranges: self.get(".debug_ranges"),
                 rnglists: self.get(".debug_rnglists"),
                 types: self.get(".debug_types"),
+                loc: self.get(".debug_loc"),
+                loclists: self.get(".debug_loclists"),
                 at_zero: &self.at_zero,
             }
         }
@@ -5513,6 +5826,131 @@ mod tests {
     fn load_with(name: &str, lim: &DebugLimits) -> DebugInfo {
         let e = fixture(name);
         read(&e.sections(), e.le, e.arch(), lim)
+    }
+
+    /// What bytes of the frame a location gives a variable (DWARF 5, 2.6):
+    /// a memory location in the frame, no value and no place found through
+    /// a pointer; of a list, those of every entry.
+    #[test]
+    fn places_in_the_frame_of_locations() {
+        let unit = |version| Unit {
+            sect: SECT_INFO,
+            off: 0,
+            end: 0,
+            die_start: 0,
+            version,
+            unit_type: 1,
+            addr_size: 8,
+            dwarf64: false,
+            abbrev: 0,
+            str_offsets_base: None,
+            addr_base: None,
+            rnglists_base: None,
+            loclists_base: Some(4),
+            base_addr: None,
+            type_die: None,
+            signature: None,
+            ok: true,
+        };
+        let reader = |loc: Option<&'static [u8]>, loclists: Option<&'static [u8]>| Reader {
+            s: Sections {
+                loc,
+                loclists,
+                ..Default::default()
+            },
+            le: true,
+            arch: Arch::X86_64,
+            units: Vec::new(),
+            by_sect: [Vec::new(), Vec::new()],
+            tables: Vec::new(),
+            sigs: HashMap::new(),
+            names_cut: RefCell::new(HashSet::new()),
+        };
+        let at = |base: &str, offset, bytes| {
+            let base = base.to_owned();
+            (Location::Frame { base, offset }, bytes)
+        };
+        let places = |expression: &[u8]| {
+            let mut pieces = Vec::new();
+            let (rd, unit) = (reader(None, None), unit(5));
+            expression_pieces(&rd, &unit, expression, &FrameBase::Cfa, &mut pieces).map(|()| pieces)
+        };
+        // DW_OP_fbreg -48, and 8 bytes past it.
+        assert_eq!(places(&[0x91, 0x50]), Some(vec![at("cfa", -48, None)]));
+        assert_eq!(
+            places(&[0x91, 0x50, 0x23, 8]),
+            Some(vec![at("cfa", -40, None)])
+        );
+        // Two pieces: 8 bytes in a register, 4 at DW_OP_breg7 (rsp) 16.
+        assert_eq!(
+            places(&[0x50, 0x93, 8, 0x77, 16, 0x93, 4]),
+            Some(vec![at("rsp", 16, Some(4))])
+        );
+        // The address itself is the value; memory it points to; memory
+        // through DW_OP_breg3 (rbx) and through what rdi was at entry.
+        for none in [
+            &[0x91, 0x50, 0x9f][..],
+            &[0x91, 0x50, 0x06],
+            &[0x73, 8],
+            &[0xa3, 1, 0x55],
+            &[0x55],
+            &[],
+        ] {
+            assert_eq!(places(none), Some(Vec::new()), "{none:x?}");
+        }
+        // The frame's address plus a register; an unknown operation.
+        assert_eq!(places(&[0x91, 0x50, 0x73, 0, 0x22]), None);
+        assert_eq!(places(&[0xe8]), None);
+
+        let listed = |rd: &Reader, version, val| {
+            let form = form::SEC_OFFSET;
+            let name = at::LOCATION;
+            frame_pieces(
+                rd,
+                &unit(version),
+                &[Attr { name, form, val }],
+                &FrameBase::Cfa,
+            )
+        };
+        let both = Some(vec![at("cfa", -48, None), at("cfa", -32, None)]);
+        // .debug_loc: addresses 1..2 and 2..3, then the end.
+        const LOC: &[u8] = &[
+            1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0x91, 0x50, //
+            2, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0x91, 0x60, //
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert_eq!(listed(&reader(Some(LOC), None), 4, Val::SecOff(0)), both);
+        assert_eq!(
+            listed(&reader(Some(&LOC[..50]), None), 4, Val::SecOff(0)),
+            None
+        );
+        assert_eq!(listed(&reader(None, None), 4, Val::SecOff(0)), None);
+        // .debug_loclists: a table of one offset at 4, a list at 8 with a
+        // base address, an offset pair and a start with a length.
+        const LISTS: &[u8] = &[
+            0, 0, 0, 0, 4, 0, 0, 0, 6, 0, 16, 0, 0, 0, 0, 0, 0, 4, 1, 2, 2, 0x91, 0x50, 8, 2, 16,
+            0, 0, 0, 0, 0, 0, 1, 2, 0x91, 0x60, 0,
+        ];
+        let rd = reader(None, Some(LISTS));
+        assert_eq!(listed(&rd, 5, Val::LocX(0)), both);
+        assert_eq!(listed(&rd, 5, Val::SecOff(8)), both);
+    }
+
+    /// `first` of a block and `other` of a function inlined after it, which
+    /// g++ puts at one place (`shared.cpp`).
+    #[test]
+    fn inlined_locals_hold_their_bytes_of_the_frame() {
+        let d = load("../../typed_frame/shared_o2.so");
+        let f = func(&d, "r_type");
+        assert!(!f.held.lost);
+        let place = |vars: Vec<&Variable>, name: &str| {
+            let var = vars.into_iter().find(|var| var.name == name);
+            var.unwrap_or_else(|| panic!("{name}")).location.clone()
+        };
+        let first = place(f.locals.iter().collect(), "first");
+        assert!(matches!(first, Location::Frame { .. }), "{first:?}");
+        let held = f.held.vars.iter().map(|held| &held.var).collect();
+        assert_eq!(place(held, "other"), first);
     }
 
     #[test]

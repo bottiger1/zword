@@ -208,6 +208,7 @@ const S_DEFRANGE_FIRST: u16 = 0x113f;
 const S_DEFRANGE_REGISTER: u16 = 0x1141;
 const S_DEFRANGE_FRAMEPOINTER_REL: u16 = 0x1142;
 const S_DEFRANGE_FRAMEPOINTER_REL_FULL_SCOPE: u16 = 0x1144;
+const S_DEFRANGE_SUBFIELD_REGISTER: u16 = 0x1143;
 const S_DEFRANGE_REGISTER_REL: u16 = 0x1145;
 const S_LPROC32_ID: u16 = 0x1146;
 const S_GPROC32_ID: u16 = 0x1147;
@@ -1851,15 +1852,50 @@ struct VarRec {
     entry: Option<u16>,
     /// The scope (procedure or block) the record is in.
     scope: u32,
-    /// Its place in the frame.
-    frame: Option<FramePlace>,
+    /// Its places in the frame.
+    frame: Vec<FramePlace>,
+    /// One of them holds a part of it only.
+    split: bool,
     /// Live ranges say where it is.
     ranged: bool,
+}
+
+/// The places in the frame of a variable of a function inlined into another.
+struct InlinedVar {
+    name: String,
+    ty: Ty,
+    frame: Vec<FramePlace>,
+    scope: u32,
 }
 
 /// A register of the function's body, the offset from it, and the code in
 /// which the bytes there hold the variable (`None`: its whole scope).
 type FramePlace = (&'static str, i64, Option<Vec<(u64, u64)>>);
+
+/// The base of a place in the frame register of the function's locals or of
+/// its parameters, which `S_FRAMEPROC` says after the first of them
+/// ([`ProcBuild::place_bases`]).
+const LOCALS: &str = "locals";
+const PARAMETERS: &str = "parameters";
+
+/// Adds the places `more` of the same variable to `places`. What is known of
+/// the code it is there in stays: optimised output repeats a variable
+/// without it.
+fn add_places(places: &mut Vec<FramePlace>, more: Vec<FramePlace>) {
+    for (base, offset, live) in more {
+        let known = places
+            .iter_mut()
+            .find(|(other, at, _)| (*other, *at) == (base, offset));
+        match known {
+            Some((_, _, known)) => match (known, live) {
+                (Some(known), Some(live)) => known.extend(live),
+                (known @ None, live) => *known = live,
+                (Some(_), None) => {}
+            },
+            None => places.push((base, offset, live)),
+        }
+    }
+}
 
 /// The base register of a frame place of an x64 function.
 fn frame_base(location: &Location) -> Option<(&'static str, i64)> {
@@ -1878,9 +1914,36 @@ struct ProcBuild {
     sig_known: bool,
     frame_flags: Option<u32>,
     vars: Vec<VarRec>,
+    inlined: Vec<InlinedVar>,
+    /// Not every variable's places in the frame are known.
+    lost: bool,
     /// The procedure's own scope id.
     scope: u32,
     cut: bool,
+}
+
+impl ProcBuild {
+    /// Gives the places relative to the frame registers these registers.
+    fn place_bases(&mut self, machine: Machine) {
+        let flags = self.frame_flags;
+        let vars = self.vars.iter_mut().map(|var| &mut var.frame);
+        let inlined = self.inlined.iter_mut().map(|var| &mut var.frame);
+        for places in vars.chain(inlined) {
+            for (base, ..) in places {
+                let shift = match *base {
+                    LOCALS => 14,
+                    PARAMETERS => 16,
+                    _ => continue,
+                };
+                let register =
+                    flags.and_then(|flags| frame_register(machine, (flags >> shift) & 3));
+                match register {
+                    Some(register) => *base = register,
+                    None => self.lost = true,
+                }
+            }
+        }
+    }
 }
 
 struct PendingLocal<'a> {
@@ -1889,6 +1952,8 @@ struct PendingLocal<'a> {
     flags: u16,
     ranges: Vec<(u16, &'a [u8])>,
     scope: u32,
+    /// Of a function inlined here.
+    inlined: bool,
 }
 
 /// How definite a location is, for merging repeated records of a variable.
@@ -2132,43 +2197,38 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// The one place in the frame the live ranges of `p` name.
-    fn frame_place(&self, p: &PendingLocal, pb: &ProcBuild) -> Option<FramePlace> {
-        let mut place: Option<(&'static str, i64)> = None;
-        let mut live = Some(Vec::new());
+    /// The places in the frame the live ranges of `p` name; `None` where one
+    /// of them cannot be read.
+    fn frame_places(&self, p: &PendingLocal) -> Option<Vec<FramePlace>> {
+        let mut places = Vec::new();
         for &(kind, body) in &p.ranges {
             let mut c = Cur::new(body);
-            let (at, whole) = match kind {
+            let (base, offset, whole) = match kind {
                 S_DEFRANGE_FRAMEPOINTER_REL | S_DEFRANGE_FRAMEPOINTER_REL_FULL_SCOPE => {
-                    let code = (pb.frame_flags? >> 14) & 3;
-                    let base = frame_register(self.machine, code)?;
+                    let base = if p.flags & 1 != 0 { PARAMETERS } else { LOCALS };
                     let whole = kind == S_DEFRANGE_FRAMEPOINTER_REL_FULL_SCOPE;
-                    ((base, i64::from(c.i32()?)), whole)
+                    (base, i64::from(c.i32()?), whole)
                 }
                 S_DEFRANGE_REGISTER_REL => {
                     let (reg, flags, off) = (c.u16()?, c.u16()?, c.i32()?);
-                    if flags != 0 {
-                        return None;
-                    }
-                    let location = register_relative(self.machine, reg, off);
-                    (frame_base(&location)?, false)
+                    let (base, offset) = frame_base(&register_relative(self.machine, reg, off))?;
+                    // A part of the variable, `flags >> 4` bytes into it:
+                    // where all of it would start.
+                    (base, offset - i64::from(flags >> 4), false)
                 }
                 // A register holds it there, not the frame.
-                S_DEFRANGE_REGISTER => continue,
+                S_DEFRANGE_REGISTER | S_DEFRANGE_SUBFIELD_REGISTER => continue,
                 _ => return None,
             };
-            if place.is_some_and(|known| known != at) {
-                return None;
-            }
-            place = Some(at);
-            if whole {
-                live = None;
-            } else if let Some(live) = &mut live {
+            let live = if whole {
+                None
+            } else {
                 let (off, seg, len) = (c.u32()?, c.u16()?, c.u16()?);
-                let mut from = self.address(seg, off)?;
-                let end = from.checked_add(u64::from(len))?;
+                let start = self.address(seg, off)?;
+                let end = start.checked_add(u64::from(len))?;
                 // Gaps: from the start of the range, and their length.
-                let start = from;
+                let mut live = Vec::new();
+                let mut from = start;
                 while c.left() > 0 {
                     let (at, bytes) = (u64::from(c.u16()?), u64::from(c.u16()?));
                     if start + at < from || start + at + bytes > end {
@@ -2178,17 +2238,43 @@ impl<'a> Ctx<'a> {
                     from = start + at + bytes;
                 }
                 live.push((from, end));
-            }
+                Some(live)
+            };
+            add_places(&mut places, vec![(base, offset, live)]);
         }
-        place.map(|(base, offset)| (base, offset, live))
+        Some(places)
+    }
+
+    /// Notes the places `frame` of a variable of an inlined function.
+    fn push_inlined(&mut self, cur: &mut Option<ProcBuild>, var: InlinedVar) {
+        let Some(pb) = cur.as_mut() else { return };
+        // Many functions are inlined into one.
+        if pb.inlined.len() >= self.limits.max_variables_per_function.saturating_mul(16) {
+            pb.lost = true;
+        } else if !var.frame.is_empty() {
+            pb.inlined.push(var);
+        }
+    }
+
+    /// The place in the frame a record without live ranges gives a variable.
+    fn whole_place(pb: Option<&mut ProcBuild>, location: &Location) -> Vec<FramePlace> {
+        match location {
+            Location::Frame { .. } | Location::Complex { .. } => match frame_base(location) {
+                Some((base, offset)) => vec![(base, offset, None)],
+                None => {
+                    if let Some(pb) = pb {
+                        pb.lost = true;
+                    }
+                    Vec::new()
+                }
+            },
+            _ => Vec::new(),
+        }
     }
 
     fn push_var(&mut self, cur: &mut Option<ProcBuild>, mut rec: VarRec) {
-        if rec.frame.is_none()
-            && let Some((base, offset)) = frame_base(&rec.var.location)
-            && !rec.ranged
-        {
-            rec.frame = Some((base, offset, None));
+        if !rec.ranged {
+            rec.frame = Self::whole_place(cur.as_mut(), &rec.var.location);
         }
         let Some(pb) = cur.as_mut() else { return };
         if pb.vars.len() >= self.limits.max_variables_per_function {
@@ -2207,10 +2293,25 @@ impl<'a> Ctx<'a> {
 
     fn flush_local(&mut self, cur: &mut Option<ProcBuild>, pending: &mut Option<PendingLocal>) {
         let Some(p) = pending.take() else { return };
-        let Some(pb) = cur.as_ref() else { return };
-        let loc = self.local_location(&p, pb);
-        let frame = self.frame_place(&p, pb);
+        let Some(pb) = cur.as_mut() else { return };
+        let frame = self.frame_places(&p).unwrap_or_else(|| {
+            pb.lost = true;
+            Vec::new()
+        });
         let ty = self.conv.top(p.ty);
+        if p.inlined {
+            let (name, scope) = (p.name, p.scope);
+            let var = InlinedVar {
+                name,
+                ty,
+                frame,
+                scope,
+            };
+            return self.push_inlined(cur, var);
+        }
+        let loc = self.local_location(&p, pb);
+        let split = (p.ranges.iter())
+            .any(|&(kind, body)| kind == S_DEFRANGE_REGISTER_REL && u16_at(body, 2) != Some(0));
         let entry = p.ranges.first().and_then(|&(kind, body)| {
             let mut c = Cur::new(body);
             let (reg, _attr, off, seg) = (c.u16()?, c.u16()?, c.u32()?, c.u16()?);
@@ -2227,16 +2328,20 @@ impl<'a> Ctx<'a> {
             entry,
             scope: p.scope,
             frame,
+            split,
             ranged: true,
         };
         self.push_var(cur, rec);
     }
 
-    fn finish_proc(&mut self, pb: ProcBuild) {
+    fn finish_proc(&mut self, mut pb: ProcBuild) {
+        pb.place_bases(self.machine);
         let ProcBuild {
             mut func,
             sig_known,
             vars: raw_vars,
+            inlined,
+            lost,
             scope: proc_scope,
             cut,
             ..
@@ -2258,20 +2363,8 @@ impl<'a> Ctx<'a> {
                         m.param = Some(true);
                     }
                     m.entry = m.entry.or(v.entry);
-                    match (&mut m.frame, v.frame) {
-                        (Some((base, offset, live)), Some((other, at, more)))
-                            if (*base, *offset) == (other, at) =>
-                        {
-                            *live = live.take().zip(more).map(|(mut live, more)| {
-                                live.extend(more);
-                                live
-                            });
-                        }
-                        // Two places: neither for sure.
-                        (Some(_), Some(_)) => m.frame = None,
-                        (known @ None, frame) => *known = frame,
-                        (Some(_), None) => {}
-                    }
+                    add_places(&mut m.frame, v.frame);
+                    m.split |= v.split;
                     if location_rank(&m.var.location) == 0 && location_rank(&v.var.location) > 0 {
                         m.var.location = v.var.location;
                     }
@@ -2283,19 +2376,37 @@ impl<'a> Ctx<'a> {
         let mut frame = Frame {
             end: func.high.unwrap_or(func.low),
             locals: Vec::new(),
+            lost: lost || cut,
         };
-        for v in vars.iter().filter(|v| v.param != Some(true)) {
+        for v in &vars {
             let block = self.blocks.get(&v.scope).copied();
-            if v.scope != proc_scope && block.is_none() || v.var.name.is_empty() {
-                continue;
-            }
-            if let Some((base, offset, live)) = v.frame.clone() {
+            // At two places, or split, it is at neither for sure.
+            let shown = v.param != Some(true)
+                && (v.scope == proc_scope || block.is_some())
+                && !v.var.name.is_empty()
+                && v.frame.len() == 1
+                && !v.split;
+            for (base, offset, live) in &v.frame {
                 frame.locals.push(FrameLocal {
                     name: v.var.name.clone(),
                     ty: v.var.ty.clone(),
                     base,
+                    offset: *offset,
+                    live: live.clone().or(block.map(|block| vec![block])),
+                    shown,
+                });
+            }
+        }
+        for v in inlined {
+            let block = self.blocks.get(&v.scope).copied();
+            for (base, offset, live) in v.frame {
+                frame.locals.push(FrameLocal {
+                    name: v.name.clone(),
+                    ty: v.ty.clone(),
+                    base,
                     offset,
                     live: live.or(block.map(|block| vec![block])),
+                    shown: false,
                 });
             }
         }
@@ -2434,9 +2545,9 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
-        frame
-            .locals
-            .retain(|local| params.iter().all(|param| param.name != local.name));
+        for local in &mut frame.locals {
+            local.shown &= params.iter().all(|param| param.name != local.name);
+        }
         if self.machine == Machine::X64 {
             self.info
                 .frames
@@ -2509,14 +2620,22 @@ impl<'a> Ctx<'a> {
             if (S_DEFRANGE_FIRST..=S_DEFRANGE_REGISTER_REL).contains(&kind)
                 || (pending.is_some() && (0x1170..0x1200).contains(&kind))
             {
-                if let Some(pl) = pending.as_mut()
-                    && pl.ranges.len() < 64
-                {
-                    pl.ranges.push((kind, body));
+                if let Some(pl) = pending.as_mut() {
+                    if pl.ranges.len() < 64 {
+                        pl.ranges.push((kind, body));
+                    } else if let Some(pb) = cur.as_mut() {
+                        pb.lost = true;
+                    }
                 }
                 continue;
             }
             self.flush_local(&mut cur, &mut pending);
+            // Newer records of variables this reader does not decode.
+            if let Some(pb) = cur.as_mut()
+                && (0x1170..0x1200).contains(&kind)
+            {
+                pb.lost = true;
+            }
             let in_inline = stack.iter().any(|s| s.0 == Scope::Inline);
             let scope = stack.last().map(|s| s.1).unwrap_or(0);
             let outer = cur.as_ref().is_some_and(|pb| pb.scope == scope);
@@ -2576,10 +2695,13 @@ impl<'a> Ctx<'a> {
                             params_unpaired: false,
                             param_records: None,
                             publics: Some(0),
+                            held: Default::default(),
                         },
                         sig_known,
                         frame_flags: None,
                         vars: Vec::new(),
+                        inlined: Vec::new(),
+                        lost: false,
                         scope: stack.last().map(|s| s.1).unwrap_or(0),
                         cut: false,
                     });
@@ -2635,7 +2757,7 @@ impl<'a> Ctx<'a> {
                 S_COMPILE2 | S_COMPILE3 => {
                     self.ltcg |= u32_at(body, 0).is_some_and(|flags| flags & COMPILE_LTCG != 0);
                 }
-                S_LOCAL if cur.is_some() && !in_inline => {
+                S_LOCAL if cur.is_some() => {
                     let (Some(ty), Some(flags)) = (c.u32(), c.u16()) else {
                         continue;
                     };
@@ -2646,15 +2768,27 @@ impl<'a> Ctx<'a> {
                         flags,
                         ranges: Vec::new(),
                         scope,
+                        inlined: in_inline,
                     });
                 }
-                S_REGREL32 if cur.is_some() && !in_inline => {
+                S_REGREL32 if cur.is_some() => {
                     let (Some(off), Some(ty), Some(reg)) = (c.i32(), c.u32(), c.u16()) else {
                         continue;
                     };
                     let name = self.name(c.cstr());
                     let location = register_relative(self.machine, reg, off);
                     let ty = self.conv.top(ty);
+                    if in_inline {
+                        let frame = Self::whole_place(cur.as_mut(), &location);
+                        let var = InlinedVar {
+                            name,
+                            ty,
+                            frame,
+                            scope,
+                        };
+                        self.push_inlined(&mut cur, var);
+                        continue;
+                    }
                     self.push_var(
                         &mut cur,
                         VarRec {
@@ -2662,12 +2796,13 @@ impl<'a> Ctx<'a> {
                             param: None,
                             entry: None,
                             scope,
-                            frame: None,
+                            frame: Vec::new(),
+                            split: false,
                             ranged: false,
                         },
                     );
                 }
-                S_BPREL32 if cur.is_some() && !in_inline => {
+                S_BPREL32 if cur.is_some() => {
                     let (Some(off), Some(ty)) = (c.i32(), c.u32()) else {
                         continue;
                     };
@@ -2682,6 +2817,17 @@ impl<'a> Ctx<'a> {
                         base: base.into(),
                         offset: off as i64,
                     };
+                    if in_inline {
+                        let frame = Self::whole_place(cur.as_mut(), &location);
+                        let var = InlinedVar {
+                            name,
+                            ty,
+                            frame,
+                            scope,
+                        };
+                        self.push_inlined(&mut cur, var);
+                        continue;
+                    }
                     self.push_var(
                         &mut cur,
                         VarRec {
@@ -2689,7 +2835,8 @@ impl<'a> Ctx<'a> {
                             param: None,
                             entry: None,
                             scope,
-                            frame: None,
+                            frame: Vec::new(),
+                            split: false,
                             ranged: false,
                         },
                     );
@@ -2713,7 +2860,8 @@ impl<'a> Ctx<'a> {
                             param: None,
                             entry: None,
                             scope,
-                            frame: None,
+                            frame: Vec::new(),
+                            split: false,
                             ranged: false,
                         },
                     );
@@ -2745,7 +2893,8 @@ impl<'a> Ctx<'a> {
                                 param: None,
                                 entry: None,
                                 scope: u32::MAX,
-                                frame: None,
+                                frame: Vec::new(),
+                                split: false,
                                 ranged: false,
                             },
                         );
@@ -3762,6 +3911,27 @@ mod tests {
         assert_eq!(shown(&[b"memmove", b"memcpy"]), (&b"memmove"[..], 2));
         assert_eq!(shown(&[b"memcpy"]), (&b"memcpy"[..], 1));
         assert_eq!(shown(&[b"second", b"first"]), (&b"first"[..], 2));
+    }
+
+    /// Optimised output says one variable twice, with and without the code it
+    /// is there in: that code stays known, in either order.
+    #[test]
+    fn a_place_said_again_without_its_code_keeps_it() {
+        let place = |live: Option<(u64, u64)>| ("rsp", 32, live.map(|live| vec![live]));
+        let ranged = place(Some((0x10, 0x20)));
+        for order in [[ranged.clone(), place(None)], [place(None), ranged.clone()]] {
+            let mut places = Vec::new();
+            add_places(&mut places, order.to_vec());
+            assert_eq!(places, std::slice::from_ref(&ranged));
+        }
+        let mut places = vec![ranged];
+        add_places(&mut places, vec![place(Some((0x30, 0x40)))]);
+        assert_eq!(
+            places,
+            [("rsp", 32, Some(vec![(0x10, 0x20), (0x30, 0x40)]))]
+        );
+        add_places(&mut places, vec![("rsp", 40, None)]);
+        assert_eq!(places.len(), 2);
     }
 
     #[test]
