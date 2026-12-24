@@ -69,7 +69,7 @@ impl Context<'_> {
         (layout::is_windows(&self.abi) && !gcc).then(|| "__vecDelDtor".to_owned())
     }
 
-    fn entry_at(&self, pointer: &Ty, offset: i64) -> Option<Virtual> {
+    pub(super) fn entry_at(&self, pointer: &Ty, offset: i64) -> Option<Virtual> {
         let offset = u64::try_from(offset).ok()?;
         let Ty::Pointer { to, .. } = self.strip(pointer) else {
             return None;

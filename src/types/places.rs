@@ -362,6 +362,54 @@ impl Ways {
         }
     }
 
+    /// The sinks for which `asked` says so of what `says` an earlier place
+    /// tells of the variable, on some way with no write between.
+    pub(crate) fn after<'t, T>(
+        &self,
+        says: &dyn Fn(&Event) -> Option<&'t T>,
+        asked: &dyn Fn(&T, usize) -> bool,
+    ) -> Vec<usize> {
+        let sinks = || {
+            self.lines.iter().enumerate().flat_map(|(at, line)| {
+                line.iter().filter_map(move |place| match place.event {
+                    Event::Sink(sink) => Some((at, sink)),
+                    _ => None,
+                })
+            })
+        };
+        let written = |at: usize| {
+            self.lines[at]
+                .iter()
+                .any(|place| matches!(place.event, Event::Write(_)))
+        };
+        let mut found = Vec::new();
+        for (from, line) in self.lines.iter().enumerate() {
+            for told in line.iter().filter_map(|place| says(&place.event)) {
+                let wanted: Vec<(usize, usize)> = sinks()
+                    .filter(|&(_, sink)| !found.contains(&sink) && asked(told, sink))
+                    .collect();
+                if wanted.is_empty() {
+                    continue;
+                }
+                let mut seen = vec![false; self.lines.len()];
+                let mut work = self.next[from].clone();
+                while let Some(at) = work.pop() {
+                    if std::mem::replace(&mut seen[at], true) || written(at) {
+                        continue;
+                    }
+                    work.extend(&self.next[at]);
+                }
+                found.extend(
+                    wanted
+                        .iter()
+                        .filter(|&&(at, _)| seen[at])
+                        .map(|&(_, sink)| sink),
+                );
+            }
+        }
+        found
+    }
+
     pub(crate) fn lines(&self) -> &[Vec<Place>] {
         &self.lines
     }
