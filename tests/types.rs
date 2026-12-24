@@ -3345,8 +3345,8 @@ fn globals_and_function_addresses_print_as_the_source_names_them() {
             ],
             &["g_"],
         ),
-        ("next_even", &["extern int count@", "+ 2"], &["g_"]),
-        ("next_odd", &["extern int count@", "+ 2"], &["g_"]),
+        ("next_even", &["extern int count;", "+ 2"], &["g_"]),
+        ("next_odd", &["extern int count;", "+ 2"], &["g_"]),
         ("shadow", &["last.x = ", "origin.y", "last.y"], &["g_"]),
         ("install", &["(uint64_t)twice"], &["sub_"]),
     ];
@@ -3402,11 +3402,11 @@ fn globals_and_function_addresses_print_as_the_source_names_them() {
         // Two static locals of one name in one text are two names.
         if inlined {
             let text = text(&store, &id, "both", &[]);
-            let names: std::collections::BTreeSet<&str> = text
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '@' && c != '_')
-                .filter(|word| word.starts_with("ticks@"))
-                .collect();
-            assert_eq!(names.len(), 2, "{image}\n{text}");
+            for (name, note) in [("ticks", ""), ("ticks_2", "ticks at ")] {
+                let declared = format!("extern int {name} /* {note}0x");
+                assert_eq!(text.matches(&declared).count(), 1, "{image}\n{text}");
+                assert!(text.contains(&format!(" {name} = ")), "{image}\n{text}");
+            }
             assert!(!text.contains("g_"), "{image}\n{text}");
         }
         // Folded, the code does not say which of the two is meant.
@@ -3520,54 +3520,187 @@ fn an_address_that_may_be_of_another_object_keeps_its_number() {
             let named = text.contains("(uint64_t)&") && !text.contains("(uint64_t)&g_");
             assert_eq!(
                 named,
-                text.contains("[0] /* or the end of before_i */")
-                    || text.contains("&numbers /* or the end of before_i */"),
+                text.contains("; also the end of before_i */"),
                 "{image} {function}\n{text}"
             );
             assert!(named || text.contains("&g_"), "{image}\n{text}");
         }
-        // Two functions or variables of one name are two values.
-        let names = |function: &str, name: &str| {
+        // Two functions or variables of one name are two values, and the text
+        // says which each is. At /O1 the other handler has no name.
+        let addresses = |function: &str, name: &str| {
             let text = shown(function);
-            let word = |c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '@';
-            text.split(word)
-                .filter(|word| {
-                    word.strip_prefix(name)
-                        .is_some_and(|at| at.starts_with('@'))
-                })
-                .map(str::to_owned)
-                .collect::<std::collections::BTreeSet<String>>()
+            let word = |c: char| !c.is_ascii_alphanumeric() && c != '_';
+            let mut found = std::collections::BTreeSet::new();
+            for label in [name.to_owned(), format!("{name}_2")] {
+                let shown = text.split(word).any(|word| word == label);
+                // `extern int total /* 0x1000, ... */;`, `/* handle: ... at 0x1000 */`
+                let notes = [
+                    format!("{label} /* 0x"),
+                    format!("{label} /* {name} at 0x"),
+                    format!("{label}: "),
+                ];
+                let note = (notes.iter()).find_map(|note| text.find(note.as_str()));
+                assert_eq!(shown, note.is_some(), "{image} {function} {label}\n{text}");
+                if let Some(note) = note {
+                    let address = text[note..].split_once("0x").unwrap().1;
+                    let end = address.find(|c: char| !c.is_ascii_hexdigit()).unwrap();
+                    assert!(found.insert(address[..end].to_owned()), "{image}\n{text}");
+                }
+            }
+            found
         };
-        let bare = |function: &str, name: &str| {
-            let text = shown(function);
-            text.contains(&format!("(uint64_t){name} ")) || text.contains(&format!("&{name};"))
-        };
-        // At /O1 one of the two may have no place in the listing: an address.
         let whole = !image.contains("_O1");
         if whole {
-            assert_eq!(names("pick_twin", "twin").len(), 2, "{image}");
+            assert_eq!(addresses("pick_twin", "twin").len(), 2, "{image}");
         }
         for (one, other, name) in [
             ("pick_handler", "other_handler", "handle"),
             ("pick_total", "other_total", "total"),
         ] {
-            let (one, other) = (names(one, name), names(other, name));
+            let (one, other) = (addresses(one, name), addresses(other, name));
             if whole || name == "total" {
                 let all: std::collections::BTreeSet<_> = one.union(&other).collect();
                 assert_eq!(all.len(), 2, "{image} {name}: {one:?} {other:?}");
             }
         }
-        for (function, name) in [
-            ("pick_twin", "twin"),
-            ("pick_handler", "handle"),
-            ("pick_total", "total"),
+    }
+}
+
+/// `tests/fixtures/types/globals_ends.cpp` (see the READMEs): one past an
+/// object is where the next one starts, and the text says so; two objects of
+/// one name in a text are two names, each said once.
+#[test]
+fn an_address_past_an_object_and_two_of_one_name_are_told() {
+    for (image, debug, msvc) in [
+        ("pdb/ends_O2.dll", "pdb/ends_O2.pdb", true),
+        ("dwarf/ends_gcc_O2.so", "dwarf/ends_gcc_O2.debug", false),
+    ] {
+        let scratch = fixtures::Scratch::new("types-ends");
+        let store = scratch.0.join("store");
+        let binary = fixture(image, &scratch.0.join("in"));
+        let debug = fixture(debug, &scratch.0.join("debug-files"));
+        let binary = binary.to_str().unwrap();
+        let loaded = run(&store, &["types-load", binary, debug.to_str().unwrap()]);
+        assert_eq!(loaded["status"], "applied", "{loaded}");
+        let shown = |function: &str| text(&store, binary, function, &[]);
+        let words = |text: &str, name: &str| {
+            let mut code = text.to_owned();
+            while let Some((before, comment)) = code.split_once("/*") {
+                code = format!("{before}{}", comment.split_once("*/").unwrap().1);
+            }
+            code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|word| *word == name)
+                .count()
+        };
+        // The end, by the name of what is there, or by its number where
+        // nothing is, as GCC leaves room. The text says so at each use where
+        // it has the object in front, else once.
+        for (function, front, at_use) in [
+            ("tab_total", "tab", true),
+            ("set_range", "tab", true),
+            ("one_number", "limit", true),
+            ("tab_end", "tab", false),
+            ("pair_end", "one", false),
         ] {
+            let text = shown(function);
+            let said = match at_use {
+                true => format!(" /* or the end of {front} */"),
+                false => format!("; also the end of {front} */"),
+            };
             assert!(
-                !bare(function, name),
-                "{image} {function}\n{}",
-                shown(function)
+                text.contains(&said) || !msvc && text.contains("&g_"),
+                "{image}\n{text}"
+            );
+            assert!(at_use || !text.contains("or the end of"), "{image}\n{text}");
+        }
+        // `row` ends with an array.
+        let text = shown("row_heads");
+        assert!(
+            text.contains("the end of row */") || text.contains("&g_"),
+            "{image}\n{text}"
+        );
+        if msvc {
+            // Nothing says the number in front of `spare` is meant, and the
+            // object of a member function is one of its class.
+            for (function, said) in [
+                ("spare_at", None),
+                ("gauge_span", None),
+                ("meter_span", Some("; also the end of gauge */")),
+            ] {
+                let text = shown(function);
+                assert_eq!(text.contains("the end of"), said.is_some(), "{text}");
+                assert!(said.is_none_or(|said| text.contains(said)), "{text}");
+            }
+        }
+        // One before the first is in the last of the array in front.
+        for function in ["before_back", "is_before"] {
+            let text = shown(function);
+            assert!(text.contains("&g_"), "{image}\n{text}");
+            assert_eq!(words(&text, "front"), 0, "{image}\n{text}");
+        }
+        assert!(shown("last_front").contains("front[3]"), "{image}");
+        // `steps_2` is a name of the source: the second `steps` is no `steps_2`.
+        let text = shown("all_steps");
+        assert!(text.contains("extern int steps_2;"), "{image}\n{text}");
+        assert!(text.contains("extern int steps /* 0x"), "{image}\n{text}");
+        assert!(
+            text.contains("extern int steps_3 /* steps at 0x"),
+            "{image}\n{text}"
+        );
+        // A static local in its function has its name, and no comment.
+        let text = shown("own_level");
+        assert!(text.contains("extern int level;"), "{image}\n{text}");
+        let text = shown("file_level");
+        assert!(text.contains("extern int level /* 0x"), "{image}\n{text}");
+        // Overloads: two in a text are told apart, one is not.
+        let text = shown("both_scales");
+        for (label, parameter) in [("scale", "int"), ("scale_2", "double")] {
+            assert!(words(&text, label) == 1, "{image}\n{text}");
+            let note = text.split_once(&format!("/* {label}: ")).unwrap().1;
+            let note = note.split_once("*/").unwrap().0;
+            assert!(
+                note.contains(&format!("scale({parameter} v) at 0x")),
+                "{note}"
             );
         }
+        let text = shown("int_scale");
+        assert!(
+            text.contains("scale(") && !text.contains(" at 0x"),
+            "{image}\n{text}"
+        );
+        assert!(!text.contains("scale_2"), "{image}\n{text}");
+
+        // A name given back finds what has it, or says that several do.
+        let asked = |name: &str| run(&store, &["decompile", binary, name]);
+        for (name, places) in [
+            ("scale", 2),
+            ("steps", 2),
+            ("level", 2),
+            ("scale_2", 2),
+            ("steps_3", 2),
+        ] {
+            let answer = asked(name);
+            assert_eq!(answer["status"], "ambiguous", "{image} {name}: {answer}");
+            let candidates = answer["candidates"].as_array().unwrap();
+            assert_eq!(candidates.len(), places, "{image} {name}: {answer}");
+            for candidate in candidates {
+                assert!(candidate["address"].as_str().unwrap().starts_with("0x"));
+            }
+        }
+        // The text of a function says its address, and that finds it.
+        let answer = asked("scale");
+        for candidate in answer["candidates"].as_array().unwrap() {
+            let address = candidate["address"].as_str().unwrap();
+            assert_eq!(asked(address)["address"], address, "{image}");
+            assert!(shown("both_scales").contains(&format!(" at {address} */")));
+        }
+        let own = &asked("own_level")["address"];
+        assert!(own.as_str().unwrap().starts_with("0x"), "{image}: {own}");
+        assert_eq!(
+            asked("nothing_so_named_2")["status"],
+            "not_found",
+            "{image}"
+        );
     }
 }
 

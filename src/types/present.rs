@@ -215,6 +215,50 @@ pub fn signature_names(
     found
 }
 
+/// A place the types name: its address, name, the kind of entry and where
+/// the entry comes from.
+pub(crate) type NamedPlace = (u64, String, &'static str, String);
+
+/// The functions and globals the types call `name`, as the debug information
+/// spells it or as pseudocode prints it. A compiler's copy of a function is
+/// one only where nothing else is.
+pub(crate) fn places_named(set: &AnnotationSet, name: &str) -> Vec<NamedPlace> {
+    let functions = names_by_entry(set);
+    let mut found: Vec<NamedPlace> = Vec::new();
+    let mut copies: Vec<NamedPlace> = Vec::new();
+    for kind in [store::SIGNATURE, store::PUBLIC, store::GLOBAL] {
+        for (key, entry) in set.kind(kind) {
+            let stated = entry.value["name"].as_str();
+            let linkage = entry.value["linkage_name"].as_str();
+            if ![stated, linkage]
+                .into_iter()
+                .flatten()
+                .any(|stated| stated == name || crate::ident::display(stated) == name)
+            {
+                continue;
+            }
+            let Some(address) = annotations::parse_address_key(key) else {
+                continue;
+            };
+            let place = (
+                address,
+                stated.unwrap_or(name).to_owned(),
+                kind,
+                store::provenance(set, &entry.value).to_owned(),
+            );
+            let copy =
+                kind == store::SIGNATURE && functions.get(&address).is_some_and(|(_, copy)| *copy);
+            if copy { &mut copies } else { &mut found }.push(place);
+        }
+    }
+    if found.is_empty() {
+        found = copies;
+    }
+    found.sort();
+    found.dedup_by_key(|place| place.0);
+    found
+}
+
 #[derive(Debug, Clone)]
 struct Var {
     name: Option<String>,
@@ -355,8 +399,8 @@ pub struct Applied {
     declares: bool,
     /// The header shows the prototype; the return type of it.
     prototype: (bool, bool),
-    /// What the `extern` lines of the whole function read as.
-    externs: HashMap<String, String>,
+    /// How the whole function names globals and functions.
+    naming: globals::Naming,
 }
 
 /// A callee, the positions of the extra arguments, and whether all of its
@@ -523,9 +567,14 @@ struct Context<'a> {
     touched: HashMap<String, (Vec<layout::Touched>, bool)>,
     /// A line is read for the names in it alone ([`Context::plan_sums`]).
     planning: bool,
-    /// The globals shown with their address, by where they start
+    /// The names the text has for globals and functions
     /// ([`Context::plan_global_names`]).
-    apart: HashMap<u64, String>,
+    labels: std::cell::RefCell<globals::Labels>,
+    /// Where the globals start that the text has a place in.
+    used: BTreeSet<u64>,
+    /// The addresses the text has as values where a global it does not have
+    /// ends, and the name of that.
+    ends: std::cell::RefCell<BTreeMap<u64, String>>,
     /// The code of the function's lines, for what is done with an address
     /// ([`Context::address_stands`]), and the variables that step.
     codes: Vec<String>,
@@ -1148,7 +1197,7 @@ pub(crate) fn apply(
     let shown_with = |lines: &[SourceLine],
                       header: Header,
                       prototype: Option<(bool, bool)>,
-                      externs: &HashMap<String, String>,
+                      naming: &globals::Naming,
                       unread: &(BTreeSet<usize>, BTreeSet<String>)| {
         apply_under(
             set,
@@ -1162,7 +1211,7 @@ pub(crate) fn apply(
             held,
             header,
             prototype,
-            externs,
+            naming,
             unread,
         )
     };
@@ -1181,7 +1230,7 @@ pub(crate) fn apply(
             lines,
             header,
             Some(whole.prototype),
-            &whole.externs,
+            &whole.naming,
             &Default::default(),
         )
     };
@@ -1257,7 +1306,7 @@ fn apply_under(
     held: Option<&str>,
     kept: Header,
     prototype: Option<(bool, bool)>,
-    externs: &HashMap<String, String>,
+    naming: &globals::Naming,
     (unread, unnamed): &(BTreeSet<usize>, BTreeSet<String>),
 ) -> Option<Applied> {
     if !has_types(set) {
@@ -1346,7 +1395,9 @@ fn apply_under(
         held: HashMap::new(),
         touched: HashMap::new(),
         planning: false,
-        apart: HashMap::new(),
+        labels: Default::default(),
+        used: BTreeSet::new(),
+        ends: Default::default(),
         codes: Vec::new(),
         stepped: HashSet::new(),
         function_values: Default::default(),
@@ -1427,7 +1478,7 @@ fn apply_under(
     context.decls = body.decls.clone();
     context.global_names = global_names(function.iter().chain(lines));
     context.header_params = body.params.clone();
-    context.plan_global_names(if function.is_empty() { lines } else { function });
+    context.plan_global_names(if function.is_empty() { lines } else { function }, naming);
     context.structs = body.structs.clone();
     context.tables = body.tables();
     let whole = if function.is_empty() { lines } else { function };
@@ -1802,6 +1853,11 @@ fn apply_under(
     {
         edits[index].push(edit);
     }
+    // A page has the names the whole function gave.
+    let whole_text = function.is_empty() || function.len() == lines.len();
+    if whole_text {
+        context.settle_names(&mut edits);
+    }
     // The assumptions the text now rests on, on the `// assumes:` line,
     // or after the header where there is none: a narrow parameter's name,
     // the arguments a callee's prototype leaves out, the enum a callee's
@@ -1822,7 +1878,7 @@ fn apply_under(
         .iter()
         .map(|&callee| {
             context
-                .function_name(callee)
+                .function_label(callee)
                 .unwrap_or_else(|| format!("sub_{callee:x}"))
         })
         .collect();
@@ -1897,28 +1953,11 @@ fn apply_under(
         }
     }
     // The globals the text now names, declared with their types.
-    let externs = if function.is_empty() || function.len() == lines.len() {
-        context
-            .extern_lines(lines, &edits)
-            .into_iter()
-            .map(|(index, shown)| (lines[index].text.clone(), shown))
-            .collect()
-    } else {
-        externs.clone()
+    let naming = match whole_text {
+        true => context.naming(lines, &edits),
+        false => naming.clone(),
     };
-    if !externs.is_empty() {
-        for (line, edits) in lines.iter().zip(&mut edits) {
-            if let Some(shown) = externs.get(&line.text) {
-                *edits = vec![LineEdit {
-                    start: 0,
-                    end: line.text.len(),
-                    text: shown.clone(),
-                    kind: "declaration",
-                    was: line.text.clone(),
-                }];
-            }
-        }
-    }
+    naming.apply(lines, &mut edits);
     let mut substitutions = Vec::new();
     let mut count = 0;
     let mut seen = std::collections::BTreeSet::new();
@@ -2023,7 +2062,7 @@ fn apply_under(
         unproven,
         declares,
         prototype,
-        externs,
+        naming,
     })
 }
 
@@ -3920,7 +3959,8 @@ impl Context<'_> {
                     }
                 }
                 (TokenKind::Function | TokenKind::Import, Some(EntityRef::Address { address })) => {
-                    if let Some((name, copy)) = self.typed_name(address)
+                    if let Some((_, copy)) = self.typed_name(address)
+                        && let Some(name) = self.function_label(address)
                         && name != original
                         // The copy's own symbol says more.
                         && (!copy || original.starts_with("sub_"))
