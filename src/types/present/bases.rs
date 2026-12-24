@@ -36,7 +36,7 @@ impl Step for ScaledStep {
     }
 }
 
-fn is_base(name: &str) -> bool {
+pub(super) fn is_base(name: &str) -> bool {
     name.strip_prefix("__base_").is_some_and(|number| {
         !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
     })
