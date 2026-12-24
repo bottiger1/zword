@@ -541,6 +541,50 @@ pub(super) fn function_word(data: &Data, at: u64) -> bool {
     }
 }
 
+/// [`function_word`]'s function, as a slot.
+fn function_at(data: &Data, at: u64) -> Option<SlotTarget> {
+    if let Some(value) = data.pointer(at) {
+        return data.is_code(value).then_some(SlotTarget::Code(value));
+    }
+    data.bound(at)
+        .filter(|name| !name.starts_with("_ZT"))
+        .map(|name| SlotTarget::Import(name.to_owned()))
+}
+
+/// The function addresses directly behind a table that ends only because
+/// code or data uses the address there. They are more slots of the table, or
+/// other data (a table without RTTI, an array). None where the end is
+/// certain: a word that is no function address, a table that is listed
+/// (`listed`), an address that a symbol names, or the end of the section or
+/// of the table's own sized symbol.
+pub(super) fn possible_slots(
+    image: &Image,
+    data: &Data,
+    starts: &Starts,
+    groups: &Groups,
+    listed: &BTreeSet<u64>,
+    table: &Vtable,
+) -> Vec<SlotTarget> {
+    if !ends_at_use(table) || groups.end_of(table.address).is_some() {
+        return Vec::new();
+    }
+    let limit = starts.limit(image, table.address);
+    (table.slots.len()..=MAX_SLOTS)
+        .map(|slot| table.address.saturating_add(8 * slot as u64))
+        .take_while(|&at| {
+            at < limit && (at == table.address || !listed.contains(&at) && !starts.named(at))
+        })
+        .map_while(|at| function_at(data, at))
+        .collect()
+}
+
+/// Whether the slots end where they ran into an address in use. The reader
+/// of tables without RTTI calls that `next_table` too.
+pub(super) fn ends_at_use(table: &Vtable) -> bool {
+    matches!(table.end, "referenced" | "next_symbol")
+        || table.source == Source::VtableStore && table.end == "next_table"
+}
+
 /// The start of every run of function addresses in data that code does not
 /// write, that may be a vtable and is in none of the tables read.
 ///
@@ -841,6 +885,88 @@ pub(super) fn tables(
     found
 }
 
+/// The addresses for which `wanted` holds that x86-64 code adds to a
+/// register in a memory operand (`[reg*8+address]`). The reference index
+/// leaves them out. An image that is not moved can hold the address itself,
+/// and Microsoft code the distance from the image's start, which the function
+/// then loads. False when some code was not read.
+pub(super) fn indexed_addresses(
+    image: &Image,
+    index: &FunctionIndex,
+    moved: bool,
+    wanted: &dyn Fn(u64) -> bool,
+) -> (BTreeSet<u64>, bool) {
+    let mut found = BTreeSet::new();
+    let mut complete = true;
+    let base = image.pe_image_base();
+    if image.info.architecture != "x86_64" || moved && base.is_none() {
+        return (found, complete);
+    }
+    let (low, high) = image
+        .info
+        .segments
+        .iter()
+        .filter(|segment| !segment.executable)
+        .fold((u64::MAX, 0), |(low, high), segment| {
+            (
+                low.min(segment.address),
+                high.max(segment.address.saturating_add(segment.memory_size)),
+            )
+        });
+    let possible = |address: u64| {
+        address.is_multiple_of(8) && (low..high).contains(&address) && wanted(address)
+    };
+    let from_base = |value: u64| {
+        let address = base?.checked_add(value)?;
+        (value < 1 << 31 && possible(address)).then_some(address)
+    };
+    let direct = |value: u64| (!moved && value < 1 << 31 && possible(value)).then_some(value);
+    for function in (0..index.len()).map(|ordinal| index.function(ordinal)) {
+        let size = function.end.saturating_sub(function.address);
+        if size < 5 {
+            continue;
+        }
+        let code = (size <= MAX_FUNCTION_BYTES)
+            .then(|| read_code(image, function.address, size as usize))
+            .flatten();
+        let Some(code) = code else {
+            complete = false;
+            continue;
+        };
+        // Few functions have such bytes at all.
+        let any = code.windows(4).any(|bytes| {
+            let value = u64::from(u32::from_le_bytes(bytes.try_into().unwrap_or_default()));
+            value % 8 == 0 && (direct(value).is_some() || from_base(value).is_some())
+        });
+        if !any {
+            continue;
+        }
+        let mut loads_base = false;
+        let mut distances = Vec::new();
+        for instruction in Decoder::with_ip(64, &code, function.address, DecoderOptions::NONE) {
+            if instruction.is_ip_rel_memory_operand() {
+                loads_base |= instruction.mnemonic() == Mnemonic::Lea
+                    && Some(instruction.ip_rel_memory_address()) == base;
+                continue;
+            }
+            if instruction.memory_base() == Register::None
+                && instruction.memory_index() == Register::None
+                || instruction.memory_displ_size() < 4
+                || matches!(instruction.segment_prefix(), Register::FS | Register::GS)
+            {
+                continue;
+            }
+            let value = instruction.memory_displacement64();
+            found.extend(direct(value));
+            distances.extend(from_base(value));
+        }
+        if loads_base {
+            found.extend(distances);
+        }
+    }
+    (found, complete)
+}
+
 /// Data that a symbol names and does not call a vtable, by its size.
 #[derive(Default)]
 struct Objects(Vec<(u64, u64)>);
@@ -896,14 +1022,7 @@ fn candidate(
     covered: &Covered,
     target: u64,
 ) -> Option<Vtable> {
-    let slot_at = |at: u64| {
-        if let Some(value) = data.pointer(at) {
-            return data.is_code(value).then_some(SlotTarget::Code(value));
-        }
-        data.bound(at)
-            .filter(|name| !name.starts_with("_ZT"))
-            .map(|name| SlotTarget::Import(name.to_owned()))
-    };
+    let slot_at = |at: u64| function_at(data, at);
     slot_at(target)?;
     // Inside a table already known.
     if covered.holds(target)

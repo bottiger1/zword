@@ -40,7 +40,8 @@ pub struct VtablesArgs {
     pub out: Option<PathBuf>,
     /// List also what may be an array of function addresses and no vtable:
     /// code keeps its address, but not at the start of an object (source
-    /// `pointer_store`).
+    /// `pointer_store`), and the function addresses behind a table whose end
+    /// is not certain (entry `possible`).
     #[arg(long)]
     pub inferred: bool,
 }
@@ -89,6 +90,9 @@ struct Counts {
     doubtful: usize,
     /// Those in a section that the program can write.
     writable: usize,
+    /// Tables whose end is not certain, and the function addresses there.
+    unsure: usize,
+    possible: usize,
 }
 
 /// A table to write.
@@ -99,6 +103,9 @@ struct Listed {
     table: Vtable,
     extent: Extent,
     source: &'static str,
+    /// The function addresses behind the last slot, where the end of the
+    /// table is not certain ([`evidence::possible_slots`]).
+    possible: Vec<SlotTarget>,
 }
 
 /// The tables in address order, those of the model and those only their
@@ -245,10 +252,20 @@ fn tables(
     };
     // A table of its own, a counted one or other data starts at an address
     // in use, whatever precedes it.
-    let starts = Starts::read(image, &data, &symbols, Some(refs), &|address| {
-        address % 8 == 0
+    let wanted = |address: u64| {
+        address.is_multiple_of(8)
             && (evidence::function_word(&data, address) || data.raw64(address) == Some(0))
-    });
+    };
+    let mut starts = Starts::read(image, &data, &symbols, Some(refs), &wanted);
+    let (indexed, read) = evidence::indexed_addresses(image, index, data.loader.is_some(), &wanted);
+    starts.add(indexed);
+    if !read {
+        reasons.push(
+            "not all code was read for the addresses it uses: slots of other data after a table \
+             may be listed"
+                .into(),
+        );
+    }
     for extra in &mut extra {
         starts.end_table(image, groups.end_of(extra.table.address), &mut extra.table);
     }
@@ -317,6 +334,7 @@ fn tables(
             table: table.clone(),
             extent: extent(image, &groups, table),
             source: tools::source_name(table.source),
+            possible: Vec::new(),
         })
         .collect();
     listed.extend(extra.into_iter().map(|extra| Listed {
@@ -325,6 +343,7 @@ fn tables(
         extent: extent(image, &groups, &extra.table),
         source: tools::source_name(extra.table.source),
         table: extra.table,
+        possible: Vec::new(),
     }));
     if listed.is_empty() {
         reasons.push(
@@ -373,6 +392,7 @@ fn tables(
         extent: extent(image, &groups, &table),
         source,
         table,
+        possible: Vec::new(),
     };
     listed.extend(
         stores
@@ -382,11 +402,33 @@ fn tables(
     );
     listed.sort_by_key(|listed| listed.table.address);
     listed.dedup_by_key(|listed| listed.table.address);
-    let doubtful = stores
+    let mut doubtful = stores
         .doubtful
         .into_iter()
         .map(|table| stored(table, "pointer_store"))
         .collect::<Vec<_>>();
+    let begins: BTreeSet<u64> = listed.iter().map(|listed| listed.table.address).collect();
+    for listed in listed.iter_mut().chain(&mut doubtful) {
+        let table = &mut listed.table;
+        // The class model does not know all addresses that code uses.
+        starts.end_table(image, groups.end_of(table.address), table);
+        listed.possible = evidence::possible_slots(image, &data, &starts, &groups, &begins, table);
+        // Zeros there may be slots as they may elsewhere, but for the header
+        // of a table that is listed.
+        let after = table.address.saturating_add(8 * table.slots.len() as u64);
+        if listed.possible.is_empty()
+            && model.format != "pe"
+            && evidence::ends_at_use(table)
+            && !starts.named(after)
+            && !begins.contains(&after)
+            && !begins.contains(&after.saturating_add(16))
+            && after < starts.limit(image, table.address)
+            && data.raw64(after) == Some(0)
+            && !data.relocated(after)
+        {
+            table.end = "zero_words";
+        }
+    }
     // The function index keeps the first bytes of a longer name.
     let indexed = |function: u64| {
         let function = index.at_entry(function)?;
@@ -395,7 +437,7 @@ fn tables(
     };
     let mut cut: HashMap<u64, &str> = HashMap::new();
     for listed in listed.iter().chain(&doubtful) {
-        for target in &listed.table.slots {
+        for target in listed.table.slots.iter().chain(&listed.possible) {
             if let SlotTarget::Code(function) = target
                 && let Some(name) = indexed(*function)
                 && name.len() + 4 > MAX_NAME_BYTES
@@ -487,7 +529,10 @@ fn write_tables(
             continue;
         }
         counts.unreadable += usize::from(table.end == "unreadable");
-        if table.slots.is_empty() {
+        let unsure = !listed.possible.is_empty();
+        counts.unsure += usize::from(unsure);
+        counts.possible += listed.possible.len();
+        if table.slots.is_empty() && !(unsure && args.inferred) {
             counts.without_slots += 1;
             // Whether it has none is certain where a header or other data
             // follows its own header.
@@ -496,6 +541,7 @@ fn write_tables(
                 "bound_word" => counts.bound += 1,
                 "next_table" | "symbol_end" | "non_code_word"
                     if table.source != Source::MsvcRtti => {}
+                _ if unsure => {}
                 _ => counts.no_slot_read += 1,
             }
             continue;
@@ -513,6 +559,8 @@ fn write_tables(
         let end = if table.end == "slot_bound" {
             counts.cut += 1;
             "cut"
+        } else if unsure {
+            "unsure"
         } else if extent
             .group_end
             .is_some_and(|end| after == end || after < end && table.end == "next_table")
@@ -523,13 +571,16 @@ fn write_tables(
             counts.bound += usize::from(table.end == "bound_word");
             "inferred"
         };
-        for (slot, target) in table.slots.iter().enumerate() {
+        let more: &[SlotTarget] = if args.inferred { &listed.possible } else { &[] };
+        for (slot, target) in table.slots.iter().chain(more).enumerate() {
+            let certain = slot < table.slots.len();
             let mut function = "-".to_owned();
             let mut defined_by = "-".to_owned();
             let (kind, name, name_source) = match target {
                 SlotTarget::Code(address) => {
                     function = hex(*address);
                     if let Some(&Some(class)) = members.get(address)
+                        && certain
                         && bases.as_ref().is_some_and(|bases| bases.contains(&class))
                     {
                         defined_by = field(&model.classes[class].name);
@@ -553,6 +604,7 @@ fn write_tables(
                     });
                     match label {
                         Some(name) => (routine(&name).unwrap_or("code"), field(&name), "symbol"),
+                        None if !certain => ("code", "-".to_owned(), "-"),
                         None => (
                             "code",
                             field(&match listed.position {
@@ -579,13 +631,15 @@ fn write_tables(
                 table.offset,
                 hex(8 * slot as u64),
                 listed.source,
-                if slot < extent.known && !open {
+                if !certain {
+                    "possible"
+                } else if slot < extent.known && !open {
                     "observed"
                 } else {
                     "inferred"
                 },
             )?;
-            counts.slots += 1;
+            counts.slots += usize::from(certain);
         }
     }
     Ok(counts)
@@ -704,6 +758,20 @@ pub fn vtables(session: &Session<'_>, args: &VtablesArgs) -> Result<Value> {
                 counts.cut_names
             ));
         }
+        if counts.unsure > 0 {
+            reasons.push(format!(
+                "{} tables (table_end unsure) end only because code or data uses the address \
+                 there: the {} function addresses behind them may be more of their slots, or \
+                 another table or array; {}",
+                counts.unsure,
+                counts.possible,
+                if args.inferred {
+                    "they have the entry possible"
+                } else {
+                    "--inferred lists them"
+                }
+            ));
+        }
         if counts.doubtful > 0 {
             reasons.push(format!(
                 "{} tables of function addresses were left out ({} of them in sections the \
@@ -754,6 +822,10 @@ pub fn vtables(session: &Session<'_>, args: &VtablesArgs) -> Result<Value> {
     });
     if counts.doubtful > 0 {
         reply["left_out"] = json!(counts.doubtful);
+    }
+    if counts.unsure > 0 {
+        reply["tables_with_unsure_end"] = json!(counts.unsure);
+        reply["possible_slots"] = json!(counts.possible);
     }
     if !tables.sized {
         reply["not_seen"] = json!(NOT_SEEN);

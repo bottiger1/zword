@@ -18,8 +18,11 @@ left out with `-x`; the PE image with MSVC `cl /Od /GS- /GR- /MD /LD`.
 | `parts.dll` | `parts.cpp` twice, `/O2`, one part `/GR-` | `60a710b45bc94e061c591e07cc9a5bf003908946265d74a5ce431fa47f417a5b` |
 | `stream.so` | `stream.cpp` | `91a018d4cc22cf3aaf992efe2d76962f4511ee7a5131ea8fe4af24689bc4d810` |
 | `inside.so` | `inside.cpp` | `c74dfb1ac990b2af879f1915b42c814a8664dd302e0d8dd22b51da5b00a52d32` |
+| `biased-0.so` | `biased.cpp` twice, `-DFIRST=0`, stripped | `a0eea8923292d0ca6a0b6f2837c043222ff537a7fdc97cadbf9c0c2ebafb32d5` |
+| `biased-1.so` | the same with `-DFIRST=1` | `c0ad93fdc2b943c7c69d0ba329a9a5ce52de59904b5ed141308adf66d965ec48` |
 | `next.dll` | `next.cpp` twice, `/O2`, part 2 `/GR-` | `0299d6eafdd802d270c9e320299d87c6c65eeff1ede3a984fe762bb9adfef02d` |
 | `merged.dll` | the same with `/DMADE` and `/MERGE:.rdata=.data` | `549fb84bfb8323586159d90728405153e386a52742bd3ce17fb6d5316e8a3a5b` |
+| `indexed.dll` | `indexed.cpp` twice, `/O2 /GR` | `a980270e7dccde87c4b2df8f00130cb9ce68b56d5b30240bbae0923936e300d7` |
 
 `ends.cpp`:
 
@@ -75,3 +78,12 @@ write.
 
 `inside.cpp`: a pointer in data to the second entry of `Typed`'s table. The
 symbol of the table says that the entry belongs to it.
+
+`biased.cpp`: an array follows the table of `Typed` without a gap. In
+`biased-1.so` code counts its elements from 1, so it takes the address eight
+bytes before the array: that of the last slot of `Typed`. In `biased-0.so` it
+takes the address of the array.
+
+`indexed.cpp`: an array of three functions follows the table of `Typed`, which
+has one. Code refers to the array only as the address of the image plus a
+distance plus a number.
