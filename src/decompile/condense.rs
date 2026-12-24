@@ -1074,6 +1074,14 @@ impl Planner<'_> {
                 .get(at)
                 .is_some_and(|&(range_start, _)| range_start < end)
         };
+        let computed = std::cell::OnceCell::new();
+        let reached = |offset: i64, end: i64| {
+            computed
+                .get_or_init(|| self.computed_frame_reads(sp))
+                .iter()
+                .any(|&(low, high)| low < end && offset < high)
+        };
+        let mut quiet: Vec<ValueId> = Vec::new();
         let mut next_call: Vec<Option<ValueId>> = Vec::new();
         for block in &function.blocks {
             // The first call at or after each position of the block.
@@ -1138,12 +1146,67 @@ impl Planner<'_> {
                                 super::calls::ArgPlace::Register(_) => false,
                             })
                     });
-                if shown {
-                    self.plan.quiet[id as usize] = true;
-                    self.plan.quiet_argument_stores += 1;
+                if shown && !reached(offset, offset.saturating_add(bytes)) {
+                    quiet.push(id);
                 }
             }
         }
+        self.plan.quiet_argument_stores += quiet.len();
+        for id in quiet {
+            self.plan.quiet[id as usize] = true;
+        }
+    }
+
+    /// The bytes of the frame, from and to, that something printed may read
+    /// through an address with a part that is no constant (`[rbp + rax*4 -
+    /// 20h]`): what such a load may reach, and all above the lowest byte such
+    /// an address may point to where it is given away.
+    fn computed_frame_reads(&self, sp: VarId) -> Vec<(i64, i64)> {
+        let function = self.function;
+        let Some(spans) = super::parked_values::frame_spans(function, sp) else {
+            return vec![(i64::MIN, i64::MAX)];
+        };
+        let span = |id: ValueId| {
+            // An address mixed with the stack cookie is none.
+            spans[id as usize].filter(|_| {
+                entry_stack_offset(function, id, sp).is_none()
+                    && !matches!(function.value(id).op, Op::Bin(BinaryOp::Xor, ..))
+            })
+        };
+        let mut reads = Vec::new();
+        let away = |id: ValueId, reads: &mut Vec<(i64, i64)>| {
+            reads.extend(span(id).map(|(low, _)| (low, i64::MAX)));
+        };
+        for (id, value) in function.values.iter().enumerate() {
+            match &value.op {
+                Op::Load { addr, .. } => {
+                    if self.tree.kind.get(id) != Some(&Kind::Skip) {
+                        reads.extend(span(*addr).map(|(low, high)| {
+                            (low, high.saturating_add(i64::from(value.bits.div_ceil(8))))
+                        }));
+                    }
+                }
+                Op::Store { v, .. } => away(*v, &mut reads),
+                Op::Call(site) => {
+                    for arg in &site.args {
+                        if arg.loc != super::hir::ArgLoc::Register(sp) {
+                            away(arg.value, &mut reads);
+                        }
+                    }
+                    for &value in &site.stack {
+                        away(value, &mut reads);
+                    }
+                }
+                // The parts of another such address, and comparisons.
+                Op::Bin(BinaryOp::Add | BinaryOp::Subtract | BinaryOp::And | BinaryOp::Xor, ..)
+                | Op::Phi { .. }
+                | Op::Select { .. }
+                | Op::Cmp { .. }
+                | Op::Flags { .. } => {}
+                op => op.for_each_operand(|operand| away(operand, &mut reads)),
+            }
+        }
+        reads
     }
 
     /// Mark the stores of the stack canary (`condense_canary`) whose slot
