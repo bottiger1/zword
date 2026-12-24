@@ -243,7 +243,7 @@ fn an_argument_the_caller_reads_again_is_passed() {
 fn a_value_that_waits_for_the_next_call_is_not_passed() {
     let handed = Fixture::typed("handed.so");
     let text = handed.text("waits");
-    let value = holding(&text, "((double *)d)[1]");
+    let value = holding(&text, "d[1]");
     assert_eq!(arguments(&text, "plain").len(), 2, "{text}");
     assert_eq!(arguments(&text, "takes").last(), Some(&value), "{text}");
 }

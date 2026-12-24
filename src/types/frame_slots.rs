@@ -122,7 +122,7 @@ impl<'data> Functions<'data> {
             let bytes = bytes.get(at..at + 4)?;
             Some(u64::from(u32::from_le_bytes(bytes.try_into().ok()?)))
         };
-        for entry in entries.chunks_exact(12) {
+        for entry in entries.as_chunks::<12>().0 {
             let (Some(from), Some(at)) = (word(entry, 0), word(entry, 8)) else {
                 continue;
             };
@@ -134,7 +134,7 @@ impl<'data> Functions<'data> {
                 found.bodies.insert(from, (body, prologue));
             } else if let &[head, _, count, _, ..] = info
                 && head >> 3 & 4 != 0
-                && let Some(parent) = word(info, 4 + (usize::from(count) + 1) / 2 * 4)
+                && let Some(parent) = word(info, 4 + usize::from(count).div_ceil(2) * 4)
             {
                 found.parts.insert((parent, from));
             }
