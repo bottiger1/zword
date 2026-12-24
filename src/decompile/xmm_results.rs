@@ -761,7 +761,8 @@ fn entry_block(ir: &FunctionIr) -> usize {
 /// With them the argument registers (bit N of XMM N) whose entry value one of
 /// these calls finds in an argument register on some paths only: the text
 /// names a variable both paths assign, and none where a call on one of them
-/// leaves the register unknown.
+/// leaves the register unknown. An argument moved to XMM0 for the caller
+/// (`movaps xmm0, xmm1; ret`) is one of these too.
 pub(crate) fn entries_handed_on(
     ir: &FunctionIr,
     abi: Abi,
@@ -846,6 +847,13 @@ pub(crate) fn entries_handed_on(
                     joined |= (0..abi.arguments())
                         .filter(|&to| held[to].is_none() && lost & (1 << to) == 0)
                         .fold(0, |all, to| all | some[to]);
+                }
+                let returns = instruction
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Return { .. }));
+                if report && returns && some[0] & !1 != 0 {
+                    joined |= some[0];
                 }
                 match step {
                     Step::Plain { writes, .. } => {
@@ -2756,6 +2764,17 @@ mod tests {
         let (handed, _) = entries_handed_on(&ir, Abi::Microsoft, &[]);
         let handed: Vec<(u8, u8)> = handed.iter().map(|&(_, from, to)| (from, to)).collect();
         assert_eq!(handed, [(0, 0), (2, 2), (3, 1), (3, 3)]);
+    }
+
+    /// `float second(float a, float b) { return b; }` is
+    /// `movaps xmm0, xmm1; ret`: XMM1 is an argument though no arithmetic
+    /// reads it. XMM0 at a plain `ret` may be nobody's.
+    #[test]
+    fn an_argument_moved_to_the_result_register_is_read() {
+        let read = |code: &[&[u8]]| entries_handed_on(&lifted(code), Abi::Microsoft, &[]).1;
+        assert_eq!(read(&[&[0x0f, 0x28, 0xc1], RET]), 0b10);
+        assert_eq!(read(&[&[0x0f, 0x28, 0xc3], RET]), 0b1000);
+        assert_eq!(read(&[RET]), 0);
     }
 
     const RET: &[u8] = &[0xc3];

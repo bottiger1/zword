@@ -4000,6 +4000,41 @@ pub fn entry_stack_offset_through(function: &Function, value: ValueId, sp: VarId
     None
 }
 
+/// The least constant the uses of `sum` add to it: `0x40` where the only one
+/// is `sum + 0x40` (MSVC's `[rsp + rax*4 + 40h]`, an array at `rsp + 40h`),
+/// 0 where one uses it as it is.
+fn least_step(function: &Function, sum: ValueId) -> i64 {
+    let constant = |id: ValueId| match function.value(id).op {
+        Op::Const(constant) => Some(constant.get() as u64 as i64),
+        _ => None,
+    };
+    let mut least: Option<i64> = None;
+    let mut found = |step: i64| least = Some(least.map_or(step, |least| least.min(step)));
+    for value in &function.values {
+        match value.op {
+            Op::Bin(BinaryOp::Add, a, b) if a == sum && constant(b).is_some() => {
+                found(constant(b).unwrap_or(0));
+            }
+            Op::Bin(BinaryOp::Add, a, b) if b == sum && constant(a).is_some() => {
+                found(constant(a).unwrap_or(0));
+            }
+            _ => value.op.for_each_operand(|operand| {
+                if operand == sum {
+                    found(0);
+                }
+            }),
+        }
+    }
+    for block in &function.blocks {
+        block.term.for_each_operand(|operand| {
+            if operand == sum {
+                found(0);
+            }
+        });
+    }
+    least.unwrap_or(0)
+}
+
 /// Whether `value` is an address on the stack at an offset not proved: not
 /// an entry stack offset itself, but a sum or difference with one among
 /// its parts. A sum too deep to follow counts as one.
@@ -4120,6 +4155,22 @@ impl Frame {
                 .is_some_and(|base| offset.saturating_add(bytes) > base)
     }
 
+    /// Notes that a variable part is added to the entry-relative `offset`.
+    fn index_from(&mut self, offset: i64) {
+        self.indexed = Some(self.indexed.map_or(offset, |base| base.min(offset)));
+    }
+
+    /// Whether nothing but an address with an index in it reaches the slot.
+    fn indexed_only(&self, offset: i64, bytes: i64) -> bool {
+        let end = offset.saturating_add(bytes);
+        self.reached(offset, bytes)
+            && !self.escapes_slot(offset, bytes)
+            && !self
+                .loaded
+                .iter()
+                .any(|&(start, width)| start < end && offset < start.saturating_add(width))
+    }
+
     pub(crate) fn new(function: &Function, sp: VarId) -> Self {
         Self::without(function, sp, &HashSet::new())
     }
@@ -4154,6 +4205,8 @@ impl Frame {
             }
         };
         let constant = |id: ValueId| matches!(function.value(id).op, Op::Const(_));
+        // The sums of a stack address and an index that is not negative.
+        let mut sums: Vec<(ValueId, i64)> = Vec::new();
         for (id, value) in function.values.iter().enumerate() {
             match &value.op {
                 Op::Load { mem, addr } if !ignored.contains(&(id as ValueId)) => {
@@ -4188,10 +4241,13 @@ impl Frame {
                 // A stack address plus a variable part reaches the bytes
                 // above it, not only the address itself.
                 Op::Bin(BinaryOp::Add, a, b) => {
-                    for operand in [*a, *b] {
+                    for (operand, index) in [(*a, *b), (*b, *a)] {
                         if let Some(offset) = entry_stack_offset(function, operand, sp) {
-                            frame.indexed =
-                                Some(frame.indexed.map_or(offset, |base| base.min(offset)));
+                            if super::inferred_types::never_negative(function, index) {
+                                sums.push((id as ValueId, offset));
+                            } else {
+                                frame.index_from(offset);
+                            }
                         }
                         derive(&mut frame, operand);
                     }
@@ -4214,6 +4270,9 @@ impl Frame {
                 }
                 op => op.for_each_operand(|operand| escape(&mut frame, operand)),
             }
+        }
+        for (sum, offset) in sums {
+            frame.index_from(offset.saturating_add(least_step(function, sum)));
         }
         frame
     }
@@ -5950,6 +6009,60 @@ fn stack_slots(
     callees: &dyn CalleeSource,
     declared: u32,
 ) -> Option<Vec<Option<ValueId>>> {
+    walked_slots(
+        function, site, frame, convention, wanted, tail, callees, declared,
+    )
+    .map(|(slots, _)| slots)
+}
+
+/// Whether the first stack argument slot after those `args` shows was
+/// written for this call of a variadic function, whose code does not say how
+/// many it takes, and is no argument only because an index into the frame
+/// may reach it.
+fn variable_argument_in_doubt(
+    function: &Function,
+    site: &CallSite,
+    frame: Option<&Frame>,
+    prototype: Option<Prototype>,
+    args: &[RecoveredArg],
+    tail: bool,
+    callees: &dyn CalleeSource,
+) -> bool {
+    let Some(convention) = site.convention else {
+        return false;
+    };
+    if told_arguments(function, site, prototype, callees).saved == 0 {
+        return false;
+    }
+    let shown = args
+        .iter()
+        .filter(|arg| matches!(arg.place, ArgPlace::Stack { .. }))
+        .count();
+    walked_slots(
+        function,
+        site,
+        frame,
+        convention,
+        MAX_STACK_ARGUMENTS,
+        tail,
+        callees,
+        0,
+    )
+    .is_some_and(|(_, indexed)| indexed & (1 << shown) != 0)
+}
+
+/// [`stack_slots`], with the slots (a mask) that [`SlotWalk::indexed`] has.
+#[allow(clippy::too_many_arguments)]
+fn walked_slots(
+    function: &Function,
+    site: &CallSite,
+    frame: Option<&Frame>,
+    convention: CallConvention,
+    wanted: usize,
+    tail: bool,
+    callees: &dyn CalleeSource,
+    declared: u32,
+) -> Option<(Vec<Option<ValueId>>, u32)> {
     let mips_o32 = convention == CallConvention::MipsO32;
     let frame = frame?;
     let relative_to = first_slot_offset(function, site, frame, convention, tail)?;
@@ -5982,14 +6095,16 @@ fn stack_slots(
         budget: MAX_STORE_WALK,
         joins: Vec::new(),
         taken: &taken,
+        indexed: 0,
     };
     let (mut slots, _) = walk.walk(site.mem, vec![None; wanted], vec![false; wanted]);
     if convention == CallConvention::MicrosoftX64
         && let Some(first) = exception_state_slot(function, relative_to, &slots)
     {
         slots[first..].fill(None);
+        walk.indexed &= (1 << first) - 1;
     }
-    Some(slots)
+    Some((slots, walk.indexed))
 }
 
 /// The slot of `slots`, the first at `relative_to` from the entry stack
@@ -6352,7 +6467,8 @@ fn leftovers(
             let numbers = reads
                 .filter(|_| !uses.unfollowed)
                 .map_or(u32::MAX, |reads| {
-                    reads >> super::callee_reads::FLOAT_READS_SHIFT
+                    // One it returns as it came is taken too.
+                    reads >> super::callee_reads::FLOAT_READS_SHIFT | listed_floats(uses.listed)
                 });
             (
                 uses.unread,
@@ -6974,6 +7090,9 @@ struct SlotWalk<'a> {
     /// The slots the callee is known to take, as a mask, asked for only
     /// where a slot is loaded again after its store.
     taken: &'a dyn Fn() -> u32,
+    /// The slots, as a mask, a store wrote that nothing reads but, it may be,
+    /// a load or a call through an address with an index in it.
+    indexed: u32,
 }
 
 /// Whether anything but a call's argument registers uses a value loaded from
@@ -7104,6 +7223,12 @@ impl SlotWalk<'_> {
                                 ))
                     {
                         slots[slot] = Some(*v);
+                    } else if slot < slots.len()
+                        && slots[slot].is_none()
+                        && !covered[slot]
+                        && self.frame.indexed_only(offset, self.slot_bytes)
+                    {
+                        self.indexed |= 1 << slot;
                     }
                 } else if !self.mips_o32 {
                     let end = relative.saturating_add(i64::from(bits.div_ceil(8)));
@@ -7493,6 +7618,10 @@ fn describe(
                 && reads_past(function, site, &args, callees, after))
             || (arity != Source::Prototype
                 && numbers_left_out(function, site, prototype, &args, callees))
+            || (arity == Source::Heuristic
+                && variable_argument_in_doubt(
+                    function, site, frame, prototype, &args, tail, callees,
+                ))
             // Before a `...` the declared parameters are passed all the same.
             || (arity == Source::Heuristic
                 && prototype.is_some_and(|prototype| {
