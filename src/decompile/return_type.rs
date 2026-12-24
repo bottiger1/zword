@@ -228,7 +228,7 @@ fn number_beside_rax(function: &Function, xmm0: VarId) -> bool {
 }
 
 /// Whether some path may give `value` bits above its low 32 that are not
-/// known to be zero.
+/// known to be zero or left over.
 fn fills_64_bits(function: &Function, value: ValueId) -> bool {
     let mut seen = Vec::new();
     let mut work = vec![value];
@@ -245,6 +245,8 @@ fn fills_64_bits(function: &Function, value: ValueId) -> bool {
             Op::Ext {
                 signed: false, v, ..
             } if function.value(*v).bits <= 32 => {}
+            // `seta al` writes a `bool`; what is above it is left over.
+            Op::Insert { lo: 0, v, .. } if function.value(*v).bits < 32 => {}
             Op::Const(_)
                 if super::address_constants::number(function, id)
                     .is_some_and(|constant| constant <= u128::from(u32::MAX)) => {}

@@ -1968,4 +1968,16 @@ fn a_system_v_number_beside_rax_may_be_half_of_the_result() {
     // `int` result.
     let int = text(&[load, multiply, store, &[0x8d, 0x42, 0x01], RET]);
     assert!(!int.contains("/*?*/"), "{int}");
+    // Nor is a `bool` written over a pointer: mov rax, [rdi];
+    // movss xmm0, [rax]; ...; test edx, edx; seta al.
+    let flag = text(&[
+        &[0x48, 0x8b, 0x07],
+        &[0xf3, 0x0f, 0x10, 0x00],
+        multiply,
+        store,
+        &[0x85, 0xd2],
+        &[0x0f, 0x97, 0xc0],
+        RET,
+    ]);
+    assert!(!flag.contains("XMM0 may hold a double result"), "{flag}");
 }
