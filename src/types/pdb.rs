@@ -1951,6 +1951,7 @@ impl<'a> Ctx<'a> {
             address,
             ty,
             publics: 0,
+            room: None,
         });
     }
 
@@ -2988,6 +2989,7 @@ fn read_bounded(
         let Some(address) = ctx.address(seg, off) else {
             continue;
         };
+        ctx.info.symbols.push(address);
         let name = ctx.name(raw);
         if let Some(&i) = func_at.get(&address) {
             *names_at.entry(address).or_default() += 1;
@@ -3042,6 +3044,7 @@ fn read_bounded(
                 size: None,
             },
             publics,
+            room: None,
         });
     }
     for (address, (raw, names)) in unrecorded {

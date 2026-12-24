@@ -119,3 +119,20 @@ Globals of a struct, an array of structs, a pointer, an enum, bit-fields and
 a union, one in a namespace, static locals of one name in two functions,
 `fold_one` and `fold_two` (one address at `/O2`), and an access that spans
 two members (`move_both`).
+
+## MSVC: `places_Od.dll`, `places_O1.dll`, `places_O2.dll` and their PDBs
+
+Built from `../globals_places.cpp` and `../globals_places_b.cpp` with the same
+tools, in a directory named `/zword/fixtures/places`, for `o` in `Od`, `O1`
+and `O2`:
+
+```sh
+cl /nologo /c /$o /Zi /GS- /GR globals_places.cpp /Foa_$o.obj /Fdvc_$o.pdb
+cl /nologo /c /$o /Zi /GS- /GR globals_places_b.cpp /Fob_$o.obj /Fdvc_$o.pdb
+link /nologo /DLL /DEBUG /OPT:REF /OPT:NOICF /NODEFAULTLIB /ENTRY:entry a_$o.obj b_$o.obj /OUT:places_$o.dll /PDB:places_$o.pdb
+```
+
+The linker puts `before_i` right before `after_i` and `before_t` right before
+`lone`, so the constant in `after_i[i - 3]` is an address in `before_i`. At
+`/O1` and `/O2` a string literal follows the vtable of `Shape`, whose type in
+the PDB has one slot more than the table.

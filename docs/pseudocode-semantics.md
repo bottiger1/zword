@@ -374,8 +374,11 @@ A line that holds more than the store, or whose slot another line names, stays. 
 Globals, static locals and functions the debug information names take that name: `g_140005000` reads `origin.y`, `lines[2].style` or `head->value`, `&g_140005000` reads `&origin` or `&lines[3].ends[1]`, and `sub_140001000` passed as a value reads `on_tick`. Each object is declared once with its type, `extern struct Line lines[8];`.
 
 - An access that is not one member at its exact offset and width keeps `g_140005000`; the declaration of that placeholder stays beside the object's.
+- A compiler folds constants into addresses, so the number in `after_i[i - 3]` may lie in `before_i`. An address with an index takes a name only where the text proves, by a condition, a mask, a type or the count of a loop, that every index stays in one object; otherwise it keeps `g_140005000`. So does an address given to a variable that steps, and one such a variable is compared with.
+- An address that is itself the value (an argument, a result, stored, compared) takes the name. Where an array ends at that address, it says so: `&after_i[0] /* or the end of before_i */`.
+- An object ends at the next symbol of the debug file, whatever its type says, and a vtable after its last slot that holds the address of code.
 - A global or function only a public symbol names has no type: the text takes the name and keeps the type it had.
-- Where one text has two objects of one name, or the name is a variable's or a function's there, each is shown with its address: `count@140005000`.
+- A name that several objects or functions of the image have (static locals, statics of two files, overloads) is shown with the address, `count@140005000`; for a function where its address is a value, `on_tick@140001000`, not where it is called. So is a name that a variable or a function of the text has.
 - Where the debug information gives one address several names (folded functions, merged constants), the header says so: `on_tick is one of the 2 names the debug information gives 0x140001000`. Where it gives one address several types, the global has none.
 - A function name too long to keep whole shows the template arguments that fit, `...` for the rest and a hash of the whole: `fill<Map<...>>::get@0123456789abcdef`.
 
