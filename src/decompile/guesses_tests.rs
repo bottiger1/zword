@@ -616,6 +616,37 @@ fn a_virtual_call_s_table_pointer_is_no_argument_as_a_guess() {
     );
 }
 
+/// With the object's type loaded the call names its function; the table in
+/// its list is the same guess.
+#[test]
+fn a_named_virtual_call_s_table_pointer_is_no_argument_as_a_guess() {
+    let (text, guesses) = readable(
+        "// assumes: microsoft_x64 at 5 calls with inferred arguments\n\
+         uint64_t f(struct S *s, struct S *t) {\n\
+         \x20   uint64_t *v1 = s->__vftable;\n\
+         \x20   uint64_t v2 = s->__vftable->get(s, v1) /* arguments inferred */;\n\
+         \x20   (*v1[3])(s, 3, v1, ?) /* arguments inferred */;\n\
+         \x20   t->__vftable->set(t, v1) /* arguments inferred */;\n\
+         \x20   s->__vftable->set(t, v1) /* arguments inferred */;\n\
+         \x20   s->__vftable->set(s, v1, 5) /* arguments inferred */;\n\
+         \x20   return v2;\n\
+         }",
+    );
+    assert_eq!(guesses.count(Candidate::TablePointer), 2, "{text}");
+    assert_eq!(
+        text.lines().skip(4).take(5).collect::<Vec<_>>(),
+        [
+            "    uint64_t v2 = s->__vftable->get(s /*~ not passed: table pointer v1 */) /* arguments inferred */;",
+            "    (*v1[3])(s, 3 /*~ not passed: table pointer v1, ? */) /* arguments inferred */;",
+            // Another object's call, another object passed, and a value set
+            // after the table.
+            "    t->__vftable->set(t, v1) /* arguments inferred */;",
+            "    s->__vftable->set(t, v1) /* arguments inferred */;",
+            "    s->__vftable->set(s, v1, 5) /* arguments inferred */;",
+        ]
+    );
+}
+
 #[test]
 fn a_table_pointer_guess_reads_positions_by_the_function_s_convention() {
     // System V: RDX is the third position's own register, RSI the second's.
