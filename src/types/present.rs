@@ -102,6 +102,7 @@ mod own;
 mod parked;
 mod references;
 mod stack;
+mod stack_life;
 mod sums;
 mod virtuals;
 
@@ -1694,7 +1695,9 @@ fn apply_under(
         if let Some(neighbours) = neighbours.filter(|neighbours| neighbours.readable()) {
             neighbours.keep_stack_types(
                 entry,
-                context.stack_types(function, &|address| neighbours.table_class(address)),
+                context.stack_types(function, body.order.as_ref(), &|address| {
+                    neighbours.table_class(address)
+                }),
             );
         }
     }

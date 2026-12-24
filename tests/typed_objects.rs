@@ -285,3 +285,33 @@ fn a_store_to_a_union_is_not_split_over_its_members() {
         }
     }
 }
+
+/// The `Box` of `crate` and `turns` lies where the `Note` does, on the other
+/// way and in the other half of each round, and goes to `ship(const void *)`,
+/// which says no type. It is no `Note` for that. What `lend` gives `ship` is
+/// one: its constructor ran, and its destructor runs after.
+#[test]
+fn an_object_has_its_class_only_as_long_as_it_lives() {
+    let dll = Fixture::typed("notes_o2.dll");
+    for function in ["crate", "turns"] {
+        let text = dll.text(function, &["--no-pdb", "--readable"]);
+        for part in [
+            "struct shop::",
+            ".level",
+            ".file",
+            ".line",
+            ".text",
+            ".right",
+        ] {
+            assert!(!text.contains(part), "{part} in {function}:\n{text}");
+        }
+        assert!(
+            text.contains("ship(&frame.obj_") && text.contains("shop::Note::Note(&frame.obj_"),
+            "{function}:\n{text}"
+        );
+    }
+    let text = dll.text("lend", &["--no-pdb", "--readable"]);
+    for part in ["struct shop::Note obj_", "LEVEL_HIGH, \"lend\"", "ship("] {
+        assert!(text.contains(part), "{part}:\n{text}");
+    }
+}

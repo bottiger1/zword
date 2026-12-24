@@ -80,6 +80,20 @@ impl Lines {
             .collect();
         Some(Lines { next, ends, first })
     }
+
+    /// The line the body starts at, among those of the function.
+    pub(crate) fn first(&self) -> Option<usize> {
+        (!self.next.is_empty()).then_some(self.first)
+    }
+
+    /// The lines that may run after `line`.
+    pub(crate) fn next(&self, line: usize) -> impl Iterator<Item = usize> + '_ {
+        line.checked_sub(self.first)
+            .and_then(|line| self.next.get(line))
+            .into_iter()
+            .flatten()
+            .map(|next| next + self.first)
+    }
 }
 
 /// Whether a statement of `line` may end the run.

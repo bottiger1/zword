@@ -79,6 +79,9 @@ struct Packet {
     int last;
 };
 
+// A function whose name says nothing of what it takes.
+extern "C" int ship(const void *bytes);
+
 int area(const Box &box, int scale);
 int send(const Packet *packet);
 int check(Record *record);

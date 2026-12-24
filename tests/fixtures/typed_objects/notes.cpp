@@ -83,3 +83,53 @@ EXPORT int pack(int rows) {
     packet.last = rows;
     return send(&packet);
 }
+
+// A box again, given to a function that says no type, and a note there on the
+// other way.
+EXPORT int crate(int width, int height, void *owner) {
+    if (width > 0) {
+        Box box;
+        box.left = 2;
+        box.top = 3;
+        box.right = width;
+        box.bottom = height;
+        box.pen = 1;
+        box.brush = 4;
+        box.owner = owner;
+        box.tag[0] = 0;
+        width = ship(&box);
+    } else {
+        Note(LEVEL_MID, "crate", 97) << "empty";
+    }
+    return width;
+}
+
+// The same place in turns: each round after the first, the box comes after
+// the note's end.
+EXPORT int turns(int rounds, void *owner) {
+    int sum = 0;
+    for (int round = 0; round < rounds; round++) {
+        {
+            Note note(LEVEL_LOW, "turns", round);
+            note << "round";
+        }
+        {
+            Box box;
+            box.left = box.top = round;
+            box.right = box.bottom = rounds;
+            box.pen = box.brush = 1;
+            box.owner = owner;
+            box.tag[0] = 0;
+            sum += ship(&box);
+        }
+    }
+    return sum;
+}
+
+static inline const void *bytes_of(const Note &note) { return &note; }
+
+// Between its constructor and its destructor a note is a note, whoever is
+// given it.
+EXPORT int lend(int rows) {
+    return ship(bytes_of(Note(LEVEL_HIGH, "lend", rows))) + rows;
+}
