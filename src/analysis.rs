@@ -2908,7 +2908,10 @@ fn fragment_exits(image: &Image, graph: &FunctionGraph, isa: InstructionSet) -> 
 /// function the image declares (an exception-directory row, a symbol, an
 /// unwind index row), with the evidence as the warning text. Such a jump
 /// leaves the function: the target's code belongs to the declared function.
-/// From a PE leaf function, a padded and aligned target is inferred to be
+/// So does one of a PE function with an exception-directory row to code that
+/// no row covers, as its own parts have rows, where the function calls the
+/// target too or the target is padded and aligned (inferred): that is a leaf
+/// function. From a PE leaf function, a padded and aligned target is inferred to be
 /// another leaf function's start, and so is the target of a function whose
 /// first instruction jumps below its entry (the warning says so). A target
 /// that the graph also reaches by a conditional branch or by
@@ -3101,6 +3104,15 @@ fn select_tail_jumps(
                 .and_then(&read)
                 .is_some_and(|bytes| bytes.first() == Some(&0xcc))
     };
+    // A PE function whose code has a frame anywhere has a row for each of its
+    // parts; code without one is a leaf function.
+    let uncovered = |target: u64| {
+        pe && extents.get(&graph.entry).is_some_and(Option::is_some)
+            && extents
+                .range(..=target)
+                .next_back()
+                .is_some_and(|(_, end)| end.is_some_and(|end| end <= target))
+    };
     let records = || graph.blocks.iter().flat_map(|block| &block.instructions);
     // Only a jump that leaves with the stack pointer as at entry returns
     // to this function's caller from wherever it goes. A jump with this
@@ -3117,10 +3129,12 @@ fn select_tail_jumps(
         // A function whose first instruction jumps below its entry is a
         // jump thunk: its body is elsewhere, in another function.
         let thunk = record.address == graph.entry && target < graph.entry;
+        let leaf = uncovered(target);
+        let called = leaf && graph.call_targets.contains(&target);
         if record.flow != "branch"
             || target == graph.entry
             || own.contains(&target)
-            || !(declared || thunk || (pe_leaf && padded_start(target)))
+            || !(declared || thunk || called || (pe_leaf || leaf) && padded_start(target))
             || offsets
                 .get_or_insert_with(|| x86_stack_offsets(graph))
                 .get(&record.address)
@@ -3141,6 +3155,10 @@ fn select_tail_jumps(
                 "a function start the image declares"
             } else if thunk {
                 "inferred: the function's first instruction jumps below its entry"
+            } else if called {
+                "a PE leaf function's start, which the function also calls"
+            } else if leaf {
+                "inferred: from a PE function to a 16-byte aligned start after int3 padding that no unwind row covers"
             } else {
                 "inferred: from a PE leaf function to a 16-byte aligned start after int3 padding"
             };
@@ -6220,6 +6238,52 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    /// cl gives every function with a frame an unwind row, its separated parts
+    /// included, and none to a leaf function: a jump out of the first to code
+    /// without a row is a call of the second.
+    #[test]
+    fn a_jump_from_a_function_with_a_row_to_code_without_one_is_a_tail_jump() {
+        let mut bytes = vec![0xcc; 0x50];
+        // 0x1000: push rbx; call 0x1020; pop rbx; jmp 0x1020
+        bytes[..9].copy_from_slice(&[0x53, 0xe8, 0x1a, 0, 0, 0, 0x5b, 0xeb, 0x17]);
+        // 0x1020 and 0x1040: ret
+        (bytes[0x20], bytes[0x40]) = (0xc3, 0xc3);
+        let found = |bytes: &[u8], rows: &[(u64, Option<u64>)], pe: bool| {
+            let code = TestCode(bytes.to_vec());
+            let graph = analyze_x64(&code, 0x1000, &BTreeMap::new());
+            let read = |address: u64| code.read_code(address, 1).ok();
+            select_tail_jumps(
+                &graph,
+                &rows.iter().copied().collect(),
+                pe,
+                read,
+                &Leaving::default(),
+                InstructionSet::X86,
+            )
+        };
+        let own = (0x1000, Some(0x1009));
+        let called = found(&bytes, &[own], true);
+        assert_eq!(called.len(), 1);
+        assert_eq!(called[0].0, 0x1007);
+        assert!(called[0].1.contains("which the function also calls"));
+        // Only the padding speaks for a target the function does not call.
+        let mut other = bytes.clone();
+        other[2] = 0x3a; // call 0x1040
+        assert!(found(&other, &[own], true)[0].1.contains("no unwind row"));
+        other[0x1f] = 0x90;
+        assert!(found(&other, &[own], true).is_empty());
+        // Inside a row the image declares, from another start on.
+        let inside = [own, (0x1018, Some(0x1028))];
+        assert!(found(&bytes, &inside, true).is_empty());
+        // No unwind rows that say so, or no end of one.
+        assert!(found(&bytes, &[own], false).is_empty());
+        assert!(found(&bytes, &[(0x1000, None)], true).is_empty());
+        // With the frame still there it goes on with the function.
+        let mut kept = bytes.clone();
+        kept[6] = 0x90; // nop for pop rbx
+        assert!(found(&kept, &[own], true).is_empty());
     }
 
     #[test]

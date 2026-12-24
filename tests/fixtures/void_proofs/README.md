@@ -16,7 +16,7 @@ zig 0.17.1 (clang and lld). They are never run.
 | `first_function.so` | `first` | 0x1350 | `call note`; a store; `ret` | the first function of the code segment; `entry` calls it and ignores the result, so it is inferred `void` (the program header that maps the segment is no reference to it) |
 | `rax_copy.so` (GCC 13.3 `-Os` assembly, `rax_copy.s`) | `list_unlink` (hidden) | 0x123c | `mov rax, rdi` at the entry, read as `l` on every path but the sentinel's, which returns | returns nothing; its only caller ignores RAX |
 | | `list_reset` (hidden) | 0x12d6 | `mov rax, [rdi+0x10]; inc eax; ret` | returns `count + 1`, which its only caller ignores |
-| `shared_tail.dll` (stripped) | `init_all` (exported) | 0x180001000 | two calls of 0x180001040, then `jmp 0x180001040` | returns nothing; the leaf it jumps to has no unwind entry and no name, so the jump reads as one into `init_all`'s own code |
+| `shared_tail.dll` (stripped) | `init_all` (exported) | 0x180001000 | two calls of 0x180001040, then `jmp 0x180001040` | returns nothing; the leaf it jumps to has no unwind entry and no name, so without the two calls the jump reads as one into `init_all`'s own code |
 | | `obj_init` (static) | 0x180001040 | `mov rax, rcx`; two stores; `ret` | returns `o` |
 | `crt_registered.dll` (stripped; `crt_registered_pe.s`, the MSVC C runtime's shapes) | `c_init` (in the `_initterm_e` table) | 0x1800011c0 | `call read_flag; ret` | returns an `int` (`_PIFV`) |
 | | `dyn_init_a` (in the `_initterm` table) | 0x1800011f0 | constructs `obj`, then `jmp atexit` with `dtor_a` | returns nothing (`_PVFV`) |

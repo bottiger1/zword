@@ -94,13 +94,13 @@ fn a_register_the_callee_does_not_use_is_named_and_kept() {
         &["(rcx, rdx, 0x4d)"],
     );
     assert!(!msvc.text("passes_ignored", &[]).contains(UNREAD));
-    // `ignores(b, a, n * 3)`, the product tested before: the code is that
-    // of a leftover, so the readable view may take it for one. The value
-    // stays at the call.
+    // `ignores(b, a, n * 3)`, the product tested before, then
+    // `ignores(a, b, 78)` as a jump: a call that sets R8 says the function
+    // takes it.
     msvc.check(
         "passes_ignored_twice",
-        &["(rdx, rcx, v1)"],
-        &["(rdx, rcx /*~ not read by the callee: r8 v1 */)"],
+        &["(rdx, rcx, v1)", "return sub_1800012e0(rcx, rdx, 0x4e)"],
+        &["(rdx, rcx, v1)", "return sub_1800012e0(rcx, rdx, 0x4e)"],
     );
     // `sum(3, a, b, *p)`, variadic: the callee stores all four registers.
     msvc.check(

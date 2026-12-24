@@ -2736,45 +2736,69 @@ fn a_register_copy_read_on_another_path_is_no_result() {
     );
 }
 
-/// `tests/fixtures/void_proofs/shared_tail.dll` (see its README): nothing
-/// names `obj_init`, so the jump `init_all` ends with takes its code into
-/// `init_all`. The RAX that code sets is `obj_init`'s result, which
-/// `init_all`, a function returning nothing, hands on: not proven as
-/// `init_all`'s. `obj_init` itself sets RAX for its return: proven.
+/// `tests/fixtures/void_proofs/shared_tail.dll` (see its README):
+/// `init_all`, a function returning nothing, calls `obj_init` twice and
+/// jumps to it at its end: a third call, whose result is not proven as
+/// `init_all`'s. With the calls gone nothing tells where `obj_init` starts,
+/// and the jump takes its code into `init_all`: the RAX that code sets is
+/// not proven either. `obj_init` itself sets RAX for its return: proven.
 #[test]
 fn a_result_set_by_code_another_function_starts_at_is_not_proven() {
     let path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/void_proofs/shared_tail.dll");
-    let cold = Cold::new("onecall-void-proofs-shared-tail", &fs::read(path).unwrap());
-    let answer = |function: &str| {
-        let answer = cold.cold("decompile", &[function, "--quiet"]);
-        settled(&answer);
-        assert_eq!(answer["status"], "complete", "{function}: {answer}");
-        answer
-    };
-    let found = answer("init_all");
-    let text = found["pseudocode"].as_str().unwrap();
-    // XMM0 is also as `init_all` was entered: the evidence names both.
-    assert!(
-        text.starts_with(
-            "// return type: unknown (RAX, or its first float argument unchanged)\n\
-             /*?*/ uint64_t init_all() {\n"
+    let calling = fs::read(path).unwrap();
+    let mut alone = calling.clone();
+    // The two calls, 0x18000100d and 0x18000101e.
+    for call in [
+        [0x31, 0xd2, 0xe8, 0x2e, 0, 0, 0],
+        [0, 0, 0xe8, 0x1d, 0, 0, 0],
+    ] {
+        let at = alone.windows(7).position(|bytes| bytes == call).unwrap();
+        // nop dword [rax+rax]
+        alone[at + 2..at + 7].copy_from_slice(&[0x0f, 0x1f, 0x44, 0, 0]);
+    }
+    for (name, image, evidence, result) in [
+        (
+            "onecall-void-proofs-tail-call",
+            &calling,
+            "RAX from sub_180001040()",
+            "sub_180001040(&g_180004010, 2); /* tail call */",
         ),
-        "{text}"
-    );
-    assert!(
-        text.contains("\n    return /*?*/ (uint64_t)&g_180004010;\n"),
-        "{text}"
-    );
-    assert_eq!(
-        found["decompilation"]["return_type"]["status"], "unknown",
-        "{found}"
-    );
-    let found = answer("0x180001040");
-    assert_eq!(
-        found["decompilation"]["return_type"]["status"], "proven",
-        "{found}"
-    );
+        (
+            "onecall-void-proofs-shared-tail",
+            &alone,
+            "RAX",
+            "/*?*/ (uint64_t)&g_180004010;",
+        ),
+    ] {
+        let cold = Cold::new(name, image);
+        let answer = |function: &str| {
+            let answer = cold.cold("decompile", &[function, "--quiet"]);
+            settled(&answer);
+            assert_eq!(answer["status"], "complete", "{function}: {answer}");
+            answer
+        };
+        let found = answer("init_all");
+        let text = found["pseudocode"].as_str().unwrap();
+        // XMM0 is also as `init_all` was entered: the evidence names both.
+        assert!(
+            text.starts_with(&format!(
+                "// return type: unknown ({evidence}, or its first float argument unchanged)\n\
+                 /*?*/ uint64_t init_all() {{\n"
+            )),
+            "{text}"
+        );
+        assert!(text.contains(&format!("\n    return {result}\n")), "{text}");
+        assert_eq!(
+            found["decompilation"]["return_type"]["status"], "unknown",
+            "{found}"
+        );
+        let found = answer("0x180001040");
+        assert_eq!(
+            found["decompilation"]["return_type"]["status"], "proven",
+            "{found}"
+        );
+    }
 }
 
 /// `tests/fixtures/return_type_proofs` (see its README): functions whose
