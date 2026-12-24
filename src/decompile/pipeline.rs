@@ -4947,6 +4947,12 @@ pub(crate) fn native(
                     super::dce::run(&mut function, &records);
                     super::literals::read_only_loads(&mut function, callees);
                 }
+                // Numbers loaded two at a time that are computed with alone.
+                if simplify.is_some() && super::vector_lanes::float_halves(&mut function) {
+                    let records = simplify::records_of(&function);
+                    super::dce::run(&mut function, &records);
+                    super::literals::read_only_loads(&mut function, callees);
+                }
                 // Loop steps where the loop tests them, so that a join and
                 // its step can share a variable.
                 if profile.has_readable_declarations() {

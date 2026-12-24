@@ -2,6 +2,7 @@
    ordinary expression does not show, and code that looks like it but is not.
    Built by GCC 13 and MSVC cl at -O2 (build.sh). */
 #include <stdint.h>
+#include <string.h>
 #include <emmintrin.h>
 #ifdef _MSC_VER
 #define API extern "C" __declspec(dllexport) __declspec(noinline)
@@ -248,6 +249,15 @@ API int bits_on_the_stack(const float *p) {
     return mixed(p[1], p[2], p[3], p[4], bits_of(p[0] * p[5])) + 1;
 }
 
+/* The number is made in a register whose other lanes are made with it. */
+API int step_up_scaled(const float *p) {
+    __m128d v = _mm_cvtps_pd(_mm_mul_ss(_mm_set_ss(p[0]), _mm_set_ss(p[1])));
+    int64_t n = _mm_cvttsd_si64(v);
+    if (n != INT64_MIN && (double)n != _mm_cvtsd_f64(v))
+        v = _mm_set_sd((double)(n + ((_mm_movemask_pd(_mm_unpacklo_pd(v, v)) & 1) ^ 1)));
+    return _mm_cvttsd_si32(v);
+}
+
 /* An unsigned 64-bit integer has no conversion instruction. */
 API float unsigned_to_float(uint64_t x) { return (float)x; }
 API void unsigned_to_double(double *out, const uint64_t *x) { *out = (double)*x * 0.5; }
@@ -259,4 +269,20 @@ API double step_up(double x) {
     int64_t n = _mm_cvttsd_si64(v);
     if (n == INT64_MIN || (double)n == x) return x;
     return (double)(n + ((_mm_movemask_pd(_mm_unpacklo_pd(v, v)) & 1) ^ 1));
+}
+
+struct Point {
+    float x, y, z;
+};
+
+/* The first two numbers are loaded and copied as 64 bits. */
+API void length_of_copy(const Point *p, Point *kept, float *out) {
+    Point v = *p;
+    *kept = v;
+    *out = v.x * v.x + v.y * v.y + v.z * v.z;
+}
+
+/* So are these, and nothing computes with them. */
+API void copy_pair(const Point *p, Point *kept) {
+    memcpy(kept, p, 8);
 }

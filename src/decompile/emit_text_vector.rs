@@ -2146,6 +2146,11 @@ impl Printer<'_> {
             }
             if float_scalar {
                 self.lane_operand(line, operand, 32, TERNARY + 1);
+            } else if shuffle.scalar && domain == Domain::Ps && self.bits(operand) == 32 {
+                // Lanes of a `__m128`: numbers, if a variable holds them.
+                let mark = self.lane_read_as(operand, lanes::LaneRead::Lane(32));
+                self.operand(line, operand, TERNARY + 1);
+                self.lane_read_done(mark);
             } else if shuffle.scalar {
                 self.operand(line, operand, TERNARY + 1);
             } else if operand == ZERO {

@@ -32,7 +32,7 @@
 //! lanes is ever read, written or moved alone keeps its intrinsics, and so
 //! does a loop over an array of vectors whose body moves no lane.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::hir::{
     Arg, ArgLoc, BlockId, CallSite, Class, FloatPred, Function, IntrinsicDef, Op, Pred, RetLoc,
@@ -1639,6 +1639,44 @@ impl Build<'_> {
     }
 }
 
+/// The sign of a lane, which MOVMSKPS and MOVMSKPD take, is read from that
+/// lane: the bit alone would be a read of the whole register. The top bit of
+/// 64 bits is taken for the sign of a `double`.
+fn sign_lanes(function: &mut Function) {
+    for block in 0..function.blocks.len() {
+        let mut index = 0;
+        while let Some(&id) = function.blocks[block].body.get(index) {
+            index += 1;
+            let value = function.value(id);
+            let Op::Extract { lo, v } = value.op else {
+                continue;
+            };
+            let lane = match lo {
+                63 | 127 => 64,
+                31 | 95 => 32,
+                _ => continue,
+            };
+            if value.bits != 1 || function.value(v).bits != 128 {
+                continue;
+            }
+            let start = lo + 1 - lane as u8;
+            let read = super::remainder_branches::add(
+                function,
+                Op::Extract { lo: start, v },
+                lane,
+                id,
+                super::rules::EXTRACT_PARTS,
+            );
+            function.blocks[block].body.insert(index - 1, read);
+            index += 1;
+            function.values[id as usize].op = Op::Extract {
+                lo: lane as u8 - 1,
+                v: read,
+            };
+        }
+    }
+}
+
 /// Rewrite the reads of lanes. Whether any changed.
 pub(crate) fn run(function: &mut Function) -> bool {
     // Scalar code moves whole registers, writes and reads their low lanes and
@@ -1658,6 +1696,7 @@ pub(crate) fn run(function: &mut Function) -> bool {
     {
         return false;
     }
+    sign_lanes(function);
     let mut blocks: Vec<Option<BlockId>> = vec![None; function.values.len()];
     for (index, block) in function.blocks.iter().enumerate() {
         for &id in block.phis.iter().chain(&block.body) {
@@ -2126,6 +2165,90 @@ fn rewrite(function: &mut Function, plan: Plan) -> bool {
     }
     for block in &mut function.blocks {
         block.term.map_operands(target);
+    }
+    function.recount();
+    true
+}
+
+/// A half of a 64-bit load that a scalar operation computes with is a
+/// `float` in memory: the half is loaded alone, where the 64 bits are and
+/// from the same memory. The wide load stays for what else reads it, a copy
+/// as a rule. Whether any changed.
+pub(crate) fn float_halves(function: &mut Function) -> bool {
+    let half = |function: &Function, id: ValueId| match function.value(id).op {
+        Op::Extract {
+            lo: lo @ (0 | 32),
+            v,
+        } if function.value(id).bits == 32
+            && function.value(v).bits == 64
+            && !function.value(v).for_effect
+            && matches!(function.value(v).op, Op::Load { .. }) =>
+        {
+            Some((v, lo))
+        }
+        _ => None,
+    };
+    let mut halves: BTreeSet<(ValueId, u8)> = BTreeSet::new();
+    for value in &function.values {
+        if let Op::Intrinsic { name, args } = &value.op
+            && let Some(IntrinsicDef::Value {
+                op: ValueOp::X86Float { op, bits: 32, .. },
+            }) = function.intrinsics.get(*name as usize)
+            && *op != X86FloatOp::FromSigned
+        {
+            halves.extend(args.iter().filter_map(|&arg| half(function, arg)));
+        }
+    }
+    if halves.is_empty() {
+        return false;
+    }
+    let mut build = Build {
+        function,
+        after: HashMap::new(),
+        entry: Vec::new(),
+        made: HashMap::new(),
+    };
+    for &(id, lo) in &halves {
+        let Op::Load { mem, addr } = build.function.value(id).op else {
+            continue;
+        };
+        let mut added = Vec::new();
+        let addr = build.address(addr, u64::from(lo / 8), id, &mut added);
+        build.after.entry(id).or_default().extend(added);
+        let load = build.place(id, Op::Load { mem, addr }, 32, Class::Int);
+        build.made.insert((id, lo, 32), load);
+    }
+    let Build {
+        function,
+        mut after,
+        made,
+        ..
+    } = build;
+    for block in &mut function.blocks {
+        let body = std::mem::take(&mut block.body);
+        for id in body {
+            block.body.push(id);
+            block.body.extend(after.remove(&id).unwrap_or_default());
+        }
+    }
+    let replaced: HashMap<ValueId, ValueId> = (0..function.values.len() as ValueId)
+        .filter_map(|id| {
+            let (load, lo) = half(function, id)?;
+            Some((id, *made.get(&(load, lo, 32))?))
+        })
+        .collect();
+    let target = |id: ValueId| replaced.get(&id).copied().unwrap_or(id);
+    for value in &mut function.values {
+        value.op.map_operands(target);
+    }
+    for block in &mut function.blocks {
+        block.term.map_operands(target);
+    }
+    // A register that holds the 64 bits was read.
+    for &(id, _) in &halves {
+        if !function.split_reads.contains(&id) {
+            function.split_reads.push(id);
+        }
     }
     function.recount();
     true

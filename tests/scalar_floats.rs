@@ -276,11 +276,28 @@ fn an_unsigned_integer_is_converted_as_one() {
 fn the_sign_of_a_lane_is_a_test_of_the_number() {
     let store = fixtures::Scratch::new("scalar_floats_sign");
     for image in IMAGES {
-        let text = body(&store.0, image, "step_up").join("\n");
-        assert_eq!(text.matches("signbit(").count(), 1, "{image}\n{text}");
-        assert!(text.contains(") == 0)"), "{image}\n{text}");
-        for form in ["_mm_movelh_ps", "_mm_srli_si128", "movemask"] {
-            assert!(!text.contains(form), "{image}\n{text}");
+        for function in ["step_up", "step_up_scaled"] {
+            let text = body(&store.0, image, function).join("\n");
+            assert_eq!(text.matches("signbit(").count(), 1, "{image}\n{text}");
+            assert!(text.contains(") == 0)"), "{image}\n{text}");
+            for form in ["_mm_", "__m128"] {
+                assert!(!text.contains(form), "{image}\n{text}");
+            }
         }
+    }
+}
+
+/// Two numbers loaded at once: those that are computed with are numbers, and
+/// a copy stays one move.
+#[test]
+fn half_of_two_numbers_is_a_number() {
+    let store = fixtures::Scratch::new("scalar_floats_halves");
+    for image in IMAGES {
+        let text = body(&store.0, image, "length_of_copy").join("\n");
+        assert!(!text.contains("__float_from_bits("), "{image}\n{text}");
+        assert!(!text.contains(">> 32"), "{image}\n{text}");
+        let text = body(&store.0, image, "copy_pair").join("\n");
+        assert!(text.contains("uint64_t v1 = "), "{image}\n{text}");
+        assert!(!text.contains("float"), "{image}\n{text}");
     }
 }
