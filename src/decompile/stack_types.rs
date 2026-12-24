@@ -113,10 +113,6 @@ pub(super) fn retype_locals(
             continue;
         }
         left.remove(&at);
-        // An array has no spelling before the name.
-        if object.spelled.contains('[') {
-            continue;
-        }
         let Some((declared, tag)) = lines.iter().enumerate().find_map(|(index, line)| {
             let tag = line
                 .strip_prefix("    struct ")?
@@ -129,17 +125,28 @@ pub(super) fn retype_locals(
             continue;
         };
         let after = room - object.bytes;
-        let whole = after == 0 || object.settled && (1..PADDING).contains(&after);
+        // The debug information says where the variable ends.
+        let own = object.variable.as_ref().filter(|(own, _)| {
+            !lines
+                .iter()
+                .any(|line| !super::unread_text::places(line, own).is_empty())
+        });
+        let whole = after == 0
+            || object.variable.is_some()
+            || object.settled && (1..PADDING).contains(&after);
         let used = lines
             .iter()
             .filter(|line| !line.starts_with("//"))
             .map(|line| super::unread_text::places(line, &tag).len())
             .sum::<usize>();
         // The definition and this variable.
-        if after < 0 || !whole && used != 2 {
+        // An array has no spelling before the name.
+        if after < 0 || !whole && used != 2 || own.is_none() && object.spelled.contains('[') {
             continue;
         }
-        let path = if whole {
+        let path = if let Some((own, _)) = own {
+            own.clone()
+        } else if whole {
             name.clone()
         } else {
             format!("{name}.obj")
@@ -155,7 +162,9 @@ pub(super) fn retype_locals(
                 let Some(member) = rest.strip_prefix('.') else {
                     // The whole object: its address, or a copy of it.
                     if before.ends_with('&') && !rest.starts_with(['[', '-']) {
-                        text.replace_range(place..place + name.len(), &path);
+                        let array =
+                            object.spelled.contains('[') && rest.starts_with([',', ')', ';']);
+                        text.replace_range(place - usize::from(array)..place + name.len(), &path);
                         continue;
                     }
                     return false;
@@ -200,7 +209,10 @@ pub(super) fn retype_locals(
         } else {
             format!("struct {tag}")
         };
-        lines[declared] = format!("    {shown} {name} /*~*/;");
+        lines[declared] = match own {
+            Some((_, declaration)) => format!("    {declaration};"),
+            None => format!("    {shown} {name} /*~*/;"),
+        };
         changed += 1;
         if used == 2
             && let Some(first) = lines
@@ -374,6 +386,8 @@ impl ObjectType {
                 })
         };
         match (named, argument) {
+            // An array is the address of its first element.
+            (Some(name), true) if at == 0 && self.spelled.contains('[') => name,
             (Some(name), true) => format!("&{name}"),
             (Some(name), false) => format!("(uint64_t)&{name}"),
             (None, true) => format!("(uint8_t*)&{path} + {}", super::stack_objects::hex(at)),

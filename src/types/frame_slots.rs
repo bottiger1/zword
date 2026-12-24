@@ -7,9 +7,11 @@
 //! allocations and the frame register it sets). A function without them, or
 //! whose codes do not add up to the frame the PDB says, keeps no slot.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::model::{DebugInfo, FrameLocal, FrameSlot};
+use iced_x86::{Decoder, DecoderOptions, OpKind, Register};
+
+use super::model::{Frame, FrameLocal, FrameSlot, Ty};
 
 /// The stack pointer and the frame register of a function's body, below the
 /// stack pointer at entry.
@@ -82,67 +84,195 @@ fn body(info: &[u8]) -> Option<Body> {
     Some(Body { taken, frame })
 }
 
-/// The bodies of the functions of the x64 PE image `bytes`, by entry.
-fn bodies<'data, R: object::ReadRef<'data>>(bytes: R) -> BTreeMap<u64, Body> {
-    use object::{LittleEndian as LE, pe, read::pe::ImageOptionalHeader};
-    let read = || {
+/// The functions of an image.
+struct Functions<'data> {
+    base: u64,
+    /// The sections: address in the image and bytes.
+    sections: Vec<(u64, &'data [u8])>,
+    /// Body and length of the prologue, by entry.
+    bodies: BTreeMap<u64, (Body, u64)>,
+    /// The parts a chained unwind entry describes: entry of the function,
+    /// first byte.
+    parts: BTreeSet<(u64, u64)>,
+}
+
+impl<'data> Functions<'data> {
+    /// Those of the x64 PE image `bytes`.
+    fn of<R: object::ReadRef<'data>>(bytes: R) -> Option<Self> {
+        use object::{LittleEndian as LE, pe, read::pe::ImageOptionalHeader};
         let file = object::read::pe::PeFile64::parse(bytes).ok()?;
-        let base = file.nt_headers().optional_header.image_base();
-        let sections = file.section_table();
+        let table = file.section_table();
+        let mut found = Functions {
+            base: file.nt_headers().optional_header.image_base(),
+            sections: table
+                .iter()
+                .filter_map(|section| {
+                    let at = section.virtual_address.get(LE);
+                    Some((u64::from(at), section.pe_data(bytes).ok()?))
+                })
+                .collect(),
+            bodies: BTreeMap::new(),
+            parts: BTreeSet::new(),
+        };
         let directory = file.data_directory(pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION)?;
-        let table = sections.pe_data_at(bytes, directory.virtual_address.get(LE))?;
-        let table = table.get(..directory.size.get(LE) as usize)?;
-        let mut found = BTreeMap::new();
-        for entry in table.chunks_exact(12) {
-            let word = |at: usize| {
-                u32::from_le_bytes([entry[at], entry[at + 1], entry[at + 2], entry[at + 3]])
+        let entries = found
+            .at(u64::from(directory.virtual_address.get(LE)))?
+            .get(..directory.size.get(LE) as usize)?;
+        let word = |bytes: &[u8], at: usize| {
+            let bytes = bytes.get(at..at + 4)?;
+            Some(u64::from(u32::from_le_bytes(bytes.try_into().ok()?)))
+        };
+        for entry in entries.chunks_exact(12) {
+            let (Some(from), Some(at)) = (word(entry, 0), word(entry, 8)) else {
+                continue;
             };
-            if let Some(body) = sections.pe_data_at(bytes, word(8)).and_then(body) {
-                found.insert(base + u64::from(word(0)), body);
+            let Some(info) = found.at(at) else {
+                continue;
+            };
+            if let Some(body) = body(info) {
+                let prologue = u64::from(info[1]);
+                found.bodies.insert(from, (body, prologue));
+            } else if let &[head, _, count, _, ..] = info
+                && head >> 3 & 4 != 0
+                && let Some(parent) = word(info, 4 + (usize::from(count) + 1) / 2 * 4)
+            {
+                found.parts.insert((parent, from));
             }
         }
         Some(found)
-    };
-    read().unwrap_or_default()
+    }
+
+    /// The bytes from `at` of the image to its section's end.
+    fn at(&self, at: u64) -> Option<&'data [u8]> {
+        self.sections
+            .iter()
+            .find_map(|&(start, bytes)| bytes.get(usize::try_from(at.checked_sub(start)?).ok()?..))
+    }
+
+    /// The places in the frame of the function `low..high` its instructions
+    /// name after the prologue: the instruction, the first byte from the
+    /// entry stack pointer and one past the last.
+    fn uses(&self, low: u64, high: u64, (body, prologue): &(Body, u64)) -> Option<Vec<Use>> {
+        let from = low.checked_add(*prologue)?;
+        let length = usize::try_from(high.checked_sub(from)?).ok()?;
+        let code = self.at(from)?.get(..length)?;
+        let mut found = Vec::new();
+        let decoder = Decoder::with_ip(64, code, self.base + from, DecoderOptions::NONE);
+        for instruction in decoder {
+            if !(0..instruction.op_count())
+                .any(|operand| instruction.op_kind(operand) == OpKind::Memory)
+            {
+                continue;
+            }
+            let base = match (instruction.memory_base(), body.frame) {
+                (Register::RSP, _) => -body.taken,
+                (Register::RBP, Some((5, frame))) | (Register::R13, Some((13, frame))) => frame,
+                _ => continue,
+            };
+            let from = base.checked_add(instruction.memory_displacement64() as i64)?;
+            // An address, or an element: what it reaches is not said.
+            let bytes = (instruction.memory_size().size() as i64).max(1);
+            found.push((instruction.ip(), from, from.checked_add(bytes)?));
+        }
+        Some(found)
+    }
 }
 
-/// Gives `info` the slots of its functions' frame locals, from the image's
-/// `bytes`.
-pub(super) fn place<'data, R: object::ReadRef<'data>>(info: &mut DebugInfo, bytes: R) {
-    let frames = std::mem::take(&mut info.frames);
-    if frames.is_empty() {
-        return;
+/// An instruction and the bytes of the frame it names.
+type Use = (u64, i64, i64);
+
+/// The slots of the frame locals `frames` of a PDB, from the image's `bytes`:
+/// those that hold the variable wherever the function names them. A variable
+/// of an inner scope or with live ranges shares its bytes with others: every
+/// instruction that names one of them has to lie in that code. Of two that
+/// share bytes all the same, none has a slot. `size` is a type's.
+pub(super) fn place<'data, R: object::ReadRef<'data>>(
+    frames: BTreeMap<u64, Option<Frame>>,
+    bytes: R,
+    size: &dyn Fn(&Ty) -> Option<u64>,
+) -> BTreeMap<u64, Vec<FrameSlot>> {
+    let mut placed = BTreeMap::new();
+    if frames
+        .values()
+        .flatten()
+        .all(|frame| frame.locals.is_empty())
+    {
+        return placed;
     }
-    let bodies = bodies(bytes);
+    let Some(functions) = Functions::of(bytes) else {
+        return placed;
+    };
     for (low, frame) in frames {
-        let (Some(body), Some(frame)) = (bodies.get(&low), frame) else {
+        let (Some(at), Some(frame)) = (low.checked_sub(functions.base), frame) else {
             continue;
         };
-        let slots: Vec<FrameSlot> = frame
-            .locals
-            .into_iter()
-            .filter_map(|local| slot(local, body))
+        let Some(function) = functions.bodies.get(&at) else {
+            continue;
+        };
+        let end = frame.end.saturating_sub(functions.base);
+        let apart = functions
+            .parts
+            .range((at, 0)..=(at, u64::MAX))
+            .any(|&(_, part)| !(at..end).contains(&part));
+        let mut uses: Option<Option<Vec<Use>>> = None;
+        let mut slots: Vec<(FrameSlot, i64)> = Vec::new();
+        for local in frame.locals {
+            let Some((offset, end_of)) = slot(&local, &function.0).and_then(|offset| {
+                let size = i64::try_from(size(&local.ty)?).ok()?;
+                let end = offset.checked_add(size)?;
+                (size > 0 && end <= 0).then_some((offset, end))
+            }) else {
+                continue;
+            };
+            if let Some(live) = &local.live {
+                let uses = uses.get_or_insert_with(|| functions.uses(at, end, function));
+                let own = !apart
+                    && uses.as_ref().is_some_and(|uses| {
+                        uses.iter()
+                            .filter(|&&(_, from, to)| from < end_of && offset < to)
+                            .all(|(ip, _, _)| {
+                                live.iter().any(|(from, to)| (from..to).contains(&ip))
+                            })
+                    });
+                if !own {
+                    continue;
+                }
+            }
+            let slot = FrameSlot {
+                name: local.name,
+                ty: local.ty,
+                offset,
+            };
+            if !slots.iter().any(|(known, _)| *known == slot) {
+                slots.push((slot, end_of));
+            }
+        }
+        let shared = |index: usize| {
+            let (slot, end) = &slots[index];
+            slots.iter().enumerate().any(|(other, (second, to))| {
+                other != index && second.offset < *end && slot.offset < *to
+            })
+        };
+        let alone: Vec<FrameSlot> = (0..slots.len())
+            .filter(|&index| !shared(index))
+            .map(|index| slots[index].0.clone())
             .collect();
-        if !slots.is_empty() {
-            info.frame_slots.insert(low, slots);
+        if !alone.is_empty() {
+            placed.insert(low, alone);
         }
     }
+    placed
 }
 
-/// Where `local` stands: wholly in the frame, below the return address.
-fn slot(local: FrameLocal, body: &Body) -> Option<FrameSlot> {
+/// Where `local` starts, in the frame.
+fn slot(local: &FrameLocal, body: &Body) -> Option<i64> {
     let base = match (local.base, body.frame) {
         ("rsp", _) => -body.taken,
         ("rbp", Some((5, frame))) | ("r13", Some((13, frame))) => frame,
         _ => return None,
     };
     let offset = base.checked_add(local.offset)?;
-    (offset >= -body.taken && offset < 0).then_some(FrameSlot {
-        name: local.name,
-        ty: local.ty,
-        offset,
-        live: local.live,
-    })
+    (offset >= -body.taken).then_some(offset)
 }
 
 #[cfg(test)]
