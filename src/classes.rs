@@ -347,9 +347,43 @@ impl ClassModel {
         out
     }
 
-    /// The `Class::slot_N` name of a slot.
+    /// The `Class::slot_N` name of a slot. A class with several bases has a
+    /// table for each, and slot N of two of them is not one function: the
+    /// table of the object's start has the plain name, a slot of another
+    /// table that holds something else is `Class::slot_N_at_0x10`, after the
+    /// subobject the table serves. Where that would not tell two tables apart
+    /// (Itanium construction vtables, two classes of one name) the table's
+    /// address does: `Class::slot_N_of_3210`.
     pub fn slot_name(&self, table: usize, slot: usize) -> String {
-        format!("{}::slot_{slot}", self.vtables[table].class_name(self))
+        let own = &self.vtables[table];
+        let mut name = format!("{}::slot_{slot}", own.class_name(self));
+        let Some(class) = own.class else {
+            return name;
+        };
+        let held = own.slots.get(slot);
+        let rank = |index: usize| (self.vtables[index].offset != 0, index);
+        let other = |index: usize| matches!(self.vtables[index].slots.get(slot), found @ Some(SlotTarget::Code(_)) if found != held);
+        let tables = &self.classes[class].vtables;
+        let namesake = self
+            .by_name
+            .get(&self.classes[class].name)
+            .is_some_and(|&named| named != class);
+        if !namesake
+            && !tables
+                .iter()
+                .any(|&index| rank(index) < rank(table) && other(index))
+        {
+            return name;
+        }
+        let shared = tables.iter().any(|&index| {
+            index != table && self.vtables[index].offset == own.offset && other(index)
+        });
+        if own.offset > 0 && !shared && !namesake {
+            name.push_str(&format!("_at_{:#x}", own.offset));
+        } else {
+            name.push_str(&format!("_of_{:x}", own.address));
+        }
+        name
     }
 
     fn finish(&mut self) {

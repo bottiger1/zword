@@ -93,6 +93,26 @@ fn finish_links_bases_derived_tables_and_slots() {
     assert_eq!(model.slot_name(0, 1), "Animal::slot_1");
 }
 
+/// Slot 0 of a class's second table is another function than slot 0 of its
+/// first: calls to the two do not read the same.
+#[test]
+fn slots_of_two_tables_of_a_class_have_two_names() {
+    let mut model = model();
+    let dog = model.class("Dog").unwrap();
+    let mut second = table(0x5000, dog, &[0x1050, 0x1020]);
+    second.offset = 0x10;
+    let mut construction = table(0x6000, dog, &[0x1060]);
+    construction.offset = 0;
+    model.vtables.extend([second, construction]);
+    model.finish();
+    let name = |address: u64, slot| model.slot_name(model.by_address[&address], slot);
+    assert_eq!(name(0x3000, 0), "Dog::slot_0");
+    assert_eq!(name(0x5000, 0), "Dog::slot_0_at_0x10");
+    // One function in both tables has one name.
+    assert_eq!(name(0x5000, 1), "Dog::slot_1");
+    assert_eq!(name(0x6000, 0), "Dog::slot_0_of_6000");
+}
+
 #[test]
 fn pointer_spellings_name_classes() {
     let model = model();
