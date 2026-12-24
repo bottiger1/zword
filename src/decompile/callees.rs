@@ -732,6 +732,11 @@ pub(crate) struct LoaderWrites {
     ranges: Option<Vec<std::ops::Range<u64>>>,
     /// The sections that hold code, `[start, end)`, ascending.
     code: Vec<(u64, u64)>,
+    /// PE: the relocated words that point into `.rdata`, with the address
+    /// the file has there, ascending.
+    pointers: Vec<(u64, u64)>,
+    /// The writable sections, `[start, end)`.
+    writable: Vec<(u64, u64)>,
 }
 
 impl std::fmt::Debug for LoaderWrites {
@@ -745,6 +750,21 @@ impl std::fmt::Debug for LoaderWrites {
 }
 
 impl LoaderWrites {
+    /// The address the word at `slot` holds when the image is loaded, and
+    /// whether the code may write another one there.
+    fn pointer(&self, slot: u64) -> Option<(u64, bool)> {
+        let target = match self.pointers.binary_search_by_key(&slot, |&(slot, _)| slot) {
+            Ok(index) => self.pointers[index].1,
+            Err(_) => {
+                let loaded = self.relocations.loaded(slot, 0);
+                (loaded.relocation == Some(crate::data_refs::Relocation::ElfRelative))
+                    .then_some(loaded.value)??
+            }
+        };
+        let writable = (self.writable.iter()).any(|&(start, end)| (start..end).contains(&slot));
+        Some((target, writable))
+    }
+
     /// Whether the loader may write a byte of `[address, address + len)`.
     fn may_write(&self, address: u64, len: usize) -> bool {
         let end = address.saturating_add(len as u64);
@@ -2675,6 +2695,10 @@ impl super::literals::LiteralSource for CalleeNames {
         (window.bytes.len() == len).then_some(window.bytes)
     }
 
+    fn loaded_pointer(&self, slot: u64) -> Option<(u64, bool)> {
+        self.loader_writes.as_ref()?.pointer(slot)
+    }
+
     fn data_symbol(&self, address: u64) -> Option<(u64, String)> {
         if let Some(name) = self.data.get(&address).or(self.data_exports.get(&address)) {
             return Some((address, name.to_string()));
@@ -3378,6 +3402,9 @@ enum CalleeTables<'a> {
     Compact(&'a Arc<[u8]>),
 }
 
+/// Largest section whose pointers [`loader_writes`] reads.
+const MAX_POINTER_SECTION_BYTES: u64 = 256 << 20;
+
 /// What the loader writes into `image` (`LoaderWrites`); `None` when the
 /// image's tables cannot be read.
 fn loader_writes(image: &Image, tables: CalleeTables<'_>) -> Option<LoaderWrites> {
@@ -3390,21 +3417,57 @@ fn loader_writes(image: &Image, tables: CalleeTables<'_>) -> Option<LoaderWrites
     };
     let ranges = image.loader_writes();
     let relocations = crate::data_refs::relocations(image, Some(&mut source));
-    let mut code: Vec<(u64, u64)> = match crate::nav_format::parse(&mut source) {
-        Ok(Some(layout)) => layout
-            .sections
+    let sections = match crate::nav_format::parse(&mut source) {
+        Ok(Some(layout)) => layout.sections,
+        _ => Vec::new(),
+    };
+    let ranges_of = |wanted: &dyn Fn(&crate::nav_format::Region) -> bool| -> Vec<(u64, u64)> {
+        sections
             .iter()
-            .filter(|section| section.loaded && section.executable)
+            .filter(|section| section.loaded && wanted(section))
             .filter_map(|section| {
                 let start = section.address?;
                 Some((start, start.checked_add(section.file_size)?))
             })
-            .collect(),
-        _ => Vec::new(),
+            .collect()
     };
+    let mut code = ranges_of(&|section| section.executable);
     code.sort_unstable();
+    let writable = ranges_of(&|section| section.writable);
+    let constant =
+        ranges_of(&|section| section.name == ".rdata" && !section.writable && !section.executable);
+    let slots = relocations.pe_slots();
+    let mut pointers = Vec::new();
+    for section in &sections {
+        let Some(start) = section.address.filter(|_| {
+            section.loaded && !section.executable && section.file_size <= MAX_POINTER_SECTION_BYTES
+        }) else {
+            continue;
+        };
+        let first = slots.partition_point(|&slot| slot < start);
+        let end = start.saturating_add(section.file_size);
+        let held = &slots[first..first + slots[first..].partition_point(|&slot| slot < end)];
+        if held.is_empty() {
+            continue;
+        }
+        let Ok(bytes) = source.read(section.file_offset, section.file_size as usize) else {
+            continue;
+        };
+        pointers.extend(held.iter().filter_map(|&slot| {
+            let at = (slot - start) as usize;
+            let word = bytes.get(at..at.checked_add(8)?)?;
+            let target = u64::from_le_bytes(word.try_into().ok()?);
+            constant
+                .iter()
+                .any(|&(start, end)| (start..end).contains(&target))
+                .then_some((slot, target))
+        }));
+    }
+    pointers.sort_unstable();
     Some(LoaderWrites {
         code,
+        pointers,
+        writable,
         relocations,
         ranges,
     })

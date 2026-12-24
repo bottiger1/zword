@@ -1,4 +1,5 @@
-//! Copies of ranges that overlap and a switch far from its bounds check, on
+//! Copies of ranges that overlap, a switch far from its bounds check, and
+//! the strings of comparisons and pointer tables, on
 //! `tests/fixtures/fresh_shapes`. What is expected follows from
 //! `shapes.cpp` and the instructions the compilers made of it.
 
@@ -52,4 +53,58 @@ fn a_switch_far_from_its_bounds_check_has_its_cases() {
             );
         }
     }
+}
+
+/// `name == "..." || differ(name, "...") == 0`: the address compared is the
+/// string's that the call takes. The comparison is of two numbers.
+#[test]
+fn a_string_compared_by_address_and_passed_prints_as_the_string() {
+    let store = fixtures::Scratch::new("fresh_compared");
+    for image in BOTH {
+        let text = text(&store.0, image, "command");
+        assert!(
+            text.contains(" == (uint64_t)\"second command\"")
+                && text.contains("differ(\"second command\""),
+            "{image}:\n{text}"
+        );
+    }
+    let text = text(&store.0, DLL, "command");
+    assert!(
+        text.contains(" == (uint64_t)\"first command\"")
+            && text.contains(", \"first command\"")
+            && !text.contains("&g_"),
+        "{text}"
+    );
+}
+
+/// A table in writable data held its strings when the image was loaded; one in
+/// read-only data holds them. The three words end each table: a number
+/// follows the first.
+#[test]
+fn pointers_to_strings_say_what_they_point_to() {
+    let store = fixtures::Scratch::new("fresh_pointers");
+    for image in BOTH {
+        for (function, wanted) in [
+            (
+                "writable_name",
+                ": initially \"alpha text\", \"beta text\", \"gamma text\"\n",
+            ),
+            (
+                "rename",
+                ": initially \"alpha text\", \"beta text\", \"gamma text\"\n",
+            ),
+            // One pointer is read, not a table.
+            ("second_name", ": initially \"beta text\"\n"),
+        ] {
+            let text = text(&store.0, image, function);
+            assert!(text.contains(wanted), "{image} {function}:\n{text}");
+        }
+        let numbers = text(&store.0, image, "numbers");
+        assert!(!numbers.contains('"'), "{image}:\n{numbers}");
+    }
+    let constant = text(&store.0, DLL, "constant_name");
+    assert!(
+        constant.contains(": points to \"delta text\", \"epsilon text\", \"zeta text\""),
+        "{constant}"
+    );
 }

@@ -191,6 +191,11 @@ impl Loader {
         }
     }
 
+    /// The words a PE base relocation adjusts, ascending.
+    pub(crate) fn pe_slots(&self) -> &[u64] {
+        &self.pe
+    }
+
     /// Whether a relocation the image declares may write a byte of
     /// `[address, address + len)`: a word of up to 8 bytes whose slot
     /// starts in it or in the 7 bytes before it. Always where the
