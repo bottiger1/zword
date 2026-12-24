@@ -40,9 +40,11 @@ const MAX_ENTRIES: u64 = 512;
 const MAX_DISPATCH_INSTRUCTIONS: usize = 12;
 /// Allows a short prologue between the bounds check and table load.
 const MAX_PROSPERO_DISPATCH_INSTRUCTIONS: usize = 16;
-/// Allows a shrink-wrapped prologue (pushes, frame setup, spills) between
-/// the guard and the table load.
-const MAX_WIDENED_DISPATCH_INSTRUCTIONS: usize = 24;
+/// The compiler schedules the code all cases share between the guard and
+/// the jump: a prologue, spills, or a whole matrix inverse. Every
+/// instruction of the block is followed whatever their number, so this only
+/// bounds the work.
+const MAX_WIDENED_DISPATCH_INSTRUCTIONS: usize = 1024;
 /// Bound on data-flow block visits per block.
 const MAX_VISITS_PER_BLOCK: usize = 16;
 
@@ -547,6 +549,10 @@ pub(super) fn infer(
         MAX_DISPATCH_INSTRUCTIONS
     };
     if dispatch.instructions.len() > max_instructions
+        || dispatch
+            .instructions
+            .last()
+            .is_none_or(|record| record.flow != "indirect_branch")
         || (facts.tracks_address_copies && facts.interior_call_paths.contains(&dispatch.start))
     {
         return None;
@@ -905,7 +911,7 @@ pub(super) fn infer_masked(
     let and = decode_any(and_record)?;
     let index = gpr(register)?;
     let setup = &block.instructions[position + 1..];
-    if setup.len() > MAX_DISPATCH_INSTRUCTIONS || setup.len() < 2 {
+    if setup.len() > MAX_WIDENED_DISPATCH_INSTRUCTIONS || setup.len() < 2 {
         return None;
     }
     let dispatch = crate::analysis::Block {
@@ -1012,7 +1018,7 @@ pub(super) fn infer_masked(
 }
 
 /// Most instructions between a guard's comparison and its branch.
-const MAX_GUARD_GAP: usize = 12;
+const MAX_GUARD_GAP: usize = 64;
 
 /// The position of the comparison whose flags the block's final branch
 /// tests: the last instruction before the branch that writes the flags,
@@ -1388,9 +1394,11 @@ fn register_is_high_byte(register: Register) -> bool {
 }
 
 /// Whether the record has no prefix other than REX, the operand-size prefix
-/// of a 16-bit operation (66) or a CET notrack (3E): segment overrides and
-/// address-size prefixes change addressing, and lock and repeat prefixes
-/// change the operation.
+/// of a 16-bit operation (66) or a CET notrack (3E), or F2 or F3 as part of
+/// a two-byte opcode (`mulss` is F3 0F 59: there the byte selects the
+/// instruction and repeats nothing): segment overrides and address-size
+/// prefixes change addressing, and lock and repeat prefixes change the
+/// operation.
 fn plain(record: &InstructionRecord) -> bool {
     let Some((bytes, size)) = super::record_bytes(record) else {
         return false;
@@ -1399,6 +1407,10 @@ fn plain(record: &InstructionRecord) -> bool {
     let rest = bytes
         .strip_prefix(&[0x3e])
         .or_else(|| bytes.strip_prefix(&[0x66]))
+        .or_else(|| match bytes {
+            [0xf2 | 0xf3, 0x0f, ..] | [0xf2 | 0xf3, 0x40..=0x4f, 0x0f, ..] => Some(&bytes[1..]),
+            _ => None,
+        })
         .unwrap_or(bytes);
     super::plain_prefixes(rest)
 }
@@ -1697,6 +1709,30 @@ mod tests {
         bytes.extend_from_slice(opcode);
         bytes.push(0xc0 | ((n & 7) << 3) | (n & 7));
         bytes
+    }
+
+    /// F2 and F3 before a two-byte opcode are part of it (`mulss`, `cvtsi2sd`;
+    /// Intel SDM volume 2, section 2.1.2); before a string instruction they
+    /// repeat it.
+    #[test]
+    fn a_mandatory_prefix_is_no_repeat_prefix() {
+        for bytes in [
+            &[0xf3, 0x0f, 0x59, 0xc2][..],   // mulss xmm0, xmm2
+            &[0xf3, 0x44, 0x0f, 0x59, 0xd1], // mulss xmm10, xmm1
+            &[0xf2, 0x48, 0x0f, 0x2a, 0xc0], // cvtsi2sd xmm0, rax
+            &[0x66, 0x0f, 0x6f, 0xc1],       // movdqa xmm0, xmm1
+        ] {
+            assert!(plain(&record(0x1000, bytes)), "{bytes:02x?}");
+        }
+        for bytes in [
+            &[0xf3, 0xa4][..],                           // rep movsb
+            &[0xf3, 0x48, 0xa5],                         // rep movsq
+            &[0xf2, 0xae],                               // repne scasb
+            &[0xf0, 0x0f, 0xb1, 0x0a],                   // lock cmpxchg [rdx], ecx
+            &[0x65, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0], // mov rax, gs:[0]
+        ] {
+            assert!(!plain(&record(0x1000, bytes)), "{bytes:02x?}");
+        }
     }
 
     /// Across a call, System V AMD64 keeps RBX, RBP, RSP and R12 to R15
