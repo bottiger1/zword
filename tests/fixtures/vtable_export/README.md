@@ -27,6 +27,8 @@ left out with `-x`; the PE image with MSVC `cl /Od /GS- /GR- /MD /LD`.
 | `beside-PAIRS.so` | `beside.cpp` in three parts, `-DPAIRS`, stripped | `3fdac4e295f94b0d45d4a26beae3bcb031ce1932ea74e80e40ffba57fe510fe3` |
 | `beside-HOOK.dll` | `beside.cpp` in three parts, `-DHOOK`, `/O2 /GR` | `7cf97ead40b83c17e5b3787c5d79475e7ebc1d8904347a31d2e69c52fb8db2b8` |
 | `beside-PAIRS.dll` | `beside.cpp` in three parts, `-DPAIRS`, `/O2 /GR` | `3f881d71195f116aa8525e664733bfce04d8aa42953a686812a80a1db72992b5` |
+| `beside-NODE.so` | `beside.cpp` in three parts, `-DNODE`, stripped | `511888bb966d2849f7be1f37c6e0e6188a0d415e9a482b60d3ddd7cbbfaf3d0e` |
+| `beside-NODE.dll` | `beside.cpp` in three parts, `-DNODE`, `/O2 /GR` | `acdc0dc641e181535766022e2de5740af6649cac386e99775c60c1ace8503c72` |
 
 `ends.cpp`:
 
@@ -95,4 +97,5 @@ distance plus a number.
 `beside.cpp`: constant data follows the table of `Typed`, which has two
 functions. With `HOOK` it is one function pointer that code calls where it
 stands. With `PAIRS` it is two pairs of a function and a number, and code only
-uses the second one.
+uses the second one. With `NODE` it is a function and a list node: a list in
+writable data points to the node, and code finds the function from there.

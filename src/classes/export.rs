@@ -121,19 +121,27 @@ struct Ends<'a> {
     begins: &'a BTreeSet<u64>,
     /// Words behind functions that code or data refers to.
     used: HashSet<u64>,
+    /// The type information that was read: typeinfo objects, complete object
+    /// locators.
+    typeinfo: HashSet<u64>,
     /// Tables have the Itanium header.
     headers: bool,
 }
 
 impl Ends<'_> {
     /// Whether something is known to begin at the word behind the slots: the
-    /// header of a table, data that is referred to or named, or nothing up
-    /// to the end of the section. Any other word can be the second one of a
-    /// structure that starts with a function.
+    /// header of a table, type information, data that is named, a text in
+    /// use, or nothing up to the end of the section. Any other word can be
+    /// the second one of a structure that starts with a function, also when
+    /// something refers to it: a list can link its elements by their second
+    /// member.
     fn certain(&self, table: &Vtable) -> bool {
         let limit = self.starts.limit(self.image, table.address);
         let end = table.address.saturating_add(8 * table.slots.len() as u64);
-        if self.used.contains(&end) || self.starts.named(end) {
+        if self.typeinfo.contains(&end)
+            || self.starts.named(end)
+            || end < limit && self.used.contains(&end) && self.text(end)
+        {
             return true;
         }
         let number = |at: u64| !self.data.relocated(at) && self.data.raw64(at).is_some();
@@ -151,11 +159,28 @@ impl Ends<'_> {
                 return zeros || at == end;
             }
             zeros &= self.data.raw64(at) == Some(0);
-            if !number(at) || !self.headers && !zeros {
+            // Nothing refers to the numbers of a header.
+            if self.used.contains(&at) || !number(at) || !self.headers && !zeros {
                 return false;
             }
         }
         false
+    }
+
+    /// Whether a text of some length begins at a word: most tables of a
+    /// Microsoft image have one behind them. A small number looks like a
+    /// text of three characters at most.
+    fn text(&self, address: u64) -> bool {
+        !self.data.relocated(address)
+            && self.data.raw64(address).is_some_and(|word| {
+                word.to_le_bytes()
+                    .iter()
+                    .take_while(|&&byte| byte != 0)
+                    .try_fold(0, |length, byte| {
+                        matches!(byte, b' '..=b'~' | b'\t' | b'\n' | b'\r').then_some(length + 1)
+                    })
+                    .is_some_and(|length| length >= 4)
+            })
     }
 }
 
@@ -487,6 +512,17 @@ fn tables(
             .copied()
             .chain(data.pointers(&end_word))
             .collect(),
+        typeinfo: model
+            .classes
+            .iter()
+            .filter_map(|class| class.type_info)
+            .chain(
+                listed
+                    .iter()
+                    .filter(|listed| listed.table.source == Source::MsvcRtti)
+                    .filter_map(|listed| listed.table.header),
+            )
+            .collect(),
         headers: model.format != "pe",
     };
     for listed in listed.iter_mut().chain(&mut doubtful) {
@@ -517,7 +553,10 @@ fn tables(
             || groups.end_of(table.address).is_none()
                 // The one slot each Microsoft table has is no other data.
                 && table.slots.len() > usize::from(table.source == Source::MsvcRtti)
-                && (counted || table.end == "non_code_word" && !ends.certain(table));
+                && (counted
+                    || (matches!(table.end, "non_code_word" | "zero_words")
+                        || evidence::ends_at_use(table))
+                        && !ends.certain(table));
     }
     // The function index keeps the first bytes of a longer name.
     let indexed = |function: u64| {
@@ -753,7 +792,9 @@ const NOT_SEEN: &str = "no symbol states the size of these tables, so two things
                         counted, whatever the status: a table without RTTI that holds only zeros, \
                         and a table without RTTI or other function addresses right after a table, \
                         when no code or data refers to them (they are then listed as inferred \
-                        slots of the table before them)";
+                        slots of the table before them). A function address stored directly \
+                        before a text in use, or a number that reads like one, can be listed as \
+                        the last slot of a table, too";
 
 /// `zword vtables`: the lines on standard output, or in `args.out` with a
 /// reply that counts them. What a bound left out is said in `# partial:`

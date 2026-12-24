@@ -425,8 +425,9 @@ fn a_class_with_a_long_type_name_is_listed() {
 #[test]
 fn an_array_of_functions_is_no_vtable() {
     let scratch = fixtures::Scratch::new("vtables-arrays");
-    // In arrays.so a zero that nothing refers to follows the table.
-    for (file, arrays, end) in [("arrays.so", 1, "unsure"), ("arrays.dll", 2, "inferred")] {
+    // A zero follows the table: nothing refers to it in arrays.so, and
+    // start-up code reads it in arrays.dll.
+    for (file, arrays) in [("arrays.so", 1), ("arrays.dll", 2)] {
         let path = exported(file);
         let (all, comments, reply) = full_export(&scratch.0, &path, &[]);
         let own: Vec<&Row> = all.iter().filter(|row| row.source != "msvc_rtti").collect();
@@ -435,7 +436,7 @@ fn an_array_of_functions_is_no_vtable() {
             assert_eq!(row.slot, slot);
             assert_eq!(row.table, own[0].table);
             assert_eq!(row.source, "vtable_store");
-            assert_eq!((&*row.entry, &*row.end), ("inferred", end));
+            assert_eq!((&*row.entry, &*row.end), ("inferred", "unsure"));
         }
         assert_eq!(reply["status"], "partial", "{file}");
         assert_eq!(reply["left_out"], arrays, "{file}");
@@ -612,14 +613,14 @@ fn a_function_address_behind_an_unsure_end_is_counted() {
     assert_eq!(reply["status"], "partial");
     assert!(said(&comments), "{comments:?}");
 
-    // The address of the array itself ends the table for certain: the word
-    // there is no function address.
+    // The word at the address of the array itself is no function address.
+    // It could still be the second one of a structure.
     let (all, _, reply) = full_export(&scratch.0, &exported("biased-0.so"), &[]);
     let typed = table(&all, "Typed", "0");
     assert_eq!(typed.len(), 4);
-    assert!(typed.iter().all(|row| row.end == "inferred"));
-    assert_eq!(reply["status"], "complete");
-    assert!(reply["possible_slots"].is_null());
+    assert!(typed.iter().all(|row| row.end == "unsure"));
+    assert_eq!(reply["status"], "partial");
+    assert_eq!(reply["possible_slots"], 0);
 }
 
 /// `indexed.cpp`: the functions of an array whose address code only adds to
@@ -637,7 +638,7 @@ fn an_array_that_code_only_indexes_ends_the_table() {
 
 /// `beside.cpp`: what follows a table is constant data that begins with a
 /// function. Code reads it straight from memory (`HOOK`), or only refers to
-/// what is behind the first function and number (`PAIRS`).
+/// what is behind the first function and number (`PAIRS`, `NODE`).
 #[test]
 fn a_function_pointer_behind_a_table_is_said() {
     let scratch = fixtures::Scratch::new("vtables-beside");
@@ -647,6 +648,10 @@ fn a_function_pointer_behind_a_table_is_said() {
         // g++ -fPIC takes the address of the first pair from the GOT.
         ("beside-PAIRS.so", 2, 1),
         ("beside-PAIRS.dll", 3, 0),
+        // The table has two slots. Only data refers to the member behind the
+        // function, and the code gets at the function from there.
+        ("beside-NODE.so", 3, 0),
+        ("beside-NODE.dll", 3, 0),
     ] {
         let (all, comments, reply) = full_export(&scratch.0, &exported(file), &[]);
         let typed = table(&all, "Typed", "0");

@@ -35,7 +35,7 @@ for first in 0 1; do
     done
     gcc "biased-$first.so" -s "$tmp/1.o" "$tmp/2.o"
 done
-for with in HOOK PAIRS; do
+for with in HOOK PAIRS NODE; do
     for part in 1 2 3; do
         "${CXX:-g++-13}" -O2 -fPIC -fvisibility=hidden -D$with -DPART=$part -c \
             -o "$tmp/$part.o" beside.cpp
@@ -62,7 +62,7 @@ cl /LD typed.obj made.obj /Femerged.dll /link /MERGE:.rdata=.data
 cl /c /GR /DPART=1 /Foclass.obj indexed.cpp
 cl /c /GR /DPART=2 /Foarray.obj indexed.cpp
 cl /LD class.obj array.obj /Feindexed.dll
-for with in HOOK PAIRS; do
+for with in HOOK PAIRS NODE; do
     for part in 1 2 3; do
         cl /c /GR /D$with /DPART=$part /Fobeside$part.obj beside.cpp
     done

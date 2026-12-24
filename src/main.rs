@@ -2345,8 +2345,10 @@ enum Command {
     /// status: a table without RTTI that holds only zeros, and a table
     /// without RTTI or other function addresses right after a table, when no
     /// code or data refers to them (they are then listed as `inferred` slots
-    /// of the table before them). Tables without RTTI in a section that the
-    /// program can write are counted, and listed with --inferred.
+    /// of the table before them). A function address stored directly before a
+    /// text in use, or a number that reads like one, can be listed as the last
+    /// slot of a table, too. Tables without RTTI in a section that the program
+    /// can write are counted, and listed with --inferred.
     Vtables {
         #[command(flatten)]
         target: OneCallTarget,
