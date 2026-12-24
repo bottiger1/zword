@@ -240,6 +240,10 @@ pub fn finish_in(
 /// text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct View {
+    /// The answer's lines are the rows of an export, one for each stored line.
+    pub rows: bool,
+    /// The export applies the `--readable` view to its rows.
+    pub readable_rows: bool,
     /// Saved annotations and the names of applied library signatures.
     pub annotations: bool,
     /// Saved types (`crate::types`), when annotations are shown.
@@ -271,7 +275,9 @@ pub fn finish_view(
 ) -> Value {
     session.annotations_shown.set(view.annotations);
     session.types_shown.set(view.annotations && view.types);
-    session.readable_shown.set(view.readable);
+    session
+        .readable_shown
+        .set(view.readable || view.readable_rows);
     session.given_way.replace(None);
     let answer = if view.annotations {
         super::value_names::give_way(session, answer, view.types)
@@ -326,6 +332,10 @@ pub fn finish_view(
             page.head(session, &mut shaped);
         }
     }
+    // An export prints its rows line for line, and declares them itself.
+    if !view.rows {
+        declare_frame_variables(&mut shaped);
+    }
     if view.readable {
         let stack = session.with_entry_shown(stack, shaped["pseudocode"].as_str().into_iter());
         crate::decompile::guesses::apply_answer_framed(
@@ -357,6 +367,51 @@ fn leave_out_structures(shaped: &mut Value) {
     if crate::classes::fields::hide_unused_structures(&mut lines, count, &mut BTreeSet::new()) > 0 {
         shaped["pseudocode"] = json!(lines.join("\n") + "\n");
     }
+}
+
+/// Declare in a whole text under loaded types the frame slots the types name.
+fn declare_frame_variables(shaped: &mut Value) {
+    if !crate::decompile::guesses::is_whole(shaped) {
+        return;
+    }
+    let (Some(variables), Some(text)) = (
+        shaped["types"]["frame_variables"].as_object(),
+        shaped["pseudocode"].as_str(),
+    ) else {
+        return;
+    };
+    let mut lines: Vec<String> = text.split_terminator('\n').map(str::to_owned).collect();
+    declare_in(&mut lines, variables);
+    shaped["pseudocode"] = json!(lines.join("\n") + "\n");
+}
+
+/// Declare those of `variables` (`types.frame_variables`: name, declaration)
+/// that the whole text `lines` names, after its function's header.
+pub(crate) fn declare_in(lines: &mut Vec<String>, variables: &serde_json::Map<String, Value>) {
+    let mut code = lines.iter().enumerate();
+    let mut definition = false;
+    let header = code.find(|(_, line)| {
+        definition |= line.starts_with("struct ") && !line.contains('(');
+        let opens =
+            !definition && !line.starts_with("//") && !line.starts_with(' ') && line.ends_with('{');
+        definition &= !line.starts_with('}');
+        opens
+    });
+    let Some((header, _)) = header else {
+        return;
+    };
+    let mut used: BTreeSet<&str> = BTreeSet::new();
+    for line in &lines[header + 1..] {
+        for range in super::inferred_names::identifiers(line) {
+            used.insert(&line[range]);
+        }
+    }
+    let declared: Vec<String> = variables
+        .iter()
+        .filter(|(name, _)| used.contains(name.as_str()))
+        .filter_map(|(_, declaration)| Some(format!("    {};", declaration.as_str()?)))
+        .collect();
+    lines.splice(header + 1..header + 1, declared);
 }
 
 /// Make the continuation of a decompile answer ask for the verbose text

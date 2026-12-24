@@ -124,6 +124,13 @@ impl Context<'_> {
                 }
             }
         }
+        let declared = self.declared_objects();
+        given.retain(|offset, _| {
+            declared
+                .range(..=offset)
+                .next_back()
+                .is_none_or(|(at, object)| offset - at >= object.bytes)
+        });
         given
             .into_iter()
             .filter_map(|(offset, given)| {
@@ -170,7 +177,48 @@ impl Context<'_> {
                     },
                 ))
             })
+            .chain(declared)
             .collect()
+    }
+
+    /// The structures and arrays the debug information places in the frame.
+    fn declared_objects(&self) -> BTreeMap<i64, ObjectType> {
+        let mut objects: BTreeMap<i64, ObjectType> = BTreeMap::new();
+        let mut names: HashSet<String> = HashSet::new();
+        for (&offset, var) in &self.slots {
+            let ty = self.strip(&var.ty);
+            let aggregate = match &ty {
+                Ty::Array { count, .. } => count.is_some(),
+                ty => self
+                    .aggregate(ty)
+                    .is_some_and(|def| def.kind == DefKind::Struct && !def.fields.is_empty()),
+            };
+            let Some(name) = var.name.as_deref().filter(|name| {
+                !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit())
+                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    // The frame's own names.
+                    && !["obj_", "slot_"].iter().any(|own| name.starts_with(own))
+            }) else {
+                continue;
+            };
+            if !aggregate || offset >= 0 || self.names_a_parameter(var) {
+                continue;
+            }
+            let Some(mut object) = self.stack_object(&ty) else {
+                continue;
+            };
+            let mut own = name.to_owned();
+            for number in 2.. {
+                if names.insert(own.clone()) {
+                    break;
+                }
+                own = format!("{name}_{number}");
+            }
+            object.settled = true;
+            object.variable = Some((own.clone(), c::render(&ty, &own)));
+            objects.insert(offset, object);
+        }
+        objects
     }
 
     /// The members of the structure `ty` for the readable view's frame.
@@ -181,8 +229,12 @@ impl Context<'_> {
             scalars: BTreeMap::new(),
             parts: Vec::new(),
             settled: false,
+            variable: None,
         };
-        self.object_members(ty, 0, "", 0, &mut out);
+        match ty {
+            Ty::Array { .. } => self.object_member(ty, 0, "", 0, &mut out),
+            _ => self.object_members(ty, 0, "", 0, &mut out),
+        }
         Some(out)
     }
 

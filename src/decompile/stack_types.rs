@@ -29,6 +29,9 @@ pub struct ObjectType {
     /// parameter of this type or of one it starts with, or beside a size it
     /// has: nothing is known to take more bytes than the type's.
     pub settled: bool,
+    /// The variable the debug information says it is: its name and its
+    /// declaration.
+    pub variable: Option<(String, String)>,
 }
 
 /// The bytes of an object's place that the alignment of the frame can leave
@@ -110,6 +113,10 @@ pub(super) fn retype_locals(
             continue;
         }
         left.remove(&at);
+        // An array has no spelling before the name.
+        if object.spelled.contains('[') {
+            continue;
+        }
         let Some((declared, tag)) = lines.iter().enumerate().find_map(|(index, line)| {
             let tag = line
                 .strip_prefix("    struct ")?
@@ -271,7 +278,32 @@ fn plain(spelling: &str) -> &str {
         .unwrap_or(spelling)
 }
 
+/// The member `name` of the object `path`, or the element `[2]` of an array.
+fn member(path: &str, name: &str) -> String {
+    if name.starts_with('[') {
+        format!("{path}{name}")
+    } else {
+        format!("{path}.{name}")
+    }
+}
+
 impl ObjectType {
+    /// Its name in the frame at `offset` (as a name spells it).
+    pub(super) fn name(&self, offset: &str) -> String {
+        match &self.variable {
+            Some((name, _)) => name.clone(),
+            None => format!("obj_{offset}"),
+        }
+    }
+
+    /// Its declaration there.
+    pub(super) fn declaration(&self, offset: &str) -> String {
+        match &self.variable {
+            Some((_, declaration)) => declaration.clone(),
+            None => format!("{} obj_{offset}", self.spelled),
+        }
+    }
+
     /// The spelling of `*(spelling*)` at `at` in the object `path` names,
     /// of `bytes` (unknown for a structure). `before` and `after` are the
     /// line around it.
@@ -291,12 +323,12 @@ impl ObjectType {
             .iter()
             .find(|(offset, spelled, _)| *offset == at && plain(spelled) == plain(spelling))
         {
-            return format!("{path}.{name}");
+            return member(path, name);
         }
         let Some(scalar) = self.scalars.get(&at) else {
             return format!("*({spelling}*)({})", self.address(path, at, true));
         };
-        let name = format!("{path}.{}", scalar.path);
+        let name = member(path, &scalar.path);
         if bytes != Some(scalar.bytes) {
             return format!("*({spelling}*)&{name}");
         }
@@ -334,11 +366,11 @@ impl ObjectType {
             self.parts
                 .iter()
                 .find(|(offset, _, _)| *offset == at)
-                .map(|(_, _, name)| format!("{path}.{name}"))
+                .map(|(_, _, name)| member(path, name))
                 .or_else(|| {
                     self.scalars
                         .get(&at)
-                        .map(|scalar| format!("{path}.{}", scalar.path))
+                        .map(|scalar| member(path, &scalar.path))
                 })
         };
         match (named, argument) {

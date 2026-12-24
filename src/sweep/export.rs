@@ -1472,6 +1472,7 @@ fn read_row_text<'a>(
         stored,
         definition,
         guesses: prior,
+        variables,
         partial: typed,
     } = presenter.shown(&artifact, lines.clone());
     let lines = stored.unwrap_or(lines);
@@ -1503,6 +1504,7 @@ fn read_row_text<'a>(
             let texts = rows.map(std::borrow::Cow::into_owned).collect();
             (texts, Vec::new())
         };
+        crate::annotations::present::declare_in(&mut texts, &variables);
         let stack = result.graph_artifact_id.as_deref().and_then(|graph| {
             crate::decompile::stack_floor::stored_stack_facts(
                 root,
@@ -1537,6 +1539,10 @@ fn read_row_text<'a>(
             "guesses": guesses.total(),
             "candidates": guesses.candidates_json(),
         }));
+    } else if !variables.is_empty() {
+        let mut texts: Vec<String> = rows.map(std::borrow::Cow::into_owned).collect();
+        crate::annotations::present::declare_in(&mut texts, &variables);
+        encoded.write_all(texts.join("\n").as_bytes())?;
     } else {
         for (position, line) in rows.enumerate() {
             if position != 0 {

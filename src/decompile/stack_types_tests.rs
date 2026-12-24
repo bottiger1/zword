@@ -18,6 +18,7 @@ fn hit() -> ObjectType {
         ]),
         parts: Vec::new(),
         settled: true,
+        variable: None,
     }
 }
 

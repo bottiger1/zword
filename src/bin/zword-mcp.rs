@@ -5231,6 +5231,8 @@ impl Zword {
                     names: true,
                     readable: readable && shape.is_some(),
                     partial_line: shape.is_some(),
+                    rows: false,
+                    readable_rows: false,
                 };
                 value = zword::annotations::present::finish_view(
                     &session,
