@@ -230,3 +230,58 @@ fn a_store_over_several_members_clears_each() {
         "{text}"
     );
 }
+
+/// `/O2` puts the `Box` of one branch where the other has its `Note`. The
+/// constructor of the `Note` is called; `area` is given the bytes as a `Box`.
+/// They are neither, and no store is to a member of the other. `/Od` gives
+/// each a place.
+#[test]
+fn a_constructor_does_not_name_the_object_of_another_branch() {
+    let shared = Fixture::typed("notes_o2.dll").text("draw", &["--no-pdb", "--readable"]);
+    for part in ["struct shop::", ".level", ".file", ".right", ".owner"] {
+        assert!(!shared.contains(part), "{part}:\n{shared}");
+    }
+    assert!(
+        shared.contains("shop::area(&frame.obj_38, 2)")
+            && shared.contains("Note(&frame.obj_38, LEVEL_MID, \"draw\", 0x3d)"),
+        "{shared}"
+    );
+    let own = Fixture::typed("notes_od.dll").text("draw", &["--no-pdb", "--readable"]);
+    for part in [
+        "struct shop::Note obj_",
+        "frame.box.right = ",
+        "frame.box.brush = 4;",
+    ] {
+        assert!(own.contains(part), "{part}:\n{own}");
+    }
+}
+
+/// A store to one member of a union stays one store, whatever the other
+/// members are: `pack` sets `word`, no `kind` and no part of a `colour`.
+#[test]
+fn a_store_to_a_union_is_not_split_over_its_members() {
+    for (file, stores) in [
+        (
+            "notes_od.dll",
+            &[
+                "*(uint32_t*)&frame.packet.kind = 0x12345678;",
+                ") = 0x20001;",
+            ][..],
+        ),
+        (
+            "notes_o2.dll",
+            &["*(uint64_t*)&packet.kind = 0x12345678;", ") = 0x20001;"],
+        ),
+    ] {
+        let text = Fixture::typed(file).text("pack", &["--no-pdb", "--readable"]);
+        for store in stores {
+            assert!(text.contains(store), "{store} in {file}:\n{text}");
+        }
+        for member in [
+            ".colour", ".half", ".whole", ".word", ".open", ".shut", "0x5678;",
+        ] {
+            let code = text.split_once("pack(int rows) {").unwrap().1;
+            assert!(!code.contains(member), "{member} in {file}:\n{text}");
+        }
+    }
+}

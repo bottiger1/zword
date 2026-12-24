@@ -17,6 +17,7 @@ fn hit() -> ObjectType {
             (8, scalar("what", "void *", 8)),
         ]),
         parts: Vec::new(),
+        shared: Vec::new(),
         settled: true,
         variable: None,
     }
@@ -161,6 +162,7 @@ fn mix() -> ObjectType {
             })
             .collect(),
         parts: Vec::new(),
+        shared: Vec::new(),
         settled: true,
         variable: None,
     }
@@ -238,5 +240,56 @@ fn a_store_that_is_no_whole_members_stays() {
         "// *(uint64_t*)&frame.obj_40.n = 0;",
     ] {
         assert_eq!(split(line), [line], "{line}");
+    }
+}
+
+/// `*(uint64_t*)&frame.obj_40.n = 0;` where a union or bits lie among the
+/// bytes: before, after or over the members they are listed with. A store
+/// beside them is split as ever.
+#[test]
+fn a_store_that_touches_shared_bytes_stays() {
+    let split = |shared: (i64, i64)| {
+        let mut object = mix();
+        object.shared = vec![shared];
+        let mut lines = vec!["    *(uint64_t*)&frame.obj_40.n = 0;".to_owned()];
+        split_constants(&mut lines, &[("frame.obj_40".to_owned(), object)]);
+        lines
+    };
+    for shared in [(0, 1), (0, 4), (7, 12), (0, 40)] {
+        assert_eq!(
+            split(shared),
+            ["    *(uint64_t*)&frame.obj_40.n = 0;"],
+            "{shared:?}"
+        );
+    }
+    assert_eq!(
+        split((8, 12)),
+        ["    frame.obj_40.n = frame.obj_40.at = 0;"]
+    );
+}
+
+/// Zeros over a string and a number spread over many bytes say more as one
+/// store than as one statement for each element.
+#[test]
+fn a_store_over_many_characters_stays() {
+    let mut object = mix();
+    for at in 0..8 {
+        let scalar = Scalar {
+            path: format!("text[{at}]"),
+            spelled: "int8_t".to_owned(),
+            bytes: 1,
+            enumeration: false,
+        };
+        object.scalars.insert(48 + at, scalar);
+    }
+    for (line, stays) in [
+        ("    *(uint64_t*)&frame.obj_40.text[0] = 0;", true),
+        ("    *(uint32_t*)&frame.obj_40.text[0] = 0x64636261;", true),
+        ("    *(uint32_t*)&frame.obj_40.a = 0x1000100;", true),
+        ("    *(uint16_t*)&frame.obj_40.text[0] = 0;", false),
+    ] {
+        let mut lines = vec![line.to_owned()];
+        split_constants(&mut lines, &[("frame.obj_40".to_owned(), object.clone())]);
+        assert_eq!(lines == [line], stays, "{line}: {lines:?}");
     }
 }

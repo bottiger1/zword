@@ -1692,7 +1692,10 @@ fn apply_under(
                 .is_some_and(|(_, sig, _)| context.gives_nothing(sig));
         context.plan_void_results(function, void);
         if let Some(neighbours) = neighbours.filter(|neighbours| neighbours.readable()) {
-            neighbours.keep_stack_types(entry, context.stack_types(function));
+            neighbours.keep_stack_types(
+                entry,
+                context.stack_types(function, &|address| neighbours.table_class(address)),
+            );
         }
     }
     context.plan_sums(function);

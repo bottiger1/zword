@@ -85,3 +85,31 @@ fn constants_are_named_by_the_decorated_name_of_the_callee() {
         assert!(!text.contains("M_ON"), "{name} {call}: {text}");
     }
 }
+
+/// Members of the alternatives of a union without a name, as a PDB lists
+/// them: `union { char a; int b; struct { char c, d; }; }; int e;`.
+#[test]
+fn ranges_that_overlap_are_shared() {
+    assert_eq!(
+        overlaps(vec![(0, 1), (0, 4), (0, 1), (1, 2), (4, 8)]),
+        [(0, 4)]
+    );
+    assert_eq!(overlaps(vec![(0, 4), (4, 8), (8, 8), (8, 9)]), []);
+    assert_eq!(
+        overlaps(vec![(12, 16), (0, 4), (12, 16), (2, 6), (6, 8)]),
+        [(0, 6), (12, 16)]
+    );
+}
+
+#[test]
+fn casts_around_an_address_are_no_part_of_it() {
+    for (text, bare) in [
+        ("rsp - 0x38", "rsp - 0x38"),
+        ("(uint64_t)(rsp - 0x38)", "rsp - 0x38"),
+        ("(struct shop::Note *)v1", "v1"),
+        ("(uint64_t)&local_38", "&local_38"),
+        ("f(rsp - 0x38)", "f(rsp - 0x38)"),
+    ] {
+        assert_eq!(without_casts(text), bare, "{text}");
+    }
+}
