@@ -15,15 +15,15 @@ run. SHA-256:
 | `frame_o2.pdb` | `3068bfad197177bdba668f21979c2a52098d2332540dfbc0a43ea748edb1c9eb` |
 | `frame_o0.so` | `ab4ab29b1fa8196154a43b0e18e424d5fa9fb8fe1150fd892587240542919f70` |
 | `frame_o2.so` | `00ac8a17b3a29b24f6f7f74c2a18e36138425d3faf7d76ea1f5620ec07fdd00f` |
-| `shared_o0.so` | `e14aa7e03eca0b469aca49af9732e20b0fa1429739a2d3c200d58d975a50db12` |
-| `shared_o1.dll` | `c04b077ca782d551a035768fda944aa41f4a7c91a7d9016731d4963629543b54` |
-| `shared_o1.pdb` | `f043ba297772113262bd44f65abd023cef5f6b1c7169a5f05855b79fc1a3d165` |
-| `shared_o1.so` | `0040af8d7bdd1ced2c773864eea82842fffbaff93e457a631093306b532bf4bb` |
-| `shared_o2.dll` | `fbd9de9d4e364160803f44cb0174831af26dfe35ca4348d139dae50cc496dae1` |
-| `shared_o2.pdb` | `9aff63960c90a5f3dc204acdd2fbe40d5643fb49090fc0414323630eef70e9ea` |
-| `shared_o2.so` | `cb55668bdc8056155ddb26023a4ae95a6ac5d45f8988db59c9761da4b90acf32` |
-| `shared_od.dll` | `c3fd57ddb7e47509993cffdcb5ca1ec959ef6e0850703c01ed468530081d5f5a` |
-| `shared_od.pdb` | `b061a56ea7254ebdfea8b5060b034752eebd8f70df80f1510e4b3f2bc96910b9` |
+| `shared_o0.so` | `4c69505cd906835369c16a4db84f480339465029918e452cb022123674d2f22c` |
+| `shared_o1.dll` | `2bf6c0d698a355c0260dab7b39e6169b6f76a276d55105c32e4006f15738fee7` |
+| `shared_o1.pdb` | `9c6b033ce7bba978341478d1b78cd146f7f345d64aab8b48c1dc9852064bb1e7` |
+| `shared_o1.so` | `18da0b1b7596f143e9d0ccc8580eb0042f5a374b1326f8a688c728859ca596d3` |
+| `shared_o2.dll` | `5c3eadb274845e3adaa18da92f526a1d62ad0a999b77c8e266165f08452ff2a5` |
+| `shared_o2.pdb` | `f092f026b302b0379aa031b33b203f74fea42a1119dbaac7397f21aa5c597caa` |
+| `shared_o2.so` | `8755cbf8eb3609e4c3d0470affbf18952a3e15d485df0ad60b9e482ada7fdcba` |
+| `shared_od.dll` | `8924141953747f734f879f8c2f8a73f4a77625a5c68d37b5dd7bae691717913a` |
+| `shared_od.pdb` | `2a6d1ab06e94fa7bf47efbb14aa8e09f8216aca7d8577132a802c5123cd4b68a` |
 
 Locals in the frame whose types the debug information has: an object with a constructor, an array,
 two objects of two scopes (in the same bytes when optimized by g++), a union, scalars whose address

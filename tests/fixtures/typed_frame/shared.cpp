@@ -20,3 +20,5 @@ struct Big{ll p,q;int r,s;};
 NI void tag(Big*b,int n){G+=n;b->p+=n;}
 // One frame register, `rbp`, that the unwind codes do not name (cl /O1).
 X ll r_tags(int n){ll r=0;Lock whole;whole.owner=1;whole.stamp=2;{Big one;one.p=11;one.q=12;one.s=13;tag(&one,101);r+=one.s;tag(&one,101);}{Big two;tag(&two,102);Big three=two;three.r=31;three.s=32;tag(&three,103);r+=three.r;}{Big four;four.q=41;four.r=42;tag(&four,104);r+=four.q;}lk(&whole,n);return r;}
+// Named as the text names its own values.
+X ll r_named(int n){Lock v2;lk(&v2,n);Pos end;ps(&end,n);return un(v2)+end.id;}

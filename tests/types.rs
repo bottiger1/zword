@@ -4193,6 +4193,9 @@ fn shared_frame_bytes_have_the_name_of_their_variable() {
                 assert!(!shown("first") && !shown(inlined), "{build}: {text}");
             }
         }
+        // `v2` is a name the text gives its own values.
+        let text = readable(&store, &id, "r_named");
+        assert!(!text.contains("frame.v2"), "{build}: {text}");
         let text = readable(&store, &id, "r_tags");
         let mut calls = 0;
         for line in text.lines() {
