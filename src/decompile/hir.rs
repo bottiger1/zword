@@ -1241,6 +1241,10 @@ pub struct Function {
     /// a call or jump (`xmm_results::Sites::shared`): no result is certain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sysv_float_shared: bool,
+    /// What the code says of the result where RAX is set for a return alone
+    /// on every path to it (`return_type::rax_result`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rax_result: Option<super::return_type::RaxResult>,
     /// System V: the result proven to span two registers
     /// (`xmm_results::Sites::pair`); its second register is observed at
     /// every return.
