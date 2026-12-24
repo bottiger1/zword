@@ -622,3 +622,32 @@ fn a_result_is_kept_over_every_call_that_leaves_it() {
     assert_eq!(result_kept_at(joined(note()), &[0x9000]), [0x10, 0x20]);
     assert!(result_kept_at(joined(other()), &[0x9000]).is_empty());
 }
+
+/// `int n = s->n += k; float v = half(x); if (k) return (int)v; return n;`:
+/// GCC knows that `half` leaves EAX alone and returns the sum it stored.
+/// Another return hands back what was made for it alone, so the function
+/// returns an integer. Without such a return the number `half` left in XMM0
+/// may be the result.
+#[test]
+fn a_function_that_returns_an_integer_keeps_it_over_the_call() {
+    use crate::decompile::ssa_build::tests::{block, branch};
+    let blocks = |other: Vec<Effect>| {
+        vec![
+            block(
+                0,
+                &[0x20, 0x10],
+                vec![
+                    write("rax", load(based("rsp", 0))),
+                    write("rcx", read("rax")),
+                    call(CallConvention::SysvAmd64, None),
+                    branch(0x20, Some("e")),
+                ],
+            ),
+            block(0x10, &[], other),
+            block(0x20, &[], vec![ret()]),
+        ]
+    };
+    let made = vec![write("rax", read("rdx")), ret()];
+    assert_eq!(result_kept_at(blocks(made), &[0x9000]), [2]);
+    assert!(result_kept_at(blocks(vec![ret()]), &[0x9000]).is_empty());
+}

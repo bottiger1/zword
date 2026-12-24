@@ -963,7 +963,8 @@ pub(crate) enum LeavesResult {
 /// set it, which removes a stack argument. After a call of another an
 /// instruction that is no return reads that value, and so does a return
 /// where RAX was set for it alone
-/// (`decompile::tail_results::made_for_the_return`). Where else only a
+/// (`decompile::tail_results::made_for_the_return`), here or at another
+/// return: the function returns an integer then. Where else only a
 /// return may read it, RAX stays what the call left there, its result as
 /// far as the return can tell: the callee may return in XMM0.
 pub(crate) fn keep_result(ir: &mut FunctionIr, kept: &BTreeMap<u64, LeavesResult>) {
@@ -980,6 +981,23 @@ pub(crate) fn keep_result(ir: &mut FunctionIr, kept: &BTreeMap<u64, LeavesResult
                     if slice.root == "rax")
             })
     };
+    let passed = |address| kept.contains_key(&address);
+    // Whether some return hands back what RAX was set to for it alone.
+    let integer = std::cell::OnceCell::new();
+    let returns_integer = |convention: CallConvention| {
+        *integer.get_or_init(|| {
+            (ir.blocks.iter().enumerate()).any(|(position, block)| {
+                let mut returns = block.instructions.iter().enumerate();
+                returns.any(|(at, instruction)| {
+                    (instruction.effects.iter())
+                        .any(|effect| matches!(effect, Effect::Return { .. }))
+                        && crate::decompile::tail_results::made_for_the_return(
+                            ir, position, at, convention, &passed,
+                        )
+                })
+            })
+        })
+    };
     // Whether RAX is the function's own result at a return after the call.
     let own_result = |position: usize, at: usize| {
         let Some(Effect::AbiCall {
@@ -994,13 +1012,16 @@ pub(crate) fn keep_result(ir: &mut FunctionIr, kept: &BTreeMap<u64, LeavesResult
             Some(LeavesResult::Nothing) => {
                 !crate::decompile::tail_results::popped(ir, position, at)
             }
-            Some(LeavesResult::Unknown) => crate::decompile::tail_results::made_for_the_return(
-                ir,
-                position,
-                at,
-                *convention,
-                &|address| kept.contains_key(&address),
-            ),
+            Some(LeavesResult::Unknown) => {
+                crate::decompile::tail_results::made_for_the_return(
+                    ir,
+                    position,
+                    at,
+                    *convention,
+                    &passed,
+                ) || returns_integer(*convention)
+                    && !crate::decompile::tail_results::popped(ir, position, at)
+            }
             Some(LeavesResult::Stated) | None => false,
         }
     };
