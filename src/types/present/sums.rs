@@ -265,10 +265,6 @@ const NEAR_ELEMENTS: u64 = 1024;
 /// The same for data that only may have an array in it.
 const NEAR_UNKNOWN: u64 = 64;
 
-/// How many elements before the end of an array's first one an address is
-/// taken as that of the array: the indices of one mostly start at 0 or 1.
-const FIRST_ELEMENTS: u64 = 9;
-
 /// Whether these are the ends of an integer type.
 fn whole_width((low, high): (i64, i64)) -> bool {
     let unsigned = low == 0 && [8, 16, 32].iter().any(|bits| high == (1 << bits) - 1);
@@ -360,108 +356,123 @@ impl Context<'_> {
 
     /// Where the one global array starts that `address` can be of, when the
     /// code adds an index of `scale` bytes a step to it that it does not
-    /// bound. That of `b[i - k]` is `k` elements before `b`, wherever that
-    /// is, and that of `b[i]` with `i` counted up to 0 is the end of `b`. So
-    /// none is told from its place alone: another array near enough that has
-    /// such elements with such a member, or data nothing is known of, leaves
-    /// the address a number.
+    /// bound. The address of `b[i - k]` is `k` elements before `b`, wherever
+    /// that is, and that of `b[i]` with `i` counted up to 0 is the end of
+    /// `b`. So an address before an array names none, whatever is there; and
+    /// one in the first element of an array names that array only where
+    /// nothing right before it and nothing behind it, of any type, can have
+    /// such elements ([`Context::may_index`]).
     fn only_array(&self, address: u64, scale: i64, size: u64, touched: &[Touched]) -> Option<u64> {
         let stride = u64::try_from(scale).ok()?;
         if stride < 2 || size > stride {
             return None;
         }
-        let two = stride.checked_mul(2)?;
-        let float = touched
-            .iter()
-            .any(|touched| touched.delta == 0 && touched.float);
-        let near = address.checked_add(stride.checked_mul(NEAR_ELEMENTS)?)?;
+        let (start, global) = self.enclosing(address)?;
+        let Ty::Array { of, .. } = self.strip(&global.ty) else {
+            return None;
+        };
+        if address - start >= stride
+            || global.size != global.whole
+            || self.size_of(&of) != Some(stride)
+        {
+            return None;
+        }
+        let elements = (address, stride, size, touched);
         let starts = global_starts(self.set);
-        // The debug information has every array this function's source sees.
-        let recorded = (self.set)
-            .get(store::SIGNATURE, &annotations::address_key(self.entry))
-            .is_some_and(|entry| store::unpack(&entry.value)["source"] == store::DEBUG_INFO);
-        // Some(true) for such an array, None for what may have one.
-        let array = |from: u64, to: u64| {
-            if to.saturating_sub(from) < two {
-                return Some(false);
-            }
-            let other = self.globals.get(&from)?;
-            // What has no name there is of code without debug information,
-            // or a string or a table of a `switch`.
-            let behind = from.saturating_add(other.size);
-            // Less than 16 bytes before a multiple of 16 are padding.
-            let padding = to.is_multiple_of(16) && to.saturating_sub(behind) < 16;
-            if to.saturating_sub(behind) >= two
-                && !padding
-                && !(recorded && stride > 4 && !(behind..to).contains(&address))
-            {
-                return None;
-            }
-            if other.size < two {
-                return Some(false);
-            }
-            match self.strip(&other.ty) {
-                Ty::Array { of, .. } if self.size_of(&of) == Some(stride) => {
-                    let into = (i128::from(address) - i128::from(from)).rem_euclid(scale.into());
-                    let member = layout::scaled_member_at(
-                        &of,
-                        i64::try_from(into).ok()?,
-                        &[scale],
-                        Some(size),
-                        touched,
-                        &[],
-                        &self.abi,
-                        &self.resolvers,
-                    );
-                    Some(member.is_some())
-                }
-                _ if self.has_array(&other.ty, (stride, size, float), &mut 0) => None,
-                _ => Some(false),
-            }
-        };
-        let first = *starts.range(..=address).next_back()?;
-        // The end of the one before.
-        let first = match starts.range(..first).next_back() {
-            Some(&before) if address - first < stride => before,
-            _ => first,
-        };
-        let mut found = None;
-        let mut starts = starts.range(first..near).copied().peekable();
-        while let Some(from) = starts.next() {
-            let to = starts.peek().copied().unwrap_or(near);
-            let one = match array(from, to) {
-                None if from.saturating_sub(address) > stride * NEAR_UNKNOWN => false,
-                one => one?,
-            };
-            if one && found.replace(from).is_some() {
+        // What `b[n + i]` with `i` below 0 is of.
+        if let Some(&before) = starts.range(..start).next_back()
+            && self.may_index(before, start, elements)
+        {
+            return None;
+        }
+        let near = address.checked_add(stride.checked_mul(NEAR_ELEMENTS)?)?;
+        // A long array may reach further.
+        let behind = start.checked_add(global.size)?.min(near);
+        let mut others = starts.range(behind..near).copied().peekable();
+        while let Some(from) = others.next() {
+            let to = others.peek().copied().unwrap_or(near);
+            if self.may_index(from, to, elements) {
                 return None;
             }
         }
-        let start = found?;
-        let global = self.globals.get(&start)?;
-        // Elements the code can have an index from: it is in the first one,
-        // or a few before.
-        let last = start.checked_add(stride)?;
-        (address < last && last - address <= stride * FIRST_ELEMENTS && global.size == global.whole)
-            .then_some(start)
+        Some(start)
+    }
+
+    /// Whether the object at `from`, before the next one at `to`, may have an
+    /// array an index of `stride` bytes a step is of that reads `size` bytes
+    /// at `address`. The kind of number read says nothing: compilers move a
+    /// `float` as an integer.
+    fn may_index(
+        &self,
+        from: u64,
+        to: u64,
+        (address, stride, size, touched): (u64, u64, u64, &[Touched]),
+    ) -> bool {
+        let far = from.saturating_sub(address) > stride * NEAR_UNKNOWN;
+        let Some(other) = self.globals.get(&from) else {
+            // Without a type.
+            return !far;
+        };
+        // What has no name behind it is of code without debug information, or
+        // a string or a table of a `switch`; less than 16 bytes before a
+        // multiple of 16 are padding.
+        let unnamed = to.saturating_sub(from.saturating_add(other.size));
+        if unnamed >= stride && !(to.is_multiple_of(16) && unnamed < 16) && !far {
+            // The debug information has every array this function's source sees.
+            let recorded = (self.set)
+                .get(store::SIGNATURE, &annotations::address_key(self.entry))
+                .is_some_and(|entry| store::unpack(&entry.value)["source"] == store::DEBUG_INFO);
+            if !recorded {
+                return true;
+            }
+        }
+        if let Ty::Array { of, .. } = self.strip(&other.ty)
+            && self.size_of(&of) == Some(stride)
+        {
+            // Whether an element has something of that size there.
+            let into = (i128::from(address) - i128::from(from)).rem_euclid(i128::from(stride));
+            let any: Vec<Touched> = touched
+                .iter()
+                .map(|touched| Touched {
+                    float: false,
+                    moved: true,
+                    ..*touched
+                })
+                .collect();
+            let (Ok(into), Ok(scale)) = (i64::try_from(into), i64::try_from(stride)) else {
+                return true;
+            };
+            return layout::scaled_member_at(
+                &of,
+                into,
+                &[scale],
+                Some(size),
+                &any,
+                &[],
+                &self.abi,
+                &self.resolvers,
+            )
+            .is_some();
+        }
+        self.has_array(&other.ty, (stride, size), &mut 0)
     }
 
     /// Whether `ty` has an array in it an index of `stride` bytes a step may
-    /// be of, where `size` bytes are read, a floating number with `float`.
-    fn has_array(&self, ty: &Ty, (stride, size, float): (u64, u64, bool), steps: &mut u32) -> bool {
+    /// be of, where `size` bytes are read.
+    fn has_array(&self, ty: &Ty, (stride, size): (u64, u64), steps: &mut u32) -> bool {
         *steps += 1;
         if *steps > 256 {
             return true;
         }
         match self.strip(ty) {
             Ty::Array { of, .. } => {
-                let steps_over = self
-                    .size_of(&of)
-                    .is_none_or(|size| size != 0 && stride.is_multiple_of(size));
-                // A table of pointers is not read as a `float`.
+                let element = self.size_of(&of);
+                let steps_over =
+                    element.is_none_or(|element| element != 0 && stride.is_multiple_of(element));
+                // Several elements may be moved at once.
                 let read = self.aggregate(&of).is_some()
-                    || self.size_of(&of) == Some(size) && self.floating(&of) == float;
-                steps_over && read || self.has_array(&of, (stride, size, float), steps)
+                    || element.is_none_or(|element| element != 0 && size.is_multiple_of(element));
+                steps_over && read || self.has_array(&of, (stride, size), steps)
             }
             ty @ Ty::Named {
                 kind: DefKind::Struct | DefKind::Union,
@@ -469,7 +480,7 @@ impl Context<'_> {
             } => self.aggregate(&ty).is_none_or(|def| {
                 def.members_cut
                     || (def.fields.iter())
-                        .any(|field| self.has_array(&field.ty, (stride, size, float), steps))
+                        .any(|field| self.has_array(&field.ty, (stride, size), steps))
             }),
             _ => false,
         }

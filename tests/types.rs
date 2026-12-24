@@ -2612,8 +2612,9 @@ fn loaded_values_have_the_declared_type() {
     for (name, holds, never) in [
         ("push", &["g_step = &g_spare_step;"][..], &[][..]),
         ("push_behind", &["s->next = &g_spare_step;"], &[]),
-        ("rate_factor", &["g_rates[i].factor"], &[]),
-        ("set_other", &["g_others[(uint64_t)i].c = v;"], &[]),
+        // The arrays of `int`s behind may be read in such steps too.
+        ("rate_factor", &[], &["g_low[", "g_high["]),
+        ("set_other", &[], &["g_low[", "g_high["]),
         // Eight bytes before the array.
         ("rate_step", &[], &["g_rates["]),
         // An `int` read as a `float` is not named as one.
@@ -2621,6 +2622,98 @@ fn loaded_values_have_the_declared_type() {
     ] {
         check("msvc", &msvc, name, holds, never);
     }
+}
+
+/// `typed_neighbours`: `g_grid[r * 4]` of `float`s right before an array of
+/// structures of 16 bytes is no element of that one, and an element of the
+/// structures is only named where nothing before or behind them can be read
+/// alike, be it of another kind, as large as one element or without a type.
+#[test]
+fn an_element_is_of_the_array_its_address_lies_in() {
+    let scratch = fixtures::Scratch::new("types-neighbours");
+    let store = scratch.0.join("store");
+    let text = |files: &[String], name: &str| {
+        let files: Vec<PathBuf> = (files.iter())
+            .map(|file| {
+                fixture(
+                    &format!("../typed_neighbours/{file}"),
+                    &scratch.0.join("in"),
+                )
+            })
+            .collect();
+        let mut arguments = vec!["types-load"];
+        arguments.extend(files.iter().map(|file| file.to_str().unwrap()));
+        let loaded = run(&store, &arguments);
+        let id = loaded["binary_id"].as_str().unwrap();
+        // The image has no exports.
+        let arguments = ["decompile", id, name, "--readable", "--assume-entry"];
+        let found = run(&store, &arguments);
+        let text = found["pseudocode"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{files:?} {name}: {found}"))
+            .to_owned();
+        assert!(
+            text.contains(&format!("{name}(")),
+            "{files:?} {name}: {text}"
+        );
+        text
+    };
+    let of_tasks = ["serial", "state", "title", "state_before", "state_behind"];
+    // The functions of each image that read or write the first array, and the
+    // names of the other.
+    let cases: [(u32, &[&str], &[&str]); 4] = [
+        (
+            1,
+            &["row", "row_loop", "set_row", "row_before", "row_behind"],
+            &["g_tasks[", ".serial", ".state", ".title"],
+        ),
+        (
+            2,
+            &["third", "set_third", "third_from_end"],
+            &["g_pairs[", ".left", ".right"],
+        ),
+        (
+            3,
+            &["range_last", "range_last_before"],
+            &["g_tasks[", ".serial", ".state", ".title"],
+        ),
+        (4, &["plain"], &["g_tasks[", ".serial", ".state", ".title"]),
+    ];
+    for (case, names, never) in cases {
+        for files in [
+            vec![format!("n{case}.dll"), format!("n{case}.pdb")],
+            vec![format!("n{case}.so")],
+        ] {
+            let first = |name: &str| text(&files, name);
+            for name in names {
+                let text = first(name);
+                for never in never {
+                    assert!(!text.contains(never), "{files:?} {name}: {text}");
+                }
+            }
+            // `g_tasks[i]` is named as nothing else.
+            let other = ["g_grid[", "g_range[", "g_plain["];
+            for name in of_tasks.iter().filter(|_| case != 2) {
+                let text = first(name);
+                for never in other {
+                    assert!(!text.contains(never), "{files:?} {name}: {text}");
+                }
+            }
+        }
+    }
+    // Numbers alone before and behind: no other array can be meant.
+    let files = ["n5.dll", "n5.pdb"].map(str::to_owned);
+    for (name, holds) in [
+        ("serial", "g_tasks[i].serial"),
+        ("state", "g_tasks[i].state"),
+        ("title", "g_tasks[i].title"),
+    ] {
+        let text = text(&files, name);
+        assert!(text.contains(holds), "{name}: {text}");
+    }
+    // The address is that of an element before the array.
+    let before = text(&files, "state_before");
+    assert!(!before.contains("g_tasks["), "{before}");
 }
 
 /// `pair_number`: a member of a two-register result holds the bits of its
