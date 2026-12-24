@@ -430,6 +430,117 @@ fn only_the_store_into_the_argument_slot_is_left_out_with_its_stack_argument() {
 }
 
 #[test]
+fn the_stack_cookie_keeps_no_argument_store_in_the_text() {
+    // `rsp -= 0x38; [rsp+0x30] = *0x5000 ^ (rsp + mixed); [rsp+0x20] = r10;
+    // f(1, 2, 3, 4, r10)`. Mixed with the stack pointer itself this is the
+    // stack cookie: no object of the function starts where the callee's own
+    // home space does, so nothing reaches the argument slot by it. A mixed
+    // address between the home space and the slot may be the encoded
+    // address of a local that reaches it.
+    use crate::decompile::ssa_build::tests::add;
+    let printed = |mixed: u64| {
+        let ir = function(vec![block(
+            0,
+            &[],
+            vec![
+                write("rsp", add(read("rsp"), constant((-0x38i64) as u64))),
+                write(
+                    "rax",
+                    crate::ir::Value::Binary {
+                        op: crate::ir::BinaryOp::Xor,
+                        left: Box::new(load(absolute(0x5000))),
+                        right: Box::new(add(read("rsp"), constant(mixed))),
+                        bits: 64,
+                    },
+                ),
+                store(based("rsp", 0x30), read("rax")),
+                store(based("rsp", 0x20), read("r10")),
+                write("r9", constant(4)),
+                write("r8", constant(3)),
+                write("rdx", constant(2)),
+                write("rcx", constant(1)),
+                call(CallConvention::MicrosoftX64, None),
+                write("rsp", add(read("rsp"), constant(0x38))),
+                ret(),
+            ],
+        )]);
+        checked("cookie", &ir, "pe").1
+    };
+    let cookie = printed(0);
+    assert!(
+        cookie.contains("sub_9000(1, 2, 3, 4, /*?*/ r10)") && !cookie.contains("= r10;"),
+        "{cookie}"
+    );
+    for mixed in [8, 0x20, 0x27] {
+        let object = printed(mixed);
+        assert!(
+            object.contains("*(uint64_t*)(rsp - 0x18) = r10;"),
+            "{mixed:#x}:\n{object}"
+        );
+    }
+    let above = printed(0x28);
+    assert!(!above.contains("= r10;"), "{above}");
+}
+
+#[test]
+fn a_cookie_left_in_a_register_reads_no_argument_store() {
+    // `rax = *0x5000 ^ (rsp + mixed)`, or `rdx` where `rcx` is not 0, is
+    // still in rax at the call that has `r10` as its fifth argument. A
+    // callee reads no frame through the cookie; the encoded address of a
+    // local below the slot could reach it.
+    use crate::decompile::ssa_build::tests::add;
+    let printed = |mixed: u64| {
+        let ir = function(vec![
+            block(
+                0,
+                &[1, 2],
+                vec![
+                    write("rsp", add(read("rsp"), constant((-0x38i64) as u64))),
+                    write(
+                        "rax",
+                        crate::ir::Value::Binary {
+                            op: crate::ir::BinaryOp::Xor,
+                            left: Box::new(load(absolute(0x5000))),
+                            right: Box::new(add(read("rsp"), constant(mixed))),
+                            bits: 64,
+                        },
+                    ),
+                    store(based("rsp", 0x30), read("rax")),
+                    compare(read("rcx"), constant(0)),
+                    branch(0x20, Some("e")),
+                ],
+            ),
+            block(1, &[2], vec![write("rax", read("rdx"))]),
+            block(
+                2,
+                &[],
+                vec![
+                    store(based("rsp", 0x20), read("r10")),
+                    write("r9", constant(4)),
+                    write("r8", constant(3)),
+                    write("rdx", constant(2)),
+                    write("rcx", constant(1)),
+                    call(CallConvention::MicrosoftX64, None),
+                    write("rsp", add(read("rsp"), constant(0x38))),
+                    ret(),
+                ],
+            ),
+        ]);
+        checked("joined cookie", &ir, "pe").1
+    };
+    let cookie = printed(0);
+    assert!(
+        cookie.contains("sub_9000(1, 2, 3, 4, /*?*/ r10)") && !cookie.contains("= r10;"),
+        "{cookie}"
+    );
+    let object = printed(8);
+    assert!(
+        object.contains("*(uint64_t*)(rsp - 0x18) = r10;"),
+        "{object}"
+    );
+}
+
+#[test]
 fn a_run_of_stores_is_chained_eight_at_a_time() {
     // Ten stores of 0 to `rcx + 8 * i`: the first eight print as one
     // chained assignment, the last two as a second one.
