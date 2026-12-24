@@ -1022,6 +1022,7 @@ pub(crate) fn keep_result(ir: &mut FunctionIr, kept: &BTreeMap<u64, LeavesResult
                 tail_results::made_for_the_return(ir, position, at, *convention, &passed)
                     || returns_integer(*convention)
                         && !tail_results::popped(ir, position, at)
+                        && !tail_results::never_set(ir, position, at, &passed)
             }
             Some(LeavesResult::Stated) | None => false,
         }

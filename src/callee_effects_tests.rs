@@ -692,3 +692,40 @@ fn a_function_that_returns_an_integer_keeps_it_over_the_call() {
     assert_eq!(result_kept_at(blocks(made), &[0x9000]), [2]);
     assert!(result_kept_at(blocks(vec![ret()]), &[0x9000]).is_empty());
 }
+
+/// `if (k) return half(x);` beside `return 5;` in a function without a
+/// return there: RAX holds what it held at the entry, which is no result,
+/// also where another return shows that the function returns an integer.
+#[test]
+fn what_rax_held_at_the_entry_is_no_result() {
+    use crate::decompile::ssa_build::tests::{block, branch};
+    let kept = |set: bool| {
+        let mut blocks = vec![
+            block(0, &[0x20, 0x10], vec![branch(0x20, Some("e"))]),
+            block(0x10, &[], vec![write("rax", read("rdx")), ret()]),
+            block(
+                0x20,
+                &[],
+                vec![call(CallConvention::SysvAmd64, None), ret()],
+            ),
+        ];
+        if set {
+            blocks[0] = block(
+                0,
+                &[0x20, 0x10],
+                vec![
+                    write("rax", read("rsi")),
+                    write("rcx", read("rax")),
+                    branch(0x20, Some("e")),
+                ],
+            );
+        }
+        let mut ir = program(Vec::new());
+        ir.blocks = blocks;
+        let callee = LeavesResult::Unknown { floats: 1 };
+        keep_result(&mut ir, &BTreeMap::from([(0x9000, callee)]));
+        kept_registers(&ir.blocks[2].instructions[0].effects) == ["rax"]
+    };
+    assert!(kept(true));
+    assert!(!kept(false));
+}

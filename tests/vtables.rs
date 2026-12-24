@@ -191,7 +191,17 @@ fn every_slot_of_a_microsoft_abi_image_is_listed() {
     assert_eq!(tables.len(), 15);
     for row in &all {
         assert_eq!(row.source, "msvc_rtti", "{row:?}");
-        assert_eq!(row.name, format!("{}::slot_{}", row.class, row.slot));
+        // Slot N of a second table is not the function slot N of the first
+        // one is: its name says which table it is in.
+        let first = table(&all, &row.class, "0");
+        let other = first
+            .iter()
+            .any(|first| first.slot == row.slot && first.function != row.function);
+        let at = match row.offset.parse::<u64>().unwrap() {
+            offset if offset != 0 && other => format!("_at_{offset:#x}"),
+            _ => String::new(),
+        };
+        assert_eq!(row.name, format!("{}::slot_{}{at}", row.class, row.slot));
         assert_eq!(row.defined_by, "-", "{row:?}");
         let entry = if row.slot == 0 {
             "observed"

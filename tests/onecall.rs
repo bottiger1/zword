@@ -2053,7 +2053,11 @@ fn a_callee_s_slot_calls_decide_what_its_result_registers_hold() {
         );
         assert!(text.contains(line), "{function}: {line:?} in {text}");
         assert!(
-            text.contains("// return type: unknown (RAX, or XMM0 from sub_140001000())\n"),
+            // `scale` never writes RAX: what it holds is not its result.
+            text.contains(
+                "// return type: unknown (RAX as it was before a call that does not write it, \
+                 or XMM0 as that call leaves it)\n"
+            ),
             "{function}: {text}"
         );
     };

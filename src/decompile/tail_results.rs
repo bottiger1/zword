@@ -72,22 +72,8 @@ pub(crate) fn made_for_the_return(
     convention: CallConvention,
     keeps: &dyn Fn(u64) -> Option<u8>,
 ) -> bool {
-    let position: BTreeMap<u64, usize> = ir
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(position, block)| (block.start, position))
-        .collect();
-    let mut from = vec![Vec::new(); ir.blocks.len()];
-    for (at, block) in ir.blocks.iter().enumerate() {
-        for next in block
-            .successors
-            .iter()
-            .filter_map(|next| position.get(next))
-        {
-            from[*next].push(at);
-        }
-    }
+    let position = positions(ir);
+    let from = predecessors(ir, &position);
     // Back to each instruction that wrote RAX.
     let mut made = Vec::new();
     let mut whole = vec![false; ir.blocks.len()];
@@ -160,6 +146,68 @@ pub(crate) fn made_for_the_return(
         }
     }
     !made.is_empty()
+}
+
+fn positions(ir: &FunctionIr) -> BTreeMap<u64, usize> {
+    ir.blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect()
+}
+
+fn predecessors(ir: &FunctionIr, position: &BTreeMap<u64, usize>) -> Vec<Vec<usize>> {
+    let mut from = vec![Vec::new(); ir.blocks.len()];
+    for (at, block) in ir.blocks.iter().enumerate() {
+        for next in block
+            .successors
+            .iter()
+            .filter_map(|next| position.get(next))
+        {
+            from[*next].push(at);
+        }
+    }
+    from
+}
+
+/// Whether RAX may still hold before the instruction at `before` of the block
+/// at `block` what it held at the entry, which is no result: an instruction
+/// or a call that is not one `keeps` names has not set it on some path.
+pub(crate) fn never_set(
+    ir: &FunctionIr,
+    block: usize,
+    before: usize,
+    keeps: &dyn Fn(u64) -> Option<u8>,
+) -> bool {
+    let from = predecessors(ir, &positions(ir));
+    let sets = |instruction: &InstructionIr| {
+        let call = instruction
+            .effects
+            .iter()
+            .any(|effect| direct_call(effect).is_some());
+        match use_of_rax(ir, instruction, keeps) {
+            Rax::Written { .. } => true,
+            Rax::Untouched => false,
+            // `call rax` sets it, an instruction not known may not.
+            Rax::Read => call,
+        }
+    };
+    let mut whole = vec![false; ir.blocks.len()];
+    let mut work = vec![(block, before)];
+    while let Some((block, before)) = work.pop() {
+        if ir.blocks[block].instructions[..before].iter().any(sets) {
+            continue;
+        }
+        if from[block].is_empty() || ir.blocks[block].start == ir.entry {
+            return true;
+        }
+        for &earlier in &from[block] {
+            if !std::mem::replace(&mut whole[earlier], true) {
+                work.push((earlier, ir.blocks[earlier].instructions.len()));
+            }
+        }
+    }
+    false
 }
 
 /// What an instruction does with RAX.
