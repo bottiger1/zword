@@ -915,6 +915,17 @@ fn convert_entries(
                 }));
             }
         }
+        if functions == 1 {
+            for slot in info.frame_slots.get(&function.low).into_iter().flatten() {
+                let mut row = json!({
+                    "offset": slot.offset,
+                    "name": slot.name,
+                    "type": store::ty_to_json(&slot.ty),
+                });
+                row["live"] = json!(slot.live.as_deref().unwrap_or_default());
+                slots.push(row);
+            }
+        }
         if !slots.is_empty() {
             value["slots"] = json!(slots);
             if assumed {
@@ -1337,6 +1348,7 @@ pub fn load_debug_info_with_display(
             if let Ok(image) = object::File::parse(&binary_file) {
                 give_room(&mut info, &image);
             }
+            super::frame_slots::place(&mut info, &binary_file);
             (info, file_identity, Vec::new())
         } else if head.starts_with(b"\x7fELF") {
             if target.format != "elf" {

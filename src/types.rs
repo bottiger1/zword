@@ -25,6 +25,7 @@ pub mod cli;
 pub mod debug;
 pub mod dwarf;
 pub mod flow;
+mod frame_slots;
 pub mod layout;
 mod linear;
 pub mod model;

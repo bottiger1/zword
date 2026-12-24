@@ -5,6 +5,8 @@
 //! own. Every producer bounds what it builds with the limits below; a value
 //! that would exceed one is cut and the cut is reported as a problem.
 
+use std::collections::BTreeMap;
+
 /// Nesting of one type expression (pointer to array of pointer ...).
 pub const MAX_TYPE_DEPTH: usize = 32;
 /// Fields of one struct or union, enumerators of one enum, parameters of one
@@ -528,6 +530,39 @@ pub struct DebugInfo {
     pub problem_count: usize,
     /// A bound was reached: the result is cut.
     pub truncated: bool,
+    /// The locals a PDB places in its functions' frames, by entry; `None`
+    /// where more than one function starts.
+    pub frames: BTreeMap<u64, Option<Frame>>,
+    /// The same from the stack pointer at entry (`super::frame_slots`).
+    pub frame_slots: BTreeMap<u64, Vec<FrameSlot>>,
+}
+
+/// The frame locals of one function.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Frame {
+    pub locals: Vec<FrameLocal>,
+}
+
+/// A local variable at an offset from a register of the function's body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameLocal {
+    pub name: String,
+    pub ty: Ty,
+    pub base: &'static str,
+    pub offset: i64,
+    /// The code (first byte, one past the last) in which the bytes hold it;
+    /// `None` for the whole function.
+    pub live: Option<Vec<(u64, u64)>>,
+}
+
+/// A local variable at an offset from the stack pointer at entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameSlot {
+    pub name: String,
+    pub ty: Ty,
+    pub offset: i64,
+    /// [`FrameLocal::live`].
+    pub live: Option<Vec<(u64, u64)>>,
 }
 
 impl DebugInfo {

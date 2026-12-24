@@ -886,7 +886,7 @@ fn structure_of(
     for (&offset, object) in &named {
         fields.push((
             offset,
-            format!("{} obj_{}", object.spelled, offset_name(offset)),
+            object.declaration(&offset_name(offset)),
             object.bytes,
         ));
     }
@@ -901,8 +901,13 @@ fn structure_of(
     let taken = objects
         .iter()
         .map(|&(start, _)| start)
-        .chain(named.keys().copied())
         .map(|start| format!("obj_{}", offset_name(start)))
+        .chain(
+            named
+                .iter()
+                .filter(|(_, object)| object.variable.is_none())
+                .map(|(&start, object)| object.name(&offset_name(start))),
+        )
         .chain(
             slots
                 .keys()
@@ -946,7 +951,7 @@ fn structure_of(
         let line = &lines[occurrence.line];
         let object = named_at(offset).map(|(start, object)| {
             (
-                format!("frame.obj_{}", offset_name(start)),
+                format!("frame.{}", object.name(&offset_name(start))),
                 offset - start,
                 object,
             )

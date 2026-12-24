@@ -14,9 +14,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 
 use crate::types::model::{
-    DebugIdentity, DebugInfo, DebugLimits, DefKind, Encoding, Field, Function, Global, Location,
-    MAX_MEMBER_ADDRESSES, MAX_MEMBERS, MAX_TYPE_DEPTH, MAX_VIRTUALS, PublicFunction, Signature, Ty,
-    TypeDef, Variable, Virtual, debug_name,
+    DebugIdentity, DebugInfo, DebugLimits, DefKind, Encoding, Field, Frame, FrameLocal, Function,
+    Global, Location, MAX_MEMBER_ADDRESSES, MAX_MEMBERS, MAX_TYPE_DEPTH, MAX_VIRTUALS,
+    PublicFunction, Signature, Ty, TypeDef, Variable, Virtual, debug_name,
 };
 
 /// Where the PE puts its sections: PDB symbols give section:offset;
@@ -1851,6 +1851,25 @@ struct VarRec {
     entry: Option<u16>,
     /// The scope (procedure or block) the record is in.
     scope: u32,
+    /// Its place in the frame.
+    frame: Option<FramePlace>,
+    /// Live ranges say where it is.
+    ranged: bool,
+}
+
+/// A register of the function's body, the offset from it, and the code in
+/// which the bytes there hold the variable (`None`: its whole scope).
+type FramePlace = (&'static str, i64, Option<Vec<(u64, u64)>>);
+
+/// The base register of a frame place of an x64 function.
+fn frame_base(location: &Location) -> Option<(&'static str, i64)> {
+    let Location::Frame { base, offset } = location else {
+        return None;
+    };
+    let base = ["rsp", "rbp", "r13"]
+        .into_iter()
+        .find(|known| known == base)?;
+    Some((base, *offset))
 }
 
 struct ProcBuild {
@@ -1901,6 +1920,8 @@ struct Ctx<'a> {
     /// its functions may have lost parameters, and the parameter records
     /// need not come in the prototype's order.
     ltcg: bool,
+    /// The code of the blocks of the module being read, by scope.
+    blocks: HashMap<u32, (u64, u64)>,
 }
 
 impl<'a> Ctx<'a> {
@@ -2111,7 +2132,64 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn push_var(&mut self, cur: &mut Option<ProcBuild>, rec: VarRec) {
+    /// The one place in the frame the live ranges of `p` name.
+    fn frame_place(&self, p: &PendingLocal, pb: &ProcBuild) -> Option<FramePlace> {
+        let mut place: Option<(&'static str, i64)> = None;
+        let mut live = Some(Vec::new());
+        for &(kind, body) in &p.ranges {
+            let mut c = Cur::new(body);
+            let (at, whole) = match kind {
+                S_DEFRANGE_FRAMEPOINTER_REL | S_DEFRANGE_FRAMEPOINTER_REL_FULL_SCOPE => {
+                    let code = (pb.frame_flags? >> 14) & 3;
+                    let base = frame_register(self.machine, code)?;
+                    let whole = kind == S_DEFRANGE_FRAMEPOINTER_REL_FULL_SCOPE;
+                    ((base, i64::from(c.i32()?)), whole)
+                }
+                S_DEFRANGE_REGISTER_REL => {
+                    let (reg, flags, off) = (c.u16()?, c.u16()?, c.i32()?);
+                    if flags != 0 {
+                        return None;
+                    }
+                    let location = register_relative(self.machine, reg, off);
+                    (frame_base(&location)?, false)
+                }
+                // A register holds it there, not the frame.
+                S_DEFRANGE_REGISTER => continue,
+                _ => return None,
+            };
+            if place.is_some_and(|known| known != at) {
+                return None;
+            }
+            place = Some(at);
+            if whole {
+                live = None;
+            } else if let Some(live) = &mut live {
+                let (off, seg, len) = (c.u32()?, c.u16()?, c.u16()?);
+                let mut from = self.address(seg, off)?;
+                let end = from.checked_add(u64::from(len))?;
+                // Gaps: from the start of the range, and their length.
+                let start = from;
+                while c.left() > 0 {
+                    let (at, bytes) = (u64::from(c.u16()?), u64::from(c.u16()?));
+                    if start + at < from || start + at + bytes > end {
+                        return None;
+                    }
+                    live.push((from, start + at));
+                    from = start + at + bytes;
+                }
+                live.push((from, end));
+            }
+        }
+        place.map(|(base, offset)| (base, offset, live))
+    }
+
+    fn push_var(&mut self, cur: &mut Option<ProcBuild>, mut rec: VarRec) {
+        if rec.frame.is_none()
+            && let Some((base, offset)) = frame_base(&rec.var.location)
+            && !rec.ranged
+        {
+            rec.frame = Some((base, offset, None));
+        }
         let Some(pb) = cur.as_mut() else { return };
         if pb.vars.len() >= self.limits.max_variables_per_function {
             if !pb.cut {
@@ -2131,6 +2209,7 @@ impl<'a> Ctx<'a> {
         let Some(p) = pending.take() else { return };
         let Some(pb) = cur.as_ref() else { return };
         let loc = self.local_location(&p, pb);
+        let frame = self.frame_place(&p, pb);
         let ty = self.conv.top(p.ty);
         let entry = p.ranges.first().and_then(|&(kind, body)| {
             let mut c = Cur::new(body);
@@ -2147,6 +2226,8 @@ impl<'a> Ctx<'a> {
             param: Some(p.flags & 1 != 0),
             entry,
             scope: p.scope,
+            frame,
+            ranged: true,
         };
         self.push_var(cur, rec);
     }
@@ -2177,6 +2258,20 @@ impl<'a> Ctx<'a> {
                         m.param = Some(true);
                     }
                     m.entry = m.entry.or(v.entry);
+                    match (&mut m.frame, v.frame) {
+                        (Some((base, offset, live)), Some((other, at, more)))
+                            if (*base, *offset) == (other, at) =>
+                        {
+                            *live = live.take().zip(more).map(|(mut live, more)| {
+                                live.extend(more);
+                                live
+                            });
+                        }
+                        // Two places: neither for sure.
+                        (Some(_), Some(_)) => m.frame = None,
+                        (known @ None, frame) => *known = frame,
+                        (Some(_), None) => {}
+                    }
                     if location_rank(&m.var.location) == 0 && location_rank(&v.var.location) > 0 {
                         m.var.location = v.var.location;
                     }
@@ -2185,6 +2280,22 @@ impl<'a> Ctx<'a> {
             }
         }
         let flagged = vars.iter().any(|v| v.param == Some(true));
+        let mut frame = Frame::default();
+        for v in vars.iter().filter(|v| v.param != Some(true)) {
+            let block = self.blocks.get(&v.scope).copied();
+            if v.scope != proc_scope && block.is_none() || v.var.name.is_empty() {
+                continue;
+            }
+            if let Some((base, offset, live)) = v.frame.clone() {
+                frame.locals.push(FrameLocal {
+                    name: v.var.name.clone(),
+                    ty: v.var.ty.clone(),
+                    base,
+                    offset,
+                    live: live.or(block.map(|block| vec![block])),
+                });
+            }
+        }
         let mut params = Vec::new();
         let mut locals = Vec::new();
         let mut entries = Vec::new();
@@ -2320,6 +2431,16 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
+        frame
+            .locals
+            .retain(|local| params.iter().all(|param| param.name != local.name));
+        if self.machine == Machine::X64 {
+            self.info
+                .frames
+                .entry(func.low)
+                .and_modify(|known| *known = None)
+                .or_insert(Some(frame));
+        }
         func.params = params;
         func.locals = locals;
         if self.room() {
@@ -2353,6 +2474,7 @@ impl<'a> Ctx<'a> {
         let mut stack: Vec<(Scope, u32)> = Vec::new();
         let mut next_scope: u32 = 0;
         self.ltcg = false;
+        self.blocks.clear();
         let mut cur: Option<ProcBuild> = None;
         let mut pending: Option<PendingLocal<'d>> = None;
         let mut result = Ok(());
@@ -2475,6 +2597,14 @@ impl<'a> Ctx<'a> {
                             Scope::Other
                         },
                     );
+                    if kind == S_BLOCK32
+                        && let (Some(len), Some(off), Some(seg)) =
+                            (u32_at(body, 8), u32_at(body, 12), u16_at(body, 16))
+                        && let Some(from) = self.address(seg, off)
+                        && let Some(&(_, scope)) = stack.last()
+                    {
+                        self.blocks.insert(scope, (from, from + u64::from(len)));
+                    }
                 }
                 S_INLINESITE | S_INLINESITE2 => {
                     if stack.len() >= MAX_SCOPE_DEPTH {
@@ -2529,6 +2659,8 @@ impl<'a> Ctx<'a> {
                             param: None,
                             entry: None,
                             scope,
+                            frame: None,
+                            ranged: false,
                         },
                     );
                 }
@@ -2554,6 +2686,8 @@ impl<'a> Ctx<'a> {
                             param: None,
                             entry: None,
                             scope,
+                            frame: None,
+                            ranged: false,
                         },
                     );
                 }
@@ -2576,6 +2710,8 @@ impl<'a> Ctx<'a> {
                             param: None,
                             entry: None,
                             scope,
+                            frame: None,
+                            ranged: false,
                         },
                     );
                 }
@@ -2606,6 +2742,8 @@ impl<'a> Ctx<'a> {
                                 param: None,
                                 entry: None,
                                 scope: u32::MAX,
+                                frame: None,
+                                ranged: false,
                             },
                         );
                     }
@@ -2850,6 +2988,7 @@ fn read_bounded(
         unresolved_ids: 0,
         member_procs: Vec::new(),
         ltcg: false,
+        blocks: HashMap::new(),
     };
 
     // Scan the symbol records once.
