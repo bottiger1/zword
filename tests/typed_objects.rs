@@ -186,24 +186,33 @@ fn decorated_names_say_what_a_stack_object_is() {
     }
 }
 
+/// Whether `text` declares an object of a class of the library, not only a
+/// pointer to one.
+fn has_object(text: &str) -> bool {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("struct shop::") && line.ends_with(';'))
+        .any(|line| !line.contains('*'))
+}
+
 /// `/O2` puts the `Note` and the `Shelf<int>` in one place: the bytes are
 /// neither. `/Od` gives each its own.
 #[test]
 fn a_place_two_objects_share_has_no_type() {
     let shared = Fixture::typed("notes_o2.dll").text("either", &["--no-pdb", "--readable"]);
-    assert!(!shared.contains("struct shop::"), "{shared}");
+    assert!(!has_object(&shared), "{shared}");
     assert!(shared.contains("Shelf<int>(") && shared.contains("Note(&frame.obj_"));
     let own = Fixture::typed("notes_od.dll").text("either", &["--no-pdb", "--readable"]);
     assert!(own.contains("struct shop::Note obj_"), "{own}");
 }
 
-/// 7 is no level. The level after a `double` and an `int` is not named:
-/// which registers the call passes is not the text's order.
+/// 7 is no level. The one before a `double` is.
 #[test]
 fn a_constant_without_a_proven_place_has_no_name() {
     let text = Fixture::typed("notes_o2.dll").text("stray", &["--no-pdb", "--readable"]);
     assert!(text.contains("(enum shop::Level)7"), "{text}");
-    assert!(!text.contains("LEVEL_"), "{text}");
+    assert_eq!(text.matches("LEVEL_").count(), 1, "{text}");
+    assert!(text.contains("shop::post((int)v1, LEVEL_HIGH, "), "{text}");
 }
 
 /// `clear` gives every member of a `Record` its zero; the compiler makes
@@ -238,11 +247,12 @@ fn a_store_over_several_members_clears_each() {
 #[test]
 fn a_constructor_does_not_name_the_object_of_another_branch() {
     let shared = Fixture::typed("notes_o2.dll").text("draw", &["--no-pdb", "--readable"]);
-    for part in ["struct shop::", ".level", ".file", ".right", ".owner"] {
+    assert!(!has_object(&shared), "{shared}");
+    for part in [".level", ".file", ".right", ".owner"] {
         assert!(!shared.contains(part), "{part}:\n{shared}");
     }
     assert!(
-        shared.contains("shop::area(&frame.obj_38, 2)")
+        shared.contains("shop::area(*(const struct shop::Box*)((uint8_t*)&frame + 0x20), 2)")
             && shared.contains("Note(&frame.obj_38, LEVEL_MID, \"draw\", 0x3d)"),
         "{shared}"
     );
@@ -295,14 +305,8 @@ fn an_object_has_its_class_only_as_long_as_it_lives() {
     let dll = Fixture::typed("notes_o2.dll");
     for function in ["crate", "turns"] {
         let text = dll.text(function, &["--no-pdb", "--readable"]);
-        for part in [
-            "struct shop::",
-            ".level",
-            ".file",
-            ".line",
-            ".text",
-            ".right",
-        ] {
+        assert!(!has_object(&text), "{function}:\n{text}");
+        for part in [".level", ".file", ".line", ".text", ".right"] {
             assert!(!text.contains(part), "{part} in {function}:\n{text}");
         }
         assert!(
@@ -313,5 +317,42 @@ fn an_object_has_its_class_only_as_long_as_it_lives() {
     let text = dll.text("lend", &["--no-pdb", "--readable"]);
     for part in ["struct shop::Note obj_", "LEVEL_HIGH, \"lend\"", "ship("] {
         assert!(text.contains(part), "{part}:\n{text}");
+    }
+}
+
+/// A `Spot` has no constructor, and `find` is the only call that takes it. In
+/// `spot` and `copy` every value stored before comes to the call as it is, on
+/// each way, so it is the member's. Not so where a part is stored again, where
+/// a way ends without the call, where bytes of another object lie there, and
+/// where a loop lies between.
+#[test]
+fn a_store_before_the_call_that_takes_the_object_is_a_members() {
+    let dll = Fixture::typed("notes_o2.dll");
+    let text = |function: &str| dll.text(function, &["--no-pdb", "--readable"]);
+    let spot = text("spot");
+    for part in [
+        "struct shop::Spot ",
+        ".kind = ",
+        ".count = 2;",
+        ".count = 1;",
+    ] {
+        assert!(spot.contains(part), "{part}:\n{spot}");
+    }
+    // 1.0f is moved as an integer, and is not that number.
+    for part in [".y = 0x3f800000", ".y = 1065353216"] {
+        let bits = spot.contains(&format!("*(uint32_t*)&local_18{part}"));
+        assert!(bits || !spot.contains(part), "{spot}");
+    }
+    // One store of all members is not a store to the first.
+    let copy = text("copy");
+    assert!(copy.contains("\n    struct shop::Spot "), "{copy}");
+    assert!(copy.contains("*(uint128_t*)&frame."), "{copy}");
+    for function in ["change", "perhaps", "spent", "around"] {
+        let text = text(function);
+        assert!(text.contains("shop::find("), "{function}:\n{text}");
+        assert!(!has_object(&text), "{function}:\n{text}");
+        for part in [".kind", ".count", ".x ", ".y "] {
+            assert!(!text.contains(part), "{part} in {function}:\n{text}");
+        }
     }
 }

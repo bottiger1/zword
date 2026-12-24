@@ -133,3 +133,94 @@ static inline const void *bytes_of(const Note &note) { return &note; }
 EXPORT int lend(int rows) {
     return ship(bytes_of(Note(LEVEL_HIGH, "lend", rows))) + rows;
 }
+
+// Each member gets its value before the only call that takes the object, on
+// each way: what the call is given is what was stored. (The objects here are
+// those of functions that are inlined, and so not among the caller's variables.)
+static __forceinline int spot_in(int kind, int far) {
+    if (kind) {
+        Spot spot;
+        spot.y = 1.0f;
+        spot.kind = kind;
+        if (far) {
+            spot.x = 8.0f;
+            spot.count = 1;
+            return find(spot);
+        }
+        spot.x = 0.5f;
+        spot.count = 2;
+        return find(spot) + 1;
+    }
+    return far;
+}
+EXPORT int spot(int kind, int far) { return spot_in(kind, far); }
+
+// All members in one store.
+static __forceinline int copy_in(const Spot *from) {
+    if (from) {
+        Spot spot = *from;
+        return find(spot);
+    }
+    return 0;
+}
+EXPORT int copy(const Spot *from) { return copy_in(from); }
+
+// One of them again after that: the first store does not come to the call as
+// it is.
+static __forceinline int change_in(const Spot *from, int count) {
+    if (from) {
+        Spot spot = *from;
+        spot.count = count;
+        return find(spot);
+    }
+    return count;
+}
+EXPORT int change(const Spot *from, int count) { return change_in(from, count); }
+
+// On one way no call takes the object.
+static __forceinline int perhaps_in(int kind, int count) {
+    if (kind) {
+        Spot spot;
+        *(volatile int *)&spot.kind = kind;
+        *(volatile int *)&spot.count = count;
+        if (kind > count) {
+            spot.x = spot.y = 2.0f;
+            return find(spot);
+        }
+    }
+    return count;
+}
+EXPORT int perhaps(int kind, int count) { return perhaps_in(kind, count); }
+
+// Bytes of another object that no one reads, in the same place.
+static __forceinline int spent_in(int kind) {
+    if (kind) {
+        volatile size gone[2];
+        gone[0] = kind;
+        gone[1] = 5;
+    }
+    {
+        Spot spot;
+        spot.x = spot.y = 2.0f;
+        spot.kind = spot.count = kind;
+        kind = find(spot);
+    }
+    return kind;
+}
+EXPORT int spent(int kind) { return spent_in(kind); }
+
+// A loop between the store and the call.
+static __forceinline int around_in(int rounds) {
+    if (rounds) {
+        Spot spot;
+        spot.x = spot.y = 4.0f;
+        spot.count = rounds;
+        *(volatile int *)&spot.kind = rounds;
+        while (rounds > 0) {
+            rounds -= sink;
+        }
+        return find(spot);
+    }
+    return 1;
+}
+EXPORT int around(int rounds) { return around_in(rounds); }

@@ -52,6 +52,8 @@ pub(crate) struct Lines {
     next: Vec<Vec<usize>>,
     /// A run may end at the line.
     ends: Vec<bool>,
+    /// A run may go from the line out of the body, past its last one.
+    falls: Vec<bool>,
     /// The first line of the body.
     first: usize,
 }
@@ -68,17 +70,34 @@ impl Lines {
         {
             return None;
         }
-        let body: Vec<String> = lines[first..end]
+        let mut body: Vec<String> = lines[first..end]
             .iter()
             .map(|&line| if last_call(line) { "return;" } else { line }.to_owned())
             .collect();
-        let next = Flow::of(&body)?.into_next();
+        // One line more, to see what comes to the end.
+        let end = body.len();
+        body.push("return;".to_owned());
+        let mut next = Flow::of(&body)?.into_next();
+        next.pop();
+        let falls = next
+            .iter_mut()
+            .map(|next| {
+                let all = next.len();
+                next.retain(|&line| line != end);
+                next.len() != all
+            })
+            .collect();
         let ends = next
             .iter()
             .zip(&body)
             .map(|(next, line)| next.is_empty() || returns(line))
             .collect();
-        Some(Lines { next, ends, first })
+        Some(Lines {
+            next,
+            ends,
+            falls,
+            first,
+        })
     }
 
     /// The line the body starts at, among those of the function.
@@ -93,6 +112,13 @@ impl Lines {
             .into_iter()
             .flatten()
             .map(|next| next + self.first)
+    }
+
+    /// Whether a run may end at `line`.
+    pub(crate) fn ends(&self, line: usize) -> bool {
+        line.checked_sub(self.first)
+            .and_then(|line| Some(*self.ends.get(line)? || self.falls[line]))
+            .unwrap_or(true)
     }
 }
 

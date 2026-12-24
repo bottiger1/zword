@@ -79,12 +79,19 @@ struct Packet {
     int last;
 };
 
+// No constructor.
+struct Spot {
+    float x, y;
+    int kind, count;
+};
+
 // A function whose name says nothing of what it takes.
 extern "C" int ship(const void *bytes);
 
 int area(const Box &box, int scale);
 int send(const Packet *packet);
 int check(Record *record);
+int find(const Spot &spot);
 void post(int line, Level level, double weight);
 
 } // namespace shop

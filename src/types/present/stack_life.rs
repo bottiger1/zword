@@ -6,14 +6,16 @@
 //!
 //! - every use of its bytes, and every one that is given its address, runs
 //!   after the constructor or the first call that states the class, and not
-//!   after the destructor without a constructor in between, and
+//!   after the destructor without a constructor in between,
+//!   or its bytes come unchanged to the first call that states the class
+//!   ([`reaches_claim`]), and
 //! - no one is given the address without a type where no destructor shows
 //!   when the object ends.
 //!
 //! Lines no way from the function's start leads to (the parts that only an
 //! exception runs) say nothing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::stack::{stack_address, without_casts};
 use super::{SourceLine, literal_value};
@@ -40,7 +42,7 @@ pub(super) enum What {
     Uses,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct Event {
     pub line: usize,
     /// Where on the line it happens: a call at the end of its arguments, a
@@ -49,6 +51,19 @@ pub(super) struct Event {
     /// Each run of the line comes to it.
     pub sure: bool,
     pub what: What,
+    /// The bytes of the frame it is about, from and to: those read or
+    /// written, or those of the object of the type a call states. `None`
+    /// where they are not known.
+    pub bytes: Option<(i64, i64)>,
+    pub access: Option<Access>,
+}
+
+/// A load or a store of bytes that are known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Access {
+    pub store: bool,
+    /// The type it is written with.
+    pub ty: String,
 }
 
 const UNSEEN: u8 = 1;
@@ -56,11 +71,11 @@ const ALIVE: u8 = 2;
 const ENDED: u8 = 4;
 
 /// Whether `events`, all of one place, are of one object.
-pub(super) fn one_object(events: &mut [Event], order: &Lines) -> bool {
+pub(super) fn one_object(place: (i64, i64), events: &mut [Event], order: &Lines) -> bool {
     events.sort_by_key(|event| (event.line, event.at));
     let mut by_line: HashMap<usize, Vec<Event>> = HashMap::new();
     for event in events.iter() {
-        by_line.entry(event.line).or_default().push(*event);
+        by_line.entry(event.line).or_default().push(event.clone());
     }
     let Some(first) = order.first() else {
         return false;
@@ -86,13 +101,15 @@ pub(super) fn one_object(events: &mut [Event], order: &Lines) -> bool {
         let Some(&(mut state)) = before.get(line) else {
             continue;
         };
-        for event in events {
+        for (index, event) in events.iter().enumerate() {
             let outside = match event.what {
                 What::Loose | What::Uses => UNSEEN | ENDED,
                 What::Claims => ENDED,
                 What::Begins | What::Ends | What::Base => 0,
             };
-            if state & outside != 0 {
+            if state & outside & ENDED != 0
+                || state & outside != 0 && !reaches_claim(place, (*line, index), &by_line, order)
+            {
                 return false;
             }
             ends |= event.what == What::Ends;
@@ -101,6 +118,113 @@ pub(super) fn one_object(events: &mut [Event], order: &Lines) -> bool {
         }
     }
     ends || !loose
+}
+
+/// Whether the bytes that the event `from` (its line, and its position among
+/// those of the line) reads or writes before the object is known to be there
+/// are the object's all the same: on every way on they come, as they are, to
+/// a call that states a type they are a part of. The value is then that of
+/// the member at the call. Between them no one else is given the place, no
+/// other type and no other width reads or writes the bytes, and no
+/// constructor runs, which would start with bytes of its own. A store may
+/// give way to a later one of the same bytes, which has to come to the call
+/// itself. A way out of the function, or round a loop, without the call is
+/// none.
+fn reaches_claim(
+    place: (i64, i64),
+    from: (usize, usize),
+    by_line: &HashMap<usize, Vec<Event>>,
+    order: &Lines,
+) -> bool {
+    let events = |line: usize| by_line.get(&line).map_or(&[][..], Vec::as_slice);
+    let first = &events(from.0)[from.1];
+    let (Some(own), Some(bytes)) = (&first.access, first.bytes) else {
+        return false;
+    };
+    if bytes.0 < place.0 || bytes.1 > place.1 {
+        return false;
+    }
+    // `Some(true)` at the call, `Some(false)` where the bytes are not its.
+    let run = |events: &[Event]| {
+        events.iter().find_map(|event| match event.what {
+            What::Claims | What::Ends => {
+                let whole = event
+                    .bytes
+                    .is_some_and(|(start, end)| start <= bytes.0 && bytes.1 <= end);
+                (!whole || event.sure).then_some(whole)
+            }
+            What::Uses | What::Begins if event.access.is_some() => {
+                let (start, end) = event.bytes?;
+                if end <= bytes.0 || bytes.1 <= start {
+                    return None;
+                }
+                let access = event.access.as_ref()?;
+                if (start, end) != bytes || event.what == What::Begins {
+                    Some(false)
+                } else if access.store {
+                    // What was read before is not what the call is given.
+                    (!own.store || event.sure).then_some(own.store)
+                } else {
+                    (access.ty != own.ty).then_some(false)
+                }
+            }
+            What::Uses | What::Begins | What::Base | What::Loose => Some(false),
+        })
+    };
+    match run(&events(from.0)[from.1 + 1..]) {
+        Some(found) => return found,
+        None if order.ends(from.0) => return false,
+        None => {}
+    }
+    // The lines the bytes come to the start of, each with the number of those
+    // it is reached from.
+    let mut reached: HashMap<usize, usize> = HashMap::new();
+    let mut open: HashSet<usize> = HashSet::new();
+    let mut work: Vec<usize> = order.next(from.0).collect();
+    while let Some(line) = work.pop() {
+        if reached.contains_key(&line) {
+            continue;
+        }
+        reached.insert(line, 0);
+        match run(events(line)) {
+            Some(true) => {}
+            Some(false) => return false,
+            None => {
+                if order.ends(line) {
+                    return false;
+                }
+                open.insert(line);
+                work.extend(order.next(line));
+            }
+        }
+    }
+    // Without a loop all of them can be taken away one after the other.
+    for &line in &open {
+        for next in order.next(line) {
+            *reached.entry(next).or_default() += 1;
+        }
+    }
+    let mut ready: Vec<usize> = reached
+        .iter()
+        .filter(|&(_, &count)| count == 0)
+        .map(|(&line, _)| line)
+        .collect();
+    let mut taken = 0;
+    while let Some(line) = ready.pop() {
+        taken += 1;
+        if !open.contains(&line) {
+            continue;
+        }
+        for next in order.next(line) {
+            if let Some(count) = reached.get_mut(&next) {
+                *count -= 1;
+                if *count == 0 {
+                    ready.push(next);
+                }
+            }
+        }
+    }
+    taken == reached.len()
 }
 
 fn after(state: u8, event: &Event) -> u8 {
@@ -128,14 +252,55 @@ pub(super) struct Mention {
     /// How many bytes from the offset on it is about at least: those, or the
     /// length the call is given with the address.
     pub reach: i64,
+    /// A load or a store of just `bytes` at `offset`.
+    pub access: Option<Access>,
+}
+
+/// The type of each variable of the frame that `lines` declare, and of each
+/// member of one: `local_28`, `local_28.field_8`.
+pub(super) fn local_types<'l>(lines: impl Iterator<Item = &'l str>) -> HashMap<String, &'l str> {
+    let mut structures: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+    let mut inside: Option<&str> = None;
+    let mut types = HashMap::new();
+    for line in lines {
+        let line = line.trim();
+        if let Some(name) = line.strip_suffix(" {")
+            && name.starts_with("struct ")
+        {
+            inside = Some(name);
+            continue;
+        }
+        if line.starts_with('}') {
+            inside = None;
+            continue;
+        }
+        let Some((ty, name)) = line
+            .strip_suffix(';')
+            .filter(|line| !line.contains([',', '=', '(', '"']))
+            .and_then(|line| line.rsplit_once(' '))
+        else {
+            continue;
+        };
+        if let Some(structure) = inside {
+            structures.entry(structure).or_default().push((ty, name));
+        } else if name.starts_with("local_") {
+            for (ty, field) in structures.get(ty).into_iter().flatten() {
+                types.insert(format!("{name}.{field}"), *ty);
+            }
+            types.insert(name.to_owned(), ty);
+        }
+    }
+    types
 }
 
 /// The mentions of the frame's bytes on `line` of the text: as `rsp - 0x28`,
 /// as `local_28`, or by a variable of `held`, which has their address.
+/// `types` are those of [`local_types`].
 pub(super) fn mentions(
     index: usize,
     line: &SourceLine,
     held: &HashMap<&str, Vec<i64>>,
+    types: &HashMap<String, &str>,
     out: &mut Vec<Mention>,
 ) {
     let text = line.text.as_str();
@@ -165,7 +330,7 @@ pub(super) fn mentions(
                 .find(|&end| !ident_byte(bytes[end]))
                 .unwrap_or(range.end);
             let word = &text[at..end];
-            let mut add = |offset: i64, end: usize| {
+            let mut add = |offset: i64, end: usize, alone: bool| {
                 let size = accessed(text, at, end);
                 out.push(Mention {
                     line: index,
@@ -174,11 +339,14 @@ pub(super) fn mentions(
                     offset,
                     bytes: size,
                     reach: size.unwrap_or_else(|| length(text, at, end)),
+                    access: alone.then(|| exact(text, at, end)).flatten(),
                 });
             };
             if word == "rsp" {
                 if let Some((offset, end)) = below(text, end) {
-                    add(offset, end);
+                    // Without an index before the constant.
+                    let alone = text[at..end].split(' ').count() == 3;
+                    add(offset, end, alone);
                 }
             } else if let Some(digits) = word.strip_prefix("local_")
                 && let Ok(offset) = i64::from_str_radix(digits, 16)
@@ -197,13 +365,27 @@ pub(super) fn mentions(
                 let taken = at > 0 && bytes[at - 1] == b'&';
                 let declared = !taken && text[end..].starts_with(';') && declares(text, at);
                 if !declared {
+                    // `*(T*)&local_28` reads or writes a T.
+                    let (size, access) = if taken {
+                        (accessed(text, at - 1, end), exact(text, at - 1, end))
+                    } else {
+                        let whole = !text[end..].starts_with(['.', '[', '-']);
+                        let ty = types.get(&text[at..end]).filter(|_| whole);
+                        let size = ty.and_then(|ty| size(ty));
+                        let access = size.zip(ty).map(|(_, ty)| Access {
+                            store: stores(&text[end..]),
+                            ty: (*ty).to_owned(),
+                        });
+                        (Some(size.unwrap_or(1)), access)
+                    };
                     out.push(Mention {
                         line: index,
                         start: at,
-                        at: happens(text, at, end, !taken),
+                        at: happens(text, at, end, size.is_some()),
                         offset: within - offset,
-                        bytes: (!taken).then_some(1),
-                        reach: if taken { length(text, at, end) } else { 1 },
+                        bytes: size,
+                        reach: size.unwrap_or_else(|| length(text, at, end)),
+                        access,
                     });
                 }
             } else if let Some(offsets) = held.get(word)
@@ -214,8 +396,15 @@ pub(super) fn mentions(
                     .any(|test| text[end..].starts_with(test))
                 && !(at > 0 && bytes[at - 1] == b'.')
             {
+                // `v1 + 8` is a place of its own.
+                let added = text[end..].strip_prefix(" + ").and_then(|rest| {
+                    let digits = rest.bytes().take_while(|&b| ident_byte(b)).count();
+                    let value = i64::try_from(literal_value(&rest[..digits])?).ok()?;
+                    Some((value, end + " + ".len() + digits))
+                });
+                let (within, end) = added.unwrap_or((0, end));
                 for &offset in offsets {
-                    add(offset, end);
+                    add(offset.saturating_add(within), end, offsets.len() == 1);
                 }
             }
             at = end;
@@ -277,22 +466,53 @@ fn accessed(text: &str, start: usize, end: usize) -> Option<i64> {
     if !cast[..open].ends_with('*') {
         return None;
     }
-    let bytes = crate::classes::fields::spelling_bytes(cast[open + 1..].trim());
-    Some(
-        bytes
-            .and_then(|bytes| i64::try_from(bytes).ok())
-            .unwrap_or(1),
-    )
+    Some(size(cast[open + 1..].trim()).unwrap_or(1))
+}
+
+fn size(ty: &str) -> Option<i64> {
+    i64::try_from(crate::classes::fields::spelling_bytes(ty)?).ok()
+}
+
+/// The load or store of `*(T*)(rsp - 0x28)` or `*(T*)v1`, the address at
+/// `start..end`: only where nothing else is added to the address and the size
+/// of the type is known.
+fn exact(text: &str, start: usize, end: usize) -> Option<Access> {
+    let (before, rest) = match text[..start].strip_suffix('(') {
+        Some(before) if !before.ends_with('*') => (before, text[end..].strip_prefix(')')?),
+        _ => (&text[..start], &text[end..]),
+    };
+    if rest.starts_with('[') || rest.starts_with("->") {
+        return None;
+    }
+    let cast = before.strip_suffix("*)")?;
+    let open = cast.rfind('(')?;
+    let ty = cast[open + 1..].trim();
+    if !cast[..open].ends_with('*') || cast[..open].ends_with("**") {
+        return None;
+    }
+    size(ty)?;
+    Some(Access {
+        store: stores(rest),
+        ty: ty.to_owned(),
+    })
+}
+
+/// Whether what follows a place assigns to it: ` = `, ` += `, not ` == `.
+fn stores(rest: &str) -> bool {
+    let rest = rest.trim_start_matches(')').trim_start();
+    let operator = rest.split(' ').next().unwrap_or_default();
+    operator.ends_with('=') && !matches!(operator, "==" | "!=" | "<=" | ">=")
 }
 
 /// When the use at `start..end` of `text` happens: a store when the statement
 /// ends, what is passed when the arguments end.
 fn happens(text: &str, start: usize, end: usize, access: bool) -> usize {
     if access {
-        let rest = text[end..].trim_start_matches(')');
-        let rest = rest.trim_start();
-        let stored = rest.starts_with("= ") || rest.get(1..3) == Some("= ");
-        return if stored { text.len() } else { start };
+        return if stores(&text[end..]) {
+            text.len()
+        } else {
+            start
+        };
     }
     call_end(text, end)
 }

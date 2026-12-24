@@ -33,6 +33,7 @@ int area(const Box &box, int scale) {
     return (box.right - box.left) * (box.bottom - box.top) * scale + box.pen;
 }
 extern "C" int ship(const void *bytes) { return sink = *(const int *)bytes; }
+int find(const Spot &spot) { return sink = spot.kind; }
 int send(const Packet *packet) {
     sink = packet->length + packet->height + packet->cells[1].whole + packet->shut + packet->last;
     return packet->word;

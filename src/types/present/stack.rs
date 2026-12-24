@@ -2,7 +2,7 @@
 //! that passes the address `rsp - 0x28` to a parameter of type `T *` or
 //! `T &` is given a `T` there (`crate::decompile::stack_types`).
 
-use super::stack_life::{self, Event, Mention, What};
+use super::stack_life::{self, Access, Event, Mention, What};
 use super::*;
 use crate::decompile::stack_types::{ObjectType, Scalar};
 use crate::types::decorated_params::{self, Decorated};
@@ -182,9 +182,10 @@ impl Context<'_> {
         let mut given: BTreeMap<i64, Vec<Given>> = BTreeMap::new();
         let mut claims: Vec<(i64, Claim)> = Vec::new();
         let held = self.held_addresses(&code);
+        let locals = stack_life::local_types(function.iter().map(|line| line.text.as_str()));
         let mut mentions: Vec<Mention> = Vec::new();
         for (index, line) in code {
-            stack_life::mentions(index, line, &held, &mut mentions);
+            stack_life::mentions(index, line, &held, &locals, &mut mentions);
             if let Some((offset, class)) = stored_table(line, table_class) {
                 let claim = Claim {
                     ty: Some(structure(&class)),
@@ -289,7 +290,9 @@ impl Context<'_> {
                 if !order.is_some_and(|order| {
                     let mut events =
                         self.events(&given[index].ty, offset, function, &claims, &mentions);
-                    stack_life::one_object(&mut events, order)
+                    let bytes = self.size_of(&given[index].ty).unwrap_or(1).max(1);
+                    let place = (offset, offset.saturating_add_unsigned(bytes));
+                    stack_life::one_object(place, &mut events, order)
                 }) {
                     return None;
                 }
@@ -468,6 +471,18 @@ impl Context<'_> {
                 at: claim.at,
                 sure: sure(claim.line, claim.at),
                 what,
+                bytes: match (&claim.ty, claim.life) {
+                    _ if claim.moved => None,
+                    (_, Some(What::Base)) => Some((*at, at.saturating_add(8))),
+                    (Some(ty), _) => self
+                        .size_of(ty)
+                        .map(|size| (*at, at.saturating_add_unsigned(size))),
+                    (None, _) => None,
+                },
+                access: (claim.life == Some(What::Base)).then(|| Access {
+                    store: true,
+                    ty: String::new(),
+                }),
             });
         }
         for mention in mentions {
@@ -497,6 +512,8 @@ impl Context<'_> {
                     Some(_) => What::Uses,
                     None => What::Loose,
                 },
+                bytes: Some((mention.offset, last)),
+                access: mention.access.clone(),
             });
         }
         events
