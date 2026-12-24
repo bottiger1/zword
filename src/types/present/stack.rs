@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::decompile::stack_types::{ObjectType, Scalar};
+use crate::types::decorated::{self, Decorated};
 use std::collections::BTreeMap;
 
 /// The largest object typed, in bytes, and the most members of one.
@@ -20,6 +21,8 @@ struct Given {
     built: bool,
     /// The argument after it is no size larger than the type.
     sized: bool,
+    /// By a prototype the debug information records, not a decorated name.
+    stated: bool,
 }
 
 impl Context<'_> {
@@ -52,10 +55,97 @@ impl Context<'_> {
         (position < 6 || position == index).then_some(position)
     }
 
+    /// The prototype the decorated name of the function at `callee` spells,
+    /// where the PDB has only its public symbol. Not where identical code
+    /// folding left more than one name there.
+    fn decorated(&self, callee: u64) -> Option<Decorated> {
+        if self.abi.name != "win64" || self.callee_signature(callee).is_some() {
+            return None;
+        }
+        let entry = self
+            .set
+            .get(store::PUBLIC, &annotations::address_key(callee))?;
+        let value = store::unpack(&entry.value);
+        if value["names"].as_u64() != Some(1) || !store::from_pdb(self.set, &value) {
+            return None;
+        }
+        decorated::prototype(value["linkage_name"].as_str()?)
+    }
+
+    /// The class the function at `callee` is a member of, by a PDB's public
+    /// symbol alone.
+    fn member_of(&self, callee: u64) -> Option<Ty> {
+        let entry = self
+            .set
+            .get(store::PUBLIC, &annotations::address_key(callee))?;
+        let value = store::unpack(&entry.value);
+        let class = scope_of(value["name"].as_str()?)?;
+        Some(Ty::Named {
+            kind: DefKind::Struct,
+            name: class.to_owned(),
+        })
+    }
+
+    /// Names the constants a call whose arguments open at `after` of `text`
+    /// passes for the enumerations in the decorated name of its `callee`:
+    /// only where the call shows one integer for each parameter of the name,
+    /// and so nothing the name leaves out moves them.
+    pub(super) fn decorated_enumerators(
+        &self,
+        text: &str,
+        after: usize,
+        callee: u64,
+        out: &mut Vec<LineEdit>,
+    ) {
+        let Some(Decorated {
+            signature,
+            whole: true,
+        }) = self.decorated(callee)
+        else {
+            return;
+        };
+        let enums = |ty: &Ty| self.enum_of_type(ty).filter(|values| values.size == 4);
+        if signature.variadic || !signature.params.iter().any(|(_, ty)| enums(ty).is_some()) {
+            return;
+        }
+        let Some(spans) = call_arguments(text, after) else {
+            return;
+        };
+        if spans.len() != signature.params.len()
+            || spans
+                .iter()
+                .zip(&signature.params)
+                .any(|(_, (_, ty))| !integer_class(ty, &self.abi, &self.resolvers, 0))
+        {
+            return;
+        }
+        for ((from, to), (_, ty)) in spans.into_iter().zip(&signature.params) {
+            let argument = &text[from..to];
+            let start = from + argument.len() - argument.trim_start().len();
+            let argument = argument.trim();
+            let Some((values, value)) = enums(ty).zip(literal_value(argument)) else {
+                continue;
+            };
+            let Some(name) = self.free_enumerator(text, &values, value, values.size) else {
+                continue;
+            };
+            self.note_unseen_fold(callee);
+            out.push(LineEdit {
+                start,
+                end: start + argument.len(),
+                text: name,
+                kind: "enumerator",
+                was: argument.to_owned(),
+            });
+        }
+    }
+
     /// The types of the stack objects whose addresses the calls of the
     /// function pass, by their offset from the entry stack pointer.
     pub(super) fn stack_types(&self, function: &[SourceLine]) -> BTreeMap<i64, ObjectType> {
         let mut given: BTreeMap<i64, Vec<Given>> = BTreeMap::new();
+        // The classes nothing is known of that a call takes one of there.
+        let mut others: BTreeMap<i64, Vec<Ty>> = BTreeMap::new();
         if !matches!(self.abi.name, "sysv-x86_64" | "win64") {
             return BTreeMap::new();
         }
@@ -72,7 +162,19 @@ impl Context<'_> {
                     continue;
                 };
                 let after = token.start as usize + usize::from(token.len);
-                let Some(signature) = self.callee_signature(callee) else {
+                let recorded = self.callee_signature(callee);
+                let stated = recorded.is_some();
+                let Some(signature) = recorded.or_else(|| Some(self.decorated(callee)?.signature))
+                else {
+                    // A member function of a class its decorated name says
+                    // and nothing here reads.
+                    if let Some(object) = self.member_of(callee)
+                        && let Some(offset) = call_arguments(&line.text, after)
+                            .and_then(|spans| spans.first().copied())
+                            .and_then(|(from, to)| stack_address(&line.text[from..to]))
+                    {
+                        others.entry(offset).or_default().push(object);
+                    }
                     continue;
                 };
                 let Some(spans) = call_arguments(&line.text, after) else {
@@ -101,6 +203,9 @@ impl Context<'_> {
                         .size_of(&object)
                         .is_some_and(|size| (2..=MAX_OBJECT).contains(&size));
                     if !known {
+                        if matches!(object, Ty::Named { .. }) {
+                            others.entry(offset).or_default().push(object);
+                        }
                         continue;
                     }
                     let built = index == 0
@@ -120,6 +225,7 @@ impl Context<'_> {
                         ty: object,
                         built,
                         sized,
+                        stated,
                     });
                 }
             }
@@ -134,6 +240,19 @@ impl Context<'_> {
         given
             .into_iter()
             .filter_map(|(offset, given)| {
+                // A class that no type given there starts with is another
+                // object's, in the same place at another time.
+                if given.iter().any(|given| !given.stated)
+                    && others.get(&offset).is_some_and(|others| {
+                        others.iter().any(|part| {
+                            !given
+                                .iter()
+                                .any(|given| self.may_start_with(&given.ty, part, 0))
+                        })
+                    })
+                {
+                    return None;
+                }
                 let types = given
                     .iter()
                     .map(|given| self.stack_object(&given.ty))
@@ -179,6 +298,26 @@ impl Context<'_> {
             })
             .chain(declared)
             .collect()
+    }
+
+    /// Whether an object of type `whole` starts with one of type `part`: a
+    /// base, or the first member.
+    fn may_start_with(&self, whole: &Ty, part: &Ty, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        if self.canonical(&self.strip(whole), 0) == self.canonical(&self.strip(part), 0) {
+            return true;
+        }
+        match self.strip(whole) {
+            Ty::Array { of, .. } => self.may_start_with(&of, part, depth + 1),
+            object => self.aggregate(&object).is_some_and(|def| {
+                def.fields
+                    .iter()
+                    .filter(|field| field.offset == 0 && field.bits.is_none())
+                    .any(|field| self.may_start_with(&field.ty, part, depth + 1))
+            }),
+        }
     }
 
     /// The structures and arrays the debug information places in the frame.
@@ -329,6 +468,25 @@ impl Context<'_> {
             out.scalars.entry(at).or_insert(found);
         }
     }
+}
+
+/// What a qualified C++ function name says before its last `::`: not one
+/// among template arguments, nor in the name of an operator.
+fn scope_of(name: &str) -> Option<&str> {
+    let (mut depth, mut end, mut start) = (0usize, None, 0);
+    for (at, c) in name.char_indices() {
+        match c {
+            _ if depth == 0 && name[start..].starts_with("operator") => break,
+            '<' => depth += 1,
+            '>' => depth = depth.checked_sub(1)?,
+            ':' if depth == 0 && name[at..].starts_with("::") => {
+                end = Some(at);
+                start = at + 2;
+            }
+            _ => {}
+        }
+    }
+    name.get(..end?).filter(|scope| !scope.is_empty())
 }
 
 /// The places of `text` that give the address `at` as `rsp - 0x28` or

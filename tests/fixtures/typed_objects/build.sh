@@ -4,6 +4,8 @@
 # with its DWARF. MSVC needs its bin/x64 on PATH and WINEPREFIX set. Run from
 # a copy of this directory at /tmp/zword-fixtures/typed_objects (the PDB records
 # the path).
+# notes_o{d,2}.dll and .pdb: notes.cpp with debug information and notes_lib.cpp
+# without, by the same compiler.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here"
@@ -17,4 +19,10 @@ for level in d 2; do
     link /nologo /DLL /NOENTRY /NODEFAULTLIB /DEBUG:FULL /INCREMENTAL:NO /OPT:NOICF /OPT:REF \
         /Brepro /PDB:$name.pdb /PDBALTPATH:$name.pdb /OUT:$name.dll objects.obj
     rm -f objects.obj $name.lib $name.exp
+    name=notes_o$level
+    cl /nologo /c /O$level /GS- /Z7 /Brepro /TP notes.cpp
+    cl /nologo /c /O$level /GS- /Brepro /TP notes_lib.cpp
+    link /nologo /DLL /NOENTRY /NODEFAULTLIB /DEBUG:FULL /INCREMENTAL:NO /OPT:NOICF /OPT:REF \
+        /Brepro /PDB:$name.pdb /PDBALTPATH:$name.pdb /OUT:$name.dll notes.obj notes_lib.obj
+    rm -f notes.obj notes_lib.obj $name.lib $name.exp
 done

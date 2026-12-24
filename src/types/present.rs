@@ -4202,6 +4202,13 @@ impl Context<'_> {
                                 &mut removed,
                             );
                         }
+                    } else if !header {
+                        self.decorated_enumerators(
+                            text,
+                            start + original.len(),
+                            address,
+                            &mut prototyped,
+                        );
                     }
                 }
                 _ => {}
@@ -5116,6 +5123,33 @@ impl Context<'_> {
         (folded, imported)
     }
 
+    /// The enumerator of `values` that is `value` in the `width` bytes the code
+    /// wrote, where `text` can show it.
+    pub(super) fn free_enumerator(
+        &self,
+        text: &str,
+        values: &EnumValues,
+        value: u64,
+        width: u64,
+    ) -> Option<String> {
+        values.name(value, Some(width)).filter(|name| {
+            // A name the text gives something else would read
+            // as that.
+            !self.vars.contains_key(name)
+                && !self
+                    .vars
+                    .values()
+                    .any(|var| var.name.as_ref() == Some(name))
+                && !self.parameter_names.values().any(|shown| shown == name)
+                && !text.match_indices(name.as_str()).any(|(at, _)| {
+                    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+                    let bytes = text.as_bytes();
+                    !(at > 0 && word(bytes[at - 1]))
+                        && !bytes.get(at + name.len()).is_some_and(|&b| word(b))
+                })
+        })
+    }
+
     /// Notes that an enumerator was named from the prototype of `callee`
     /// that a PDB gives, which keeps one function's name for code identical
     /// code folding may have merged.
@@ -5123,6 +5157,10 @@ impl Context<'_> {
         if self
             .set
             .get(store::SIGNATURE, &annotations::address_key(callee))
+            .or_else(|| {
+                self.set
+                    .get(store::PUBLIC, &annotations::address_key(callee))
+            })
             .is_some_and(|entry| store::folds_unseen(self.set, &store::unpack(&entry.value)))
         {
             self.unseen_folds.borrow_mut().insert(callee);
@@ -5603,22 +5641,7 @@ impl Context<'_> {
             if let Some(value) = literal_value(argument) {
                 if let Some(values) = values {
                     let width = written.map_or(values.size, |bytes| bytes.min(values.size));
-                    if let Some(name) = values.name(value, Some(width)).filter(|name| {
-                        // A name the text gives something else would read
-                        // as that.
-                        !self.vars.contains_key(name)
-                            && !self
-                                .vars
-                                .values()
-                                .any(|var| var.name.as_ref() == Some(name))
-                            && !self.parameter_names.values().any(|shown| shown == name)
-                            && !text.match_indices(name.as_str()).any(|(at, _)| {
-                                let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-                                let bytes = text.as_bytes();
-                                !(at > 0 && word(bytes[at - 1]))
-                                    && !bytes.get(at + name.len()).is_some_and(|&b| word(b))
-                            })
-                    }) {
+                    if let Some(name) = self.free_enumerator(text, &values, value, width) {
                         self.note_unseen_fold(callee);
                         out.push(LineEdit {
                             start: at,
@@ -12875,6 +12898,25 @@ mod tests {
             );
         }
         for (entry_key, prototype) in prototypes {
+            // The decorated name of a public symbol without a type record.
+            if prototype.starts_with('?') {
+                let sha = "0123456789abcdef".repeat(4);
+                let names = 1 + flags.iter().filter(|(key, _)| key == entry_key).count();
+                let public = json!({
+                    "source": store::DEBUG_INFO,
+                    "name": crate::demangle_msvc::qualified_name(prototype),
+                    "linkage_name": prototype,
+                    "names": names,
+                    "debug_file": store::debug_ref(&sha),
+                });
+                set.insert_for_tests(store::PUBLIC, entry_key, entry(public));
+                set.insert_for_tests(
+                    store::DEBUG_FILE,
+                    &sha,
+                    entry(json!({"sha256": sha, "format": "pdb"})),
+                );
+                continue;
+            }
             let (name, sig) = c::parse_prototype(
                 prototype,
                 &abi,
