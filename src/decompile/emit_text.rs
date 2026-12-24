@@ -4509,29 +4509,26 @@ impl Printer<'_> {
                 .types
                 .is_some_and(|types| types.bool_argument(call.instruction, arg.value));
             let string = (self.calls.constants.get(arg.value))
-                .filter(|_| !integer)
-                .and_then(|shown| match (&shown.handed, shown.shape) {
-                    (Some((literal, comment)), _) => Some((literal.as_str(), comment, shown)),
-                    (None, super::literals::Shape::String) => {
-                        let bare = without_integer_cast(&shown.text, value.bits)?;
-                        Some((bare, &shown.comment, shown))
-                    }
-                    (None, super::literals::Shape::Name) => None,
+                .filter(|shown| !integer && shown.shape == super::literals::Shape::String)
+                .and_then(|shown| {
+                    let bare = without_integer_cast(&shown.text, value.bits)?;
+                    Some((bare, shown))
                 });
-            if let Some((bare, comment, shown)) = string {
-                // Other uses of the constant take it as a number or by its
-                // address; a call takes the string.
-                let (_, entity) = super::literals::token_of(shown);
+            if let Some((bare, shown)) = string {
+                // Other uses of the constant take it as a number; a call
+                // takes the string.
+                let (kind, entity) = super::literals::token_of(shown);
+                let comment = shown.comment.clone();
                 self.token_with(
                     line,
                     bare,
-                    TokenKind::String,
+                    kind,
                     value.origin,
                     value.basis.weakest(Basis::Assumed),
                     entity,
                     None,
                 );
-                line.text.push_str(comment);
+                line.text.push_str(&comment);
             } else if !integer && self.string_choice(line, arg.value, TERNARY, false) {
                 // The propagated-types layer: a choice between two strings
                 // passed where no prototype wants an integer.

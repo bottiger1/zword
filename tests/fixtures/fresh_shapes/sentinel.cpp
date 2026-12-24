@@ -21,7 +21,7 @@ X int length(const char *text) {
 X int both(const char *a, const char *b) { return length(a) * 7 + length(b); }
 KEEP const char *choose(int k) { return k > 2 ? NONE : ALSO_NONE; }
 
-// Compared and passed: only the call reads the characters.
+// Compared and passed.
 X int tells_apart(int k) {
     const char *p = choose(k);
     if (p == NONE) return length(NONE) * 2 + 1;
@@ -58,6 +58,29 @@ X const char *find(int k, const char *fallback) { return k > 5 ? "other" : fallb
 X int missing(int k) {
     const char *p = find(k, NONE);
     return p == NONE ? 7 : length(p);
+}
+
+// What is compared was given to a call one round or one level earlier.
+struct Machine { const char *state; int count; };
+X void enter(Machine *m, const char *state) { m->state = state; m->count++; }
+X int rounds(int k) {
+    Machine m;
+    enter(&m, k > 2 ? NONE : "first");
+    int sum = 0;
+    while (m.count < 9) {
+        if (m.state == NONE) {
+            sum += 3;
+            enter(&m, "other");
+        } else {
+            enter(&m, NONE);
+        }
+    }
+    return sum;
+}
+X int levels(const char *p, int k) {
+    if (p == NONE) return k * 3 + 1;
+    if (k <= 0) return 7;
+    return levels(NONE, k - 1) * 5 + 2;
 }
 
 // The empty string as a mark, passed to a function whose prototype is known.
