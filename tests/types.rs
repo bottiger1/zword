@@ -3241,9 +3241,7 @@ fn variables_of_one_name_in_several_scopes_get_names_of_their_own() {
     for step in ["i = i + 1;", "i_2 = i_2 - 1;", "i_3 = i_3 + 2;"] {
         assert!(text.contains(step), "{step}: {text}");
     }
-    // A variable `count` in a function that calls `count`. (`hides`, with a
-    // variable `loops`, is not checked for `loops_2`: since fork/413 the text
-    // has the value in place of the variable; the branch slot2 brings it back.)
+    // A variable `count` in a function that calls `count`.
     let text = typed_text("shadow_plain.so", "looped");
     assert!(text.contains(" = count("), "{text}");
     for line in ["count_2 = count_2 + count_2 * i;", "seen = count_2;"] {
@@ -3273,6 +3271,8 @@ fn a_parameter_does_not_take_the_name_of_a_value() {
     assert!(last.trim_end_matches(';').ends_with("v1_2"), "{text}");
     // Nothing else is renamed.
     let text = typed_text("names_plain.so", "hides");
+    assert!(text.contains("int s = loops("), "{text}");
+    assert!(text.contains("seen = s + 4;"), "{text}");
     assert!(text.contains("int hides(int a) {"), "{text}");
 }
 
@@ -3306,5 +3306,100 @@ fn debug_information_without_types_states_no_result() {
     ] {
         let text = typed_text("raised.so", name);
         assert!(text.lines().any(|line| line == header), "{name}: {text}");
+    }
+}
+
+/// The text of `function` of `image` (`parked_names`), with its debug
+/// information loaded where `typed`.
+fn parked_text(image: &str, function: &str, typed: bool, more: &[&str]) -> String {
+    let kind = more.concat();
+    let scratch = fixtures::Scratch::new(&format!("types-parked-{image}-{function}-{typed}{kind}"));
+    let input = scratch.0.join("in");
+    let image = fixture(&format!("../parked_names/{image}"), &input);
+    let store = scratch.0.join("store");
+    if typed {
+        let mut arguments = vec!["types-load", image.to_str().unwrap()];
+        let pdb = image.with_extension("pdb");
+        if image.extension().is_some_and(|ending| ending == "dll") {
+            let name = pdb.file_name().unwrap().to_str().unwrap();
+            fixture(&format!("../parked_names/{name}"), &input);
+            arguments.push(pdb.to_str().unwrap());
+        }
+        assert_eq!(run(&store, &arguments)["status"], "applied");
+    }
+    let mut arguments = vec!["decompile", image.to_str().unwrap(), function];
+    arguments.extend(more);
+    let found = run(&store, &arguments);
+    found["pseudocode"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{found}"))
+        .to_owned()
+}
+
+/// Without optimisation GCC stores every variable in its slot and loads it at
+/// each use. The text has the value instead, which takes the variable's name
+/// and type; what depends on the sign is computed as the code does.
+#[test]
+fn a_value_kept_in_a_named_slot_has_the_variables_name() {
+    for more in [&[][..], &["--readable"][..]] {
+        for (function, lines) in [
+            ("once", &["int sum = work(", "seen = sum + 4;"][..]),
+            // `sar`, a signed comparison, a signed division.
+            (
+                "signs",
+                &[
+                    "int left = work(",
+                    "(int32_t)left <= 8",
+                    "(int32_t)left >> 3",
+                    "(int32_t)left / 4",
+                ],
+            ),
+            // `shr`, and the 32 bits zero-extended.
+            (
+                "wide",
+                &["unsigned int low = uwork(", "seen = low >> 3;", " + low;"],
+            ),
+            (
+                "member",
+                &["struct item *it = find(", "seen = it->count;", "it->next"],
+            ),
+            // The first value is only used for `step + 1`.
+            ("again", &["int step = work(", "seen = step * step;"]),
+            ("kept", &["int stay = work("]),
+        ] {
+            let text = parked_text("gcc_o0.so", function, true, more);
+            for line in lines {
+                assert!(text.contains(line), "{function}, {line}: {text}");
+            }
+            // Without the debug information nothing names the value.
+            let text = parked_text("gcc_o0.so", function, false, more);
+            assert!(text.contains("v1 = "), "{function}: {text}");
+            assert!(!text.contains(lines[0]), "{function}: {text}");
+        }
+        // A `volatile` variable has a slot at -O2 too.
+        let text = parked_text("gcc_o2.so", "kept", true, more);
+        assert!(text.contains("int stay = work("), "{text}");
+        assert!(text.contains("(uint32_t)stay;"), "{text}");
+    }
+}
+
+/// `from` and `to` are two variables of one value: either name would say too
+/// little. Nor does a value take a name where the debug information gives no
+/// slot of the frame (MSVC's records are relative to the stack pointer after
+/// the prologue).
+#[test]
+fn a_value_of_two_variables_or_of_none_has_no_name() {
+    for more in [&[][..], &["--readable"][..]] {
+        let text = parked_text("gcc_o0.so", "both", true, more);
+        assert!(text.contains("uint32_t v1 = work("), "{text}");
+        assert!(!text.contains("from") && !text.contains(" to "), "{text}");
+        for image in ["msvc_od.dll", "msvc_o2.dll"] {
+            let text = parked_text(image, "both", true, more);
+            assert!(text.contains(" v1 = work("), "{image}: {text}");
+            let text = parked_text(image, "kept", true, more);
+            assert!(text.contains(" = work("), "{image}: {text}");
+            // `a` is the parameter's name alone.
+            assert!(!text.contains(" a = "), "{image}: {text}");
+        }
     }
 }
