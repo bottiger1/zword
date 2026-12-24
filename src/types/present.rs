@@ -426,6 +426,8 @@ struct Context<'a> {
     /// What the access at hand takes its bytes as, which says the member of
     /// a union ([`Context::read_as`]).
     read_as: Option<layout::ReadAs>,
+    /// Whether another member was taken because that is an integer.
+    by_integer: bool,
     /// The image's own definitions the page's calls through a PLT stub or
     /// GOT slot reach, by the address the call names.
     bound_callees: HashMap<u64, u64>,
@@ -1397,6 +1399,7 @@ fn apply_under(
             .is_some(),
         member_lookups_cut: 0,
         read_as: None,
+        by_integer: false,
         bound_callees: HashMap::new(),
         clones: lines
             .iter()
@@ -4084,10 +4087,9 @@ impl Context<'_> {
                 }
                 if let Some((end, node)) = Parser::new(text, start, self.abi.pointer_size).deref(0)
                     && let Some(value) = {
-                        self.read_as = access_spelling(text, start)
-                            .and_then(|spelled| self.read_of(spelled))
-                            .and_then(|read| self.read_as(text, start, end, read));
-                        self.eval(&node, 0)
+                        let read =
+                            access_spelling(text, start).and_then(|spelled| self.read_of(spelled));
+                        self.reading(text, (start, end), read, |context| context.eval(&node, 0))
                     }
                     .or_else(|| {
                         self.float_read(start, end, node);
@@ -7674,10 +7676,10 @@ impl Context<'_> {
                         was: original.to_owned(),
                     });
                 }
-                self.read_as = self.read_as(line_text, start, start + original.len(), read);
-                let named = self.global(address, size);
-                self.read_as = None;
-                let (shown, ty) = named?;
+                let place = (start, start + original.len());
+                let (shown, ty) = self.reading(line_text, place, Some(read), |context| {
+                    context.global(address, size)
+                })?;
                 if let Some(edit) = self.global_target(line_text, original, start, &shown, &ty) {
                     return Some(edit);
                 }
@@ -7788,10 +7790,9 @@ impl Context<'_> {
         let size = fields::spelling_bytes(&element)?;
         let read = self.read_of(&element)?;
         let start = start - 1;
-        self.read_as = self.read_as(text, start, end, read);
-        let member = self.member(shown, &to, 0, size);
-        self.read_as = None;
-        let (member, ty) = member?;
+        let (member, ty) = self.reading(text, (start, end), Some(read), |context| {
+            context.member(shown, &to, 0, size)
+        })?;
         if self.is_bool(&ty) {
             return None;
         }
@@ -7878,11 +7879,11 @@ impl Context<'_> {
         } else {
             shown
         };
-        self.read_as = (self.read_of(spelling))
-            .and_then(|read| self.read_as(text, found.start, found.end, read));
-        let member = self.member(&base_text, &pointee, access.offset, bytes);
-        self.read_as = None;
-        let (member, member_ty) = member?;
+        let read = self.read_of(spelling);
+        let place = (found.start, found.end);
+        let (member, member_ty) = self.reading(text, place, read, |context| {
+            context.member(&base_text, &pointee, access.offset, bytes)
+        })?;
         if spelling.ends_with('*') && !matches!(self.strip(&member_ty), Ty::Pointer { .. }) {
             return None;
         }
@@ -7966,10 +7967,9 @@ impl Context<'_> {
         } else {
             shown
         };
-        self.read_as = self.read_as(text, start, end, read);
-        let member = self.member(&base_text, &pointee, offset, size);
-        self.read_as = None;
-        let (member, member_ty) = member?;
+        let (member, member_ty) = self.reading(text, (start, end), Some(read), |context| {
+            context.member(&base_text, &pointee, offset, size)
+        })?;
         let spelled = declared_spelling(size, read);
         let shown = self.exact(text, start, end, member, &member_ty, read, &spelled)?;
         Some(LineEdit {
@@ -8497,6 +8497,42 @@ fn shift_count(code: &str, at: usize) -> bool {
         .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .map_or(head, |at| &head[at + 1..]);
     before.ends_with(',') && (name.starts_with("__x86_shift") || name.starts_with("__rotate_"))
+}
+
+/// Whether the line computes with the integer at `start..end`, compares it or
+/// converts its value to a floating-point number.
+fn computed_with(text: &str, start: usize, end: usize) -> bool {
+    let Some(code) = operand::code(text) else {
+        return false;
+    };
+    let (mut from, mut to) = (start, end);
+    // The conversions and parentheses around it.
+    while let Some((open, spelled)) = operand::conversion(&code, from)
+        && cast_size(spelled).is_some()
+    {
+        from = open;
+    }
+    if code[..from].ends_with('(') && code[to..].starts_with(')') {
+        (from, to) = (from - 1, to + 1);
+    }
+    let compared = || {
+        operand::enclosing(&code, from, to)
+            .ok()
+            .is_some_and(|around| {
+                let (first, last) =
+                    around.map_or((0, code.len()), |(open, close)| (open + 1, close));
+                operand::operators(&code, first, last)
+                    .iter()
+                    .any(|operator| {
+                        matches!(operator.precedence(), operand::EQUALITY | operand::RELATION)
+                            && (operator.end() <= from || operator.at >= to)
+                    })
+            })
+    };
+    matches!(pointer_use(&code, from, to), Some(PointerUse::Value))
+        || compared()
+        || code[..from].ends_with("(float)")
+        || code[..from].ends_with("(double)")
 }
 
 /// Whether what `code` does with the byte at `from..to` is nothing a
@@ -11544,49 +11580,34 @@ impl Context<'_> {
         (!path.is_empty()).then(|| (path_text(&name, &path, false), ty))
     }
 
-    /// What the access `start..end` of `text`, which reads or writes its
-    /// bytes as `read`, says of the member of a union it is of. Bytes that
-    /// are only moved as an integer may be a number too: they say nothing.
-    fn read_as(&self, text: &str, start: usize, end: usize, read: Read) -> Option<layout::ReadAs> {
-        match read {
-            // The address of it may be read as anything.
-            _ if text[..start].ends_with('&') && !text[..start].ends_with("&&") => None,
-            Read::Float => Some(layout::ReadAs::Float),
-            Read::Integer { .. } => {
-                let code = operand::code(text)?;
-                let (mut from, mut to) = (start, end);
-                // The conversions and parentheses around it.
-                while let Some((open, spelled)) = operand::conversion(&code, from)
-                    && cast_size(spelled).is_some()
-                {
-                    from = open;
-                }
-                if code[..from].ends_with('(') && code[to..].starts_with(')') {
-                    (from, to) = (from - 1, to + 1);
-                }
-                let computed = matches!(pointer_use(&code, from, to), Some(PointerUse::Value))
-                    || operand::enclosing(&code, from, to)
-                        .ok()
-                        .is_some_and(|around| {
-                            let (first, last) =
-                                around.map_or((0, code.len()), |(open, close)| (open + 1, close));
-                            operand::operators(&code, first, last)
-                                .iter()
-                                .any(|operator| {
-                                    matches!(
-                                        operator.precedence(),
-                                        operand::EQUALITY | operand::RELATION
-                                    ) && (operator.end() <= from || operator.at >= to)
-                                })
-                        })
-                    || code[..from].ends_with(')') && {
-                        let before = &code[..from];
-                        before.ends_with("(float)") || before.ends_with("(double)")
-                    };
-                computed.then_some(layout::ReadAs::Integer)
-            }
-            Read::Pointer { .. } => None,
+    /// What `find` finds for the access `start..end` of `text`, which reads or
+    /// writes its bytes as `read`: that says which member of a union it is of
+    /// ([`Context::member_lookup`]). Bytes that are only moved as an integer
+    /// may be a number too: they say nothing.
+    fn reading<T>(
+        &mut self,
+        text: &str,
+        (start, end): (usize, usize),
+        read: Option<Read>,
+        mut find: impl FnMut(&mut Self) -> T,
+    ) -> T {
+        // The address of it may be read as anything.
+        let address = text[..start].ends_with('&') && !text[..start].ends_with("&&");
+        self.read_as = match read {
+            _ if address => None,
+            Some(Read::Float) => Some(layout::ReadAs::Float),
+            Some(Read::Integer { .. }) => Some(layout::ReadAs::Integer),
+            Some(Read::Pointer { .. }) | None => None,
+        };
+        self.by_integer = false;
+        let mut found = find(self);
+        // The line is only read where it matters.
+        if self.by_integer && !computed_with(text, start, end) {
+            self.read_as = None;
+            found = find(self);
         }
+        self.read_as = None;
+        found
     }
 
     /// The member of `def` at `offset` with `size` bytes. A lookup given up
@@ -11609,7 +11630,10 @@ impl Context<'_> {
             (read, _) => read,
         };
         let found = match other.map(|read| find(Some(read))) {
-            Some(Ok(Some(found))) => Ok(Some(found)),
+            Some(Ok(Some(found))) => {
+                self.by_integer = other == Some(layout::ReadAs::Integer);
+                Ok(Some(found))
+            }
             _ => first,
         };
         match found {
