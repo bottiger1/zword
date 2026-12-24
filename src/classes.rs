@@ -1256,9 +1256,22 @@ impl Starts {
         }
     }
 
-    /// Where data that begins at `table` ends at the latest, and why: the
-    /// end of its section, or the next address in use.
-    pub(crate) fn end(&self, image: &Image, table: u64) -> (u64, &'static str) {
+    /// Add addresses that code uses, as [`Self::read`] does.
+    pub(crate) fn add(&mut self, addresses: impl IntoIterator<Item = u64>) {
+        for address in addresses {
+            self.addresses.entry(address).or_insert("referenced");
+        }
+    }
+
+    /// Whether a symbol or export names the address: other data begins there
+    /// for certain. An address that only code or data uses can also be one
+    /// inside a table: g++ takes that of `array - 8` for `array[i - 1]`.
+    pub(crate) fn named(&self, address: u64) -> bool {
+        self.addresses.get(&address) == Some(&"next_symbol")
+    }
+
+    /// The end of the section that holds data at `table`.
+    pub(crate) fn limit(&self, image: &Image, table: u64) -> u64 {
         let mut end = section_end(image, table);
         let after = self.sections.partition_point(|&(start, _)| start <= table);
         if let Some(&(_, own)) = after.checked_sub(1).map(|at| &self.sections[at])
@@ -1266,6 +1279,13 @@ impl Starts {
         {
             end = end.min(own);
         }
+        end
+    }
+
+    /// Where data that begins at `table` ends at the latest, and why: the
+    /// end of its section, or the next address in use.
+    pub(crate) fn end(&self, image: &Image, table: u64) -> (u64, &'static str) {
+        let end = self.limit(image, table);
         match self
             .addresses
             .range(table.saturating_add(1)..)

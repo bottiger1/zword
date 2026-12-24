@@ -4111,6 +4111,21 @@ impl Image {
         )))
     }
 
+    /// The address the headers of a PE32+ image give for its start.
+    pub(crate) fn pe_image_base(&self) -> Option<u64> {
+        if self.info.format != "pe" {
+            return None;
+        }
+        let file = self.file.lock().ok()?;
+        let cache = object::read::ReadCache::new(file.try_clone().ok()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object::File::Pe64(image) = object::File::parse(&bounded).ok()? else {
+            return None;
+        };
+        let headers = image.nt_headers();
+        Some(headers.optional_header.image_base.get(object::LittleEndian))
+    }
+
     /// The pointers to the control-flow guard's routines in a PE32+ image,
     /// whose addresses its load configuration declares: the loader writes
     /// them, and code calls through them.
