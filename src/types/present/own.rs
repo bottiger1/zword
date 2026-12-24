@@ -543,6 +543,16 @@ impl Context<'_> {
                 continue;
             };
             let spelled = self.spellings.get(name).cloned().unwrap_or_default();
+            if let Some(ty) = self.parked_integer(name, &spelled) {
+                plan.insert(
+                    name.clone(),
+                    Retyped {
+                        ty,
+                        own: Own::Enum(spelled),
+                    },
+                );
+                continue;
+            }
             let Some(bytes) = cast_size(&spelled).filter(|_| spelled.starts_with("uint")) else {
                 continue;
             };

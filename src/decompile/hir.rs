@@ -1296,6 +1296,12 @@ pub struct Function {
     /// trace comparisons (`eval`) leave them out too. Not stored.
     #[serde(skip)]
     pub forwarded_slots: Vec<(i64, i64)>,
+    /// The values `parked_values` put in the place of a slot's loads, with
+    /// the slot: offset from the entry stack pointer and size. A line that
+    /// gives such a value its variable says so (`FrameStore::Held`), as
+    /// debug information may name the slot. Not stored.
+    #[serde(skip)]
+    pub parked_in: Vec<(ValueId, i64, i64)>,
     /// What loads of 4, 8 or 16 bytes at a constant address in a section
     /// that is neither writable nor executable read, by load: the bytes
     /// cannot change at run time (`literals::read_only_loads`). Filled

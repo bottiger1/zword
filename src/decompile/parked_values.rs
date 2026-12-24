@@ -1349,6 +1349,27 @@ pub(crate) fn run(
             Some((at, i64::from(function.value(v).bits.div_ceil(8))))
         })
         .collect();
+    let mut held = Vec::new();
+    for &store in found.stores.keys() {
+        let Op::Store { addr, v, .. } = function.value(store).op else {
+            continue;
+        };
+        let Some(at) = entry_stack_offset(function, addr, sp) else {
+            continue;
+        };
+        let size = i64::from(function.value(v).bits.div_ceil(8));
+        held.push((v, at, size));
+        // The text may give the variable the whole register (a call's
+        // result) and declare it no wider than what is read of it.
+        if let Op::Extract {
+            v: whole, lo: 0, ..
+        } = function.value(v).op
+        {
+            held.push((whole, at, size));
+        }
+    }
+    held.sort_unstable();
+    function.parked_in.extend(held);
     function.forwarded_slots.extend(slots);
     function.parked_stores.extend(stays);
     function.recount();

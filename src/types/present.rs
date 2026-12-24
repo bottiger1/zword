@@ -97,6 +97,7 @@ mod bytes;
 mod calls;
 pub(crate) use calls::BEYOND;
 mod own;
+mod parked;
 mod references;
 mod stack;
 mod sums;
@@ -272,6 +273,7 @@ struct Loaded {
     signature: Option<(Option<String>, Signature, String)>,
     vars: HashMap<String, Var>,
     slots: BTreeMap<i64, Var>,
+    shared_slots: HashSet<i64>,
 }
 
 /// What a page of one function shows of the types.
@@ -426,6 +428,11 @@ struct Context<'a> {
     parameter_names: HashMap<String, String>,
     /// The same for the frame slots, by offset.
     slot_names: HashMap<i64, String>,
+    /// The variables that hold what the code keeps in a named frame slot
+    /// ([`Self::plan_parked`]).
+    parked: Vec<parked::Parked>,
+    /// The frame slots the debug information gives to several variables.
+    shared_slots: HashSet<i64>,
     /// By line, the `v1 = ` before a call that returns nothing, where
     /// nothing reads the variable ([`Self::plan_void_results`]).
     void_calls: HashMap<usize, (usize, usize)>,
@@ -1226,6 +1233,8 @@ fn apply_under(
         ranges: Default::default(),
         source: None,
         one_member: Default::default(),
+        parked: Vec::new(),
+        shared_slots: HashSet::new(),
         parameter_names: HashMap::new(),
         slot_names: HashMap::new(),
         void_calls: HashMap::new(),
@@ -1277,10 +1286,12 @@ fn apply_under(
             signature,
             vars: std::mem::take(&mut context.vars),
             slots: std::mem::take(&mut context.slots),
+            shared_slots: std::mem::take(&mut context.shared_slots),
         }
     });
     context.vars = loaded.vars.clone();
     context.slots = loaded.slots.clone();
+    context.shared_slots = loaded.shared_slots.clone();
     context.plan_slots(if function.is_empty() { lines } else { function });
     let signature = loaded.signature.clone();
     let result = signature
@@ -1299,6 +1310,7 @@ fn apply_under(
             .map(|(register, _)| register)
             .collect();
     }
+    context.plan_parked(if function.is_empty() { lines } else { function });
     context.plan_names(if function.is_empty() { lines } else { function });
     context.stated = context
         .vars
@@ -1396,6 +1408,7 @@ fn apply_under(
             source: PROPAGATED.to_owned(),
         });
     }
+    context.type_parked();
     if let Some(neighbours) = neighbours {
         for line in lines {
             for token in &line.tokens {
@@ -1881,6 +1894,11 @@ fn apply_under(
             }
             None => !lines.iter().any(|line| own_header(line, entry)),
         } && referred;
+    context.name_parked(
+        if function.is_empty() { lines } else { function },
+        lines,
+        &mut edits,
+    );
     Some(Applied {
         edits,
         summary,
@@ -2622,14 +2640,16 @@ impl Context<'_> {
             ) else {
                 continue;
             };
-            self.slots.insert(
-                offset,
-                Var {
-                    name: Some(name.to_owned()),
-                    ty,
-                    source: source.clone(),
-                },
-            );
+            let var = Var {
+                name: Some(name.to_owned()),
+                ty,
+                source: source.clone(),
+            };
+            if let Some(other) = self.slots.insert(offset, var)
+                && other.name.as_deref() != Some(name)
+            {
+                self.shared_slots.insert(offset);
+            }
         }
         Some((name, signature, source))
     }

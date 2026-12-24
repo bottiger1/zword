@@ -46,6 +46,18 @@ pub enum FrameStore {
     /// A value kept in the frame for want of a register, which the text
     /// names itself wherever the function loads it back.
     Parked { offset: i64 },
+    /// No store of the text: the value the line gives its variable is one
+    /// the code keeps in these slots (offset from the entry stack pointer
+    /// and size), whose loads and stores the text does without. Debug
+    /// information may name the slot, and so the variable.
+    Held { slots: Vec<(i64, i64)> },
+}
+
+impl FrameStore {
+    /// Whether the line is a store the readable view may leave out.
+    fn is_store(&self) -> bool {
+        !matches!(self, FrameStore::Held { .. })
+    }
 }
 
 /// A text of which stores were left out.
@@ -103,7 +115,10 @@ fn routine(
     added: &mut Vec<(usize, String)>,
     saved: &dyn Fn(u64, &str, i64) -> bool,
 ) -> Vec<i64> {
-    if stored.iter().all(|line| line.frame_store.is_none()) {
+    if !stored
+        .iter()
+        .any(|line| line.frame_store.as_ref().is_some_and(FrameStore::is_store))
+    {
         return Vec::new();
     }
     // Where the header goes when the text has none.
@@ -118,7 +133,7 @@ fn routine(
     // The members of a local the lines left out write.
     let mut members: Vec<(String, String)> = Vec::new();
     for (at, line) in stored.iter().enumerate() {
-        let Some(private) = &line.frame_store else {
+        let Some(private) = line.frame_store.as_ref().filter(|store| store.is_store()) else {
             continue;
         };
         if let FrameStore::SavedRegister {
@@ -178,6 +193,7 @@ fn routine(
                 slots.push(*offset);
                 parked = true;
             }
+            FrameStore::Held { .. } => {}
         }
     }
     forget_members(shown, declaration, &members);
