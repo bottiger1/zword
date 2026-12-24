@@ -205,3 +205,28 @@ fn a_constant_without_a_proven_place_has_no_name() {
     assert!(text.contains("(enum shop::Level)7"), "{text}");
     assert!(!text.contains("LEVEL_"), "{text}");
 }
+
+/// `clear` gives every member of a `Record` its zero; the compiler makes
+/// fewer stores of them. A pointer takes its zero alone.
+#[test]
+fn a_store_over_several_members_clears_each() {
+    let text = Fixture::typed("notes_o2.dll").text("clear", &["--no-pdb", "--readable"]);
+    let body = text.split_once("clear(int rows) {").unwrap().1;
+    for member in [
+        "id", "weight", "open", "sold", "lent", "lost", "row", "column", "name", "next", "tag",
+    ] {
+        assert!(
+            body.contains(&format!("frame.record.{member} = ")),
+            "{member}:\n{text}"
+        );
+    }
+    for pointer in ["name", "next"] {
+        let line = format!("\n    frame.record.{pointer} = 0;\n");
+        assert!(body.contains(&line), "{pointer}:\n{text}");
+    }
+    assert_eq!(body.matches("*)&frame.record").count(), 1, "{text}");
+    assert!(
+        body.contains("*(uint32_t*)&frame.record.level = 0;"),
+        "{text}"
+    );
+}
