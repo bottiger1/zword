@@ -537,13 +537,46 @@ fn returned(lines: &[String], occurrence: &Occurrence) -> bool {
     before.ends_with("return") && line[occurrence.span.end..].starts_with(';')
 }
 
+/// Whether the code of `line` names the buffer `name` only as an argument of
+/// the library calls that are told how many bytes to use.
+fn only_measured(line: &str, name: &str) -> bool {
+    let ranges = code_ranges(line);
+    super::guesses::identifier_places(line, name, &ranges)
+        .into_iter()
+        .all(|at| {
+            let mut depth = 0;
+            let open = line[..at].bytes().rposition(|byte| {
+                match byte {
+                    b')' => depth += 1,
+                    b'(' if depth == 0 => return true,
+                    b'(' => depth -= 1,
+                    _ => {}
+                }
+                false
+            });
+            let declared = line[..at].trim_start() == "uint8_t ";
+            declared
+                || open.is_some_and(|open| {
+                    let before = &line[..open];
+                    let start = before
+                        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .map_or(0, |at| at + 1);
+                    call_argument(line, at, at + name.len())
+                        && matches!(&before[start..], "memset" | "memcpy" | "memmove" | "memcmp")
+                })
+        })
+}
+
 /// Gives the buffers the text declares for its library calls back their
 /// addresses (`uint8_t buf_90[0x78]; /* rsp - 0x90, inferred: .. */`,
 /// `super::readable_text`), where the text also uses the stack pointer for
 /// bytes of the frame: a pointer to those may reach the buffer's, or a
 /// pointer computed from one of them be one into it, and as C a buffer of
-/// its own is another object. A buffer beside no such use is all the text
-/// says of its bytes.
+/// its own is another object. So are two buffers: they may be parts of one
+/// array or structure that is passed by the address of the first. And the
+/// size is that of one library call, the least the buffer has: a function
+/// that is given its address may use more. Only a buffer that nothing but
+/// such calls name is one of its own.
 pub(super) fn join_buffers(lines: &mut Vec<String>, declaration: usize) {
     let buffers: Vec<(usize, String, i64)> = lines
         .iter()
@@ -575,7 +608,12 @@ pub(super) fn join_buffers(lines: &mut Vec<String>, declaration: usize) {
                 Kind::Access { .. } => false,
             }
     });
-    if !frame {
+    if let ([(_, name, _)], false) = (&buffers[..], frame)
+        && lines
+            .iter()
+            .skip(declaration)
+            .all(|line| only_measured(line, name))
+    {
         return;
     }
     for (_, name, offset) in &buffers {

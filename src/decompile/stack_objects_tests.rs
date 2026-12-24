@@ -462,9 +462,35 @@ uint32_t f(uint32_t rdi, uint32_t rsi) {
     at("struct frame_f {\n    uint8_t pad_0[0x10];\n    struct obj_98 obj_98;\n");
 }
 
+/// `char b[0x40]; memset(b, 1, 0x20); memset(b + 0x20, 2, 0x20); return
+/// sum(b, 0x40);`: the two buffers are one array, whose second half `sum`
+/// reads through the address of the first.
+#[test]
+fn two_buffers_are_parts_of_one_frame() {
+    let text = "\
+uint32_t f() {
+    uint8_t buf_48[0x20]; /* rsp - 0x48, inferred: memset argument 0 with a size of 0x20 bytes */
+    uint8_t buf_28[0x20]; /* rsp - 0x28, inferred: memset argument 0 with a size of 0x20 bytes */
+    memset(buf_48, 1, 0x20);
+    memset(buf_28, 2, 0x20);
+    return sum(buf_48, 0x40);
+}";
+    let (shown, _) = framed(text, Some(-0x68));
+    for line in [
+        "struct frame_f {\n    uint8_t pad_0[0x20];\n    uint8_t obj_48[0x20];\n    uint8_t obj_28[0x28];\n}",
+        "memset(&frame.obj_48, 1, 0x20);",
+        "memset(&frame.obj_28, 2, 0x20);",
+        "return sum(&frame.obj_48, 0x40);",
+    ] {
+        assert!(shown.contains(line), "{line}:\n{shown}");
+    }
+    let (shown, _) = framed(text, None);
+    assert!(shown.contains("return sum(rsp - 0x48, 0x40);"), "{shown}");
+}
+
 /// Without facts about the stack the addresses stay, the buffer's too: one
-/// spelling for the bytes of the frame. A buffer whose bytes nothing else
-/// may name is one of its own.
+/// spelling for the bytes of the frame. A buffer that only calls with a size
+/// name is one of its own.
 #[test]
 fn a_buffer_is_an_object_only_where_nothing_else_reaches_the_frame() {
     let declared = "    uint8_t buf_90[0x78]; /* rsp - 0x90, inferred: memset argument 0 with a size of 0x78 bytes */";
@@ -485,11 +511,33 @@ fn a_buffer_is_an_object_only_where_nothing_else_reaches_the_frame() {
             "{shown}"
         );
     }
+    let measured = |rest: &str| {
+        text(&format!("    memcpy(buf_90, rdi, 0x78);\n{rest}")).replace("g(buf_90)", "rdi")
+    };
     for rest in ["", "    h(*(uint64_t*)(rsp + 0x28));\n"] {
-        let (shown, _) = framed(&text(rest), Some(-0x98));
+        let (shown, _) = framed(&measured(rest), Some(-0x98));
         assert!(
-            shown.contains(declared) && shown.contains("return g(buf_90);"),
+            shown.contains(declared) && shown.contains("memcpy(buf_90, rdi, 0x78);"),
             "{shown}"
         );
     }
+}
+
+/// `char b[0x40]; memset(b, 1, 0x20); past(b); return sum(b, 0x40);`: the
+/// 0x20 bytes of the `memset` are not all of the array the others are given.
+#[test]
+fn a_buffer_given_to_a_function_has_no_proven_end() {
+    let text = "\
+uint32_t f() {
+    uint8_t buf_48[0x20]; /* rsp - 0x48, inferred: memset argument 0 with a size of 0x20 bytes */
+    memset(buf_48, 1, 0x20);
+    past(buf_48);
+    return sum(buf_48, 0x40);
+}";
+    let (shown, _) = framed(text, Some(-0x68));
+    assert!(
+        shown.contains("    uint8_t obj_48[0x48];\n")
+            && shown.contains("return sum(&frame.obj_48, 0x40);"),
+        "{shown}"
+    );
 }
