@@ -63,9 +63,12 @@ pub(super) fn placed(
         at >= low
             && object.bytes > 0
             && at + object.bytes <= top
-            && !private
-                .iter()
-                .any(|slot| slot + 8 > at && *slot < at + object.bytes)
+            && !private.iter().any(|slot| {
+                // How wide the slot is is not known; a variable of the
+                // debug information starts where the slot below it ends.
+                let reach = if object.variable.is_some() { 1 } else { 8 };
+                slot + reach > at && *slot < at + object.bytes
+            })
     };
     let inside = |(at, object): (i64, &ObjectType), (outer, whole): (i64, &ObjectType)| {
         whole
