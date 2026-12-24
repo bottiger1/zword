@@ -682,8 +682,9 @@ fn convert(
 }
 
 /// [`convert`], storing at most `bound` bytes; past it, what is left is
-/// counted per kind, not stored. The virtual functions of the types are the
-/// first to go.
+/// counted per kind, not stored. The frame locals of a PDB are the first to
+/// go, the virtual functions of the types the second: neither takes room from
+/// a type or a prototype.
 #[allow(clippy::too_many_arguments)]
 fn convert_bounded(
     info: &DebugInfo,
@@ -695,28 +696,40 @@ fn convert_bounded(
     types_only: bool,
     bound: usize,
 ) -> Import {
-    let entries = |virtuals| {
+    let entries = |frames, virtuals| {
         convert_entries(
-            info, abi, debug_file, set, replace, forced, types_only, bound, virtuals,
+            info, abi, debug_file, set, replace, forced, types_only, bound, frames, virtuals,
         )
     };
-    let whole = entries(true);
+    let mut import = entries(true, true);
+    if !import.truncated {
+        return import;
+    }
+    let mut left_out = Vec::new();
+    let framed = info.frame_slots.values().filter(|slots| !slots.is_empty());
+    let framed = if types_only { 0 } else { framed.count() };
+    if framed > 0 {
+        left_out.push(format!("the frame locals of {framed} functions"));
+        import = entries(false, true);
+    }
     let types = info.types.iter();
     let with = types.filter(|def| !def.virtuals.is_empty()).count();
-    if !whole.truncated || with == 0 {
-        return whole;
+    if import.truncated && with > 0 {
+        left_out.push(format!("the virtual functions of {with} types"));
+        import = entries(false, false);
     }
-    let mut without = entries(false);
-    without.dropped_count += 1;
-    without.dropped.push(format!(
-        "the virtual functions of {with} types: the import would pass its size bound with them \
-         ({} bytes without)",
-        without.bytes
-    ));
-    without
+    for left_out in left_out {
+        import.dropped_count += 1;
+        let bytes = import.bytes;
+        import.dropped.push(format!(
+            "{left_out}: the import would pass its size bound with them ({bytes} bytes without)"
+        ));
+    }
+    import
 }
 
-/// [`convert_bounded`], with the `virtuals` of the types or without.
+/// [`convert_bounded`], with the `frames` of a PDB and the `virtuals` of the
+/// types or without.
 #[allow(clippy::too_many_arguments)]
 fn convert_entries(
     info: &DebugInfo,
@@ -727,6 +740,7 @@ fn convert_entries(
     forced: bool,
     types_only: bool,
     bound: usize,
+    frames: bool,
     virtuals: bool,
 ) -> Import {
     let resolver = DebugResolver::of(info);
@@ -943,7 +957,7 @@ fn convert_entries(
                 "type": store::ty_to_json(&variable.ty),
             }));
         }
-        if functions == 1 {
+        if frames && functions == 1 {
             for slot in info.frame_slots.get(&function.low).into_iter().flatten() {
                 slots.push(json!({
                     "offset": slot.offset,
@@ -1901,6 +1915,83 @@ mod section_budget_tests {
             cut.truncation().unwrap().0,
             json!({"function_signature": 3, "global": 2, "typedef": 1, "struct": 1})
         );
+    }
+
+    /// The frame locals of a PDB take only what the bound leaves: where the
+    /// import fits without them, every type and prototype is stored.
+    #[test]
+    fn frame_locals_take_no_room_from_the_types() {
+        use crate::types::model::{Abi, DefKind, FrameSlot, Function, Signature, Ty, TypeDef};
+        let int = Ty::Base {
+            name: "int".into(),
+            size: 4,
+            encoding: crate::types::model::Encoding::Signed,
+        };
+        let slot = |offset: i64| FrameSlot {
+            name: format!("local_of_the_frame_{offset}"),
+            ty: int.clone(),
+            offset: -offset,
+        };
+        let mut info = DebugInfo {
+            functions: vec![Function {
+                name: "framed".into(),
+                linkage_name: None,
+                low: 0x1000,
+                high: Some(0x1010),
+                signature: Signature {
+                    ret: Some(int.clone()),
+                    ..Default::default()
+                },
+                params: Vec::new(),
+                locals: Vec::new(),
+                external: true,
+                clone: false,
+                untyped: false,
+                params_unpaired: false,
+                param_records: None,
+                publics: None,
+            }],
+            types: vec![
+                TypeDef::new(DefKind::Struct, "s_one"),
+                TypeDef::new(DefKind::Struct, "s_two"),
+            ],
+            ..Default::default()
+        };
+        let set = annotations::AnnotationSet::default();
+        let within = |info: &DebugInfo, bound| {
+            convert_bounded(
+                info,
+                &Abi::WIN64,
+                &"d".repeat(16),
+                &set,
+                false,
+                false,
+                false,
+                bound,
+            )
+        };
+        let slots = |import: &Import| {
+            import
+                .edits
+                .iter()
+                .any(|edit| matches!(edit, Edit::Set { value, .. } if !value["slots"].is_null()))
+        };
+        let plain = within(&info, usize::MAX);
+        info.frame_slots
+            .insert(0x1000, (1..20).map(|n| slot(n * 8)).collect());
+        let whole = within(&info, usize::MAX);
+        assert!(slots(&whole) && whole.bytes > plain.bytes);
+        assert!(whole.dropped.is_empty(), "{:?}", whole.dropped);
+        for bound in [plain.bytes, whole.bytes - 1] {
+            let import = within(&info, bound);
+            assert!(!slots(&import) && import.not_stored().is_empty());
+            assert_eq!(import.edits.len(), plain.edits.len());
+            assert!(
+                import.dropped[0].starts_with("the frame locals of 1 functions"),
+                "{:?}",
+                import.dropped
+            );
+        }
     }
 
     /// An enum too long for one entry goes in parts. Past the bound, the
