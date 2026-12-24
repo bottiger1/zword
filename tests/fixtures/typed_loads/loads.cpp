@@ -114,3 +114,17 @@ API int high(int i) { return g_high[i - 4]; }
 API float rate_step_as_float(int i) { return *(float *)((char *)g_rates + 4 + i * 16); }
 // The table of functions is no `void **` of data.
 API int shape_sum(Shape *s) { int n = s->side(3); return n + s->area(n); }
+// A pointer to a member the source reads and writes through is that member.
+struct Bits { int64_t id; unsigned int words[8]; bool &changed; };
+API void raise_flags(Route *r) {
+    int *p = &r->first->flags;
+    use(r->id);
+    if (*p & 4) return;
+    *p |= 8;
+}
+API void set_bit(Bits *b, int i) {
+    unsigned int *p = &b->words[i >> 5];
+    use(b->id);
+    *p |= 1u << (i & 31);
+}
+API void mark(Bits *b, bool v) { b->changed |= v; }

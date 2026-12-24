@@ -6,10 +6,10 @@ DWARF. Synthetic names only; neither is ever run. SHA-256:
 
 | File | SHA-256 |
 |---|---|
-| `loads.dll` | `0e8490c3cdecc71cea957358cb3c773b64da3a5ac38e0648bc5b53582885ed0e` |
-| `loads.pdb` | `816608a198f56802a02a692f083c0134c3596c240f4b886c7a33794858dcc623` |
-| `loads.so` | `9b485ff113be1c890b9edf709337653b397b237fabcc29b2fb40291290a45b48` |
+| `loads.dll` | `c355d429c21e498bc5b941dbf64385df52b529f83be7c4e691039185bb6fdd48` |
+| `loads.pdb` | `3848a341ffe6f3d648b795ccaffb678857b7f26fab8b85e4efa5f0ad8ed827b0` |
+| `loads.so` | `a199baf4de7c9803fdb2e1bfc0ec750dc0d8f71024b4375b9c5327a1ca22933e` |
 
 Pointers loaded from members, the address of a global in a pointer, members of a union read as a
-number, a `float` or a pointer, and elements of global arrays, with the cases whose type or array the
+number, a `float` or a pointer, elements of global arrays and pointers to a member, with the cases whose type or array the
 code does not tell. Read by the test `loaded_values_have_the_declared_type`.

@@ -576,6 +576,10 @@ struct Context<'a> {
     /// The function's own variables declared with the type of what they
     /// hold ([`Context::plan_locals`]).
     retyped: HashMap<String, own::Retyped>,
+    /// The variables of these typed as pointers to numbers by what is
+    /// written to them ([`flow::Solved::numbers`]): one that holds a sum is
+    /// still the place that sum reaches ([`Context::plan_sums`]).
+    number_pointers: HashSet<String>,
     /// The variables whose type in `vars` is one shown for the line only
     /// ([`flow::Solved::lines`]), not what the text declares.
     placed: std::collections::BTreeSet<String>,
@@ -1460,6 +1464,7 @@ fn apply_under(
         places: std::cell::RefCell::new(Vec::new()),
         enum_arguments: std::cell::RefCell::new(Vec::new()),
         retyped: HashMap::new(),
+        number_pointers: HashSet::new(),
         placed: std::collections::BTreeSet::new(),
         held: HashMap::new(),
         touched: HashMap::new(),
@@ -1709,7 +1714,9 @@ fn apply_under(
     }
     context.plan_locals(function, &body, held);
     for name in numbers {
-        if !context.retyped.contains_key(name) {
+        if context.retyped.contains_key(name) {
+            context.number_pointers.insert(name.clone());
+        } else {
             context.vars.remove(name);
         }
     }
@@ -7295,7 +7302,9 @@ impl Context<'_> {
         // `&*p` is `p`.
         let pointer = member.strip_prefix('*').filter(|name| {
             self.vars.iter().any(|(ident, var)| {
-                matches!(self.strip(&var.ty), Ty::Pointer { reference, .. } if !reference)
+                // A variable given a reference is declared as a pointer.
+                matches!(self.strip(&var.ty), Ty::Pointer { reference, .. }
+                    if !reference || self.retyped.contains_key(ident))
                     && self.display(ident) == *name
             })
         });

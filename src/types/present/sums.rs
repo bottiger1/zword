@@ -563,7 +563,7 @@ impl Context<'_> {
                     }
                 });
             if term.wide
-                && !self.vars.contains_key(name)
+                && self.sums_through(name)
                 && let Some(held) = self.held.get(name)
             {
                 let by = held.offset.checked_mul(term.scale)?;
@@ -838,7 +838,7 @@ impl Context<'_> {
         let mut given: Vec<(usize, &String, Move)> = uses
             .iter()
             .filter(|(name, uses)| {
-                uses.declared == 1 && uses.moves.len() == 1 && !self.vars.contains_key(*name)
+                uses.declared == 1 && uses.moves.len() == 1 && self.sums_through(name)
             })
             .filter(|(_, uses)| settled(&codes, &uses.others))
             .map(|(name, uses)| (uses.moves[0].0, name, uses.moves[0].1))
@@ -1023,7 +1023,7 @@ impl Context<'_> {
             .unwrap_or(code.len() - from);
         let to = from + length;
         let name = &code[from..to];
-        if self.vars.contains_key(name) || !self.held.contains_key(name) {
+        if !self.sums_through(name) || !self.held.contains_key(name) {
             return None;
         }
         let mut sum = Sum {
@@ -1120,13 +1120,15 @@ impl Context<'_> {
                     .get(start + 1)
                     .is_some_and(|next| *next == b'(' || word(*next));
             let name = word(bytes[start]) && (start == 0 || !word(bytes[start - 1]));
-            if !(load || name)
-                || self
-                    .places
-                    .borrow()
-                    .iter()
-                    .any(|place| place.start == start)
-            {
+            if !(load || name) {
+                continue;
+            }
+            let placed = self
+                .places
+                .borrow()
+                .iter()
+                .any(|place| place.start == start);
+            if placed && self.number_pointers.is_empty() {
                 continue;
             }
             let decls = &self.decls;
@@ -1139,6 +1141,11 @@ impl Context<'_> {
             .or_else(|| self.held_access(&code, start)) else {
                 continue;
             };
+            // `*p` of a pointer to a number that holds the address of a
+            // member is that member.
+            if placed && !self.holds_place(&code, &access.sum) {
+                continue;
+            }
             // `p[i]` of a `float *p` is read as it stands.
             if !load
                 && access.sum.terms[0].start == start
@@ -1162,6 +1169,23 @@ impl Context<'_> {
                 .filter(|spelled| spelled.ends_with('*'));
             self.computed_address(text, &code, (from, to), (&touched, open, pointer), edits);
         }
+    }
+
+    /// Whether what the variable `name` holds may stand for it: it has no
+    /// type of its own, or only that of the numbers it points to.
+    fn sums_through(&self, name: &str) -> bool {
+        !self.vars.contains_key(name) || self.number_pointers.contains(name)
+    }
+
+    /// Whether `sum` is a pointer to numbers that holds a sum, and nothing
+    /// else.
+    fn holds_place(&self, code: &str, sum: &Sum) -> bool {
+        let [term] = sum.terms.as_slice() else {
+            return false;
+        };
+        let (from, to) = bare(code, term.start, term.end, &["(uint64_t)"]);
+        let name = &code[from..to];
+        self.number_pointers.contains(name) && self.held.contains_key(name)
     }
 
     /// Whether `name` is typed as a pointer to anything but a structure.

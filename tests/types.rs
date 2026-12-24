@@ -2590,6 +2590,25 @@ fn loaded_values_have_the_declared_type() {
         }
     }
     check("gcc", &gcc, "set_real", &["v->real = "], &["number"]);
+    // Read and written through a pointer to the member.
+    check(
+        "gcc",
+        &gcc,
+        "raise_flags",
+        &["int *v", "v1->flags = "],
+        &["(uint32_t)*v2"],
+    );
+    check(
+        "gcc",
+        &gcc,
+        "set_bit",
+        &["b->words[v1] = b->words[v1] | "],
+        &[],
+    );
+    // `bool &`: the pointer it is, and no address of what it points to.
+    for (image, text) in [("msvc", &msvc), ("gcc", &gcc)] {
+        check(image, text, "mark", &["bool *v1 = b->changed;"], &["&*"]);
+    }
     for (name, holds, never) in [
         ("push", &["g_step = &g_spare_step;"][..], &[][..]),
         ("push_behind", &["s->next = &g_spare_step;"], &[]),
