@@ -516,7 +516,10 @@ fn tables_without_rtti_beside_others_are_counted() {
         assert_eq!(table(&all, "Typed", "0").len(), 2, "{file}");
         let (more, _, _) = full_export(&scratch.0, &path, &["--inferred"]);
         let mut sizes: BTreeMap<u64, usize> = BTreeMap::new();
-        for row in more.iter().filter(|row| row.source == "pointer_store") {
+        for row in more
+            .iter()
+            .filter(|row| row.source == "pointer_store" && row.entry != "possible")
+        {
             *sizes.entry(row.table).or_default() += 1;
             assert_eq!(row.entry, "inferred");
         }
@@ -541,12 +544,23 @@ fn a_table_ends_where_data_points_to_the_next() {
         assert!(reply["not_seen"].is_string());
         let (more, _, _) = full_export(&scratch.0, &path, &["--inferred"]);
         let mut next: BTreeMap<u64, usize> = BTreeMap::new();
-        for row in more.iter().filter(|row| row.source == "pointer_store") {
+        for row in more
+            .iter()
+            .filter(|row| row.source == "pointer_store" && row.entry != "possible")
+        {
             *next.entry(row.table).or_default() += 1;
         }
         assert_eq!(reply["left_out"], next.len(), "{file}");
         let after = typed[0].table + 16;
         assert_eq!(next.get(&after), Some(&slots), "{file}: {next:x?}");
+        assert_eq!(typed[0].end, "unsure", "{file}");
+        assert_eq!(reply["possible_slots"], slots, "{file}");
+        let possible: Vec<_> = more
+            .iter()
+            .filter(|row| row.class == "Typed" && row.entry == "possible")
+            .map(|row| row.slot)
+            .collect();
+        assert_eq!(possible, (2..2 + slots).collect::<Vec<_>>(), "{file}");
     }
 }
 
@@ -562,6 +576,62 @@ fn a_pointer_into_a_sized_table_does_not_end_it() {
     );
     assert_eq!(reply["status"], "complete");
     assert!(comments.is_empty() && reply["not_seen"].is_null());
+}
+
+/// `biased.cpp`: code uses an address inside the table of `Typed`, as g++
+/// writes `array[i - 1]` with the address of `array - 8`. The slot there is
+/// not lost without a word.
+#[test]
+fn a_function_address_behind_an_unsure_end_is_counted() {
+    let scratch = fixtures::Scratch::new("vtables-biased");
+    let path = exported("biased-1.so");
+    let (all, comments, reply) = full_export(&scratch.0, &path, &[]);
+    let typed = table(&all, "Typed", "0");
+    assert_eq!(typed.len(), 3);
+    assert!(typed.iter().all(|row| row.end == "unsure"));
+    assert_eq!(reply["status"], "partial");
+    assert_eq!(reply["slots"], 3);
+    assert_eq!(reply["tables_with_unsure_end"], 1);
+    assert_eq!(reply["possible_slots"], 1);
+    let said = |comments: &[String]| {
+        comments
+            .iter()
+            .any(|line| line.starts_with("# partial: 1 tables (table_end unsure)"))
+    };
+    assert!(said(&comments), "{comments:?}");
+
+    // Listed, the fourth function is there, and it is still not certain.
+    let (all, comments, reply) = full_export(&scratch.0, &path, &["--inferred"]);
+    let typed = table(&all, "Typed", "0");
+    let entries: Vec<&str> = typed.iter().map(|row| row.entry.as_str()).collect();
+    assert_eq!(entries, ["inferred", "inferred", "inferred", "possible"]);
+    let functions: BTreeSet<&str> = typed.iter().map(|row| row.function.as_str()).collect();
+    assert_eq!(functions.len(), 4);
+    assert!(!functions.contains("-"));
+    assert_eq!(reply["status"], "partial");
+    assert!(said(&comments), "{comments:?}");
+
+    // The address of the array itself ends the table for certain: the word
+    // there is no function address.
+    let (all, _, reply) = full_export(&scratch.0, &exported("biased-0.so"), &[]);
+    let typed = table(&all, "Typed", "0");
+    assert_eq!(typed.len(), 4);
+    assert!(typed.iter().all(|row| row.end == "inferred"));
+    assert_eq!(reply["status"], "complete");
+    assert!(reply["possible_slots"].is_null());
+}
+
+/// `indexed.cpp`: the functions of an array whose address code only adds to
+/// a register are no slots of the table before it.
+#[test]
+fn an_array_that_code_only_indexes_ends_the_table() {
+    let scratch = fixtures::Scratch::new("vtables-indexed");
+    let (all, comments, reply) = full_export(&scratch.0, &exported("indexed.dll"), &[]);
+    let typed = table(&all, "Typed", "0");
+    assert_eq!(typed.len(), 1);
+    assert_eq!(typed[0].end, "unsure");
+    assert_eq!(reply["possible_slots"], 3, "{comments:?}");
+    assert_eq!(reply["status"], "partial");
 }
 
 /// `stream.cpp`: tables that hold only zeros are listed or counted. The
