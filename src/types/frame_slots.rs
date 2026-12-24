@@ -181,11 +181,60 @@ impl<'data> Functions<'data> {
 /// An instruction and the bytes of the frame it names.
 type Use = (u64, i64, i64);
 
+/// A local, one past its last byte in the frame, whether its size is known,
+/// and the code in which the bytes hold it.
+#[derive(PartialEq)]
+struct Placed {
+    slot: FrameSlot,
+    end: i64,
+    sized: bool,
+    live: Option<Vec<(u64, u64)>>,
+}
+
+impl Placed {
+    /// Whether an instruction of `uses` that names one of its bytes lies in
+    /// the code of `live`.
+    fn used_in(&self, live: &[(u64, u64)], (ip, from, to): Use) -> Option<bool> {
+        (from < self.end && self.slot.offset < to)
+            .then(|| live.iter().any(|(from, to)| (from..to).contains(&&ip)))
+    }
+
+    /// Whether `other` is another variable in some of its bytes.
+    fn overlaps(&self, other: &Self) -> bool {
+        other.slot != self.slot && other.slot.offset < self.end && self.slot.offset < other.end
+    }
+}
+
+/// Whether the bytes of `local` hold it wherever the function names them.
+/// Another of the function's `locals` in one of the bytes, whatever is known
+/// of it, holds them in its own code: no instruction there may name them.
+/// Without the function's `uses` nothing tells the two apart.
+fn holds(local: &Placed, locals: &[Placed], uses: Option<&[Use]>) -> bool {
+    let named_only = |live: &[(u64, u64)], inside: bool| {
+        uses.is_some_and(|uses| {
+            uses.iter()
+                .filter_map(|&found| local.used_in(live, found))
+                .all(|own| own == inside)
+        })
+    };
+    local
+        .live
+        .as_deref()
+        .is_none_or(|live| named_only(live, true))
+        && locals
+            .iter()
+            .filter(|other| local.overlaps(other))
+            .all(|other| {
+                other
+                    .live
+                    .as_deref()
+                    .is_some_and(|live| named_only(live, false))
+            })
+}
+
 /// The slots of the frame locals `frames` of a PDB, from the image's `bytes`:
-/// those that hold the variable wherever the function names them. A variable
-/// of an inner scope or with live ranges shares its bytes with others: every
-/// instruction that names one of them has to lie in that code. Of two that
-/// share bytes all the same, none has a slot. `size` is a type's.
+/// those that hold the variable wherever the function names them ([`holds`]).
+/// `size` is a type's.
 pub(super) fn place<'data, R: object::ReadRef<'data>>(
     frames: BTreeMap<u64, Option<Frame>>,
     bytes: R,
@@ -214,48 +263,40 @@ pub(super) fn place<'data, R: object::ReadRef<'data>>(
             .parts
             .range((at, 0)..=(at, u64::MAX))
             .any(|&(_, part)| !(at..end).contains(&part));
-        let mut uses: Option<Option<Vec<Use>>> = None;
-        let mut slots: Vec<(FrameSlot, i64)> = Vec::new();
+        let mut locals: Vec<Placed> = Vec::new();
         for local in frame.locals {
-            let Some((offset, end_of)) = slot(&local, &function.0).and_then(|offset| {
-                let size = i64::try_from(size(&local.ty)?).ok()?;
-                let end = offset.checked_add(size)?;
-                (size > 0 && end <= 0).then_some((offset, end))
-            }) else {
+            let Some(offset) = slot(&local, &function.0) else {
                 continue;
             };
-            if let Some(live) = &local.live {
-                let uses = uses.get_or_insert_with(|| functions.uses(at, end, function));
-                let own = !apart
-                    && uses.as_ref().is_some_and(|uses| {
-                        uses.iter()
-                            .filter(|&&(_, from, to)| from < end_of && offset < to)
-                            .all(|(ip, _, _)| {
-                                live.iter().any(|(from, to)| (from..to).contains(&ip))
-                            })
-                    });
-                if !own {
-                    continue;
-                }
-            }
-            let slot = FrameSlot {
-                name: local.name,
-                ty: local.ty,
-                offset,
+            // Of a type of unknown size at least the first byte is known.
+            let bytes = size(&local.ty).and_then(|size| i64::try_from(size).ok());
+            let local = Placed {
+                end: offset.saturating_add(bytes.unwrap_or(1).max(1)),
+                sized: bytes.is_some_and(|bytes| bytes > 0),
+                live: local.live,
+                slot: FrameSlot {
+                    name: local.name,
+                    ty: local.ty,
+                    offset,
+                },
             };
-            if !slots.iter().any(|(known, _)| *known == slot) {
-                slots.push((slot, end_of));
+            if !locals.contains(&local) {
+                locals.push(local);
             }
         }
-        let shared = |index: usize| {
-            let (slot, end) = &slots[index];
-            slots.iter().enumerate().any(|(other, (second, to))| {
-                other != index && second.offset < *end && slot.offset < *to
-            })
-        };
-        let alone: Vec<FrameSlot> = (0..slots.len())
-            .filter(|&index| !shared(index))
-            .map(|index| slots[index].0.clone())
+        if locals.is_empty() {
+            continue;
+        }
+        let shares = |local: &Placed| locals.iter().any(|other| local.overlaps(other));
+        let uses = (!apart
+            && locals
+                .iter()
+                .any(|local| local.live.is_some() || shares(local)))
+        .then(|| functions.uses(at, end, function))
+        .flatten();
+        let alone: Vec<FrameSlot> = (locals.iter())
+            .filter(|local| local.sized && local.end <= 0 && holds(local, &locals, uses.as_deref()))
+            .map(|local| local.slot.clone())
             .collect();
         if !alone.is_empty() {
             placed.insert(low, alone);
@@ -278,6 +319,48 @@ fn slot(local: &FrameLocal, body: &Body) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Locals in the same bytes. The code of the inner one lies in that of
+    /// the outer one: an instruction there names either, so neither has the
+    /// slot, though every instruction lies in the outer one's code. Where
+    /// they are live one after the other, the one all instructions belong to
+    /// has it.
+    #[test]
+    fn a_local_whose_bytes_another_holds_has_no_slot() {
+        let local = |name: &str, offset, bytes, live: Option<(u64, u64)>| Placed {
+            slot: FrameSlot {
+                name: name.to_owned(),
+                ty: Ty::Void,
+                offset,
+            },
+            end: offset + bytes,
+            sized: true,
+            live: live.map(|live| vec![live]),
+        };
+        let shown = |locals: &[Placed], uses: Option<&[Use]>| -> Vec<String> {
+            locals
+                .iter()
+                .filter(|local| holds(local, locals, uses))
+                .map(|local| local.slot.name.clone())
+                .collect()
+        };
+        let outer = || local("outer", -0x20, 8, Some((0x10, 0x40)));
+        let inner = || local("inner", -0x1c, 4, Some((0x20, 0x30)));
+        let whole = || local("whole", -0x20, 8, None);
+        let later = || local("later", -0x20, 8, Some((0x50, 0x60)));
+        let uses: &[Use] = &[(0x14, -0x20, -0x18), (0x24, -0x1c, -0x18)];
+        assert_eq!(shown(&[outer()], Some(uses)), ["outer"]);
+        assert!(shown(&[outer(), inner()], Some(uses)).is_empty());
+        assert!(shown(&[whole(), inner()], Some(uses)).is_empty());
+        assert!(shown(&[whole(), outer()], Some(uses)).is_empty());
+        // No instruction names the bytes in the code of `later`.
+        assert_eq!(shown(&[outer(), later()], Some(uses)), ["outer"]);
+        // Other bytes, and instructions that could not be read.
+        let beside = || local("beside", -0x18, 4, Some((0x10, 0x40)));
+        assert_eq!(shown(&[outer(), beside()], Some(uses)), ["outer", "beside"]);
+        assert!(shown(&[outer()], None).is_empty());
+        assert_eq!(shown(&[whole()], None), ["whole"]);
+    }
 
     /// What `UNWIND_INFO` says of `push rbp; push rdi; sub rsp, 0x148;
     /// lea rbp, [rsp + 0x20]`: the codes come last instruction first.
