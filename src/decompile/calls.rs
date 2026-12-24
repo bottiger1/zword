@@ -7362,9 +7362,24 @@ impl SlotWalk<'_> {
                         }
                     }
                 }
-            } else if self.mips_o32 || unplaced_stack_address(function, *addr, self.frame.sp) {
-                // An unproved address could change any earlier stack argument.
+            } else if self.mips_o32 {
                 break;
+            } else if unplaced_stack_address(function, *addr, self.frame.sp) {
+                // An unproved address could change any earlier stack argument,
+                // but for those below the array it indexes: `a[i & 3] += 5`
+                // between the arguments MSVC stores for one call. (Where the
+                // index may be negative, `Frame::indexed` has the slots
+                // below as well.)
+                let Some(start) = indexed_start(function, *addr, self.frame.sp, 0) else {
+                    break;
+                };
+                let relative = start.saturating_sub(self.relative_to);
+                for (slot, covered) in covered.iter_mut().enumerate() {
+                    *covered |= self.slot_bytes * (slot as i64 + 1) > relative;
+                }
+                if covered.iter().all(|&covered| covered) {
+                    break;
+                }
             }
             memory = *mem_in;
         }

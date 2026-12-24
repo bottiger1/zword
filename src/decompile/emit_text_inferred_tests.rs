@@ -1577,3 +1577,44 @@ fn an_index_counted_from_a_pushed_argument_does_not_reach_it() {
     let at = text(0);
     assert!(at.contains("(7, 1, 2, 3, 4, 5)"), "{at}");
 }
+
+/// MSVC's `int a[4]; .. a[k & 3] += 5; vs(7, 1, 2, 3, 4, 5, a[k & 3], 77);`:
+/// the store of the last argument comes before `add [rsp+rax*4+0x40], 5`,
+/// which writes the array and nothing below it.
+#[test]
+fn a_stack_argument_stored_before_an_array_element_is_listed() {
+    let text = |array: u8| {
+        let mut graph = block(&[
+            &[0x48, 0x83, 0xec, 0x58],
+            &[0x44, 0x89, 0x4c, 0x24, 0x40],
+            &[0xc7, 0x44, 0x24, 0x38, 0x4d, 0, 0, 0],
+            &[0x44, 0x89, 0xc8],
+            &[0x83, 0xe0, 0x03],
+            &[0x83, 0x44, 0x84, array, 0x05],
+            &[0x8b, 0x44, 0x84, 0x40],
+            &[0x89, 0x44, 0x24, 0x30],
+            &[0xc7, 0x44, 0x24, 0x28, 5, 0, 0, 0],
+            &[0xc7, 0x44, 0x24, 0x20, 4, 0, 0, 0],
+            &[0xb9, 7, 0, 0, 0],
+            &[0xba, 1, 0, 0, 0],
+            &[0x41, 0xb8, 2, 0, 0, 0],
+            &[0x41, 0xb9, 3, 0, 0, 0],
+            &[0xe8, 0, 1, 0, 0],
+            &[0x48, 0x83, 0xc4, 0x58],
+            RET,
+        ]);
+        graph.blocks[0].instructions[14].flow = "call".to_owned();
+        run_with(&graph, profile::current()).decompilation.text()
+    };
+    let call = |text: &str| {
+        text.lines()
+            .find(|line| line.contains("(7, 1, 2, 3, "))
+            .unwrap_or_else(|| panic!("{text}"))
+            .to_owned()
+    };
+    let above = text(0x40);
+    assert!(call(&above).contains("0x4d"), "{above}");
+    // An array that starts at the slot may have written it.
+    let at = text(0x38);
+    assert!(!call(&at).contains("0x4d"), "{at}");
+}
