@@ -18,11 +18,15 @@ left out with `-x`; the PE image with MSVC `cl /Od /GS- /GR- /MD /LD`.
 | `parts.dll` | `parts.cpp` twice, `/O2`, one part `/GR-` | `60a710b45bc94e061c591e07cc9a5bf003908946265d74a5ce431fa47f417a5b` |
 | `stream.so` | `stream.cpp` | `91a018d4cc22cf3aaf992efe2d76962f4511ee7a5131ea8fe4af24689bc4d810` |
 | `inside.so` | `inside.cpp` | `c74dfb1ac990b2af879f1915b42c814a8664dd302e0d8dd22b51da5b00a52d32` |
-| `biased-0.so` | `biased.cpp` twice, `-DFIRST=0`, stripped | `a0eea8923292d0ca6a0b6f2837c043222ff537a7fdc97cadbf9c0c2ebafb32d5` |
-| `biased-1.so` | the same with `-DFIRST=1` | `c0ad93fdc2b943c7c69d0ba329a9a5ce52de59904b5ed141308adf66d965ec48` |
+| `biased-0.so` | `biased.cpp` twice, `-DFIRST=0`, stripped | `a1bf74524516ca9e8c085207fb738dcc05b860a81b5c4ba49ba0515b2363351b` |
+| `biased-1.so` | the same with `-DFIRST=1` | `efe2b043928244fc5727fb0e47f8ab505c6b2d9eb65c51d676390dfbc242a296` |
 | `next.dll` | `next.cpp` twice, `/O2`, part 2 `/GR-` | `0299d6eafdd802d270c9e320299d87c6c65eeff1ede3a984fe762bb9adfef02d` |
 | `merged.dll` | the same with `/DMADE` and `/MERGE:.rdata=.data` | `549fb84bfb8323586159d90728405153e386a52742bd3ce17fb6d5316e8a3a5b` |
 | `indexed.dll` | `indexed.cpp` twice, `/O2 /GR` | `a980270e7dccde87c4b2df8f00130cb9ce68b56d5b30240bbae0923936e300d7` |
+| `beside-HOOK.so` | `beside.cpp` in three parts, `-DHOOK`, stripped | `3358de448bff292e7b3c205084818bc08e1a2d9d3befff2aa10da11edcd9e978` |
+| `beside-PAIRS.so` | `beside.cpp` in three parts, `-DPAIRS`, stripped | `3fdac4e295f94b0d45d4a26beae3bcb031ce1932ea74e80e40ffba57fe510fe3` |
+| `beside-HOOK.dll` | `beside.cpp` in three parts, `-DHOOK`, `/O2 /GR` | `7cf97ead40b83c17e5b3787c5d79475e7ebc1d8904347a31d2e69c52fb8db2b8` |
+| `beside-PAIRS.dll` | `beside.cpp` in three parts, `-DPAIRS`, `/O2 /GR` | `3f881d71195f116aa8525e664733bfce04d8aa42953a686812a80a1db72992b5` |
 
 `ends.cpp`:
 
@@ -87,3 +91,8 @@ takes the address of the array.
 `indexed.cpp`: an array of three functions follows the table of `Typed`, which
 has one. Code refers to the array only as the address of the image plus a
 distance plus a number.
+
+`beside.cpp`: constant data follows the table of `Typed`, which has two
+functions. With `HOOK` it is one function pointer that code calls where it
+stands. With `PAIRS` it is two pairs of a function and a number, and code only
+uses the second one.

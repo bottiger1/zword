@@ -1,8 +1,6 @@
 #!/bin/sh
-# Builds ends.so, slots.so, slots-stripped.so, slots-nortti.so, arrays.so,
-# zeros-nortti.so, parts.so, stream.so, inside.so, biased-0.so and biased-1.so
-# (x86-64 ELF: g++ 13, gold), and arrays.dll, names.dll, parts.dll, next.dll,
-# merged.dll and indexed.dll (x86-64 PE: MSVC cl under Wine, CL_EXE).
+# Builds the images that README.md lists: *.so are x86-64 ELF (g++ 13, gold),
+# *.dll x86-64 PE (MSVC cl under Wine, CL_EXE).
 # Usage: build.sh [outdir].
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -37,7 +35,14 @@ for first in 0 1; do
     done
     gcc "biased-$first.so" -s "$tmp/1.o" "$tmp/2.o"
 done
-cp arrays.cpp names.cpp parts.cpp next.cpp indexed.cpp "$tmp/"
+for with in HOOK PAIRS; do
+    for part in 1 2 3; do
+        "${CXX:-g++-13}" -O2 -fPIC -fvisibility=hidden -D$with -DPART=$part -c \
+            -o "$tmp/$part.o" beside.cpp
+    done
+    gcc "beside-$with.so" -s "$tmp/1.o" "$tmp/2.o" "$tmp/3.o"
+done
+cp arrays.cpp names.cpp parts.cpp next.cpp indexed.cpp beside.cpp "$tmp/"
 cd "$tmp"
 WINEDEBUG=-all "${CL_EXE:-cl}" /nologo /Od /GS- /GR- /MD /LD arrays.cpp >&2
 WINEDEBUG=-all "${CL_EXE:-cl}" /nologo /O2 /GS- /GR /MD /LD names.cpp >&2
@@ -57,4 +62,10 @@ cl /LD typed.obj made.obj /Femerged.dll /link /MERGE:.rdata=.data
 cl /c /GR /DPART=1 /Foclass.obj indexed.cpp
 cl /c /GR /DPART=2 /Foarray.obj indexed.cpp
 cl /LD class.obj array.obj /Feindexed.dll
-cp arrays.dll names.dll parts.dll next.dll merged.dll indexed.dll "$out/"
+for with in HOOK PAIRS; do
+    for part in 1 2 3; do
+        cl /c /GR /D$with /DPART=$part /Fobeside$part.obj beside.cpp
+    done
+    cl /LD beside1.obj beside2.obj beside3.obj /Febeside-$with.dll
+done
+cp arrays.dll names.dll parts.dll next.dll merged.dll indexed.dll beside-*.dll "$out/"
