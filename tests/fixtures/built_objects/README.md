@@ -31,6 +31,18 @@ virtual function. The calls of `busy_*` are ones of `Busy`, that of
 `Idle`. Built with `-DMAIN` it prints the class each call runs (1 Idle,
 2 Busy, 4 Other).
 
+`behind.cpp` (`behind-gcc-O1.so`, `behind-gcc-O2.so`, `behind-msvc-O1.dll`,
+`behind-msvc-O2.dll`, built like `rebuilt.cpp`) gives a function an address in
+the object, or after its end, at which no virtual table is stored: the end of
+an array, a base without a virtual function, a plain member. `note` keeps the
+object's address and `swap_noted`, which is given none, uses it. The calls of
+`tri_*` are ones of a `Tri` built there again, that of `done_expired` one of a
+`Done`, those of `round_*` ones of the first object, a `Round`. `raise`
+shows that it leaves the object alone, `counted` (it calls an unknown
+function) does not. The parameter of `asked`, which `passes_tri` calls, is a
+`Tri`. Built with `-DMAIN` it prints the class each call runs (1 Round, 2 Tri,
+4 Done, 5 Reel).
+
 `typed.cpp` has virtual calls on parameters whose class is in the function's
 symbol: after the address of a result returned in memory (`Owner::ask`),
 after a floating-point parameter (`scaled`), and through a cast to a derived
@@ -44,6 +56,10 @@ tell from a namespace's function; and in one that never returns (`endless`).
 | `based-gcc-O2.so` | `489f09fa9a7fb57e683e961c0b9db29b8567172fa6236f9766b1602a20ba4833` |
 | `based-msvc-O1.dll` | `24542da569c30fef9454c3f9cbfa47739d216c1e82b856e1b2482fae1e76a8d7` |
 | `based-msvc-O2.dll` | `b090e66e2f0ed838c63175249b254a54fe344ad45416c36a30af20ac24f984cc` |
+| `behind-gcc-O1.so` | `c646c9dada2b32760c1fa737a080d0811b6e90069fe079da93377fb68850e80a` |
+| `behind-gcc-O2.so` | `86636fd093023320a3fd6a8f3954f05303443f503a95a5f1fc47a19277576e0e` |
+| `behind-msvc-O1.dll` | `3170875bcc62e7d77b954d5987dd89507ba28cca6d9866c25d84aadf75b896b8` |
+| `behind-msvc-O2.dll` | `ac1bdaa81922247301b99c2bda705be65129fb5b6684e51fc8f25e3fa8f34016` |
 | `gcc-O0.so` | `82eac6d0bfd3c315a4472f7d1e5b00cf5b078a0b42442e859a3120a154c0e32e` |
 | `gcc-O2.so` | `6b1caabca9f0387aa5d88a589298907e21a33f022cbe31a62bf91ff9c3de2351` |
 | `msvc-O2.dll` | `db13b46990ac852130ed328290a2aea741ba732c6baf410cb49a074b3b6fbd54` |

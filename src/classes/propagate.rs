@@ -57,12 +57,41 @@ pub enum ArgFact {
     Param {
         index: u32,
         offset: i64,
+        /// See [`super::virtual_calls::VirtualCall::unless_rebuilt`].
+        unless_rebuilt: bool,
     },
     /// A pointer to the subobject at `offset` of an object of `class`.
     Object {
         class: usize,
         offset: i64,
+        unless_rebuilt: bool,
     },
+}
+
+impl ArgFact {
+    /// Both facts as one; `None` when they differ.
+    pub(super) fn joined(mut self, mut other: Self) -> Option<Self> {
+        let rests = self.rests() | other.rests();
+        for fact in [&mut self, &mut other] {
+            if let Self::Param { unless_rebuilt, .. } | Self::Object { unless_rebuilt, .. } = fact {
+                *unless_rebuilt = rests;
+            }
+        }
+        (self == other).then_some(self)
+    }
+
+    fn rests(self) -> bool {
+        matches!(
+            self,
+            Self::Param {
+                unless_rebuilt: true,
+                ..
+            } | Self::Object {
+                unless_rebuilt: true,
+                ..
+            }
+        )
+    }
 }
 
 /// The direct calls one function makes and what it passes in each.
@@ -103,6 +132,9 @@ pub struct ParamClass {
     pub offset: i64,
     /// Direct calls and jumps it rests on.
     pub sites: usize,
+    /// Some caller's object may have been rebuilt before the call
+    /// ([`super::virtual_calls::VirtualCall::unless_rebuilt`]).
+    pub unless_rebuilt: bool,
 }
 
 /// A function whose summary an answer read, and the stored graph it was
@@ -187,6 +219,7 @@ struct Node {
     /// The parameter of another node, plus an offset, each caller passes.
     edges: Vec<(usize, i64)>,
     sites: usize,
+    unless_rebuilt: bool,
 }
 
 /// The class parameter `param` (1-based) of the function at `entry`
@@ -281,6 +314,7 @@ fn solve(
         known: Some(BTreeSet::new()),
         edges: Vec::new(),
         sites: 0,
+        unless_rebuilt: false,
     });
     let mut next = 0;
     while next < nodes.len() {
@@ -337,12 +371,13 @@ fn solve(
                 Lookup::Missing => ArgFact::Unknown,
             };
             counted += 1;
+            nodes[node].unless_rebuilt |= fact.rests();
             match fact {
                 ArgFact::Unknown => {
                     unknown = true;
                     break;
                 }
-                ArgFact::Object { class, offset } => {
+                ArgFact::Object { class, offset, .. } => {
                     if let Some(known) = &mut nodes[node].known {
                         known.insert((class, offset));
                     }
@@ -350,6 +385,7 @@ fn solve(
                 ArgFact::Param {
                     index: from,
                     offset,
+                    ..
                 } => {
                     let source = (holder.address, from);
                     let source = match by_key.get(&source) {
@@ -362,6 +398,7 @@ fn solve(
                                 known: Some(BTreeSet::new()),
                                 edges: Vec::new(),
                                 sites: 0,
+                                unless_rebuilt: false,
                             });
                             nodes.len() - 1
                         }
@@ -387,7 +424,8 @@ fn solve(
             let Some(mut known) = nodes[node].known.clone() else {
                 continue;
             };
-            let before = known.len();
+            let before = (known.len(), nodes[node].unless_rebuilt);
+            let mut rests = before.1;
             let mut unknown = false;
             for &(source, offset) in &nodes[node].edges {
                 match &nodes[source].known {
@@ -396,6 +434,7 @@ fn solve(
                         break;
                     }
                     Some(classes) => {
+                        rests |= nodes[source].unless_rebuilt;
                         known.extend(classes.iter().map(|&(class, at)| (class, at + offset)));
                     }
                 }
@@ -403,8 +442,9 @@ fn solve(
             if unknown || known.len() > MAX_CANDIDATES {
                 nodes[node].known = None;
                 changed = true;
-            } else if known.len() != before {
+            } else if (known.len(), rests) != before {
                 nodes[node].known = Some(known);
+                nodes[node].unless_rebuilt = rests;
                 changed = true;
             }
         }
@@ -419,6 +459,7 @@ fn solve(
         class,
         offset,
         sites: root.sites,
+        unless_rebuilt: root.unless_rebuilt,
     })
 }
 

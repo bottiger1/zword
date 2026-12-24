@@ -291,9 +291,12 @@ fn call_row(model: &ClassModel, index: &FunctionIndex, call: &VirtualCall) -> Va
         "vtable_offset": hex(8 * call.slot as u64),
         "name": name,
         "basis": call.basis.name(),
-        "dynamic": call.basis.dynamic(),
+        "dynamic": call.is_exact(),
         "inferred": true,
     });
+    if call.unless_rebuilt {
+        row["unless_rebuilt"] = json!(true);
+    }
     if call.offset != 0 {
         row["subobject_offset"] = json!(call.offset);
     }
@@ -364,6 +367,19 @@ fn call_row(model: &ClassModel, index: &FunctionIndex, call: &VirtualCall) -> Va
         row["overriders_more"] = json!(true);
     }
     row
+}
+
+/// The mark of a class that holds only if no call before built another object
+/// in the place of this one ([`VirtualCall::unless_rebuilt`]).
+const UNLESS_REBUILT: &str = " (unless rebuilt)";
+
+/// [`UNLESS_REBUILT`] when the call's row says so.
+fn rebuilt_mark(row: &Value) -> &'static str {
+    if row["unless_rebuilt"] == true {
+        UNLESS_REBUILT
+    } else {
+        ""
+    }
 }
 
 /// Overriding classes listed in a line's comment.
@@ -2520,13 +2536,29 @@ fn declaration_classes(
                     "callers": known.sites,
                     "inferred": true,
                 });
+                // The calls through the parameter carry the mark.
+                let mark = record
+                    .calls
+                    .iter()
+                    .map(|call| &call.row)
+                    .filter(|call| {
+                        call["basis"] == "callers" && call["parameter"] == known.parameter
+                    })
+                    .map(rebuilt_mark)
+                    .find(|mark| !mark.is_empty())
+                    .unwrap_or("");
+                if !mark.is_empty() {
+                    row["unless_rebuilt"] = json!(true);
+                }
+                let shown = format!("{shown}{mark}");
                 let note = match own_slot {
                     Some(slot) => {
                         row["static_type"] = json!(true);
                         row["own_slot"] = json!(slot);
                         format!(
                             "points to {shown} (inferred: {callers} one, and it calls slot {slot}, \
-                             which no base of {shown} at its start has)"
+                             which no base of {} at its start has)",
+                            known.class
                         )
                     }
                     None => format!("points to {shown} (inferred: {callers} one)"),
@@ -2746,7 +2778,8 @@ fn virtual_layer(
             };
             let name = &call.name;
             // Only an object whose class is known exactly (its vtable
-            // stored, or its constructor called, before the call) proves
+            // stored, or its constructor called, before the call, and no
+            // call after that that may have rebuilt it) proves
             // the slot function that runs. Otherwise the call stays the
             // indirect call the code makes, with the static type's slot
             // function in a comment; `--readable` prints the name as a
@@ -2769,13 +2802,16 @@ fn virtual_layer(
                     // The name is the static type's slot function: say so
                     // when a derived class overrides it, so the line does
                     // not read as a direct call.
-                    if let Some(note) = overridden_note(&call.row) {
+                    let mark = rebuilt_mark(&call.row);
+                    let note = overridden_note(&call.row);
+                    if note.is_some() || !mark.is_empty() {
                         text.push_str(if text.contains("  // ") {
-                            ", "
+                            ", virtual"
                         } else {
-                            "  // "
+                            "  // virtual"
                         });
-                        text.push_str(&note);
+                        text.push_str(mark);
+                        text.push_str(note.as_deref().unwrap_or("").trim_start_matches("virtual"));
                     }
                 }
                 None => {
@@ -2785,6 +2821,7 @@ fn virtual_layer(
                         text.push_str(", ");
                     }
                     text.push_str(name);
+                    text.push_str(rebuilt_mark(&call.row));
                     if let Some(note) = overridden_note(&call.row) {
                         text.push(',');
                         text.push_str(note.trim_start_matches("virtual,"));

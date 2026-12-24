@@ -1267,6 +1267,30 @@ fn named_calls(store: &Path, image: &str, function: &str) -> (Vec<(String, u64)>
     (named, unnamed.map_or(0, Vec::len))
 }
 
+/// Whether each virtual call `function` makes has a class that holds only
+/// unless the object was built again, the same in the rows and in the text.
+fn marks(store: &Path, image: &str, function: &str) -> Vec<bool> {
+    let answer = zword(store, &["decompile", image, function]);
+    let rows: Vec<bool> = answer["classes"]["virtual_calls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|call| {
+            let marked = call["unless_rebuilt"] == true;
+            assert!(!marked || call["dynamic"] == false, "{call}");
+            marked
+        })
+        .collect();
+    let text = answer["pseudocode"].as_str().unwrap();
+    let shown = text
+        .lines()
+        .filter(|line| line.contains("// virtual: ") && line.contains("::slot_1 (unless rebuilt)"))
+        .count();
+    let marked = rows.iter().filter(|&&marked| marked).count();
+    assert_eq!(shown, marked, "{image} {function}: {text}");
+    rows
+}
+
 /// `built_objects`: a function that writes the address of a virtual table
 /// builds its first argument only where it writes it there. One with an
 /// object in its own frame says nothing of the class of what it is passed.
@@ -1432,8 +1456,9 @@ fn an_object_built_over_another_is_not_named_after_it() {
 
 /// `built_objects/based.cpp`: the object is built again by a function that
 /// gets a pointer to its second base, or to a member with a virtual function.
-/// The first class is not that of the call. What a function does with a
-/// member without a table, or a base it leaves alone, does not end the proof.
+/// The first class is not that of the call. A base that a function leaves
+/// alone does not end the proof. A member without a table that goes to a
+/// function not known to leave it alone keeps the name, marked.
 #[test]
 fn an_object_rebuilt_from_its_second_base_is_not_named_after_the_first() {
     let scratch = fixtures::Scratch::new("classes-based-objects");
@@ -1477,8 +1502,82 @@ fn an_object_rebuilt_from_its_second_base_is_not_named_after_the_first() {
             }
             if class == "Idle" && !direct {
                 assert!(!named.is_empty(), "{file} {function}");
+                let marked = function != "idle_base";
+                assert_eq!(
+                    marks(&store, image, function),
+                    [marked],
+                    "{file} {function}"
+                );
             }
         }
         assert_eq!(wrong, [], "{file}");
+    }
+}
+
+/// `built_objects/behind.cpp`: a function not known to leave the object alone
+/// is given an address in it, or at its end, at which no table is stored, or
+/// one that is given none may have the object's address. Some build another
+/// object there and some do not, which the code of the caller does not tell:
+/// the first object's class is never printed as a fact.
+#[test]
+fn a_class_that_rests_on_what_a_call_did_is_marked() {
+    let scratch = fixtures::Scratch::new("classes-behind-objects");
+    let store = scratch.0.join("store");
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/built_objects");
+    for file in [
+        "behind-gcc-O1.so",
+        "behind-gcc-O2.so",
+        "behind-msvc-O1.dll",
+        "behind-msvc-O2.dll",
+    ] {
+        let image = folder.join(file);
+        let image = image.to_str().unwrap();
+        let output = scratch.0.join(format!("{file}.tsv"));
+        let output = output.to_str().unwrap();
+        zword(&store, &["sweep-export", image, "--output", output]);
+        // The class of the object the call runs on, and the one built first.
+        for (function, class, first) in [
+            ("tri_filled", "Tri", "Round"),
+            ("tri_filled_one", "Tri", "Round"),
+            ("done_expired", "Done", "Wait"),
+            ("tri_swapped", "Tri", "Round"),
+            ("round_counted", "Round", "Round"),
+            ("reel_built", "Reel", "Reel"),
+        ] {
+            let (named, unnamed) = named_calls(&store, image, function);
+            // g++ calls the function of `reel_built` directly at -O2.
+            if named.is_empty() && function == "reel_built" && file == "behind-gcc-O2.so" {
+                assert_eq!(unnamed, 0, "{file}");
+                continue;
+            }
+            // g++ builds the `Done` in the caller at -O2: it is proven.
+            if named == [(class.to_owned(), 1)] && class != first {
+                continue;
+            }
+            assert_eq!(named, [(first.to_owned(), 1)], "{file} {function}");
+            assert_eq!(marks(&store, image, function), [true], "{file} {function}");
+        }
+        // Proven: the function writes only the member, or no call follows
+        // the one that keeps the address.
+        for function in ["round_raised", "round_noted"] {
+            let (named, _) = named_calls(&store, image, function);
+            assert_eq!(named, [("Round".to_owned(), 1)], "{file} {function}");
+            assert_eq!(marks(&store, image, function), [false], "{file} {function}");
+        }
+        // The callee of `passes_tri` is passed what was a `Round`.
+        let answer = zword(&store, &["decompile", image, "passes_tri"]);
+        let text = answer["pseudocode"].as_str().unwrap();
+        let (_, callee) = text.rsplit_once("sub_").unwrap();
+        let callee = format!("0x{}", callee.split('(').next().unwrap());
+        assert_eq!(marks(&store, image, &callee), [true], "{file}");
+        let answer = zword(&store, &["decompile", image, &callee]);
+        let parameter = &answer["classes"]["parameters"][0];
+        assert_eq!(parameter["class"], "Round", "{file}: {answer}");
+        assert_eq!(parameter["unless_rebuilt"], true, "{file}: {answer}");
+        let text = answer["pseudocode"].as_str().unwrap();
+        assert!(
+            text.contains("/* points to Round (unless rebuilt) (inferred: "),
+            "{file}: {text}"
+        );
     }
 }

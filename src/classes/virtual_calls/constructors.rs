@@ -20,15 +20,18 @@
 //! gets back from there to the whole object with a cast. So it counts like
 //! one to the object, unless no table is stored where it points: a base with
 //! virtual functions has one. A member without a table, or a base without
-//! one, is no way back that this module follows: nothing in the member leads
-//! to its owner, and code that computes the owner from the member's address
-//! names the owner's layout itself, which a compiler need not honour for an
-//! object it was not given. That is a choice of the rule, no proof.
+//! one, may lead back as well: a cast goes from any base to the class, and
+//! from the address after an array to its last element. Few functions do
+//! that, so an unread callee that gets such an address, or one after the
+//! object, does not take the class away, but the class is then not proven:
+//! [`Effort::rests`] says so, and what is printed says `(unless rebuilt)`.
 //!
 //! What a callee does is read from its SSA values, built from the image when
-//! a caller is asked about. One hole is left open: a callee that kept the
-//! address of the object it was given may build there in a later call that
-//! does not get the address.
+//! a caller is asked about. A callee that kept the address of the object may
+//! build there in a later call that does not get the address; where the code
+//! that keeps it was read, the class rests on that call in the same way.
+//! Nothing is said about a constructor known by its symbol, which is not
+//! read.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -84,6 +87,60 @@ pub(super) enum Look {
     Sure,
 }
 
+/// The steps a look has left, and what its answer rests on.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Effort {
+    steps: usize,
+    seen: Marks,
+}
+
+/// What was passed by on the way without proof that it left the object
+/// alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Marks {
+    /// A callee not proven harmless got an address in the object or after
+    /// it, at which no table is stored.
+    unproven: bool,
+    /// A callee that got the address of the object stored it outside its
+    /// frame.
+    kept: bool,
+    /// A call that got no address of the object, and was not read.
+    called: bool,
+}
+
+impl Marks {
+    fn add(&mut self, other: Marks) {
+        self.unproven |= other.unproven;
+        self.kept |= other.kept;
+        self.called |= other.called;
+    }
+
+    fn rests(self) -> bool {
+        self.unproven || self.kept && self.called
+    }
+}
+
+impl Effort {
+    pub fn new(steps: usize) -> Self {
+        Self {
+            steps,
+            seen: Marks::default(),
+        }
+    }
+
+    /// Whether the answer holds only if the calls passed by did not build
+    /// another object there.
+    pub fn rests(&self) -> bool {
+        self.seen.rests()
+    }
+
+    /// Takes `steps`; `None` when fewer are left.
+    fn take(&mut self, steps: usize) -> Option<()> {
+        self.steps = self.steps.checked_sub(steps)?;
+        Some(())
+    }
+}
+
 /// The place of a virtual table pointer, seen from one function.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Thing {
@@ -121,7 +178,7 @@ pub(crate) struct Memo {
     /// By question and the depth still allowed: an answer that looked less
     /// deep must not stand for one that may look deeper, or answers would
     /// depend on what was asked before.
-    states: Mutex<HashMap<(Asked, u32), State>>,
+    states: Mutex<HashMap<(Asked, u32), (State, Marks)>>,
 }
 
 impl Memo {
@@ -209,7 +266,21 @@ impl<'a> Constructors<'a> {
         self.memo.kinds.contains_key(&function)
     }
 
-    fn state(&self, model: &ClassModel, asked: Asked) -> State {
+    fn state(&self, model: &ClassModel, asked: Asked, effort: &mut Effort) -> State {
+        let (state, marks) = self.answer(model, asked);
+        effort.seen.add(marks);
+        state
+    }
+
+    fn answer(&self, model: &ClassModel, asked: Asked) -> (State, Marks) {
+        const UNKNOWN: (State, Marks) = (
+            State::Unknown,
+            Marks {
+                unproven: false,
+                kept: false,
+                called: false,
+            },
+        );
         if let (Some(&Kind::Named(class)), 0, Some(offset)) = (
             self.memo.kinds.get(&asked.function),
             asked.argument,
@@ -222,15 +293,16 @@ impl<'a> Constructors<'a> {
                 .filter(|&table| model.vtables[table].offset == offset);
             let table = tables.next();
             if table.is_some() || offset == 0 {
-                return State::Built(Found {
+                let built = State::Built(Found {
                     class,
                     offset,
                     table: table.filter(|_| tables.next().is_none()),
                 });
+                return (built, Marks::default());
             }
         }
         let (Some(image), Some(depth)) = (self.image, self.depth.checked_sub(1)) else {
-            return State::Unknown;
+            return UNKNOWN;
         };
         let states = || {
             self.memo
@@ -243,7 +315,7 @@ impl<'a> Constructors<'a> {
             return known;
         }
         let inner = Self { depth, ..*self };
-        let found = read(image, model, asked, &inner).unwrap_or(State::Unknown);
+        let found = read(image, model, asked, &inner).unwrap_or(UNKNOWN);
         // A failed read of the image may have shown an unreadable function
         // as a shorter one.
         if image.capture_failure().is_none() {
@@ -258,7 +330,7 @@ fn read(
     model: &ClassModel,
     asked: Asked,
     inner: &Constructors<'_>,
-) -> Option<State> {
+) -> Option<(State, Marks)> {
     let graph = analysis::analyze_function(image, asked.function, LIMITS).ok()?;
     if pipeline::has_unaccounted_gaps(&graph) || catches(&graph) {
         return None;
@@ -289,7 +361,7 @@ impl Walk<'_> {
     /// What this function has done to the object an argument points to when
     /// it returns; `None` when it does not return in a way that is
     /// understood.
-    fn left_behind(&self, asked: Asked, ctors: &Constructors<'_>) -> Option<State> {
+    fn left_behind(&self, asked: Asked, ctors: &Constructors<'_>) -> Option<(State, Marks)> {
         let var = *self.args.get(asked.argument)?;
         // An argument the function never reads still points somewhere.
         let root = var
@@ -304,7 +376,7 @@ impl Walk<'_> {
             framed: asked.framed,
         };
         let mut left: Option<State> = None;
-        let mut budget = MAX_WALK;
+        let mut effort = Effort::new(MAX_WALK);
         for block in &self.f.blocks {
             let (memory, last) = match &block.term {
                 hir::Terminator::Return { values, .. } => {
@@ -326,13 +398,20 @@ impl Walk<'_> {
                 _ => continue,
             };
             let state = last
-                .and_then(|site| self.through_call(site, &thing, ctors, Look::Sure, &mut budget))
-                .unwrap_or_else(|| self.state(&thing, memory, ctors, Look::Sure, &mut budget));
+                .and_then(|site| self.through_call(site, &thing, ctors, Look::Sure, &mut effort))
+                .unwrap_or_else(|| self.state(&thing, memory, ctors, Look::Sure, &mut effort));
             if state == State::Unknown || *left.get_or_insert(state) != state {
                 return None;
             }
         }
-        left.filter(|&state| !self.is_undone(state, &thing))
+        let state = left.filter(|&state| !self.is_undone(state, &thing))?;
+        let mut marks = effort.seen;
+        // One kept in the object itself is found only through the object.
+        marks.kept |= self.kept_addresses().iter().any(|&(held, _, to, _)| {
+            self.is_same(held, thing.root) && to != Root::Sp && !self.is_same(to, thing.root)
+        });
+        marks.unproven = marks.rests();
+        Some((state, marks))
     }
 
     fn changes_memory(&self) -> bool {
@@ -380,7 +459,7 @@ impl Walk<'_> {
         mem: hir::MemId,
         ctors: &Constructors<'_>,
         look: Look,
-        budget: &mut usize,
+        effort: &mut Effort,
     ) -> State {
         let mut found: Option<State> = None;
         let mut work = vec![mem];
@@ -392,10 +471,9 @@ impl Walk<'_> {
                 if !seen.insert(mem) {
                     break None;
                 }
-                let Some(left) = budget.checked_sub(1) else {
+                if effort.take(1).is_none() {
                     return State::Unknown;
-                };
-                *budget = left;
+                }
                 match self.op(mem) {
                     Some(Op::LiveIn(_)) => break Some(State::Untouched),
                     Some(Op::Store { mem_in, addr, v }) => {
@@ -415,7 +493,7 @@ impl Walk<'_> {
                         let Some(Op::Call(site)) = self.op(*call) else {
                             return State::Unknown;
                         };
-                        if let Some(end) = self.through_call(site, thing, ctors, look, budget) {
+                        if let Some(end) = self.through_call(site, thing, ctors, look, effort) {
                             break Some(end);
                         }
                         mem = site.mem;
@@ -567,7 +645,7 @@ impl Walk<'_> {
         thing: &Thing,
         ctors: &Constructors<'_>,
         look: Look,
-        budget: &mut usize,
+        effort: &mut Effort,
     ) -> Option<State> {
         let function = match site.target {
             Target::Direct { address } => Some(address),
@@ -621,7 +699,7 @@ impl Walk<'_> {
                 }
             }
         }
-        let ask = |argument, offset| {
+        let ask = |argument, offset, effort: &mut Effort| {
             function.map_or(State::Unknown, |function| {
                 let asked = Asked {
                     function,
@@ -629,9 +707,10 @@ impl Walk<'_> {
                     offset,
                     framed: thing.framed || thing.root == Root::Sp,
                 };
-                ctors.state(self.model, asked)
+                ctors.state(self.model, asked, effort)
             })
         };
+        let is_asked = given.is_some() || !behind.is_empty() || !maybe.is_empty();
         // The answer for one argument covers the others: the callee's
         // arguments may all point to the same object there.
         let first_behind = || {
@@ -643,27 +722,28 @@ impl Walk<'_> {
             let state = if let Target::Indirect { value } = site.target {
                 // A virtual function of the object itself or of its base
                 // there, whose table is known.
-                let Some(left) = budget.checked_sub(BEFORE_CALL_STEPS) else {
+                if effort.take(BEFORE_CALL_STEPS).is_none() {
                     return Some(State::Unknown);
-                };
-                *budget = left;
+                }
                 let place = Thing {
                     offset: Some(at.max(offset)),
                     ..*thing
                 };
-                let before = self.state(&place, site.mem, ctors, look, budget);
-                self.virtual_target(value, &place, before, ctors, budget)
-                    .map_or(State::Unknown, |function| {
+                let before = self.state(&place, site.mem, ctors, look, effort);
+                match self.virtual_target(value, &place, before, ctors, effort) {
+                    None => State::Unknown,
+                    Some(function) => {
                         let asked = Asked {
                             function,
                             argument,
                             offset: Some(offset - at),
                             framed: thing.framed || thing.root == Root::Sp,
                         };
-                        ctors.state(self.model, asked)
-                    })
+                        ctors.state(self.model, asked, effort)
+                    }
+                }
             } else {
-                ask(argument, Some(offset - at))
+                ask(argument, Some(offset - at), effort)
             };
             match state {
                 State::Untouched => return None,
@@ -673,40 +753,41 @@ impl Walk<'_> {
         }
         if behind
             .iter()
-            .any(|&(_, at)| !self.is_plain(thing, at, site.mem, ctors, budget))
+            .any(|&(_, at)| !self.is_plain(thing, at, site.mem, ctors, effort))
         {
             return Some(State::Unknown);
         }
+        effort.seen.called |= !is_asked;
         if look != Look::Near
             && maybe
                 .into_iter()
-                .any(|argument| ask(argument, None) != State::Untouched)
+                .any(|argument| ask(argument, None, effort) != State::Untouched)
         {
             return Some(State::Unknown);
         }
-        (look == Look::Sure && self.is_shared(thing, site, ctors, budget)).then_some(State::Unknown)
+        (look == Look::Sure && self.is_shared(thing, site, ctors, effort)).then_some(State::Unknown)
     }
 
     /// Whether the object at `thing`, which was seen being built, holds no
     /// table at offset `at` from the same root: what is there is no base
-    /// with virtual functions.
+    /// with virtual functions. An answer that passes by a call for this is
+    /// not proven ([`Effort::rests`]).
     fn is_plain(
         &self,
         thing: &Thing,
         at: i64,
         mem: hir::MemId,
         ctors: &Constructors<'_>,
-        budget: &mut usize,
+        effort: &mut Effort,
     ) -> bool {
-        let Some(left) = budget.checked_sub(BEFORE_CALL_STEPS) else {
+        if effort.take(BEFORE_CALL_STEPS).is_none() {
             return false;
-        };
-        *budget = left;
+        }
         let place = Thing {
             offset: Some(at),
             ..*thing
         };
-        match self.state(&place, mem, ctors, Look::Sure, budget) {
+        let is_plain = match self.state(&place, mem, ctors, Look::Sure, effort) {
             State::Plain => true,
             // A frame has no object in it when its function starts. Any
             // other place may: there the function has to build this one
@@ -714,12 +795,14 @@ impl Walk<'_> {
             State::Untouched => {
                 thing.root == Root::Sp
                     || matches!(
-                        self.state(thing, mem, ctors, Look::Sure, budget),
+                        self.state(thing, mem, ctors, Look::Sure, effort),
                         State::Built(_)
                     )
             }
             State::Built(_) | State::Unknown => false,
-        }
+        };
+        effort.seen.unproven |= is_plain;
+        is_plain
     }
 
     /// The function a virtual call with target `value` runs, where the call
@@ -730,7 +813,7 @@ impl Walk<'_> {
         thing: &Thing,
         before: State,
         ctors: &Constructors<'_>,
-        budget: &mut usize,
+        effort: &mut Effort,
     ) -> Option<u64> {
         let State::Built(Found {
             table: Some(table), ..
@@ -741,7 +824,7 @@ impl Walk<'_> {
         let load = self.vtable_shape(value)?;
         if !self.is_same(load.root, thing.root)
             || Some(load.offset) != thing.offset
-            || self.state(thing, load.mem, ctors, Look::Sure, budget) != before
+            || self.state(thing, load.mem, ctors, Look::Sure, effort) != before
         {
             return None;
         }
@@ -769,7 +852,7 @@ impl Walk<'_> {
         thing: &Thing,
         site: &hir::CallSite,
         ctors: &Constructors<'_>,
-        budget: &mut usize,
+        effort: &mut Effort,
     ) -> bool {
         self.kept_addresses().iter().any(|&(held, at, to, slot)| {
             if !self.is_same(held, thing.root) {
@@ -785,11 +868,11 @@ impl Walk<'_> {
                 || site.args.iter().any(|arg| {
                     let (root, at) = self.object(arg.value);
                     root == Root::Sp
-                        && (at <= slot || !self.is_plain(&frame, at, site.mem, ctors, budget))
+                        && (at <= slot || !self.is_plain(&frame, at, site.mem, ctors, effort))
                 });
             is_found
                 && (thing.offset.is_none_or(|offset| at <= offset)
-                    || !self.is_plain(thing, at, site.mem, ctors, budget))
+                    || !self.is_plain(thing, at, site.mem, ctors, effort))
         })
     }
 

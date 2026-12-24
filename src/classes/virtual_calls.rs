@@ -60,7 +60,7 @@ use crate::ssa::Variable;
 
 mod constructors;
 pub(crate) use constructors::{Constructors, Memo};
-use constructors::{Look, State, Thing};
+use constructors::{Effort, Look, State, Thing};
 
 /// Virtual call sites read per function.
 pub const MAX_SITES: usize = 4096;
@@ -107,6 +107,11 @@ pub enum Basis {
 }
 
 impl VirtualCall {
+    /// Whether the object's dynamic class is proven, not only a static type.
+    pub fn is_exact(&self) -> bool {
+        self.basis.dynamic() && !self.unless_rebuilt
+    }
+
     /// `Class::slot_N` for the call's slot.
     pub fn slot_name(&self, model: &ClassModel) -> String {
         match (self.table, self.class) {
@@ -151,6 +156,10 @@ pub struct VirtualCall {
     pub offset: i64,
     pub target: Option<SlotTarget>,
     pub basis: Basis,
+    /// The class holds only if no call before this one built another object
+    /// in its place: one of them was given an address in the object, or may
+    /// have kept one, and is not proven to leave the object alone.
+    pub unless_rebuilt: bool,
     /// Other functions the slot holds in classes derived from a static type.
     pub overriders: Vec<(usize, u64)>,
     /// Whether each of `overriders` is proven to override the static
@@ -164,6 +173,14 @@ pub struct VirtualCall {
     /// looked at at their bound) with more classes left: more may
     /// override.
     pub overriders_capped: bool,
+}
+
+/// What wrote the table pointer a call loads.
+struct Reaching {
+    table: usize,
+    basis: Basis,
+    /// See [`VirtualCall::unless_rebuilt`].
+    unless_rebuilt: bool,
 }
 
 /// The virtual calls of one function.
@@ -858,7 +875,7 @@ impl<'a> Walk<'a> {
         ctors: &Constructors<'_>,
         budget: &mut usize,
         depth: usize,
-    ) -> Option<(usize, Basis)> {
+    ) -> Option<Reaching> {
         loop {
             *budget = budget.checked_sub(1)?;
             match self.op(mem)? {
@@ -866,12 +883,13 @@ impl<'a> Walk<'a> {
                     let (root, offset) = self.object(*addr);
                     if root == load.root && offset == load.offset && self.bits(*v) == 64 {
                         let table = *self.model.by_address.get(&self.constant(*v, 4)?)?;
-                        return Some((
+                        return Some(Reaching {
                             table,
-                            Basis::VtableStore {
+                            basis: Basis::VtableStore {
                                 at: self.address(mem)?,
                             },
-                        ));
+                            unless_rebuilt: false,
+                        });
                     }
                     if !self.aliasing().store_misses_load(self.f, mem, load.value) {
                         return None;
@@ -881,15 +899,15 @@ impl<'a> Walk<'a> {
                 Op::Phi { inputs, .. } => {
                     let depth = depth.checked_sub(1)?;
                     let ((_, first), rest) = inputs.split_first()?;
-                    let evidence = self.reaching_table(load, *first, ctors, budget, depth)?;
-                    return rest
-                        .iter()
-                        .all(|(_, input)| {
-                            self.reaching_table(load, *input, ctors, budget, depth)
-                                .as_ref()
-                                == Some(&evidence)
-                        })
-                        .then_some(evidence);
+                    let mut evidence = self.reaching_table(load, *first, ctors, budget, depth)?;
+                    for (_, input) in rest {
+                        let other = self.reaching_table(load, *input, ctors, budget, depth)?;
+                        if (other.table, &other.basis) != (evidence.table, &evidence.basis) {
+                            return None;
+                        }
+                        evidence.unless_rebuilt |= other.unless_rebuilt;
+                    }
+                    return Some(evidence);
                 }
                 Op::CallResult {
                     call,
@@ -907,7 +925,7 @@ impl<'a> Walk<'a> {
         load: &VptrLoad,
         call: ValueId,
         ctors: &Constructors<'_>,
-    ) -> Option<(usize, Basis)> {
+    ) -> Option<Reaching> {
         let Op::Call(site) = self.op(call)? else {
             return None;
         };
@@ -919,20 +937,21 @@ impl<'a> Walk<'a> {
             offset: Some(load.offset),
             framed: false,
         };
-        let mut budget = MAX_STORE_WALK;
+        let mut effort = Effort::new(MAX_STORE_WALK);
         let State::Built(Found {
             table: Some(table), ..
-        }) = self.through_call(site, &thing, ctors, Look::Sure, &mut budget)?
+        }) = self.through_call(site, &thing, ctors, Look::Sure, &mut effort)?
         else {
             return None;
         };
-        Some((
+        Some(Reaching {
             table,
-            Basis::Constructor {
+            basis: Basis::Constructor {
                 call: self.address(call)?,
                 function: address,
             },
-        ))
+            unless_rebuilt: effort.rests(),
+        })
     }
 
     fn resolve(
@@ -1008,8 +1027,11 @@ impl<'a> Walk<'a> {
             } = load;
             // 1 and 2. A store or constructor that wrote the loaded vptr.
             let mut budget = MAX_STORE_WALK;
-            if let Some((table, basis)) =
-                self.reaching_table(&load, mem, ctors, &mut budget, MAX_FOLLOW)
+            if let Some(Reaching {
+                table,
+                basis,
+                unless_rebuilt,
+            }) = self.reaching_table(&load, mem, ctors, &mut budget, MAX_FOLLOW)
             {
                 if self.lacks_slot(table, slot) {
                     out.unresolved.push((site, slot));
@@ -1024,6 +1046,7 @@ impl<'a> Walk<'a> {
                     offset: entry_table.class.map_or(offset, |_| entry_table.offset),
                     target: entry_table.slots.get(slot).cloned(),
                     basis,
+                    unless_rebuilt,
                     overriders: Vec::new(),
                     overriders_proven: true,
                     overriders_elsewhere: false,
@@ -1034,6 +1057,7 @@ impl<'a> Walk<'a> {
             let param = self.param_of(root);
             // 3. `this` of a method.
             let mut found = None;
+            let mut unless_rebuilt = false;
             if param == Some(1)
                 && let Some((class, this_offset)) = method_class
             {
@@ -1055,6 +1079,7 @@ impl<'a> Walk<'a> {
                     offset,
                     target: self.model.vtables[table].slots.get(slot).cloned(),
                     basis: Basis::ThisOfMethod,
+                    unless_rebuilt: false,
                     overriders: Vec::new(),
                     overriders_proven: true,
                     overriders_elsewhere: false,
@@ -1100,8 +1125,9 @@ impl<'a> Walk<'a> {
             if found.is_none()
                 && let Some(index) = param
                 && let Some(passed) = from_callers(index)
-                && self.is_untouched(root, offset, mem, ctors)
+                && let Some(rests) = self.untouched(root, offset, mem, ctors)
             {
+                unless_rebuilt = passed.unless_rebuilt || rests;
                 found = Some((
                     passed.class,
                     passed.offset + offset,
@@ -1114,8 +1140,9 @@ impl<'a> Walk<'a> {
             }
             // 7. An earlier vtable store or constructor call, through calls.
             if found.is_none()
-                && let Some(object) = self.object_class(root, offset, mem, ctors)
+                && let Some((object, rests)) = self.object_class(root, offset, mem, ctors)
             {
+                unless_rebuilt = rests;
                 found = Some((object.class, object.offset, Basis::Constructed));
             }
             let Some((class, subobject, basis)) = found else {
@@ -1152,6 +1179,7 @@ impl<'a> Walk<'a> {
                 offset: subobject,
                 target,
                 basis,
+                unless_rebuilt,
                 overriders,
                 overriders_proven,
                 overriders_elsewhere,
@@ -1338,9 +1366,12 @@ impl<'a> Walk<'a> {
         for (at, facts) in sites {
             match kept.last_mut() {
                 Some((last, known)) if *last == at => {
-                    if *known != facts {
-                        known.iter_mut().for_each(|fact| *fact = ArgFact::Unknown);
-                    }
+                    let joined: Option<Vec<ArgFact>> = known
+                        .iter()
+                        .zip(&facts)
+                        .map(|(one, other)| one.joined(*other))
+                        .collect();
+                    *known = joined.unwrap_or_else(|| vec![ArgFact::Unknown; known.len()]);
                 }
                 _ => kept.push((at, facts)),
             }
@@ -1360,14 +1391,19 @@ impl<'a> Walk<'a> {
     fn arg_fact(&self, value: ValueId, mem: hir::MemId, ctors: &Constructors<'_>) -> ArgFact {
         let (root, offset) = self.object(value);
         if let Some(index) = self.param_of(root)
-            && self.is_untouched(root, offset, mem, ctors)
+            && let Some(unless_rebuilt) = self.untouched(root, offset, mem, ctors)
         {
-            return ArgFact::Param { index, offset };
+            return ArgFact::Param {
+                index,
+                offset,
+                unless_rebuilt,
+            };
         }
         match self.object_class(root, offset, mem, ctors) {
-            Some(found) => ArgFact::Object {
+            Some((found, unless_rebuilt)) => ArgFact::Object {
                 class: found.class,
                 offset: found.offset,
+                unless_rebuilt,
             },
             None => ArgFact::Unknown,
         }
@@ -1376,14 +1412,15 @@ impl<'a> Walk<'a> {
     /// The object `root + offset` points into at memory state `mem`: what
     /// was built there last, on every path, by a store of a table's address
     /// or a call. Everything after it is known to leave the object alone
-    /// ([`constructors`]).
+    /// ([`constructors`]), or the class rests on calls that are not, which
+    /// is the second value.
     fn object_class(
         &self,
         root: Root,
         offset: i64,
         mem: hir::MemId,
         ctors: &Constructors<'_>,
-    ) -> Option<Found> {
+    ) -> Option<(Found, bool)> {
         let thing = Thing {
             root,
             offset: Some(offset),
@@ -1392,9 +1429,9 @@ impl<'a> Walk<'a> {
         [Look::First, Look::Sure]
             .into_iter()
             .try_fold(None, |_, look| {
-                let mut budget = MAX_STORE_WALK;
-                match self.state(&thing, mem, ctors, look, &mut budget) {
-                    State::Built(found) => Some(Some(found)),
+                let mut effort = Effort::new(MAX_STORE_WALK);
+                match self.state(&thing, mem, ctors, look, &mut effort) {
+                    State::Built(found) => Some(Some((found, effort.rests()))),
                     _ => None,
                 }
             })?
@@ -1403,21 +1440,23 @@ impl<'a> Walk<'a> {
     /// Whether the object a parameter points to is still the one the caller
     /// passed, as far as the code shows: nothing the function does to it up
     /// to memory state `mem` builds another there. No proof: a call of a
-    /// function that writes no table itself is passed by.
-    fn is_untouched(
+    /// function that writes no table itself is passed by. Then, whether it
+    /// rests on a call that was given an address in the object.
+    fn untouched(
         &self,
         root: Root,
         offset: i64,
         mem: hir::MemId,
         ctors: &Constructors<'_>,
-    ) -> bool {
+    ) -> Option<bool> {
         let thing = Thing {
             root,
             offset: Some(offset),
             framed: false,
         };
-        let mut budget = MAX_STORE_WALK;
-        self.state(&thing, mem, ctors, Look::Near, &mut budget) == State::Untouched
+        let mut effort = Effort::new(MAX_STORE_WALK);
+        (self.state(&thing, mem, ctors, Look::Near, &mut effort) == State::Untouched)
+            .then(|| effort.rests())
     }
 
     /// The object whose vtable pointer holds the address of `table`; `None`
