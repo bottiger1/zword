@@ -1497,7 +1497,7 @@ fn loaded(function: &Function, op: &Op) -> bool {
 /// result are returned alike). Under Microsoft x64, which returns a
 /// `__m128` in XMM0 as well, the whole register where it holds the result
 /// of a packed operation on every path that nothing but the return reads.
-fn shown_float_lane(
+pub(crate) fn shown_float_lane(
     function: &Function,
     value: ValueId,
 ) -> Option<(ValueId, super::calls::FloatLane)> {

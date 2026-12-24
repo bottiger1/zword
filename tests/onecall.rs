@@ -2972,7 +2972,9 @@ fn return_types_the_code_leaves_open_are_not_proven() {
             &[
                 ("r_ll", "proven", "RAX:RDX written for every return"),
                 ("r_dd", "proven", "XMM0:XMM1 written for every return"),
-                ("r_l", "proven", ""),
+                // gcc compiles a function that returns `struct { double d;
+                // long l; }` with the stored double to the same bytes.
+                ("r_l", "unknown", "XMM0 may hold a double result"),
                 ("r_div", "proven", ""),
                 ("r_d", "proven", ""),
             ],

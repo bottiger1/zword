@@ -199,6 +199,61 @@ pub(crate) fn kept_over_tail_calls(
         .collect()
 }
 
+/// Whether every exit of `function` is a return with a number in XMM0 the
+/// function computed or loaded that may be the first half of a structure
+/// whose second half is in RAX: a `double`, or a `float` beside 64 bits (a
+/// structure of a `float` and an `int` is in RAX alone).
+fn number_beside_rax(function: &Function, xmm0: VarId) -> bool {
+    use super::calls::FloatLane;
+    use super::emit::{FloatResult, shown_float_lane, sysv_float_result};
+    function.blocks.iter().all(|block| match &block.term {
+        Terminator::Return {
+            values,
+            target: None,
+            ..
+        } => values.iter().any(|&(loc, value)| {
+            loc == RetLoc::Vector(xmm0)
+                && sysv_float_result(function, xmm0, value) != FloatResult::None
+                && match shown_float_lane(function, value) {
+                    Some((_, FloatLane::Double)) => true,
+                    Some((_, FloatLane::Float)) => values.iter().any(|&(loc, value)| {
+                        matches!(loc, RetLoc::Integer(_)) && fills_64_bits(function, value)
+                    }),
+                    _ => false,
+                }
+        }),
+        Terminator::TailCall { .. } => false,
+        _ => true,
+    })
+}
+
+/// Whether some path may give `value` bits above its low 32 that are not
+/// known to be zero.
+fn fills_64_bits(function: &Function, value: ValueId) -> bool {
+    let mut seen = Vec::new();
+    let mut work = vec![value];
+    while let Some(id) = work.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        if seen.len() >= 64 {
+            return true;
+        }
+        seen.push(id);
+        match &function.value(id).op {
+            Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+            Op::Ext {
+                signed: false, v, ..
+            } if function.value(*v).bits <= 32 => {}
+            Op::Const(_)
+                if super::address_constants::number(function, id)
+                    .is_some_and(|constant| constant <= u128::from(u32::MAX)) => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
 /// Whether on every path to the return that ends `block` the last call that
 /// may write RAX writes no XMM0, and nothing writes either register after it:
 /// RAX is that call's result, which `return g(k);` hands on, and XMM0 a value
@@ -814,10 +869,22 @@ pub(crate) fn classify(
     if !unrendered && !shared && pair.is_none() && handed_on {
         return Some(Claim::rax_of_the_last_call());
     }
+    // System V returns `struct { double a; long b; }` in XMM0 and RAX. A
+    // number the function computed and also used is in XMM0 at every return
+    // of such a function, as it may be at those of one that returns the
+    // integer alone; only the callers tell.
+    let beside = function.sysv_float_returns
+        && integer_proof
+        && !shows_float
+        && !answer.is_some_and(|answer| answer.unread() && !answer.float_handed_on)
+        && xmm0.is_some_and(|xmm0| number_beside_rax(function, xmm0));
+    if beside && !unrendered && matches!(double, Double::No | Double::Argument) {
+        double = Double::Value;
+    }
     if !unrendered
         && !shared
         && pair.is_none()
-        && ((integer_proof && !shows_float) || (certain && !shows_integer && !contended))
+        && ((integer_proof && !shows_float && !beside) || (certain && !shows_integer && !contended))
     {
         return Some(Claim::proven());
     }

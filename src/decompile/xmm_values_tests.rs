@@ -1935,3 +1935,37 @@ fn a_tail_call_of_a_function_that_never_writes_xmm0_has_no_certain_float_result(
     let jump = text.lines().find(|line| line.contains("tail call"));
     assert!(jump.is_some_and(|line| !line.contains("/*?*/")), "{text}");
 }
+
+#[test]
+fn a_system_v_number_beside_rax_may_be_half_of_the_result() {
+    let text = |code: &[&[u8]]| {
+        let mut graph = block(code);
+        graph.format = "elf".to_owned();
+        let selected = profile::for_graph(profile::current(), &graph);
+        run_with(&graph, selected).text()
+    };
+    // `struct P { double a; long b; };` is returned in XMM0 and RAX:
+    // `P f(double *p, double *q, long n) { double s = *p * *p; *q = s; return {s, n + 1}; }`
+    // and `long f(...) { *q = *p * *p; return n + 1; }` compile alike:
+    // movsd xmm0, [rdi]; mulsd xmm0, xmm0; movsd [rsi], xmm0;
+    // lea rax, [rdx+1]; ret.
+    let double = text(&[
+        &[0xf2, 0x0f, 0x10, 0x07],
+        &[0xf2, 0x0f, 0x59, 0xc0],
+        &[0xf2, 0x0f, 0x11, 0x06],
+        &[0x48, 0x8d, 0x42, 0x01],
+        RET,
+    ]);
+    assert!(double.contains("// return type: unknown ("), "{double}");
+    assert!(double.contains("return /*?*/ "), "{double}");
+    // The same with a `float` and a `long`.
+    let load: &[u8] = &[0xf3, 0x0f, 0x10, 0x07];
+    let multiply: &[u8] = &[0xf3, 0x0f, 0x59, 0xc0];
+    let store: &[u8] = &[0xf3, 0x0f, 0x11, 0x06];
+    let float = text(&[load, multiply, store, &[0x48, 0x8d, 0x42, 0x01], RET]);
+    assert!(float.contains("return /*?*/ "), "{float}");
+    // `struct { float a; int b; }` is in RAX alone: lea eax, [rdx+1] is an
+    // `int` result.
+    let int = text(&[load, multiply, store, &[0x8d, 0x42, 0x01], RET]);
+    assert!(!int.contains("/*?*/"), "{int}");
+}
