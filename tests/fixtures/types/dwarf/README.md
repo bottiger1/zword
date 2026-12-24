@@ -78,6 +78,7 @@ use `clang-18` and `clang++-18` and add these target arguments.
 | `zero_global_text` | `gcc "$map" $ff -c zero_global_live.c -o live.o`, `g++ "$map" $ff -fno-exceptions -fno-rtti -g -c zero_global_dead.cpp -o dead.o`, `gcc "$map" $ff -Wl,--gc-sections -Wl,--section-start=.text=0 -o zero_global_text live.o dead.o` (G++ 11.4.0, same) |
 | `cut_gcc_O2.so` | `python3 cut.py`, then `gcc "$map" -gdwarf-5 -O2 -fPIC -shared -o cut_gcc_O2.so cut.c` (GCC 11.4.0 on Ubuntu 22.04 x86-64) |
 | `cut_short_gcc_O2.so` | `gcc "$map" -gdwarf-5 -O2 -fPIC -shared -o cut_short_gcc_O2.so cut_short.c` (same) |
+| `long_list.so` | `python3 long_list.py 6 20 100 l.s`, then `g++ -shared -nostdlib -Wl,--build-id=none -o long_list.so l.s` (G++ 13.3.0 on Ubuntu 24.04 x86-64) |
 
 What each covers:
 
@@ -188,6 +189,8 @@ What each covers:
   (`long_enum_NNNN` = NNNN * 3), past the reader's 4,096-member cap, and
   `long_weigh`, which compares with `long_enum_4099` (0x3009), a constant
   the cut leaves out. `cut_short.c` has a `long_enum` of two constants.
+- `long_list.py`: writes the assembly of G++ with every variable's location
+  list replaced by one list of 100 frame offsets.
 
 The facts the tests assert (sizes, offsets, bit positions, frame offsets,
 registers, low/high pc) were read from `llvm-dwarfdump --debug-info` (and
