@@ -2835,8 +2835,14 @@ impl Context<'_> {
             ) else {
                 continue;
             };
+            // `v4` or `obj_38` in the text is a value or a slot of its own.
+            let made = ["obj_", "slot_", "pad_"].iter().any(|prefix| {
+                name.strip_prefix(prefix)
+                    .is_some_and(|rest| u64::from_str_radix(rest, 16).is_ok())
+            });
             let var = Var {
-                name: Some(name.to_owned()),
+                name: (!made && !crate::decompile::literals::generated_name(name))
+                    .then(|| name.to_owned()),
                 ty,
                 source: source.clone(),
             };
