@@ -163,6 +163,8 @@ impl<'a> Presenter<'a> {
             names: self.layers.names,
             // Applied to the row, after its quiet view.
             readable: false,
+            rows: true,
+            readable_rows: self.layers.readable,
             // `row_lines` prints it.
             partial_line: false,
         };
@@ -194,6 +196,11 @@ impl<'a> Presenter<'a> {
             .filter(|texts| texts.len() == lines.lines.len());
         let given = session.given_way.borrow().clone();
         Shown {
+            variables: shown["types"]["frame_variables"]
+                .as_object()
+                .filter(|_| texts.is_some())
+                .cloned()
+                .unwrap_or_default(),
             texts,
             stored: given.map(|given| {
                 Arc::new(ReturnedLines {
@@ -223,6 +230,8 @@ pub(super) struct Shown {
     /// The lines before the function.
     pub(super) definition: Vec<String>,
     pub(super) guesses: Guesses,
+    /// The frame slots the types name in it, with their declarations.
+    pub(super) variables: serde_json::Map<String, Value>,
     /// Why the shown text is partial where the stored text is complete.
     pub(super) partial: Option<String>,
 }
