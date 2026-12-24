@@ -1,4 +1,4 @@
-use super::super::tests::{flagged_texts, set_with, shown_lines};
+use super::super::tests::{flagged_texts, set, set_with, shown_lines};
 use super::*;
 
 /// Callees by address: how many parameters their code reads, and whether
@@ -131,6 +131,16 @@ fn a_stack_slot_of_a_float_is_the_number() {
     assert_eq!(
         line("v4, v4"),
         "line(1, 2, 3, 4, __float_from_bits((uint32_t)(v4)), __double_from_bits(v4));"
+    );
+    // The text may have the integer register where the callee takes XMM1:
+    // the slot is the fifth argument all the same.
+    assert_eq!(
+        call(
+            Abi::WIN64,
+            "float mix(int *p, float a, float b, float c, float d)",
+            "    sub_6000(rcx, /*?*/ rdx, /*?*/ r8, /*?*/ v4, /*low 32*/ v5);",
+        ),
+        "mix(rcx, /*?*/ rdx, /*?*/ r8, /*?*/ v4, __float_from_bits(v5));"
     );
 }
 
@@ -663,4 +673,23 @@ fn a_prototype_without_parameters_takes_none() {
         line(&all, "int draw(const char *form, ...);", call),
         "draw(?);"
     );
+}
+
+/// `count` (a `uint32_t` at `rsp - 0x20`): where the text also reaches its
+/// bytes through an address with an index in it, the name alone would not
+/// say that the two are one object.
+#[test]
+fn a_slot_an_index_reaches_keeps_its_address() {
+    let store =
+        |other: &str| shown_lines(&set(), &["    *(uint32_t*)(rsp - 0x20) = 1;", other]).remove(0);
+    let plain = "    *(uint32_t*)(rsp - 0x20) = 1;";
+    // The constants of the sum are `rsp - 0x20`, wherever they stand.
+    for other in [
+        "    v1 = *(uint32_t*)(rsp - 0x58 + (uint64_t)(v2 & 3) * 4 + 0x38);",
+        "    v1 = *(uint32_t*)(rsp - 0x20 + v2 * 4);",
+        "    *(uint32_t*)(rsp - 8 + v1 * 4 - 0x18) = 5;",
+    ] {
+        assert_eq!(store(other), plain, "{other}");
+    }
+    assert_eq!(store("    v1 = v2 * 4 + 0x38;"), "    count = 1;");
 }
