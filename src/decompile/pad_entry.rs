@@ -785,9 +785,18 @@ pub(crate) fn clashes(lines: &[SourceLine], entry: &Entry) -> BTreeSet<String> {
             let Some(text) = line.text.get(start..start + usize::from(token.len)) else {
                 continue;
             };
-            if names.contains(text) && !matches!(token.kind, TokenKind::Param | TokenKind::Local) {
-                clashes.insert(text.to_owned());
+            if matches!(
+                token.kind,
+                TokenKind::Param | TokenKind::Local | TokenKind::String
+            ) {
+                continue;
             }
+            // `&table` and `(uint64_t)start` are one token.
+            clashes.extend(
+                text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .filter(|word| names.contains(*word))
+                    .map(str::to_owned),
+            );
         }
     }
     clashes
