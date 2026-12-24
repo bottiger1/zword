@@ -746,3 +746,78 @@ fn a_function_of_the_c_runtime_has_its_documented_parameters() {
         "scan(rcx, ?);"
     );
 }
+
+/// What the text says of a `void` function's result: nothing, unless the
+/// linker merged it with one that returns something.
+#[test]
+fn a_stated_void_leaves_no_return_type_open() {
+    let shown = |prototype: &str, flag: &str, line: &str, header: &str, body: &[&str]| {
+        let texts: Vec<&str> = [line, header]
+            .iter()
+            .chain(body)
+            .chain(&["}"])
+            .copied()
+            .collect();
+        flagged_texts(
+            Abi::WIN64,
+            &[("0x5000", prototype)],
+            &[("0x5000", flag)],
+            0x5000,
+            &[],
+            &texts,
+            None,
+        )
+    };
+    let unknown = "// return type: unknown (RAX, or void)";
+    let header = "/*?*/ uint64_t sub_5000(uint64_t rcx) {";
+    let body = &[
+        "    if (rcx == 0) return /*?*/ (uint64_t)&g_7000;",
+        "    if (rcx == 1) return /*?*/ g_7000;",
+        "    return ((**(uint64_t*)rcx)(rcx) /* arguments inferred */); /* tail call */",
+    ][..];
+    let void = "void note(long long n);";
+    let text = shown(void, "declared", unknown, header, body);
+    assert_eq!(text[0], STATED_VOID);
+    assert_eq!(text[2], "    if ((uint64_t)n == 0) return;");
+    // A load the code makes stays.
+    assert_eq!(text[3], "    if ((uint64_t)n == 1) return /*?*/ g_7000;");
+    assert_eq!(
+        text[4],
+        "    (**(uint64_t*)(uint64_t)n)((uint64_t)n) /* arguments inferred */; /* tail call */"
+    );
+    // Merged with a function of another return type.
+    let text = shown(void, "folded_return_differs", unknown, header, body);
+    assert_eq!(text[0], unknown);
+    assert_eq!(
+        text[2],
+        "    if ((uint64_t)n == 0) return /*?*/ (uint64_t)&g_7000;"
+    );
+    // A prototype whose source is not known.
+    let text = shown(void, "debug_info", unknown, header, body);
+    assert_eq!(text[0], unknown);
+    // A prototype that returns something says nothing here.
+    let text = shown(
+        "long long note(long long n);",
+        "declared",
+        unknown,
+        header,
+        body,
+    );
+    assert_eq!(text[0], unknown);
+    assert!(text[2].contains("&g_7000"), "{}", text[2]);
+    let never = "// return type: unknown (never returns)";
+    let text = shown(void, "declared", never, header, &["    sub_6000();"]);
+    assert_eq!(text[0], "// never returns");
+    // The body reads a register the prototype does not have: its return type
+    // holds, but not that of a prototype without parameters, which a PDB
+    // gives any routine in assembly.
+    let two = "/*?*/ uint64_t sub_5000(uint64_t rcx, uint64_t rdx) {";
+    let body = &["    *(uint64_t*)rcx = rdx;", "    return /*?*/ rdx;"][..];
+    let text = shown(void, "declared", unknown, two, body);
+    assert!(text[1].starts_with("void "), "{}", text[1]);
+    assert!(text[1].contains("uint64_t rdx"), "{}", text[1]);
+    assert_eq!(text[3], "    return;");
+    let text = shown("void note(void);", "declared", unknown, two, body);
+    assert_eq!(text[0], unknown);
+    assert_eq!(text[3], "    return /*?*/ rdx;");
+}

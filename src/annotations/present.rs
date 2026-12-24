@@ -1098,7 +1098,10 @@ pub(super) fn rewrite_decompilation(
         _ => None,
     };
     let applied = if typed {
-        crate::types::present::apply(
+        crate::types::present::apply_read(
+            answer["decompilation"]["return_type"]["evidence"]
+                .as_str()
+                .is_some_and(crate::types::present::caller_reads),
             set,
             binary_id,
             entry,

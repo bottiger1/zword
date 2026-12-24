@@ -2652,6 +2652,54 @@ fn a_function_without_parameters_is_passed_what_the_caller_sets_for_it() {
     }
 }
 
+/// `typed_void`: MSVC leaves the address a function stored last, or the
+/// result of the call it ends in, in RAX. The PDB says that the function
+/// returns nothing, so that the text returns nothing and leaves no return
+/// type open; where a caller reads RAX all the same, the value stays, and so
+/// does that of a function that returns it.
+#[test]
+fn a_function_declared_void_returns_nothing() {
+    let scratch = fixtures::Scratch::new("types-void");
+    let [dll, pdb] =
+        ["dll", "pdb"].map(|end| fixture(&format!("../typed_void/void.{end}"), &scratch.0));
+    let store = scratch.0.join("store");
+    let loaded = run(
+        &store,
+        &["types-load", dll.to_str().unwrap(), pdb.to_str().unwrap()],
+    );
+    let id = loaded["binary_id"].as_str().unwrap();
+    for view in [&[][..], &["--readable"]] {
+        let text = |name: &str| text(&store, id, name, view);
+        for (name, header) in [
+            ("enlist", "enlist(void) {"),
+            ("drain", "drain(struct Entry *e) {"),
+            ("open", "open(void) {"),
+        ] {
+            let text = text(name);
+            assert!(text.contains(header), "{text}");
+            assert!(!text.contains("// return type: unknown"), "{text}");
+            assert!(
+                !text.contains("return /*") && !text.contains("return ("),
+                "{text}"
+            );
+            assert_eq!(
+                text.contains("// return type: void"),
+                view.is_empty() && name != "open",
+                "{text}"
+            );
+        }
+        // Both calls through the object's table are still made, the first
+        // to end its path.
+        let drain = text("drain");
+        assert_eq!(drain.matches("(v1, ").count(), 2, "{drain}");
+        assert_eq!(drain.matches("return;").count(), 1, "{drain}");
+        for name in ["enter", "newest"] {
+            let text = text(name);
+            assert!(text.contains("return (uint64_t)&first;"), "{text}");
+        }
+    }
+}
+
 /// `typed_given`: `bare` and `bare_step` have no prototype of their own, but
 /// a call types their parameter: the header declares what the body reads.
 #[test]

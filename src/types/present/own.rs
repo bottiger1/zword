@@ -1921,8 +1921,16 @@ impl Context<'_> {
 
     /// Leaves out what a `void` function's text returns: the header says that
     /// nobody reads it. A value whose computing does nothing else goes; a
-    /// call that returns something is made, then `return;`.
-    pub(super) fn no_result(&self, line: &SourceLine, edits: &mut Vec<LineEdit>) {
+    /// call that returns something is made, then `return;` but at the `last`
+    /// line of the body. `known`: the function is known to return
+    /// nothing, whatever its text says.
+    pub(super) fn no_result(
+        &self,
+        line: &SourceLine,
+        last: bool,
+        known: bool,
+        edits: &mut Vec<LineEdit>,
+    ) {
         let text = line.text.as_str();
         let Some(code) = operand::code(text) else {
             return;
@@ -1942,6 +1950,12 @@ impl Context<'_> {
         let plain = value
             .replace("__float_bits(", "(")
             .replace("__double_bits(", "(");
+        // The address of a global takes no load.
+        let plain = if known {
+            plain.replace("&g_", "&")
+        } else {
+            plain
+        };
         if !value.contains('?') && pure_argument(&plain) {
             replace(edits, text, from, semi, String::new(), "return");
             return;
@@ -1951,12 +1965,13 @@ impl Context<'_> {
             return;
         }
         // `return f();` of a function that returns nothing says as much.
-        let nothing = line.tokens.iter().any(|token| {
-            token.start as usize == start
-                && called(token)
-                    .and_then(|address| self.callee_signature(address))
-                    .is_some_and(|signature| matches!(signature.ret, None | Some(Ty::Void)))
-        });
+        let nothing = !known
+            && line.tokens.iter().any(|token| {
+                token.start as usize == start
+                    && called(token)
+                        .and_then(|address| self.callee_signature(address))
+                        .is_some_and(|signature| matches!(signature.ret, None | Some(Ty::Void)))
+            });
         if nothing
             || edits
                 .iter()
@@ -1965,6 +1980,20 @@ impl Context<'_> {
             return;
         }
         let alone = code[..keyword].trim().is_empty();
+        // The parentheses around a call through a pointer.
+        let wrapped = value.starts_with('(')
+            && operand::enclosing(&code, start + 1, start + 1)
+                == Ok(Some((start, start + value.len() - 1)));
+        let start = start + usize::from(wrapped);
+        if wrapped {
+            edits.push(LineEdit {
+                start: start + value.len() - 2,
+                end: start + value.len() - 1,
+                text: String::new(),
+                kind: "return",
+                was: ")".to_owned(),
+            });
+        }
         edits.push(LineEdit {
             start: keyword,
             end: start,
@@ -1972,13 +2001,15 @@ impl Context<'_> {
             kind: "return",
             was: text[keyword..start].to_owned(),
         });
-        edits.push(LineEdit {
-            start: semi + 1,
-            end: semi + 1,
-            text: if alone { " return;" } else { " return; }" }.to_owned(),
-            kind: "return",
-            was: String::new(),
-        });
+        if !(alone && last) {
+            edits.push(LineEdit {
+                start: semi + 1,
+                end: semi + 1,
+                text: if alone { " return;" } else { " return; }" }.to_owned(),
+                kind: "return",
+                was: String::new(),
+            });
+        }
         edits.sort_by_key(|edit| (edit.start, edit.end));
     }
 
@@ -2006,6 +2037,49 @@ impl Context<'_> {
             .insert(at, ("__return_storage_ptr".to_owned(), pointer));
         Some(lowered)
     }
+}
+
+/// The line above the header that says what the code shows of the return
+/// type.
+const RETURN_TYPE: &str = "// return type: ";
+
+/// What it says of a function whose prototype states that it returns nothing.
+pub(crate) const STATED_VOID: &str = "// return type: void (the prototype states it)";
+
+/// Whether the `evidence` of a function's return type
+/// (`crate::decompile::return_type`) has a caller, or the C runtime, read
+/// what the function leaves in RAX or XMM0.
+pub(crate) fn caller_reads(evidence: &str) -> bool {
+    [
+        " call site reads ",
+        " call sites read ",
+        " runtime reads EAX ",
+    ]
+    .iter()
+    .any(|reads| evidence.contains(reads))
+}
+
+/// Where `line` says what the code alone shows of the return type, says that
+/// the prototype states that the function returns nothing. That it never
+/// returns no prototype says.
+pub(super) fn stated_void(line: &SourceLine, edits: &mut Vec<LineEdit>) {
+    let text = line.text.as_str();
+    let Some(claim) = text.strip_prefix(RETURN_TYPE) else {
+        return;
+    };
+    let shown = match claim {
+        "unknown (never returns)" => "// never returns",
+        _ if claim.starts_with("unknown (") || claim.starts_with("inferred void (") => STATED_VOID,
+        _ => return,
+    };
+    edits.clear();
+    edits.push(LineEdit {
+        start: 0,
+        end: text.len(),
+        text: shown.to_owned(),
+        kind: "return",
+        was: text.to_owned(),
+    });
 }
 
 /// Shows `new` in place of `start..end` of `text` and of every edit inside

@@ -96,6 +96,7 @@ mod bases;
 mod bytes;
 mod calls;
 pub(crate) use calls::BEYOND;
+pub(crate) use own::{STATED_VOID, caller_reads};
 mod globals;
 mod own;
 mod parked;
@@ -1017,6 +1018,12 @@ fn is_header(line: &SourceLine) -> bool {
         && line.text.trim_end().ends_with(") {")
 }
 
+/// Whether a prototype from `source` is one a user declared or the matched
+/// debug information gives, not what another tool made out.
+fn stated_source(source: &str) -> bool {
+    matches!(source, store::DECLARED | store::DEBUG_INFO)
+}
+
 /// Whether the header `line` declares a function that returns nothing.
 fn returns_nothing(line: &SourceLine) -> bool {
     line.tokens
@@ -1213,6 +1220,36 @@ pub(crate) fn apply(
     neighbours: Option<&dyn flow::World>,
     held: Option<&str>,
 ) -> Option<Applied> {
+    apply_read(
+        false,
+        set,
+        binary_id,
+        entry,
+        artifact,
+        lines,
+        definitions,
+        function,
+        neighbours,
+        held,
+    )
+}
+
+/// [`apply`] where `read` says whether a caller reads what the function
+/// leaves in RAX or XMM0 ([`caller_reads`]), which speaks against a
+/// prototype that says it returns nothing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_read(
+    read: bool,
+    set: &AnnotationSet,
+    binary_id: &str,
+    entry: u64,
+    artifact: &str,
+    lines: &[SourceLine],
+    definitions: &[SourceLine],
+    function: &[SourceLine],
+    neighbours: Option<&dyn flow::World>,
+    held: Option<&str>,
+) -> Option<Applied> {
     let shown_with = |lines: &[SourceLine],
                       header: Header,
                       prototype: Option<(bool, bool)>,
@@ -1227,7 +1264,7 @@ pub(crate) fn apply(
             definitions,
             function,
             neighbours,
-            held,
+            (held, read),
             header,
             prototype,
             naming,
@@ -1322,7 +1359,7 @@ fn apply_under(
     definitions: &[SourceLine],
     function: &[SourceLine],
     neighbours: Option<&dyn flow::World>,
-    held: Option<&str>,
+    (held, read): (Option<&str>, bool),
     kept: Header,
     prototype: Option<(bool, bool)>,
     naming: &globals::Naming,
@@ -1664,6 +1701,13 @@ fn apply_under(
     let mut edits = Vec::with_capacity(lines.len());
     let mut bools = Vec::with_capacity(lines.len());
     let mut header_done = false;
+    // One of identical functions the linker merged may return something, and
+    // what another tool exports may be its guess.
+    let contradicted = read
+        || context.return_folded()
+        || !signature
+            .as_ref()
+            .is_some_and(|(_, _, source)| stated_source(source));
     // Only the return type of the stored header replaced.
     let mut return_shown = false;
     let mut header_line = None;
@@ -1693,7 +1737,7 @@ fn apply_under(
             if !header_done
                 && !return_shown
                 && let Some((_, sig, source)) = &signature
-                && matches!(source.as_str(), store::DECLARED | store::DEBUG_INFO)
+                && stated_source(source)
                 && let Some(edit) = context.return_type(line, sig)
             {
                 return_shown = true;
@@ -1709,7 +1753,7 @@ fn apply_under(
             context.leave_types(before);
             if !header_done
                 && let Some((_, sig, source)) = &signature
-                && matches!(source.as_str(), store::DECLARED | store::DEBUG_INFO)
+                && stated_source(source)
             {
                 context.ignored_floats(line, sig, &mut line_edits);
             }
@@ -1737,12 +1781,13 @@ fn apply_under(
             if header_done && let Some((_, sig, _)) = &signature {
                 context.returned_pointer(line, sig, &mut line_edits);
             }
-            if header_done
-                && signature
-                    .as_ref()
-                    .is_some_and(|(_, sig, _)| matches!(sig.ret, None | Some(Ty::Void)))
+            if (header_done || return_shown)
+                && let Some((_, sig, _)) = &signature
+                && matches!(sig.ret, None | Some(Ty::Void))
             {
-                context.no_result(line, &mut line_edits);
+                let last = lines.get(index + 1).is_some_and(|next| next.text == "}");
+                let known = !contradicted && context.gives_nothing(sig);
+                context.no_result(line, last, known, &mut line_edits);
             }
         }
         places.push(context.places.take());
@@ -1797,7 +1842,7 @@ fn apply_under(
     for (line, edits) in lines.iter().zip(&mut edits) {
         context.enum_return(line, returned.as_ref(), edits);
     }
-    if header_done
+    if (header_done || return_shown)
         && let Some((_, sig, _)) = &signature
         && matches!(sig.ret, None | Some(Ty::Void))
     {
@@ -1814,6 +1859,11 @@ fn apply_under(
             }
             let last = lines.get(index + 1).is_some_and(|next| next.text == "}");
             calls::void_return(line, last, edits);
+        }
+        if known && !contradicted {
+            for (line, edits) in lines.iter().zip(&mut edits) {
+                own::stated_void(line, edits);
+            }
         }
         if known
             && function.len() == lines.len()
@@ -4978,16 +5028,15 @@ impl Context<'_> {
         if line.text[..name_at].contains('(') {
             return None;
         }
-        let folded = self
-            .set
-            .get(store::SIGNATURE, &annotations::address_key(self.entry))
-            .is_some_and(|entry| store::unpack(&entry.value)["folded_return_differs"] == true);
-        if folded {
+        if self.return_folded() {
             return None;
         }
-        let ret = sig.ret.as_ref()?;
+        // Without parameters a PDB says it of any routine in assembly.
+        let nothing = matches!(sig.ret, None | Some(Ty::Void)) && !sig.params.is_empty();
+        let ret = sig.ret.as_ref().or(nothing.then_some(&Ty::Void))?;
         let stripped = self.strip(ret);
         let bytes = match &stripped {
+            Ty::Void if nothing => 0,
             Ty::Base {
                 encoding: Encoding::Float | Encoding::Other,
                 ..
@@ -5022,9 +5071,16 @@ impl Context<'_> {
         // `uint64_t `, `uint32_t /*~*/ ` (inferred, not contradicted).
         let stored = line.text[start..name_at].trim_end();
         let stored = stored.strip_suffix(" /*~*/").unwrap_or(stored);
-        let stored_bytes = cast_size(stored).filter(|_| stored.contains("int"))?;
-        if bytes == 0 || bytes > stored_bytes {
-            return None;
+        if nothing {
+            let stored = stored.strip_prefix("/*?*/ ").unwrap_or(stored);
+            if !matches!(stored, "auto" | "void") && !stored.contains("int") {
+                return None;
+            }
+        } else {
+            let stored_bytes = cast_size(stored).filter(|_| stored.contains("int"))?;
+            if bytes == 0 || bytes > stored_bytes {
+                return None;
+            }
         }
         let rendered = c::render(ret, "");
         if rendered.contains(['(', '[']) {
@@ -6446,6 +6502,14 @@ impl Context<'_> {
                 }));
             }
         }
+    }
+
+    /// Whether identical code folding merged the function shown with one of
+    /// another return type, so that its name's prototype may not be its own.
+    fn return_folded(&self) -> bool {
+        self.set
+            .get(store::SIGNATURE, &annotations::address_key(self.entry))
+            .is_some_and(|entry| store::unpack(&entry.value)["folded_return_differs"] == true)
     }
 
     /// Whether `address` is a copy or fill function of the C library that a
