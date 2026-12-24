@@ -16,6 +16,15 @@
 //! class is named only where every step from the building of the object to
 //! its use is known.
 //!
+//! A pointer further on in the object may be one to a base, and the callee
+//! gets back from there to the whole object with a cast. So it counts like
+//! one to the object, unless no table is stored where it points: a base with
+//! virtual functions has one. A member without a table, or a base without
+//! one, is no way back that this module follows: nothing in the member leads
+//! to its owner, and code that computes the owner from the member's address
+//! names the owner's layout itself, which a compiler need not honour for an
+//! object it was not given. That is a choice of the rule, no proof.
+//!
 //! What a callee does is read from its SSA values, built from the image when
 //! a caller is asked about. One hole is left open: a callee that kept the
 //! address of the object it was given may build there in a later call that
@@ -37,9 +46,9 @@ const LIMITS: Limits = Limits {
 };
 /// Stores and calls looked at in one function.
 const MAX_WALK: usize = 4096;
-/// What a look behind a virtual call costs of these steps. Each is a walk
-/// inside the last, and in a loop the call comes before itself.
-const VIRTUAL_CALL_STEPS: usize = 64;
+/// What a look at what was there before a call costs of these steps. Each is
+/// a walk inside the last, and in a loop the call comes before itself.
+const BEFORE_CALL_STEPS: usize = 64;
 /// Calls inside calls looked into.
 const MAX_DEPTH: u32 = 4;
 /// Classes derived from one looked at.
@@ -55,6 +64,10 @@ pub(super) enum State {
     Built(Found),
     /// No table's address was written there on any path.
     Untouched,
+    /// A value that is no table's address was written there last. No class
+    /// comes from it; it shows that the place is no base with virtual
+    /// functions.
+    Plain,
     Unknown,
 }
 
@@ -298,6 +311,13 @@ impl Walk<'_> {
                     let memory = values.iter().find_map(|&(loc, value)| {
                         matches!(loc, hir::RetLoc::Memory(_)).then_some(value)
                     });
+                    // Without one the function changes no memory.
+                    if memory.is_none() && !self.changes_memory() {
+                        if *left.get_or_insert(State::Untouched) != State::Untouched {
+                            return None;
+                        }
+                        continue;
+                    }
                     (memory?, None)
                 }
                 hir::Terminator::TailCall { site, .. } => (site.mem, Some(&**site)),
@@ -313,6 +333,15 @@ impl Walk<'_> {
             }
         }
         left.filter(|&state| !self.is_undone(state, &thing))
+    }
+
+    fn changes_memory(&self) -> bool {
+        self.f.values.iter().any(|value| {
+            matches!(
+                value.op,
+                Op::Store { .. } | Op::Call(_) | Op::Intrinsic { .. }
+            )
+        })
     }
 
     /// Whether the function ends the life of the object: a destructor puts
@@ -434,12 +463,16 @@ impl Walk<'_> {
                 .flatten()
                 .and_then(|value| self.model.by_address.get(&value))
                 .and_then(|&table| self.found(table));
-            return Some(table.map_or(State::Unknown, State::Built));
+            return Some(match table {
+                Some(found) => State::Built(found),
+                None if self.may_hold_table(v, true) => State::Unknown,
+                None => State::Plain,
+            });
         }
         // Any other value written where the pointer may be would leave no
         // object there.
         (look != Look::Near
-            && self.may_hold_table(v)
+            && self.may_hold_table(v, false)
             && !self.is_apart(root, thing, &mut HashSet::new()))
         .then_some(State::Unknown)
     }
@@ -447,8 +480,8 @@ impl Walk<'_> {
     /// Whether a table's address may be `value` or a part of it, by the
     /// constants it is made from. A pointer read from memory is taken for
     /// none: only an object's own table pointer is written so, in a
-    /// constructor that is passed its tables.
-    fn may_hold_table(&self, value: ValueId) -> bool {
+    /// constructor that is passed its tables; `loaded` counts it.
+    fn may_hold_table(&self, value: ValueId, loaded: bool) -> bool {
         let mut seen = HashSet::from([value]);
         let mut work = vec![value];
         while let Some(id) = work.pop() {
@@ -462,7 +495,9 @@ impl Walk<'_> {
             match self.op(id) {
                 Some(Op::Load { addr, .. }) => {
                     // Two of them, kept in read-only data.
-                    if self.bits(id) > 64 && self.constant(*addr, 4).is_some() {
+                    if self.bits(id) > 64 && self.constant(*addr, 4).is_some()
+                        || loaded && self.bits(id) >= 64
+                    {
                         return true;
                     }
                 }
@@ -544,6 +579,9 @@ impl Walk<'_> {
         // The arguments that point to the object or to what it is part of,
         // and those that may.
         let mut given: Option<(usize, i64)> = None;
+        // Those that point further on: the argument, unless it is on the
+        // stack, and where to.
+        let mut behind: Vec<(Option<usize>, i64)> = Vec::new();
         let mut maybe = Vec::new();
         for (argument, var) in self.args.iter().enumerate() {
             let Some(arg) = var.and_then(|var| {
@@ -556,8 +594,7 @@ impl Walk<'_> {
             let (root, at) = self.object(arg.value);
             if self.is_same(root, thing.root) {
                 match thing.offset {
-                    // Further on in the object, or behind it.
-                    Some(offset) if at > offset => {}
+                    Some(offset) if at > offset => behind.push((Some(argument), at)),
                     Some(_) if given.is_some_and(|(_, known)| known >= at) => {}
                     Some(_) => given = Some((argument, at)),
                     None => maybe.push(argument),
@@ -569,17 +606,20 @@ impl Walk<'_> {
             }
         }
         // A tail call's arguments on the stack are not asked about.
-        if look == Look::Sure
-            && site.stack.iter().any(|&value| {
+        if look == Look::Sure {
+            for &value in &site.stack {
                 let (root, at) = self.object(value);
                 if self.is_same(root, thing.root) {
-                    thing.offset.is_none_or(|offset| at <= offset)
-                } else {
-                    self.may_be_pointer(value) && !self.is_apart(root, thing, &mut HashSet::new())
+                    if thing.offset.is_none_or(|offset| at <= offset) {
+                        return Some(State::Unknown);
+                    }
+                    behind.push((None, at));
+                } else if self.may_be_pointer(value)
+                    && !self.is_apart(root, thing, &mut HashSet::new())
+                {
+                    return Some(State::Unknown);
                 }
-            })
-        {
-            return Some(State::Unknown);
+            }
         }
         let ask = |argument, offset| {
             function.map_or(State::Unknown, |function| {
@@ -594,34 +634,48 @@ impl Walk<'_> {
         };
         // The answer for one argument covers the others: the callee's
         // arguments may all point to the same object there.
-        if let (Some((argument, at)), Some(offset)) = (given, thing.offset) {
-            if let Target::Indirect { value } = site.target {
-                // A virtual function of the object itself, whose table is
-                // known.
-                let Some(left) = budget.checked_sub(VIRTUAL_CALL_STEPS) else {
+        let first_behind = || {
+            behind
+                .iter()
+                .find_map(|&(argument, at)| argument.map(|argument| (argument, at)))
+        };
+        if let (Some((argument, at)), Some(offset)) = (given.or_else(first_behind), thing.offset) {
+            let state = if let Target::Indirect { value } = site.target {
+                // A virtual function of the object itself or of its base
+                // there, whose table is known.
+                let Some(left) = budget.checked_sub(BEFORE_CALL_STEPS) else {
                     return Some(State::Unknown);
                 };
                 *budget = left;
-                let before = self.state(thing, site.mem, ctors, look, budget);
-                let Some(function) = self.virtual_target(value, thing, before, ctors, budget)
-                else {
-                    return Some(State::Unknown);
+                let place = Thing {
+                    offset: Some(at.max(offset)),
+                    ..*thing
                 };
-                let asked = Asked {
-                    function,
-                    argument,
-                    offset: Some(offset - at),
-                    framed: thing.framed || thing.root == Root::Sp,
-                };
-                return Some(match ctors.state(self.model, asked) {
-                    State::Untouched => before,
-                    state => state,
-                });
-            }
-            return match ask(argument, Some(offset - at)) {
-                State::Untouched => None,
-                state => Some(state),
+                let before = self.state(&place, site.mem, ctors, look, budget);
+                self.virtual_target(value, &place, before, ctors, budget)
+                    .map_or(State::Unknown, |function| {
+                        let asked = Asked {
+                            function,
+                            argument,
+                            offset: Some(offset - at),
+                            framed: thing.framed || thing.root == Root::Sp,
+                        };
+                        ctors.state(self.model, asked)
+                    })
+            } else {
+                ask(argument, Some(offset - at))
             };
+            match state {
+                State::Untouched => return None,
+                State::Unknown if given.is_none() => {}
+                state => return Some(state),
+            }
+        }
+        if behind
+            .iter()
+            .any(|&(_, at)| !self.is_plain(thing, at, site.mem, ctors, budget))
+        {
+            return Some(State::Unknown);
         }
         if look != Look::Near
             && maybe
@@ -630,7 +684,42 @@ impl Walk<'_> {
         {
             return Some(State::Unknown);
         }
-        (look == Look::Sure && self.is_shared(thing, site)).then_some(State::Unknown)
+        (look == Look::Sure && self.is_shared(thing, site, ctors, budget)).then_some(State::Unknown)
+    }
+
+    /// Whether the object at `thing`, which was seen being built, holds no
+    /// table at offset `at` from the same root: what is there is no base
+    /// with virtual functions.
+    fn is_plain(
+        &self,
+        thing: &Thing,
+        at: i64,
+        mem: hir::MemId,
+        ctors: &Constructors<'_>,
+        budget: &mut usize,
+    ) -> bool {
+        let Some(left) = budget.checked_sub(BEFORE_CALL_STEPS) else {
+            return false;
+        };
+        *budget = left;
+        let place = Thing {
+            offset: Some(at),
+            ..*thing
+        };
+        match self.state(&place, mem, ctors, Look::Sure, budget) {
+            State::Plain => true,
+            // A frame has no object in it when its function starts. Any
+            // other place may: there the function has to build this one
+            // itself.
+            State::Untouched => {
+                thing.root == Root::Sp
+                    || matches!(
+                        self.state(thing, mem, ctors, Look::Sure, budget),
+                        State::Built(_)
+                    )
+            }
+            State::Built(_) | State::Unknown => false,
+        }
     }
 
     /// The function a virtual call with target `value` runs, where the call
@@ -675,16 +764,32 @@ impl Walk<'_> {
     /// that is not passed it in a register may find it: outside its frame,
     /// in a part of the frame the call gets a pointer to, or in a slot it
     /// never reads itself, as an argument on the stack.
-    fn is_shared(&self, thing: &Thing, site: &hir::CallSite) -> bool {
+    fn is_shared(
+        &self,
+        thing: &Thing,
+        site: &hir::CallSite,
+        ctors: &Constructors<'_>,
+        budget: &mut usize,
+    ) -> bool {
         self.kept_addresses().iter().any(|&(held, at, to, slot)| {
-            self.is_same(held, thing.root)
-                && thing.offset.is_none_or(|offset| at <= offset)
-                && (to != Root::Sp
-                    || !self.reads_slot(slot)
-                    || site.args.iter().any(|arg| {
-                        let (root, at) = self.object(arg.value);
-                        root == Root::Sp && at <= slot
-                    }))
+            if !self.is_same(held, thing.root) {
+                return false;
+            }
+            let frame = Thing {
+                root: Root::Sp,
+                offset: Some(slot),
+                framed: false,
+            };
+            let is_found = to != Root::Sp
+                || !self.reads_slot(slot)
+                || site.args.iter().any(|arg| {
+                    let (root, at) = self.object(arg.value);
+                    root == Root::Sp
+                        && (at <= slot || !self.is_plain(&frame, at, site.mem, ctors, budget))
+                });
+            is_found
+                && (thing.offset.is_none_or(|offset| at <= offset)
+                    || !self.is_plain(thing, at, site.mem, ctors, budget))
         })
     }
 

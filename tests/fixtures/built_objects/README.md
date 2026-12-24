@@ -23,6 +23,14 @@ of the `Box`, that of `round_touched` one of the `Round`. `saw_then_paint`
 has objects of two scopes in one room. Built with `-DMAIN` it prints the
 class each call runs (1 Round, 2 Box, 3 Paint, 5 Saw).
 
+`based.cpp` (`based-gcc-O1.so`, `based-gcc-O2.so`, `based-msvc-O1.dll`,
+`based-msvc-O2.dll`, built like `rebuilt.cpp`) builds the second object from a
+pointer to the second base of the first one, or to a member of it with a
+virtual function. The calls of `busy_*` are ones of `Busy`, that of
+`other_owner` one of `Other`, those of `idle_*` ones of the first object, an
+`Idle`. Built with `-DMAIN` it prints the class each call runs (1 Idle,
+2 Busy, 4 Other).
+
 `typed.cpp` has virtual calls on parameters whose class is in the function's
 symbol: after the address of a result returned in memory (`Owner::ask`),
 after a floating-point parameter (`scaled`), and through a cast to a derived
@@ -32,6 +40,10 @@ tell from a namespace's function; and in one that never returns (`endless`).
 
 | File | SHA-256 |
 |---|---|
+| `based-gcc-O1.so` | `d0f49318dc438300a43be60170a80c442837e4cba4988b7757274b45effd7248` |
+| `based-gcc-O2.so` | `489f09fa9a7fb57e683e961c0b9db29b8567172fa6236f9766b1602a20ba4833` |
+| `based-msvc-O1.dll` | `24542da569c30fef9454c3f9cbfa47739d216c1e82b856e1b2482fae1e76a8d7` |
+| `based-msvc-O2.dll` | `b090e66e2f0ed838c63175249b254a54fe344ad45416c36a30af20ac24f984cc` |
 | `gcc-O0.so` | `82eac6d0bfd3c315a4472f7d1e5b00cf5b078a0b42442e859a3120a154c0e32e` |
 | `gcc-O2.so` | `6b1caabca9f0387aa5d88a589298907e21a33f022cbe31a62bf91ff9c3de2351` |
 | `msvc-O2.dll` | `db13b46990ac852130ed328290a2aea741ba732c6baf410cb49a074b3b6fbd54` |

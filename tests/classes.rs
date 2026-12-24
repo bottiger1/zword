@@ -1429,3 +1429,56 @@ fn an_object_built_over_another_is_not_named_after_it() {
         assert_eq!(wrong, [], "{file}");
     }
 }
+
+/// `built_objects/based.cpp`: the object is built again by a function that
+/// gets a pointer to its second base, or to a member with a virtual function.
+/// The first class is not that of the call. What a function does with a
+/// member without a table, or a base it leaves alone, does not end the proof.
+#[test]
+fn an_object_rebuilt_from_its_second_base_is_not_named_after_the_first() {
+    let scratch = fixtures::Scratch::new("classes-based-objects");
+    let store = scratch.0.join("store");
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/built_objects");
+    for file in [
+        "based-gcc-O1.so",
+        "based-gcc-O2.so",
+        "based-msvc-O1.dll",
+        "based-msvc-O2.dll",
+    ] {
+        let image = folder.join(file);
+        let image = image.to_str().unwrap();
+        // What the callers pass is known only after every function was read.
+        let output = scratch.0.join(format!("{file}.tsv"));
+        let output = output.to_str().unwrap();
+        zword(&store, &["sweep-export", image, "--output", output]);
+        let mut wrong = Vec::new();
+        for (function, class) in [
+            ("busy_base", "Busy"),
+            ("busy_later", "Busy"),
+            ("busy_last", "Busy"),
+            ("busy_kept", "Busy"),
+            ("busy_held", "Busy"),
+            ("busy_pool", "Busy"),
+            ("busy_parameter", "Busy"),
+            ("other_owner", "Other"),
+            ("idle_member", "Idle"),
+            ("idle_members", "Idle"),
+            ("idle_base", "Idle"),
+        ] {
+            let (named, unnamed) = named_calls(&store, image, function);
+            // MSVC calls the function of `idle_base` directly.
+            let direct = function == "idle_base" && file.ends_with(".dll");
+            assert!(
+                !named.is_empty() || unnamed > 0 || direct,
+                "{file} {function}"
+            );
+            if named.iter().any(|(name, _)| name != class) {
+                wrong.push((function, named.clone()));
+            }
+            if class == "Idle" && !direct {
+                assert!(!named.is_empty(), "{file} {function}");
+            }
+        }
+        assert_eq!(wrong, [], "{file}");
+    }
+}
