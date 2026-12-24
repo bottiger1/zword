@@ -21,3 +21,18 @@ fn stack_addresses_are_found_with_their_offset() {
     assert_eq!(found("*(uint64_t*)(rsp + 8) = 1;"), [(13, 20, 8)]);
     assert_eq!(found("f(rsp, rspx, rsp - v1)"), [(2, 5, 0), (13, 16, 0)]);
 }
+
+/// Members of the alternatives of a union without a name, as a PDB lists
+/// them: `union { char a; int b; struct { char c, d; }; }; int e;`.
+#[test]
+fn ranges_that_overlap_are_shared() {
+    assert_eq!(
+        overlaps(vec![(0, 1), (0, 4), (0, 1), (1, 2), (4, 8)]),
+        [(0, 4)]
+    );
+    assert_eq!(overlaps(vec![(0, 4), (4, 8), (8, 8), (8, 9)]), []);
+    assert_eq!(
+        overlaps(vec![(12, 16), (0, 4), (12, 16), (2, 6), (6, 8)]),
+        [(0, 6), (12, 16)]
+    );
+}

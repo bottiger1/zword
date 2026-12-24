@@ -23,6 +23,9 @@ pub struct ObjectType {
     /// The scalars it is made of, by offset. Bit-fields and the members of
     /// unions are left out.
     pub scalars: BTreeMap<i64, Scalar>,
+    /// The bytes, from and up to, that are no one member's: those of a union,
+    /// with a name or without, and of bit-fields.
+    pub shared: Vec<(i64, i64)>,
     /// The structures inside it: offset, spelling and name.
     pub parts: Vec<(i64, String, String)>,
     /// Every use the text makes of the object's address gives it to a
@@ -207,6 +210,7 @@ pub(super) fn retype_locals(
         for (index, text) in edited {
             lines[index] = text;
         }
+        let shown_as = [(path, object.clone())];
         let shown = if whole {
             object.spelled.clone()
         } else {
@@ -238,8 +242,214 @@ pub(super) fn retype_locals(
             });
             lines.splice(first..=first + length, kept.into_iter().flatten());
         }
+        split_constants(lines, &shown_as);
     }
     (left, changed)
+}
+
+/// The longest line members are put in together.
+const LINE: usize = 100;
+
+/// One member a constant is stored to: the place as an assignment names it,
+/// the bits it takes, and whether it is a pointer, to which C assigns no
+/// value but a zero written there.
+struct Part {
+    place: String,
+    value: u128,
+    pointer: bool,
+}
+
+/// Shows a constant stored to several members of one of `objects` at once
+/// (`*(uint64_t*)&frame.obj_38.x = 0;`, two `float`s) as what each one is
+/// given, `frame.obj_38.x = frame.obj_38.y = 0;`. Only where the bytes are
+/// whole members and nothing else: with padding, a bit-field or a union among
+/// them the store stays as the code has it. So does one that would take many
+/// statements, or clears a part of a string.
+pub(super) fn split_constants(lines: &mut Vec<String>, objects: &[(String, ObjectType)]) {
+    if objects.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines.drain(..) {
+        match split_constant(&line, objects) {
+            Some(statements) => out.extend(statements),
+            None => out.push(line),
+        }
+    }
+    *lines = out;
+}
+
+/// The statements that take the place of `line`.
+fn split_constant(line: &str, objects: &[(String, ObjectType)]) -> Option<Vec<String>> {
+    if !line.contains("*)&") || line.trim_start().starts_with("//") {
+        return None;
+    }
+    // Under a condition on the same line only one statement fits.
+    let start = if line.trim_start().starts_with("if (") {
+        let ranges = super::guesses::code_ranges(line);
+        super::guesses::closing(line, line.find('(')?, &ranges)? + 2
+    } else {
+        line.len() - line.trim_start().len()
+    };
+    let (head, statement) = (line.get(..start)?, line.get(start..)?);
+    let mut targets: Vec<&str> = statement.strip_suffix(';')?.split(" = ").collect();
+    let value = literal(targets.pop()?)?;
+    if targets.is_empty() || value != 0 && targets.len() > 1 {
+        return None;
+    }
+    let mut changed = false;
+    let mut parts = Vec::new();
+    for target in targets {
+        if let Some(members) = members_stored(target, value, objects) {
+            changed = true;
+            parts.extend(members);
+        } else if place(target) {
+            parts.push(Part {
+                place: target.to_owned(),
+                value,
+                pointer: false,
+            });
+        } else {
+            return None;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let mut statements: Vec<String> = Vec::new();
+    let mut open = String::new();
+    for part in &parts {
+        if part.pointer || part.value != 0 || value != 0 {
+            statements.push(format!("{} = {};", part.place, spelled(part.value)));
+            continue;
+        }
+        if !open.is_empty() && head.len() + open.len() + part.place.len() + 7 > LINE {
+            statements.push(format!("{open} = 0;"));
+            open.clear();
+        }
+        if !open.is_empty() {
+            open.push_str(" = ");
+        }
+        open.push_str(&part.place);
+    }
+    if !open.is_empty() {
+        statements.push(format!("{open} = 0;"));
+    }
+    if !head.trim().is_empty() && statements.len() != 1 {
+        return None;
+    }
+    Some(
+        statements
+            .into_iter()
+            .map(|statement| format!("{head}{statement}"))
+            .collect(),
+    )
+}
+
+fn literal(text: &str) -> Option<u128> {
+    match text.strip_prefix("0x") {
+        Some(digits) if digits.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
+            u128::from_str_radix(digits, 16).ok()
+        }
+        _ if text.bytes().all(|byte| byte.is_ascii_digit()) => text.parse().ok(),
+        _ => None,
+    }
+}
+
+fn spelled(value: u128) -> String {
+    if value < 10 {
+        value.to_string()
+    } else {
+        format!("{value:#x}")
+    }
+}
+
+/// Whether `text` is one place, `*(uint32_t*)(rcx + 8)` or `frame.slot_18`:
+/// nothing that ends before an operator.
+fn place(text: &str) -> bool {
+    let mut depth = 0i32;
+    text.bytes().enumerate().all(|(at, byte)| match byte {
+        b'(' | b'[' => {
+            depth += 1;
+            true
+        }
+        b')' | b']' => {
+            depth -= 1;
+            depth >= 0
+        }
+        b'*' | b'&' => depth > 0 || at == 0 || text.as_bytes()[at - 1] == b')',
+        _ => depth > 0 || byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-' | b'>'),
+    }) && depth == 0
+        && !text.is_empty()
+}
+
+/// What each member gets where `target`, `*(uint64_t*)&frame.obj_38.x`,
+/// takes `value`.
+fn members_stored(
+    target: &str,
+    value: u128,
+    objects: &[(String, ObjectType)],
+) -> Option<Vec<Part>> {
+    let (spelling, name) = target.strip_prefix("*(")?.split_once("*)&")?;
+    if !super::stack_locals::integral(spelling) {
+        return None;
+    }
+    let bytes = i64::try_from(crate::classes::fields::spelling_bytes(spelling)?).ok()?;
+    if bytes < 16 && value >> (bytes * 8) != 0 {
+        return None;
+    }
+    let (path, object, start) = objects.iter().find_map(|(path, object)| {
+        let rest = name.strip_prefix(path.as_str())?;
+        let rest = match rest.strip_prefix('.') {
+            Some(rest) => rest,
+            None if rest.starts_with('[') => rest,
+            None => return None,
+        };
+        let (&at, _) = object
+            .scalars
+            .iter()
+            .find(|(_, scalar)| scalar.path == rest)?;
+        Some((path, object, at))
+    })?;
+    let end = start + bytes;
+    if object
+        .shared
+        .iter()
+        .any(|&(from, to)| from < end && start < to)
+    {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut characters = 0;
+    let mut at = start;
+    while at < end {
+        let scalar = object.scalars.get(&at)?;
+        if scalar.bytes <= 0 || at + scalar.bytes > end || scalar.bytes > 8 {
+            return None;
+        }
+        characters += usize::from(scalar.bytes == 1 && scalar.path.ends_with(']'));
+        let bits = value >> ((at - start) * 8) & ((1u128 << (scalar.bytes * 8)) - 1);
+        let mut place = member(path, &scalar.path);
+        let pointer = !super::stack_locals::integral(&scalar.spelled)
+            && !matches!(scalar.spelled.as_str(), "float" | "double" | "bool");
+        if scalar.enumeration {
+            place = format!("*(uint{}_t*)&{place}", scalar.bytes * 8);
+        } else if (pointer || matches!(scalar.spelled.as_str(), "float" | "double")) && bits != 0
+            || scalar.spelled == "bool" && bits > 1
+        {
+            return None;
+        }
+        parts.push(Part {
+            place,
+            value: bits,
+            pointer: pointer && !scalar.enumeration,
+        });
+        at += scalar.bytes;
+    }
+    if characters > 3 || value != 0 && parts.len() > 2 {
+        return None;
+    }
+    Some(parts)
 }
 
 /// The integer and floating-point members of an inferred structure by their

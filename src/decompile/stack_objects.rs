@@ -786,11 +786,13 @@ fn write(lines: &mut Vec<String>, declaration: usize, edits: Vec<Edits>) {
     let mut definitions = Vec::new();
     let mut locals = Vec::new();
     let mut clauses = Vec::new();
+    let mut objects = Vec::new();
     for edit in edits {
         replacements.extend(edit.replacements);
         definitions.extend(edit.definitions);
         locals.extend(stack_locals::declarations(&edit.locals));
         clauses.extend(edit.clauses);
+        objects.extend(edit.objects);
     }
     if replacements.is_empty() {
         return;
@@ -801,6 +803,7 @@ fn write(lines: &mut Vec<String>, declaration: usize, edits: Vec<Edits>) {
     }
     lines.splice(declaration + 1..declaration + 1, locals);
     lines.splice(declaration..declaration, definitions);
+    super::stack_types::split_constants(lines, &objects);
     settle_clauses(lines, &clauses);
 }
 
@@ -970,6 +973,10 @@ fn structure_of(
             offset,
             object.declaration(&offset_name(offset)),
             object.bytes,
+        ));
+        edits.objects.push((
+            format!("frame.{}", object.name(&offset_name(offset))),
+            super::stack_types::ObjectType::clone(object),
         ));
     }
     for (&offset, member) in &slots {

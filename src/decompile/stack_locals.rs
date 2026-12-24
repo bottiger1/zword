@@ -455,6 +455,8 @@ pub(super) struct Edits {
     /// The locals: type and declarator.
     pub locals: Vec<(String, String)>,
     pub replacements: Vec<(usize, Range<usize>, String)>,
+    /// The objects with a loaded type, by what the text calls them.
+    pub objects: Vec<(String, super::stack_types::ObjectType)>,
     /// Clauses of the `// assumes:` line.
     pub clauses: BTreeSet<&'static str>,
 }

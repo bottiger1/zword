@@ -228,6 +228,7 @@ impl Context<'_> {
             bytes: i64::try_from(self.size_of(ty)?).ok()?,
             scalars: BTreeMap::new(),
             parts: Vec::new(),
+            shared: Vec::new(),
             settled: false,
             variable: None,
         };
@@ -235,23 +236,26 @@ impl Context<'_> {
             Ty::Array { .. } => self.object_member(ty, 0, "", 0, &mut out),
             _ => self.object_members(ty, 0, "", 0, &mut out),
         }
+        out.shared = overlaps(std::mem::take(&mut out.shared));
         Some(out)
     }
 
     fn object_members(&self, ty: &Ty, at: i64, path: &str, depth: usize, out: &mut ObjectType) {
         let Some(def) = self.aggregate(ty).filter(|_| depth < 16) else {
+            self.unread(ty, at, out);
             return;
         };
         for field in &def.fields {
-            if field.bits.is_some() || out.scalars.len() + out.parts.len() > MAX_MEMBERS {
-                continue;
-            }
             let Some(offset) = i64::try_from(field.offset)
                 .ok()
                 .and_then(|offset| at.checked_add(offset))
             else {
                 continue;
             };
+            if field.bits.is_some() || out.scalars.len() + out.parts.len() > MAX_MEMBERS {
+                self.unread(&field.ty, offset, out);
+                continue;
+            }
             let name = match (path, field.name.as_str()) {
                 (path, "") => path.to_owned(),
                 ("", name) => name.to_owned(),
@@ -259,6 +263,14 @@ impl Context<'_> {
             };
             self.object_member(&field.ty, offset, &name, depth, out);
         }
+    }
+
+    /// Bytes of `out` with a bit-field, a union or a type the members are not
+    /// read of: listed twice, as no one member's.
+    fn unread(&self, ty: &Ty, at: i64, out: &mut ObjectType) {
+        let bytes = self.size_of(ty).and_then(|size| i64::try_from(size).ok());
+        let end = bytes.map_or(out.bytes, |bytes| at.saturating_add(bytes));
+        out.shared.extend([(at, end), (at, end)]);
     }
 
     fn object_member(&self, ty: &Ty, at: i64, name: &str, depth: usize, out: &mut ObjectType) {
@@ -282,7 +294,10 @@ impl Context<'_> {
                     Encoding::Float if *size == 4 => "float".to_owned(),
                     Encoding::Float if *size == 8 => "double".to_owned(),
                     Encoding::Bool if *size == 1 => "bool".to_owned(),
-                    _ => return,
+                    _ => {
+                        self.unread(&ty, at, out);
+                        return;
+                    }
                 };
                 scalar(spelled, false)
             }
@@ -313,6 +328,7 @@ impl Context<'_> {
                 };
                 for index in 0..*count as i64 {
                     if out.scalars.len() + out.parts.len() > MAX_MEMBERS {
+                        self.unread(&ty, at, out);
                         return;
                     }
                     let Some(place) = index.checked_mul(step).and_then(|by| at.checked_add(by))
@@ -323,12 +339,43 @@ impl Context<'_> {
                 }
                 return;
             }
-            _ => return,
+            _ => {
+                self.unread(&ty, at, out);
+                return;
+            }
         };
         if let Some(found) = found {
+            out.shared.push((at, at.saturating_add(found.bytes)));
             out.scalars.entry(at).or_insert(found);
         }
     }
+}
+
+/// The bytes that more than one of `ranges` has, with all of the ranges that
+/// share them: the alternatives of a union, which a PDB lists as members of
+/// the structure where the union has no name.
+fn overlaps(mut ranges: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    ranges.retain(|(start, end)| start < end);
+    ranges.sort_unstable();
+    let mut shared = Vec::new();
+    let mut open: Option<(i64, i64, bool)> = None;
+    for (start, end) in ranges {
+        match &mut open {
+            Some((_, last, twice)) if start < *last => {
+                *last = end.max(*last);
+                *twice = true;
+            }
+            _ => {
+                shared.extend(open.filter(|open| open.2));
+                open = Some((start, end, false));
+            }
+        }
+    }
+    shared.extend(open.filter(|open| open.2));
+    shared
+        .into_iter()
+        .map(|(start, end, _)| (start, end))
+        .collect()
 }
 
 /// The places of `text` that give the address `at` as `rsp - 0x28` or

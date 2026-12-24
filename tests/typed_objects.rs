@@ -165,3 +165,58 @@ fn virtual_calls_of_every_table_have_names() {
     let text = elf.text("drop", &["--no-pdb"]);
     assert!(!text.contains("__vecDelDtor"), "{text}");
 }
+
+/// `clear` gives every member of a `Record` its zero; the compiler makes
+/// fewer stores of them. A pointer takes its zero alone.
+#[test]
+fn a_store_over_several_members_clears_each() {
+    let text = Fixture::typed("notes_o2.dll").text("clear", &["--no-pdb", "--readable"]);
+    let body = text.split_once("clear(int rows) {").unwrap().1;
+    for member in [
+        "id", "weight", "open", "sold", "lent", "lost", "row", "column", "name", "next", "tag",
+    ] {
+        assert!(
+            body.contains(&format!("frame.record.{member} = ")),
+            "{member}:\n{text}"
+        );
+    }
+    for pointer in ["name", "next"] {
+        let line = format!("\n    frame.record.{pointer} = 0;\n");
+        assert!(body.contains(&line), "{pointer}:\n{text}");
+    }
+    assert_eq!(body.matches("*)&frame.record").count(), 1, "{text}");
+    assert!(
+        body.contains("*(uint32_t*)&frame.record.level = 0;"),
+        "{text}"
+    );
+}
+
+/// A store to one member of a union stays one store, whatever the other
+/// members are: `pack` sets `word`, no `kind` and no part of a `colour`.
+#[test]
+fn a_store_to_a_union_is_not_split_over_its_members() {
+    for (file, stores) in [
+        (
+            "notes_od.dll",
+            &[
+                "*(uint32_t*)&frame.packet.kind = 0x12345678;",
+                ") = 0x20001;",
+            ][..],
+        ),
+        (
+            "notes_o2.dll",
+            &["*(uint64_t*)&packet.kind = 0x12345678;", ") = 0x20001;"],
+        ),
+    ] {
+        let text = Fixture::typed(file).text("pack", &["--no-pdb", "--readable"]);
+        for store in stores {
+            assert!(text.contains(store), "{store} in {file}:\n{text}");
+        }
+        for member in [
+            ".colour", ".half", ".whole", ".word", ".open", ".shut", "0x5678;",
+        ] {
+            let code = text.split_once("pack(int rows) {").unwrap().1;
+            assert!(!code.contains(member), "{member} in {file}:\n{text}");
+        }
+    }
+}
