@@ -426,3 +426,70 @@ fn a_computed_allocation_is_no_part_of_the_frame() {
         assert!(text.contains(line), "{line}\n{text}");
     }
 }
+
+/// `struct Pkt { int kind, n; uint8_t data[120]; } p; p.kind = rdi;
+/// memset(p.data, 3, 120); p.data[rsi & 63] = 9; return send(&p);`: the
+/// buffer the library call shows is a part of the object `send` is given.
+#[test]
+fn a_buffer_beside_other_uses_of_the_frame_is_a_part_of_it() {
+    let (shown, _) = framed(
+        "\
+uint32_t f(uint32_t rdi, uint32_t rsi) {
+    uint8_t buf_90[0x78]; /* rsp - 0x90, inferred: memset argument 0 with a size of 0x78 bytes */
+    *(uint32_t*)(rsp - 0x98) = rdi;
+    memset(buf_90, 3, 0x78);
+    fill((const char *)buf_90, buf_90 + 4);
+    *(uint16_t*)buf_90 = 1;
+    *(uint8_t*)(buf_90 + 2) = 2;
+    *(uint8_t*)(rsp + (uint64_t)(rsi & 63) - 0x90) = 9;
+    return send(rsp - 0x98);
+}",
+        Some(-0xa8),
+    );
+    assert!(!shown.contains("buf_"), "{shown}");
+    assert!(
+        shown.lines().all(|line| !line.contains("rsp")
+            || line.starts_with("    struct frame_f frame")
+            || line.starts_with("//")),
+        "{shown}"
+    );
+    let at = |text: &str| assert!(shown.contains(text), "{text}:\n{shown}");
+    at("memset(&frame.obj_90, 3, 0x78);");
+    at("frame.obj_90.f_0 = 1;");
+    at("frame.obj_90.f_2 = 2;");
+    at("return send(&frame.obj_98);");
+    // The objects lie in the frame as the stack pointer says.
+    at("struct frame_f {\n    uint8_t pad_0[0x10];\n    struct obj_98 obj_98;\n");
+}
+
+/// Without facts about the stack the addresses stay, the buffer's too: one
+/// spelling for the bytes of the frame. A buffer whose bytes nothing else
+/// may name is one of its own.
+#[test]
+fn a_buffer_is_an_object_only_where_nothing_else_reaches_the_frame() {
+    let declared = "    uint8_t buf_90[0x78]; /* rsp - 0x90, inferred: memset argument 0 with a size of 0x78 bytes */";
+    let text = |rest: &str| {
+        format!(
+            "uint64_t f(uint64_t rdi) {{\n{declared}\n    memset(buf_90, 0, 0x78);\n{rest}    return g(buf_90);\n}}"
+        )
+    };
+    for rest in [
+        "    h(rsp - 0x98);\n",
+        "    h(rsp - 0x10);\n",
+        "    *(uint8_t*)(rsp + rdi - 0x90) = 1;\n",
+        "    *(uint64_t*)(rsp - 8) = rdi;\n",
+    ] {
+        let (shown, _) = framed(&text(rest), None);
+        assert!(
+            !shown.contains("buf_") && shown.contains("memset(rsp - 0x90, 0, 0x78);"),
+            "{shown}"
+        );
+    }
+    for rest in ["", "    h(*(uint64_t*)(rsp + 0x28));\n"] {
+        let (shown, _) = framed(&text(rest), Some(-0x98));
+        assert!(
+            shown.contains(declared) && shown.contains("return g(buf_90);"),
+            "{shown}"
+        );
+    }
+}

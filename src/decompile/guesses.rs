@@ -371,6 +371,9 @@ pub fn apply_framed_with(
     let mut guesses = prior.clone();
     if whole {
         tidy_declarations(lines);
+        if let Some(at) = declaration(lines) {
+            super::stack_objects::join_buffers(lines, at);
+        }
         if let Some(mut stack) = stack.cloned() {
             let typed;
             (stack.typed, typed) = super::stack_types::retype_locals(lines, &stack.typed);

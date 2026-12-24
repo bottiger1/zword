@@ -537,6 +537,88 @@ fn returned(lines: &[String], occurrence: &Occurrence) -> bool {
     before.ends_with("return") && line[occurrence.span.end..].starts_with(';')
 }
 
+/// Gives the buffers the text declares for its library calls back their
+/// addresses (`uint8_t buf_90[0x78]; /* rsp - 0x90, inferred: .. */`,
+/// `super::readable_text`), where the text also uses the stack pointer for
+/// bytes of the frame: a pointer to those may reach the buffer's, or a
+/// pointer computed from one of them be one into it, and as C a buffer of
+/// its own is another object. A buffer beside no such use is all the text
+/// says of its bytes.
+pub(super) fn join_buffers(lines: &mut Vec<String>, declaration: usize) {
+    let buffers: Vec<(usize, String, i64)> = lines
+        .iter()
+        .enumerate()
+        .skip(declaration)
+        .filter_map(|(index, line)| {
+            let (name, rest) = line
+                .trim_start()
+                .strip_prefix("uint8_t ")?
+                .split_once('[')?;
+            let (_, rest) = rest.split_once("]; /* rsp - ")?;
+            let (offset, length) = number(rest)?;
+            (rest[length..].starts_with(", inferred: ") && name.bytes().all(ident_byte))
+                .then(|| (index, name.to_owned(), -offset))
+        })
+        .collect();
+    if buffers.is_empty() {
+        return;
+    }
+    let mut uses = Vec::new();
+    for (index, line) in lines.iter().enumerate().skip(declaration) {
+        occurrences(index, line, &mut uses);
+    }
+    let frame = uses.iter().any(|occurrence| {
+        occurrence.offset < 0
+            || match occurrence.kind {
+                Kind::Address { reach, .. } => reach < 0,
+                Kind::Register { .. } => true,
+                Kind::Access { .. } => false,
+            }
+    });
+    if !frame {
+        return;
+    }
+    for (_, name, offset) in &buffers {
+        for line in lines.iter_mut().skip(declaration) {
+            let ranges = code_ranges(line);
+            for at in super::guesses::identifier_places(line, name, &ranges)
+                .into_iter()
+                .rev()
+            {
+                let mut end = at + name.len();
+                let mut offset = *offset;
+                if let Some(rest) = line[end..].strip_prefix(" + ")
+                    && let Some((added, length)) = number(rest)
+                    && whole_operand(&line[..at], &rest[length..])
+                {
+                    end += 3 + length;
+                    offset += added;
+                }
+                let address = match offset {
+                    0 => "rsp".to_owned(),
+                    ..0 => format!("rsp - {}", hex(-offset)),
+                    _ => format!("rsp + {}", hex(offset)),
+                };
+                // An operand of its own already: `(buf_90 + 2)`, an argument.
+                let whole = line[..at].ends_with(['(', ' '])
+                    && !line[..at].ends_with("return ")
+                    && line[end..].starts_with([')', ',', ';']);
+                let text = if whole {
+                    address
+                } else {
+                    format!("({address})")
+                };
+                line.replace_range(at..end, &text);
+            }
+        }
+    }
+    let mut index = 0;
+    lines.retain(|_| {
+        index += 1;
+        !buffers.iter().any(|&(at, ..)| at == index - 1)
+    });
+}
+
 /// Render the stack of the function in `lines` (the declaration at
 /// `declaration`) as variables, given what its graph says about it
 /// ([`super::stack_floor::stack_facts`]). Returns the guesses made: 1 for a
