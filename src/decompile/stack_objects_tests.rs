@@ -66,6 +66,27 @@ fn an_object_passed_by_address_is_a_member_of_one_frame_structure() {
     assert_eq!(guesses.count(Candidate::StackFrame), 1);
 }
 
+/// The note of what else a call may pass is no part of its last argument: the
+/// object handed there keeps its name.
+#[test]
+fn an_object_before_a_note_of_possible_arguments_is_named() {
+    let body = |call: &str| {
+        readable(&format!(
+            "uint64_t f(uint64_t rdi, uint64_t rcx) {{\n\
+             \x20   {call};\n\
+             \x20   return *(uint64_t*)(rsp - 0x20);\n\
+             }}"
+        ))
+        .0
+    };
+    let plain = body("g(rdi, rsp - 0x28)");
+    assert!(plain.contains("g(rdi, &frame.obj_28);"), "{plain}");
+    for note in ["/* rdx, r8=rcx? */", "/* rdx=rcx + 0x10, r8? */"] {
+        let noted = body(&format!("g(rdi, rsp - 0x28 {note})"));
+        assert_eq!(noted.replace(&format!(" {note}"), ""), plain);
+    }
+}
+
 /// A variable index off the frame pointer (clang keeps `rbp` = entry
 /// RSP - 8) reaches another object's bytes: one frame holds both, so the
 /// write and the read name the same storage.

@@ -133,11 +133,21 @@ pub(super) fn dereference_before(before: &str) -> Option<(usize, String)> {
     (!pointee.is_empty()).then(|| (star, pointee.to_owned()))
 }
 
+/// `rest` of a line past the note `/* rcx=v1, r8? */` that ends a call's list:
+/// it says what else the call may pass and is no part of the argument before.
+fn past_note(rest: &str) -> &str {
+    rest.trim_start()
+        .strip_prefix("/* ")
+        .and_then(|note| note.split_once("*/"))
+        .filter(|(note, after)| note.ends_with("? ") && after.starts_with(')'))
+        .map_or(rest, |(_, after)| after)
+}
+
 /// Whether the argument starting at `start` and ending at `end` is a whole
 /// argument of a call, by name or through a pointer (`(*v1)(`).
 pub(super) fn call_argument(code: &str, start: usize, end: usize) -> bool {
     let bytes = code.as_bytes();
-    if !code[end..].trim_start().starts_with([',', ')']) {
+    if !past_note(&code[end..]).trim_start().starts_with([',', ')']) {
         return false;
     }
     let mut depth = 0usize;
@@ -320,7 +330,8 @@ fn occurrences(index: usize, line: &str, out: &mut Vec<Occurrence>) {
             });
             continue;
         }
-        if !whole_operand(before, &line[stop..]) {
+        let rest = past_note(&line[stop..]);
+        if !whole_operand(before, rest) {
             out.push(register);
             continue;
         }
@@ -331,8 +342,8 @@ fn occurrences(index: usize, line: &str, out: &mut Vec<Occurrence>) {
             offset,
             kind: Kind::Address {
                 argument,
-                base: argument || assigned(before, &line[stop..]),
-                reach: offset + constants_added(&line[stop..]),
+                base: argument || assigned(before, rest),
+                reach: offset + constants_added(rest),
             },
         });
     }
