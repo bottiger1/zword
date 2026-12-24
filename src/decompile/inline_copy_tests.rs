@@ -70,6 +70,12 @@ fn ranges_a_known_distance_apart_are_memcpy_and_a_copy_down_is_memmove() {
         line,
         "memcpy(rdi + 0x10, rdi, 0x10); /* inline: rep movsd */"
     );
+    // mov ecx, edx; and ecx, 7: at most seven bytes, eight bytes up. One bit
+    // more in the mask and nine bytes may be copied.
+    for (mask, call) in [(7, "memcpy("), (8, "memcpy("), (9, "__movsb(")] {
+        let line = statement(&[&[0x89, 0xd1], &[0x83, 0xe1, mask], SAME, &up(8), REP_MOVSB]);
+        assert!(line.starts_with(call), "{mask}: {line}");
+    }
     // lea rsi, [rdi+8]: down by one element, any count.
     let line = statement(&[&[0x48, 0x8d, 0x77, 8], COUNT, REP_MOVSQ]);
     assert_eq!(

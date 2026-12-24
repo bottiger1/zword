@@ -137,6 +137,7 @@ fn longest(function: &Function, count: ValueId, bytes: u64) -> Option<u64> {
     let most = match function.value(count).op {
         Op::Const(_) => constant(count)?,
         Op::Bin(BinaryOp::And, a, b) => constant(a).or_else(|| constant(b))?,
+        Op::Ext { signed: false, v } => return longest(function, v, bytes),
         _ => return None,
     };
     most.checked_mul(bytes)
