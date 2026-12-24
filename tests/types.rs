@@ -4148,14 +4148,27 @@ fn frame_locals_have_their_types() {
             text.contains("fill(values)") || text.contains("fill(frame.values)"),
             "{text}"
         );
+        // `both` and `three` are locals of inner blocks, where g++ may also
+        // place a temporary that its DWARF does not tell.
         let text = readable(&store, &id, "shared");
-        for declared in ["struct Pair both;", "struct Trio three;", "float result;"] {
-            assert_eq!(text.matches(declared).count(), 1, "{declared}: {text}");
+        let named = usize::from(build == "frame_od");
+        for (declared, count) in [
+            ("struct Pair both;", named),
+            ("struct Trio three;", named),
+            ("float result;", 1),
+        ] {
+            assert_eq!(text.matches(declared).count(), count, "{declared}: {text}");
         }
-        assert!(text.contains("pair(&frame.both)"), "{text}");
-        assert!(text.contains("trio(&frame.three)"), "{text}");
-        for member in ["both.a", "both.b", "three.x", "three.y", "three.z"] {
-            assert!(text.contains(member), "{member}: {text}");
+        for part in [
+            "pair(&frame.both)",
+            "trio(&frame.three)",
+            "both.a",
+            "both.b",
+            "three.x",
+            "three.y",
+            "three.z",
+        ] {
+            assert_eq!(text.contains(part), named == 1, "{part}: {text}");
         }
     }
 }
@@ -4191,6 +4204,19 @@ fn shared_frame_bytes_have_the_name_of_their_variable() {
                 assert!(shown("first"), "{build}: {text}");
             } else if build != "shared_o0.so" {
                 assert!(!shown("first") && !shown(inlined), "{build}: {text}");
+            }
+        }
+        // `un` reads an unnamed temporary: in `r_temp` in the bytes of
+        // another block's local.
+        for (function, local) in [("r_temp", "spot")] {
+            let text = readable(&store, &id, function);
+            let calls: Vec<&str> = text.lines().filter(|line| line.contains("un(")).collect();
+            assert!(!calls.is_empty(), "{build}: {text}");
+            for call in calls {
+                assert!(
+                    names(call).iter().all(|name| name != local),
+                    "{build}: {text}"
+                );
             }
         }
         // `v2` is a name the text gives its own values.
@@ -4260,19 +4286,20 @@ fn frame_bytes_of_two_types_stay_raw() {
 
 /// A variable the debug information names is declared where the text uses
 /// it, once: `i` and `sum` of `total`, which the text of a build without
-/// optimization reads from their slots.
+/// optimization reads from their slots. `i` is of an inner block, whose
+/// locals DWARF does not prove.
 #[test]
 fn a_named_frame_variable_is_declared() {
     let scratch = fixtures::Scratch::new("types-typed-frame-declared");
     let input = scratch.0.join("in");
     let store = scratch.0.join("store");
-    for build in ["frame_od", "frame_o0.so"] {
+    for (build, total) in [
+        ("frame_od", &["int i;", "int sum;"][..]),
+        ("frame_o0.so", &["int sum;"][..]),
+    ] {
         let id = typed_frame(&input, &store, build);
         for flags in [&[][..], &["--readable"][..]] {
-            for (name, variables) in [
-                ("total", &["int i;", "int sum;"][..]),
-                ("shared", &["float result;"][..]),
-            ] {
+            for (name, variables) in [("total", total), ("shared", &["float result;"][..])] {
                 let mut arguments = vec!["decompile"];
                 arguments.extend_from_slice(flags);
                 arguments.extend([id.as_str(), name]);

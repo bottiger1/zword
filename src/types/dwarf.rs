@@ -1596,6 +1596,7 @@ struct RawFunc {
     /// missing ([`Held`]).
     held: Vec<(RawVar, FramePieces)>,
     held_lost: bool,
+    inner: Vec<usize>,
     frame_base: FrameBase,
     vars_cut: bool,
     /// A concrete instance of an abstract origin, or artificial.
@@ -2686,6 +2687,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                             locals: Vec::new(),
                             held: Vec::new(),
                             held_lost: false,
+                            inner: Vec::new(),
                             frame_base: frame_base(&self.rd, attrs),
                             vars_cut: false,
                             clone,
@@ -2789,6 +2791,9 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     } else if tg == tag::FORMAL_PARAMETER {
                         f.params.push(v);
                     } else {
+                        if !parent.direct {
+                            f.inner.push(f.locals.len());
+                        }
                         f.locals.push(v);
                     }
                 } else if let Some(method) = parent
@@ -3449,6 +3454,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
             let locals: Vec<Variable> = f.locals.into_iter().map(|v| self.var(v)).collect();
             let mut held = Held {
                 vars: Vec::new(),
+                inner: f.inner,
                 lost: f.held_lost || f.vars_cut,
             };
             for (var, pieces) in f.held {
