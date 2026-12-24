@@ -499,7 +499,11 @@ impl Context<'_> {
             }
             let free = (2u32..)
                 .map(|number| format!("{name}_{number}"))
-                .find(|other| !taken.contains(other) && !stated.contains(other))?;
+                .find(|other| {
+                    !taken.contains(other)
+                        && !stated.contains(other)
+                        && !globals::has_numbered(self.set, other)
+                })?;
             taken.insert(free.clone());
             Some(free)
         };

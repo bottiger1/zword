@@ -137,12 +137,14 @@ The linker puts `before_i` right before `after_i` and `before_t` right before
 `/O1` and `/O2` a string literal follows the vtable of `Shape`, whose type in
 the PDB has one slot more than the table.
 
-## MSVC: `ends_O2.dll` and its PDB
+## MSVC: `ends_O2.dll`, its PDB and `ends_O2.pub.pdb`
 
 Built from `../globals_ends.cpp` with the same tools, in a directory named
 `/zword/fixtures/ends`:
 
 ```sh
 cl /nologo /c /O2 /Zi /GS- globals_ends.cpp /Foends_O2.obj /Fdvc_O2.pdb
-link /nologo /DLL /DEBUG /OPT:REF /OPT:NOICF /NODEFAULTLIB /ENTRY:entry ends_O2.obj /OUT:ends_O2.dll /PDB:ends_O2.pdb
+link /nologo /DLL /DEBUG /OPT:REF /OPT:NOICF /NODEFAULTLIB /ENTRY:entry ends_O2.obj /OUT:ends_O2.dll /PDB:ends_O2.pdb /PDBSTRIPPED:ends_O2.pub.pdb
 ```
+
+`ends_O2.pub.pdb` has the public symbols alone.

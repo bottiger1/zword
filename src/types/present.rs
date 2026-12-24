@@ -582,6 +582,8 @@ struct Context<'a> {
     /// The addresses the text has as values where a global it does not have
     /// ends, and the name of that.
     ends: std::cell::RefCell<BTreeMap<u64, String>>,
+    /// See [`globals::Naming::unsized_data`].
+    unsized_data: std::cell::Cell<bool>,
     /// The code of the function's lines, for what is done with an address
     /// ([`Context::address_stands`]), and the variables that step.
     codes: Vec<String>,
@@ -1407,6 +1409,7 @@ fn apply_under(
         labels: Default::default(),
         used: BTreeSet::new(),
         ends: Default::default(),
+        unsized_data: Default::default(),
         codes: Vec::new(),
         stepped: HashSet::new(),
         function_values: Default::default(),
@@ -1903,6 +1906,9 @@ fn apply_under(
     }
     clauses.extend(context.register_clause(&edits));
     clauses.extend(context.merged_names(lines, &edits));
+    if naming.unsized_data || whole_text && context.unsized_data.get() {
+        clauses.push(globals::UNSIZED_DATA.to_owned());
+    }
     for callee in context.unseen_folds.borrow().iter() {
         clauses.push(format!(
             "the callee at 0x{callee:x} is the function its PDB names \

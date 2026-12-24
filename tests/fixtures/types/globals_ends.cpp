@@ -1,7 +1,7 @@
 // Addresses one past an object, which are where the next object starts, and
 // two objects of one name in one function. Built by MSVC
-// (pdb/ends_O2.dll) and GCC (dwarf/ends_gcc_O2.so); see the README of each
-// directory.
+// (pdb/ends_O2.dll) and GCC (dwarf/ends_gcc_O2.so, dwarf/ends_gcc_syms.so);
+// see the README of each directory.
 #ifdef _MSC_VER
 #define API extern "C" __declspec(dllexport) __declspec(noinline)
 #define APART __declspec(noinline)
@@ -94,6 +94,30 @@ APART int scale(int v) { return v * 5; }
 APART int scale(double v) { return (int)v + 1; }
 API int both_scales(int v, double w) { return scale(v) + scale(w); }
 API int int_scale(int v) { return scale(v) + 1; }
+
+// Names that end in a number, each of one thing.
+API int step_2(int v) { return v * 7; }
+APART int inner_2(int v) { return v * 11; }
+API int calls_step(int v) { return step_2(v) + inner_2(v) + 1; }
+API int rec_3(int v) { return v < 2 ? 1 : rec_3(v - 1) * v + rec_3(v - 2); }
+typedef int (*OfInt)(int);
+API OfInt pick_step(int which) { return which ? step_2 : inner_2; }
+#ifdef _MSC_VER
+extern "C" __declspec(dllexport) int mark_2 = 5;
+#else
+extern "C" __attribute__((visibility("default"))) int mark_2 = 5;
+#endif
+static int seen_2 = 4;
+API int marks(int v) { seen_2 += v; return mark_2++ * seen_2; }
+API int own_mark(void) { static int kept_2 = 5; return kept_2 += 2; }
+// `turn_2` is not in the function, and no name for its parameter.
+int turn_2 = 6;
+API int next_turn(void) { return turn_2 += 9; }
+API int turns(int turn) {
+    int sum = turn * 3;
+    { static int turn = 8; sum += turn += 3; }
+    return sum + turn;
+}
 
 #ifdef _MSC_VER
 extern "C" int _fltused = 0;

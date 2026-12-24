@@ -3851,6 +3851,74 @@ fn an_address_past_an_object_and_two_of_one_name_are_told() {
     }
 }
 
+/// `tests/fixtures/types/globals_ends.cpp` where the image's own symbols are
+/// in the text before the types: a name that ends in a number is the
+/// source's as it stands. The PDB with public symbols alone has no sizes, so
+/// what ends where a name is used as an address is not known.
+#[test]
+fn a_name_that_ends_in_a_number_is_kept_and_sizes_not_known_are_said() {
+    const NOT_KNOWN: &str = "sizes of data are not known (public symbols only): \
+         &name may also be the end of the object before it";
+    for (image, debug, typed) in [
+        ("pdb/ends_O2.dll", "pdb/ends_O2.pdb", true),
+        ("pdb/ends_O2.dll", "pdb/ends_O2.pub.pdb", false),
+        ("dwarf/ends_gcc_O2.so", "dwarf/ends_gcc_O2.debug", true),
+        ("dwarf/ends_gcc_syms.so", "dwarf/ends_gcc_syms.so", true),
+    ] {
+        let scratch = fixtures::Scratch::new("types-numbered");
+        let store = scratch.0.join("store");
+        let binary = fixture(image, &scratch.0.join("in"));
+        let file = fixture(debug, &scratch.0.join("debug-files"));
+        let binary = binary.to_str().unwrap();
+        let loaded = run(&store, &["types-load", binary, file.to_str().unwrap()]);
+        assert_eq!(loaded["status"], "applied", "{loaded}");
+        let shown = |function: &str| text(&store, binary, function, &[]);
+        let count = |text: &str, name: &str| {
+            text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|word| *word == name)
+                .count()
+        };
+        // Each function, and the names its source has in the body.
+        for (function, names) in [
+            ("calls_step", &["step_2", "inner_2"][..]),
+            ("rec_3", &["rec_3"]),
+            ("pick_step", &["step_2", "inner_2"]),
+            ("marks", &["mark_2"]),
+            ("next_turn", &["turn_2"]),
+        ] {
+            // A number without a type is read by its address.
+            if !typed && matches!(function, "marks" | "next_turn") {
+                continue;
+            }
+            let text = shown(function);
+            for name in names {
+                assert!(count(&text, name) > 0, "{debug} {name}\n{text}");
+                assert!(!text.contains(&format!("{name}_")), "{debug}\n{text}");
+            }
+        }
+        if typed {
+            assert!(count(&shown("marks"), "seen_2") > 0, "{debug}");
+            assert!(count(&shown("own_mark"), "kept_2") > 0, "{debug}");
+            let text = shown("turns");
+            assert_eq!(count(&text, "turn_2"), 0, "{debug}\n{text}");
+            assert!(count(&text, "turn") > 0, "{debug}\n{text}");
+            assert!(count(&text, "turn_3") > 0, "{debug}\n{text}");
+        }
+        // Once at the head, where `&name` is a value and no size is known.
+        for (function, value) in [
+            ("tab_total", true),
+            ("tab_end", true),
+            ("last_front", false),
+        ] {
+            let text = shown(function);
+            let said = usize::from(value && !typed);
+            assert_eq!(text.matches(NOT_KNOWN).count(), said, "{debug}\n{text}");
+            let head = text.lines().take(2).any(|line| line.contains(NOT_KNOWN));
+            assert_eq!(head, said == 1, "{debug}\n{text}");
+        }
+    }
+}
+
 /// Type records that contain themselves. A type record of a PDB names
 /// earlier ones, a file need not: each pointer, array and modifier of
 /// `places_O2.pdb` in turn is made its own element, and all of them at once.

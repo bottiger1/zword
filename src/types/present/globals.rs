@@ -60,6 +60,8 @@ pub(super) struct Naming {
     externs: HashMap<String, String>,
     /// What stands behind a line, by its text and place in the code.
     notes: HashMap<(String, Option<u64>), String>,
+    /// The text has the address of data whose size is not known as a value.
+    pub(super) unsized_data: bool,
 }
 
 impl Naming {
@@ -225,6 +227,15 @@ fn names(set: &AnnotationSet) -> Arc<Names> {
     })
 }
 
+/// What a text says that has `&name` of data only a public symbol names.
+pub(super) const UNSIZED_DATA: &str = "sizes of data are not known (public symbols only): \
+     &name may also be the end of the object before it";
+
+/// Whether the image has something called `name`, which ends in a number.
+pub(super) fn has_numbered(set: &AnnotationSet, name: &str) -> bool {
+    names(set).numbered.contains(&name.to_lowercase())
+}
+
 /// The name a public symbol gives the function at `address`.
 pub(super) fn public_function(set: &AnnotationSet, address: u64) -> Option<String> {
     let names = names(set);
@@ -379,11 +390,9 @@ impl Context<'_> {
     pub(super) fn plan_global_names(&mut self, lines: &[SourceLine], whole: &Naming) {
         let index = names(self.set);
         let mut labels = Labels::default();
-        for line in lines {
-            labels
-                .others
-                .extend(numbered_words(&line.text).map(str::to_owned));
-        }
+        let mut words: HashSet<&str> = (lines.iter())
+            .flat_map(|line| numbered_words(&line.text))
+            .collect();
         let mut called: BTreeSet<u64> = BTreeSet::new();
         for line in lines {
             for token in &line.tokens {
@@ -408,6 +417,17 @@ impl Context<'_> {
             }
         }
         labels.given = whole.labels.clone();
+        // The image's symbols are in the text already: `step_2` of a function
+        // called so is that function, not another thing of its name.
+        for address in std::iter::once(&self.entry).chain(&called) {
+            if let Some(name) = self.function_name(*address) {
+                words.remove(name.as_str());
+            }
+        }
+        words.retain(|word| !labels.others.contains(*word));
+        labels
+            .others
+            .extend(words.iter().map(|word| (*word).to_owned()));
         for address in std::iter::once(self.entry).chain(called) {
             if let Some(name) = self.function_name(address) {
                 labels.give(address, &name, &index);
@@ -438,6 +458,9 @@ impl Context<'_> {
             if let Some(name) = self.set.global_name(start) {
                 labels.others.insert(name.to_owned());
             } else if let Some(name) = self.name_at(start, &index) {
+                if words.contains(name.as_str()) {
+                    labels.others.remove(&name);
+                }
                 used.insert(start, name);
             }
         }
@@ -624,6 +647,7 @@ impl Context<'_> {
             labels,
             externs,
             notes,
+            unsized_data: self.unsized_data.get(),
         }
     }
 
@@ -752,7 +776,16 @@ impl Context<'_> {
                 self.note_type(&ty);
                 out
             }
-            None => format!("&{}", self.untyped_global(address)?),
+            None => {
+                let name = self.untyped_global(address)?;
+                if either.is_empty()
+                    && !name.contains('`')
+                    && !self.ends.borrow().contains_key(&address)
+                {
+                    self.unsized_data.set(true);
+                }
+                format!("&{name}")
+            }
         };
         Some(LineEdit {
             start,

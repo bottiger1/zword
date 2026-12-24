@@ -50,6 +50,7 @@ use `clang-18` and `clang++-18` and add these target arguments.
 | `places_gcc_O2.so`, `places_gcc_O2.debug` | `../globals_places.cpp` and `../globals_places_b.cpp`: `gcc "$map" -fvisibility=hidden -fPIC -O2 -g -c` of each, `gcc -shared -nostdlib -Wl,-Bsymbolic` of both, `objcopy --only-keep-debug`, `strip` (GCC 13.3.0) |
 | `places_gcc_O0.so`, `places_gcc_O0.debug` | the same with `-O0` |
 | `ends_gcc_O2.so`, `ends_gcc_O2.debug` | `../globals_ends.cpp`: `gcc "$map" -fvisibility=hidden -fPIC -O2 -g -c`, `gcc -shared -nostdlib -Wl,-Bsymbolic`, then `objcopy --only-keep-debug` and `strip` (GCC 13.3.0 on Ubuntu 24.04 x86-64) |
+| `ends_gcc_syms.so` | the same linked file before `strip`, with its symbols and debug information |
 | `trivial_gcc_O2.so` | `g++ "$map" -std=c++17 -gdwarf-5 -O2 -fPIC -shared -fvisibility=hidden -o trivial_gcc_O2.so trivial.cpp` (GCC 11.4.0 on Ubuntu 22.04 x86-64) |
 | `trivial_clang_O2.so` | `clang++ "$map" -std=c++17 -gdwarf-5 -O2 -fPIC -shared -fvisibility=hidden -o trivial_clang_O2.so trivial.cpp` (clang 20.1.8 on Ubuntu 22.04 x86-64) |
 | `vec_gcc_O2.so` | `g++ "$map" -std=c++17 -gdwarf-5 -O2 -mavx -fPIC -shared -fvisibility=hidden -o vec_gcc_O2.so vec.cpp` (GCC 11.4.0) |
