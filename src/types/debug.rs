@@ -90,9 +90,11 @@ fn admit_section(
     }
     true
 }
-/// Bytes of edits one import writes (the annotation revision bound is 64
-/// MiB; the rest is framing).
-const MAX_IMPORT_BYTES: usize = 60 * 1024 * 1024;
+/// Bytes of edits one import writes; the rest of a revision is framing.
+const MAX_IMPORT_BYTES: usize = 256 * 1024 * 1024;
+const _: () = assert!((MAX_IMPORT_BYTES + (4 << 20)) as u64 <= annotations::MAX_REVISION_BYTES);
+// The types of one file, and as much of a person's or another import.
+const _: () = assert!(2 * MAX_IMPORT_BYTES <= annotations::MAX_SET_BYTES);
 
 #[cfg(test)]
 thread_local! {
