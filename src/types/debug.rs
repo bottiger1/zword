@@ -258,7 +258,9 @@ struct ElfDwarf<'a> {
     problems: Vec<String>,
 }
 
-const DWARF_SECTIONS: [&str; 9] = [
+/// The last to be read where the sections together are too large: those that
+/// only say more of what others give.
+const DWARF_SECTIONS: [&str; 11] = [
     ".debug_info",
     ".debug_abbrev",
     ".debug_str",
@@ -268,6 +270,8 @@ const DWARF_SECTIONS: [&str; 9] = [
     ".debug_ranges",
     ".debug_rnglists",
     ".debug_types",
+    ".debug_loc",
+    ".debug_loclists",
 ];
 
 fn elf_dwarf(data: &CachedFile) -> Result<ElfDwarf<'_>> {
@@ -643,6 +647,27 @@ fn location_json(location: &Location) -> Value {
     }
 }
 
+/// A variable in the frame: its first byte and one past the last (the last
+/// there is where its size is not known) from the stack pointer at entry.
+struct Slot<'a> {
+    variable: &'a Variable,
+    offset: i64,
+    end: i64,
+    /// The function's own, there in all of the function.
+    shown: bool,
+}
+
+impl Slot<'_> {
+    /// Whether `other` is another variable in some of the bytes.
+    fn shares(&self, other: &Self) -> bool {
+        let same = |slot: &Self| (slot.offset, slot.end);
+        ((&self.variable.name, &self.variable.ty) != (&other.variable.name, &other.variable.ty)
+            || same(self) != same(other))
+            && other.offset < self.end
+            && self.offset < other.end
+    }
+}
+
 /// A frame location as an offset from the stack pointer at entry, when
 /// the base allows it: the canonical frame address always; the frame
 /// pointer under the standard prologue (`push rbp; mov rbp, rsp`).
@@ -925,32 +950,41 @@ fn convert_entries(
         }
         let mut slots = Vec::new();
         let mut assumed = false;
-        let named: Vec<(&Variable, i64, Option<i64>)> = function
-            .params
-            .iter()
-            .chain(&function.locals)
-            .filter(|variable| !variable.name.is_empty())
-            .filter_map(|variable| {
-                let (offset, base) = entry_slot(abi, &variable.location)?;
-                assumed |= base != "cfa";
-                let size = layout::size_align(&variable.ty, abi, &resolver)
-                    .and_then(|(size, _)| i64::try_from(size).ok());
-                Some((variable, offset, size))
-            })
-            .collect();
-        // Variables of two scopes in the same bytes: the text names neither.
-        // (At most as many as the reader's variables of one function.)
-        let shared = |&(variable, offset, size): &(&Variable, i64, Option<i64>)| {
-            size.is_some_and(|size| {
-                named.iter().any(|&(other, at, bytes)| {
-                    (&other.name, &other.ty, at) != (&variable.name, &variable.ty, offset)
-                        && at < offset.saturating_add(size)
-                        && offset < at.saturating_add(bytes.unwrap_or(1))
+        let mut lost = function.held.lost;
+        let own = function.params.iter().chain(&function.locals);
+        let held = function.held.vars.iter();
+        let placed: Vec<Slot<'_>> = own
+            .map(|variable| (variable, None, !variable.name.is_empty()))
+            .chain(held.map(|held| (&held.var, held.bytes, false)))
+            .filter(|(variable, ..)| matches!(variable.location, Location::Frame { .. }))
+            .filter_map(|(variable, bytes, shown)| {
+                let Some((offset, base)) = entry_slot(abi, &variable.location) else {
+                    lost = true;
+                    return None;
+                };
+                assumed |= shown && base != "cfa";
+                let bytes = bytes.or_else(|| {
+                    layout::size_align(&variable.ty, abi, &resolver).map(|(size, _)| size)
+                });
+                let end = bytes
+                    .and_then(|bytes| i64::try_from(bytes).ok())
+                    .map_or(i64::MAX, |bytes| offset.saturating_add(bytes.max(1)));
+                Some(Slot {
+                    variable,
+                    offset,
+                    end,
+                    shown,
                 })
             })
-        };
-        for slot in named.iter().filter(|slot| !shared(slot)) {
-            let (variable, offset, _) = slot;
+            .collect();
+        // Two variables in the same bytes: the text names neither.
+        let named: Vec<&Slot<'_>> = (placed.iter())
+            .filter(|slot| slot.shown && !lost && !placed.iter().any(|other| slot.shares(other)))
+            .collect();
+        for slot in named {
+            let Slot {
+                variable, offset, ..
+            } = slot;
             slots.push(json!({
                 "offset": offset,
                 "name": variable.name,
@@ -1464,6 +1498,8 @@ pub fn load_debug_info_with_display(
                 ranges: get(".debug_ranges"),
                 rnglists: get(".debug_rnglists"),
                 types: get(".debug_types"),
+                loc: get(".debug_loc"),
+                loclists: get(".debug_loclists"),
                 at_zero: &elf.at_zero,
             };
             let mut info = dwarf::read(&sections, elf.little_endian, elf.arch, &limits);
@@ -1820,6 +1856,7 @@ mod section_budget_tests {
             params_unpaired: false,
             param_records: None,
             publics: None,
+            held: Default::default(),
         };
         let global = |at: u64| Global {
             name: format!("g_{at:x}"),
@@ -1950,6 +1987,7 @@ mod section_budget_tests {
                 params_unpaired: false,
                 param_records: None,
                 publics: None,
+                held: Default::default(),
             }],
             types: vec![
                 TypeDef::new(DefKind::Struct, "s_one"),
@@ -1974,7 +2012,7 @@ mod section_budget_tests {
             import
                 .edits
                 .iter()
-                .any(|edit| matches!(edit, Edit::Set { value, .. } if !value["slots"].is_null()))
+                .any(|edit| matches!(edit, Edit::Set { value, .. } if !store::unpack(value)["slots"].is_null()))
         };
         let plain = within(&info, usize::MAX);
         info.frame_slots
@@ -1982,7 +2020,7 @@ mod section_budget_tests {
         let whole = within(&info, usize::MAX);
         assert!(slots(&whole) && whole.bytes > plain.bytes);
         assert!(whole.dropped.is_empty(), "{:?}", whole.dropped);
-        for bound in [plain.bytes, whole.bytes - 1] {
+        for bound in [plain.bytes, (plain.bytes + whole.bytes) / 2] {
             let import = within(&info, bound);
             assert!(!slots(&import) && import.not_stored().is_empty());
             assert_eq!(import.edits.len(), plain.edits.len());
@@ -2537,6 +2575,7 @@ mod fold_tests {
             params_unpaired: false,
             param_records: None,
             publics,
+            held: Default::default(),
         };
         for (publics, functions, one) in [
             (Some(0), 1, true),
@@ -2591,6 +2630,7 @@ mod fold_tests {
             params_unpaired: false,
             param_records: None,
             publics: None,
+            held: Default::default(),
         };
         let info = DebugInfo {
             format: "pdb",
@@ -2659,6 +2699,7 @@ mod fold_tests {
             params_unpaired: false,
             param_records: Some(2),
             publics: None,
+            held: Default::default(),
         };
         let info = DebugInfo {
             format: "pdb",

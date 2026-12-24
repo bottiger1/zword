@@ -4160,6 +4160,71 @@ fn frame_locals_have_their_types() {
     }
 }
 
+/// Bytes of the frame that hold one variable after another, `shared.cpp`: a
+/// block's local and one of an inlined function, or those of two blocks. A
+/// name stands only where the source has that variable: the last argument of
+/// `tag` says which its first one is.
+#[test]
+fn shared_frame_bytes_have_the_name_of_their_variable() {
+    let scratch = fixtures::Scratch::new("types-typed-frame-reused");
+    let input = scratch.0.join("in");
+    let store = scratch.0.join("store");
+    let names = |text: &str| -> Vec<String> {
+        let words = text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        words.map(str::to_owned).collect()
+    };
+    for build in [
+        "shared_od",
+        "shared_o1",
+        "shared_o2",
+        "shared_o0.so",
+        "shared_o1.so",
+        "shared_o2.so",
+    ] {
+        let id = typed_frame(&input, &store, build);
+        // `first` of the block and `other` or `second` of the inlined
+        // function. `/Od` inlines nothing; optimized, all have one place.
+        for (function, inlined) in [("r_type", "other"), ("r_same", "second")] {
+            let text = readable(&store, &id, function);
+            let shown = |name: &str| names(&text).iter().any(|word| word == name);
+            if build == "shared_od" {
+                assert!(shown("first"), "{build}: {text}");
+            } else if build != "shared_o0.so" {
+                assert!(!shown("first") && !shown(inlined), "{build}: {text}");
+            }
+        }
+        let text = readable(&store, &id, "r_tags");
+        let mut calls = 0;
+        for line in text.lines() {
+            let Some((variable, tag)) = line
+                .trim()
+                .strip_prefix("tag(")
+                .and_then(|call| call.strip_suffix(");")?.split_once(", "))
+            else {
+                continue;
+            };
+            let own = match tag {
+                "0x65" => "one",
+                "0x66" => "two",
+                "0x67" => "three",
+                "0x68" => "four",
+                _ => panic!("{text}"),
+            };
+            calls += 1;
+            for name in names(variable) {
+                assert!(
+                    !["whole", "one", "two", "three", "four"].contains(&name.as_str())
+                        || name == own,
+                    "{build}: {line}\n{text}"
+                );
+            }
+        }
+        assert_eq!(calls, 5, "{build}: {text}");
+        // Nothing else is in its bytes.
+        assert!(text.contains("lk(&frame.whole, "), "{build}: {text}");
+    }
+}
+
 /// Two locals of two scopes in the same bytes, which g++ makes of `both`
 /// and `three` at `-O2`, and the members of a union have no one type: the
 /// text names none of them.
