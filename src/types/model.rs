@@ -457,6 +457,20 @@ pub struct Function {
     pub held: Held,
 }
 
+/// Whose bytes of the frame may at another time hold what no debug entry
+/// describes: an unnamed temporary of C++.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Sharing {
+    /// No local's, or none that is known of (a PDB's are checked against the
+    /// code).
+    #[default]
+    Never,
+    /// Those of a local that is an object, or whose address is taken.
+    Objects,
+    /// Those of a local of a block inside the function's body.
+    Blocks,
+}
+
 /// Variables of a function that hold bytes of its frame and are not among
 /// its parameters and locals at one place: those of the functions inlined
 /// into it, and those a location list places there for a time.
@@ -464,9 +478,8 @@ pub struct Function {
 pub struct Held {
     pub vars: Vec<HeldVar>,
     /// The function's locals, by index, of a DWARF block inside its body.
-    /// Outside the block the bytes may hold what no entry describes: g++
-    /// places an unnamed temporary there.
     pub inner: Vec<usize>,
+    pub sharing: Sharing,
     /// Another variable may be anywhere in the frame: its place could not
     /// be read, or a bound left it out.
     pub lost: bool,

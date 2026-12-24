@@ -218,18 +218,60 @@ fn members_and_strings_take_no_number() {
     }
 }
 
-/// Functions known from the PDB alone, called as the slots of their caller.
+/// Functions called as the slots of their caller are named, `local_1c`: the
+/// slot the parameter of `slots` is spilled to, which has no name of its own,
+/// has another. The PDB names every slot there.
 #[test]
 fn a_function_called_as_a_stack_slot_is_no_variable() {
-    let fixture = Fixture::of("slots.dll", Some("slots.pdb"));
-    for view in VIEWS {
-        let text = fixture.text("slots", view);
-        let variables = variables(&text);
-        assert!(variables.contains("local_18_2"), "{text}");
-        for function in ["local_18", "local_1c", "local_20", "local_24"] {
-            assert!(text.contains(&format!("{function}(")), "{text}");
-            assert!(!variables.contains(function), "{text}");
+    let own = [
+        ("slots.so", "slots.so", &["local_1c_2"][..]),
+        ("slots.dll", "slots.pdb", &["a", "b", "c"][..]),
+    ];
+    for (image, debug, expected) in own {
+        let fixture = Fixture::of(image, Some(debug));
+        for view in VIEWS {
+            let text = fixture.text("slots", view);
+            let variables = variables(&text);
+            for name in expected {
+                assert!(variables.contains(name), "{image}, {name}: {text}");
+            }
+            for function in ["local_18", "local_1c", "local_20", "local_24"] {
+                assert!(text.contains(&format!("{function}(")), "{text}");
+                assert!(!variables.contains(function), "{text}");
+            }
         }
+    }
+}
+
+/// The rows `sweep-export` writes have the text `decompile` shows.
+fn exported_as_shown(fixture: &Fixture, function: &str) {
+    for view in VIEWS {
+        let mut name = "rows".to_owned();
+        name.extend(view.iter().copied());
+        let file = fixture.store.with_extension(name);
+        let mut arguments = vec![
+            "sweep-export",
+            fixture.image.to_str().unwrap(),
+            "--output",
+            file.to_str().unwrap(),
+        ];
+        arguments.extend(view);
+        fixture.run(&arguments);
+        let rows = std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        // After the sweep, which reads the callees too.
+        let text = fixture.text(function, view);
+        use base64::Engine as _;
+        assert!(
+            rows.lines().any(|row| {
+                let encoded = row.split('\t').nth(2).unwrap();
+                let row = base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .unwrap();
+                String::from_utf8(row).unwrap().trim_end() == text.trim_end()
+            }),
+            "{view:?}: {text}"
+        );
     }
 }
 
@@ -248,33 +290,9 @@ fn every_answer_shows_the_same_names() {
         ]),
         "{answer}"
     );
-    for view in VIEWS {
-        let mut name = "rows".to_owned();
-        name.extend(view.iter().copied());
-        let file = fixture.store.with_extension(name);
-        let mut arguments = vec![
-            "sweep-export",
-            fixture.image.to_str().unwrap(),
-            "--output",
-            file.to_str().unwrap(),
-        ];
-        arguments.extend(view);
-        fixture.run(&arguments);
-        let rows = std::fs::read_to_string(&file).unwrap();
-        std::fs::remove_file(&file).unwrap();
-        // After the sweep, which reads the callees too.
-        let text = fixture.text("stores", view);
-        use base64::Engine as _;
-        assert!(
-            rows.lines().any(|row| {
-                let encoded = row.split('\t').nth(2).unwrap();
-                let row = base64::engine::general_purpose::STANDARD
-                    .decode(encoded)
-                    .unwrap();
-                String::from_utf8(row).unwrap().trim_end() == text.trim_end()
-            }),
-            "{view:?}: {text}"
-        );
+    exported_as_shown(&fixture, "stores");
+    for (image, debug) in [("slots.dll", "slots.pdb"), ("slots.so", "slots.so")] {
+        exported_as_shown(&Fixture::of(image, Some(debug)), "slots");
     }
     let plain = fixture.answer("stores", &["--no-annotations"]);
     assert_eq!(plain["renumbered"], serde_json::Value::Null);
@@ -311,16 +329,52 @@ fn a_diff_tells_a_function_from_the_value_of_its_number() {
     }
 }
 
-/// A page of a function has the names of that part of the whole text. (Only
-/// the whole drops the note on a return that the PDB's prototype proves.)
+/// A page of a function has the names and types of that part of the whole
+/// text, wherever it starts. (The structures it needs are defined on it
+/// again, and only the whole drops the note on a return that the prototype
+/// proves. Without the lines before it a page of `types` and `stores` of an
+/// ELF may cast a parameter less, or show a member by its address.)
 #[test]
 fn a_page_shows_the_names_of_the_whole() {
-    let fixture = Fixture::of("slots.dll", Some("slots.pdb"));
-    let whole = fixture.text("slots", &[]);
-    assert!(!whole.contains("return /*?*/"), "{whole}");
-    let page = fixture
-        .text("slots", &["--offset", "6"])
-        .replace("return /*?*/ ", "return ");
-    assert!(page.lines().count() > 5, "{page}");
-    assert!(whole.ends_with(&page), "{whole}\n{page}");
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    for fixture in typed() {
+        let pdb = fixture.image.extension().unwrap() == "dll";
+        for function in ["slots", "types", "stores"] {
+            let plain = |text: &str| text.replace("return /*?*/ ", "return ");
+            let whole = plain(&fixture.text(function, &[]));
+            let mut pages = 0;
+            for offset in 3.. {
+                let page = plain(&fixture.text(function, &["--offset", &offset.to_string()]));
+                let body: Vec<&str> = page
+                    .lines()
+                    .rev()
+                    .take_while(|line| !line.starts_with("};") && !line.starts_with("} "))
+                    .collect();
+                if body.len() < 3 {
+                    break;
+                }
+                pages += 1;
+                for (line, there) in body.iter().zip(whole.lines().rev()) {
+                    if pdb {
+                        assert_eq!(*line, there, "{function} from {offset}: {whole}");
+                    }
+                    // `int five = `, `v106 = `: the same variable, declared alike.
+                    let given = |line: &str| line.split_once(" = ").map(|(to, _)| to.to_owned());
+                    if !line.contains("->") {
+                        assert_eq!(given(line), given(there), "{function} from {offset}");
+                    }
+                    let names = line.split(|c| !word(c));
+                    for name in names.filter(|name| name.starts_with(|c: char| !c.is_numeric())) {
+                        assert!(
+                            name.is_empty()
+                                || name.starts_with("uint")
+                                || whole.split(|c| !word(c)).any(|w| w == name),
+                            "{function} from {offset}: `{name}` of `{line}` is not in {whole}"
+                        );
+                    }
+                }
+            }
+            assert!(pages > 1, "{function}: {whole}");
+        }
+    }
 }

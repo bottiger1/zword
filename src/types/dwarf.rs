@@ -16,8 +16,8 @@
 
 use crate::types::model::{
     DebugInfo, DebugLimits, DefKind, Encoding, Field, Function, Global, Held, HeldVar, Location,
-    MAX_MEMBER_ADDRESSES, MAX_MEMBERS, MAX_TYPE_DEPTH, MAX_VIRTUALS, Signature, Ty, TypeDef,
-    Variable, Virtual, cut_debug_name, debug_name,
+    MAX_MEMBER_ADDRESSES, MAX_MEMBERS, MAX_TYPE_DEPTH, MAX_VIRTUALS, Sharing, Signature, Ty,
+    TypeDef, Variable, Virtual, cut_debug_name, debug_name,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -219,6 +219,7 @@ mod tag {
 
 mod at {
     pub const LOCATION: u16 = 0x02;
+    pub const PRODUCER: u16 = 0x25;
     pub const NAME: u16 = 0x03;
     pub const BYTE_SIZE: u16 = 0x0b;
     pub const BIT_OFFSET: u16 = 0x0c;
@@ -1351,6 +1352,35 @@ fn location(rd: &Reader, u: &Unit, attrs: &[Attr], fb: &FrameBase) -> Location {
     if r.at_end() { loc } else { complex() }
 }
 
+/// What the locals of a unit of `producer` share their bytes with. GCC packs
+/// the frame when it optimizes, and for the stack protector at every level.
+/// At `-O0` a variable nothing takes the address of has bytes of its own even
+/// then (`stack_var_conflict_p`), and without the protector so has every
+/// unnamed temporary. A producer without options
+/// (`-gno-record-gcc-switches`) and that of link-time code (`GNU GIMPLE`) do
+/// not say how they were compiled.
+fn sharing(producer: &[u8]) -> Sharing {
+    let last = |starts: &[&str]| {
+        let mut words = producer.rsplit(|&byte| byte == b' ');
+        words.find(|word| {
+            starts
+                .iter()
+                .any(|start| word.starts_with(start.as_bytes()))
+        })
+    };
+    let known = producer.starts_with(b"GNU C") && last(&["-"]).is_some();
+    if !known || last(&["-O"]).is_some_and(|level| level != b"-O0") || last(&["-flto"]).is_some() {
+        return Sharing::Blocks;
+    }
+    let protector = last(&["-fstack-protector", "-fno-stack-protector"]);
+    match protector.is_none_or(|word| word == b"-fno-stack-protector")
+        && last(&["-fsanitize"]).is_none()
+    {
+        true => Sharing::Never,
+        false => Sharing::Objects,
+    }
+}
+
 /// Where the pieces of a variable are in the frame: the start of the piece
 /// and its bytes, `None` for all of the variable.
 type FramePieces = Vec<(Location, Option<u64>)>;
@@ -1620,6 +1650,9 @@ struct RawFunc {
     held: Vec<(RawVar, FramePieces)>,
     held_lost: bool,
     inner: Vec<usize>,
+    /// A variable has a location list: the function is optimized, whatever
+    /// its unit is (`__attribute__((optimize))`).
+    listed: bool,
     frame_base: FrameBase,
     vars_cut: bool,
     /// A concrete instance of an abstract origin, or artificial.
@@ -1810,6 +1843,7 @@ struct Ctx<'a, 'l> {
     unit_file: Option<String>,
     /// The current unit states a type somewhere, or was not read whole.
     unit_typed: bool,
+    unit_sharing: Sharing,
     /// Entries at address 0 per symbol at 0 (its index in
     /// [`Sections::at_zero`]), also the copies `seen_funcs` and
     /// `seen_globals` leave out.
@@ -1930,6 +1964,7 @@ pub fn read(
         seen_globals: HashMap::new(),
         unit_file: None,
         unit_typed: false,
+        unit_sharing: Sharing::Blocks,
         zero_claims: HashMap::new(),
         zero_pick: HashMap::new(),
         items_full: false,
@@ -2233,6 +2268,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
         self.out.units += 1;
         self.unit_file = None;
         self.unit_typed = false;
+        self.unit_sharing = Sharing::Blocks;
         if let Err(e) = self.walk(&u) {
             // The variables after the error were not seen.
             if let Some(f) = self.funcs.last_mut() {
@@ -2440,6 +2476,9 @@ impl<'a, 'l> Ctx<'a, 'l> {
             tag::COMPILE_UNIT | tag::PARTIAL_UNIT | tag::TYPE_UNIT => {
                 frame.top = true;
                 if tg == tag::COMPILE_UNIT {
+                    self.unit_sharing = find(attrs, at::PRODUCER)
+                        .and_then(|producer| self.rd.string(u, producer.val))
+                        .map_or(Sharing::Blocks, sharing);
                     self.unit_file = self
                         .rd
                         .name(u, attrs, at::NAME)
@@ -2713,6 +2752,7 @@ impl<'a, 'l> Ctx<'a, 'l> {
                             held: Vec::new(),
                             held_lost: false,
                             inner: Vec::new(),
+                            listed: false,
                             frame_base: frame_base(&self.rd, attrs),
                             vars_cut: false,
                             clone,
@@ -2811,6 +2851,8 @@ impl<'a, 'l> Ctx<'a, 'l> {
                     }
                     let max = self.limits.max_variables_per_function;
                     let f = &mut self.funcs[fi];
+                    f.listed |= find(attrs, at::LOCATION)
+                        .is_some_and(|location| !matches!(location.val, Val::Block(_)));
                     if f.params.len() + f.locals.len() >= max {
                         f.vars_cut = true;
                     } else if tg == tag::FORMAL_PARAMETER {
@@ -3480,6 +3522,10 @@ impl<'a, 'l> Ctx<'a, 'l> {
             let mut held = Held {
                 vars: Vec::new(),
                 inner: f.inner,
+                sharing: match f.listed {
+                    true => Sharing::Blocks,
+                    false => self.unit_sharing,
+                },
                 lost: f.held_lost || f.vars_cut,
             };
             for (var, pieces) in f.held {
@@ -5980,6 +6026,33 @@ mod tests {
         assert_eq!(places(&long), None);
         let places = places(&long[..5 * MAX_FRAME_PIECES]).unwrap();
         assert_eq!(places.len(), MAX_FRAME_PIECES);
+    }
+
+    /// The options GCC records, `-gno-record-gcc-switches`, a link-time unit,
+    /// and compilers that say none.
+    #[test]
+    fn a_producer_says_how_the_frame_is_laid_out() {
+        let cxx = |options: &str| sharing(format!("GNU C++17 13.3.0 {options}").as_bytes());
+        assert_eq!(cxx("-mtune=generic -g -O0 -fPIC"), Sharing::Never);
+        assert_eq!(cxx("-mtune=generic -g"), Sharing::Never);
+        assert_eq!(cxx("-g -O2 -O0"), Sharing::Never);
+        assert_eq!(cxx("-g -O0 -fstack-protector-strong"), Sharing::Objects);
+        assert_eq!(
+            cxx("-O0 -fstack-protector-strong -fno-stack-protector"),
+            Sharing::Never
+        );
+        assert_eq!(cxx("-g -O0 -fsanitize=address"), Sharing::Objects);
+        for optimized in ["-g -O0 -O2", "-g -O", "-g -Og", "-g -Os", "-g -O0 -flto"] {
+            assert_eq!(cxx(optimized), Sharing::Blocks, "{optimized}");
+        }
+        for unknown in [
+            "",
+            "GNU C++17 13.3.0",
+            "GNU GIMPLE 13.3.0 -mtune=generic -g -O0",
+            "clang version 18.1.3",
+        ] {
+            assert_eq!(sharing(unknown.as_bytes()), Sharing::Blocks, "{unknown}");
+        }
     }
 
     /// Six functions of 21 variables which all name one list of 100 places

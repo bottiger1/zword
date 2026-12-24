@@ -422,6 +422,9 @@ impl Context<'_> {
                 }
             }
         }
+        let (values, aliased) = (&self.value_slots, &self.aliased_slots);
+        self.slots
+            .retain(|offset, _| !(values.contains(offset) && aliased.contains(offset)));
     }
 
     /// Gives parameters and frame slots names of their own where the text

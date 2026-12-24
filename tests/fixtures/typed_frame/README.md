@@ -15,15 +15,16 @@ run. SHA-256:
 | `frame_o2.pdb` | `3068bfad197177bdba668f21979c2a52098d2332540dfbc0a43ea748edb1c9eb` |
 | `frame_o0.so` | `ab4ab29b1fa8196154a43b0e18e424d5fa9fb8fe1150fd892587240542919f70` |
 | `frame_o2.so` | `00ac8a17b3a29b24f6f7f74c2a18e36138425d3faf7d76ea1f5620ec07fdd00f` |
-| `shared_o0.so` | `829a7dc9bf66352d96f15fed345ed0b3f88b97a00e22b2f74794dba8e5e76622` |
-| `shared_o1.dll` | `312856979910ac10a036bb35557415459e5f2bb5bcfedc801b86433f6856703d` |
-| `shared_o1.pdb` | `624e5e6f78c71fbfff31dddb14bf890cdea3233633505bc9a9bf5836d4014e00` |
-| `shared_o1.so` | `297aa822f2bfd725cefd3272a453a12aa6d94a70a66d8fe49f4e823f711265d4` |
-| `shared_o2.dll` | `f66c9bf34b280d0aad66df1aa9450cf54a1bf4fe6bdc569604fb449994d9b69e` |
-| `shared_o2.pdb` | `6d065009425137857df52cd25299bbfed334243dbb25193c67e3f46790f5d6b1` |
-| `shared_o2.so` | `53d1267f393aaf21e9890aca86c068090cd11a8a6c127452b22a43d28fb71384` |
-| `shared_od.dll` | `58090bc1822d52b8eb7b076df2458481166741c6aaf60bec5a84490a764871d4` |
-| `shared_od.pdb` | `d2fc7b1b95feb8c8e664ca53355bb15896347d66d2c76d9981e496ca0af40921` |
+| `packed_o0.so` | `dc535ee3d7321eb950070b57d5367795279c87011ba7010479b084a03955bd3f` |
+| `shared_o0.so` | `61d7f45d0b21a7a4643d26e85d3d8ce37c1dc8f7a93c3546fa037318270cbeae` |
+| `shared_o1.dll` | `adeb97ad23fc64a1e0c31ac669ca047817fd577a90259036d78edadace5e67d8` |
+| `shared_o1.pdb` | `8b19555ef7a5061cd880abde2233087a8d17819bad11563af0a3eb6d4675ca16` |
+| `shared_o1.so` | `bcf7bd7bea9ef295d4bc67df6e1ace561913674a847aaf88d3a48817342d1f94` |
+| `shared_o2.dll` | `a52c9e244524fbbbc25c939eb62c408ec92bf7c7b74a17cd24d3789de335b573` |
+| `shared_o2.pdb` | `da413668e9c9c81d4a7a8b905673f181b4e23cfc166868c9fcb51f27edeb4bdd` |
+| `shared_o2.so` | `bb8dfc24e56345922ff789b4e36f37b11b25b0f92532a92205117714e8ca5f87` |
+| `shared_od.dll` | `81605b9728d8a990c0604ba18a149a74d25bd2a158b601b3d39b90303a2659ba` |
+| `shared_od.pdb` | `90d812c6eb85948910555f22eef863e432a030e3cc61b160fdb5a3b620e639e1` |
 
 Locals in the frame whose types the debug information has: an object with a constructor, an array,
 two objects of two scopes (in the same bytes when optimized by g++), a union, scalars whose address
@@ -31,3 +32,4 @@ is and is not taken, and a pointer of which the address of a member is passed on
 
 `shared.cpp`, built the same way as `shared_*`, and as `shared_o1.so` too: one variable after another
 in the same bytes of the frame, those of two blocks and those of a block and of an inlined function.
+`packed_o0.so` is `shared.cpp` at `-O0` with `-fstack-protector-strong`, for which g++ packs the frame.
