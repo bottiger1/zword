@@ -23,18 +23,71 @@ pub(super) struct Parked {
 }
 
 /// Where the text `name` stands as a word in `text`: not a part of another
-/// word, and no member (`p->v1`).
+/// word.
 fn words<'t>(text: &'t str, name: &'t str) -> impl Iterator<Item = usize> + 't {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     text.match_indices(name)
         .map(|(at, _)| at)
         .filter(move |&at| {
-            let before = &text[..at];
-            !before.ends_with(word)
+            !text[..at].ends_with(word) && !text[at + name.len()..].starts_with(word)
+        })
+}
+
+/// Whether every word `name` of the lines, with their edits made, is the
+/// text's variable of that name.
+///
+/// The stored text says so by its tokens. An edit is text alone, and may
+/// bring in what the types name so: a function, a tag, a global, a member,
+/// an enumerator. So it must have the word as often as the text it stands
+/// for, and nowhere such a name stands. A word in a comment or a string
+/// speaks of the variable or of something else: that is not known.
+fn is_variable_alone(name: &str, lines: &[SourceLine], edits: &[Vec<LineEdit>]) -> bool {
+    lines.iter().zip(edits).all(|(line, edits)| {
+        let locals: HashSet<usize> = line
+            .tokens
+            .iter()
+            .filter(|token| token.kind == TokenKind::Local)
+            .filter_map(|token| {
+                let at = token.start as usize;
+                let shown = line.text.get(at..at + usize::from(token.len))?;
+                let bare = shown.trim_start_matches('&');
+                (bare == name).then(|| at + shown.len() - bare.len())
+            })
+            .collect();
+        let stored: Vec<usize> = words(&line.text, name).collect();
+        if !stored.iter().all(|at| locals.contains(at))
+            || !edits.iter().all(|edit| {
+                words(&edit.text, name).count()
+                    == stored
+                        .iter()
+                        .filter(|at| (edit.start..edit.end).contains(at))
+                        .count()
+            })
+        {
+            return false;
+        }
+        let shown = edited_line(line, edits);
+        let mut found = words(&shown, name).peekable();
+        if found.peek().is_none() {
+            return true;
+        }
+        let Some(code) = operand::code(&shown) else {
+            return false;
+        };
+        found.all(|at| {
+            let before = &code[..at];
+            let after = code[at + name.len()..].trim_start();
+            let spaced = before.trim_end();
+            code[at..].starts_with(name)
                 && !before.ends_with("->")
                 && !(before.ends_with('.') && !before.ends_with(".."))
-                && !text[at + name.len()..].starts_with(word)
+                && !after.starts_with('(')
+                && !(after.starts_with(':') && spaced.is_empty())
+                && !["struct", "union", "enum", "class", "goto"]
+                    .iter()
+                    .any(|tag| words(spaced, tag).any(|at| at + tag.len() == spaced.len()))
         })
+    })
 }
 
 /// `text` with the word `from` replaced by `to`.
@@ -229,6 +282,7 @@ impl Context<'_> {
     pub(super) fn name_parked(
         &self,
         function: &[SourceLine],
+        definitions: &[SourceLine],
         lines: &[SourceLine],
         edits: &mut [Vec<LineEdit>],
     ) {
@@ -254,7 +308,7 @@ impl Context<'_> {
                 }
             }
         };
-        for line in function {
+        for line in definitions.iter().chain(function) {
             take(&line.text);
             for token in &line.tokens {
                 if let (
@@ -296,8 +350,12 @@ impl Context<'_> {
                             let at = token.start as usize;
                             !matches!(token.kind, TokenKind::Local)
                                 && line.text.get(at..at + usize::from(token.len)) == Some(from)
+                                || matches!(token.entity, Some(EntityRef::Address { address })
+                                    if self.function_name(address).as_deref() == Some(from)
+                                        || self.set.global_name(address) == Some(from))
                         })
-                    });
+                    })
+                    || !is_variable_alone(from, lines, edits);
             if ambiguous {
                 continue;
             }
@@ -317,22 +375,12 @@ impl Context<'_> {
                 for edit in edits.iter_mut() {
                     edit.text = renamed(&edit.text, from, &name);
                 }
-                let strings: Vec<(usize, usize)> = line
-                    .tokens
-                    .iter()
-                    .filter(|token| token.kind == TokenKind::String)
-                    .map(|token| {
-                        let at = token.start as usize;
-                        (at, at + usize::from(token.len))
-                    })
-                    .collect();
                 let before = edits.len();
                 for start in words(&line.text, from) {
                     let end = start + from.len();
-                    if strings.iter().any(|&(a, b)| a <= start && start < b)
-                        || edits[..before]
-                            .iter()
-                            .any(|edit| edit.start < end && start < edit.end)
+                    if edits[..before]
+                        .iter()
+                        .any(|edit| edit.start < end && start < edit.end)
                     {
                         continue;
                     }
@@ -355,12 +403,81 @@ impl Context<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decompile::origin::Basis;
+    use crate::decompile::tokens::Token;
+
+    /// A line whose words `v1` in `[v1]` are the text's variable.
+    fn line(text: &str) -> SourceLine {
+        let mut plain = String::new();
+        let mut tokens = Vec::new();
+        for (index, part) in text.split(['[', ']']).enumerate() {
+            if index % 2 == 1 {
+                tokens.push(Token {
+                    start: plain.len() as u32,
+                    len: part.len() as u16,
+                    kind: TokenKind::Local,
+                    origin: 0,
+                    basis: Basis::Derived,
+                    origin_truncated: false,
+                    entity: None,
+                    assumption: None,
+                });
+            }
+            plain.push_str(part);
+        }
+        SourceLine {
+            text: plain,
+            tokens,
+            source: None,
+            call_sites: Vec::new(),
+            stack_accesses: Vec::new(),
+            frame_store: None,
+        }
+    }
+
+    fn alone(text: &str, edit: Option<(&str, &str)>) -> bool {
+        let line = line(text);
+        let edits = edit
+            .iter()
+            .map(|(was, text)| {
+                let start = line.text.find(was).unwrap();
+                LineEdit {
+                    start,
+                    end: start + was.len(),
+                    text: (*text).to_owned(),
+                    kind: "type",
+                    was: (*was).to_owned(),
+                }
+            })
+            .collect();
+        is_variable_alone("v1", &[line], &[edits])
+    }
 
     #[test]
-    fn a_word_is_no_part_of_another_and_no_member() {
-        assert_eq!(
-            renamed("v1 = v12 + p->v1 + s.v1 + (v1 ... v1);", "v1", "sum"),
-            "sum = v12 + p->v1 + s.v1 + (sum ... sum);"
-        );
+    fn a_word_that_is_or_may_be_something_else_is_not_the_variable() {
+        assert!(alone("    [v1] = v12 + ([v1]);", None));
+        assert!(alone("    [v1] = f(a);", Some(("v1", "int v1"))));
+        // A member, a tag, a function, a label, a comment, a string.
+        for text in [
+            "    [v1] = p->v1;",
+            "    [v1] = s.v1;",
+            "    struct v1 *p = [v1];",
+            "    [v1] = v1(a);",
+            "    goto v1;",
+            "v1:",
+            "    f([v1] /* v1 */);",
+            "    f([v1], \"v1\");",
+        ] {
+            assert!(!alone(text, None), "{text}");
+        }
+        // What an edit brings in: a global, a tag, an enumerator.
+        assert!(!alone("    x = [v1] + g_10;", Some(("g_10", "v1"))));
+        assert!(!alone("    x = [v1];", Some(("v1", "(struct v1 *)v1"))));
+        assert!(!alone("    x = [v1] == 3;", Some(("v1 == 3", "v1 == v1"))));
+        // A value the edit leaves out, and a tag in its place.
+        assert!(!alone(
+            "    uint32_t *p = [v1];",
+            Some(("uint32_t *p = v1", "struct v1 *p = 0"))
+        ));
     }
 }

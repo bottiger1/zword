@@ -1896,6 +1896,7 @@ fn apply_under(
         } && referred;
     context.name_parked(
         if function.is_empty() { lines } else { function },
+        definitions,
         lines,
         &mut edits,
     );

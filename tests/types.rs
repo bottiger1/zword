@@ -3336,6 +3336,58 @@ fn parked_text(image: &str, function: &str, typed: bool, more: &[&str]) -> Strin
         .to_owned()
 }
 
+/// A program calls a function, a structure, a union, an enumerator or a
+/// global as the text calls a value (`v3`). The variable's name goes to the
+/// value alone, or the text stays without it.
+#[test]
+fn a_variables_name_goes_to_no_function_type_or_global_called_as_its_value() {
+    let scratch = fixtures::Scratch::new("types-parked-words");
+    let input = scratch.0.join("in");
+    let words = |name: &str| fixture(&format!("../parked_words/{name}"), &input);
+    let debug = words("stripped.debug");
+    for (image, debug) in [
+        (words("words.so"), None),
+        (words("stripped.so"), Some(debug)),
+    ] {
+        let store = scratch.0.join(image.file_stem().unwrap());
+        let mut arguments = vec!["types-load", image.to_str().unwrap()];
+        arguments.extend(debug.as_ref().map(|path| path.to_str().unwrap()));
+        assert_eq!(run(&store, &arguments)["status"], "applied");
+        for more in [None, Some("--readable")] {
+            for (function, there, never) in [
+                (
+                    "function",
+                    &["int first = v3(", "int second = work("][..],
+                    &["third("][..],
+                ),
+                ("structure", &["struct v1 *item = get("], &["struct alpha"]),
+                (
+                    "variant",
+                    &["int alpha = work(", "union v2 *"],
+                    &["union beta"],
+                ),
+                ("enumerator", &["int one = work("], &["== chosen"]),
+                (
+                    "global",
+                    &["int one = work("],
+                    &["five + five", "uint32_t five"],
+                ),
+            ] {
+                let mut arguments = vec!["decompile", image.to_str().unwrap(), function];
+                arguments.extend(more);
+                let found = run(&store, &arguments);
+                let text = found["pseudocode"].as_str().unwrap();
+                for part in there {
+                    assert!(text.contains(part), "{function}, {part}: {text}");
+                }
+                for part in never {
+                    assert!(!text.contains(part), "{function}, {part}: {text}");
+                }
+            }
+        }
+    }
+}
+
 /// Without optimisation GCC stores every variable in its slot and loads it at
 /// each use. The text has the value instead, which takes the variable's name
 /// and type; what depends on the sign is computed as the code does.
