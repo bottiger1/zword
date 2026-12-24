@@ -1,6 +1,7 @@
 //! What stands at a place of a call, on `tests/fixtures/typed_places` (see
 //! its README): a local array where a stack argument would be, and a number
-//! whose integer register holds something else.
+//! whose integer register holds something else. `tests/fixtures/typed_live`
+//! has a number the text does know.
 
 use std::path::Path;
 use std::process::Command;
@@ -22,16 +23,23 @@ fn zword(store: &Path, args: &[&str]) -> String {
 
 /// The library in `scratch`, and a store that has its PDB if `typed`.
 fn image(scratch: &fixtures::Scratch, typed: bool) -> (String, std::path::PathBuf) {
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/typed_places");
+    library(scratch, "places", typed)
+}
+
+fn library(scratch: &fixtures::Scratch, name: &str, typed: bool) -> (String, std::path::PathBuf) {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/typed_{name}"));
     let place = |name: &str| {
         let target = scratch.0.join(name);
         std::fs::copy(source.join(name), &target).unwrap();
         target.to_str().unwrap().to_owned()
     };
     let store = scratch.0.join("store");
-    let dll = place("places.dll");
+    let dll = place(&format!("{name}.dll"));
     if typed {
-        zword(&store, &["types-load", &dll, &place("places.pdb")]);
+        zword(
+            &store,
+            &["types-load", &dll, &place(&format!("{name}.pdb"))],
+        );
     }
     (dll, store)
 }
@@ -102,5 +110,22 @@ fn a_number_without_its_sign_is_converted_as_a_number() {
         assert!(returned.contains("(int32_t)(fabsf("), "{text}");
         assert!(!text.contains("__float_bits"), "{text}");
         assert!(!text.contains("g_"), "{text}");
+    }
+}
+
+/// `show` passes its own `float` on in XMM2, which the text knows, also
+/// where another note stands before the register's name.
+#[test]
+fn a_number_the_text_knows_stays_the_argument() {
+    let scratch = fixtures::Scratch::new("typed-live");
+    let (dll, store) = library(&scratch, "live", true);
+    for flags in [&[][..], &["--readable"]] {
+        let text = body(&store, &dll, "show", flags);
+        let call = text
+            .lines()
+            .find(|line| line.contains("Effect::create("))
+            .expect(&text);
+        assert!(call.contains("delay"), "{text}");
+        assert!(!call.contains("*/ ?"), "{text}");
     }
 }

@@ -342,6 +342,25 @@ pub(super) fn stack_addresses(code: &str, stack_pointer: &str) -> Vec<(usize, us
         .collect()
 }
 
+/// Whether the stored text of an argument names the XMM register it is in,
+/// after other notes too: `/*?*/ /*xmm2*/ v1`.
+fn in_number_register(argument: &str) -> bool {
+    let mut rest = argument;
+    while let Some(note) = rest.strip_prefix("/*") {
+        if ["xmm", "float*/", "double*/"]
+            .iter()
+            .any(|form| note.starts_with(form))
+        {
+            return true;
+        }
+        let Some((_, after)) = note.split_once("*/") else {
+            return false;
+        };
+        rest = after.trim_start();
+    }
+    rest.starts_with("xmm")
+}
+
 impl Context<'_> {
     /// Finds the frame slots with a name whose bytes the text also reaches
     /// otherwise: by the address, which a call or an index takes, or by an
@@ -764,11 +783,7 @@ impl Context<'_> {
                     continue;
                 }
                 let argument = text[from..to].trim();
-                if matches!(argument, "" | "?")
-                    || ["/*xmm", "/*float*/", "/*double*/", "xmm"]
-                        .iter()
-                        .any(|form| argument.starts_with(form))
-                {
+                if matches!(argument, "" | "?") || in_number_register(argument) {
                     continue;
                 }
                 let start = to - text[from..to].trim_start().len();
