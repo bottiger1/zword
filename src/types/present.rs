@@ -381,21 +381,11 @@ fn build_globals(set: &AnnotationSet, abi: &Abi, resolver: &dyn Resolver) -> Glo
 /// A function's signature and typed variables as [`apply`] reads them
 /// from the set.
 struct Loaded {
-    frame: Vec<Placed>,
     signature: Option<(Option<String>, Signature, String)>,
     vars: HashMap<String, Var>,
     slots: BTreeMap<i64, Var>,
     shared_slots: HashSet<i64>,
     stated_result: bool,
-}
-
-/// A local a PDB places in the frame, and the code in which the bytes hold it
-/// (none for the whole function).
-#[derive(Clone)]
-struct Placed {
-    offset: i64,
-    var: Var,
-    live: Vec<(u64, u64)>,
 }
 
 /// What a page of one function shows of the types.
@@ -537,8 +527,6 @@ struct Context<'a> {
     /// The frame slots the text also reaches by their address
     /// ([`Self::plan_slots`]): their name would stand beside it.
     aliased_slots: HashSet<i64>,
-    /// The locals of a PDB in the frame, before [`Self::settle_frame`].
-    frame: Vec<Placed>,
     /// The frame slots the text shows by name, with their declarations.
     shown_slots: BTreeMap<String, String>,
     /// The objects whose table pointer a variable holds
@@ -1402,7 +1390,6 @@ fn apply_under(
         unread_lines: unread.clone(),
         unnamed_params: unnamed.clone(),
         aliased_slots: HashSet::new(),
-        frame: Vec::new(),
         shown_slots: BTreeMap::new(),
         tables: HashMap::new(),
         ranges: Default::default(),
@@ -1470,17 +1457,12 @@ fn apply_under(
             slots: std::mem::take(&mut context.slots),
             shared_slots: std::mem::take(&mut context.shared_slots),
             stated_result: context.stated_result,
-            frame: std::mem::take(&mut context.frame),
         }
     });
     context.vars = loaded.vars.clone();
     context.slots = loaded.slots.clone();
     context.shared_slots = loaded.shared_slots.clone();
     context.stated_result = loaded.stated_result;
-    context.settle_frame(
-        &loaded.frame,
-        if function.is_empty() { lines } else { function },
-    );
     context.plan_slots(if function.is_empty() { lines } else { function });
     let signature = loaded.signature.clone();
     let result = signature
@@ -2845,8 +2827,7 @@ impl Context<'_> {
                 },
             );
         }
-        // Frame slots a debug file names, those of a PDB with the code they
-        // hold the variable in.
+        // Frame slots a debug file names.
         for slot in value["slots"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
             let (Some(offset), Some(name), Ok(ty)) = (
                 slot["offset"].as_i64(),
@@ -2860,20 +2841,10 @@ impl Context<'_> {
                 ty,
                 source: source.clone(),
             };
-            let Some(live) = slot["live"].as_array() else {
-                if let Some(other) = self.slots.insert(offset, var)
-                    && other.name.as_deref() != Some(name)
-                {
-                    self.shared_slots.insert(offset);
-                }
-                continue;
-            };
-            let live: Option<Vec<(u64, u64)>> = live
-                .iter()
-                .map(|range| Some((range[0].as_u64()?, range[1].as_u64()?)))
-                .collect();
-            if let Some(live) = live {
-                self.frame.push(Placed { offset, var, live });
+            if let Some(other) = self.slots.insert(offset, var)
+                && other.name.as_deref() != Some(name)
+            {
+                self.shared_slots.insert(offset);
             }
         }
         Some((name, signature, source))

@@ -540,6 +540,8 @@ pub struct DebugInfo {
 /// The frame locals of one function.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Frame {
+    /// One past the function's last byte.
+    pub end: u64,
     pub locals: Vec<FrameLocal>,
 }
 
@@ -561,8 +563,6 @@ pub struct FrameSlot {
     pub name: String,
     pub ty: Ty,
     pub offset: i64,
-    /// [`FrameLocal::live`].
-    pub live: Option<Vec<(u64, u64)>>,
 }
 
 impl DebugInfo {

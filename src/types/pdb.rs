@@ -2280,7 +2280,10 @@ impl<'a> Ctx<'a> {
             }
         }
         let flagged = vars.iter().any(|v| v.param == Some(true));
-        let mut frame = Frame::default();
+        let mut frame = Frame {
+            end: func.high.unwrap_or(func.low),
+            locals: Vec::new(),
+        };
         for v in vars.iter().filter(|v| v.param != Some(true)) {
             let block = self.blocks.get(&v.scope).copied();
             if v.scope != proc_scope && block.is_none() || v.var.name.is_empty() {
