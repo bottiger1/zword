@@ -905,7 +905,7 @@ fn leftover_arguments(
 }
 
 /// The tables the function loads from an object, `uint64_t *T =
-/// *(uint64_t **)E;`, each declared once and never assigned again, with the
+/// *(uint64_t **)E;` or, of an object with a type, `= E->__vftable;`, each declared once and never assigned again, with the
 /// lines `E` still names that object on: all of them where it is not
 /// assigned again either, or else those after the load that run right after
 /// it, one by one, as far as nothing assigns it.
@@ -919,10 +919,13 @@ fn loaded_tables(lines: &[String]) -> Vec<Table> {
         let Some(rest) = line.trim_start().strip_prefix("uint64_t *") else {
             continue;
         };
-        let Some((table, object)) = rest.split_once(LOAD) else {
-            continue;
+        let loaded = match rest.split_once(LOAD) {
+            Some((table, object)) => object.strip_suffix(';').map(|object| (table, object)),
+            None => rest
+                .strip_suffix("->__vftable;")
+                .and_then(|rest| rest.split_once(" = ")),
         };
-        let Some(object) = object.strip_suffix(';') else {
+        let Some((table, object)) = loaded else {
             continue;
         };
         let object = match object
@@ -1122,7 +1125,7 @@ fn argument_registers(convention: crate::ir::CallConvention) -> &'static [&'stat
 /// The readable guess that a virtual call does not pass the table its
 /// target is loaded from: in `(*T[k])(o, a, T, ...)` (or `(**T)(...)`,
 /// slot 0), with `T` loaded from
-/// `o`'s first field, `T` and every argument after it move into a comment,
+/// `o`'s first field, and in `o->__vftable->name(o, a, T, ...)`, `T` and every argument after it move into a comment,
 /// `(*T[k])(o, a /*~ not passed: table pointer T, ... */)`, when what
 /// follows `T` is only `?` or the entry value of each position's own
 /// register (a value the function set past `T` makes `T` an argument),
@@ -1159,6 +1162,24 @@ fn table_pointers(lines: &mut [String], convention: Option<crate::ir::CallConven
     changed
 }
 
+/// The end of `(*T[k])`, slot k, or `(**T)`, slot 0, with `T` at `at`.
+fn slot_called(line: &str, at: usize, table: &str, ranges: &[Range<usize>]) -> Option<usize> {
+    let slot_zero = line[..at].ends_with("(**");
+    let close = closing(line, if slot_zero { at - 3 } else { at - 2 }, ranges)?;
+    let inner = &line[at + table.len()..close];
+    let indexed = if slot_zero {
+        inner.is_empty()
+    } else {
+        inner.len() > 2
+            && inner.starts_with('[')
+            && inner.ends_with(']')
+            && inner[1..inner.len() - 1]
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b'x')
+    };
+    indexed.then_some(close + 1)
+}
+
 /// [`table_pointers`] on the first call through `table` in `line` at or
 /// after `*from` that passes it; `*from` moves past each call looked at.
 fn table_call(
@@ -1168,37 +1189,38 @@ fn table_call(
     registers: &[&str],
     from: &mut usize,
 ) -> Option<String> {
+    const NAMED: &str = "->__vftable->";
     loop {
         let ranges = code_ranges(line);
-        // `(*T[k])`, slot k, or `(**T)`, slot 0.
-        let at = identifier_places(line, table, &ranges)
+        let (at, named) = identifier_places(line, table, &ranges)
             .into_iter()
-            .find(|&at| {
+            .map(|at| (at, false))
+            .chain(
+                identifier_places(line, object, &ranges)
+                    .into_iter()
+                    .map(|at| (at, true)),
+            )
+            .filter(|&(at, named)| {
                 at >= *from
-                    && at >= 2
-                    && (&line[at - 2..at] == "(*" || (at >= 3 && &line[at - 3..at] == "(**"))
-            })?;
-        *from = at + table.len();
-        let slot_zero = at >= 3 && &line[at - 3..at] == "(**";
-        let start = if slot_zero { at - 3 } else { at - 2 };
-        let Some(callee_close) = closing(line, start, &ranges) else {
-            continue;
-        };
-        let inner = &line[at + table.len()..callee_close];
-        let indexed = if slot_zero {
-            inner.is_empty()
+                    && if named {
+                        line[at + object.len()..].starts_with(NAMED)
+                    } else {
+                        line[..at].ends_with("(*") || line[..at].ends_with("(**")
+                    }
+            })
+            .min()?;
+        let open = if named {
+            let name = at + object.len() + NAMED.len();
+            *from = name;
+            let length = line[name..].bytes().take_while(|b| ident_byte(*b)).count();
+            (length > 0).then_some(name + length)
         } else {
-            inner.len() > 2
-                && inner.starts_with('[')
-                && inner.ends_with(']')
-                && inner[1..inner.len() - 1]
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() || b == b'x')
+            *from = at + table.len();
+            slot_called(line, at, table, &ranges)
         };
-        let open = callee_close + 1;
-        if !indexed || line.as_bytes().get(open) != Some(&b'(') {
+        let Some(open) = open.filter(|&open| line.as_bytes().get(open) == Some(&b'(')) else {
             continue;
-        }
+        };
         let Some(close) = closing(line, open, &ranges) else {
             continue;
         };
