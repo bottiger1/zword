@@ -6210,6 +6210,12 @@ impl Printer<'_> {
                     offset: private.offset,
                 }),
             });
+        if line.frame_store.is_none()
+            && let [(bind, _)] = results.as_slice()
+            && after.is_empty()
+        {
+            line.frame_store = self.held(*bind);
+        }
         self.push(line);
         if function.atomic(id).is_some() {
             self.atomic_done = Some(id);
@@ -6260,8 +6266,24 @@ impl Printer<'_> {
                 line.text.push(')');
             }
             line.text.push(';');
+            line.frame_store = self.held(bind);
             self.push(line);
         }
+    }
+
+    /// The frame slots the code keeps `value` in, which the text shows as
+    /// its variable alone.
+    fn held(&self, value: ValueId) -> Option<FrameStore> {
+        let mut slots: Vec<(i64, i64)> = self
+            .function
+            .parked_in
+            .iter()
+            .filter(|(held, ..)| *held == value)
+            .map(|&(_, offset, size)| (offset, size))
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        (!slots.is_empty()).then_some(FrameStore::Held { slots })
     }
 
     /// The function's last top-level node and its block, when it is a
@@ -6400,6 +6422,9 @@ impl Printer<'_> {
                 let mut line = Line::new(indent);
                 self.assignment(&mut line, statement);
                 line.text.push(';');
+                if let Stmt::Assign { value, .. } = statement {
+                    line.frame_store = self.held(*value);
+                }
                 self.push(line);
             }
             Stmt::Move { dst, src } => {
