@@ -5,8 +5,10 @@
 #include <emmintrin.h>
 #ifdef _MSC_VER
 #define API extern "C" __declspec(dllexport) __declspec(noinline)
+#define INNER static __declspec(noinline)
 #else
 #define API extern "C" __attribute__((visibility("default"), noinline))
+#define INNER static __attribute__((noinline))
 #endif
 
 struct Ray {
@@ -225,4 +227,36 @@ API float lane_handed_on(float *a, float x) {
     float lane = _mm_cvtss_f32(_mm_movehl_ps(v, v));
     a[9] = other_root(lane) + x;
     return lane;
+}
+
+/* Under the Microsoft convention the arguments from the fifth on are on the
+   stack, and the callee reads these as numbers. */
+INNER float weighted(float a, float b, float c, float d, float e, float f, float g) {
+    return a * b + c * d + e * f - g;
+}
+
+API float numbers_on_the_stack(const float *p) {
+    return weighted(p[1], p[2], p[3], p[4], p[0] * p[5], p[6] + p[0], p[0] - p[7]) + 1.0f;
+}
+
+/* The fifth argument is an integer: the bits of a number. */
+INNER int mixed(float a, float b, float c, float d, int e) {
+    return (int)(a * b + c * d) ^ e;
+}
+
+API int bits_on_the_stack(const float *p) {
+    return mixed(p[1], p[2], p[3], p[4], bits_of(p[0] * p[5])) + 1;
+}
+
+/* An unsigned 64-bit integer has no conversion instruction. */
+API float unsigned_to_float(uint64_t x) { return (float)x; }
+API void unsigned_to_double(double *out, const uint64_t *x) { *out = (double)*x * 0.5; }
+
+/* What a ceiling is without SSE4.1: one more than the integer unless the
+   number is negative. The sign is taken from a pair of lanes. */
+API double step_up(double x) {
+    __m128d v = _mm_set_sd(x);
+    int64_t n = _mm_cvttsd_si64(v);
+    if (n == INT64_MIN || (double)n == x) return x;
+    return (double)(n + ((_mm_movemask_pd(_mm_unpacklo_pd(v, v)) & 1) ^ 1));
 }

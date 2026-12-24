@@ -230,3 +230,26 @@ fn a_lane_handed_to_a_call_is_still_returned() {
         );
     }
 }
+
+/// Microsoft x64 hands the arguments from the fifth on over on the stack.
+/// Where the callee computes with them they are numbers in the call as they
+/// are in its header; an integer parameter takes the bits of one.
+#[test]
+fn numbers_on_the_stack_are_handed_over_as_numbers() {
+    let store = fixtures::Scratch::new("scalar_floats_stack");
+    let text = body(&store.0, "msvc_o2.dll", "numbers_on_the_stack").join("\n");
+    let call = text.lines().find(|line| line.contains(" sub_"));
+    let call = call.unwrap_or_else(|| panic!("no call\n{text}"));
+    assert_eq!(call.matches("/*float*/").count(), 7, "{text}");
+    assert!(!text.contains("_bits("), "{text}");
+    let callee = &call[call.find("sub_").unwrap_or(0)..];
+    let callee = callee[..callee.find('(').unwrap_or(0)].replace("sub_", "0x");
+    let header = body(&store.0, "msvc_o2.dll", &callee).swap_remove(0);
+    for slot in ["float stack_28", "float stack_30", "float stack_38"] {
+        assert!(header.contains(slot), "{header}");
+    }
+
+    let text = body(&store.0, "msvc_o2.dll", "bits_on_the_stack").join("\n");
+    assert_eq!(text.matches("/*float*/").count(), 4, "{text}");
+    assert_eq!(text.matches("__float_bits(").count(), 1, "{text}");
+}

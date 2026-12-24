@@ -115,6 +115,11 @@ pub struct BodyReads {
     /// As [`Self::stack_wide`], for loads past the low 8 and the low 16
     /// bits of a slot.
     pub stack_wide_narrow: [u32; 2],
+    /// Stack parameter slots the body computes with as a `float`: scalar
+    /// single-precision instructions take each some way, every access of it
+    /// reads its low 32 bits into an XMM register, and no address of the
+    /// frame that is used as a value reaches it.
+    pub stack_single: u32,
     /// Whether some exit jumps through a pointer to a destination the body
     /// does not know, which may load any stack argument the body's caller
     /// wrote (the reads above are a lower bound there).
@@ -2506,6 +2511,113 @@ fn unlifted_stack_reads(
     }
 }
 
+/// The stack parameters of [`BodyReads::stack_single`].
+fn single_stack_reads(
+    reads: &BodyReads,
+    ir: &crate::ir::FunctionIr,
+    build: &ssa_build::Build,
+    convention: CallConvention,
+    vector_reads: &[super::register_flow::VectorRead],
+) -> u32 {
+    let candidates = reads.stack & !reads.stack_stored & !reads.stack_wide;
+    let function = &build.function;
+    let (Some(bindings), Some(base), Some(root)) = (
+        &build.bindings,
+        incoming_stack_base(convention),
+        stack_pointer(convention),
+    ) else {
+        return 0;
+    };
+    if candidates == 0 || reads.unknown_exit || !reads.stack_forwarded.is_empty() {
+        return 0;
+    }
+    let register = |name: &str| {
+        function
+            .vars
+            .iter()
+            .position(|var| matches!(&var.variable, Variable::Register { root } if root == name))
+    };
+    let Some(sp) = register(root) else {
+        return 0;
+    };
+    let offsets = entry_offsets(function, sp);
+    let word = stack_argument_slot_bytes(convention);
+    // The bases of each instruction's operands, from the entry stack pointer.
+    let mut bases: HashMap<(u64, usize), i64> = HashMap::new();
+    for &(instruction, var, reach) in &bindings.reads {
+        if let ssa_build::Reach::Value(value) = reach
+            && let Some(offset) = offsets.get(value as usize).copied().flatten()
+            && let Some(insn) = function.insns.get(instruction as usize)
+        {
+            bases.insert((insn.address, usize::from(var)), offset);
+        }
+    }
+    let (mut single, mut other) = (0u32, 0u32);
+    for read in super::register_flow::operand_reads(ir) {
+        let Some(relative) = register(read.base)
+            .and_then(|var| bases.get(&(read.address, var)))
+            .and_then(|offset| offset.checked_add(read.offset)?.checked_sub(base))
+            .filter(|relative| *relative >= 0)
+        else {
+            continue;
+        };
+        let last = (relative + i64::from(read.bytes).max(1) - 1) / word;
+        let slots = (relative / word..=last.min(MAX_STACK_ARGUMENTS as i64 - 1))
+            .fold(0, |mask, slot| mask | 1 << slot);
+        let lane = relative % word == 0
+            && read.bytes == 4
+            && vector_reads
+                .binary_search_by_key(&read.address, |vector| vector.address)
+                .is_ok();
+        if !lane {
+            other |= slots;
+        } else if read.single {
+            single |= slots;
+        }
+    }
+    let mut found = candidates & single & !other;
+    // The text keeps a slot memory that an address the function uses as a
+    // value may reach (`home_space::stack_parameters`).
+    let mut reached = |id: ValueId| {
+        if let Some(at) = offsets.get(id as usize).copied().flatten()
+            && !matches!(function.value(id).op, Op::LiveIn(_))
+        {
+            for slot in 0..MAX_STACK_ARGUMENTS as i64 {
+                if (0..=base + (slot + 1) * word).contains(&at) {
+                    found &= !(1 << slot);
+                }
+            }
+        }
+    };
+    for value in &function.values {
+        match &value.op {
+            Op::Load { .. } => {}
+            Op::Store { v, .. } => reached(*v),
+            Op::Call(site) => {
+                for arg in &site.args {
+                    if !matches!(arg.loc, super::hir::ArgLoc::Register(var) if usize::from(var) == sp)
+                    {
+                        reached(arg.value);
+                    }
+                }
+            }
+            Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b)
+                if matches!(function.value(*a).op, Op::Const(_))
+                    || matches!(function.value(*b).op, Op::Const(_)) => {}
+            // An index may lead anywhere.
+            Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b)
+                if [a, b]
+                    .iter()
+                    .any(|&&id| offsets.get(id as usize).copied().flatten().is_some()) =>
+            {
+                return 0;
+            }
+            op => op.for_each_operand(&mut reached),
+        }
+    }
+    found
+}
+
 /// The stores among `stored` that spill the variable arguments of a
 /// Microsoft x64 variadic function into the home space for `va_start`
 /// ([`super::home_space::variadic_spills`]): the registers are then what a
@@ -3472,6 +3584,9 @@ fn analyze_within(
         reads.late = Arc::new(late);
     }
     unlifted_stack_reads(&mut reads, &build, convention, &vector_reads);
+    if convention == CallConvention::MicrosoftX64 && !vector_reads.is_empty() {
+        reads.stack_single = single_stack_reads(&reads, &ir, &build, convention, &vector_reads);
+    }
     reads.unfollowed = !graph_whole
         || build.function.blocks.iter().any(|block| match &block.term {
             Terminator::IndirectJump { targets, .. } => targets.is_empty(),
@@ -5330,7 +5445,8 @@ pub fn resolve_stack_reads(
 /// 0 to 31, and, from bit 32 and bit 48, the slots known to be loaded
 /// within their low 16 and low 8 bits ([`BodyReads::stack_wide_narrow`]
 /// inverted), so that an answer that knows only the 32-bit mask says no
-/// narrower slot is known.
+/// narrower slot is known. From bit 16, the slots `entry` itself computes
+/// with as a `float` ([`BodyReads::stack_single`]).
 pub fn resolve_stack_widths(
     entry: u64,
     mut body: impl FnMut(u64) -> Option<BodyReads>,
@@ -5375,7 +5491,8 @@ pub fn resolve_stack_widths(
     let wide = resolve(|reads| reads.stack_wide)?;
     let wide16 = resolve(|reads| reads.stack_wide_narrow[1]).unwrap_or(ALL);
     let wide8 = resolve(|reads| reads.stack_wide_narrow[0]).unwrap_or(ALL);
-    Some(pack_stack_widths(wide, wide16, wide8))
+    let single = body(entry).map_or(0, |reads| reads.stack_single & ALL & !wide);
+    Some(pack_stack_widths(wide, wide16, wide8) | u64::from(single) << 16)
 }
 
 /// An answer of [`resolve_stack_widths`] from the slots loaded past their
@@ -5395,6 +5512,12 @@ pub fn stack_slot_within(widths: u64, slot: usize, bits: u32) -> bool {
             8 => widths >> 48 & (1 << slot) != 0,
             _ => false,
         }
+}
+
+/// Whether an answer of [`resolve_stack_widths`] says the function computes
+/// with stack parameter `slot` as a `float`.
+pub fn stack_slot_single(widths: u64, slot: usize) -> bool {
+    slot < MAX_STACK_ARGUMENTS && widths >> 16 & (1 << slot) != 0
 }
 
 /// Whether the function at `entry`, or one it jumps to in tail position

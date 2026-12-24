@@ -5901,13 +5901,14 @@ fn ordered_arguments(
 /// or a callee nothing is known of, which the convention says reads no
 /// more of an 8-, 16- or 32-bit argument than its width.
 /// A store narrower than the slot leaves the bytes above it as they were,
-/// which nothing here knows. Also the positions before it that the second
-/// rule admits, which the text marks with the width the callee reads
+/// which nothing here knows. A slot the callee computes with as a `float`
+/// takes one: its position becomes a floating-point argument. Also the
+/// positions before the one returned that the second rule admits, which the text marks with the width the callee reads
 /// (`RecoveredCall::low_stack`).
 fn narrow_stack_argument(
     function: &Function,
     site: &CallSite,
-    args: &[RecoveredArg],
+    args: &mut [RecoveredArg],
     prototype: Option<Prototype>,
     callees: &dyn CalleeSource,
 ) -> (Option<usize>, Vec<(usize, u32)>) {
@@ -5943,7 +5944,7 @@ fn narrow_stack_argument(
         });
     let mut widths = None;
     let mut low = Vec::new();
-    for (position, arg) in args.iter().enumerate() {
+    for (position, arg) in args.iter_mut().enumerate() {
         let ArgPlace::Stack { offset } = arg.place else {
             continue;
         };
@@ -5965,6 +5966,12 @@ fn narrow_stack_argument(
             reads_address(function, site, convention)
                 .and_then(|address| callees.stack_argument_widths(address, convention))
         });
+        if bits == 32
+            && widths.is_some_and(|widths| super::callee_reads::stack_slot_single(widths, index))
+        {
+            arg.float = Some(FloatLane::Float);
+            continue;
+        }
         // Without an answer, the convention's: a compiler stores part of
         // a slot only for a parameter that narrow, and the bits above it
         // are undefined to the callee (docs/pseudocode-semantics.md).
@@ -7773,7 +7780,7 @@ fn describe(
         arity = Source::Summary;
     }
     let handed_on = handed_on_to_variadic(function, site, prototype, &args, callees);
-    let (narrow, low_stack) = narrow_stack_argument(function, site, &args, prototype, callees);
+    let (narrow, low_stack) = narrow_stack_argument(function, site, &mut args, prototype, callees);
     let narrow_stack = narrow.is_some() || (stale.0 != 0 && !stale_stack);
     if let Some(position) = narrow {
         args.truncate(position);

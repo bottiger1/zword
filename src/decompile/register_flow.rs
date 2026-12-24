@@ -292,6 +292,154 @@ pub fn vector_reads(ir: &FunctionIr) -> Vec<VectorRead> {
     found
 }
 
+/// Bytes of memory an instruction reads or whose address it takes, `[base +
+/// offset]` with nothing else in the address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OperandRead {
+    pub address: u64,
+    pub base: &'static str,
+    pub offset: i64,
+    pub bytes: u32,
+    /// They are the operand of scalar single-precision arithmetic or of a
+    /// comparison, or MOVSS loads them and such an instruction takes them
+    /// from the register on some path.
+    pub single: bool,
+}
+
+/// The [`OperandRead`]s of `ir`, by instruction address.
+pub fn operand_reads(ir: &FunctionIr) -> Vec<OperandRead> {
+    let mut factory = InstructionInfoFactory::new();
+    let blocks: Vec<Vec<Option<Instruction>>> = ir
+        .blocks
+        .iter()
+        .map(|block| block.instructions.iter().map(decode).collect())
+        .collect();
+    let mut found = Vec::new();
+    for (index, block) in blocks.iter().enumerate() {
+        for (at, decoded) in block.iter().enumerate() {
+            let Some(decoded) = decoded else {
+                continue;
+            };
+            for memory in factory.info(decoded).used_memory() {
+                if memory.index() != Register::None
+                    || !memory.base().is_gpr64()
+                    || matches!(memory.segment(), Register::FS | Register::GS)
+                    || matches!(memory.access(), OpAccess::Write | OpAccess::None)
+                {
+                    continue;
+                }
+                let loaded = decoded.op_register(0);
+                found.push(OperandRead {
+                    address: decoded.ip(),
+                    base: GENERAL[memory.base().number()],
+                    offset: memory.displacement() as i64,
+                    bytes: memory.memory_size().size() as u32,
+                    single: takes_single(decoded.mnemonic())
+                        || matches!(decoded.mnemonic(), Mnemonic::Movss | Mnemonic::Vmovss)
+                            && loaded.is_xmm()
+                            && taken_as_single(ir, &blocks, (index, at + 1), loaded),
+                });
+            }
+        }
+    }
+    found.sort_unstable_by_key(|read| read.address);
+    found
+}
+
+/// Whether the source operand of the instruction is one `float`.
+fn takes_single(mnemonic: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(
+        mnemonic,
+        Addss
+            | Subss
+            | Mulss
+            | Divss
+            | Minss
+            | Maxss
+            | Sqrtss
+            | Comiss
+            | Ucomiss
+            | Cvtss2sd
+            | Cvtss2si
+            | Cvttss2si
+            | Vaddss
+            | Vsubss
+            | Vmulss
+            | Vdivss
+            | Vminss
+            | Vmaxss
+            | Vsqrtss
+            | Vcomiss
+            | Vucomiss
+            | Vcvtss2sd
+            | Vcvtss2si
+            | Vcvttss2si
+    )
+}
+
+/// Whether, on some path from the instruction `from` (block and index), a
+/// scalar single-precision instruction takes the low lane of `register`
+/// before anything writes it. Copies are not followed.
+fn taken_as_single(
+    ir: &FunctionIr,
+    blocks: &[Vec<Option<Instruction>>],
+    from: (usize, usize),
+    register: Register,
+) -> bool {
+    let places = places(ir);
+    let mut factory = InstructionInfoFactory::new();
+    let mut seen = BTreeSet::new();
+    let mut work = vec![from];
+    'paths: while let Some((index, start)) = work.pop() {
+        for decoded in &blocks[index][start..] {
+            let Some(decoded) = decoded else {
+                continue 'paths;
+            };
+            let named = (0..decoded.op_count()).any(|at| {
+                decoded.op_kind(at) == OpKind::Register && decoded.op_register(at) == register
+            });
+            if named && takes_single(decoded.mnemonic()) {
+                // The conversions and the square root write their first
+                // operand without reading it.
+                let info = factory.info(decoded);
+                if info.used_registers().iter().any(|used| {
+                    used.register() == register
+                        && matches!(
+                            used.access(),
+                            OpAccess::Read | OpAccess::ReadWrite | OpAccess::CondRead
+                        )
+                }) && !(decoded.op_register(0) == register
+                    && decoded.op_register(1) != register
+                    && matches!(decoded.mnemonic(), Mnemonic::Sqrtss | Mnemonic::Cvtss2sd))
+                {
+                    return true;
+                }
+            }
+            let writes = factory.info(decoded).used_registers().iter().any(|used| {
+                used.register().full_register() == register.full_register()
+                    && !matches!(used.access(), OpAccess::Read | OpAccess::CondRead)
+            });
+            if writes
+                || matches!(
+                    decoded.flow_control(),
+                    FlowControl::Call | FlowControl::IndirectCall
+                )
+            {
+                continue 'paths;
+            }
+        }
+        for next in &ir.blocks[index].successors {
+            if let Some(&next) = places.get(next)
+                && seen.insert(next)
+            {
+                work.push((next, 0));
+            }
+        }
+    }
+    false
+}
+
 /// The registers a call hands back as the IR says (a stack probe's).
 fn handed_back(source: &InstructionIr) -> Registers {
     crate::callee_effects::kept_registers(&source.effects)
