@@ -1532,7 +1532,8 @@ fn keyword_before(line: &str, at: usize) -> bool {
 pub(super) const UNCLAIMED: &str = "/*?*/ ";
 
 /// The line of the function's declaration: the first line that starts a
-/// definition (`T name(...) {`) at the left margin, perhaps claiming no
+/// definition (`T name(...) {`, also `struct T *name(...) {`, which no
+/// definition of a structure looks like) at the left margin, perhaps claiming no
 /// return type ([`UNCLAIMED`]) and noting the bits of a floating-point
 /// result (`/*double*/ uint64_t`).
 pub(super) fn declaration(lines: &[String]) -> Option<usize> {
@@ -1543,8 +1544,6 @@ pub(super) fn declaration(lines: &[String]) -> Option<usize> {
             .find_map(|note| line.strip_prefix(note))
             .unwrap_or(line);
         !line.starts_with([' ', '\t', '/', '}'])
-            && !line.starts_with("struct ")
-            && !line.starts_with("union ")
             && !line.starts_with("typedef ")
             && !line.starts_with("extern ")
             && line.ends_with(") {")

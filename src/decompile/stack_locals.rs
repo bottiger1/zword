@@ -480,6 +480,21 @@ fn typed(occurrences: &[&Occurrence]) -> Option<Vec<(i64, String, i64)>> {
         .collect()
 }
 
+/// The accesses of `occurrences` whose size the spelling says; the others
+/// name the whole object of a slot.
+fn sized(occurrences: &[&Occurrence]) -> Vec<(i64, String, i64)> {
+    occurrences
+        .iter()
+        .filter_map(|occurrence| match &occurrence.kind {
+            Kind::Access {
+                spelling,
+                bytes: Some(bytes),
+            } => Some((occurrence.offset, spelling.clone(), *bytes)),
+            _ => None,
+        })
+        .collect()
+}
+
 fn is_stored(lines: &[String], occurrence: &Occurrence) -> bool {
     needs_place(&lines[occurrence.line], &occurrence.span)
 }
@@ -615,7 +630,17 @@ pub(super) fn caller(
         match &occurrence.kind {
             Kind::Access { bytes, .. } => {
                 let Some(bytes) = bytes else {
-                    return edits;
+                    // A type of the program: what the text writes for the
+                    // object a call takes by reference. No object of the
+                    // home space reaches past its slot ([`HOME`]).
+                    let referred = (8..home_end).contains(&offset)
+                        && offset % 8 == 0
+                        && facts.addresses.contains(&offset)
+                        && needs_place(line, &occurrence.span);
+                    if !referred {
+                        return edits;
+                    }
+                    continue;
                 };
                 if offset < 8
                     || slot(offset) != slot(offset + bytes - 1)
@@ -721,9 +746,7 @@ pub(super) fn caller(
         let mut members = Vec::new();
         for &at in run {
             let uses = of(at);
-            let Some(accesses) = typed(&uses) else {
-                return Edits::default();
-            };
+            let accesses = sized(&uses);
             let variable = Storage::slot(&accesses, at);
             let prefix = if uses.is_empty() && !escaped.contains(&at) {
                 "pad"
