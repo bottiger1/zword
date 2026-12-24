@@ -1,13 +1,15 @@
 #!/bin/sh
-# shapes.so: shapes.cpp built by g++ 14; shapes.dll: by MSVC 14.50 (cl.exe,
-# x64) under Wine with msvc-wine, without the C runtime. MSVC needs its
+# shapes.so, cast.so: built by g++ 14; shapes.dll, cast.dll: by MSVC 14.50
+# (cl.exe, x64) under Wine with msvc-wine, shapes.dll without the C runtime. MSVC needs its
 # bin/x64 on PATH and WINEPREFIX set.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here"
 g++-14 -O2 -fPIC -fvisibility=hidden -fno-tree-vectorize -shared -nostdlib \
     -Wl,--build-id=none -o shapes.so shapes.cpp
+g++-14 -O2 -fPIC -fvisibility=hidden -shared -s -Wl,--build-id=none -o cast.so cast.cpp
 cl /nologo /c /O2 /GS- /Brepro /Foshapes.obj shapes.cpp
 link /nologo /DLL /NOENTRY /NODEFAULTLIB /INCREMENTAL:NO /OPT:NOICF /OPT:NOREF \
     /Brepro /OUT:shapes.dll shapes.obj
-rm -f shapes.obj shapes.lib shapes.exp
+cl /nologo /O2 /EHs /GS- /MD /LD /Brepro cast.cpp /Fe:cast.dll /link /Brepro
+rm -f shapes.obj shapes.lib shapes.exp cast.obj cast.lib cast.exp

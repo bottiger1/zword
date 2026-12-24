@@ -2276,6 +2276,9 @@ fn decompile(session: &Session<'_>, answer: &Value, readable: bool) -> Option<Ad
         if !found.rows.is_empty() {
             value["vtables"] = json!(found.rows);
         }
+        if !found.types.is_empty() {
+            value["type_descriptors"] = json!(found.types);
+        }
         assumed = found.assumed;
     }
     if virtual_guesses > 0
@@ -2896,6 +2899,8 @@ fn virtual_layer(
 struct NamedVtables {
     /// A row of `classes.vtables` for each table the image proves.
     rows: Vec<Value>,
+    /// A row of `classes.type_descriptors` for each named one.
+    types: Vec<Value>,
     /// The tables only assumed to be vtables: `Dog::vftable (g_4038)`.
     assumed: Vec<String>,
     /// How many places print one.
@@ -2934,7 +2939,8 @@ fn vtable_form(table: &super::Vtable) -> bool {
 /// Name the vtables whose address the returned lines print as an unnamed
 /// data object (`&g_1801caee0`), in `texts`: `&Dog::vftable`. Only a table
 /// proven to be one is named ([`vtable_basis`]), and with `assume` also one
-/// that has the form ([`vtable_form`]).
+/// that has the form ([`vtable_form`]). The type descriptor of a class, which
+/// is its `type_info` object, prints as `&typeid(Dog)` ([`type_info_name`]).
 fn vtable_names(
     session: &Session<'_>,
     lines: &[crate::decompile::SourceLine],
@@ -2973,7 +2979,10 @@ fn vtable_names(
     let mut named = 0usize;
     for (position, address, printed) in places {
         let Some((name, _)) = names.entry(address).or_insert_with(|| {
-            let table = &model.vtables[*model.by_address.get(&address)?];
+            let Some(&table) = model.by_address.get(&address) else {
+                return Some((type_info_name(&model, address)?, None));
+            };
+            let table = &model.vtables[table];
             let basis = vtable_basis(&model, table);
             if basis.is_none() && !(assume && vtable_form(table)) {
                 return None;
@@ -3014,11 +3023,18 @@ fn vtable_names(
         return None;
     }
     let mut rows = Vec::new();
+    let mut types = Vec::new();
     let mut assumed = Vec::new();
     for (address, name) in names {
         let Some((name, basis)) = name.filter(|_| shown.contains(&address)) else {
             continue;
         };
+        if !model.by_address.contains_key(&address) {
+            if types.len() < MAX_ROWS {
+                types.push(json!({"address": hex(address), "name": name}));
+            }
+            continue;
+        }
         let Some(basis) = basis else {
             assumed.push(format!("{name} (g_{address:x})"));
             continue;
@@ -3037,9 +3053,27 @@ fn vtable_names(
     }
     Some(NamedVtables {
         rows,
+        types,
         assumed,
         places: named,
     })
+}
+
+/// `typeid(Dog)` for the `type_info` object at `address`: the class's MSVC
+/// type descriptor or Itanium typeinfo object. None where another object of
+/// the image describes a class of the same name (two translation units may
+/// each have an `(anonymous namespace)::Dog`), or may.
+fn type_info_name(model: &ClassModel, address: u64) -> Option<String> {
+    let mut described = model
+        .classes
+        .iter()
+        .filter(|class| class.type_info == Some(address));
+    let class = described.next().filter(|_| described.next().is_none())?;
+    let shown = shown_class(class)?;
+    let shared = model.classes.iter().any(|other| {
+        other.type_info != Some(address) && shown_class(other).is_some_and(|name| name == shown)
+    });
+    (!shared && model.vtables.len() < super::MAX_VTABLES).then(|| format!("typeid({shown})"))
 }
 
 /// The name of the vtable whose first slot is at `address`, when the RTTI

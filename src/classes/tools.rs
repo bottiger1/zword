@@ -72,10 +72,11 @@ pub(crate) fn prepared(
     Ok(obtain(session, &index, refs.as_deref())?.map(|model| (index, model)))
 }
 
-/// Whether one of `addresses` may be that of a vtable with RTTI, without any
-/// index: the word before such a table points to the class's type
-/// information, so it is in the file and either no zero or one the loader
-/// writes. True where the image does not say.
+/// Whether one of `addresses` may be that of a vtable with RTTI or of an MSVC
+/// type descriptor, without any index: the word before such a table points
+/// to the class's type information, so it is in the file and either no zero
+/// or one the loader writes; a descriptor has a zero word and a decorated
+/// name after its first word. True where the image does not say.
 pub(crate) fn may_hold_vtable(session: &Session<'_>, addresses: impl Iterator<Item = u64>) -> bool {
     let Ok(Ok((snapshot, image))) = session.image() else {
         return true;
@@ -85,6 +86,14 @@ pub(crate) fn may_hold_vtable(session: &Session<'_>, addresses: impl Iterator<It
     }
     let mut zeros = Vec::new();
     for address in addresses {
+        if image.info.format == "pe"
+            && let Some(after) = address.checked_add(8)
+            && image
+                .read_mapped_bytes(after, 11)
+                .is_ok_and(|read| read.bytes == *b"\0\0\0\0\0\0\0\0.?A")
+        {
+            return true;
+        }
         let Some(word) = address.checked_sub(8) else {
             continue;
         };
