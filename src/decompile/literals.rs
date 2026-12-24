@@ -25,7 +25,7 @@
 //! The work is bounded per function: at most [`MAX_CONSTANTS`] constants
 //! are looked up and at most [`MAX_BYTES`] section bytes read.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use super::address_constants::AddressModel;
@@ -185,17 +185,13 @@ pub struct Shown {
     /// Plain text after the token: the address, and for a cut string its
     /// length.
     pub comment: String,
-    /// The string literal and its comment for a call the constant is passed
-    /// to, where every other use prints the address: some use reads the
-    /// address itself (`Uses::identity`), and a literal is another object.
-    pub handed: Option<(String, String)>,
 }
 
 impl Shown {
-    /// Say in the comment after the address which string is there, and print
-    /// that string where the constant is passed to a call, unless what the
-    /// call was given `returns` to be compared with the address.
-    pub(crate) fn hold(&mut self, literal: &Literal, returns: bool) {
+    /// Say in the comment after the address which string is there. The text
+    /// is the address: some use reads it (`Uses::identity`), and a literal is
+    /// another object.
+    pub(crate) fn hold(&mut self, literal: &Literal) {
         let mut text = literal.text.clone();
         if let Some(length) = literal.truncated {
             let _ = write!(text, ", truncated, {length} bytes");
@@ -204,7 +200,6 @@ impl Shown {
             Some(comment) => format!("{comment}, {text} */"),
             None => format!(" /* {text} */"),
         };
-        self.handed = (!returns).then(|| (literal.text.clone(), literal.place(self.address)));
     }
 }
 
@@ -356,7 +351,6 @@ impl Constants {
                     shape: Shape::Name,
                     address,
                     comment: String::new(),
-                    handed: None,
                 };
                 if uses.argument {
                     self.shown.insert(id, shown);
@@ -378,7 +372,6 @@ impl Constants {
                     shape: Shape::Name,
                     address,
                     comment: " /* inferred function start */".to_owned(),
-                    handed: None,
                 };
                 self.shown.insert(id, shown);
                 continue;
@@ -427,7 +420,6 @@ impl Constants {
                     } else {
                         format!(" /* {whole:#x} */")
                     },
-                    handed: None,
                 },
             );
         }
@@ -554,9 +546,6 @@ pub(crate) struct Uses {
     /// Some use reads the address itself, not what is there: a comparison
     /// with anything but null, arithmetic, a switch. No literal stands for it.
     pub identity: bool,
-    /// Such a use may read what a call the address was passed to gives back
-    /// (`comes_back`): the call takes the address too.
-    pub returns: bool,
     /// Any other use: the constant is not read as a pointer.
     pub other: bool,
 }
@@ -625,24 +614,15 @@ pub(crate) fn resolve_hooked(
         .into_iter()
         .filter_map(|id| Some((id, candidate(function, id)?, classify(function, &users, id))))
         .collect();
-    // An address is one object, whichever constant of it the uses read.
+    // An address is one object, whichever constant of it the uses read. A call
+    // takes it too: what the function compares may be what a call was given,
+    // `find(key, NONE) == NONE`, an iteration or a recursion later as well.
     let identities: HashSet<u64> = (candidates.iter())
         .filter(|(_, _, uses)| uses.identity)
         .map(|&(_, address, _)| address)
         .collect();
-    let mut passed: BTreeMap<u64, Vec<ValueId>> = BTreeMap::new();
-    for (id, address, uses) in &mut candidates {
-        uses.identity |= identities.contains(address);
-        if uses.identity {
-            passed.entry(*address).or_default().push(*id);
-        }
-    }
-    let returning: HashSet<u64> = (passed.into_iter())
-        .filter(|(_, ids)| comes_back(function, &users, ids))
-        .map(|(address, _)| address)
-        .collect();
     for (_, address, uses) in &mut candidates {
-        uses.returns = returning.contains(address);
+        uses.identity |= identities.contains(address);
     }
     for (id, address, uses) in candidates {
         if uses.other {
@@ -697,11 +677,14 @@ pub(crate) fn resolve_hooked(
             (string, None)
         };
         if let Some(literal) = string {
-            let comment = literal.place(address);
             let text = if uses.value || uses.compare {
                 format!("(uint{bits}_t){}", literal.text)
             } else {
                 literal.text
+            };
+            let comment = match literal.truncated {
+                Some(length) => format!(" /* {address:#x}, truncated, {length} bytes */"),
+                None => format!(" /* {address:#x} */"),
             };
             out.stats.strings += 1;
             out.shown.insert(
@@ -711,14 +694,13 @@ pub(crate) fn resolve_hooked(
                     shape: Shape::String,
                     address,
                     comment,
-                    handed: None,
                 },
             );
             continue;
         }
         let hold = |mut shown: Shown| {
             if let Some(literal) = &held {
-                shown.hold(literal, uses.returns);
+                shown.hold(literal);
             }
             shown
         };
@@ -771,7 +753,6 @@ pub(crate) fn resolve_hooked(
                 shape: Shape::Name,
                 address,
                 comment: format!(" /* {address:#x} */"),
-                handed: None,
             }),
         );
     }
@@ -812,7 +793,6 @@ fn function_name(
         shape: Shape::Name,
         address,
         comment,
-        handed: None,
     })
 }
 
@@ -1018,82 +998,6 @@ fn classify(function: &Function, users: &HashMap<ValueId, Vec<User>>, id: ValueI
     uses
 }
 
-/// Whether a use that reads the address the constants `ids` hold may meet
-/// what a call it was passed to gave back: `find(key, NONE) == NONE`. The
-/// reader's operands come from that call, or from a call or a load after it on
-/// a path without a back edge.
-fn comes_back(function: &Function, users: &HashMap<ValueId, Vec<User>>, ids: &[ValueId]) -> bool {
-    let mut calls = HashSet::new();
-    let mut sources = Vec::new();
-    // Every value that may be the address, loads of a place it is stored at
-    // included.
-    let mut stack = ids.to_vec();
-    let mut visited = HashSet::new();
-    while let Some(current) = stack.pop() {
-        if !visited.insert(current) {
-            continue;
-        }
-        for user in users.get(&current).into_iter().flatten() {
-            let User::Value(reader) = *user else {
-                sources.push(current);
-                continue;
-            };
-            match &function.value(reader).op {
-                Op::Phi { .. } | Op::Select { .. } | Op::Ext { .. } => stack.push(reader),
-                Op::Call(_) => {
-                    calls.insert(reader);
-                }
-                Op::Store { addr, v, .. } if *v == current => {
-                    for user in users.get(addr).into_iter().flatten() {
-                        if let User::Value(load) = *user
-                            && matches!(function.value(load).op, Op::Load { .. })
-                        {
-                            stack.push(load);
-                        }
-                    }
-                }
-                Op::Load { .. } | Op::Store { .. } => {}
-                _ => sources.push(reader),
-            }
-        }
-    }
-    if calls.is_empty() || sources.is_empty() {
-        return false;
-    }
-    let mut origins = HashSet::new();
-    let mut visited = HashSet::new();
-    while let Some(current) = sources.pop() {
-        if !visited.insert(current) {
-            continue;
-        }
-        match &function.value(current).op {
-            Op::Call(_) | Op::Load { .. } => {
-                origins.insert(current);
-            }
-            op => op.for_each_operand(|operand| sources.push(operand)),
-        }
-    }
-    // Blocks are in reverse postorder: an edge to a later one is no back edge.
-    let mut reached = vec![false; function.blocks.len()];
-    for (index, block) in function.blocks.iter().enumerate() {
-        let mut after = reached[index];
-        for id in &block.body {
-            after |= calls.contains(id);
-            if after && origins.contains(id) {
-                return true;
-            }
-        }
-        if after {
-            for &next in &block.succs {
-                if next as usize > index {
-                    reached[next as usize] = true;
-                }
-            }
-        }
-    }
-    false
-}
-
 /// Whether a value is the constant zero.
 fn null(function: &Function, id: ValueId) -> bool {
     matches!(function.value(id).op, Op::Const(constant) if constant.get() == 0)
@@ -1132,16 +1036,6 @@ pub struct Literal {
     /// The whole string's length in bytes, without its terminator, when
     /// the literal shows only its first [`MAX_SHOWN_CHARS`] characters.
     pub truncated: Option<usize>,
-}
-
-impl Literal {
-    /// The comment after the literal of the string at `address`.
-    fn place(&self, address: u64) -> String {
-        match self.truncated {
-            Some(length) => format!(" /* {address:#x}, truncated, {length} bytes */"),
-            None => format!(" /* {address:#x} */"),
-        }
-    }
 }
 
 /// The string that starts at `address`, from the bytes of its section.

@@ -293,7 +293,6 @@ pub(crate) fn resolve(
                         shape: Shape::Name,
                         address,
                         comment: String::new(),
-                        handed: None,
                     },
                 );
             }
@@ -406,7 +405,6 @@ fn shown(
             shape: Shape::String,
             address,
             comment: format!(" /* {address:#x} */"),
-            handed: None,
         });
     }
     match callees.address_name(address)? {
@@ -423,7 +421,6 @@ fn shown(
                 shape: Shape::Name,
                 address,
                 comment: format!(" /* {address:#x}, import thunk */"),
-                handed: None,
             })
         }
         // Only the code's own address of it: a computation may end anywhere.
@@ -433,7 +430,6 @@ fn shown(
             shape: Shape::Name,
             address,
             comment: " /* inferred function start */".to_owned(),
-            handed: None,
         }),
         AddressName::CfString(characters) => {
             let mut bytes = characters;
@@ -455,7 +451,6 @@ fn shown(
                 shape: Shape::String,
                 address,
                 comment: format!(" /* {address:#x} */"),
-                handed: None,
             })
         }
         AddressName::Data => {
@@ -464,14 +459,13 @@ fn shown(
                 shape: Shape::Name,
                 address,
                 comment: String::new(),
-                handed: None,
             };
             if let Some(text) = short {
                 let literal = super::literals::Literal {
                     text,
                     truncated: None,
                 };
-                shown.hold(&literal, uses.returns);
+                shown.hold(&literal);
             }
             Some(shown)
         }
