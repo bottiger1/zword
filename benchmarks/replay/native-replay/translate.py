@@ -893,7 +893,7 @@ def zword_unit(lines, abi, resolve, exits, jumps_via_rax=lambda name: False, kee
                 raise TranslationError(f"effect argument without a register: {a.strip()[:40]}")
             (outs if m.group(1) else reads).append((m.group(2), m.group(3).strip()))
         # A vector register's field holds all 128 bits.
-        fields = ", ".join(f".{r} = ({'zw_u128' if re.match(r'(xmm|v)[0-9]+$', r) else 'zr_u64'})({v})"
+        fields = ", ".join(f".{r} = ({'zw_u128' if re.match(r'((xmm|v)[0-9]+|src)$', r) else 'zr_u64'})({v})"
                            for r, v in reads)
         mask = " | ".join(f"ZW_HAS({r})" for r, _ in reads) or "0"
         state = f"zw_effect(\"{name[2:]}\", (zw_state){{{fields}{', ' if fields else ''}.set = {mask}}})"
