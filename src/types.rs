@@ -25,6 +25,7 @@ pub mod cli;
 pub mod debug;
 mod decides;
 mod decorated;
+mod decorated_params;
 pub mod dwarf;
 pub mod flow;
 mod frame_slots;

@@ -138,33 +138,23 @@ fn memorize<'a>(seen: &mut Vec<&'a str>, text: &'a str) {
     }
 }
 
-/// The qualified name of a Microsoft decorated symbol, outermost scope
-/// first and joined by `::`. `None` for anything that is not a decorated
-/// name this module reads.
-pub fn qualified_name(name: &str) -> Option<String> {
-    let bytes = name.as_bytes();
-    if bytes.len() > MAX_INPUT_BYTES || bytes.first() != Some(&b'?') {
-        return None;
-    }
-    let mut at = 1;
-    // Fragments seen so far, which a digit refers back to.
-    let mut seen: Vec<&str> = Vec::new();
-    let mut first: Option<Special> = None;
+/// The length of the code of a special function name (constructor, operator)
+/// after its `?`.
+pub(crate) fn special_length(code: &[u8]) -> Option<usize> {
+    special(code).map(|(_, length)| length)
+}
+
+/// The parts of the name at `at` of the decorated name `bytes` up to the `@`
+/// that ends it, innermost first, and the place after that `@`. `seen` are the
+/// names so far, which a digit refers back to.
+pub(crate) fn name_parts<'a>(
+    bytes: &'a [u8],
+    mut at: usize,
+    seen: &mut Vec<&'a str>,
+) -> Option<(Vec<&'a str>, usize)> {
     let mut parts: Vec<&str> = Vec::new();
-    if bytes.get(at) == Some(&b'?') {
-        // `??$` is a template name and `??_C`/`??_R` are data. Neither is
-        // read.
-        let (kind, length) = special(bytes.get(at + 1..)?)?;
-        first = Some(kind);
-        at += 1 + length;
-    } else {
-        let (text, length) = fragment(&bytes[at..])?;
-        memorize(&mut seen, text);
-        parts.push(text);
-        at += length;
-    }
     loop {
-        if parts.len() + usize::from(first.is_some()) > MAX_PARTS {
+        if parts.len() > MAX_PARTS {
             return None;
         }
         match bytes.get(at)? {
@@ -192,16 +182,50 @@ pub fn qualified_name(name: &str) -> Option<String> {
                 parts.push("anonymous_namespace");
                 // The namespace's key takes a back-reference slot, as
                 // every simple name does.
-                memorize(&mut seen, std::str::from_utf8(&tag[..end]).ok()?);
+                memorize(seen, std::str::from_utf8(&tag[..end]).ok()?);
                 at += 2 + end + 1;
             }
             _ => {
                 let (text, length) = fragment(&bytes[at..])?;
-                memorize(&mut seen, text);
+                memorize(seen, text);
                 parts.push(text);
                 at += length;
             }
         }
+    }
+    Some((parts, at))
+}
+
+/// The qualified name of a Microsoft decorated symbol, outermost scope
+/// first and joined by `::`. `None` for anything that is not a decorated
+/// name this module reads.
+pub fn qualified_name(name: &str) -> Option<String> {
+    let bytes = name.as_bytes();
+    if bytes.len() > MAX_INPUT_BYTES || bytes.first() != Some(&b'?') {
+        return None;
+    }
+    let mut at = 1;
+    // Fragments seen so far, which a digit refers back to.
+    let mut seen: Vec<&str> = Vec::new();
+    let mut first: Option<Special> = None;
+    let mut parts: Vec<&str> = Vec::new();
+    if bytes.get(at) == Some(&b'?') {
+        // `??$` is a template name and `??_C`/`??_R` are data. Neither is
+        // read.
+        let (kind, length) = special(bytes.get(at + 1..)?)?;
+        first = Some(kind);
+        at += 1 + length;
+    } else {
+        let (text, length) = fragment(&bytes[at..])?;
+        memorize(&mut seen, text);
+        parts.push(text);
+        at += length;
+    }
+    let (scopes, end) = name_parts(bytes, at, &mut seen)?;
+    parts.extend(scopes);
+    at = end;
+    if parts.len() + usize::from(first.is_some()) > MAX_PARTS {
+        return None;
     }
     // A name with no type encoding after it is not a decorated function or
     // object name.
