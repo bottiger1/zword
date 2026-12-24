@@ -1699,12 +1699,12 @@ fn listed_numbers(function: &Function, used: &[bool]) -> u32 {
 /// hold their entry value on every path there (`double second(double a,
 /// double b) { return b; }`, `movapd xmm0, xmm1`): it took them, whatever it
 /// does with the copy, as no compiler makes one for nothing. The built
-/// function has no operation for a copy.
-fn copied_floats(ir: &FunctionIr) -> u8 {
+/// function has no operation for a copy. A copy to a register at `saved` or
+/// past it only keeps the value over a call, which may take it too.
+fn copied_floats(ir: &FunctionIr, saved: u8) -> u8 {
     let number = |root: &str| {
         root.strip_prefix("xmm")
             .and_then(|digits| digits.parse::<u8>().ok())
-            .filter(|&number| number < 8)
     };
     let whole = |location: &Location| match location {
         Location::Register { slice } if slice.low_bit == 0 && slice.bits == 128 => {
@@ -1739,6 +1739,8 @@ fn copied_floats(ir: &FunctionIr) -> u8 {
                 } = effect
                     && let (Some(to), Some(from)) = (whole(destination), whole(location))
                     && to != from
+                    && to < saved
+                    && from < 8
                 {
                     found[position] |= state & 1 << from;
                 }
@@ -1751,7 +1753,7 @@ fn copied_floats(ir: &FunctionIr) -> u8 {
                     Some((_, written)) => {
                         for variable in &written {
                             if let Variable::Register { root } = variable
-                                && let Some(number) = number(root)
+                                && let Some(number) = number(root).filter(|&number| number < 8)
                             {
                                 state &= !(1 << number);
                             }
@@ -3397,8 +3399,8 @@ fn analyze_within(
     let lost = handed.then_some(&lost as &dyn Fn(u64) -> u32);
     let mut reads = body_reads(&build.function, convention, &tail_jumps, lost);
     reads.direct |= match convention {
-        CallConvention::SysvAmd64 => u32::from(copied_floats(&ir)) << FLOAT_READS_SHIFT,
-        CallConvention::MicrosoftX64 => u32::from(copied_floats(&ir) & 0xf) << FLOAT_READS_SHIFT,
+        CallConvention::SysvAmd64 => u32::from(copied_floats(&ir, u8::MAX)) << FLOAT_READS_SHIFT,
+        CallConvention::MicrosoftX64 => u32::from(copied_floats(&ir, 6) & 0xf) << FLOAT_READS_SHIFT,
         _ => 0,
     };
     // Code that only an exception reaches finds what the function kept in a

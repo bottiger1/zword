@@ -6053,12 +6053,7 @@ fn moved_unknown_left_out(
         return false;
     };
     // A register that holds nothing known is not among the call's own.
-    let unknown = site
-        .args
-        .iter()
-        .find(|arg| arg.loc == ArgLoc::Register(var))
-        .is_none_or(|arg| held(function, arg) == Held::Unknown);
-    if !unknown {
+    if site.args.iter().any(|arg| arg.loc == ArgLoc::Register(var)) {
         return false;
     }
     let told = told_arguments(function, site, prototype, callees);
@@ -6067,7 +6062,8 @@ fn moved_unknown_left_out(
             || reads_address(function, site, convention)
                 .and_then(|address| callees.argument_reads(address, convention))
                 .is_none())
-        && after().is_some_and(|after| (after.over | after.lost) & (1 << shown) == 0)
+        // A call came before, as other registers show.
+        && after().is_some_and(|after| after.over != 0 && after.over & (1 << shown) == 0)
 }
 
 /// Whether the first stack argument slot after those `args` shows was

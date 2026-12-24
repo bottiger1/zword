@@ -1154,13 +1154,17 @@ fn an_argument_register_copied_to_another_is_read() {
         zero_extend_upper: false,
     };
     assert_eq!(
-        copied_floats(&program(vec![copy("xmm0", "xmm1"), ret()])),
+        copied_floats(&program(vec![copy("xmm0", "xmm1"), ret()]), 6),
         0b10
     );
-    assert_eq!(copied_floats(&program(vec![ret()])), 0);
+    assert_eq!(copied_floats(&program(vec![ret()]), 6), 0);
     // XMM1 holds the function's own value.
     let own = vec![copy("xmm1", "xmm2"), copy("xmm0", "xmm1"), ret()];
-    assert_eq!(copied_floats(&program(own)), 0b100);
+    assert_eq!(copied_floats(&program(own), 6), 0b100);
+    // Kept over a call: `movaps xmm6, xmm2`.
+    let kept = || program(vec![copy("xmm6", "xmm2"), ret()]);
+    assert_eq!(copied_floats(&kept(), 6), 0);
+    assert_eq!(copied_floats(&kept(), u8::MAX), 0b100);
 }
 
 #[test]
