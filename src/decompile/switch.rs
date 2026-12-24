@@ -955,16 +955,26 @@ pub fn recover_with_refusals(
 fn unbias(function: &Function, dispatch: BlockId, switch: &mut Switch) {
     let value = function.value(switch.sel);
     let constant = |id: ValueId| super::address_constants::number(function, id);
-    let (origin, bias) = match value.op {
-        Op::Bin(BinaryOp::Subtract, x, by) => match constant(by) {
-            Some(by) => (x, by),
-            None => return,
-        },
-        Op::Bin(BinaryOp::Add, x, by) => match constant(by) {
-            Some(by) => (x, by.wrapping_neg()),
-            None => return,
-        },
-        _ => return,
+    // `x + c` and `x - c` with a constant `c`, as `x` and what makes a row the
+    // value of `x`.
+    let moved = |op: &Op| match *op {
+        Op::Bin(BinaryOp::Subtract, x, by) => Some((x, constant(by)?)),
+        Op::Bin(BinaryOp::Add, x, by) => Some((x, constant(by)?.wrapping_neg())),
+        _ => None,
+    };
+    let found = match value.op {
+        // `lea eax, [rbx - 5]`: the low half of the sum in 64 bits is the sum
+        // of the low halves.
+        Op::Extract { lo: 0, v } => {
+            moved(&function.value(v).op).and_then(|(wide, bias)| match function.value(wide).op {
+                Op::Ext { v: x, .. } => Some((x, bias)),
+                _ => None,
+            })
+        }
+        _ => moved(&value.op),
+    };
+    let Some((origin, bias)) = found else {
+        return;
     };
     if function.value(origin).bits != value.bits
         || constant(origin).is_some()

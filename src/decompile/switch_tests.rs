@@ -1106,3 +1106,84 @@ fn a_table_indexed_by_an_extension_of_the_compared_value_is_a_switch() {
     assert!(printed.contains("switch ("), "{printed}");
     traces(&ir, &output);
 }
+
+/// ```text
+/// 0x00: ecx &= 7; lea eax, [rcx + by]; if (eax > 3) goto 0x100
+/// 0x04: jmp [0x5000 + rax * 8]     0 -> 0x10, 1 -> 0x20, 2 -> 0x10, 3 -> 0x30
+/// ```
+///
+/// and the arms of [`table_dispatch`]; with `again`, 0x100 returns EAX.
+fn leaned_dispatch(by: i64, again: bool) -> FunctionIr {
+    let narrow = |root| crate::decompile::ssa_build::tests::read_bits(root, 32);
+    let mut ir = table_dispatch();
+    let lea = Effect::Write {
+        destination: Location::Register {
+            slice: slice("rax", 0, 32),
+        },
+        value: Value::Address {
+            address: based("rcx", by),
+            bits: 32,
+        },
+        zero_extend_upper: true,
+    };
+    ir.blocks[0] = block(
+        0,
+        &[0x100, 4],
+        vec![
+            write(
+                "rcx",
+                Value::Extend {
+                    value: Box::new(Value::Binary {
+                        op: BinaryOp::And,
+                        left: Box::new(narrow("rcx")),
+                        right: Box::new(Value::Constant { value: 7, bits: 32 }),
+                        bits: 32,
+                    }),
+                    bits: 64,
+                    signed: false,
+                },
+            ),
+            lea,
+            Effect::Flags {
+                op: BinaryOp::Subtract,
+                rule: crate::ir::FlagRule::X86Subtract,
+                left: narrow("rax"),
+                right: Value::Constant { value: 3, bits: 32 },
+                bits: 32,
+            },
+            branch(0x100, Some("a")),
+        ],
+    );
+    ir.blocks[1] = block(4, &[0x10, 0x20, 0x30], vec![dispatch("rax")]);
+    if again {
+        *ir.blocks.last_mut().unwrap() = block(0x100, &[], vec![ret()]);
+    }
+    ir
+}
+
+#[test]
+fn a_selector_moved_by_lea_shows_the_value_it_was() {
+    let side = || pe_side(4, evidence(&[0x10, 0x20, 0x10, 0x30]));
+    // ECX 2, 3, 4 and 5 are rows 0 to 3.
+    let ir = leaned_dispatch(-2, false);
+    let output = run(&ir, Some(side()));
+    let printed = text(&output);
+    for label in ["case 2: case 4:", "case 3:", "case 5:"] {
+        assert!(printed.contains(label), "{label}\n{printed}");
+    }
+    traces(&ir, &output);
+    // ECX + 2 is row 0 for 0xfffffffe and row 2 for 0: 32 bits, not 64.
+    let ir = leaned_dispatch(2, false);
+    let output = run(&ir, Some(side()));
+    let printed = text(&output);
+    for label in ["case 0: case 0xfffffffe:", "case 0xffffffff:", "case 1:"] {
+        assert!(printed.contains(label), "{label}\n{printed}");
+    }
+    traces(&ir, &output);
+    // Where the moved value is returned, the text still names it.
+    let ir = leaned_dispatch(-2, true);
+    let output = run(&ir, Some(side()));
+    let printed = text(&output);
+    assert!(printed.contains(" - 2"), "{printed}");
+    traces(&ir, &output);
+}
