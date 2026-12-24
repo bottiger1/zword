@@ -931,6 +931,28 @@ static inline uint64_t zw_arm64e_blend(uint64_t slot, uint16_t discriminator) {
     return (slot & 0x0000ffffffffffffULL) | ((uint64_t)discriminator << 48);
 }
 
+/* ------------------------------------------- copies element by element */
+/* A forward `rep movs` whose ranges may overlap: element by element from the
+ * lowest address up, each read seeing the writes before it. MSVC and MinGW
+ * have these intrinsics. */
+#if !defined(_MSC_VER) && !defined(_WIN32)
+#define ZW_MOVS(suffix, type)                                                              \
+    static inline void __movs##suffix(type *to, const type *from, uint64_t count) {        \
+        for (; count != 0; count--, to++, from++) {                                        \
+            type element;                                                                  \
+            memcpy(&element, from, sizeof element);                                        \
+            __asm__ volatile("" : : : "memory");                                           \
+            memcpy(to, &element, sizeof element);                                          \
+            __asm__ volatile("" : : : "memory");                                           \
+        }                                                                                  \
+    }
+ZW_MOVS(b, uint8_t)
+ZW_MOVS(w, uint16_t)
+ZW_MOVS(d, uint32_t)
+ZW_MOVS(q, uint64_t)
+#undef ZW_MOVS
+#endif
+
 /* ------------------------------------------- Microsoft atomic intrinsics */
 /* The Microsoft x64 intrinsics a PE text prints for x86 locked
  * instructions (_InterlockedExchangeAdd, _InterlockedAnd, _InterlockedOr,
