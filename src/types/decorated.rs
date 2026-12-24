@@ -33,8 +33,22 @@ pub(super) fn prototypes(
     names: &[String],
     one_table: &(dyn Fn(&str) -> bool + Sync),
 ) -> Vec<Option<Signature>> {
-    with_deep_stack(|| (names.iter().map(|name| prototype(name, one_table))).collect())
-        .unwrap_or_else(|| vec![None; names.len()])
+    with_deep_stack(|| {
+        (names.iter())
+            .map(|name| prototype(name, one_table).filter(|_| !name.starts_with("??0")))
+            .collect()
+    })
+    .unwrap_or_else(|| vec![None; names.len()])
+}
+
+/// The parameters the decorated name of a constructor lists. No prototype to
+/// call it by: where the class has a virtual base it takes a flag as well,
+/// which the name does not say.
+pub(super) fn constructor(name: &str) -> Option<Signature> {
+    if !name.starts_with("??0") {
+        return None;
+    }
+    with_deep_stack(|| prototype(name, &|_| false)).flatten()
 }
 
 fn prototype(name: &str, one_table: &dyn Fn(&str) -> bool) -> Option<Signature> {
@@ -56,10 +70,11 @@ fn prototype(name: &str, one_table: &dyn Fn(&str) -> bool) -> Option<Signature> 
         return None;
     }
     let parsed = msvc_demangler::parse(name).ok()?;
-    if matches!(parsed.symbol.name, Name::Operator(Operator::Ctor)) {
-        return None;
-    }
-    let destructor = matches!(parsed.symbol.name, Name::Operator(Operator::Dtor));
+    // Neither has a result.
+    let lifetime = matches!(
+        parsed.symbol.name,
+        Name::Operator(Operator::Ctor | Operator::Dtor)
+    );
     let (member, parameters, result) = match &parsed.symbol_type {
         Type::NonMemberFunction(_, parameters, _, result) => (None, parameters, result),
         Type::MemberFunction(class, _, parameters, object, result) => {
@@ -103,7 +118,7 @@ fn prototype(name: &str, one_table: &dyn Fn(&str) -> bool) -> Option<Signature> 
     }
     signature.ret = match &**result {
         Type::Void(_) => None,
-        Type::None if destructor => None,
+        Type::None if lifetime => None,
         ty => Some(value(ty)?),
     };
     Some(signature)
@@ -288,6 +303,30 @@ mod tests {
             "",
         ] {
             assert_eq!(text(name), None, "{name}");
+        }
+    }
+
+    /// A constructor's name lists what the source declares, and no more.
+    #[test]
+    fn the_name_of_a_constructor_lists_its_parameters() {
+        let listed = |name: &str| {
+            let signature = constructor(name)?;
+            let of = |ty: &Ty| crate::types::c::render(ty, "");
+            let params: Vec<String> = signature.params.iter().map(|(_, ty)| of(ty)).collect();
+            Some(params.join(", "))
+        };
+        // shop::Note(shop::Level, const char *, int)
+        assert_eq!(
+            listed("??0Note@shop@@QEAA@W4Level@1@PEBDH@Z").as_deref(),
+            Some("struct shop::Note *, enum shop::Level, const char *, int")
+        );
+        // No constructor, and one that takes a structure by value.
+        for name in [
+            "??1Note@shop@@QEAA@XZ",
+            "?one@@YAXH@Z",
+            "??0Note@@QEAA@USmall@@@Z",
+        ] {
+            assert_eq!(listed(name), None, "{name}");
         }
     }
 }

@@ -166,6 +166,34 @@ fn virtual_calls_of_every_table_have_names() {
     assert!(!text.contains("__vecDelDtor"), "{text}");
 }
 
+/// The compiler left no type record of `Note`'s functions, only their
+/// decorated names: `shop::Note::Note(enum shop::Level, const char *, int)`.
+/// The constants they are given are the levels the source names, a
+/// constructor's too.
+#[test]
+fn constants_are_named_by_the_decorated_name_of_the_callee() {
+    for file in ["notes_od.dll", "notes_o2.dll"] {
+        let text = Fixture::typed(file).text("report", &["--no-pdb", "--readable"]);
+        for part in [
+            ", LEVEL_HIGH, \"report\", 0xb)",
+            ", LEVEL_MID, \"report\", 0xe)",
+            ", 0xf, LEVEL_HIGH",
+            "is the function its PDB names",
+        ] {
+            assert!(text.contains(part), "{part} in {file}:\n{text}");
+        }
+    }
+}
+
+/// 7 is no level. The one before a `double` is.
+#[test]
+fn a_constant_without_a_proven_place_has_no_name() {
+    let text = Fixture::typed("notes_o2.dll").text("stray", &["--no-pdb", "--readable"]);
+    assert!(text.contains("(enum shop::Level)7"), "{text}");
+    assert_eq!(text.matches("LEVEL_").count(), 1, "{text}");
+    assert!(text.contains("shop::post((int)v1, LEVEL_HIGH, "), "{text}");
+}
+
 /// `clear` gives every member of a `Record` its zero; the compiler makes
 /// fewer stores of them. A pointer takes its zero alone.
 #[test]

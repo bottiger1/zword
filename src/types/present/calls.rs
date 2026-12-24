@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::decompile::guesses;
+use crate::types::decorated;
 
 /// Starts the note on the registers a call hands on past its prototype's
 /// parameters: ` /*~ also rdx, r8 of f */`. The readable view counts them, says
@@ -1202,6 +1203,71 @@ impl Context<'_> {
             .filter(|_| self.abi.name == "win64")?;
         let value = store::unpack(&entry.value);
         store::signature_from_json(value.get("signature")?).ok()
+    }
+
+    /// Names the constants a call of the constructor `callee` passes for
+    /// enumerations, its arguments opening at `after` of `text`: by the
+    /// decorated name, where a PDB has nothing else of it. Only where the call
+    /// shows one integer for each parameter of the name, and so no flag the
+    /// name leaves out moves them.
+    pub(super) fn constructor_enumerators(
+        &self,
+        text: &str,
+        after: usize,
+        callee: u64,
+        out: &mut Vec<LineEdit>,
+    ) {
+        let Some(signature) = self.public_constructor(callee) else {
+            return;
+        };
+        let Some(spans) = call_arguments(text, after) else {
+            return;
+        };
+        if signature.variadic
+            || spans.len() != signature.params.len()
+            || (signature.params.iter())
+                .any(|(_, ty)| !integer_class(ty, &self.abi, &self.resolvers, 0))
+        {
+            return;
+        }
+        for ((from, to), (_, ty)) in spans.into_iter().zip(&signature.params) {
+            let argument = &text[from..to];
+            let start = from + argument.len() - argument.trim_start().len();
+            let argument = argument.trim();
+            let values = self.enum_of_type(ty).filter(|values| values.size == 4);
+            let Some((values, value)) = values.zip(literal_value(argument)) else {
+                continue;
+            };
+            let Some(name) = self.enumerator(&values, value, values.size, text) else {
+                continue;
+            };
+            self.note_unseen_fold(callee);
+            out.push(LineEdit {
+                start,
+                end: start + argument.len(),
+                text: name,
+                kind: "enumerator",
+                was: argument.to_owned(),
+            });
+        }
+    }
+
+    /// The parameters of the constructor at `callee` that takes an
+    /// enumeration, where a PDB has no record of it but its one public symbol.
+    fn public_constructor(&self, callee: u64) -> Option<Signature> {
+        let entry = self
+            .set
+            .get(store::PUBLIC, &annotations::address_key(callee))
+            .filter(|_| self.abi.name == "win64")?;
+        let value = store::unpack(&entry.value);
+        if value["names"].as_u64() != Some(1) || !store::from_pdb(self.set, &value) {
+            return None;
+        }
+        // `W4`: an enumeration.
+        let name = value["linkage_name"].as_str()?;
+        (name.starts_with("??0") && name.contains("W4"))
+            .then(|| decorated::constructor(name))
+            .flatten()
     }
 
     /// Whether identical code folding merged the function at `callee` with

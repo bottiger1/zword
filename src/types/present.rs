@@ -4259,6 +4259,13 @@ impl Context<'_> {
                                 &mut removed,
                             );
                         }
+                    } else if !header {
+                        self.constructor_enumerators(
+                            text,
+                            start + original.len(),
+                            address,
+                            &mut prototyped,
+                        );
                     }
                 }
                 _ => {}
@@ -5211,6 +5218,10 @@ impl Context<'_> {
         if self
             .set
             .get(store::SIGNATURE, &annotations::address_key(callee))
+            .or_else(|| {
+                self.set
+                    .get(store::PUBLIC, &annotations::address_key(callee))
+            })
             .is_some_and(|entry| store::folds_unseen(self.set, &store::unpack(&entry.value)))
         {
             self.unseen_folds.borrow_mut().insert(callee);
@@ -13290,6 +13301,25 @@ mod tests {
             );
         }
         for (entry_key, prototype) in prototypes {
+            // The decorated name of a public symbol without a type record.
+            if prototype.starts_with('?') {
+                let sha = "0123456789abcdef".repeat(4);
+                let names = 1 + flags.iter().filter(|(key, _)| key == entry_key).count();
+                let public = json!({
+                    "source": store::DEBUG_INFO,
+                    "name": crate::demangle_msvc::qualified_name(prototype),
+                    "linkage_name": prototype,
+                    "names": names,
+                    "debug_file": store::debug_ref(&sha),
+                });
+                set.insert_for_tests(store::PUBLIC, entry_key, entry(public));
+                set.insert_for_tests(
+                    store::DEBUG_FILE,
+                    &sha,
+                    entry(json!({"sha256": sha, "format": "pdb"})),
+                );
+                continue;
+            }
             let (name, sig) = c::parse_prototype(
                 prototype,
                 &abi,
