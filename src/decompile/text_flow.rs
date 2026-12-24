@@ -13,7 +13,7 @@ use super::guesses::{closing, code_ranges, ident_byte, in_code};
 const MAX_LINES: usize = 20_000;
 
 /// For each line, the lines that may run next.
-pub(super) struct Flow {
+pub(crate) struct Flow {
     next: Vec<Vec<usize>>,
 }
 
@@ -82,7 +82,7 @@ fn name(text: &str) -> bool {
 
 impl Flow {
     /// The order of the lines of `body`, `None` where one is not read.
-    pub(super) fn of(body: &[String]) -> Option<Flow> {
+    pub(crate) fn of(body: &[String]) -> Option<Flow> {
         if body.len() > MAX_LINES {
             return None;
         }
@@ -97,6 +97,11 @@ impl Flow {
             reader.line(at, &code(line))?;
         }
         reader.finish()
+    }
+
+    /// For each line, the lines that may run next.
+    pub(crate) fn into_next(self) -> Vec<Vec<usize>> {
+        self.next
     }
 
     /// Go through the lines a run comes to after line `from`, each once, as

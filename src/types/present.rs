@@ -574,6 +574,9 @@ struct Context<'a> {
     /// The function's own variables declared with the type of what they
     /// hold ([`Context::plan_locals`]).
     retyped: HashMap<String, own::Retyped>,
+    /// The variables whose type in `vars` is one shown for the line only
+    /// ([`flow::Solved::lines`]), not what the text declares.
+    placed: std::collections::BTreeSet<String>,
     /// The variables that hold a sum of others ([`Context::plan_sums`]).
     held: HashMap<String, sums::Held>,
     /// What the text reads and writes through the variables that hold an
@@ -1417,6 +1420,7 @@ fn apply_under(
         places: std::cell::RefCell::new(Vec::new()),
         enum_arguments: std::cell::RefCell::new(Vec::new()),
         retyped: HashMap::new(),
+        placed: std::collections::BTreeSet::new(),
         held: HashMap::new(),
         touched: HashMap::new(),
         planning: false,
@@ -1697,7 +1701,12 @@ fn apply_under(
                 context.integer_result = context.integer_result(sig);
                 line_edits.push(edit);
             }
+            let before = context.place_types(
+                &travelled.solved,
+                (function.len() == lines.len()).then_some(index),
+            );
             context.line(line, &mut line_edits);
+            context.leave_types(before);
             if !header_done
                 && let Some((_, sig, source)) = &signature
                 && matches!(source.as_str(), store::DECLARED | store::DEBUG_INFO)
@@ -3452,6 +3461,46 @@ impl Context<'_> {
         }
     }
 
+    /// Gives the variables the types `solved` shows for line `at` only.
+    /// Returns what [`Context::leave_types`] puts back.
+    fn place_types(
+        &mut self,
+        solved: &flow::Solved,
+        at: Option<usize>,
+    ) -> Vec<(String, Option<Var>)> {
+        let Some(at) = at else {
+            return Vec::new();
+        };
+        let mut before = Vec::new();
+        for (name, lines) in &solved.lines {
+            let Some(fact) = lines.get(&at) else {
+                continue;
+            };
+            // Another source types it.
+            if self.vars.contains_key(name) && !solved.facts.contains_key(name) {
+                continue;
+            }
+            let var = Var {
+                name: None,
+                ty: fact.ty.clone(),
+                source: PROPAGATED.to_owned(),
+            };
+            before.push((name.clone(), self.vars.insert(name.clone(), var)));
+            self.placed.insert(name.clone());
+        }
+        before
+    }
+
+    fn leave_types(&mut self, before: Vec<(String, Option<Var>)>) {
+        for (name, var) in before {
+            self.placed.remove(&name);
+            match var {
+                Some(var) => self.vars.insert(name, var),
+                None => self.vars.remove(&name),
+            };
+        }
+    }
+
     /// `ident` shown as a pointer of its type `ty`: a frame slot or a
     /// value the text declares otherwise (`uint64_t local_10;`, where
     /// unoptimized code keeps a pointer argument; `uint64_t v1;` holding a
@@ -3459,6 +3508,16 @@ impl Context<'_> {
     /// `((struct holder *)v1)->flags`. So is a parameter where the stored
     /// header stays.
     fn typed_base(&self, ident: &str, ty: Option<&Ty>) -> String {
+        if self.placed.contains(ident)
+            && let Some(Ty::Pointer { to, size, .. }) = ty.map(|ty| self.strip(ty))
+        {
+            let pointer = Ty::Pointer {
+                to,
+                size,
+                reference: false,
+            };
+            return format!("(({}){})", c::render(&pointer, ""), self.display(ident));
+        }
         if self.retyped.contains_key(ident) {
             return self.display(ident);
         }
@@ -10444,6 +10503,10 @@ impl flow::Stated for Context<'_> {
     fn converts(&self, address: u64) -> bool {
         self.function_name(address)
             .is_some_and(|name| flow::converts(&name))
+    }
+
+    fn life(&self, address: u64) -> Option<flow::Life> {
+        flow::life(&self.function_name(address)?)
     }
 
     fn has_virtual(&self, pointer: &Ty, offset: i64) -> bool {
