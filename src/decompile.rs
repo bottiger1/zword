@@ -145,6 +145,7 @@ pub mod structure_tail;
 pub mod summary;
 pub mod switch;
 mod switch_chains;
+mod switch_text;
 mod tail_inversion;
 pub(crate) mod tail_results;
 pub mod tailcall;

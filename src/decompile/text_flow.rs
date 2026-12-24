@@ -245,7 +245,12 @@ impl Reader {
 
     /// The statement `text` of line `at`, which `before` lists as running on.
     fn simple(&mut self, at: usize, text: &str) -> Option<()> {
-        if self.plain(text) {
+        // Several on one line are the declarations of a function's variables.
+        if self.plain(text)
+            || text
+                .split_inclusive(';')
+                .all(|part| self.plain(part.trim()))
+        {
             return Some(());
         }
         let statement = text.strip_suffix(';')?.trim_end();

@@ -68,7 +68,10 @@ fn marked(lines: &[String]) -> std::borrow::Cow<'_, [String]> {
 }
 
 /// What `change` makes of `lines` where it reads them as [`marked`].
-fn with_marks<T>(lines: &mut Vec<String>, change: impl FnOnce(&mut Vec<String>) -> T) -> T {
+pub(super) fn with_marks<T>(
+    lines: &mut Vec<String>,
+    change: impl FnOnce(&mut Vec<String>) -> T,
+) -> T {
     let objects = program_values(lines);
     mark(lines, &objects);
     let out = change(lines);
@@ -282,11 +285,15 @@ type Named = (Vec<usize>, Option<HashMap<usize, Line>>);
 /// The lines `v1 = r8;`, `v1 = v2;` and `v1 = 0;` of `body` whose value no
 /// line reads before another takes its place: what a register held on a way
 /// where only an argument the text no longer shows took it, or a constant
-/// that decided a test left out (`assigned_tests`). `own` are the names of the
+/// that decided a test left out (`assigned_tests`). So does the entry of a
+/// jump table read just before its `switch` ([`jump_target`]). `own` are the names of the
 /// function's parameters.
 fn unread_copies(body: &[String], own: &[String]) -> Vec<usize> {
-    let copied = |line: &str| -> Option<String> {
+    let copied = |at: usize, line: &str| -> Option<String> {
         let (name, value) = line.trim().strip_suffix(';')?.split_once(" = ")?;
+        if numbered(name) && jump_target(body, at, value, own) {
+            return Some(name.to_owned());
+        }
         let copy = identifier(value)
             && (numbered(value) || register(value) || own.iter().any(|own| own == value));
         (numbered(name) && (copy || number(value))).then(|| name.to_owned())
@@ -294,7 +301,7 @@ fn unread_copies(body: &[String], own: &[String]) -> Vec<usize> {
     let copies: Vec<(usize, String)> = body
         .iter()
         .enumerate()
-        .filter_map(|(at, line)| Some((at, copied(line)?)))
+        .filter_map(|(at, line)| Some((at, copied(at, line)?)))
         .collect();
     if copies.is_empty() {
         return Vec::new();
@@ -344,7 +351,7 @@ fn number(text: &str) -> bool {
 
 /// Whether the text takes the address of `name`: it may be read without its
 /// name then.
-fn address_taken(body: &[String], name: &str) -> bool {
+pub(super) fn address_taken(body: &[String], name: &str) -> bool {
     body.iter().any(|line| takes_address(line, name))
 }
 
@@ -357,7 +364,7 @@ fn takes_address(line: &str, name: &str) -> bool {
 
 /// A line that names a variable: whether it reads it, and the value it
 /// gives it after that ([`Use::Assigned`]).
-struct Line {
+pub(super) struct Line {
     reads: bool,
     gives: Option<Given>,
 }
@@ -398,7 +405,7 @@ fn readers(
 }
 
 /// Whether nothing reads the value line `at` gives a variable.
-fn unread_value(flow: &Flow, uses: &HashMap<usize, Line>, at: usize) -> bool {
+pub(super) fn unread_value(flow: &Flow, uses: &HashMap<usize, Line>, at: usize) -> bool {
     readers(flow, uses, at, |_| false).0
 }
 
@@ -416,7 +423,7 @@ fn own_step(line: &str, name: &str) -> Option<String> {
 
 /// The lines of `body` that name `name`, and how. The bits above a byte that
 /// a note names are read: the note says what they are.
-fn uses_of(body: &[String], name: &str) -> HashMap<usize, Line> {
+pub(super) fn uses_of(body: &[String], name: &str) -> HashMap<usize, Line> {
     let lines: Vec<usize> = (0..body.len())
         .filter(|&at| mentions(&body[at], name))
         .collect();
@@ -712,7 +719,7 @@ pub(crate) fn unread_assignments(lines: &[String]) -> std::collections::BTreeSet
 /// target a jump table gives for the `switch` on the next line: the table's
 /// entry for the selector is read to jump there, and by nothing else where
 /// the variable is not read.
-fn jump_target(body: &[String], at: usize, value: &str, own: &[String]) -> bool {
+pub(super) fn jump_target(body: &[String], at: usize, value: &str, own: &[String]) -> bool {
     let Some(selector) = body
         .get(at + 1)
         .and_then(|next| next.trim().strip_prefix("switch ("))
@@ -751,6 +758,34 @@ fn integer_type(word: &str) -> bool {
 /// `*(uint32_t*)(index * 4 + ((uint64_t)&__ImageBase + 0x1160))`.
 fn table_entry(value: &str) -> Option<(String, String)> {
     const BASE: &str = "(uint64_t)&__ImageBase";
+    // The first of two tables: `*(uint8_t*)(index + (.. + 0x1160))`, the row
+    // of the second for each value.
+    if let Some(row) = ["*(uint8_t*)(", "*(uint16_t*)("]
+        .iter()
+        .find_map(|read| value.strip_prefix(read))
+    {
+        let scale = if value.starts_with("*(uint16_t*)") {
+            " * 2"
+        } else {
+            ""
+        };
+        let (index, table) = row
+            .strip_suffix(')')?
+            .trim_end()
+            .strip_suffix(')')?
+            .rsplit_once(" + (")?;
+        let offset = table.strip_prefix(&format!("{BASE} + 0x"))?;
+        let index = index.strip_suffix(scale)?;
+        let balanced = index.bytes().try_fold(0i32, |depth, byte| match byte {
+            b'(' => Some(depth + 1),
+            b')' => (depth > 0).then(|| depth - 1),
+            _ => Some(depth),
+        });
+        return (balanced == Some(0)
+            && !offset.is_empty()
+            && offset.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| ("0".to_owned(), index.to_owned()));
+    }
     let ranges = code_ranges(value);
     if let Some((before, _)) = value.split_once("*(uint32_t*)(") {
         let open = before.len() + "*(uint32_t*)".len();
@@ -962,7 +997,7 @@ fn never_read(body: &[String], own: &[String]) -> Vec<String> {
 /// Whether `value` may read memory, the 128-bit copy of a global aside: a
 /// dereference, or a name that is neither a variable of the printer's nor one
 /// of the parameters `own`.
-fn loads(value: &str, own: &[String]) -> bool {
+pub(super) fn loads(value: &str, own: &[String]) -> bool {
     let value = without_notes(value);
     let global = value
         .strip_prefix("*(uint128_t*)&")
@@ -1079,7 +1114,7 @@ fn name_end(text: &str, at: usize) -> usize {
 
 /// The words of the parameter list of the declaration `header`, but of the
 /// parameters that are references: reading one reads memory.
-fn parameters(header: &str) -> Vec<String> {
+pub(super) fn parameters(header: &str) -> Vec<String> {
     let header = without_notes(header);
     let list = header.split_once('(').map_or("", |(_, list)| list);
     list.split(',')
@@ -1284,7 +1319,7 @@ pub(super) fn places(line: &str, name: &str) -> Vec<usize> {
     identifier_places(line, name, &code_ranges(line))
 }
 
-fn mentions(line: &str, name: &str) -> bool {
+pub(super) fn mentions(line: &str, name: &str) -> bool {
     line.match_indices(name).any(|(at, _)| {
         !line[..at].bytes().next_back().is_some_and(ident_byte)
             && !line[at + name.len()..]
@@ -1445,7 +1480,7 @@ fn identifier(text: &str) -> bool {
 
 /// [`pure`], or an entry of a table of the image ([`table_entry`]), whose
 /// address `pure` would take for a call's argument.
-fn computes(value: &str) -> bool {
+pub(super) fn computes(value: &str) -> bool {
     pure(value)
         || table_entry(&without_notes(value))
             .is_some_and(|(rest, index)| pure(&rest) && pure(&index))

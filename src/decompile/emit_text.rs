@@ -706,7 +706,7 @@ fn memcmp_compares(
     found
 }
 
-fn literal(constant: u128) -> String {
+pub(super) fn literal(constant: u128) -> String {
     if constant < 10 {
         format!("{constant}")
     } else if constant <= u128::from(u64::MAX) {

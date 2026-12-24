@@ -497,3 +497,42 @@ fn a_note_names_the_register_where_only_it_names_the_value() {
         format!("void f(uint64_t rcx, uint64_t rdx) {{\n{kept}\n}}")
     );
 }
+
+#[test]
+fn the_entry_of_a_jump_table_nothing_reads_goes_with_its_switch() {
+    // The row of the first of two tables, of bytes or 16-bit words, read for
+    // the jump alone.
+    let table = "((uint64_t)&__ImageBase + 0x6000) /* 0x180006000 */)";
+    let switch = "    switch (v1) {
+    case 0:
+        return 1;
+    case 1:
+        return 2;
+    }
+    return 3;";
+    let declared = "    uint32_t v1; uint64_t v2;\n    v1 = rcx;";
+    let after = left(&format!("{declared}\n{switch}"));
+    for entry in [
+        format!("*(uint8_t*)((uint64_t)(int32_t)v1 + {table}"),
+        format!("*(uint16_t*)((uint64_t)(int32_t)v1 * 2 + {table}"),
+    ] {
+        assert_eq!(
+            left(&format!("{declared}\n    v2 = {entry};\n{switch}")),
+            after,
+            "{entry}"
+        );
+        // Read later, of another index, or with no `switch` behind it.
+        let read = switch.replace("return 3", "return v2");
+        let text = format!("{declared}\n    v2 = {entry};\n{read}");
+        assert_eq!(left(&text), text);
+        let other = entry.replace("v1", "v3");
+        let text = format!("{declared}\n    v2 = {other};\n{switch}");
+        assert_eq!(left(&text), text);
+        let text = format!("{declared}\n    v2 = {entry};\n    sub_1000();\n{switch}");
+        assert_eq!(left(&text), text);
+    }
+    // Not the table alone: the load through `rcx` stays.
+    let text =
+        format!("{declared}\n    v2 = *(uint8_t*)((uint64_t)*(uint32_t*)v1 + {table};\n{switch}");
+    assert_eq!(left(&text), text);
+}

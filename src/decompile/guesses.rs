@@ -435,6 +435,7 @@ pub fn apply_framed_with(
         guesses.bounded_callees = callees;
         super::unread_text::drop_unread_values(lines);
         super::unread_text::drop_last_return(lines);
+        super::switch_text::as_written(lines);
         // The header says it.
         lines.retain(|line| line != crate::types::present::STATED_VOID);
         guesses.add(Candidate::NoIntegerArguments, no_integer_arguments(lines));
