@@ -10,10 +10,18 @@
 //! line of an unknown type says so and the type stays unknown; only the
 //! readable view acts on it (`super::guesses`), with its mark. Checked
 //! against the debug information of two images MSVC built, about 5,700
-//! functions the rule picks: 98 and 99 in 100 are `void`.
+//! functions the rule picks: 98 and 99 in 100 are `void`. In C libraries it
+//! is 91 to 94 in 100.
+//!
+//! What the last call left says nothing on its own (`return f();` and
+//! `f(); return;` are the same code), so a function that ends in a call is
+//! picked only on more evidence ([`Exits::left_over`]). Whatever the code of
+//! the function says, a call in the image that reads RAX says that it
+//! returns a value (`CalleeSource::direct_reads`).
 
-use super::calls::{CallTable, entry_stack_offset};
-use super::hir::{BlockId, Function, Op, RetLoc, Terminator, ValueId, VarId};
+use super::calls::{CallTable, CalleeSource, RecoveredCall, entry_stack_offset};
+use super::hir::{BlockId, Function, Op, Pred, RetLoc, Terminator, ValueId, VarId};
+use super::return_uses::DirectReads;
 use crate::ir::{BinaryOp, FunctionIr};
 use crate::ssa::Variable;
 
@@ -32,37 +40,95 @@ enum Leaf {
     LeftOver,
     /// Says nothing: no value the function made.
     Neutral,
-    /// Nothing but the return reads it, or it is the last thing the
-    /// function did: it may be the result.
+    /// What the last call left, which nothing reads.
+    LastCall,
+    /// Nothing but the return reads it: it may be the result.
     MayBeResult,
 }
 
-/// Whether every value RAX may hold at a return of `function` is a
-/// leftover of other work and at least one is known to be. False where a
-/// tail call hands on its callee's result, and past the limits.
-pub(crate) fn rax_left_over(function: &Function, ir: &FunctionIr, table: &CallTable) -> bool {
+/// What the exits of a function leave in RAX.
+#[derive(Debug, Default)]
+struct Exits {
+    /// A leftover ([`Leaf::LeftOver`]).
+    left_over: bool,
+    /// The same, one that no branch on the way tests and that is no
+    /// constant: `return 0;` leaves a zero the function also stored.
+    plain_left_over: bool,
+    /// What the last call left on some exit, by a jump to it or not.
+    last_call: bool,
+    /// Every such exit is a jump, and there is no other exit.
+    only_jumps: bool,
+    /// Some exit leaves a value a branch did not find to be zero, or the
+    /// last call's result, which the function also reads:
+    /// `if (r != 0) return r;` hands it on.
+    tested_result: bool,
+}
+
+impl Exits {
+    /// Whether the function most likely returns nothing, where no call is
+    /// known to read the result. `known`: all direct calls of the function
+    /// could be followed, and no last call is one of a function that
+    /// returns a float or double. `unread`: there are such calls, and the
+    /// same is true of each function it ends in a jump to.
+    ///
+    /// A function that ends in a call is picked where another exit leaves a
+    /// value made for other work, or where nobody reads what the last call
+    /// leaves. Among the functions this adds whose debug information gives
+    /// a type, 1 in 100 returns a value, in C libraries as in C++ code.
+    fn left_over(&self, known: bool, unread: impl FnOnce() -> bool) -> bool {
+        if !self.last_call {
+            return self.left_over;
+        }
+        known && !self.tested_result && (self.plain_left_over || self.only_jumps && unread())
+    }
+}
+
+/// Whether every value RAX may hold at a return of `function` is a leftover
+/// of other work and at least one is known to be, or what the last call left
+/// with more evidence ([`Exits::left_over`]), and no call reads the result.
+/// False past the limits.
+pub(crate) fn rax_left_over(
+    function: &Function,
+    ir: &FunctionIr,
+    table: &CallTable,
+    callees: &dyn CalleeSource,
+) -> bool {
     let sp = function
         .vars
         .iter()
         .position(|var| matches!(&var.variable, Variable::Register { root } if root == "rsp"))
         .and_then(|at| VarId::try_from(at).ok());
     let read = read_values(function);
-    let mut left_over = false;
-    for block in &function.blocks {
+    let mut exits = Exits {
+        only_jumps: true,
+        ..Exits::default()
+    };
+    let mut jumped: Vec<Option<u64>> = Vec::new();
+    let mut float = false;
+    for (at, block) in function.blocks.iter().enumerate() {
+        let at = at as BlockId;
         let values = match &block.term {
             Terminator::Return { values, .. } => values,
-            Terminator::TailCall { .. }
-            | Terminator::Unrecovered { .. }
-            | Terminator::IndirectJump { .. } => return false,
+            Terminator::TailCall { .. } => {
+                exits.last_call = true;
+                let call = table.of_block(at);
+                float |= call.is_some_and(returns_float);
+                jumped.push(call.and_then(known_target));
+                continue;
+            }
+            Terminator::Unrecovered { .. } | Terminator::IndirectJump { .. } => return false,
             _ => continue,
         };
+        exits.only_jumps = false;
         for &(loc, value) in values {
             if !matches!(loc, RetLoc::Integer(_)) {
                 continue;
             }
             let mut seen: Vec<ValueId> = Vec::new();
-            let mut work = vec![value];
-            while let Some(id) = work.pop() {
+            // Each value with the edge it comes over: only the return's own
+            // block for one no join brings.
+            let mut work = vec![(value, at, None)];
+            while let Some((id, from, to)) = work.pop() {
                 if seen.contains(&id) {
                     continue;
                 }
@@ -71,18 +137,104 @@ pub(crate) fn rax_left_over(function: &Function, ir: &FunctionIr, table: &CallTa
                 }
                 seen.push(id);
                 if let Op::Phi { inputs, .. } = &function.value(id).op {
-                    work.extend(inputs.iter().map(|&(_, input)| input));
+                    let join = (function.blocks.iter())
+                        .position(|block| block.phis.contains(&id))
+                        .and_then(|join| BlockId::try_from(join).ok());
+                    work.extend(inputs.iter().map(|&(from, input)| (input, from, join)));
                     continue;
                 }
-                match leaf(function, table, id, read[id as usize], sp) {
-                    Leaf::LeftOver => left_over = true,
-                    Leaf::Neutral => {}
-                    Leaf::MayBeResult => return false,
+                let leaf = leaf(function, table, id, read[id as usize], sp);
+                if leaf == Leaf::MayBeResult {
+                    return false;
                 }
+                let op = &function.value(id).op;
+                let tested = tested(function, id, from, to);
+                exits.left_over |= leaf == Leaf::LeftOver;
+                exits.plain_left_over |=
+                    leaf == Leaf::LeftOver && tested.is_none() && !matches!(op, Op::Const(_));
+                if let (Leaf::LastCall, Op::CallResult { call, .. }) = (leaf, op) {
+                    exits.last_call = true;
+                    float |= table.of_value(*call).is_some_and(returns_float);
+                }
+                exits.tested_result |= tested == Some(Tested::Otherwise)
+                    || leaf == Leaf::Neutral
+                        && tested.is_none()
+                        && matches!(op, Op::CallResult { .. });
             }
         }
     }
-    left_over && !super::return_uses::writes_dedicated_result(ir)
+    let calls = callees.direct_reads(function.entry);
+    let unread = || {
+        calls == DirectReads::Unread
+            && (jumped.iter()).all(|target| {
+                target.is_some_and(|target| callees.direct_reads(target) == DirectReads::Unread)
+            })
+    };
+    calls != DirectReads::Read
+        && exits.left_over(!float && calls != DirectReads::Unknown, unread)
+        && !super::return_uses::writes_dedicated_result(ir)
+}
+
+/// Whether `call` is known to leave a float or double in XMM0.
+fn returns_float(call: &RecoveredCall) -> bool {
+    call.float_result || call.scalar_result.is_some()
+}
+
+/// The function in the image `call` goes to.
+fn known_target(call: &RecoveredCall) -> Option<u64> {
+    call.target.filter(|_| call.import.is_none())
+}
+
+/// What a branch on the way to a return says of a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tested {
+    /// It, or its low byte, is zero.
+    Zero,
+    /// It is not, or it is compared in another way.
+    Otherwise,
+}
+
+/// What the branch that leads over the edge `from` to `to` (or on the way
+/// to `from`) says of the value `tested`.
+fn tested(
+    function: &Function,
+    tested: ValueId,
+    from: BlockId,
+    to: Option<BlockId>,
+) -> Option<Tested> {
+    /// Blocks followed back, each the only one before the next.
+    const MOST: usize = 16;
+    let (mut from, mut to) = (from, to);
+    for _ in 0..MOST {
+        let block = &function.blocks[from as usize];
+        if let (Some(to), Terminator::Branch { cond, then_, else_ }) = (to, &block.term)
+            && then_ != else_
+            && let Op::Cmp { pred, a, b } = function.value(*cond).op
+            && matches!(function.value(b).op, Op::Const(zero) if zero.get() == 0)
+        {
+            let mut value = a;
+            while let Op::Extract { lo: 0, v } | Op::Ext { v, .. } = function.value(value).op {
+                value = v;
+            }
+            if value == tested {
+                let zero = match pred {
+                    Pred::Eq => to == *then_,
+                    Pred::Ne => to == *else_,
+                    _ => return Some(Tested::Otherwise),
+                };
+                return Some(if zero {
+                    Tested::Zero
+                } else {
+                    Tested::Otherwise
+                });
+            }
+        }
+        let [before] = block.preds[..] else {
+            return None;
+        };
+        (from, to) = (before, Some(from));
+    }
+    None
 }
 
 /// For each value, whether something other than a join or a return reads
@@ -131,7 +283,7 @@ fn leaf(
             if read {
                 Leaf::Neutral
             } else {
-                Leaf::MayBeResult
+                Leaf::LastCall
             }
         }
         Op::CallResult { .. } => Leaf::LeftOver,

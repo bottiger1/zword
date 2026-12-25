@@ -4724,6 +4724,12 @@ mod callee_log {
             self.inner.xmm0_vector_possible(address, lane_bits)
         }
 
+        /// Not recorded either: it decides only what the evidence of an
+        /// unknown return type says, for the readable view's guess.
+        fn direct_reads(&self, address: u64) -> crate::decompile::return_uses::DirectReads {
+            self.inner.direct_reads(address)
+        }
+
         /// Not recorded either: it decides only the text of a constant's
         /// one token, as `constant_literals` does.
         fn function_start(&self, address: u64) -> Option<(String, bool)> {

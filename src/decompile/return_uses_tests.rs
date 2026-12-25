@@ -1148,3 +1148,37 @@ fn a_caller_that_may_hand_the_upper_lanes_on_is_no_proof_of_a_scalar() {
     jump.extend(to(0x1140).to_le_bytes());
     assert!(scan(&[store, load, ret], &[(0x140, &jump)]).xmm0_vector_possible(0x1000 + CALLEE, 32));
 }
+
+/// Every kind of caller of a function code outside the image may reach as
+/// well: its address is taken.
+#[test]
+fn a_direct_call_that_reads_the_result_is_found_beside_other_ways_in() {
+    let reads = |after: &[u8], extra: &[(u64, &[u8])], entry: u64| {
+        CallerIndex::scan(code(0x1000, after, extra), &[], None, 0).direct_reads(0x1000 + entry)
+    };
+    let (ret, zero, copy): (&[u8], &[u8], &[u8]) =
+        (&[0xc3], &[0x31, 0xc0, 0xc3], &[0x89, 0xc1, 0xc3]);
+    // xor eax, eax; ret, and ret: overwritten, or handed on.
+    assert_eq!(reads(zero, &[], CALLEE), DirectReads::Unread);
+    assert_eq!(reads(ret, &[], CALLEE), DirectReads::Unread);
+    // mov ecx, eax; cvttss2si eax, xmm0.
+    assert_eq!(reads(copy, &[], CALLEE), DirectReads::Read);
+    assert_eq!(
+        reads(&[0xf3, 0x0f, 0x2c, 0xc0, 0xc3], &[], CALLEE),
+        DirectReads::Read
+    );
+    assert_eq!(reads(zero, &[], 0x180), DirectReads::NoCall);
+    // jmp rcx after the call.
+    assert_eq!(reads(&[0xff, 0xe1], &[], CALLEE), DirectReads::Unknown);
+    // A second call that reads it, and one through a jump to the entry.
+    let second = call(0x40, CALLEE);
+    let thunk = call(0x40, 0x60);
+    let mut jump = call(0x60, CALLEE);
+    jump[0] = 0xe9;
+    for extra in [
+        &[(0x40, &second[..]), (0x45, copy)][..],
+        &[(0x40, &thunk[..]), (0x45, copy), (0x60, &jump[..])],
+    ] {
+        assert_eq!(reads(zero, extra, CALLEE), DirectReads::Read);
+    }
+}

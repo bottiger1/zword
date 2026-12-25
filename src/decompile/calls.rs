@@ -600,6 +600,14 @@ pub trait CalleeSource {
         None
     }
 
+    /// What the direct calls of the function at `address` do with what it
+    /// leaves in RAX and XMM0 (`CallerIndex::direct_reads`). For guesses only: a
+    /// caller may ignore a result, and code outside the image may call the
+    /// function. A function of the image and the address alone.
+    fn direct_reads(&self, _address: u64) -> super::return_uses::DirectReads {
+        super::return_uses::DirectReads::Unknown
+    }
+
     /// Whether some direct caller of the function at `address` reads more
     /// of what it leaves in XMM0 than the low lane of `lane_bits`
     /// (`CallerIndex::xmm0_vector_read`), or a decorated name says that the

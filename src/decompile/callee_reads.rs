@@ -59,7 +59,7 @@ use super::hir::{ArgLoc, Function, Op, RetLoc, Target, Terminator, ValueId};
 use super::library_types::{BodyReturn, BodySignature};
 use super::profile::ProfileId;
 use super::register_flow::{Late, LateUses, Registers, Writes};
-use super::return_uses::{CallerIndex, UnreadResult};
+use super::return_uses::{CallerIndex, DirectReads, UnreadResult};
 use super::ssa_build::{self, BuildOptions};
 
 /// Bounds of one callee's traversal: wrappers and argument checks are
@@ -3962,6 +3962,8 @@ pub struct StoredReads {
     registrars: super::return_uses::Registrars,
     /// Unread-result answers (the return-types layer), by entry.
     unread: Mutex<HashMap<u64, Option<Arc<UnreadResult>>>>,
+    /// The answers of [`Self::direct_reads`], by entry.
+    direct_reads: Mutex<HashMap<u64, DirectReads>>,
     /// The chained parts each owner's graph reaches, by owner entry
     /// ([`Self::part_owner`]); `None` when the owner has no graph.
     covered_parts: Mutex<HashMap<u64, Option<Arc<Vec<u64>>>>>,
@@ -3988,6 +3990,7 @@ impl StoredReads {
             callers: Mutex::new(None),
             registrars: Default::default(),
             unread: Mutex::new(HashMap::new()),
+            direct_reads: Mutex::new(HashMap::new()),
             covered_parts: Mutex::new(HashMap::new()),
         }
     }
@@ -4159,6 +4162,40 @@ impl StoredReads {
             .unwrap_or_else(|error| error.into_inner());
         if unread.len() < MAX_CACHED {
             unread.insert(entry, found.clone());
+        }
+        found
+    }
+
+    /// What the direct calls of the function at `entry` do with its result
+    /// (`CallerIndex::direct_reads`). For a function that is only a jump,
+    /// the calls of the function it jumps to count as well, but do not make
+    /// up for calls of its own.
+    pub fn direct_reads(&self, entry: u64) -> DirectReads {
+        if let Some(known) = self
+            .direct_reads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&entry)
+        {
+            return *known;
+        }
+        let Some(index) = self.caller_index() else {
+            return DirectReads::Unknown;
+        };
+        let mut found = index.direct_reads(entry);
+        let further = index.jumped_to(entry);
+        if further != entry {
+            found = match (found, index.direct_reads(further)) {
+                (DirectReads::NoCall, other) if other != DirectReads::Read => found,
+                (_, other) => found.with(other),
+            };
+        }
+        let mut known = self
+            .direct_reads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if known.len() < MAX_CACHED {
+            known.insert(entry, found);
         }
         found
     }

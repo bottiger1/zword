@@ -110,6 +110,8 @@ const MAX_GUARD_ROWS: usize = 1 << 22;
 /// Call sites one answer checks: a function called from more places gets
 /// none.
 pub const MAX_CALL_SITES: usize = 64;
+/// Call sites [`CallerIndex::direct_reads`] follows.
+const MAX_READERS: usize = 1024;
 /// Jumps to the entry one answer lists.
 pub const MAX_JUMPS: usize = 16;
 /// Instructions followed after one call site, on all paths together.
@@ -159,6 +161,28 @@ pub struct UnreadResult {
     /// address (see the module documentation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registered: Option<Registration>,
+}
+
+/// What the direct calls of a function do with its result in RAX or XMM0
+/// ([`CallerIndex::direct_reads`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DirectReads {
+    /// The image holds no direct call.
+    NoCall,
+    /// There is one, and none reads it.
+    Unread,
+    /// The code after one of them could not be followed.
+    Unknown,
+    /// One reads it.
+    Read,
+}
+
+impl DirectReads {
+    /// The two together.
+    #[must_use]
+    pub fn with(self, other: Self) -> Self {
+        self.max(other)
+    }
 }
 
 /// What a function the C runtime alone calls is registered as.
@@ -1529,6 +1553,57 @@ impl CallerIndex {
             lifecycle_arrays: Vec::new(),
             registered: None,
         })
+    }
+
+    /// What the direct calls of `entry` in the image do with what the
+    /// function leaves in RAX or XMM0, however else it may be reached: an
+    /// exported function, or one whose address is taken, has other callers
+    /// too, but a result one of them reads is a result. A caller that
+    /// returns with them as the call left them reads nothing here. A call of a
+    /// jump to the entry (the thunks of an incremental link) is a call of
+    /// the entry.
+    pub fn direct_reads(&self, entry: u64) -> DirectReads {
+        let through = (targeted(&self.jumps, entry).iter())
+            .take(MAX_JUMPS)
+            .flat_map(|&(_, jump)| targeted(&self.calls, jump));
+        let mut factory = InstructionInfoFactory::new();
+        let mut callees = HashMap::new();
+        let mut answer = DirectReads::NoCall;
+        for (at, &(_, next)) in targeted(&self.calls, entry)
+            .iter()
+            .chain(through)
+            .enumerate()
+        {
+            if at >= MAX_READERS {
+                return DirectReads::Unknown;
+            }
+            answer = answer.with(
+                match self.walk(
+                    next,
+                    RAX | XMM0,
+                    Mode::Readers,
+                    0,
+                    &mut factory,
+                    &mut callees,
+                ) {
+                    Some(outcome) if outcome.read != 0 => return DirectReads::Read,
+                    Some(_) => DirectReads::Unread,
+                    None => DirectReads::Unknown,
+                },
+            );
+        }
+        answer
+    }
+
+    /// Where the code at `entry` jumps at once, for a function that is only
+    /// a jump; `entry` otherwise.
+    pub fn jumped_to(&self, entry: u64) -> u64 {
+        match self.code_at(entry) {
+            Some([0xe9, a, b, c, d, ..]) => {
+                (entry + 5).wrapping_add_signed(i64::from(i32::from_le_bytes([*a, *b, *c, *d])))
+            }
+            _ => entry,
+        }
     }
 
     /// How the C runtime calls `entry` (see the module documentation).

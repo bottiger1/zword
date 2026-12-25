@@ -1066,7 +1066,7 @@ pub(crate) fn classify(
         && shown
         && !shows_float
         && !unrendered
-        && super::left_over::rax_left_over(function, ir, table)
+        && super::left_over::rax_left_over(function, ir, table, callees)
     {
         format!("{evidence}; {}", super::left_over::EVIDENCE)
     } else {

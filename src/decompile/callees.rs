@@ -2507,6 +2507,12 @@ impl CalleeSource for CalleeNames {
         self.reads.as_ref()?.unread_result(address)
     }
 
+    fn direct_reads(&self, address: u64) -> super::return_uses::DirectReads {
+        (self.reads.as_ref()).map_or(super::return_uses::DirectReads::Unknown, |reads| {
+            reads.direct_reads(address)
+        })
+    }
+
     fn part_owner(&self, entry: u64) -> Option<super::calls::PartOwner> {
         self.reads.as_ref()?.part_owner(entry)
     }

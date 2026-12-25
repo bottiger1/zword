@@ -1,0 +1,72 @@
+//! Functions that end in a call, on `tests/fixtures/left_over`: the readable
+//! view guesses `void`, marked, on evidence, and keeps its hands off value
+//! functions of nearly the same code. The source beside the image says which
+//! is which.
+
+#[path = "common/named_exports.rs"]
+mod exports;
+#[path = "common/native_fixtures.rs"]
+mod fixtures;
+
+fn shown(function: &str) -> String {
+    let store = fixtures::Scratch::new(&format!("left_over_{function}"));
+    exports::body(&exports::decompile(
+        &store.0,
+        "left_over/exits.dll",
+        function,
+        &["--readable"],
+    ))
+}
+
+fn is_void(text: &str, function: &str) -> bool {
+    text.contains(&format!("void /*~*/ {function}("))
+}
+
+/// Another exit leaves a value made for other work, or no call reads what
+/// the function and the one it jumps to leave.
+#[test]
+fn a_function_that_ends_in_a_call_and_returns_nothing() {
+    for function in [
+        "drain_unless_last",
+        "drain_one",
+        "reset_next",
+        "drain_and_note",
+    ] {
+        let text = shown(function);
+        assert!(is_void(&text, function), "{text}");
+        assert!(!text.contains("return /*?*/"), "{text}");
+    }
+}
+
+/// `if (error != 0) return error;` hands the callee's result on, and nothing
+/// says of `return drain(q);` alone that it returns nothing.
+#[test]
+fn a_result_handed_on_is_a_result() {
+    for function in ["parse_twice", "parse_negative", "drain_last"] {
+        let text = shown(function);
+        assert!(!is_void(&text, function), "{text}");
+        let last = if function == "drain_last" {
+            "drain"
+        } else {
+            "parse"
+        };
+        assert!(
+            text.lines()
+                .any(|line| line.contains("return ") && line.contains(&format!("{last}("))),
+            "{text}"
+        );
+    }
+}
+
+/// The code of `drain_or_last` is that of `drain_unless_last`, that of `drained`
+/// is `drain_and_note`'s. A caller in the image reads each result, although
+/// both are exported.
+#[test]
+fn a_result_a_caller_reads_is_a_result() {
+    for (function, caller) in [("drain_or_last", "uses_last"), ("drained", "uses_drained")] {
+        let text = shown(function);
+        assert!(!is_void(&text, function), "{text}");
+        let text = shown(caller);
+        assert!(text.contains(&format!("{function}(")), "{text}");
+    }
+}
