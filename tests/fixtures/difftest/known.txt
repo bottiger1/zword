@@ -43,8 +43,6 @@ finding fltpos.c windows O0 f_shift_select return_register
 finding fltpos.c windows O0 f_shift_some return_register
 finding fltpos.c windows O0 f_two return_register
 finding pairs.c linux O0 r_u128 return_pair_missing
-finding ptresult.c windows O1 f_sel return
-finding ptresult.c windows O2 f_sel return
 finding repro.c linux O1 rp_identity return_void
 finding repro.c linux O2 rp_identity return_void
 finding repro.c windows O1 rp_identity return_void
@@ -3509,7 +3507,7 @@ outcome ptresult.c windows O1 f_ovf2 complete inputs=42 emulator_stopped=2 62a86
 outcome ptresult.c windows O1 f_pass complete inputs=42 all-ok ce8f896109c4
 outcome ptresult.c windows O1 f_pass2 complete inputs=42 all-ok ce8f896109c4
 outcome ptresult.c windows O1 f_reas complete inputs=42 all-ok ce8f896109c4
-outcome ptresult.c windows O1 f_sel partial/partial inputs=42 return=42 4a2795f8ce3a
+outcome ptresult.c windows O1 f_sel complete inputs=42 all-ok ce8f896109c4
 outcome ptresult.c windows O1 f_spill complete inputs=28 all-ok ce8f896109c4
 outcome ptresult.c windows O1 g_fbits2 complete inputs=28 all-ok ce8f896109c4
 outcome ptresult.c windows O1 g_pass complete inputs=42 all-ok ce8f896109c4
@@ -3532,7 +3530,7 @@ outcome ptresult.c windows O2 f_ovf2 complete inputs=42 emulator_stopped=2 62a86
 outcome ptresult.c windows O2 f_pass complete inputs=42 all-ok ce8f896109c4
 outcome ptresult.c windows O2 f_pass2 complete inputs=42 all-ok ce8f896109c4
 outcome ptresult.c windows O2 f_reas complete inputs=42 all-ok ce8f896109c4
-outcome ptresult.c windows O2 f_sel partial/partial inputs=42 return=42 4a2795f8ce3a
+outcome ptresult.c windows O2 f_sel complete inputs=42 all-ok ce8f896109c4
 outcome ptresult.c windows O2 f_spill complete inputs=28 all-ok ce8f896109c4
 outcome ptresult.c windows O2 g_fbits2 complete inputs=28 all-ok ce8f896109c4
 outcome ptresult.c windows O2 g_pass complete inputs=42 all-ok ce8f896109c4

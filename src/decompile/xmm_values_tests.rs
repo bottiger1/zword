@@ -498,19 +498,21 @@ fn a_variadic_call_that_loads_both_registers_shows_the_value_once() {
     // movsd xmm1, [r8]; mov rdx, [r9]; call; ret: both registers of the
     // second position are loaded for the call alone, from different
     // places. Which of the two the callee takes is not known: the text
-    // keeps the integer register and the function its reason.
-    let after = kept(
-        &block(&[
-            &[0xf2, 0x41, 0x0f, 0x10, 0x08],
-            &[0x49, 0x8b, 0x11],
-            CALL,
-            RET,
-        ]),
-        (Argument, ENTRY),
-    );
+    // marks the integer register, names the other one beside it, and the
+    // function keeps its reason.
+    let after = run(&block(&[
+        &[0xf2, 0x41, 0x0f, 0x10, 0x08],
+        &[0x49, 0x8b, 0x11],
+        CALL,
+        RET,
+    ]));
+    assert_eq!(after.float_issues(), [(Argument, ENTRY)]);
+    assert_eq!(after.status(), DecompilationStatus::Partial);
     assert_eq!(
         after.body(),
-        ["return /*?*/ sub_14000200d(rcx, *(uint64_t*)r9) /* arguments inferred */;"]
+        [
+            "return /*?*/ sub_14000200d(rcx, /*?*/ *(uint64_t*)r9 /* or xmm1=*(double*)r8 */) /* arguments inferred */;"
+        ]
     );
 }
 
@@ -636,7 +638,8 @@ fn a_register_an_instruction_read_is_an_argument_or_a_temporary() {
     // XMM1 is the second argument, so the call has a first one. XMM0 was
     // read into the product and may be its temporary, or the first
     // argument; so may RCX, which still holds what the function received.
-    // The text shows RCX and the function keeps XMM0's issue.
+    // The text shows RCX as uncertain with XMM0 named beside it, and the
+    // function keeps XMM0's issue.
     let after = run(&block(&[
         &[0xf3, 0x0f, 0x10, 0x01],
         &[0x0f, 0x28, 0xc8],
@@ -654,7 +657,8 @@ fn a_register_an_instruction_read_is_an_argument_or_a_temporary() {
     assert_eq!(
         after.body(),
         [
-            "return /*?*/ sub_140002010(rcx, /*float*/ *(float*)rcx * *(float*)rdx) /* arguments inferred */;",
+            "float v1 = *(float*)rcx;",
+            "return /*?*/ sub_140002010(/*?*/ rcx /* or xmm0=v1 */, /*float*/ v1 * *(float*)rdx) /* arguments inferred */;",
         ]
     );
     // call; movss xmm0, [rbx]; movaps xmm1, xmm0; mulss xmm1, [rdi]; call;

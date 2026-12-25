@@ -2580,19 +2580,35 @@ fn last_set(state: &[Option<(&Arg, Held)>]) -> usize {
 /// the same call: `f(p, 1.0f, 1.0f)` loads one register and copies it to
 /// the next. A compiler that wanted the value only there would have loaded
 /// it there. A computed value says less: it stands where its operands were,
-/// a parameter's register say, and is then moved to its place.
-fn copied_on(function: &Function, site: &CallSite, arg: &Arg) -> bool {
-    let argument = |other: &Arg| match other.loc {
-        ArgLoc::Register(var) => super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS
-            .contains(&function.var_name(var).as_str()),
-        _ => false,
+/// a parameter's register say, and is then moved to its place. The
+/// positions between the two must hold arguments of this call as well
+/// (`state`: the integer registers): a number loaded into XMM3 and moved to
+/// XMM0 alone does not make four arguments.
+fn copied_on(
+    function: &Function,
+    site: &CallSite,
+    state: &[Option<(&Arg, Held)>],
+    index: usize,
+    arg: &Arg,
+) -> bool {
+    let number = |position: usize| {
+        let root = super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS.get(position)?;
+        let loc = ArgLoc::Register(register(function, root)?);
+        site.args.iter().find(|other| other.loc == loc)
+    };
+    let passes = |position: usize| {
+        state
+            .get(position)
+            .is_some_and(|held| held.is_some_and(|(_, held)| held == Held::Set))
+            || number(position).is_some_and(|other| float_held(function, other) == Held::Set)
     };
     super::emit::loaded_or_constant(function, arg.value)
         && !read_by_an_instruction(function, arg.value)
-        && site
-            .args
-            .iter()
-            .any(|other| other.loc != arg.loc && other.value == arg.value && argument(other))
+        && (0..super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS.len()).any(|other| {
+            other != index
+                && number(other).is_some_and(|copy| copy.value == arg.value)
+                && (index.min(other) + 1..index.max(other)).all(passes)
+        })
 }
 
 /// The floating-point arguments of a Microsoft x64 call, by position: the
@@ -2673,7 +2689,7 @@ fn float_arguments<'a>(
                 (takes || moved_unknown(function, arg)).then_some((arg.value, FloatLane::Register))
             })?;
             let (value, lane) = against_read(arg, value, lane, reads, index);
-            let spare = arg.spare && !copied_on(function, site, arg);
+            let spare = arg.spare && !copied_on(function, site, state, index, arg);
             if reads >> super::callee_reads::FLOAT_READS_SHIFT & (1 << index) != 0
                 && reads & (1 << index) == 0
             {

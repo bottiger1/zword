@@ -26,12 +26,8 @@ fn a_result_only_some_paths_compute_is_returned() {
     assert!(text.contains("xmm0 / "), "{text}");
     // Four rounds of `q * table_a[i] + 0.25`.
     assert_eq!(text.matches("+ 0.25").count(), 3, "{text}");
-    assert_eq!(
-        text.matches("0.25 /* 0x180002160 */ +").count(),
-        1,
-        "{text}"
-    );
-    for entry in ["g_180003000", "g_180003008", "g_180003010", "g_180003018"] {
+    assert_eq!(text.matches("v1 = 0.25 ").count(), 1, "{text}");
+    for entry in ["g_180004000", "g_180004008", "g_180004010", "g_180004018"] {
         assert!(text.contains(&format!("* {entry}")), "{entry}\n{text}");
     }
 }
