@@ -13864,9 +13864,9 @@ fn the_readable_view_names_stack_slots_as_variables() {
         (
             "middle",
             &[
-                "uint8_t obj_28[0x28];",
-                "its size is not proven",
-                "use(&frame.obj_28)",
+                "uint32_t arr_28[8];",
+                "use(frame.arr_28)",
+                "frame.arr_28[rcx & 7]",
             ],
             false,
         ),
@@ -13956,7 +13956,7 @@ fn the_readable_view_names_stack_slots_as_variables() {
         ),
         (
             "middle",
-            &["uint8_t obj_38[0x38];", "use(&frame.obj_38)"],
+            &["uint32_t arr_38[8];", "use(frame.arr_38)"],
             false,
         ),
         ("variable_frame", &["= rsp - 0x18 - v1;"], true),
