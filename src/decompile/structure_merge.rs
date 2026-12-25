@@ -241,7 +241,7 @@ struct Group {
 /// the `if`: `if (c) { P; T } else { Q; T }` is `if (c) { P; } else { Q; }
 /// T`. Arms that would both be left empty stay, and so does a jump or
 /// return alone, which costs no more in both.
-fn share_arm_ends(list: &mut Vec<Node>, label_used: &[bool], depth: usize) -> bool {
+pub(super) fn share_arm_ends(list: &mut Vec<Node>, label_used: &[bool], depth: usize) -> bool {
     if depth > MAX_FOLD_DEPTH {
         return false;
     }

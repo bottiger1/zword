@@ -26,8 +26,10 @@
 //! * the same where several `if`s are one test in the text, `a && b`, and
 //!   what follows still prints once.
 //!
-//! So every path runs the statements it ran, in the same order. A copy in a
-//! loop stays, as does one a jump leads into. The caller compares the texts.
+//! So every path runs the statements it ran, in the same order. In the body
+//! of a loop the same goes for tails that end in its `break` or `continue`;
+//! they never leave the body, nor a `switch` whose own `break` that would
+//! become. A copy a jump leads into stays. The caller compares the texts.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -36,7 +38,8 @@ use super::block_order::{MAX_NODES, lists, quiet, size};
 use super::emit::{Node, Stmt};
 use super::hir::{BlockId, Function, Terminator};
 use super::structure_merge::{
-    Lines, MAX_FOLD_DEPTH, for_each_list, lands, lone_if, names_labels, same_code, text_cost,
+    Lines, MAX_FOLD_DEPTH, for_each_list, lands, lone_if, names_labels, same_code, share_arm_ends,
+    text_cost,
 };
 
 /// Statements of a tail looked for.
@@ -45,9 +48,14 @@ const MAX_TAIL: usize = 6;
 const MAX_TAILS: usize = 12;
 /// Ends of lists looked at, about.
 const MAX_ENDS: usize = 512;
-/// Lines that go one level in for each copy that goes with them, and at most.
+/// Lines that go one level in for each copy that goes with them, as many as
+/// the copy has at least, and at most.
 const MOVED_PER_COPY: u32 = 8;
 const MAX_MOVED: u32 = 60;
+
+/// Rounds of sharing tails and the ends of arms, each of which may leave
+/// more for the other.
+const MAX_ROUNDS: usize = 4;
 
 /// Lines of tests that one `if` may print for, and how often they are looked
 /// at in one tree: each time copies what follows them.
@@ -73,11 +81,97 @@ impl Ends<'_> {
         if size(nodes) > MAX_NODES {
             return 0;
         }
-        let gone = self.within(nodes, 0);
+        let mut other = nodes.clone();
+        let mut gone = self.within(nodes, 0);
+        // Where a copy leaves in each arm of an `if` and another one behind
+        // it, the two are one tail only once both read alike.
+        if self.jumps_behind(&mut other, 0) {
+            let mut behind = 0;
+            for _ in 0..MAX_ROUNDS {
+                let joined = share_arm_ends(&mut other, self.used, 0);
+                if joined {
+                    turned(&mut other, self.used);
+                }
+                let gone = self.within(&mut other, 0);
+                behind += gone + u32::from(joined);
+                if gone == 0 {
+                    break;
+                }
+            }
+            let cost = |nodes: &[Node]| text_cost(nodes, self.used, self.lines);
+            if cost(&other) < cost(nodes) {
+                *nodes = other;
+                gone = behind.max(1);
+            }
+        }
         if gone > 0 {
             self.without_empty_defaults(nodes);
         }
         gone
+    }
+
+    /// Put the way out both arms of an `if` end in behind it:
+    /// `if (a) { X; break; } else { Y; break; }` is `if (a) { X; } else {
+    /// Y; } break;`, and so is the same with `Y; break;` behind the `if`.
+    fn jumps_behind(&self, list: &mut Vec<Node>, depth: usize) -> bool {
+        if depth > MAX_FOLD_DEPTH {
+            return false;
+        }
+        let mut changed = false;
+        for node in list.iter_mut() {
+            for_each_list(node, |_, inner| {
+                changed |= self.jumps_behind(inner, depth + 1);
+            });
+        }
+        let mut index = list.len();
+        while index > 0 {
+            index -= 1;
+            let Some(way) = list.last().and_then(Leaves::of) else {
+                // Both arms leave alike.
+                if index + 1 == list.len()
+                    && let Node::If { then_, else_, .. } = &mut list[index]
+                    && let Some(way) = then_.last().and_then(Leaves::of)
+                    && else_.last().and_then(Leaves::of) == Some(way)
+                    && let Some(jump) = then_.pop()
+                {
+                    else_.pop();
+                    list.push(jump);
+                    changed = true;
+                }
+                break;
+            };
+            let end = list.len() - 1;
+            if index == end {
+                continue;
+            }
+            let rest = &list[index + 1..end];
+            let Node::If { then_, else_, .. } = &list[index] else {
+                continue;
+            };
+            let leaves = |arm: &[Node]| arm.last().and_then(Leaves::of) == Some(way);
+            let other = match (leaves(then_), leaves(else_)) {
+                (true, false) if !self.ends(else_) => 1,
+                (false, true) if !self.ends(then_) => 0,
+                _ => continue,
+            };
+            if names_labels(rest, self.used) || lands(rest) {
+                continue;
+            }
+            let jump = list.pop();
+            let rest = list.split_off(index + 1);
+            if let Node::If { then_, else_, .. } = &mut list[index] {
+                let (stays, takes) = if other == 1 {
+                    (then_, else_)
+                } else {
+                    (else_, then_)
+                };
+                stays.pop();
+                takes.extend(rest);
+            }
+            list.extend(jump);
+            changed = true;
+        }
+        changed
     }
 
     /// Leave out each `default` that only leaves its `switch`: a value no
@@ -120,13 +214,13 @@ impl Ends<'_> {
             return 0;
         }
         let mut exits = HashMap::new();
-        count_exits(list, &mut exits);
+        count_exits(list, false, &mut exits);
         exits.retain(|_, count| *count > 1);
         if exits.is_empty() {
             return 0;
         }
         let mut found = Vec::new();
-        self.tails(list, &exits, 0, &mut found);
+        self.tails(list, &exits, false, 0, &mut found);
         let before = i64::from(text_cost(list, self.used, self.lines));
         let mut best: Option<(i64, u32, Vec<Node>)> = None;
         let mut tried: Vec<&[Node]> = Vec::new();
@@ -134,10 +228,10 @@ impl Ends<'_> {
             if tried.len() >= MAX_TAILS {
                 break;
             }
-            if tried.iter().any(|other| same_code(other, tail))
+            if tried.iter().any(|other| same_tail(other, tail))
                 || !found[index + 1..]
                     .iter()
-                    .any(|other| same_code(other, tail))
+                    .any(|other| same_tail(other, tail))
             {
                 continue;
             }
@@ -166,7 +260,8 @@ impl Ends<'_> {
     fn tails<'t>(
         &self,
         list: &'t [Node],
-        exits: &HashMap<BlockId, u32>,
+        exits: &HashMap<Leaves, u32>,
+        in_switch: bool,
         depth: usize,
         found: &mut Vec<&'t [Node]>,
     ) {
@@ -175,17 +270,18 @@ impl Ends<'_> {
         }
         let last = list.iter().rposition(|node| !quiet(node, self.used));
         if let Some(last) = last
-            && let Node::Exit { block } = &list[last]
-            && exits.contains_key(block)
+            && let Some(way) = Leaves::of(&list[last])
+            && exits.contains_key(&way)
+            && !(in_switch && matches!(way, Leaves::Break))
         {
             let mut at = last;
             let mut own = Vec::new();
             loop {
                 let tail = &list[at..=last];
-                if names_labels(tail, self.used) || lands(tail) || holds_jump(tail) {
+                if names_labels(tail, self.used) || lands(tail) || holds_jump(&list[at..last]) {
                     break;
                 }
-                if self.worth(tail, *block) {
+                if self.worth(tail, way) {
                     own.push(tail);
                 }
                 let shown = |node: &Node| !matches!(node, Node::Label(_)) && !quiet(node, &[]);
@@ -200,20 +296,21 @@ impl Ends<'_> {
         }
         for node in list {
             if matches!(node, Node::If { .. } | Node::Switch { .. }) {
+                let in_switch = in_switch || matches!(node, Node::Switch { .. });
                 for inner in lists(node) {
-                    self.tails(inner, exits, depth + 1, found);
+                    self.tails(inner, exits, in_switch, depth + 1, found);
                 }
             }
         }
     }
 
     /// Whether a tail is more than a `return` of a value.
-    fn worth(&self, tail: &[Node], exit: BlockId) -> bool {
+    fn worth(&self, tail: &[Node], way: Leaves) -> bool {
         text_cost(tail, self.used, self.lines) > 1
-            || !matches!(
+            || matches!(way, Leaves::Exit(exit) if !matches!(
                 self.function.blocks[exit as usize].term,
                 Terminator::Return { .. }
-            )
+            ))
             || tail.iter().any(|node| {
                 matches!(node, Node::Stmt(Stmt::Effect { value, .. })
                     if !(self.lines.silent)(*value))
@@ -237,7 +334,10 @@ impl Ends<'_> {
             let last = list[index + 1..].iter().all(|node| quiet(node, self.used));
             match &mut list[index] {
                 Node::If { .. } if last => return self.arms(&mut list[index], tail, depth),
-                Node::Switch { .. } if last => return self.cases(&mut list[index], tail, depth),
+                // A `break` in it would be its own.
+                Node::Switch { .. } if last && !breaks(tail) => {
+                    return self.cases(&mut list[index], tail, depth);
+                }
                 Node::If { .. } => {
                     if let Some(dropped) = self.further_up(list, index, tail, depth) {
                         return dropped;
@@ -258,7 +358,7 @@ impl Ends<'_> {
         (least..list.len())
             .rev()
             .filter(|&at| !matches!(list[at], Node::Label(_)) && !quiet(&list[at], &[]))
-            .find(|&at| same_code(&list[at..], tail))
+            .find(|&at| same_tail(&list[at..], tail))
             .filter(|&at| !names_labels(&list[at..], self.used) && !lands(&list[at..]))
             .filter(|&at| {
                 depth == 0
@@ -268,6 +368,12 @@ impl Ends<'_> {
                         .take_while(|node| matches!(node, Node::Label(_)) || quiet(node, &[]))
                         .any(|node| !quiet(node, self.used))
             })
+    }
+
+    /// Lines that may go one level in where `copies` of `tail` go.
+    fn most_moved(&self, copies: u32, tail: &[Node]) -> u32 {
+        let lines = text_cost(tail, self.used, self.lines).max(MOVED_PER_COPY);
+        (copies * lines).min(MAX_MOVED)
     }
 
     /// The `if` a list ends in.
@@ -370,7 +476,7 @@ impl Ends<'_> {
         let mut rest = rest.to_vec();
         dropped += self.strip(&mut rest, tail, depth + 1);
         if text_cost(&rest, self.used, self.lines)
-            > ((dropped + self.gone.get()) * MOVED_PER_COPY).min(MAX_MOVED)
+            > self.most_moved(dropped + self.gone.get(), tail)
         {
             return None;
         }
@@ -405,13 +511,13 @@ impl Ends<'_> {
         tail: &[Node],
         depth: usize,
     ) -> Option<u32> {
-        let (Node::If { then_, else_, .. }, Some(Node::Exit { block })) =
-            (&list[index], tail.last())
+        let (Node::If { then_, else_, .. }, Some(way)) =
+            (&list[index], tail.last().and_then(Leaves::of))
         else {
             return None;
         };
         let rest = &list[index + 1..];
-        if !(exits_by(then_, *block) || exits_by(else_, *block))
+        if !(exits_by(then_, way) || exits_by(else_, way))
             || text_cost(&list[index..=index], self.used, self.lines) > MAX_TEST
             || self.tests.get() >= MAX_TESTS
             || names_labels(rest, self.used)
@@ -438,7 +544,7 @@ impl Ends<'_> {
         let test = [test];
         let after = text_cost(&test, self.used, self.lines);
         if own == 0
-            || after > (dropped * MOVED_PER_COPY).min(MAX_MOVED)
+            || after > self.most_moved(dropped, tail)
             || after
                 >= text_cost(&list[index..=index], self.used, self.lines)
                     + text_cost(&rest, self.used, self.lines)
@@ -494,35 +600,94 @@ impl Ends<'_> {
     }
 }
 
-/// Whether a list holds the exit of `block`, loops aside.
-fn exits_by(nodes: &[Node], block: BlockId) -> bool {
-    nodes.iter().any(|node| match node {
-        Node::Exit { block: own } => *own == block,
-        Node::If { .. } | Node::Switch { .. } => {
-            lists(node).into_iter().any(|list| exits_by(list, block))
+/// `if (a) {} else { X }` as `if (!a) { X }`, everywhere.
+fn turned(nodes: &mut [Node], used: &[bool]) {
+    for node in nodes {
+        for_each_list(node, |_, inner| turned(inner, used));
+        if let Node::If {
+            cond, then_, else_, ..
+        } = node
+            && then_.iter().all(|node| quiet(node, used))
+            && !else_.iter().all(|node| quiet(node, used))
+        {
+            std::mem::swap(then_, else_);
+            cond.negate = !cond.negate;
+        }
+    }
+}
+
+/// Whether two tails of one loop or `switch` run the same. The block a
+/// `break` or `continue` leaves from only tells where it came from.
+fn same_tail(a: &[Node], b: &[Node]) -> bool {
+    match (a.split_last(), b.split_last()) {
+        (Some((x, a)), Some((y, b))) => {
+            let way = Leaves::of(x);
+            way.is_some() && way == Leaves::of(y) && same_code(a, b)
         }
         _ => false,
+    }
+}
+
+/// How a tail leaves: which exit it is, or the way out of the innermost
+/// loop or `switch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Leaves {
+    Exit(BlockId),
+    Break,
+    Continue,
+}
+
+impl Leaves {
+    fn of(node: &Node) -> Option<Self> {
+        match *node {
+            Node::Exit { block } => Some(Self::Exit(block)),
+            Node::Break { .. } => Some(Self::Break),
+            Node::Continue { .. } => Some(Self::Continue),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a list leaves the way a tail does, loops aside.
+fn exits_by(nodes: &[Node], way: Leaves) -> bool {
+    nodes.iter().any(|node| match node {
+        Node::Switch { .. } if matches!(way, Leaves::Break) => false,
+        Node::If { .. } | Node::Switch { .. } => {
+            lists(node).into_iter().any(|list| exits_by(list, way))
+        }
+        node => Leaves::of(node) == Some(way),
     })
 }
 
-/// Whether one exit stands more than once in a list, loops aside.
+/// Whether one exit stands more than once in a list, or one way out of a
+/// loop in the loop's body.
 pub(super) fn repeated(nodes: &[Node]) -> bool {
     let mut exits = HashMap::new();
-    count_exits(nodes, &mut exits);
+    count_exits(nodes, false, &mut exits);
     exits.values().any(|&count| count > 1)
+        || nodes
+            .iter()
+            .any(|node| lists(node).into_iter().any(repeated))
 }
 
-/// How often each block's exit stands in a list, loops aside.
-fn count_exits(nodes: &[Node], exits: &mut HashMap<BlockId, u32>) {
+/// How often each way out stands in a list, loops aside. A `break` in a
+/// `switch` is that of the `switch`.
+fn count_exits(nodes: &[Node], in_switch: bool, exits: &mut HashMap<Leaves, u32>) {
     for node in nodes {
         match node {
-            Node::Exit { block } => *exits.entry(*block).or_default() += 1,
             Node::If { .. } | Node::Switch { .. } => {
+                let in_switch = in_switch || matches!(node, Node::Switch { .. });
                 for list in lists(node) {
-                    count_exits(list, exits);
+                    count_exits(list, in_switch, exits);
                 }
             }
-            _ => {}
+            node => {
+                if let Some(way) = Leaves::of(node)
+                    && !(in_switch && matches!(way, Leaves::Break))
+                {
+                    *exits.entry(way).or_default() += 1;
+                }
+            }
         }
     }
 }
