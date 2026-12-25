@@ -384,7 +384,7 @@ pub(crate) fn sites_for(ir: &FunctionIr, abi: Abi) -> Sites {
     }
     sites.arguments.retain(|_, mask| *mask != 0);
     if abi == Abi::Microsoft {
-        list_below_numbers(ir, &mut sites);
+        list_below_arguments(ir, &mut sites);
         sites.copied = copied_numbers(ir);
     }
     let mut results = handed_results(ir, abi);
@@ -396,29 +396,88 @@ pub(crate) fn sites_for(ir: &FunctionIr, abi: Abi) -> Sites {
     sites
 }
 
-/// Microsoft x64: list the XMM registers below a number written for a call
-/// (`Sites::arguments`) as ones that may pass their position's argument
-/// (`Sites::spare`), where every path to the call wrote them since the last
-/// call and the integer register of the position holds nothing written for
-/// this call alone. That something the text shows also read the number, a
-/// compare say, tells no more than that it had another use: one of the two
-/// registers passes the argument.
-fn list_below_numbers(ir: &FunctionIr, sites: &mut Sites) {
-    if sites.arguments.values().all(|&mask| mask <= 1) {
-        return;
-    }
-    let written = written_numbers(ir);
-    let read = read_integers(ir, Abi::Microsoft);
-    for (address, &numbers) in &sites.arguments {
-        let below = (1_u8 << (7 - numbers.leading_zeros())) - 1;
-        let more = below
-            & written.get(address).copied().unwrap_or(0)
-            & read.get(address).copied().unwrap_or(0)
+/// Microsoft x64: list the XMM registers below an argument written for a call
+/// (a number, `Sites::arguments`, or an integer) as ones that may pass their
+/// position's argument (`Sites::spare`), where the integer register of the
+/// position holds nothing written for this place alone (the table the target
+/// is loaded from is no argument for certain) and the XMM register
+/// holds what every path to the call wrote since the last call, or a number
+/// the function received there and reads itself. That something the text shows
+/// also read the number, a compare or a store say, tells no more than that it
+/// had another use: one of the two registers passes the argument.
+fn list_below_arguments(ir: &FunctionIr, sites: &mut Sites) {
+    const ALL: u8 = (1 << ARGUMENTS) - 1;
+    let read = read_integers_by(ir, Abi::Microsoft, false);
+    let read_at_all = read_integers(ir, Abi::Microsoft);
+    let received = received_numbers(ir);
+    let targets = target_integers(ir);
+    for (address, written) in written_numbers(ir) {
+        let of = |found: &BTreeMap<u64, u8>| found.get(&address).copied().unwrap_or(0);
+        // The positions below the last of `certain`.
+        let below = |certain: u8| match certain.checked_ilog2() {
+            Some(last) => (1_u8 << last) - 1,
+            None => 0,
+        };
+        let read = of(&read) | of(&targets);
+        let numbers = of(&sites.arguments) & ALL;
+        let more = (below(numbers) & written & of(&read_at_all)
+            | below(numbers | (ALL & !read)) & (written | of(&received)) & read)
             & !numbers;
         if more != 0 {
-            *sites.spare.entry(*address).or_default() |= more;
+            *sites.spare.entry(address).or_default() |= more;
         }
     }
+}
+
+/// Microsoft x64: the integer argument registers each call reads to find its
+/// target, `call [r8 + 0x80]`: what they hold was written for that.
+fn target_integers(ir: &FunctionIr) -> BTreeMap<u64, u8> {
+    let registers = super::calls::argument_registers(crate::ir::CallConvention::MicrosoftX64);
+    let bit = |variable: &Variable| match variable {
+        Variable::Register { root } => {
+            (registers.iter().position(|name| root == name)).map_or(0u8, |index| 1 << index)
+        }
+        _ => 0,
+    };
+    let mut found = BTreeMap::new();
+    for instruction in ir.blocks.iter().flat_map(|block| &block.instructions) {
+        for effect in &instruction.effects {
+            let (Effect::Call { target } | Effect::AbiCall { target, .. }) = effect else {
+                continue;
+            };
+            let target = Effect::Call {
+                target: target.clone(),
+            };
+            if let Some((read, _)) = effect_variables(&target, ir.schema_version) {
+                let read = read.iter().map(bit).fold(0, |mask, bit| mask | bit);
+                found.insert(instruction.address, read);
+            }
+        }
+    }
+    found
+}
+
+/// Microsoft x64: the XMM argument registers that hold the function's entry
+/// value before each instruction ([`entry_held_before`]) and that some
+/// instruction reads while they do: numbers the function received.
+fn received_numbers(ir: &FunctionIr) -> BTreeMap<u64, u8> {
+    let mut held = entry_held_before(ir, Abi::Microsoft, &BTreeMap::new());
+    let received = (ir.blocks.iter())
+        .flat_map(|block| &block.instructions)
+        .map(
+            |instruction| match step(instruction, ir.schema_version, &Sites::NONE) {
+                Step::Plain { reads, .. } => {
+                    reads as u8 & held.get(&instruction.address).copied().unwrap_or(0)
+                }
+                _ => 0,
+            },
+        )
+        .fold(0, |all, bits| all | bits);
+    held.retain(|_, held| {
+        *held &= received;
+        *held != 0
+    });
+    held
 }
 
 /// At each call and each jump out of the blocks, the XMM argument registers
@@ -562,6 +621,13 @@ fn written_numbers(ir: &FunctionIr) -> BTreeMap<u64, u8> {
 /// than that the value had another use: it may be an argument as well.
 /// Empty when the analysis does not settle.
 pub(crate) fn read_integers(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, u8> {
+    read_integers_by(ir, abi, true)
+}
+
+/// [`read_integers`], where a register read only to compute another argument
+/// register from it (`lea r8d, [rdx+2]`) counts as read if `copies`: what was
+/// wanted there alone would have been computed there.
+fn read_integers_by(ir: &FunctionIr, abi: Abi, copies: bool) -> BTreeMap<u64, u8> {
     let registers = super::calls::argument_registers(match abi {
         Abi::Microsoft => crate::ir::CallConvention::MicrosoftX64,
         Abi::SystemV => crate::ir::CallConvention::SysvAmd64,
@@ -596,17 +662,23 @@ pub(crate) fn read_integers(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, u8> {
                 let (mut reads, mut writes) = (0u8, 0u8);
                 let mut call = false;
                 let mut unknown = false;
+                let mut computes = !copies;
                 for effect in &instruction.effects {
                     if matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. }) {
                         call = true;
                     }
                     match effect_variables(effect, ir.schema_version) {
                         Some((read, written)) => {
+                            computes &= !read.contains(&Variable::Memory)
+                                && written.iter().all(|variable| bit(variable) != 0);
                             reads |= read.iter().map(bit).fold(0, |mask, bit| mask | bit);
                             writes |= written.iter().map(bit).fold(0, |mask, bit| mask | bit);
                         }
                         None => unknown = !call,
                     }
+                }
+                if computes && reads & writes == 0 {
+                    reads = 0;
                 }
                 // A call's target is read before the call.
                 if report {

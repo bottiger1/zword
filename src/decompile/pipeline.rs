@@ -2075,9 +2075,10 @@ fn dropped_stack_arguments(
 /// own entry value of the position's integer register as an integer, and
 /// nothing says the caller set that register for this call
 /// (`undecided_integer`: its entry value on some path, a value also passed
-/// to an earlier call, or a count of the function's own shift in RCX,
-/// which x86 takes in CL). The XMM register counts as still holding what the function
-/// received only where nothing has written it on any path to the call and
+/// to an earlier call, a count of the function's own shift in RCX,
+/// which x86 takes in CL, or the table the call finds its target in). The
+/// XMM register counts as still holding what the function received only
+/// where nothing has written it on any path to the call and
 /// every call between is known to leave it (`entry_xmm`, by instruction
 /// address: `xmm_results::entry_held_before`). Past the positions shown,
 /// where the XMM register of a position still holds what the function
@@ -2323,6 +2324,12 @@ fn unknown_float_passthroughs(
                 .and_then(|insn| entry_xmm.get(&insn.address))
                 .is_some_and(|held| held & (1 << index) != 0)
         };
+        // Whether a later register shown was written for this call alone.
+        let below_certain = |index: usize| {
+            let certain = call.args.len() - usize::from(call.kept[0] + call.kept[1]);
+            (call.args[..certain].iter().take(4).skip(index + 1))
+                .any(|shown| calls::written_for_call(function, site, shown))
+        };
         let found = match convention {
             // Past the positions shown, an XMM register still holding what
             // the function received may be an argument too: nothing has
@@ -2387,13 +2394,30 @@ fn unknown_float_passthroughs(
                         && undecided_integer(
                             function, site, &sites, *block, *position, int, value, index, &reaching,
                         );
+                    // The table the call finds its target in, `call [r8 +
+                    // 0x80]`, was loaded for that. It is a position of the
+                    // call only below an argument that is certain. A number
+                    // of the function's own computation is a rival the text
+                    // names. In RCX it is the object, which holds its own
+                    // functions.
+                    let table = index > 0
+                        && shows(int)
+                        && float_kept
+                        && own_unused()
+                        && calls::target_table(function, site, value)
+                        && below_certain(index)
+                        && !call.rivals.iter().any(|rival| {
+                            matches!(rival.place, calls::ArgPlace::Register(var)
+                                if function.var_name(var) == format!("xmm{index}"))
+                        });
                     // Shown as `?` only where the register holds the
                     // function's own entry value on every path: a value it
-                    // wrote, on any path, keeps its expression.
-                    if found && handed_entry_value(function, site, value, int) {
+                    // wrote, on any path, keeps its expression, but for the
+                    // table.
+                    if table || found && handed_entry_value(function, site, value, int) {
                         undecided.push((call.instruction, 1 << index));
                     }
-                    found
+                    found || table
                 })
                 .fold(false, |any, found| any | found),
             CallConvention::SysvAmd64 => {

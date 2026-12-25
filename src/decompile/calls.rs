@@ -1776,17 +1776,20 @@ fn moved_unknown(function: &Function, arg: &Arg) -> bool {
 /// function keeps its floating-point issue. A position past the list
 /// needs no argument, and its XMM register is a temporary, as it is when
 /// the callee's own code reads the integer register of the position and
-/// not the XMM register (`reads`, from [`positional_reads`]).
+/// not the XMM register (`reads`, from [`positional_reads`]). The call only
+/// may take the arguments of the list past the first `certain`.
 pub(super) fn ambiguous_floats(
     function: &Function,
     site: &CallSite,
     args: &[RecoveredArg],
+    certain: usize,
     reads: u32,
 ) -> u8 {
     if site.convention != Some(CallConvention::MicrosoftX64) {
         return 0;
     }
     let integers = argument_registers(CallConvention::MicrosoftX64);
+    let certain = &args[..certain.min(args.len())];
     let listed = |root: &str| {
         let var = register(function, root)?;
         site.args
@@ -1812,17 +1815,24 @@ pub(super) fn ambiguous_floats(
         });
         let integer_read = reads & (1 << index) != 0
             && reads >> super::callee_reads::FLOAT_READS_SHIFT & (1 << index) == 0;
-        if !shown
-            || integer_read
-            || !arg.spare
-            || float_held(function, arg) != Held::Set
-            || float_lane(function, arg.value).is_none()
-        {
+        let number = float_held(function, arg);
+        let known = match number {
+            Held::Set => float_lane(function, arg.value).is_some(),
+            // A number the function received has no width here: the text
+            // names it whole. Without a certain argument past it, it may as
+            // well be no argument of the call.
+            Held::Entry => (certain.iter().take(4).skip(index + 1))
+                .any(|later| later.float.is_some() || written_for_call(function, site, later)),
+            Held::Unknown => false,
+        };
+        if !shown || integer_read || !arg.spare || !known {
             continue;
         }
         let ambiguous = match listed(integer_root).map(|integer| (integer, held(function, integer)))
         {
-            Some((_, Held::Entry)) => true,
+            // Of two registers that hold what the function received, one is
+            // no parameter: see `pipeline::unknown_float_passthroughs`.
+            Some((_, Held::Entry)) => number == Held::Set,
             Some((integer, Held::Set)) => integer.spare || leftover(function, integer.value, false),
             _ => false,
         };
@@ -1871,8 +1881,11 @@ fn rival_floats(
         else {
             continue;
         };
-        // The object a virtual call finds its target through.
-        if index == 0 && target_through(function, site, shown.value) {
+        // The object a virtual call finds its target through, or in.
+        if index == 0
+            && (target_through(function, site, shown.value)
+                || target_table(function, site, shown.value))
+        {
             continue;
         }
         let taken = (reads | reads >> super::callee_reads::FLOAT_READS_SHIFT) & (1 << index) != 0;
@@ -1897,6 +1910,36 @@ fn rival_floats(
         });
     }
     rivals
+}
+
+/// Whether the register `shown` names was written for this call alone.
+pub(super) fn written_for_call(function: &Function, site: &CallSite, shown: &RecoveredArg) -> bool {
+    let ArgPlace::Register(var) = shown.place else {
+        return false;
+    };
+    (site.args.iter())
+        .find(|arg| arg.loc == ArgLoc::Register(var))
+        .is_some_and(|arg| {
+            !arg.spare
+                && held(function, arg) == Held::Set
+                && !target_table(function, site, arg.value)
+        })
+}
+
+/// Whether `value` is the table the call's target is loaded from:
+/// `table[2](...)`.
+pub(super) fn target_table(function: &Function, site: &CallSite, value: ValueId) -> bool {
+    let Target::Indirect { value: target } = site.target else {
+        return false;
+    };
+    let Op::Load { addr, .. } = function.value(target).op else {
+        return false;
+    };
+    // What the function received there may be its argument as well.
+    !matches!(function.value(value).op, Op::LiveIn(_) | Op::Phi { .. })
+        && (addr == value
+            || matches!(function.value(addr).op, Op::Bin(BinaryOp::Add, left, right)
+                if left == value && matches!(function.value(right).op, Op::Const(_))))
 }
 
 /// Whether the call's target is loaded from the table `object` points to:
@@ -8131,7 +8174,14 @@ fn describe(
     args.extend(kept.numbers);
     let (arg_strings, arg_symbols) = constant_arguments(&args, function, callees, &selector);
     let positional = positional_reads(function, site, callees);
-    let float_withheld = ambiguous_floats(function, site, &args, positional);
+    // The decoration of an import says whether its first argument is `this`.
+    let this = target.is_some_and(|transfer| {
+        (transfer.target.name.as_ref())
+            .is_some_and(|name| crate::demangle_msvc::takes_this(&name.text))
+    });
+    let certain = args.len() - usize::from(waiting[0] + waiting[1]);
+    let float_withheld =
+        ambiguous_floats(function, site, &args, certain, positional) & !u8::from(this);
     // A prototype says which registers pass the arguments.
     let rivals = if prototype.is_some() {
         Vec::new()

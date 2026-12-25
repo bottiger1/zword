@@ -142,6 +142,23 @@ fn memorize<'a>(seen: &mut Vec<&'a str>, text: &'a str) {
 /// first and joined by `::`. `None` for anything that is not a decorated
 /// name this module reads.
 pub fn qualified_name(name: &str) -> Option<String> {
+    qualified(name).map(|(qualified, _)| qualified)
+}
+
+/// Whether a decorated symbol is a function of a class that is called on an
+/// object: its first argument is `this`. `false` for a static one, for any
+/// other function, and for what this module does not read.
+pub fn takes_this(name: &str) -> bool {
+    let kind = qualified(name).and_then(|(_, at)| name.as_bytes().get(at).copied());
+    // Private, protected and public members come in groups of eight, each:
+    // plain, static, virtual and adjustor thunk, near and far.
+    kind.is_some_and(|kind| {
+        kind.is_ascii_uppercase() && kind < b'Y' && !matches!((kind - b'A') % 8, 2 | 3)
+    })
+}
+
+/// [`qualified_name`], and where the type encoding after the name starts.
+fn qualified(name: &str) -> Option<(String, usize)> {
     let bytes = name.as_bytes();
     if bytes.len() > MAX_INPUT_BYTES || bytes.first() != Some(&b'?') {
         return None;
@@ -222,7 +239,7 @@ pub fn qualified_name(name: &str) -> Option<String> {
         out.push_str("::");
     }
     out.push_str(&leaf);
-    Some(out)
+    Some((out, at))
 }
 
 #[cfg(test)]
@@ -319,5 +336,28 @@ mod tests {
         let refs = format!("?a@b@{}@YAXXZ", "0".repeat(200));
         assert_eq!(qualified_name(&refs), None);
         assert!(qualified_name(&format!("?a@b@{}@YAXXZ", "0".repeat(20))).is_some());
+    }
+
+    /// `Q`, `U`, `A` and `I` are members, `S` is static, `Y` is in no class
+    /// and `2` is a static variable.
+    #[test]
+    fn a_member_function_takes_this() {
+        for name in [
+            "?Get@Inner@Outer@ns@@QEAAHXZ",
+            "?Release@CFoo@@UEAAKXZ",
+            "??0CFoo@@QEAA@XZ",
+            "?Hidden@CFoo@@AEAAXM@Z",
+            "?Shared@CFoo@@IEAAXM@Z",
+        ] {
+            assert!(takes_this(name), "{name}");
+        }
+        for name in [
+            "?Make@CFoo@@SAPEAV1@M@Z",
+            "?f@@YAXXZ",
+            "?count@CFoo@@2HA",
+            "f",
+        ] {
+            assert!(!takes_this(name), "{name}");
+        }
     }
 }
