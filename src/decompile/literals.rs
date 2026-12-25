@@ -35,9 +35,9 @@ use super::names::AddressName;
 use crate::ir::BinaryOp;
 
 /// Distinct constants looked up per function.
-pub const MAX_CONSTANTS: usize = 128;
+pub const MAX_CONSTANTS: usize = 4096;
 /// Section bytes read per function.
-pub const MAX_BYTES: usize = 128 * 1024;
+pub const MAX_BYTES: usize = 2 * 1024 * 1024;
 /// Bytes searched for the end of one string.
 pub const MAX_STRING_BYTES: usize = 4096;
 /// Bytes read first for one string; a longer one is read again whole.

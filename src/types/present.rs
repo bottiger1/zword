@@ -107,6 +107,7 @@ mod references;
 mod results;
 mod signed;
 mod stack;
+mod strings;
 mod sums;
 mod virtuals;
 pub(crate) mod wide;
@@ -1934,6 +1935,9 @@ fn apply_under(
         .filter(|_| header_done || return_shown)
         .and_then(|(_, sig, _)| sig.ret.as_ref())
         .and_then(|ret| context.enum_of_type(ret));
+    context.compared_literals(lines, &mut edits);
+    let own = signature.as_ref().map(|(_, signature, _)| signature);
+    context.default_strings(lines, own, &mut edits);
     context.enumerators(lines, &places, &mut edits, returned.as_ref());
     context.enum_variables(lines, function, &arguments, &mut edits, returned.as_ref());
     for (line, edits) in lines.iter().zip(&mut edits) {
@@ -4107,6 +4111,7 @@ impl Context<'_> {
         let members = self.member_calls(line);
         for call in &members {
             self.bool_arguments(text, call.end, &call.signature, &mut arguments, &mut cut);
+            self.string_arguments(text, call.end, &call.signature, &mut prototyped);
             self.float_arguments(text, call.end, &call.signature, &mut forwarded);
             // An argument no parameter takes stays: what is called is not
             // known.
@@ -4354,6 +4359,14 @@ impl Context<'_> {
                             &signature,
                             &mut forwarded,
                         );
+                        if callee.is_some_and(|callee| !self.folded(callee)) {
+                            self.string_arguments(
+                                text,
+                                start + original.len(),
+                                &signature,
+                                &mut prototyped,
+                            );
+                        }
                         if let Some(callee) = callee {
                             let routine = self.assembly_prototype(callee);
                             self.call_prototype(
