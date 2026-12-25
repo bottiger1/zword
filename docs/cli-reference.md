@@ -237,7 +237,7 @@ zword vtables <path-or-id> [--query TEXT] [--out FILE] [--inferred] [--store DIR
 | `slot`, `slot_offset` | The slot's number, and its byte offset in the table. |
 | `kind` | `code`; `pure` or `deleted` (the runtime's routine for such a function, where a name shows it); `import` (a function of another module); `null` (a zero word: g++ writes two for the destructors of an abstract class that nothing defines); `unread` (the loader binds the slot to a symbol that could not be read). |
 | `function` | The function's address, or `-`. |
-| `name`, `name_source` | `symbol`: the function's name. `import`: the imported name. `inferred`: `Class::slot_N`, as no symbol names it. |
+| `name`, `name_source` | `symbol`: the function's name. `import`: the imported name. `annotation`: the name annotated for the function. `inferred`: `Class::slot_N`, as nothing names it. |
 | `defined_by` | The class whose member the function is by its symbol, where that is the table's class or a base of it: the class itself overrides or introduces the function, a base means that it is inherited. `-` when the symbols do not say (also for thunks). |
 | `source` | `msvc_rtti` or `itanium_rtti`; `symbol` for a table without RTTI that a sized `_ZTV` symbol covers; `vtable_store` for one without either whose address x86-64 code stores at the start of an object, `this` or one just allocated (inferred); with `--inferred` also `pointer_store`. |
 | `entry` | `observed` when the word is a slot for certain: the sized `_ZTV` symbol covers it, or it is the first slot of a table with MSVC RTTI. `inferred` otherwise: other data right after a table can look like more slots. `possible`, only with `--inferred`: a function address behind a table with the end `unsure`; it is not counted as a slot. |

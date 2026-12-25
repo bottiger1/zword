@@ -489,6 +489,7 @@ pub fn read_class(
         })
         .flatten();
     let label = |address: u64| function_label(&index, address, macho);
+    let stated = super::present::StatedNames::all(session);
     let slot_rows = |table: usize| {
         let entry = &model.vtables[table];
         let end = slot_offset
@@ -505,15 +506,22 @@ pub fn read_class(
                 match target {
                     SlotTarget::Code(function) => {
                         row["target"] = json!(hex(*function));
-                        match label(*function) {
-                            Some(name) => {
+                        match (stated.name(*function), label(*function)) {
+                            (Some(name), _) => {
+                                if super::itanium::pure_routine(&name) {
+                                    row["pure"] = json!(true);
+                                }
+                                row["name"] = json!(name);
+                                row["name_source"] = json!("annotation");
+                            }
+                            (None, Some(name)) => {
                                 if name == "_purecall" || name == "__cxa_pure_virtual" {
                                     row["pure"] = json!(true);
                                 }
                                 row["name"] = json!(name);
                                 row["name_source"] = json!("symbol");
                             }
-                            None => {
+                            (None, None) => {
                                 row["name"] = json!(model.slot_name(table, slot));
                                 row["name_source"] = json!("inferred");
                             }

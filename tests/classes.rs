@@ -1697,3 +1697,102 @@ fn a_name_given_to_a_slot_function_names_the_virtual_call() {
     assert_eq!(calls[1]["name"], "Dog::slot_3", "{callees}");
     assert!(calls[1].get("name_source").is_none(), "{callees}");
 }
+
+/// The slots of `Shape::area` and `Shape::rim` hold the routine a runtime
+/// has for pure functions: no call through them is meant for it, whatever a
+/// user calls it. `Shape::rank` has a function of its own.
+#[test]
+fn the_routine_in_pure_slots_names_no_virtual_call() {
+    for (file, drive, routine, rank, [area, rim]) in [
+        (
+            "calls.dll",
+            "0x180001180",
+            "0x180001160",
+            "0x180001110",
+            [0, 1],
+        ),
+        ("calls.so", "0x1100", "0x1060", "0x1050", [0, 1]),
+    ] {
+        let scratch = fixtures::Scratch::new(&format!("classes-pure-{file}"));
+        let store = scratch.0.join("store");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/stated_calls")
+            .join(file);
+        let path = path.to_str().unwrap();
+        zword(
+            &store,
+            &[
+                "types-define",
+                path,
+                "--c",
+                "struct Shape { void *table; };",
+            ],
+        );
+        zword(
+            &store,
+            &[
+                "types-apply",
+                path,
+                "--address",
+                drive,
+                "--signature",
+                "int drive(struct Shape *s, int n)",
+            ],
+        );
+        let name = |address: &str, value: &str| {
+            zword(
+                &store,
+                &[
+                    "annotate",
+                    path,
+                    "--kind",
+                    "function_name",
+                    "--address",
+                    address,
+                    "--value",
+                    value,
+                ],
+            )
+        };
+        name(rank, "shape_rank");
+        for stub in ["stub_for_pure", "cxa_pure_virtual", "_purecall"] {
+            name(routine, stub);
+            for flags in [&[][..], &["--readable"]] {
+                let mut arguments = vec!["decompile", path, drive];
+                arguments.extend(flags);
+                let answer = zword(&store, &arguments);
+                let text = answer["pseudocode"].as_str().unwrap();
+                assert!(!text.contains(stub), "{file}: {text}");
+                assert!(text.contains("shape_rank"), "{file}: {text}");
+                for slot in [area, rim] {
+                    let shown = format!("Shape::slot_{slot}");
+                    assert!(text.contains(&shown), "{file}: {text}");
+                }
+            }
+            let callees = zword(&store, &["callees", path, drive]);
+            assert!(!callees["virtual_callees"].to_string().contains(stub));
+        }
+        // The listing of the table is of the functions in it.
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_zword"))
+            .args(["vtables", path, "--query", "Shape", "--store"])
+            .arg(&store)
+            .output()
+            .unwrap();
+        let listing = String::from_utf8(output.stdout).unwrap();
+        let rows: Vec<Vec<&str>> = listing
+            .lines()
+            .filter(|line| line.starts_with("Shape\t"))
+            .map(|line| line.split('\t').collect())
+            .collect();
+        assert_eq!(rows.len(), 3, "{file}: {listing}");
+        for (row, kind, name) in [
+            (&rows[0], "pure", "_purecall"),
+            (&rows[1], "pure", "_purecall"),
+            (&rows[2], "code", "shape_rank"),
+        ] {
+            assert_eq!(row[5], kind, "{file}: {listing}");
+            assert_eq!(row[7], name, "{file}: {listing}");
+            assert_eq!(row[8], "annotation", "{file}: {listing}");
+        }
+    }
+}

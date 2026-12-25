@@ -276,47 +276,117 @@ fn call_name(model: &ClassModel, index: &FunctionIndex, call: &VirtualCall) -> (
     }
 }
 
-/// The names annotated for functions, where the answer shows annotations.
-struct StatedNames(Option<Arc<crate::annotations::AnnotationSet>>);
+/// Whether the x86-64 function at `entry` has no way back to its caller: a
+/// row of the unwind tables covers all of it, with neither a return nor a
+/// jump that leaves it.
+fn never_returns(image: &crate::image::Image, entry: u64) -> bool {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl};
+    const MAX_BYTES: u64 = 4096;
+    if image.info.architecture != "x86_64" {
+        return false;
+    }
+    let Some(row) = image
+        .x64_unwind_row(entry)
+        .filter(|row| row.start == entry && row.end - row.start <= MAX_BYTES)
+    else {
+        return false;
+    };
+    let size = (row.end - row.start) as usize;
+    let Ok(code) = image.read_mapped_prefix(entry, size) else {
+        return false;
+    };
+    code.bytes.len() == size
+        && Decoder::with_ip(64, &code.bytes, entry, DecoderOptions::NONE)
+            .into_iter()
+            .all(|instruction| {
+                !instruction.is_invalid()
+                    && match instruction.flow_control() {
+                        FlowControl::Return | FlowControl::IndirectBranch => false,
+                        FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch => {
+                            row.contains(&instruction.near_branch_target())
+                        }
+                        _ => true,
+                    }
+            })
+}
+
+/// The names annotated for functions.
+pub(super) struct StatedNames {
+    set: Option<Arc<crate::annotations::AnnotationSet>>,
+    image: Option<Arc<crate::image::Image>>,
+}
 
 impl StatedNames {
+    /// Those an answer of `session` shows.
     fn of(session: &Session<'_>) -> Self {
-        Self(
-            session
-                .annotations_shown
-                .get()
-                .then(|| crate::annotations::load(session.root, session.binary_id).ok())
-                .flatten()
-                .filter(|set| set.kind(crate::annotations::FUNCTION_NAME).next().is_some()),
-        )
+        if session.annotations_shown.get() {
+            Self::all(session)
+        } else {
+            Self {
+                set: None,
+                image: None,
+            }
+        }
     }
 
-    fn name(&self, function: u64) -> Option<String> {
-        crate::annotations::present::function_shown(self.0.as_deref()?, function)
+    pub(super) fn all(session: &Session<'_>) -> Self {
+        let set = crate::annotations::load(session.root, session.binary_id)
+            .ok()
+            .filter(|set| set.kind(crate::annotations::FUNCTION_NAME).next().is_some());
+        let image = set.as_ref().and_then(|_| match session.image() {
+            Ok(Ok((_, image))) => Some(image.clone()),
+            _ => None,
+        });
+        Self { set, image }
+    }
+
+    pub(super) fn name(&self, function: u64) -> Option<String> {
+        crate::annotations::present::function_shown(self.set.as_deref()?, function)
+    }
+
+    /// The name that says which function a call through a slot with
+    /// `function` in it is meant for. The routine that stands in the slots of
+    /// pure virtual functions says it of none, nor does one that cannot
+    /// return, as that routine does not, whatever its name.
+    fn slot(&self, function: u64) -> Option<String> {
+        self.name(function).filter(|name| {
+            !super::itanium::pure_routine(name)
+                && !self
+                    .image
+                    .as_deref()
+                    .is_some_and(|image| never_returns(image, function))
+        })
+    }
+
+    /// [`Self::slot`] for `call`, whose symbol may tell the same.
+    fn of_call(&self, call: &RecordedCall) -> Option<String> {
+        call.target
+            .filter(|_| call.row["pure"] != true)
+            .and_then(|function| self.slot(function))
     }
 
     /// The row of `call` with the names annotated for its target and the
     /// functions that may run instead, each said to be an annotation.
     fn row(&self, call: &RecordedCall) -> Value {
         let mut row = call.row.clone();
-        if self.0.is_none() {
+        if self.set.is_none() {
             return row;
         }
-        let rename = |row: &mut Value, function: Option<u64>| {
-            if let Some(name) = function.and_then(|function| self.name(function)) {
+        let rename = |row: &mut Value, name: Option<String>| {
+            if let Some(name) = name {
                 row["name"] = json!(name);
                 row["name_source"] = json!("annotation");
             }
         };
-        rename(&mut row, call.target);
+        rename(&mut row, self.of_call(call));
         for over in row
             .get_mut("overriders")
             .and_then(Value::as_array_mut)
             .into_iter()
             .flatten()
         {
-            let function = parse_hex(&over["target"]);
-            rename(over, function);
+            let name = parse_hex(&over["target"]).and_then(|function| self.slot(function));
+            rename(over, name);
         }
         row
     }
@@ -2827,7 +2897,7 @@ fn virtual_layer(
                 continue;
             };
             // The name a user gave the slot's function, else the image's.
-            let named = call.target.and_then(|function| stated.name(function));
+            let named = stated.of_call(call);
             let name = named.as_ref().unwrap_or(&call.name);
             // Only an object whose class is known exactly (its vtable
             // stored, or its constructor called, before the call, and no

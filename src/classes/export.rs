@@ -627,6 +627,7 @@ fn write_tables(
     model: &ClassModel,
     tables: &Tables,
     args: &VtablesArgs,
+    stated: &super::present::StatedNames,
 ) -> io::Result<Counts> {
     let macho = model.format == "macho";
     let needle = args.query.as_deref().map(str::to_lowercase);
@@ -731,7 +732,12 @@ fn write_tables(
                             name
                         })
                     });
+                    let own = stated.name(*address);
                     match label {
+                        _ if own.is_some() => {
+                            let name = own.unwrap_or_default();
+                            (routine(&name).unwrap_or("code"), field(&name), "annotation")
+                        }
                         Some(name) => (routine(&name).unwrap_or("code"), field(&name), "symbol"),
                         None if !certain => ("code", "-".to_owned(), "-"),
                         None => (
@@ -821,6 +827,7 @@ pub fn vtables(session: &Session<'_>, args: &VtablesArgs) -> Result<Value> {
         Err(response) => return Err(unfinished(response)),
     };
     let tables = tables(session, &index, &model, &refs)?;
+    let stated = super::present::StatedNames::all(session);
     let mut reasons = model.partial_reasons.clone();
     reasons.extend(tables.reasons.iter().cloned());
     let coverage = &refs.header.coverage;
@@ -836,7 +843,7 @@ pub fn vtables(session: &Session<'_>, args: &VtablesArgs) -> Result<Value> {
     }
     let mut write = |out: &mut dyn Write| -> io::Result<Counts> {
         let mut out = BufWriter::new(out);
-        let counts = write_tables(&mut out, &index, &model, &tables, args)?;
+        let counts = write_tables(&mut out, &index, &model, &tables, args, &stated)?;
         if counts.cut > 0 {
             reasons.push(format!(
                 "{} tables have more than the {} slots read",
