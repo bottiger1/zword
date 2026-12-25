@@ -1909,6 +1909,7 @@ impl<S: Sink> Lower<'_, S> {
                     written: false,
                     spare: false,
                     elsewhere: false,
+                    for_more: false,
                     copied: false,
                 }]
             }
@@ -1934,6 +1935,7 @@ impl<S: Sink> Lower<'_, S> {
                         written: false,
                         spare: false,
                         elsewhere: false,
+                        for_more: false,
                         copied: false,
                     });
                 }
@@ -6060,6 +6062,12 @@ impl Sink for Builder<'_> {
             .and_then(|insn| self.float_sites.read_elsewhere.get(&insn.address))
             .copied()
             .unwrap_or(0);
+        let read_for_more = self
+            .insns
+            .get(self.current as usize)
+            .and_then(|insn| self.float_sites.read_for_more.get(&insn.address))
+            .copied()
+            .unwrap_or(0);
         let float_copied = self
             .insns
             .get(self.current as usize)
@@ -6091,6 +6099,7 @@ impl Sink for Builder<'_> {
                     written: true,
                     spare: false,
                     elsewhere: false,
+                    for_more: false,
                     copied: false,
                 });
                 continue;
@@ -6112,6 +6121,7 @@ impl Sink for Builder<'_> {
             let spare = position.is_some_and(|index| float_spare & (1 << index) != 0)
                 || among(read_integers);
             let elsewhere = among(read_elsewhere);
+            let for_more = among(read_for_more);
             let copied = position.is_some_and(|index| float_copied & (1 << index) != 0);
             // What an earlier call left in another register, moved into
             // this one (a call's XMM0 kept in XMM6, then moved to XMM1): the
@@ -6135,6 +6145,7 @@ impl Sink for Builder<'_> {
                     written,
                     spare,
                     elsewhere,
+                    for_more,
                     copied,
                 });
             }
