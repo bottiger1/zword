@@ -561,7 +561,9 @@ impl ObjectType {
             return format!("*({spelling}*)&{name}");
         }
         if scalar.enumeration {
-            return if stored {
+            // Read as a number of another kind, its bits: a conversion to
+            // `float` would convert the value.
+            return if stored || !super::stack_locals::integral(spelling) {
                 format!("*({spelling}*)&{name}")
             } else {
                 format!("({spelling}){name}")

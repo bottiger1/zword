@@ -295,3 +295,32 @@ fn a_store_over_many_characters_stays() {
         assert_eq!(lines == [line], stays, "{line}: {lines:?}");
     }
 }
+
+/// An enumeration read as a number of the other kind is its bits, as the load
+/// of the code is: C converts the value of `(float)kind`. As an integer it is
+/// converted, which keeps the bits.
+#[test]
+fn an_enumeration_read_as_a_float_keeps_its_bits() {
+    let object = mix();
+    let access = |spelling, before, after, stored| {
+        object.access(
+            "frame.obj_40",
+            32,
+            (spelling, Some(4)),
+            (before, after),
+            stored,
+        )
+    };
+    assert_eq!(
+        access("float", "    v1 = ", ";", false),
+        "*(float*)&frame.obj_40.kind"
+    );
+    assert_eq!(
+        access("float", "    ", " = v1;", true),
+        "*(float*)&frame.obj_40.kind"
+    );
+    assert_eq!(
+        access("uint32_t", "    v1 = ", ";", false),
+        "(uint32_t)frame.obj_40.kind"
+    );
+}
