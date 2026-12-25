@@ -2571,6 +2571,12 @@ impl CalleeSource for CalleeNames {
             .is_some_and(|reads| reads.xmm0_vector_read(address, lane_bits))
     }
 
+    fn xmm0_vector_possible(&self, address: u64, lane_bits: u16) -> bool {
+        self.reads
+            .as_ref()
+            .is_some_and(|reads| reads.xmm0_vector_possible(address, lane_bits))
+    }
+
     fn clears_call_used(&self) -> bool {
         self.reads
             .as_ref()

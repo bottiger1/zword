@@ -4719,6 +4719,11 @@ mod callee_log {
             self.inner.xmm0_vector_read(address, lane_bits)
         }
 
+        /// As `xmm0_vector_read`, for a negated scalar's.
+        fn xmm0_vector_possible(&self, address: u64, lane_bits: u16) -> bool {
+            self.inner.xmm0_vector_possible(address, lane_bits)
+        }
+
         /// Not recorded either: it decides only the text of a constant's
         /// one token, as `constant_literals` does.
         fn function_start(&self, address: u64) -> Option<(String, bool)> {

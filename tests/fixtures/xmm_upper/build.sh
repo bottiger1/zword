@@ -49,3 +49,9 @@ gcc -O2 -msse2 -shared -fPIC -nostdlib -o signs_gcc.so "$here/signs.c"
 "$cl/cl" /nologo /O2 /Oi /GS- /Brepro /c "$here/signs.c" /Fosigns.obj
 "$cl/link" /nologo /DLL /NOENTRY /NODEFAULTLIB /Brepro /OUT:signs_cl.dll signs.obj
 rm -f signs.obj signs_cl.lib signs_cl.exp
+# callers.c, what the callers of a negated number do with the lanes above it
+# (cl 19.50; it needs the image's map for its static functions' addresses).
+"$cl/cl" /nologo /O2 /Oi /GS- /Brepro /c "$here/callers.c" /Focallers.obj
+"$cl/link" /nologo /DLL /NOENTRY /NODEFAULTLIB /INCREMENTAL:NO /Brepro \
+    /MAP:callers.map /OUT:callers_cl.dll callers.obj
+rm -f callers.obj callers_cl.lib callers_cl.exp
