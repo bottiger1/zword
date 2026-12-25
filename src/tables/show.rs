@@ -714,14 +714,11 @@ pub fn comment(answer: &Json) -> String {
         } else {
             format!("{name} ({address})")
         };
-        out.push('\n');
+        // The answer's own fields say what is not known of it.
         if table["layout"] == "uncertain" {
-            out.push_str(&format!(
-                "// table {at}: record layout uncertain, no rows shown: {}\n",
-                text(&table["reason"])
-            ));
             continue;
         }
+        out.push('\n');
         out.push_str(&format!(
             "// table {at}: {} records of {:#x} bytes ({})\n",
             table["row_count"],
