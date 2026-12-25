@@ -1749,6 +1749,10 @@ pub fn load_debug_info_with_display(
     // it gives (store::folds_unseen).
     if info.format == "pdb" {
         file_entry["folds_unseen"] = json!(true);
+        // At addresses of the build the file describes.
+        if !request.types_only && !forced {
+            file_entry["short_literals"] = store::short_literals_value(&info.short_literals);
+        }
     }
     if (request.force || request.types_only) && identity_check["result"] == "forced" {
         answer["forced"] = json!(if request.types_only {

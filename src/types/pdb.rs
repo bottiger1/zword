@@ -2998,6 +2998,24 @@ fn note_public<'n>(at: &mut BTreeMap<u64, (&'n [u8], usize)>, address: u64, name
     held.1 += 1;
 }
 
+/// The bytes of the literal whose symbol is `??_C@_05ABCDEFGH@hello@`, its NUL
+/// with them, and whether its characters are `char`.
+fn literal_size(symbol: &[u8]) -> Option<(u64, bool)> {
+    let rest = symbol.strip_prefix(b"??_C@_")?;
+    let (&kind, rest) = rest.split_first()?;
+    let size = match *rest.first()? {
+        digit @ b'0'..=b'9' => u64::from(digit - b'0') + 1,
+        _ => {
+            let end = rest.iter().take(16).position(|&byte| byte == b'@')?;
+            rest[..end].iter().try_fold(0u64, |size, byte| match byte {
+                b'A'..=b'P' => Some(size << 4 | u64::from(byte - b'A')),
+                _ => None,
+            })?
+        }
+    };
+    matches!(kind, b'0' | b'1').then_some((size, kind == b'0'))
+}
+
 /// Read a PDB. When `layout` is None, the PDB's own section header stream
 /// (DBI optional debug header) gives the sections and the image base is 0:
 /// addresses are then RVAs, and a problem says so.
@@ -3330,10 +3348,19 @@ fn read_bounded(
     let mut untyped: BTreeMap<u64, (&[u8], usize)> = BTreeMap::new();
     let mut unrecorded: BTreeMap<u64, (&[u8], usize)> = BTreeMap::new();
     let mut names_at: HashMap<u64, usize> = HashMap::new();
+    // The linker may place one literal for two of the same bytes.
+    let mut literals: BTreeMap<u64, Option<(u64, bool)>> = BTreeMap::new();
     for (raw, flags, off, seg) in publics {
         let Some(address) = ctx.address(seg, off) else {
             continue;
         };
+        if raw.starts_with(b"??_C@") {
+            let size = literal_size(raw);
+            let held = literals.entry(address).or_insert(size);
+            if *held != size {
+                *held = None;
+            }
+        }
         ctx.info.symbols.push(address);
         let name = ctx.name(raw);
         if let Some(&i) = func_at.get(&address) {
@@ -3360,6 +3387,13 @@ fn read_bounded(
             note_public(&mut unrecorded, address, raw);
         }
     }
+    ctx.info.short_literals = literals
+        .into_iter()
+        .filter_map(|(address, literal)| match literal {
+            Some((size @ 1..=2, true)) => Some((address, size as u8)),
+            _ => None,
+        })
+        .collect();
     for function in &mut ctx.info.functions {
         function.publics = Some(names_at.get(&function.low).copied().unwrap_or(0));
     }
@@ -3995,6 +4029,24 @@ fn push_scope(stack: &mut Vec<(Scope, u32)>, next: &mut u32, s: Scope) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `"hello"`, `""`, `L"A"` and a string of 0x1a bytes, as cl.exe names them.
+    #[test]
+    fn a_literals_symbol_has_its_size() {
+        for (symbol, size) in [
+            ("??_C@_05CJBACGMB@hello@", Some((6, true))),
+            ("??_C@_00CNPNBAHC@@", Some((1, true))),
+            ("??_C@_13FHLMKBCL@?$AAA?$AA@", Some((4, false))),
+            (
+                "??_C@_0BK@ABCDEFGH@twenty?5five?5characters?0?5@",
+                Some((0x1a, true)),
+            ),
+            ("??_C@_0QZ@ABCDEFGH@a@", None),
+            ("??_R0H@8", None),
+        ] {
+            assert_eq!(literal_size(symbol.as_bytes()), size, "{symbol}");
+        }
+    }
 
     /// The one body of the run-time library's `memcpy` and `memmove` takes the
     /// name that says what it does; other names go by their bytes.

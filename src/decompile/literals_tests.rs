@@ -745,9 +745,6 @@ fn a_string_a_call_counts_past_may_go_on() {
     assert!(on(b"a\0bcdefg", 2, 0x5000, false, &[4]));
     assert!(on(b"\0\0\0\0", 1, 0x5000, false, &[3]));
     assert!(on(b"abc\0\0\0\0", 4, 0x5000, true, &[6]));
-    assert!(followed_on(five, 3, 0x5000));
-    assert!(!followed_on(five, 3, 0x5001));
-    assert!(!followed_on(b"ab\0\0cd", 3, 0x5000));
     // A symbol says that it is an object of its own size.
     let window = StringWindow {
         bytes: five.to_vec(),

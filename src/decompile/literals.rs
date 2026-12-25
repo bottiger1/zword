@@ -649,14 +649,6 @@ pub(crate) fn goes_on(
     })
 }
 
-/// Whether more of the constant at `address` follows its first `length` bytes,
-/// a string with its NUL, in an image of literals of MSVC's: it starts the
-/// next at a multiple of 4.
-pub(crate) fn followed_on(bytes: &[u8], length: usize, address: u64) -> bool {
-    let next = (address + length as u64).next_multiple_of(4) - address;
-    (bytes.iter().take(next as usize).skip(length)).any(|&byte| byte != 0)
-}
-
 /// [`goes_on`] for the string `window` starts with. `named`: whether a symbol
 /// gives the object a name, which may then be larger than its text whatever
 /// the count is.

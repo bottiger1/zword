@@ -412,6 +412,22 @@ fn a_short_string_a_char_pointer_parameter_takes_prints_as_its_literal() {
     assert!(printed.contains("puts(&g_3001"), "{printed}");
 }
 
+/// `strnlen(p, n)` takes a `char *` too, and reads as far as `n` says.
+#[test]
+fn a_char_pointer_beside_a_count_is_no_short_string() {
+    let image = Image {
+        format: "elf",
+        architecture: "x86_64",
+        functions: vec![(0x2000, "strnlen")],
+        data: vec![(0x3000, 0x4000)],
+        rodata: Some((0x3000, b"\0.\0John\0".to_vec())),
+        prototyped: true,
+        ..Image::default()
+    };
+    let printed = text(&short_string_graph(), &image, profile::current());
+    assert!(printed.contains("strnlen(&g_3001"), "{printed}");
+}
+
 /// `s != 0 ? s : ""` passed to a `char *` parameter: the constant reaches the
 /// call through the choice. Where the choice is stored too, its other reader
 /// may take anything: the address stays.

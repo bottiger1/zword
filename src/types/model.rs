@@ -565,6 +565,9 @@ pub struct DebugInfo {
     /// Where the file has any symbol at all, also ones that name nothing of
     /// the source (a string literal's).
     pub symbols: Vec<u64>,
+    /// The string literals of `char` whose symbol says that they have one
+    /// character or none, and their bytes with the NUL (a PDB's).
+    pub short_literals: Vec<(u64, u8)>,
     /// Compilation units (DWARF) or modules (PDB) read, and how many could
     /// not be read.
     pub units: usize,

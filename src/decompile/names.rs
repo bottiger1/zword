@@ -16,10 +16,10 @@
 //! - a Mach-O constant `CFString` (`__cfstring`: a class reference bound to
 //!   `___CFConstantStringClassReference`, the 8-bit flags `0x7c8`, a
 //!   pointer to its characters and their count) prints as `CFSTR("...")`;
-//! - a string a prototype's `char *` parameter takes, which the
-//!   constant-literal rules leave as an address because so short a run of
-//!   `.rodata` bytes (one character, or none), or one no other string ends
-//!   before, may be anything, prints as its literal;
+//! - a string a library function takes that reads it up to its NUL
+//!   ([`READ_TO_NUL`]), which the constant-literal rules leave as an address
+//!   because so short a run of `.rodata` bytes (one character, or none), or
+//!   one no other string ends before, may be anything, prints as its literal;
 //! - any other address of a mapped section that is not executable prints as
 //!   `&g_<address>`: the object there, whose type the text does not know;
 //!   one the text only reads or writes through does so there,
@@ -52,6 +52,101 @@ const MAX_CF_STRINGS: usize = 1 << 18;
 const MAX_CF_CHARACTERS: u64 = 4096;
 /// Bytes read for a string a prototype takes.
 const GIVEN_STRING_BYTES: usize = super::literals::BESIDE_BYTES;
+/// The library functions that read each `char *` they are given up to its NUL
+/// and no further, and do not keep it. Not those that take a count beside it.
+const READ_TO_NUL: &[&str] = &[
+    "GetModuleHandleA",
+    "GetProcAddress",
+    "LoadLibraryA",
+    "LoadLibraryExA",
+    "MessageBoxA",
+    "OutputDebugStringA",
+    "_access",
+    "_atoi64",
+    "_mkdir",
+    "_open",
+    "_popen",
+    "_rmdir",
+    "_strcmpi",
+    "_strdup",
+    "_stricmp",
+    "_stricoll",
+    "_strtoi64",
+    "_strtoui64",
+    "_unlink",
+    "access",
+    "atof",
+    "atoi",
+    "atol",
+    "atoll",
+    "dlopen",
+    "dlsym",
+    "fopen",
+    "fopen64",
+    "fopen_s",
+    "fprintf",
+    "fputs",
+    "freopen",
+    "freopen64",
+    "getenv",
+    "lstrcatA",
+    "lstrcmpA",
+    "lstrcmpiA",
+    "lstrcpyA",
+    "lstrlenA",
+    "mkdir",
+    "open",
+    "open64",
+    "opendir",
+    "perror",
+    "popen",
+    "printf",
+    "puts",
+    "remove",
+    "rename",
+    "rmdir",
+    "setenv",
+    "setlocale",
+    "sprintf",
+    "sscanf",
+    "stat",
+    "stat64",
+    "strcasecmp",
+    "strcasestr",
+    "strcat",
+    "strcat_s",
+    "strchr",
+    "strchrnul",
+    "strcmp",
+    "strcmpi",
+    "strcoll",
+    "strcpy",
+    "strcpy_s",
+    "strcspn",
+    "strdup",
+    "stricmp",
+    "strlen",
+    "strpbrk",
+    "strrchr",
+    "strspn",
+    "strstr",
+    "strtod",
+    "strtof",
+    "strtok",
+    "strtok_r",
+    "strtok_s",
+    "strtol",
+    "strtold",
+    "strtoll",
+    "strtoul",
+    "strtoull",
+    "system",
+    "unlink",
+    "unsetenv",
+    "vfprintf",
+    "vprintf",
+    "vsprintf",
+];
 /// Values a short string is followed through.
 const MAX_GIVEN: usize = 32;
 
@@ -306,18 +401,7 @@ pub(crate) fn resolve(
                 return None;
             }
         }
-        shown(
-            function,
-            callees,
-            table,
-            callee_types,
-            &counts,
-            id,
-            address,
-            bits,
-            uses,
-            reserved,
-        )
+        shown(function, callees, table, id, address, bits, uses, reserved)
     };
     let mut constants = super::literals::resolve_hooked(
         function,
@@ -390,8 +474,6 @@ fn shown(
     function: &Function,
     callees: &dyn CalleeSource,
     table: &CallTable,
-    callee_types: Option<&'static super::profile::SemanticProfile>,
-    counts: &dyn Fn(ValueId) -> Vec<u64>,
     id: ValueId,
     address: u64,
     bits: u16,
@@ -407,7 +489,7 @@ fn shown(
         }
     };
     let short = (!uses.offset && !uses.address)
-        .then(|| given_string(function, callees, table, callee_types, counts, id, address))
+        .then(|| given_string(function, callees, table, id, address))
         .flatten();
     if !uses.identity
         && let Some(text) = &short
@@ -508,6 +590,34 @@ fn passed_as_string(
     passed
 }
 
+/// Whether every call the constant is passed to reads it up to its NUL and no
+/// further; `None` where it is passed to none.
+fn read_to_nul(
+    function: &Function,
+    callees: &dyn CalleeSource,
+    table: &CallTable,
+    id: ValueId,
+) -> Option<bool> {
+    let mut passed = None;
+    for call in &table.calls {
+        for (index, arg) in call.args.iter().enumerate() {
+            if arg.value != id {
+                continue;
+            }
+            let ends = call.arity == Source::Prototype
+                && prototype_row(function, callees, call).is_some_and(|row| {
+                    READ_TO_NUL.contains(&row.symbol())
+                        && (row.params().nth(index)).is_some_and(|param| char_pointer(param.ty))
+                });
+            if !ends {
+                return Some(false);
+            }
+            passed = Some(true);
+        }
+    }
+    passed
+}
+
 /// What the calls of a function take beside a value.
 struct Beside {
     users: HashMap<ValueId, Vec<super::literals::User>>,
@@ -577,14 +687,13 @@ impl Beside {
     }
 }
 
-/// Whether the constant reaches calls only, each of which takes it as a
-/// `char *`, straight or as what a choice gives (`s != 0 ? s : ""`), beside
+/// Whether the constant reaches calls only, each of which reads it up to its
+/// NUL, straight or as what a choice gives (`s != 0 ? s : ""`), beside
 /// comparisons of it and reads of its first character.
 fn given_as_string(
     function: &Function,
     callees: &dyn CalleeSource,
     table: &CallTable,
-    callee_types: Option<&'static super::profile::SemanticProfile>,
     id: ValueId,
 ) -> bool {
     let users = super::literals::users(function);
@@ -623,7 +732,7 @@ fn given_as_string(
                     {
                         return false;
                     }
-                    match passed_as_string(function, callees, table, callee_types, value) {
+                    match read_to_nul(function, callees, table, value) {
                         Some(false) => return false,
                         Some(true) => passed = true,
                         None => {}
@@ -637,19 +746,18 @@ fn given_as_string(
 }
 
 /// The literal of the string at `address` that every call the constant is
-/// passed to takes as a `char *` its prototype (or its own text, the
-/// callee-types layer) declares: one of fewer than two characters, or one no
-/// other string ends before, such as the first after a jump table.
+/// passed to reads up to its NUL: one of fewer than two characters, or one no
+/// other string ends before, such as the first after a jump table. A `char *`
+/// alone says neither that a string starts there, `f(p, p + 5)`, nor that it
+/// ends at the first NUL, `f("a\0b", n)`.
 fn given_string(
     function: &Function,
     callees: &dyn CalleeSource,
     table: &CallTable,
-    callee_types: Option<&'static super::profile::SemanticProfile>,
-    counts: &dyn Fn(ValueId) -> Vec<u64>,
     id: ValueId,
     address: u64,
 ) -> Option<String> {
-    if !given_as_string(function, callees, table, callee_types, id) {
+    if !given_as_string(function, callees, table, id) {
         return None;
     }
     let source = callees.constant_literals()?;
@@ -671,9 +779,6 @@ fn given_string(
         _ => text.iter().all(|&byte| byte != 0 && text_byte(byte)),
     };
     if !shown {
-        return None;
-    }
-    if super::literals::window_goes_on(&window, address, &counts(id), &|| false) {
         return None;
     }
     let mut bytes = text;
