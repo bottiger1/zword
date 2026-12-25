@@ -80,6 +80,51 @@ impl Shown {
         }
     }
 
+    /// Where the token at `at` of the line begins in the text shown: what
+    /// an edit of it begins with where one replaces it.
+    pub(super) fn start(&self, at: usize, line: &SourceLine, edits: &[LineEdit]) -> Option<usize> {
+        let edited = self.parts.iter().find(|(_, edit, _)| {
+            edit.is_some_and(|edit| edits[edit].start == at && edits[edit].end > at)
+        });
+        match edited {
+            Some((start, ..)) => Some(*start),
+            None => self.place(at, line),
+        }
+    }
+
+    /// Puts `new` where `range` of the text shown is, whichever parts have
+    /// it. The changes of one line are made from the last to the first.
+    pub(super) fn respell(
+        &self,
+        line: &SourceLine,
+        edits: &mut Vec<LineEdit>,
+        (from, to): (usize, usize),
+        new: &str,
+    ) {
+        // Where several parts have it, the first gets what is new.
+        let covered: Vec<(usize, usize, Option<usize>, usize)> = (self.parts.iter().enumerate())
+            .filter_map(|(index, &(start, edit, origin))| {
+                let end = self.parts.get(index + 1).map_or(self.text.len(), |p| p.0);
+                let (one, two) = (from.max(start), to.min(end));
+                let has = one < two || from == to && start <= from && from < end;
+                has.then_some((one - start, two - start, edit, origin))
+            })
+            .collect();
+        for (place, (one, two, edit, origin)) in covered.into_iter().enumerate().rev() {
+            let new = if place == 0 { new } else { "" };
+            match edit {
+                Some(index) => edits[index].text.replace_range(one..two, new),
+                None => edits.push(LineEdit {
+                    start: origin + one,
+                    end: origin + two,
+                    text: new.to_owned(),
+                    kind: "integer",
+                    was: line.text[origin + one..origin + two].to_owned(),
+                }),
+            }
+        }
+    }
+
     /// The part the range `from..to` is whole in.
     fn part(&self, from: usize, to: usize) -> Option<(usize, Option<usize>, usize)> {
         self.parts.iter().enumerate().find_map(|(index, &part)| {
@@ -443,15 +488,21 @@ impl Context<'_> {
     /// shown: `p`, `p->a.b[2]`.
     pub(super) fn place(&self, text: &str) -> Option<Ty> {
         let length = text.bytes().take_while(|&b| word(b.into())).count();
-        let (name, mut rest) = text.split_at(length);
+        let (name, rest) = text.split_at(length);
         let mut found = self
             .vars
             .iter()
             .filter(|(ident, _)| self.own_declaration(ident) && self.display(ident) == name);
-        let mut ty = found.next()?.1.ty.clone();
+        let ty = found.next()?.1.ty.clone();
         if found.next().is_some() {
             return None;
         }
+        self.place_from(ty, rest)
+    }
+
+    /// The type of what `rest` (`->a.b[2]`) names of an object of type `ty`.
+    pub(super) fn place_from(&self, mut ty: Ty, mut rest: &str) -> Option<Ty> {
+        let word = |b: u8| word(b.into());
         while !rest.is_empty() {
             if rest.starts_with('[') {
                 let close = operand::enclosing(rest, 1, 1).ok()??.1;
@@ -472,16 +523,28 @@ impl Context<'_> {
             } else {
                 rest = rest.strip_prefix('.')?;
             }
-            let length = rest.bytes().take_while(|&b| word(b.into())).count();
-            let member = self
-                .aggregate(&ty)?
-                .fields
-                .into_iter()
-                .find(|field| field.name == rest[..length] && field.bits.is_none())?;
-            ty = member.ty;
+            let length = rest.bytes().take_while(|&b| word(b)).count();
+            let member = self.member_named(&self.aggregate(&ty)?, &rest[..length], 0)?;
+            ty = member;
             rest = &rest[length..];
         }
         Some(ty)
+    }
+
+    /// The type of the member of `def` called `name`, or of the one base
+    /// that has it. A bit-field has none of its own.
+    fn member_named(&self, def: &TypeDef, name: &str, depth: usize) -> Option<Ty> {
+        if let Some(field) = def.fields.iter().find(|field| field.name == name) {
+            return field.bits.is_none().then(|| field.ty.clone());
+        }
+        if depth > 16 {
+            return None;
+        }
+        let mut found = (def.fields.iter())
+            .filter(|field| field.name.starts_with("__base_"))
+            .filter_map(|field| self.member_named(&self.aggregate(&field.ty)?, name, depth + 1));
+        let ty = found.next()?;
+        found.next().is_none().then_some(ty)
     }
 }
 

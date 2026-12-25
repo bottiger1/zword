@@ -1,0 +1,402 @@
+//! The integers of the readable view in the types they are declared with
+//! ([`signs`](crate::types::signs)): what the set says of the members,
+//! globals and calls of the text shown, and the changes written back as
+//! edits of the stored lines.
+
+use super::{
+    references::{Shown, shown},
+    *,
+};
+use crate::types::signs::{self, Int, Type};
+
+/// Longer functions keep their conversions.
+const MAX_LINES: usize = 20_000;
+/// Lines of more words are replaced from their first change to their last.
+const MAX_WORDS: usize = 400;
+
+/// What the types say of the names of the text shown.
+struct Said<'c, 'a> {
+    context: &'c Context<'a>,
+    /// The parameters the header declares, and the globals.
+    roots: HashMap<String, Ty>,
+    /// The functions by the name the text calls them; None for one of two.
+    callees: HashMap<String, Option<u64>>,
+    /// The calls of the lines by the end of the callee's name.
+    calls: HashMap<(usize, usize), Signature>,
+}
+
+impl signs::Places for Said<'_, '_> {
+    fn place(&self, text: &str) -> Option<Type> {
+        let ty = self.typed(text)?;
+        self.context
+            .place(text)
+            .or(Some(ty))
+            .map(|ty| self.context.said(&ty))
+    }
+
+    fn argument(&self, line: usize, at: usize, index: usize, count: usize) -> Option<Type> {
+        let signature = self.calls.get(&(line, at))?;
+        let position = |index| self.context.printed_position(signature, index);
+        let last = signature.params.len().checked_sub(1)?;
+        // Not where more or fewer are printed than the prototype has.
+        if (0..=last).any(|index| position(index).is_none())
+            || (0..=last).filter_map(position).max()? + 1 != count
+        {
+            return None;
+        }
+        let index = (0..=last).find(|&parameter| position(parameter) == Some(index))?;
+        Some(self.context.said(&signature.params[index].1))
+    }
+}
+
+impl Said<'_, '_> {
+    /// The type of `p->a[i].b`, `g.a`, `f(x)->a` and `((struct s *)v1)->a`.
+    fn typed(&self, text: &str) -> Option<Ty> {
+        if let Some(ty) = self.context.place(text) {
+            return Some(ty);
+        }
+        if text.starts_with('(') {
+            let close = operand::enclosing(text, 1, 1).ok()??.1;
+            let inner = text[1..close].trim();
+            let (open, to) = operand::enclosing(inner, 1, 1).ok()??;
+            if open != 0 || !operand::operators(inner, 0, inner.len()).is_empty() {
+                return None;
+            }
+            let ty =
+                c::parse_type(&inner[1..to], &self.context.abi, &self.context.resolvers).ok()?;
+            return self.context.place_from(ty, &text[close + 1..]);
+        }
+        let end = text
+            .find(['(', '[', '.'])
+            .into_iter()
+            .chain(text.find("->"))
+            .min()
+            .unwrap_or(text.len());
+        let (name, rest) = text.split_at(end);
+        if rest.starts_with('(') {
+            let close = operand::enclosing(rest, 1, 1).ok()??.1;
+            let after = &rest[close + 1..];
+            let callee = (*self.callees.get(name)?)?;
+            // One of the functions merged there returns something else.
+            if self.context.result_differs(callee) {
+                return None;
+            }
+            let ty = match self.context.callee_signature(callee)?.ret? {
+                Ty::Pointer {
+                    to,
+                    reference: true,
+                    ..
+                } => *to,
+                ty => ty,
+            };
+            return self.context.place_from(ty, after);
+        }
+        self.context.place_from(self.roots.get(name)?.clone(), rest)
+    }
+}
+
+impl Context<'_> {
+    fn said(&self, ty: &Ty) -> Type {
+        match self.strip(ty) {
+            Ty::Base { encoding, size, .. } => {
+                let signed = match encoding {
+                    Encoding::Signed | Encoding::SignedChar => true,
+                    Encoding::Unsigned | Encoding::UnsignedChar => false,
+                    Encoding::Float => return Type::Float,
+                    Encoding::Bool | Encoding::Other => return Type::Other,
+                };
+                match size {
+                    1 | 2 | 4 | 8 => Type::Int(Int {
+                        bits: size * 8,
+                        signed,
+                    }),
+                    _ => Type::Other,
+                }
+            }
+            Ty::Pointer {
+                to: element,
+                reference: false,
+                ..
+            }
+            | Ty::Array { of: element, .. } => match self.said_element(&element) {
+                Some(int) => Type::Pointer(Some(int)),
+                None => Type::Pointer(None),
+            },
+            _ => Type::Other,
+        }
+    }
+
+    fn said_element(&self, element: &Ty) -> Option<Int> {
+        match self.strip(element) {
+            element @ Ty::Base { .. } => match self.said(&element) {
+                Type::Int(int) => Some(int),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Writes the lines of the whole function with the conversions its
+    /// integers need, and gives what each line changed reads as.
+    pub(super) fn settle_signs(
+        &self,
+        lines: &[SourceLine],
+        edits: &mut [Vec<LineEdit>],
+        signature: Option<&Signature>,
+    ) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        if lines.len() > MAX_LINES || !matches!(self.abi.name, "sysv-x86_64" | "win64") {
+            return out;
+        }
+        let Some(header) = lines.iter().position(|line| own_header(line, self.entry)) else {
+            return out;
+        };
+        let texts: Vec<Shown> = (lines.iter().zip(&*edits))
+            .map(|(line, edits)| shown(line, edits))
+            .collect();
+        let head = texts[header].text.clone();
+        let Some((ret, parameters)) = header_parts(&head) else {
+            return out;
+        };
+        let mut said = Said {
+            context: self,
+            roots: HashMap::new(),
+            callees: HashMap::new(),
+            calls: HashMap::new(),
+        };
+        for (start, label) in self.labelled() {
+            if let Some(global) = self.globals.get(&start) {
+                said.roots.insert(label, global.ty.clone());
+            }
+        }
+        let mut stated = HashMap::new();
+        for (name, ty) in signature.iter().flat_map(|signature| &signature.params) {
+            let name = crate::ident::display(name);
+            let Some(parameter) = parameters.iter().find(|parameter| parameter.name == name) else {
+                continue;
+            };
+            let Type::Int(int) = self.said(ty) else {
+                said.roots.insert(name.into_owned(), ty.clone());
+                continue;
+            };
+            if signs::int(&parameter.ty).is_some_and(|shown| shown != int) {
+                stated.insert(name.into_owned(), int);
+            }
+        }
+        for (index, line) in lines.iter().enumerate().skip(header + 1) {
+            for token in &line.tokens {
+                let Some(callee) = called(token) else {
+                    continue;
+                };
+                let Some(from) = texts[index].start(token.start as usize, line, &edits[index])
+                else {
+                    continue;
+                };
+                let text = &texts[index].text;
+                let Some(open) = text[from..].find('(').map(|at| from + at) else {
+                    continue;
+                };
+                said.callees
+                    .entry(text[from..open].to_owned())
+                    .and_modify(|known| *known = known.filter(|known| *known == callee))
+                    .or_insert(Some(callee));
+                if let Some(signature) = self.callee_signature(callee) {
+                    said.calls.insert((index - header - 1, open), signature);
+                }
+            }
+        }
+        let text = signs::Text {
+            lines: texts[header + 1..]
+                .iter()
+                .map(|shown| shown.text.as_str())
+                .collect(),
+            returns: &ret,
+            parameters: parameters
+                .iter()
+                .map(|parameter| (parameter.name.clone(), parameter.ty.clone()))
+                .collect(),
+            stated,
+        };
+        let (written, restated) = signs::settle(&text, &said);
+        for (index, new) in written {
+            out.insert(text.lines[index].to_owned(), new);
+        }
+        if !restated.is_empty() {
+            let mut new = head.clone();
+            for parameter in parameters.iter().rev() {
+                if restated.contains(&parameter.name)
+                    && let Some((_, ty)) = signature
+                        .iter()
+                        .flat_map(|signature| &signature.params)
+                        .find(|(name, _)| crate::ident::display(name) == parameter.name)
+                {
+                    let declared = c::render(ty, &parameter.name);
+                    new.replace_range(parameter.from..parameter.to, &declared);
+                }
+            }
+            out.insert(head, new);
+        }
+        self.write_signs(&out, lines, edits);
+        out
+    }
+
+    /// Makes the lines read as `signs` says ([`Self::settle_signs`]).
+    pub(super) fn write_signs(
+        &self,
+        signs: &HashMap<String, String>,
+        lines: &[SourceLine],
+        edits: &mut [Vec<LineEdit>],
+    ) {
+        if signs.is_empty() {
+            return;
+        }
+        for (line, edits) in lines.iter().zip(edits) {
+            let now = shown(line, edits);
+            if let Some(new) = signs.get(&now.text) {
+                for (from, to, text) in changes(&now.text, new).into_iter().rev() {
+                    now.respell(line, edits, (from, to), &text);
+                }
+                edits.sort_by_key(|edit| (edit.start, edit.end));
+            }
+        }
+    }
+}
+
+struct Parameter {
+    /// Where the header declares it.
+    from: usize,
+    to: usize,
+    ty: String,
+    name: String,
+}
+
+/// The type of the result and the parameters `head` declares.
+fn header_parts(head: &str) -> Option<(String, Vec<Parameter>)> {
+    let code = operand::code(head)?;
+    let end = code.trim_end().strip_suffix('{')?.trim_end();
+    let close = end.strip_suffix(')')?.len();
+    let mut depth = 0usize;
+    let mut open = None;
+    for (at, byte) in code[..=close].bytes().enumerate().rev() {
+        match byte {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    open = Some(at);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let open = open?;
+    let mut parts = Vec::new();
+    let mut from = open + 1;
+    let mut depth = 0i32;
+    for (at, byte) in code[open + 1..close].bytes().enumerate() {
+        match byte {
+            b'(' | b'<' | b'[' => depth += 1,
+            b')' | b'>' | b']' => depth -= 1,
+            b',' if depth == 0 => {
+                parts.push((from, open + 1 + at));
+                from = open + 2 + at;
+            }
+            _ => {}
+        }
+    }
+    parts.push((from, close));
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let parameters = parts
+        .into_iter()
+        .filter_map(|(from, to)| {
+            let part = &code[from..to];
+            let from = to - part.trim_start().len();
+            let to = from + part.trim().len();
+            let part = &code[from..to];
+            let ty = part.trim_end_matches(word);
+            (ty.len() < part.len() && !ty.is_empty()).then(|| Parameter {
+                from,
+                to,
+                ty: ty.trim().to_owned(),
+                name: part[ty.len()..].to_owned(),
+            })
+        })
+        .collect();
+    let ret = code[..open].trim_start();
+    // `struct s *f(`, `int f(`: up to the name, which may hold spaces.
+    let ret = ret
+        .split_once(' ')
+        .map(|(first, _)| first)
+        .filter(|first| signs::int(first).is_some())
+        .unwrap_or_default();
+    Some((ret.to_owned(), parameters))
+}
+
+/// The words, numbers and signs of `text`.
+fn parts(text: &str) -> Vec<&str> {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        let length = match word(first) {
+            true => rest.find(|c| !word(c)).unwrap_or(rest.len()),
+            false => first.len_utf8(),
+        };
+        let (part, after) = rest.split_at(length);
+        out.push(part);
+        rest = after;
+    }
+    out
+}
+
+/// What is to replace in `was` to have `new`.
+fn changes(was: &str, new: &str) -> Vec<(usize, usize, String)> {
+    let (one, two) = (parts(was), parts(new));
+    let head = one.iter().zip(&two).take_while(|(a, b)| a == b).count();
+    let tail = (one[head..].iter().rev())
+        .zip(two[head..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut at: usize = one[..head].iter().map(|part| part.len()).sum();
+    let (one, two) = (&one[head..one.len() - tail], &two[head..two.len() - tail]);
+    if one.len() > MAX_WORDS || two.len() > MAX_WORDS {
+        let length: usize = one.iter().map(|part| part.len()).sum();
+        return vec![(at, at + length, two.concat())];
+    }
+    // The longest common sequence of what follows each pair of places.
+    let mut common = vec![vec![0u16; two.len() + 1]; one.len() + 1];
+    for a in (0..one.len()).rev() {
+        for b in (0..two.len()).rev() {
+            common[a][b] = match one[a] == two[b] {
+                true => common[a + 1][b + 1] + 1,
+                false => common[a + 1][b].max(common[a][b + 1]),
+            };
+        }
+    }
+    let mut out: Vec<(usize, usize, String)> = Vec::new();
+    let (mut a, mut b) = (0, 0);
+    let mut open = false;
+    while a < one.len() || b < two.len() {
+        if a < one.len() && b < two.len() && one[a] == two[b] {
+            at += one[a].len();
+            (a, b) = (a + 1, b + 1);
+            open = false;
+            continue;
+        }
+        if !open {
+            out.push((at, at, String::new()));
+            open = true;
+        }
+        let last = out.len() - 1;
+        if b == two.len() || a < one.len() && common[a + 1][b] >= common[a][b + 1] {
+            at += one[a].len();
+            out[last].1 = at;
+            a += 1;
+        } else {
+            out[last].2.push_str(two[b]);
+            b += 1;
+        }
+    }
+    out
+}

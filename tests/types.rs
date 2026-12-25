@@ -2267,7 +2267,7 @@ fn a_returned_reference_is_a_number_in_byte_arithmetic() {
         for (name, callee, before, after) in [
             // `Item` is 32 bytes: `b` at 8, `c` at 12, `next` at 24.
             ("member", "pick", "return /*?*/ (uint32_t)", ".b;"),
-            ("chain", "pick", "*(uint64_t*)((uint64_t)&", " + 0x18)"),
+            ("chain", "pick", "*(uint32_t*)((uint64_t)", ".next + 8)"),
             ("address", "pick", "return (uint64_t)&", " + 8;"),
             ("element", "slot", "*(uint64_t*)((uint64_t)&", " + 8)"),
             ("half", "slot", "*(uint32_t*)((uint64_t)&", " + 4)"),
@@ -3305,11 +3305,7 @@ fn a_rounding_conversion_stays_between_the_calls_around_it() {
         ("round_inline", "(float x)", &[X, "0x5f80", "return"]),
         ("float_param", "(float x)", &[X]),
         ("double_param", "(int k, double x)", &[D, " + "]),
-        (
-            "float_twice",
-            "(float x)",
-            &[X, "return x - (float)(int32_t)"],
-        ),
+        ("float_twice", "(float x)", &[X, "return x - (float)"]),
         ("truncated", "(float x)", &["(int32_t)x"]),
         (
             "float_sum",
@@ -3835,12 +3831,7 @@ fn a_value_kept_in_a_named_slot_has_the_variables_name() {
             // `sar`, a signed comparison, a signed division.
             (
                 "signs",
-                &[
-                    "int left = work(",
-                    "(int32_t)left <= 8",
-                    "(int32_t)left >> 3",
-                    "(int32_t)left / 4",
-                ],
+                &["int left = work(", "left <= 8)", "left >> 3", "left / 4"],
             ),
             // `shr`, and the 32 bits zero-extended.
             (
@@ -3859,6 +3850,9 @@ fn a_value_kept_in_a_named_slot_has_the_variables_name() {
             for line in lines {
                 assert!(text.contains(line), "{function}, {line}: {text}");
             }
+            // The readable view declares it `int`, the other converts it.
+            let converted = text.contains("(int32_t)left");
+            assert_eq!(converted, function == "signs" && more.is_empty(), "{text}");
             // Without the debug information nothing names the value.
             let text = parked_text("gcc_o0.so", function, false, more);
             assert!(text.contains("v1 = "), "{function}: {text}");
@@ -4965,7 +4959,7 @@ fn a_stack_argument_is_what_its_parameter_is_declared_as() {
             "call_bits",
             &["by_bits(p, 3, 5, 8, (unsigned long)(__float_bits(v1)));"][..],
         ),
-        ("call_int", &["by_int(p, 3, 5, 9, (int)((uint32_t)k));"]),
+        ("call_int", &["by_int(p, 3, 5, 9, k);"]),
         (
             "call_mode",
             &["by_mode(p, 3, 5, 0xa, (enum Mode)(__float_bits(v1)));"],

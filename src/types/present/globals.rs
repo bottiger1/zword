@@ -64,6 +64,9 @@ pub(super) struct Naming {
     pub(super) unsized_data: bool,
     /// The names [`Context::name_parked`] gave, by variable.
     pub(super) parked: BTreeMap<String, String>,
+    /// What lines read as with the conversions of their integers
+    /// ([`Context::settle_signs`]).
+    pub(super) signs: HashMap<String, String>,
 }
 
 impl Naming {
@@ -646,6 +649,7 @@ impl Context<'_> {
             })
             .collect();
         Naming {
+            signs: HashMap::new(),
             labels,
             externs,
             notes,
@@ -670,6 +674,13 @@ impl Context<'_> {
         let index = names(self.set);
         let name = self.name_at(start, &index)?;
         Some(self.labels.borrow_mut().give(start, &name, &index))
+    }
+
+    /// The names the text has given, by address.
+    pub(super) fn labelled(&self) -> Vec<(u64, String)> {
+        let labels = self.labels.borrow();
+        let given = labels.given.iter();
+        given.map(|(start, name)| (*start, name.clone())).collect()
     }
 
     /// The name of the global at `address` of which the set has no type.

@@ -427,6 +427,14 @@ Where debug information, a PDB or a declaration gives a direct callee's prototyp
 - An enumeration is not converted to an integer where C takes it as it is: in a `switch`, in a comparison with an enumerator or a constant from 0 up, as an argument or a stored value of the same type.
 - A parameter that is a reference (`T &`, `T &&`) is given the object, `f(*(int64_t*)(rsp - 0x10))`, never its address.
 - A frame slot has the name debug information gives it only where the function makes no address of it and reaches it by no other access: `count = 1; f(rsp - 0x20);` would not say that `f` sees `count`.
+- A load or store of one whole member right through a call's result is that member: `find(v)->state`, `at(v).state` where the callee returns a reference. Other bytes behind the result keep the address.
+
+### Integers in their declared types (`--readable`, `src/types/signs.rs`)
+
+- With loaded types a member, a global, a parameter and what a call returns stand in the type they are declared with, and the readable view converts them only where C would compute something else: `(uint32_t)s->count == v1` is `s->count == v1`, `(int32_t)s->count < 3` is `s->count < 3`.
+- A 32-bit local is declared `int32_t` where that leaves fewer conversions in the whole function, a parameter as its prototype says where the text reads no more bits of it than that has.
+- An unsigned comparison or division of an `int` says so: `(uint32_t)s->count < 8`. So do a zero extension and a shift to the right of the unsigned number.
+- C has no signed overflow, so a sum, a difference or a product that was unsigned stays so: `v1 + 1u` with an `int32_t v1`. A statement that stores the sum whole in an `int` member shows it as the member's: `s->count = s->count + 1;`.
 
 ### Virtual functions (`src/types/present/virtuals.rs`)
 

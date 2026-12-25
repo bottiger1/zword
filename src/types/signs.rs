@@ -1,0 +1,1737 @@
+//! The integers of the typed text in the types they are declared with.
+//!
+//! The stored text computes with unsigned integers and says where the code
+//! takes one as signed: `(int32_t)v1 < (int32_t)v2`. Once members and
+//! parameters stand in their declared types, `(uint32_t)s->count` converts
+//! what is an `int` to compare it as `(int32_t)v1` again. Here each line is
+//! read as C, and written with the conversions the value needs and no
+//! others: `int32_t v1 = s->count;`, `v1 < v2`.
+//!
+//! What a line computes stays the same number at every place that can tell:
+//!
+//! - an expression is asked for as many low bits as its reader takes, for
+//!   its value, or for its value in its own type ([`Need`]), and a part that
+//!   cannot give that keeps a conversion;
+//! - a comparison, a division and a shift to the right are done in the type
+//!   they had;
+//! - a sum, a difference and a product are never signed where they were not:
+//!   C has no signed overflow. The one exception is a statement that stores
+//!   it whole into a member declared signed, as `s->n = s->n + 1;` is
+//!   already shown;
+//! - what is not read here (a pointer, a `bool`, a floating-point number, a
+//!   call's result) keeps every conversion around it.
+//!
+//! A 32-bit local is declared `int32_t` where that leaves fewer conversions
+//! in the whole function, and a parameter as its prototype says where the
+//! body reads no more of it than that has.
+
+use std::collections::{HashMap, HashSet};
+
+use super::operand::{self, Operator};
+
+/// An integer type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Int {
+    pub bits: u32,
+    pub signed: bool,
+}
+
+const INT: Int = Int {
+    bits: 32,
+    signed: true,
+};
+
+/// What a printed expression is in C.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Type {
+    Int(Int),
+    /// A pointer, by the integer it points to where it does.
+    Pointer(Option<Int>),
+    Float,
+    Other,
+}
+
+impl Type {
+    fn int(self) -> Option<Int> {
+        match self {
+            Type::Int(int) => Some(int),
+            _ => None,
+        }
+    }
+}
+
+impl Int {
+    fn promoted(self) -> Int {
+        if self.bits < 32 { INT } else { self }
+    }
+
+    /// The type C computes `self + other` in.
+    fn common(self, other: Int) -> Int {
+        let (one, two) = (self.promoted(), other.promoted());
+        match one.bits.cmp(&two.bits) {
+            std::cmp::Ordering::Less => two,
+            std::cmp::Ordering::Greater => one,
+            std::cmp::Ordering::Equal => Int {
+                bits: one.bits,
+                signed: one.signed && two.signed,
+            },
+        }
+    }
+
+    fn holds(self, other: Int) -> bool {
+        self == other || self.bits > other.bits && (self.signed || !other.signed)
+    }
+
+    fn spelled(self) -> String {
+        format!("{}int{}_t", if self.signed { "" } else { "u" }, self.bits)
+    }
+}
+
+/// The integer type `spelling` names, on x86-64.
+pub(crate) fn int(spelling: &str) -> Option<Int> {
+    let (bits, signed) = match spelling.trim() {
+        "int8_t" | "char" | "signed char" => (8, true),
+        "uint8_t" | "unsigned char" => (8, false),
+        "int16_t" | "short" => (16, true),
+        "uint16_t" | "unsigned short" => (16, false),
+        "int32_t" | "int" => (32, true),
+        "uint32_t" | "unsigned int" => (32, false),
+        "int64_t" | "long long" => (64, true),
+        "uint64_t" | "unsigned long long" => (64, false),
+        _ => return None,
+    };
+    Some(Int { bits, signed })
+}
+
+fn spelled(spelling: &str) -> Type {
+    let spelling = spelling.trim();
+    let spelling = spelling.strip_prefix("const ").unwrap_or(spelling);
+    if let Some(element) = spelling.strip_suffix('*') {
+        return Type::Pointer(int(element));
+    }
+    match (int(spelling), spelling) {
+        (Some(int), _) => Type::Int(int),
+        (None, "float" | "double") => Type::Float,
+        _ => Type::Other,
+    }
+}
+
+/// What the types of the set say of the names and places of the text.
+pub(crate) trait Places {
+    /// The type of the member or global `text` names.
+    fn place(&self, text: &str) -> Option<Type>;
+    /// The type the callee named up to `at` of the line `line` takes the
+    /// argument `index` of `count` as.
+    fn argument(&self, line: usize, at: usize, index: usize, count: usize) -> Option<Type>;
+}
+
+/// How much of an expression's number its reader takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Need {
+    /// The number modulo two to the power of this.
+    Low(u32),
+    /// The same, for a store into a member that is signed.
+    Stored(u32),
+    /// The number.
+    Same,
+    /// The number, in the type the expression has (promoted).
+    Typed,
+}
+
+impl Need {
+    fn low(self) -> Option<u32> {
+        match self {
+            Need::Low(bits) | Need::Stored(bits) => Some(bits),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Kind {
+    Name,
+    Number(u64),
+    /// Not read any further.
+    Opaque,
+    Group(usize),
+    Cast(Type, usize),
+    Unary(u8, usize),
+    /// `f(x)[i].m`: its arguments and subscripts, and whether each is an
+    /// argument: where the callee's name ends, its index and their count.
+    Path(Vec<(usize, Option<(usize, usize, usize)>)>),
+    Binary(&'static str, usize, usize),
+    Choice(usize, usize, usize),
+    Assign(usize, usize),
+}
+
+#[derive(Debug, Clone)]
+struct Node {
+    from: usize,
+    to: usize,
+    kind: Kind,
+    ty: Type,
+}
+
+/// An expression written anew.
+#[derive(Debug, Clone)]
+struct Out {
+    text: String,
+    ty: Type,
+    /// It binds as a conversion does, or tighter.
+    tight: bool,
+    /// The whole of it is one pair of parentheses.
+    group: bool,
+    /// It has the number the expression had, not only its low bits.
+    same: bool,
+    casts: usize,
+    /// How many of its parts are written otherwise than before.
+    changes: usize,
+}
+
+/// Where an expression of a line stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// Its number is compared with 0.
+    Truth,
+    /// It is converted to a type: that of a variable where it has a name.
+    Given(usize, usize, Type),
+    Returned,
+    /// A statement.
+    Whole,
+    /// `switch (x)`.
+    Switched,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Line {
+    text: String,
+    nodes: Vec<Node>,
+    /// The expressions of the line.
+    roots: Vec<(usize, Role)>,
+    /// The type of a declaration, and the names it declares.
+    declares: Option<((usize, usize), Vec<String>)>,
+    /// Names in it that no part read here accounts for.
+    unread: HashSet<String>,
+}
+
+const MAX_DEPTH: usize = 48;
+/// Longer lines stay as they are.
+const MAX_LINE: usize = 4000;
+
+/// The variables and parameters of a function the text declares.
+#[derive(Default)]
+struct Names {
+    /// None for a name declared as two types.
+    types: HashMap<String, Option<Type>>,
+    declared: HashMap<String, usize>,
+}
+
+fn word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn is_name(text: &str) -> bool {
+    !text.is_empty()
+        && text.bytes().all(word)
+        && !text.as_bytes()[0].is_ascii_digit()
+        && !matches!(
+            text,
+            "return" | "else" | "do" | "goto" | "break" | "continue" | "case" | "sizeof"
+        )
+}
+
+/// The words of `code` that may be names.
+fn words(code: &str) -> impl Iterator<Item = &str> {
+    code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|word| is_name(word))
+}
+
+struct Reader<'t> {
+    text: &'t str,
+    code: String,
+    names: &'t Names,
+    places: &'t dyn Places,
+    nodes: Vec<Node>,
+}
+
+impl Reader<'_> {
+    fn trimmed(&self, from: usize, to: usize) -> (usize, usize) {
+        let part = &self.code[from..to];
+        let start = from + part.len() - part.trim_start().len();
+        (start, start + part.trim().len())
+    }
+
+    fn add(&mut self, from: usize, to: usize, kind: Kind, ty: Type) -> usize {
+        self.nodes.push(Node { from, to, kind, ty });
+        self.nodes.len() - 1
+    }
+
+    fn opaque(&mut self, from: usize, to: usize) -> usize {
+        self.add(from, to, Kind::Opaque, Type::Other)
+    }
+
+    fn close(&self, open: usize) -> Option<usize> {
+        let (found, close) = operand::enclosing(&self.code, open + 1, open + 1).ok()??;
+        (found == open).then_some(close)
+    }
+
+    fn read(&mut self, from: usize, to: usize, depth: usize) -> usize {
+        let (from, to) = self.trimmed(from, to);
+        if from >= to || depth > MAX_DEPTH {
+            return self.opaque(from, to);
+        }
+        let code = self.code.clone();
+        let operators = operand::operators(&code, from, to);
+        if operators.is_empty() {
+            return self.tight(from, to, depth);
+        }
+        self.loose(&operators, (from, to), depth)
+            .unwrap_or_else(|| self.opaque(from, to))
+    }
+
+    fn loose(
+        &mut self,
+        operators: &[Operator<'_>],
+        (from, to): (usize, usize),
+        depth: usize,
+    ) -> Option<usize> {
+        let loosest = operators
+            .iter()
+            .map(|operator| operator.precedence())
+            .min()?;
+        let last = operators
+            .iter()
+            .rfind(|operator| operator.precedence() == loosest)?;
+        match loosest {
+            operand::COMMA => None,
+            operand::ASSIGN => {
+                let first = operators
+                    .iter()
+                    .find(|operator| operator.precedence() == operand::ASSIGN)?;
+                if first.text != "=" {
+                    return None;
+                }
+                let place = self.read(from, first.at, depth + 1);
+                let value = self.read(first.end(), to, depth + 1);
+                let ty = self.nodes[place].ty;
+                Some(self.add(from, to, Kind::Assign(place, value), ty))
+            }
+            operand::CONDITION => {
+                let mut open = 0usize;
+                let (mut asks, mut other) = (None, None);
+                for operator in operators {
+                    match operator.text {
+                        "?" => {
+                            asks.get_or_insert(*operator);
+                            open += 1;
+                        }
+                        ":" => {
+                            open = open.checked_sub(1)?;
+                            if open == 0 {
+                                other = Some(*operator);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let (asks, other) = (asks?, other?);
+                let test = self.read(from, asks.at, depth + 1);
+                let one = self.read(asks.end(), other.at, depth + 1);
+                let two = self.read(other.end(), to, depth + 1);
+                let ty = match (self.nodes[one].ty, self.nodes[two].ty) {
+                    (Type::Int(one), Type::Int(two)) => Type::Int(one.common(two)),
+                    _ => Type::Other,
+                };
+                Some(self.add(from, to, Kind::Choice(test, one, two), ty))
+            }
+            _ => {
+                let text = [
+                    "*", "/", "%", "+", "-", "<<", ">>", "<", ">", "<=", ">=", "==", "!=", "&",
+                    "^", "|", "&&", "||",
+                ]
+                .into_iter()
+                .find(|text| *text == last.text)?;
+                let one = self.read(from, last.at, depth + 1);
+                let two = self.read(last.end(), to, depth + 1);
+                let ty = match (text, self.nodes[one].ty, self.nodes[two].ty) {
+                    ("<" | ">" | "<=" | ">=" | "==" | "!=" | "&&" | "||", ..) => Type::Int(INT),
+                    ("<<" | ">>", Type::Int(one), Type::Int(_)) => Type::Int(one.promoted()),
+                    (_, Type::Int(one), Type::Int(two)) => Type::Int(one.common(two)),
+                    ("+" | "-", Type::Pointer(element), Type::Int(_)) => Type::Pointer(element),
+                    _ => Type::Other,
+                };
+                Some(self.add(from, to, Kind::Binary(text, one, two), ty))
+            }
+        }
+    }
+
+    /// A type between parentheses that converts what comes after them.
+    fn converts(&self, inner: &str, after: usize) -> bool {
+        let inner = inner.trim();
+        if spelled(inner) != Type::Other {
+            return true;
+        }
+        let keyword = ["struct ", "union ", "enum ", "class ", "const "]
+            .iter()
+            .any(|word| inner.starts_with(word));
+        // `(name)x`, but `(name)(x)` may be a call.
+        keyword
+            || !inner.is_empty()
+                && inner
+                    .bytes()
+                    .all(|byte| word(byte) || byte == b' ' || byte == b':')
+                && self.code.as_bytes().get(after).copied().is_some_and(word)
+    }
+
+    /// An expression without a binary operator at its top.
+    fn tight(&mut self, from: usize, to: usize, depth: usize) -> usize {
+        let bytes = self.code.as_bytes();
+        let first = bytes[from];
+        if first == b'(' {
+            let Some(close) = self.close(from).filter(|close| *close < to) else {
+                return self.opaque(from, to);
+            };
+            if close + 1 == to {
+                let inner = self.read(from + 1, close, depth + 1);
+                // A comment beside the value stays where it is.
+                if self.text[from + 1..self.nodes[inner].from].contains("/*")
+                    || self.text[self.nodes[inner].to..close].contains("/*")
+                {
+                    return self.opaque(from, to);
+                }
+                let ty = self.nodes[inner].ty;
+                return self.add(from, to, Kind::Group(inner), ty);
+            }
+            let inner = self.code[from + 1..close].to_owned();
+            if self.converts(&inner, close + 1) {
+                let value = self.read(close + 1, to, depth + 1);
+                if self.text[close + 1..self.nodes[value].from].contains("/*") {
+                    return self.opaque(from, to);
+                }
+                let ty = spelled(&inner);
+                return self.add(from, to, Kind::Cast(ty, value), ty);
+            }
+            return self.path(from, close + 1, to, depth);
+        }
+        if first.is_ascii_digit() {
+            let digits = &self.code[from..to];
+            let plain = digits.trim_end_matches(['u', 'U', 'l', 'L']);
+            let suffix = digits[plain.len()..].to_ascii_lowercase();
+            let hex = plain.starts_with("0x");
+            let Some(value) = operand::number(plain) else {
+                return self.opaque(from, to);
+            };
+            let unsigned = suffix.contains('u');
+            let long = suffix.contains('l');
+            let types = [(32, true), (32, false), (64, true), (64, false)];
+            let ty = types.into_iter().find(|&(bits, signed)| {
+                !(long && bits == 32)
+                    && !(unsigned && signed)
+                    && (signed || unsigned || hex)
+                    && value <= u64::MAX >> (64 - bits + u32::from(signed))
+            });
+            let Some((bits, signed)) = ty else {
+                return self.opaque(from, to);
+            };
+            return self.add(
+                from,
+                to,
+                Kind::Number(value),
+                Type::Int(Int { bits, signed }),
+            );
+        }
+        if matches!(first, b'!' | b'~' | b'-' | b'*' | b'&') {
+            if bytes.get(from + 1) == Some(&first) && first != b'*' && first != b'!' {
+                return self.opaque(from, to);
+            }
+            let value = self.read(from + 1, to, depth + 1);
+            if self.text[from + 1..self.nodes[value].from].contains("/*") {
+                return self.opaque(from, to);
+            }
+            let ty = match (first, self.nodes[value].ty) {
+                (b'!', _) => Type::Int(INT),
+                (b'~' | b'-', Type::Int(int)) => Type::Int(int.promoted()),
+                (b'*', Type::Pointer(Some(element))) => Type::Int(element),
+                (b'&', _) => Type::Pointer(None),
+                _ => Type::Other,
+            };
+            return self.add(from, to, Kind::Unary(first, value), ty);
+        }
+        let end = self.code[from..to]
+            .find(['(', '[', '.'])
+            .into_iter()
+            .chain(self.code[from..to].find("->"))
+            .min()
+            .map_or(to, |end| from + end);
+        if end == to {
+            let name = &self.code[from..to];
+            if !is_name(name) {
+                return self.opaque(from, to);
+            }
+            let ty = match self.names.types.get(name) {
+                Some(ty) => ty.unwrap_or(Type::Other),
+                None => self.places.place(name).unwrap_or(Type::Other),
+            };
+            return self.add(from, to, Kind::Name, ty);
+        }
+        self.path(from, end, to, depth)
+    }
+
+    /// `f(x)`, `p->a[i].b`: what comes after the name or group up to `at`.
+    fn path(&mut self, from: usize, mut at: usize, to: usize, depth: usize) -> usize {
+        let name = at;
+        let mut parts = Vec::new();
+        while at < to {
+            let rest = &self.code[at..to];
+            if rest.starts_with(['(', '[']) {
+                let call = rest.starts_with('(');
+                let Some(close) = self.close(at).filter(|close| *close < to) else {
+                    return self.opaque(from, to);
+                };
+                if call {
+                    let mut starts = vec![at + 1];
+                    let code = self.code.clone();
+                    let all = operand::operators(&code, at + 1, close);
+                    starts.extend(
+                        (all.iter())
+                            .filter(|operator| operator.text == ",")
+                            .map(Operator::end),
+                    );
+                    if self.code[at + 1..close].trim().is_empty() {
+                        starts.clear();
+                    }
+                    let count = starts.len();
+                    for (index, start) in starts.iter().copied().enumerate() {
+                        let end = starts.get(index + 1).map_or(close, |next| next - 1);
+                        let value = self.read(start, end, depth + 1);
+                        parts.push((value, Some((at, index, count))));
+                    }
+                } else {
+                    let value = self.read(at + 1, close, depth + 1);
+                    parts.push((value, None));
+                }
+                at = close + 1;
+                continue;
+            }
+            let step = match (rest.starts_with("->"), rest.starts_with('.')) {
+                (true, _) => 2,
+                (_, true) => 1,
+                _ => return self.opaque(from, to),
+            };
+            let length = rest[step..].bytes().take_while(|byte| word(*byte)).count();
+            if length == 0 {
+                return self.opaque(from, to);
+            }
+            at += step + length;
+        }
+        let code = &self.code[from..to];
+        let base = &self.code[from..name];
+        let element = match self.names.types.get(base) {
+            // `p[i]` of a pointer to integers.
+            Some(Some(Type::Pointer(Some(element))))
+                if self.code[name..].starts_with('[') && self.close(name) == Some(to - 1) =>
+            {
+                Some(Type::Int(*element))
+            }
+            _ => None,
+        };
+        let ty = element
+            .or_else(|| self.places.place(code))
+            .unwrap_or(Type::Other);
+        self.add(from, to, Kind::Path(parts), ty)
+    }
+}
+
+/// The declaration `code[from..to]` begins with: where its type ends, what
+/// the type is, and the names it declares.
+fn declaration(code: &str, from: usize) -> Option<(usize, Type, Vec<String>)> {
+    let rest = &code[from..];
+    let rest = rest.trim_end().strip_suffix(';')?;
+    let end = rest.find(" = ").unwrap_or(rest.len());
+    let head = rest[..end].trim_end();
+    if head.contains(['(', '[', '.', '{']) || head.contains("->") {
+        return None;
+    }
+    let first = head.split(',').next()?;
+    let name = &first[first
+        .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        .len()..];
+    let lead = &first[..first.len() - name.len()];
+    let ty = lead.trim_end();
+    if !is_name(name) || ty.is_empty() || !lead.ends_with([' ', '*']) || ty.starts_with("return") {
+        return None;
+    }
+    let last = ty.trim_end_matches(['*', ' ']);
+    if !last.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '>')
+        || matches!(last, "goto" | "else" | "case")
+    {
+        return None;
+    }
+    let names: Option<Vec<String>> = head[lead.len()..]
+        .split(',')
+        .map(|name| Some(name.trim()).filter(|name| is_name(name)))
+        .map(|name| name.map(str::to_owned))
+        .collect();
+    Some((from + ty.len(), spelled(ty), names?))
+}
+
+/// The line `text` read as a statement.
+fn line(text: &str, names: &Names, places: &dyn Places) -> Option<Line> {
+    if text.len() > MAX_LINE {
+        return None;
+    }
+    let code = operand::code(text)?;
+    let mut reader = Reader {
+        text,
+        code: code.clone(),
+        names,
+        places,
+        nodes: Vec::new(),
+    };
+    let mut out = Line {
+        text: text.to_owned(),
+        ..Line::default()
+    };
+    let mut at = code.len() - code.trim_start().len();
+    let end = code.trim_end().len();
+    let mut covered: Vec<(usize, usize)> = Vec::new();
+    // `} else `, `else `, `do {`.
+    loop {
+        let rest = &code[at..end.max(at)];
+        let step = ["} ", "else ", "{ "]
+            .iter()
+            .find(|word| rest.starts_with(**word))
+            .map(|word| word.len());
+        match step {
+            Some(step) => at += step,
+            None => break,
+        }
+    }
+    loop {
+        let rest = &code[at..end.max(at)];
+        let role = match rest {
+            _ if rest.starts_with("if (") => Some((4, Role::Truth)),
+            _ if rest.starts_with("while (") => Some((7, Role::Truth)),
+            _ if rest.starts_with("switch (") => Some((8, Role::Switched)),
+            _ => None,
+        };
+        let Some((step, role)) = role else {
+            break;
+        };
+        let close = reader.close(at + step - 1)?;
+        let root = reader.read(at + step, close, 0);
+        out.roots.push((root, role));
+        covered.push((at, close + 1));
+        at = close + 1;
+        at += code[at..].len() - code[at..].trim_start().len();
+        at = at.min(end);
+    }
+    let rest = &code[at.min(end)..end];
+    if rest.starts_with("for (") {
+        let close = reader.close(at + 4)?;
+        let inside = at + 5;
+        let ends: Vec<usize> = code[inside..close]
+            .match_indices(';')
+            .map(|(found, _)| inside + found)
+            .collect();
+        let [first, second] = ends.as_slice() else {
+            return None;
+        };
+        let head = &code[inside..=*first];
+        if let Some((ty_end, ty, declared)) = declaration(head, 0) {
+            let equals = head.find(" = ")?;
+            let [name] = declared.as_slice() else {
+                return None;
+            };
+            let name_at = inside + head[..equals].rfind(name.as_str())?;
+            let root = reader.read(inside + equals + 3, *first, 0);
+            let role = Role::Given(name_at, name_at + name.len(), ty);
+            out.roots.push((root, role));
+            out.declares = Some(((inside, inside + ty_end), declared));
+        } else if *first > inside {
+            let root = reader.read(inside, *first, 0);
+            out.roots.push((root, Role::Whole));
+        }
+        for (from, to, role) in [
+            (first + 1, *second, Role::Truth),
+            (second + 1, close, Role::Whole),
+        ] {
+            if !code[from..to].trim().is_empty() {
+                let root = reader.read(from, to, 0);
+                out.roots.push((root, role));
+            }
+        }
+        covered.push((at, close + 1));
+        if code[close + 1..end].trim() == "{" {
+            covered.push((close + 1, end));
+        }
+    } else if matches!(
+        rest,
+        "" | "{" | "}" | ";" | "do {" | "break;" | "continue;" | "return;" | "} else {"
+    ) {
+        covered.push((at.min(end), end));
+    } else if let Some(value) = rest.strip_prefix("return ") {
+        if let Some(value) = value.strip_suffix(';') {
+            let start = at + "return ".len();
+            let root = reader.read(start, start + value.len(), 0);
+            out.roots.push((root, Role::Returned));
+            covered.push((at, end));
+        }
+    } else if let Some((ty_end, ty, declared)) = declaration(&code, at) {
+        out.declares = Some(((at, ty_end), declared.clone()));
+        covered.push((at, end));
+        if let Some(equals) = code[at..end].find(" = ") {
+            let [name] = declared.as_slice() else {
+                return None;
+            };
+            let name_at = at + code[at..at + equals].rfind(name.as_str())?;
+            let root = reader.read(at + equals + 3, end - 1, 0);
+            out.roots
+                .push((root, Role::Given(name_at, name_at + name.len(), ty)));
+        }
+    } else if rest.ends_with(';') && !rest[..rest.len() - 1].contains(';') {
+        let root = reader.read(at, end - 1, 0);
+        out.roots.push((root, Role::Whole));
+        covered.push((at, end));
+    }
+    for (index, _) in code.char_indices().filter(|(at, _)| {
+        word(code.as_bytes()[*at]) && (*at == 0 || !word(code.as_bytes()[at - 1]))
+    }) {
+        if !covered
+            .iter()
+            .any(|(from, to)| *from <= index && index < *to)
+            && let Some(name) = words(&code[index..]).next()
+        {
+            out.unread.insert(name.to_owned());
+        }
+    }
+    out.nodes = reader.nodes;
+    for node in &out.nodes {
+        if matches!(node.kind, Kind::Opaque) {
+            out.unread
+                .extend(words(&code[node.from..node.to]).map(str::to_owned));
+        }
+    }
+    Some(out)
+}
+
+/// Writes a line with its variables in the types `now`.
+struct Writer<'l> {
+    line: &'l Line,
+    index: usize,
+    /// The names that are declared otherwise than before.
+    now: &'l HashMap<String, Int>,
+    /// Those of them a prototype gives the type of.
+    stated: &'l HashSet<String>,
+    places: &'l dyn Places,
+    returns: Type,
+    known: HashMap<(usize, Need), Option<Out>>,
+}
+
+impl Writer<'_> {
+    fn node(&self, node: usize) -> &Node {
+        &self.line.nodes[node]
+    }
+
+    fn text(&self, node: usize) -> &str {
+        let node = self.node(node);
+        &self.line.text[node.from..node.to]
+    }
+
+    /// The text of `node` with `parts` of it written anew.
+    fn with(&self, node: usize, parts: &[(usize, &Out)], ty: Type, tight: bool) -> Out {
+        let Node { from, to, .. } = *self.node(node);
+        self.spliced((from, to), parts, ty, tight)
+    }
+
+    fn spliced(
+        &self,
+        (from, to): (usize, usize),
+        parts: &[(usize, &Out)],
+        ty: Type,
+        tight: bool,
+    ) -> Out {
+        let mut text = String::new();
+        let mut at = from;
+        for (part, out) in parts {
+            let part = self.node(*part);
+            text.push_str(&self.line.text[at..part.from]);
+            text.push_str(&out.text);
+            at = part.to;
+        }
+        text.push_str(&self.line.text[at..to]);
+        Out {
+            text,
+            ty,
+            tight,
+            group: false,
+            same: parts.iter().all(|(_, out)| out.same),
+            casts: parts.iter().map(|(_, out)| out.casts).sum(),
+            changes: parts.iter().map(|(_, out)| out.changes).sum(),
+        }
+    }
+
+    fn cast(&self, to: Int, out: &Out, (before, same): (bool, bool)) -> Out {
+        let spelled = to.spelled();
+        Out {
+            text: match out.tight {
+                true => format!("({spelled}){}", out.text),
+                false => format!("({spelled})({})", out.text),
+            },
+            ty: Type::Int(to),
+            tight: true,
+            group: false,
+            same,
+            casts: out.casts + 1,
+            changes: out.changes + usize::from(!before),
+        }
+    }
+
+    fn best(found: Vec<Out>) -> Option<Out> {
+        found
+            .into_iter()
+            .min_by_key(|out| (out.casts, out.changes, out.text.len()))
+    }
+
+    /// `node` written so that its reader gets what it takes.
+    fn write(&mut self, node: usize, need: Need) -> Option<Out> {
+        // What has no integer type is kept as it is, but for its parts.
+        let need = match self.node(node).ty {
+            Type::Int(_) => need,
+            _ => Need::Typed,
+        };
+        if let Some(known) = self.known.get(&(node, need)) {
+            return known.clone();
+        }
+        let out = self.written(node, need);
+        self.known.insert((node, need), out.clone());
+        out
+    }
+
+    fn written(&mut self, node: usize, need: Need) -> Option<Out> {
+        let Node { kind, ty, .. } = self.node(node).clone();
+        match kind {
+            Kind::Opaque => {
+                let known = words(self.text(node)).any(|name| self.now.contains_key(name));
+                (!known).then(|| self.with(node, &[], ty, false))
+            }
+            Kind::Number(_) => Some(self.with(node, &[], ty, true)),
+            Kind::Name => self.name(node, need),
+            Kind::Group(inner) => {
+                let out = self.write(inner, need)?;
+                if out.changes > 0 && self.plain(&out) {
+                    return Some(out);
+                }
+                let mut whole = self.with(node, &[(inner, &out)], out.ty, true);
+                whole.group = true;
+                Some(whole)
+            }
+            Kind::Cast(to, value) => self.converted(node, (to, value), need),
+            Kind::Unary(operator, value) => self.unary(node, (operator, value), need),
+            Kind::Path(parts) => {
+                let mut at = self.node(node).from;
+                let mut beside = String::new();
+                for (part, _) in &parts {
+                    beside.push_str(&self.line.text[at..self.node(*part).from]);
+                    at = self.node(*part).to;
+                }
+                beside.push_str(&self.line.text[at..self.node(node).to]);
+                if words(&beside).any(|name| self.now.contains_key(name)) {
+                    return None;
+                }
+                let mut written = Vec::new();
+                for (part, argument) in &parts {
+                    let out = match argument {
+                        None => self.write(*part, Need::Same)?,
+                        Some(argument) => self.argument(*part, *argument)?,
+                    };
+                    let from = self.node(*part);
+                    let out = ungrouped(out, &from.kind);
+                    written.push((*part, out));
+                }
+                let parts: Vec<(usize, &Out)> =
+                    written.iter().map(|(part, out)| (*part, out)).collect();
+                let mut whole = self.with(node, &parts, ty, true);
+                whole.same = true;
+                Some(whole)
+            }
+            Kind::Binary(operator, one, two) => self.binary(node, operator, (one, two), need),
+            Kind::Choice(test, one, two) => {
+                let test_out = self.truth(test)?;
+                let (Type::Int(a), Type::Int(b)) = (self.node(one).ty, self.node(two).ty) else {
+                    let (one_out, two_out) =
+                        (self.write(one, Need::Typed)?, self.write(two, Need::Typed)?);
+                    let parts = [(test, &test_out), (one, &one_out), (two, &two_out)];
+                    return Some(self.with(node, &parts, ty, false));
+                };
+                let of = a.common(b);
+                let low = need.low().filter(|low| *low <= of.bits);
+                let bits = low.unwrap_or(of.bits);
+                let mut found = Vec::new();
+                let ones = self.sides(one, bits, of);
+                let twos = self.sides(two, bits, of);
+                for a in &ones {
+                    for b in &twos {
+                        let Some(now) = common(a, b) else { continue };
+                        if now.bits < bits || low.is_none() && now != of {
+                            continue;
+                        }
+                        let parts = [(test, &test_out), (one, a), (two, b)];
+                        let mut whole = self.with(node, &parts, Type::Int(now), false);
+                        whole.same = now == of && (bits == of.bits || a.same && b.same);
+                        found.push(whole);
+                    }
+                }
+                Self::best(found)
+            }
+            Kind::Assign(place, value) => {
+                let (place_out, value_out) = self.assigned(place, value)?;
+                let now = place_out.ty;
+                if now != ty
+                    && !need
+                        .low()
+                        .is_some_and(|low| now.int().is_some_and(|now| low <= now.bits))
+                {
+                    return None;
+                }
+                let parts = [(place, &place_out), (value, &value_out)];
+                let mut whole = self.with(node, &parts, now, false);
+                whole.same = now == ty;
+                Some(whole)
+            }
+        }
+    }
+
+    /// A name, a number or a path: what needs no parentheses anywhere.
+    fn plain(&self, out: &Out) -> bool {
+        out.tight && !out.text.starts_with(['(', '-', '~', '!', '*', '&'])
+    }
+
+    fn name(&mut self, node: usize, need: Need) -> Option<Out> {
+        let ty = self.node(node).ty;
+        let name = self.text(node);
+        let Some(&now) = self.now.get(name) else {
+            return Some(self.with(node, &[], ty, true));
+        };
+        let was = ty.int()?;
+        let mut out = self.with(node, &[], Type::Int(now), true);
+        out.same = now == was;
+        if now == was || need.low().is_some_and(|low| low <= now.bits.min(was.bits)) {
+            return Some(out);
+        }
+        // What is above the bits of its type is not known.
+        (now.bits >= was.bits).then(|| self.cast(was, &out, (false, true)))
+    }
+
+    fn converted(&mut self, node: usize, (to, value): (Type, usize), need: Need) -> Option<Out> {
+        let from = self.node(value).ty;
+        let keep = |this: &Self, out: &Out| {
+            let mut kept = this.with(node, &[(value, out)], to, true);
+            // What is below its bits decides the number it has.
+            kept.same = true;
+            kept.casts += 1;
+            kept
+        };
+        let Type::Int(to_int) = to else {
+            let need = match (to, from) {
+                (Type::Pointer(_), Type::Int(_)) => Need::Low(64),
+                (Type::Float, Type::Int(_)) => Need::Same,
+                _ => Need::Typed,
+            };
+            let out = self.write(value, need)?;
+            return Some(keep(self, &out));
+        };
+        let Type::Int(from) = from else {
+            // `(uint64_t)(struct s_1 *)p`: the address, whatever it is of.
+            if to_int.bits == 64
+                && let Kind::Cast(Type::Pointer(_), inner) = self.node(value).kind
+                && matches!(self.node(inner).ty, Type::Pointer(_))
+            {
+                let out = self.write(inner, Need::Typed)?;
+                let mut out = self.cast(to_int, &out, (true, true));
+                out.changes += 1;
+                return Some(out);
+            }
+            let out = self.write(value, Need::Typed)?;
+            return Some(keep(self, &out));
+        };
+        let mut found = Vec::new();
+        let low = need.low().filter(|low| *low <= to_int.bits);
+        let whole = self.write(value, Need::Low(to_int.bits));
+        if let Some(low) = low {
+            let need = match need {
+                Need::Stored(_) => Need::Stored(low),
+                _ => Need::Low(low),
+            };
+            found.extend(self.write(value, need));
+        } else {
+            found.extend(whole.clone().filter(|out| out.ty == to));
+            if need != Need::Typed && to_int.holds(from) {
+                found.extend(self.write(value, Need::Same));
+            }
+        }
+        // `(int32_t)*(uint32_t*)p` is `*(int32_t*)p`.
+        if let Kind::Unary(b'*', address) = self.node(value).kind
+            && let Kind::Cast(Type::Pointer(Some(_)), inner) = self.node(address).kind
+            && (from.bits, from.signed) == (to_int.bits, !to_int.signed)
+            && let Some(inner_out) = self.write(inner, Need::Low(64))
+            && let Some(at) = self.text(address).find('*')
+        {
+            let kept = self.with(value, &[(inner, &inner_out)], to, true);
+            let lead = self.node(address).from - self.node(value).from;
+            let mut text = kept.text;
+            text.replace_range(lead + 1..lead + at, &to_int.spelled());
+            found.push(Out { text, ..kept });
+        }
+        for out in &mut found {
+            out.changes += 1;
+            out.same = out.ty == to && low.is_none_or(|low| low == to_int.bits)
+                || out.same && to_int.holds(from);
+        }
+        if let Some(whole) = whole {
+            found.push(keep(self, &whole));
+        }
+        Self::best(found)
+    }
+
+    /// The ways to write an operand C converts to `of`, of which the low
+    /// `bits` bits are read: as it is, in its own type, and converted.
+    fn sides(&mut self, node: usize, bits: u32, of: Int) -> Vec<Out> {
+        let mut found: Vec<Out> = Vec::new();
+        found.extend(self.write(node, Need::Low(bits)));
+        let was = self.node(node).ty.int();
+        let same = bits == of.bits && was.is_some_and(|was| of.holds(was));
+        let unsigned = Int {
+            bits: 32,
+            signed: false,
+        };
+        let converted = found.first().map(|out| match self.node(node).kind {
+            // `v1 + 1u`, not `v1 + (uint32_t)1`.
+            Kind::Number(value)
+                if of == unsigned && u32::try_from(value).is_ok() && out.ty == Type::Int(INT) =>
+            {
+                Out {
+                    text: format!("{}u", out.text),
+                    ty: Type::Int(of),
+                    changes: out.changes + 1,
+                    ..out.clone()
+                }
+            }
+            _ => self.cast(of, out, (false, same)),
+        });
+        found.extend(self.write(node, Need::Typed));
+        found.extend(converted);
+        found
+    }
+
+    fn unary(&mut self, node: usize, (operator, value): (u8, usize), need: Need) -> Option<Out> {
+        let ty = self.node(node).ty;
+        match operator {
+            b'!' => {
+                let out = self.truth(value)?;
+                let mut whole = self.with(node, &[(value, &out)], ty, true);
+                whole.same = true;
+                Some(whole)
+            }
+            b'~' | b'-' if ty.int().is_some() => {
+                let of = ty.int()?;
+                let low = need.low().filter(|low| *low <= of.bits);
+                let bits = low.unwrap_or(of.bits);
+                let unsigned = Int {
+                    bits: of.bits,
+                    signed: false,
+                };
+                let to = if low.is_some() { unsigned } else { of };
+                let mut found = Vec::new();
+                for out in self.sides(value, bits, to) {
+                    let Some(now) = out.ty.int().map(Int::promoted) else {
+                        continue;
+                    };
+                    if now.bits < bits
+                        || low.is_none() && now != of
+                        || operator == b'-'
+                            && now.signed
+                            && !(now == of && (bits == of.bits || out.same))
+                    {
+                        continue;
+                    }
+                    let mut whole = self.with(node, &[(value, &out)], Type::Int(now), true);
+                    whole.same = now == of && (bits == of.bits || out.same);
+                    found.push(whole);
+                }
+                Self::best(found)
+            }
+            _ => {
+                if operator == b'&' && self.now.contains_key(self.text(value)) {
+                    return None;
+                }
+                let out = self.write(value, Need::Typed)?;
+                Some(self.with(node, &[(value, &out)], ty, true))
+            }
+        }
+    }
+
+    fn binary(
+        &mut self,
+        node: usize,
+        operator: &'static str,
+        (one, two): (usize, usize),
+        need: Need,
+    ) -> Option<Out> {
+        let ty = self.node(node).ty;
+        if matches!(operator, "&&" | "||") {
+            let (a, b) = (self.truth(one)?, self.truth(two)?);
+            let mut whole = self.with(node, &[(one, &a), (two, &b)], ty, false);
+            whole.same = true;
+            return Some(whole);
+        }
+        let (Type::Int(a), Type::Int(b)) = (self.node(one).ty, self.node(two).ty) else {
+            let (a, b) = (self.write(one, Need::Typed)?, self.write(two, Need::Typed)?);
+            return Some(self.with(node, &[(one, &a), (two, &b)], ty, false));
+        };
+        let mut found = Vec::new();
+        if matches!(operator, "<<" | ">>") {
+            let of = a.promoted();
+            let left = operator == "<<";
+            let low = need.low().filter(|low| left && *low <= of.bits);
+            let bits = low.unwrap_or(of.bits);
+            let to = Int {
+                signed: of.signed && low.is_none(),
+                ..of
+            };
+            let count = self.write(two, Need::Same)?;
+            for a in self.sides(one, bits, to) {
+                let Some(now) = a.ty.int().map(Int::promoted) else {
+                    continue;
+                };
+                if now.bits != of.bits
+                    || (!left || low.is_none()) && now != of
+                    || left && now.signed && !(now == of && (bits == of.bits || a.same))
+                {
+                    continue;
+                }
+                let parts = [(one, &a), (two, &count)];
+                let mut whole = self.with(node, &parts, Type::Int(now), false);
+                whole.same = now == of && (bits == of.bits || a.same);
+                found.push(whole);
+            }
+            return Self::best(found);
+        }
+        let of = a.common(b);
+        let relation = matches!(operator, "<" | ">" | "<=" | ">=" | "==" | "!=");
+        let equality = matches!(operator, "==" | "!=");
+        let arithmetic = matches!(operator, "+" | "-" | "*");
+        let low = need
+            .low()
+            .filter(|low| *low <= of.bits && !relation && !matches!(operator, "/" | "%"));
+        let bits = low.unwrap_or(of.bits);
+        let to = Int {
+            bits: if bits > 32 { 64 } else { 32 },
+            signed: of.signed && low.is_none(),
+        };
+        let to = if low.is_none() { of } else { to };
+        let stored =
+            matches!(need, Need::Stored(_)) && low.is_some() && matches!(operator, "+" | "-");
+        let sides = |this: &mut Self, side: usize| {
+            let mut found = this.sides(side, bits, to);
+            if stored {
+                found.extend(this.write(side, Need::Stored(bits)));
+            }
+            found
+        };
+        let ones = sides(self, one);
+        let twos = sides(self, two);
+        for a in &ones {
+            for b in &twos {
+                let Some(now) = common(a, b) else { continue };
+                // `v & 2` is no less than 0 whatever `v` is.
+                let masked = operator == "&"
+                    && need == Need::Same
+                    && now.bits == of.bits
+                    && [one, two].iter().any(|side| {
+                        matches!(self.node(*side).kind, Kind::Number(value) if value < 1 << 31)
+                    });
+                let equal = now == of && (bits == of.bits || a.same && b.same);
+                let fits = if equality {
+                    now.bits == of.bits
+                } else if low.is_none() {
+                    now == of || masked
+                } else {
+                    now.bits >= bits
+                };
+                let overflows =
+                    arithmetic && now.signed && !equal && !(stored && self.declared(node));
+                // `(uint32_t)n < m`: that it is no comparison of `int` is said.
+                let ordered = matches!(operator, "<" | ">" | "<=" | ">=" | "/" | "%");
+                let unsaid = |side: usize, out: &Out| {
+                    let signed = out.ty.int().is_some_and(|ty| ty.promoted().signed);
+                    let narrow = self.node(side).ty.int().is_some_and(|ty| ty.bits < 32);
+                    signed && !narrow && !matches!(self.node(side).kind, Kind::Number(_))
+                };
+                let hidden =
+                    ordered && !now.signed && !of.signed && (unsaid(one, a) || unsaid(two, b));
+                if !fits || overflows || hidden {
+                    continue;
+                }
+                let (mut a, mut b) = (a.clone(), b.clone());
+                if equality && now.bits == 32 {
+                    self.negative(two, &a, &mut b);
+                    self.negative(one, &b, &mut a);
+                }
+                let ty = if relation { ty } else { Type::Int(now) };
+                let mut whole = self.with(node, &[(one, &a), (two, &b)], ty, false);
+                whole.same = relation || equal || masked;
+                found.push(whole);
+            }
+        }
+        Self::best(found)
+    }
+
+    /// Whether every variable in `node` has the type a prototype gives it.
+    fn declared(&self, node: usize) -> bool {
+        words(self.text(node))
+            .all(|name| !self.now.contains_key(name) || self.stated.contains(name))
+    }
+
+    /// `0xffffffff`, beside or given to an `int`, as the -1 it is there.
+    fn negative(&self, node: usize, beside: &Out, out: &mut Out) {
+        let int = Type::Int(INT);
+        if let Kind::Number(value) = self.node(node).kind
+            && beside.ty == int
+            && out.ty != int
+            && out.casts == 0
+            && (0xffff_ff00..=0xffff_ffff).contains(&value)
+        {
+            out.text = format!("-{}", 0x1_0000_0000 - value);
+            out.ty = int;
+            out.changes += 1;
+        }
+    }
+
+    fn truth(&mut self, node: usize) -> Option<Out> {
+        let Type::Int(of) = self.node(node).ty else {
+            return self.write(node, Need::Typed);
+        };
+        let mut found = Vec::new();
+        found.extend(
+            self.write(node, Need::Low(of.bits))
+                .filter(|out| out.ty.int().is_some_and(|now| now.bits == of.bits)),
+        );
+        found.extend(self.write(node, Need::Same));
+        Self::best(found)
+    }
+
+    fn argument(&mut self, node: usize, (at, index, count): (usize, usize, usize)) -> Option<Out> {
+        // `/*?*/ v3`: it may be no argument; the register has what it has.
+        let start = self.node(node).from;
+        if matches!(self.node(node).kind, Kind::Name)
+            && self.line.text[..start].trim_end().ends_with("/*?*/")
+        {
+            let ty = self.node(node).ty;
+            return Some(self.with(node, &[], ty, true));
+        }
+        let need = match self.places.argument(self.index, at, index, count) {
+            Some(Type::Int(to)) => Need::Low(to.bits),
+            _ => Need::Typed,
+        };
+        self.write(node, need)
+    }
+
+    /// `place = value`, both written anew.
+    fn assigned(&mut self, place: usize, value: usize) -> Option<(Out, Out)> {
+        let name = self.text(place);
+        let changed = self.now.get(name).copied();
+        let place_out = match changed {
+            Some(now) => self.with(place, &[], Type::Int(now), true),
+            None => self.write(place, Need::Typed)?,
+        };
+        let member = matches!(self.node(place).kind, Kind::Path(_));
+        let value_out = self.given(value, place_out.ty, member)?;
+        Some((place_out, value_out))
+    }
+
+    /// `node`, converted to `to` as an assignment does.
+    fn given(&mut self, node: usize, to: Type, member: bool) -> Option<Out> {
+        let need = match to {
+            Type::Int(to) if member && to == INT => Need::Stored(to.bits),
+            Type::Int(to) => Need::Low(to.bits),
+            Type::Float => Need::Same,
+            _ => Need::Typed,
+        };
+        let mut out = self.write(node, need)?;
+        let beside = Out {
+            ty: to,
+            ..out.clone()
+        };
+        self.negative(node, &beside, &mut out);
+        Some(ungrouped(out, &self.node(node).kind))
+    }
+
+    /// The whole line.
+    fn whole(&mut self) -> Option<Out> {
+        if self
+            .line
+            .unread
+            .iter()
+            .any(|name| self.now.contains_key(name))
+        {
+            return None;
+        }
+        let mut parts: Vec<(usize, usize, Out)> = Vec::new();
+        if let Some(((from, to), names)) = &self.line.declares {
+            let now: Vec<Option<&Int>> = names.iter().map(|name| self.now.get(name)).collect();
+            if let Some(Some(first)) = now.first() {
+                if now.iter().any(|now| *now != Some(first)) {
+                    return None;
+                }
+                let mut out = self.spliced((*from, *to), &[], Type::Other, true);
+                out.text = first.spelled();
+                parts.push((*from, *to, out));
+            } else if now.iter().any(Option::is_some) {
+                return None;
+            }
+        }
+        for (root, role) in self.line.roots.clone() {
+            let out = match role {
+                Role::Truth => self.truth(root)?,
+                Role::Whole => self.write(root, Need::Low(8))?,
+                Role::Switched => match self.node(root).ty {
+                    // The labels are converted to its type.
+                    Type::Int(of) => self
+                        .write(root, Need::Low(of.bits))
+                        .filter(|out| {
+                            out.ty
+                                .int()
+                                .is_some_and(|now| now.bits == of.promoted().bits)
+                        })
+                        .or_else(|| self.write(root, Need::Typed))?,
+                    _ => self.write(root, Need::Typed)?,
+                },
+                Role::Returned => self.given(root, self.returns, false)?,
+                Role::Given(from, to, ty) => {
+                    let name = &self.line.text[from..to];
+                    let ty = self.now.get(name).map_or(ty, |now| Type::Int(*now));
+                    self.given(root, ty, false)?
+                }
+            };
+            let node = self.node(root);
+            let out = ungrouped(out, &node.kind);
+            parts.push((node.from, node.to, out));
+        }
+        let mut whole = self.spliced((0, 0), &[], Type::Other, false);
+        let mut at = 0;
+        for (from, to, out) in parts {
+            whole.text.push_str(&self.line.text[at..from]);
+            whole.text.push_str(&out.text);
+            whole.casts += out.casts;
+            whole.changes += out.changes;
+            at = to;
+        }
+        whole.text.push_str(&self.line.text[at..]);
+        Some(whole)
+    }
+}
+
+/// The type C computes the two in.
+fn common(one: &Out, two: &Out) -> Option<Int> {
+    Some(one.ty.int()?.common(two.ty.int()?))
+}
+
+/// Without the parentheses a conversion left around the whole value.
+fn ungrouped(mut out: Out, was: &Kind) -> Out {
+    if out.group && !matches!(was, Kind::Group(_)) {
+        out.text = out.text[1..out.text.len() - 1].to_owned();
+        out.group = false;
+        out.tight = false;
+    }
+    out
+}
+
+/// What a function's text shows, from its header line on.
+pub(crate) struct Text<'t> {
+    pub lines: Vec<&'t str>,
+    /// Its result's type.
+    pub returns: &'t str,
+    /// The parameters as the header declares them: where in the line, the
+    /// type and the name.
+    pub parameters: Vec<(String, String)>,
+    /// What the prototype declares a parameter as, where the header does not.
+    pub stated: HashMap<String, Int>,
+}
+
+/// The lines of `text` written anew, by their place, and the parameters
+/// that have the type of the prototype now.
+pub(crate) fn settle(
+    text: &Text<'_>,
+    places: &dyn Places,
+) -> (HashMap<usize, String>, HashSet<String>) {
+    let mut names = Names::default();
+    let mut declare = |name: &str, ty: Type| {
+        *names.declared.entry(name.to_owned()).or_default() += 1;
+        names
+            .types
+            .entry(name.to_owned())
+            .and_modify(|known| *known = known.filter(|known| *known == ty))
+            .or_insert(Some(ty));
+    };
+    for (name, ty) in &text.parameters {
+        declare(name, spelled(ty));
+    }
+    let codes: Vec<Option<String>> = text.lines.iter().map(|line| operand::code(line)).collect();
+    for code in codes.iter().flatten() {
+        let at = code.len() - code.trim_start().len();
+        let head = match code[at..].strip_prefix("for (") {
+            Some(first) => first.split_inclusive(';').next().unwrap_or_default(),
+            // `extern uint32_t g;` is a place, not a variable.
+            None if code[at..].starts_with("extern ") => continue,
+            None => &code[at..],
+        };
+        if let Some((_, ty, declared)) = declaration(head, 0) {
+            for name in &declared {
+                declare(name, ty);
+            }
+        }
+    }
+    let lines: Vec<Option<Line>> = (text.lines.iter())
+        .map(|text| line(text, &names, places))
+        .collect();
+    // The lines that have each name.
+    let mut having: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, code) in codes.iter().enumerate() {
+        let whole = code.as_deref().unwrap_or(text.lines[index]);
+        for name in words(whole) {
+            let at = having.entry(name).or_default();
+            if at.last() != Some(&index) {
+                at.push(index);
+            }
+        }
+    }
+    let returns = spelled(text.returns);
+    let mut now: HashMap<String, Int> = HashMap::new();
+    let mut stated: HashSet<String> = HashSet::new();
+    let write = |index: usize, now: &HashMap<String, Int>, stated: &HashSet<String>| {
+        let Some(line) = &lines[index] else {
+            // A line that is not read keeps its names as they are.
+            let code = codes[index].as_deref().unwrap_or(text.lines[index]);
+            return (!words(code).any(|name| now.contains_key(name))).then_some(None);
+        };
+        let mut writer = Writer {
+            line,
+            index,
+            now,
+            stated,
+            places,
+            returns,
+            known: HashMap::new(),
+        };
+        writer.whole().map(Some)
+    };
+    let mut casts: Vec<Option<usize>> = (0..lines.len())
+        .map(|index| write(index, &now, &stated).map(|out| out.map_or(0, |out| out.casts)))
+        .collect();
+    // The names to declare anew: a parameter alone, a local with those its
+    // declaration has besides.
+    let mut candidates: Vec<(Vec<String>, Int, bool)> = Vec::new();
+    for (name, ty) in &text.parameters {
+        if let (Some(int), Type::Int(was)) = (text.stated.get(name), spelled(ty))
+            && *int != was
+            && int.bits <= was.bits
+            && names.declared.get(name) == Some(&1)
+        {
+            candidates.push((vec![name.clone()], *int, true));
+        }
+    }
+    let unsigned = Int {
+        bits: 32,
+        signed: false,
+    };
+    for line in lines.iter().flatten() {
+        if let Some((_, declared)) = &line.declares
+            && declared.iter().all(|name| {
+                names.types.get(name) == Some(&Some(Type::Int(unsigned)))
+                    && names.declared.get(name) == Some(&1)
+                    && text.parameters.iter().all(|(other, _)| other != name)
+            })
+        {
+            candidates.push((declared.clone(), INT, false));
+        }
+    }
+    for _ in 0..2 {
+        let mut changed = false;
+        for (group, int, parameter) in &candidates {
+            if now.contains_key(&group[0]) {
+                continue;
+            }
+            let mut at: Vec<usize> = group
+                .iter()
+                .filter_map(|name| having.get(name.as_str()))
+                .flatten()
+                .copied()
+                .collect();
+            at.sort_unstable();
+            at.dedup();
+            for name in group {
+                now.insert(name.clone(), *int);
+                if *parameter {
+                    stated.insert(name.clone());
+                }
+            }
+            let written: Option<Vec<(usize, usize)>> = at
+                .iter()
+                .map(|&index| {
+                    let out = write(index, &now, &stated)?;
+                    Some((index, out.map_or(0, |out| out.casts)))
+                })
+                .collect();
+            let before: usize = at.iter().filter_map(|index| casts[*index]).sum();
+            let better = written.filter(|written| {
+                let after: usize = written.iter().map(|(_, casts)| casts).sum();
+                after < before || *parameter && after == before
+            });
+            match better {
+                Some(written) => {
+                    changed = true;
+                    for (index, count) in written {
+                        casts[index] = Some(count);
+                    }
+                }
+                None => {
+                    for name in group {
+                        now.remove(name);
+                        stated.remove(name);
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut out = HashMap::new();
+    for (index, was) in text.lines.iter().enumerate() {
+        if let Some(Some(new)) = write(index, &now, &stated)
+            && new.text != *was
+            && (new.casts <= conversions_of(&lines[index]) && new.changes > 0
+                || having_changed(&codes[index], &now))
+        {
+            out.insert(index, new.text);
+        }
+    }
+    (out, stated)
+}
+
+/// The conversions the line had as it was read.
+fn conversions_of(line: &Option<Line>) -> usize {
+    line.as_ref().map_or(0, |line| {
+        line.nodes
+            .iter()
+            .filter(|node| matches!(node.kind, Kind::Cast(..)))
+            .count()
+    })
+}
+
+fn having_changed(code: &Option<String>, now: &HashMap<String, Int>) -> bool {
+    code.as_deref()
+        .is_some_and(|code| words(code).any(|name| now.contains_key(name)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `s->n`, `s->m` and `g_n` are `int`, `s->u` is `unsigned`, `s->w` is
+    /// `long long`, `s->c` is `signed char`; `f(int, unsigned, long long)`.
+    struct Set;
+
+    impl Places for Set {
+        fn place(&self, text: &str) -> Option<Type> {
+            let int = |bits, signed| Some(Type::Int(Int { bits, signed }));
+            match text {
+                "s->n" | "s->m" | "g_n" => int(32, true),
+                "s->u" => int(32, false),
+                "s->w" => int(64, true),
+                "s->c" => int(8, true),
+                "s->x" => Some(Type::Float),
+                _ => None,
+            }
+        }
+
+        fn argument(&self, _line: usize, _at: usize, index: usize, count: usize) -> Option<Type> {
+            let types = [(32, true), (32, false), (64, true)];
+            let (bits, signed) = *types.get(index)?;
+            (count == 3).then_some(Type::Int(Int { bits, signed }))
+        }
+    }
+
+    fn settled(returns: &str, lines: &[&str]) -> Vec<String> {
+        let text = Text {
+            lines: lines.to_vec(),
+            returns,
+            parameters: vec![("s".to_owned(), "struct rec *".to_owned())],
+            stated: HashMap::new(),
+        };
+        let (written, _) = settle(&text, &Set);
+        (lines.iter().enumerate())
+            .map(|(index, line)| written.get(&index).cloned().unwrap_or((*line).to_owned()))
+            .collect()
+    }
+
+    /// A local that is only compared, divided and shifted as an `int` is
+    /// one. The sums stay unsigned: C has no signed overflow.
+    #[test]
+    fn a_local_used_as_an_int_is_declared_as_one() {
+        assert_eq!(
+            settled(
+                "int",
+                &[
+                    "    uint32_t v1 = (uint32_t)s->n;",
+                    "    uint32_t v2 = (uint32_t)s->m;",
+                    "    if ((int32_t)v1 < (int32_t)v2) {",
+                    "        v1 = v1 + 1;",
+                    "        v1 = (uint32_t)((int32_t)v1 / 2);",
+                    "        v2 = (uint32_t)((int32_t)v1 >> 3);",
+                    "        s->w = (uint64_t)(int32_t)v2;",
+                    "        v1 = 0xffffffff;",
+                    "    }",
+                    "    return v1;",
+                ],
+            ),
+            [
+                "    int32_t v1 = s->n;",
+                "    int32_t v2 = s->m;",
+                "    if (v1 < v2) {",
+                "        v1 = v1 + 1u;",
+                "        v1 = v1 / 2;",
+                "        v2 = v1 >> 3;",
+                "        s->w = v2;",
+                "        v1 = -1;",
+                "    }",
+                "    return v1;",
+            ]
+        );
+    }
+
+    /// The conversions that decide a value stay: an unsigned comparison,
+    /// division and shift of a signed member, its zero extension, the low
+    /// byte of it, and what a floating-point number is made from.
+    #[test]
+    fn what_decides_a_value_stays() {
+        for line in [
+            "    if ((uint32_t)s->n < (uint32_t)s->m) return 1;",
+            "    s->m = (uint32_t)s->n / 3;",
+            "    s->m = (uint32_t)s->n >> 3;",
+            "    s->w = (uint32_t)s->n;",
+            "    s->w = (uint64_t)(uint32_t)s->n * 2;",
+            "    s->w = (uint8_t)s->n;",
+            "    s->x = (float)(uint32_t)s->n;",
+            "    if ((int32_t)s->u < 0) return 1;",
+            "    s->w = (int32_t)s->u;",
+            "    s->u = (uint32_t)s->x;",
+            "    unknown((uint32_t)s->n, (int32_t)s->u);",
+        ] {
+            assert_eq!(settled("int", &[line]), [line]);
+        }
+    }
+
+    /// Where C gives the same number the conversion goes: in what is stored
+    /// in 32 bits, compared for equality with 32 bits, or passed as the
+    /// type the prototype gives. A 64-bit sum still extends the member as
+    /// the code does.
+    #[test]
+    fn what_decides_no_value_goes() {
+        for (line, expected) in [
+            ("    s->m = (uint32_t)s->n;", "    s->m = s->n;"),
+            ("    s->u = (uint32_t)s->n | 8;", "    s->u = s->n | 8;"),
+            (
+                "    if ((uint32_t)s->n == s->u) return 1;",
+                "    if (s->n == s->u) return 1;",
+            ),
+            (
+                "    if ((uint32_t)s->n != 0) return 1;",
+                "    if (s->n != 0) return 1;",
+            ),
+            (
+                "    s->w = (uint64_t)(int32_t)s->n * 8 + s->w;",
+                "    s->w = (uint64_t)s->n * 8 + s->w;",
+            ),
+            (
+                "    f((uint32_t)s->n, (uint32_t)s->m, (uint32_t)s->n);",
+                "    f(s->n, s->m, (uint32_t)s->n);",
+            ),
+            (
+                "    if ((int32_t)*(uint32_t*)(v9 + 8) < 3) return 1;",
+                "    if (*(int32_t*)(v9 + 8) < 3) return 1;",
+            ),
+            (
+                "    s->m = (uint32_t)s->n + (uint32_t)g_n;",
+                "    s->m = s->n + g_n;",
+            ),
+            (
+                "    s->u = (uint32_t)(int32_t)s->x;",
+                "    s->u = (int32_t)s->x;",
+            ),
+            // In no member: the sum of two `int` may overflow.
+            (
+                "    if ((uint32_t)s->n + (uint32_t)s->m == 3) return 1;",
+                "    if (s->n + (uint32_t)s->m == 3) return 1;",
+            ),
+        ] {
+            assert_eq!(settled("int", &[line]), [expected]);
+        }
+    }
+
+    /// A variable whose address is taken, that a line this does not read
+    /// names, or that is compared as unsigned keeps its type.
+    #[test]
+    fn a_variable_seen_otherwise_keeps_its_type() {
+        for lines in [
+            &[
+                "    uint32_t v1;",
+                "    g(&v1);",
+                "    if ((int32_t)v1 < 0) return 1;",
+            ][..],
+            &[
+                "    uint32_t v1 = s->u;",
+                "    asm { v1 }",
+                "    if ((int32_t)v1 < 0) return 1;",
+            ],
+            &[
+                "    uint32_t v1 = s->u;",
+                "    if (v1 < 3) return 1;",
+                "    if ((int32_t)v1 < 0) return 1;",
+                "    if (v1 / 3 == 7) return 2;",
+            ],
+        ] {
+            assert_eq!(settled("int", lines), lines);
+        }
+    }
+
+    /// A parameter the prototype declares `int` and the stored text reads
+    /// from the whole register is one where no more than its low half is
+    /// read, and stays where the upper half is.
+    #[test]
+    fn a_parameter_has_the_declared_type_where_the_text_reads_no_more() {
+        let settled = |line: &str| {
+            let text = Text {
+                lines: vec![line],
+                returns: "int",
+                parameters: vec![("n".to_owned(), "uint64_t".to_owned())],
+                stated: HashMap::from([("n".to_owned(), INT)]),
+            };
+            let (mut written, stated) = settle(&text, &Set);
+            (
+                written.remove(&0).unwrap_or(line.to_owned()),
+                stated.contains("n"),
+            )
+        };
+        assert_eq!(
+            settled("    s->m = (int32_t)n / 2;"),
+            ("    s->m = n / 2;".to_owned(), true)
+        );
+        assert_eq!(
+            settled("    s->w = n;"),
+            ("    s->w = n;".to_owned(), false)
+        );
+    }
+}

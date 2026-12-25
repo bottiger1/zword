@@ -34,6 +34,14 @@ impl Context<'_> {
         }
     }
 
+    /// Whether a function merged with the one at `callee` returns something
+    /// else.
+    pub(super) fn result_differs(&self, callee: u64) -> bool {
+        self.set
+            .get(store::SIGNATURE, &annotations::address_key(callee))
+            .is_some_and(|entry| store::unpack(&entry.value)["folded_return_differs"] == true)
+    }
+
     fn result_place(
         &mut self,
         (text, code): (&str, &str),
@@ -49,14 +57,19 @@ impl Context<'_> {
         // `*(T*)(f(x) + 8)` or `*(T*)f(x)`.
         let before = code[..call].strip_suffix("(uint64_t)");
         let before = before.unwrap_or(&code[..call]);
-        let sum = code[after..]
-            .strip_prefix(" + ")
+        // What stands in between is a note on the call.
+        let plus = code.len() - code[after..].trim_start().len();
+        let sum = code[plus..]
+            .strip_prefix("+ ")
             .and_then(|rest| rest.split_once(')'))
             .and_then(|(number, _)| Some((operand::number(number)?, number.len())))
             .and_then(|(offset, length)| Some((before.strip_suffix('(')?, offset, length)));
-        let (before, offset, end) = match sum {
-            Some((before, offset, length)) => (before, offset, after + 3 + length + 1),
-            None => (before, 0, after),
+        let (before, offset, end, note) = match sum {
+            Some((before, offset, length)) => {
+                let end = plus + 2 + length + 1;
+                (before, offset, end, text[after..plus].trim_end())
+            }
+            None => (before, 0, after, ""),
         };
         let (open, spelled) = operand::conversion(before, before.len())?;
         let spelled = spelled.strip_suffix('*')?.trim_end();
@@ -70,12 +83,7 @@ impl Context<'_> {
             return None;
         }
         let signature = self.callee_signature(callee)?;
-        // One of the functions merged there returns something else.
-        if self
-            .set
-            .get(store::SIGNATURE, &annotations::address_key(callee))
-            .is_some_and(|entry| store::unpack(&entry.value)["folded_return_differs"] == true)
-        {
+        if self.result_differs(callee) {
             return None;
         }
         let returned = flow::Stated::result(self, &signature)?;
@@ -136,7 +144,8 @@ impl Context<'_> {
             return None;
         }
         edits.retain(|edit| !converted(edit));
-        for (from, to, new) in [(start, call, opens), (after, end, closes)] {
+        let closes = format!("{closes}{note}");
+        for (from, to, new) in [(start, call, opens), (after, end, closes.as_str())] {
             edits.push(LineEdit {
                 start: from,
                 end: to,

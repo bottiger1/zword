@@ -102,6 +102,7 @@ mod own;
 mod parked;
 mod references;
 mod results;
+mod signed;
 mod stack;
 mod sums;
 mod virtuals;
@@ -2112,6 +2113,15 @@ fn apply_under(
         false => naming.clone(),
     };
     naming.apply(lines, &mut edits);
+    // The readable view alone converts no more than the numbers need.
+    if neighbours.is_some_and(|neighbours| neighbours.readable()) {
+        if whole_text {
+            let signature = signature.as_ref().map(|(_, signature, _)| signature);
+            naming.signs = context.settle_signs(lines, &mut edits, signature);
+        } else {
+            context.write_signs(&naming.signs, lines, &mut edits);
+        }
+    }
     let mut substitutions = Vec::new();
     let mut count = 0;
     let mut seen = std::collections::BTreeSet::new();

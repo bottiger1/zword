@@ -191,7 +191,7 @@ fn a_constant_without_a_proven_place_has_no_name() {
     let text = Fixture::typed("notes_o2.dll").text("stray", &["--no-pdb", "--readable"]);
     assert!(text.contains("(enum shop::Level)7"), "{text}");
     assert_eq!(text.matches("LEVEL_").count(), 1, "{text}");
-    assert!(text.contains("shop::post((int)v1, LEVEL_HIGH, "), "{text}");
+    assert!(text.contains("shop::post(v1, LEVEL_HIGH, "), "{text}");
 }
 
 /// `clear` gives every member of a `Record` its zero; the compiler makes
