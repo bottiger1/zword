@@ -183,6 +183,8 @@ struct Types {
     /// `Puppy` begins with a `Dog`, and the offsets of the virtual functions
     /// only it has.
     puppy_slots: Vec<i64>,
+    /// A constructor returns its object.
+    returns_this: bool,
 }
 
 impl Types {
@@ -271,6 +273,10 @@ impl Stated for Types {
         } else {
             ret
         })
+    }
+
+    fn returns_this(&self) -> bool {
+        self.returns_this
     }
 
     fn life(&self, address: u64) -> Option<Life> {
@@ -1014,8 +1020,8 @@ fn the_tables_stored_in_an_object_say_its_class() {
     };
     let object = |lines: &[&str]| solved_lines(graph(), &mut Types::default(), lines);
     // The constructor of the base stores its table first; a destructor last.
-    // The variable is what it is at each use: when the last one is stored.
-    for (first, second, class) in [("7000", "7100", "Dog"), ("7100", "7000", "Puppy")] {
+    // Either way it was the memory of a `Puppy` from the start.
+    for (first, second) in [("7000", "7100"), ("7100", "7000")] {
         assert_eq!(
             object(&[
                 "void sub_1000() {",
@@ -1024,7 +1030,7 @@ fn the_tables_stored_in_an_object_say_its_class() {
                 &format!("    *(uint64_t*)v1 = (uint64_t)&g_{second};"),
                 "}",
             ]),
-            one("v1", named(class))
+            one("v1", named("Puppy"))
         );
     }
     // Two classes that are no bases of each other, a table that is not at
@@ -1224,6 +1230,99 @@ fn an_argument_types_the_lines_it_is_on_every_way_to() {
     );
 }
 
+/// `d = malloc(sizeof *d); d->legs = 4; feed(d);`: the memory is a `Dog`'s
+/// where it is filled in, if every run hands it to `feed`.
+#[test]
+fn a_variable_every_run_passes_on_has_the_type_before_the_call() {
+    let found = |lines: [&str; 3]| {
+        let mut body = vec![
+            "uint64_t sub_1000(uint64_t rdi) {",
+            "    uint64_t v1 = sub_900(0x20);",
+        ];
+        body.extend(lines);
+        body.push("}");
+        placed(&mut takers(), &body)
+    };
+    for lines in [
+        [
+            "    *(uint32_t*)(v1 + 0xc) = 4;",
+            "    sub_100(v1);",
+            "    return v1;",
+        ],
+        // The way on which it is null has none.
+        [
+            "    if (v1 == 0) return 0;",
+            "    *(uint32_t*)(v1 + 0xc) = 4;",
+            "    sub_100(v1);",
+        ],
+        // The object is one until it is destroyed.
+        [
+            "    *(uint32_t*)(v1 + 0xc) = 4;",
+            "    sub_100(v1);",
+            "    sub_500(v1);",
+        ],
+    ] {
+        assert_eq!(found(lines).1, one("v1", named("Dog")), "{lines:?}");
+    }
+    for lines in [
+        // One run ends without the call, or has other memory by then.
+        [
+            "    *(uint32_t*)(v1 + 0xc) = 4;",
+            "    if (rdi == 1) return 0;",
+            "    sub_100(v1);",
+        ],
+        [
+            "    *(uint32_t*)(v1 + 0xc) = 4;",
+            "    if (rdi != 1) v1 = sub_900(1);",
+            "    sub_100(v1);",
+        ],
+        [
+            "    *(uint32_t*)(v1 + 0xc) = 4;",
+            "    if (rdi == 1) sub_100(v1);",
+            "    return v1;",
+        ],
+        // It is one of a `Cat` first, or destroyed before the call: the
+        // call takes another object in the same memory.
+        [
+            "    sub_200(v1);",
+            "    *(uint32_t*)(v1 + 0xc) = 4;",
+            "    sub_100(v1);",
+        ],
+        [
+            "    sub_500(v1);",
+            "    *(uint32_t*)(v1 + 0xc) = 4;",
+            "    sub_100(v1);",
+        ],
+    ] {
+        let (shown, whole) = found(lines);
+        assert_eq!(whole, [], "{lines:?}");
+        assert!(
+            shown.iter().all(|(_, line, ty)| {
+                !lines[*line - 2].contains(" = 4;") || *ty != named("Dog")
+            }),
+            "{lines:?}: {shown:?}"
+        );
+    }
+}
+
+/// `p = q ? new (q) Dog : 0;`: Microsoft's constructors return the object.
+#[test]
+fn a_constructor_returns_its_object_under_microsoft_x64() {
+    let lines = [
+        "void sub_1000(uint64_t rdi) {",
+        "    uint64_t v1 = sub_600(rdi);",
+        "    *(uint32_t*)(v1 + 0xc) = 4;",
+        "}",
+    ];
+    for (returns_this, expected) in [(true, one("v1", named("Dog"))), (false, vec![])] {
+        let mut types = takers().sign(0x600, None, &[named("Dog")]);
+        types.returns_this = returns_this;
+        let (_, mut whole) = placed(&mut types, &lines);
+        whole.retain(|(name, _)| name == "v1");
+        assert_eq!(whole, expected);
+    }
+}
+
 #[test]
 fn a_call_on_one_way_or_in_a_condition_types_nothing_after_it() {
     for call in [
@@ -1297,7 +1396,7 @@ fn a_null_test_behind_an_and_leaves_the_type() {
 }
 
 /// A stronger class shows on the lines after the call that asks for it; the
-/// variable is what it is at every use.
+/// variable is what every run takes it as.
 #[test]
 fn a_variable_has_the_type_all_its_uses_have() {
     let (lines, whole) = placed(
@@ -1312,8 +1411,36 @@ fn a_variable_has_the_type_all_its_uses_have() {
             "}",
         ],
     );
-    assert_eq!(whole, one("v1", named("Dog")));
-    assert_eq!(lines, [("v1".into(), 5, named("Puppy"))]);
+    assert_eq!((lines, whole), (vec![], one("v1", named("Puppy"))));
+    // Where a run does not come to the second call, or has another object by
+    // then, that one says nothing of the lines before it.
+    for (between, expected) in [
+        ("    if (rdi == 0) return;", one("v1", named("Dog"))),
+        ("    v1 = sub_900(2);", vec![]),
+    ] {
+        let (lines, whole) = placed(
+            &mut takers(),
+            &[
+                "void sub_1000(uint64_t rdi) {",
+                "    uint64_t v1 = sub_900(1);",
+                "    sub_100(v1);",
+                "    *(uint32_t*)(v1 + 0xc) = 1;",
+                between,
+                "    sub_300(v1);",
+                "    *(uint32_t*)(v1 + 0x1c) = 2;",
+                "}",
+            ],
+        );
+        assert_eq!(whole, expected, "{between}");
+        let puppy = |line: &(String, usize, Ty)| line.2 == named("Puppy");
+        assert!(
+            lines
+                .iter()
+                .filter(|line| puppy(line))
+                .all(|line| line.1 >= 5),
+            "{between}: {lines:?}"
+        );
+    }
     // Not where the global it is read from is declared a `Dog *`.
     let mut types = takers();
     types.inside.insert(0x5008, named("Dog"));
@@ -1380,11 +1507,13 @@ fn a_table_of_another_class_ends_the_type() {
             ],
         );
         assert_eq!(whole, []);
-        let expected: Vec<_> = after
-            .map(|name| ("v1".to_owned(), 5, named(name)))
-            .into_iter()
-            .collect();
-        assert_eq!(lines, expected);
+        // Where nothing says what the second one is of, each run still
+        // makes a `Dog` first.
+        let expected = match after {
+            Some(name) => ("v1".to_owned(), 5, named(name)),
+            None => ("v1".to_owned(), 2, named("Dog")),
+        };
+        assert_eq!(lines, [expected]);
     }
 }
 
@@ -1412,6 +1541,7 @@ fn a_store_over_the_table_ends_the_type() {
     assert_eq!(
         lines,
         [
+            ("rdi".into(), 1, named("Puppy")),
             ("rdi".into(), 2, named("Puppy")),
             ("rdi".into(), 3, named("Puppy"))
         ]

@@ -676,9 +676,9 @@ fn a_pdb_is_matched_by_guid_and_age() {
 /// function's parameter is carried to the variables that hold the same
 /// value in its callers and to a member loaded through it, on the lines
 /// after the call that shows it; removing the type removes all of it.
-/// `make_dog` stores into the object before it returns it, and `groom`
-/// passes `pet` a pointer it did not pass to `feed` on one way: neither is
-/// shown to hold a `Dog` there.
+/// `make_dog` returns its object as one, so it stores into one before.
+/// `groom` passes `pet` a pointer it did not pass to `feed` on one way: that
+/// is not shown to hold a `Dog`.
 #[test]
 fn applied_types_travel_to_other_functions() {
     let struct_dog = "struct Dog { int legs; int age; struct Dog *next; long weight; };";
@@ -688,6 +688,7 @@ fn applied_types_travel_to_other_functions() {
             "0x15e0",
             ["0x1610", "0x1600", "0x14d0", "0x1570", "0x15b0", "0x1520"],
             [
+                ("0x1610", "        v1->legs = 4;"),
                 ("0x15e0", "    if (v1 != 0) v1->legs = 3;"),
                 ("0x14d0", "        v2->age = v2->age + 1;"),
                 ("0x1570", "    return /*?*/ (uint32_t)v1->legs;"),
@@ -705,6 +706,7 @@ fn applied_types_travel_to_other_functions() {
                 "0x1800010a0",
             ],
             [
+                ("0x180001180", "        v1->legs = 4;"),
                 ("0x180001150", "    if (v1 != 0) v1->legs = 3;"),
                 ("0x180001050", "        v2->age = v2->age + 1;"),
                 ("0x1800010e0", "    return /*?*/ (uint32_t)v1->legs;"),
@@ -781,11 +783,9 @@ fn applied_types_travel_to_other_functions() {
                 "{answer}"
             );
         }
-        for unproven in &functions[..2] {
-            let answer = run(&store, &["decompile", &id, unproven]);
-            let text = answer["pseudocode"].as_str().unwrap();
-            assert!(!text.contains("struct Dog"), "{file} {unproven}: {text}");
-        }
+        let answer = run(&store, &["decompile", &id, functions[1]]);
+        let text = answer["pseudocode"].as_str().unwrap();
+        assert!(!text.contains("struct Dog"), "{file}: {text}");
         // A loaded member passed on is not a variable: nothing travels.
         let walk = run(&store, &["decompile", &id, functions[4]]);
         assert!(walk["types"].get("propagated").is_none(), "{walk}");

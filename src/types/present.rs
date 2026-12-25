@@ -11376,6 +11376,10 @@ impl flow::Stated for Context<'_> {
         flow::life(&self.function_name(address)?)
     }
 
+    fn returns_this(&self) -> bool {
+        self.abi.name == "win64"
+    }
+
     fn virtual_ends(&self, pointer: &Ty, offset: i64) -> bool {
         self.entry_at(pointer, offset)
             .is_some_and(|function| function.name.starts_with('~'))

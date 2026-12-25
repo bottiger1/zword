@@ -36,6 +36,10 @@
 //! Only pointers to structures and unions travel (the types that change
 //! how the text reads: `p->member`); integers do not.
 //!
+//! That is so for the lines before the place too where every run comes to
+//! one that takes the variable as the type (`d = malloc(sizeof *d);
+//! d->legs = 4; feed(d);`), unless the object becomes one of another class.
+//!
 //! [`Propagator`] joins functions: a callee's parameter and result types
 //! come from what the set states for the callee or, a level down, from the
 //! callee's own body (never from another caller: a helper that returns
@@ -2299,7 +2303,7 @@ impl Solver<'_, '_> {
                 _ => Some(false),
             }
         };
-        let holds = ways.holds(start, starts, &of);
+        let mut holds = ways.holds(start, starts, &of);
         let becomes = ways.becomes(&takes, &|event| match event {
             Event::Sink(at) => {
                 matches!(known.var.sinks.get(*at), Some(Sink::Begins(_)))
@@ -2309,9 +2313,28 @@ impl Solver<'_, '_> {
             _ => false,
         });
         let comes = ways.comes(&takes);
+        // Each value written to it is of the type, or each run takes it as
+        // one before it is written again or the run ends.
+        let always = one
+            && (start || ways.entered(&comes))
+            && ways.lines().iter().zip(&comes).all(|(line, comes)| {
+                line.iter().all(|place| {
+                    !matches!(place.event, Event::Write(_))
+                        || of(&place.event) == Some(true)
+                        || comes.1
+                })
+            });
+        // `d = malloc(sizeof *d); d->legs = 4; feed(d);`: it is one from
+        // where it is written on, not only from the call on.
+        if always {
+            let of = |event: &Event| match event {
+                Event::Write(_) => Some(true),
+                _ => of(event),
+            };
+            holds = ways.holds(true, starts, &of);
+        }
         let mut lines = Vec::new();
         let mut used = one;
-        let mut always = one && (start || ways.entered(&comes));
         for (at, line) in ways.lines().iter().enumerate() {
             // `if ((v = f()) != 0 && v->x)`: the uses may follow the write.
             let nested = line
@@ -2324,10 +2347,7 @@ impl Solver<'_, '_> {
             lines.push(held);
             for place in line {
                 match &place.event {
-                    Event::Write(_) => {
-                        always &= of(&place.event) == Some(true) || comes[at].1;
-                    }
-                    Event::Null { .. } => {}
+                    Event::Write(_) | Event::Null { .. } => {}
                     Event::Sink(sink) => used &= held || takes(*sink),
                     Event::Use(_) | Event::Passed | Event::Started => used &= held,
                 }
@@ -3009,6 +3029,11 @@ pub(crate) trait Stated {
     fn virtual_ends(&self, _pointer: &Ty, _offset: i64) -> bool {
         false
     }
+    /// Whether a constructor returns the address of the object it was given,
+    /// as the Microsoft x64 convention has it, whatever its prototype says.
+    fn returns_this(&self) -> bool {
+        false
+    }
     /// Whether the function at `address` is the runtime's `dynamic_cast`.
     fn converts(&self, _address: u64) -> bool {
         false
@@ -3270,12 +3295,20 @@ impl Facts for Function<'_, '_> {
 
     fn callee_return(&mut self, callee: u64) -> Option<Fact> {
         if let Some(signature) = self.propagator.stated.signature(callee) {
+            let stated = &self.propagator.stated;
+            let result = stated.result(&signature);
+            if matches!(result, None | Some(Ty::Void))
+                && stated.returns_this()
+                && stated.life(callee) == Some(Life::Begins)
+                && let Some(ty) = stated.param(&signature, 0, signature.params.len())
+            {
+                return Some(Fact {
+                    ty,
+                    chain: vec![format!("the object the constructor 0x{callee:x} returns")],
+                });
+            }
             return Some(Fact {
-                ty: self
-                    .propagator
-                    .stated
-                    .result(&signature)
-                    .unwrap_or(Ty::Void),
+                ty: result.unwrap_or(Ty::Void),
                 chain: vec![format!("result of 0x{callee:x} as the set types it")],
             });
         }

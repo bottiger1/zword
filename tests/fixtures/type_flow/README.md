@@ -14,7 +14,7 @@ calls; only `run` is exported. SHA-256:
 
 | Function | ELF | PE | What a type on `feed`'s parameter gives |
 |---|---|---|---|
-| `make_dog` | 0x1610 | 0x180001180 | nothing: the one caller that keeps its result (`adopt`) takes it as one, but its own uses come before the `return` |
+| `make_dog` | 0x1610 | 0x180001180 | its object: the one caller that keeps its result (`adopt`) takes it as one, and each run returns it |
 | `feed` | 0x15e0 | 0x180001150 | the declared parameter; the `next` member it loads |
 | `pet` | 0x1600 | 0x180001170 | nothing: `adopt` passes it one, but `groom` does not call `feed` on the way without a loop |
 | `feed_all` | 0x14d0 | 0x180001050 | the element it loads and passes to `feed` |

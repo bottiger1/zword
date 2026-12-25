@@ -83,10 +83,10 @@ fn has(fixture: &Fixture, function: &str, parts: &[&str]) {
     }
 }
 
-/// The object of `new` has the class whose table the text stores in it from
-/// that store on, and its members have their names: those of the bases, of
-/// the second table, of the class. The compiler stores `id` before the
-/// table: there nothing says what the object is.
+/// The object of `new` has the class whose table each run stores in it, and
+/// its members have their names: those of the bases, of the second table, of
+/// the class. The compiler stores `id`, which the constructor of the base
+/// sets, before the one table it keeps.
 #[test]
 fn the_object_of_new_has_its_class() {
     let dll = Fixture::typed("objects_o2.dll");
@@ -94,13 +94,14 @@ fn the_object_of_new_has_its_class() {
         &dll,
         "make",
         &[
-            "v1->field_8 = ",
-            "v1->field_0 = (uint64_t)&Square::vftable;",
-            "((struct Square *)v1)->__base_1.__vftable = ",
-            "((struct Square *)v1)->length = ",
-            "((struct Square *)v1)->side = ",
-            "((struct Square *)v1)->depth = 0",
-            "((struct Square *)v1)->side;",
+            "struct Square *v1",
+            "v1->id = ",
+            "v1->length = ",
+            "v1->side = ",
+            "v1->depth = 0",
+            "v1->__vftable = ",
+            "v1->__base_1.__vftable = ",
+            "v1->side;",
         ],
     );
 }
