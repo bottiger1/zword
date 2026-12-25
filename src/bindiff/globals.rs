@@ -135,9 +135,11 @@ pub(super) struct Globals {
     /// Whether nothing but a proof is asked of a pair, by pair.
     clean: Vec<bool>,
     tables: [ClassTables; 2],
-    /// The classes of the old tables that a name of listed parts, as many
-    /// tables and the same bases in both builds tell.
+    /// The classes of the old tables that a name of listed parts, only one table
+    /// of that name in each build and the same bases tell.
     classes: HashSet<ClassTable>,
+    /// The old function of each matched new one.
+    olds: HashMap<u32, u32>,
     /// The slots of virtual tables each function is in.
     slots: [HashMap<u64, BTreeSet<usize>>; 2],
 }
@@ -190,14 +192,14 @@ fn data_of(features: &Features, function: &Function) -> Vec<u64> {
     data
 }
 
-/// Where in their object the tables of each class lie, all that the file holds
-/// and not only those the code names: by the address of the class's type
-/// information, in order.
-fn all_tables(image: &Image, base: u64, pointers: &HashMap<u64, u64>) -> HashMap<u64, Vec<i64>> {
-    let mut tables: HashMap<u64, Vec<i64>> = HashMap::new();
+/// How many tables each class has, all that the file holds and not only those the
+/// code names, by the address of the class's type information.
+fn all_tables(image: &Image, base: u64, pointers: &HashMap<u64, u64>) -> HashMap<u64, usize> {
+    let mut tables: HashMap<u64, usize> = HashMap::new();
     if image.info.format == "elf" {
         // A table is the offset to the top, the type information and slots.
-        for (at, info) in pointers {
+        let got = image.elf_got_slots(MAX_RELOCATIONS);
+        for (at, info) in pointers.iter().filter(|(at, _)| !got.contains_key(at)) {
             let Some(top) = at.checked_sub(8).filter(|top| !pointers.contains_key(top)) else {
                 continue;
             };
@@ -206,7 +208,7 @@ fn all_tables(image: &Image, base: u64, pointers: &HashMap<u64, u64>) -> HashMap
             };
             let top = i64::from_le_bytes(top);
             if (-(1 << 24)..=0).contains(&top) {
-                tables.entry(*info).or_default().push(top);
+                *tables.entry(*info).or_default() += 1;
             }
         }
     } else {
@@ -224,21 +226,19 @@ fn all_tables(image: &Image, base: u64, pointers: &HashMap<u64, u64>) -> HashMap
                 let here = start + at as u64;
                 if word(0) == 1 && here.checked_sub(base) == Some(u64::from(word(5))) {
                     let info = base.wrapping_add(u64::from(word(3)));
-                    tables.entry(info).or_default().push(i64::from(word(1)));
+                    *tables.entry(info).or_default() += 1;
                 }
             }
         }
     }
-    for offsets in tables.values_mut() {
-        offsets.sort_unstable();
-    }
     tables
 }
 
-/// The classes whose tables a build has at each offset in the object, with what
-/// says that it is the same class: the name, where it is of listed parts, its
-/// tables, and where the file has them, its bases.
-fn classes(image: &Image, tables: &ClassTables) -> HashMap<ClassTable, (Vec<u8>, Vec<i64>)> {
+/// The classes that have one table in a build, with what says that it is the
+/// same class: the name, where it is of listed parts, and where the file has
+/// them, its bases. A second table of the name may be that of another base, or
+/// of another class.
+fn classes(image: &Image, tables: &ClassTables) -> HashMap<ClassTable, Vec<u8>> {
     let elf = image.info.format == "elf";
     let mut pointers = HashMap::new();
     if elf {
@@ -249,35 +249,37 @@ fn classes(image: &Image, tables: &ClassTables) -> HashMap<ClassTable, (Vec<u8>,
         pointers.extend(image.elf_defined_symbol_slots(MAX_RELOCATIONS));
     }
     let base = image.base_and_tls().0;
-    let all = all_tables(image, base, &pointers);
-    let word = |at: u64| -> Option<u64> {
-        if let Some(target) = pointers.get(&at) {
-            return Some(*target);
-        }
-        let bytes = mapped_bytes(image, at, at.checked_add(8)?);
-        Some(u64::from_le_bytes(bytes.try_into().ok()?))
-    };
-    let class = |table: u64| -> Option<(Vec<u8>, Vec<i64>)> {
-        let info = word(table.checked_sub(8)?)?;
+    // The name that the type information of a class has.
+    let name = |info: u64| -> Option<Vec<u8>> {
         if !elf {
-            let descriptor = mapped_bytes(image, info.checked_add(12)?, info.checked_add(16)?);
-            let descriptor = u32::from_le_bytes(descriptor.try_into().ok()?);
-            let descriptor = base.checked_add(u64::from(descriptor))?;
-            let mut name = type_name(image, descriptor)?;
+            let mut name = type_name(image, info)?;
             name.pop();
-            if !listed_name::msvc_class(std::str::from_utf8(&name).ok()?) {
-                return None;
-            }
-            return Some((
-                locator_material(image, base, info)?,
-                all.get(&descriptor)?.clone(),
-            ));
+            return Some(name);
         }
-        let name = word(info.checked_add(8)?)?;
-        let mut name = mapped_bytes(image, name, name.checked_add(MAX_NAME)?);
+        let at = *pointers.get(&info.checked_add(8)?)?;
+        let mut name = mapped_bytes(image, at, at.checked_add(MAX_NAME)?);
         name.truncate(name.iter().position(|byte| *byte == 0)?);
-        listed_name::itanium_class(std::str::from_utf8(&name).ok()?)
-            .then(|| Some((name, all.get(&info)?.clone())))?
+        Some(name)
+    };
+    let mut counts: HashMap<Vec<u8>, usize> = HashMap::new();
+    for (info, count) in all_tables(image, base, &pointers) {
+        if let Some(name) = name(info) {
+            *counts.entry(name).or_default() += count;
+        }
+    }
+    let class = |table: u64| -> Option<Vec<u8>> {
+        let at = table.checked_sub(8)?;
+        if elf {
+            let name = name(*pointers.get(&at)?)?;
+            let listed = listed_name::itanium_class(std::str::from_utf8(&name).ok()?);
+            return (listed && counts.get(&name) == Some(&1)).then_some(name);
+        }
+        let locator = u64::from_le_bytes(mapped_bytes(image, at, table).try_into().ok()?);
+        let info = mapped_bytes(image, locator.checked_add(12)?, locator.checked_add(16)?);
+        let info = u32::from_le_bytes(info.try_into().ok()?);
+        let name = name(base.checked_add(u64::from(info))?)?;
+        let listed = listed_name::msvc_class(std::str::from_utf8(&name).ok()?);
+        (listed && counts.get(&name) == Some(&1)).then(|| locator_material(image, base, locator))?
     };
     tables
         .iter()
@@ -384,6 +386,9 @@ impl Globals {
             clean,
             tables,
             classes,
+            olds: (prepared.diff.pairs.iter())
+                .map(|pair| (pair.new, pair.old))
+                .collect(),
             slots,
         }
     }
@@ -436,47 +441,33 @@ impl Globals {
         (new.1.1.len() == slots.len()).then_some(*new.0)
     }
 
-    /// Whether every slot of two tables holds the two functions of one pair
-    /// that needs no look of its own.
-    fn same_functions(
-        &self,
-        prepared: &Prepared,
-        old: u64,
-        new: u64,
-        settled: &dyn Fn(usize) -> bool,
-    ) -> bool {
+    /// Whether a slot of two tables holds a function whose match is not the one
+    /// in the slot of the other: a function without a match says nothing.
+    fn other_functions(&self, prepared: &Prepared, old: u64, new: u64) -> bool {
         let ordinal = |side: usize, address: u64| {
             let index = [&prepared.old_index, &prepared.new_index][side];
-            index
-                .at_entry(address)
-                .map(|function| function.ordinal as u32)
+            let function = index.at_entry(address);
+            function.map(|function| function.ordinal as u32)
         };
         let pairs = &prepared.diff.pairs;
         let slots = self.tables[0][&old].1.iter().zip(&self.tables[1][&new].1);
-        slots.into_iter().all(|(old, new)| {
-            if (*old, *new) == (0, 0) {
-                return true;
+        slots.into_iter().any(|(old, new)| {
+            if *old == 0 || *new == 0 {
+                return old != new;
             }
-            ordinal(0, *old)
-                .zip(ordinal(1, *new))
-                .is_some_and(|(old, new)| {
-                    pairs
-                        .binary_search_by_key(&old, |pair| pair.old)
-                        .is_ok_and(|at| pairs[at].new == new && settled(at))
-                })
+            let (old, new) = (ordinal(0, *old), ordinal(1, *new));
+            let to = old.and_then(|old| pairs.binary_search_by_key(&old, |pair| pair.old).ok());
+            to.is_some_and(|at| Some(pairs[at].new) != new)
+                || new
+                    .and_then(|new| self.olds.get(&new))
+                    .is_some_and(|from| Some(*from) != old)
         })
     }
 
     /// Whether the class proves that a table is that of the other build: by a
-    /// name that tells it, its tables, and the functions in this one.
-    fn is_proven(
-        &self,
-        prepared: &Prepared,
-        [old, new]: [u64; 2],
-        settled: &dyn Fn(usize) -> bool,
-    ) -> bool {
-        self.classes.contains(&self.tables[0][&old].0)
-            && self.same_functions(prepared, old, new, settled)
+    /// name that tells it, and only one table of that name in each.
+    fn is_proven(&self, prepared: &Prepared, [old, new]: [u64; 2]) -> bool {
+        self.classes.contains(&self.tables[0][&old].0) && !self.other_functions(prepared, old, new)
     }
 
     /// The group of virtual tables that starts at `start` and is `size` bytes
@@ -485,7 +476,6 @@ impl Globals {
         &self,
         prepared: &Prepared,
         (start, size): (u64, u64),
-        settled: &dyn Fn(usize) -> bool,
         image: &Image,
     ) -> Place {
         let changed = Place::none("class_table_changed");
@@ -523,7 +513,7 @@ impl Globals {
         let same = olds.iter().zip(&news);
         let same = same
             .into_iter()
-            .all(|(old, new)| self.is_proven(prepared, [*old, *new], settled));
+            .all(|(old, new)| self.is_proven(prepared, [*old, *new]));
         Place {
             reason: if same {
                 CLASS_PROVES_IT
@@ -607,7 +597,6 @@ impl Globals {
         prepared: &Prepared,
         names: [&own_name::Globals; 2],
         address: u64,
-        settled: &dyn Fn(usize) -> bool,
         images: [&Image; 2],
     ) -> Place {
         let seen = self.uses.get(&address).map_or(&[][..], Vec::as_slice);
@@ -644,7 +633,7 @@ impl Globals {
             let start = start.into_iter().find(|at| self.tables[0].contains_key(at));
             start.is_some_and(|start| {
                 let new = new.wrapping_add(start - address);
-                self.is_proven(prepared, [start, new], settled)
+                self.is_proven(prepared, [start, new])
             })
         });
         let named = own_name::objects(names, address);

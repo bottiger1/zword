@@ -1653,7 +1653,7 @@ pub(super) const REASONS: &[(&str, &str)] = &[
     ),
     (
         CLASS_PROVES_IT,
-        "it is the virtual table of the class of the same name, which has as many tables, with as many slots, and each slot holds the function it held (none of them needs more than a likely mark)",
+        "it is the only virtual table of the class of the same name in both builds, with as many slots, and no function in a slot is matched to one that is not in that slot",
     ),
     (
         "uses_disagree",
@@ -1677,7 +1677,7 @@ pub(super) const REASONS: &[(&str, &str)] = &[
     ),
     (
         "class_table_changed",
-        "the virtual tables of the class differ in number, bases or slots, a function in them needs a look, or the name of the class does not tell it from others",
+        "the virtual tables of the class differ in bases or slots, it has several or none in one build, a function in a slot is matched to one that is not in that slot, or the name of the class does not tell it from others",
     ),
     (
         "no_use",

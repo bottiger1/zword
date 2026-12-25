@@ -1366,6 +1366,9 @@ fn a_variable_is_where_the_code_that_uses_it_says() {
                 },
                 ("Hidden", "check", taken),
                 ("Tree", "check", "class_table_changed"),
+                // Its name and its one table tell the class, whatever became of
+                // the code of its functions.
+                ("Drum", "likely", "proven_by_class"),
                 // The code of the library goes to its tables through the global
                 // offset table; that of the DLL never does.
                 if extension == "so" {

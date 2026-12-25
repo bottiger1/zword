@@ -273,14 +273,12 @@ impl Carrier {
     /// Where the place of the old build's data at `address` is in the new one.
     pub fn place(&self, address: u64, images: [&Image; 2]) -> Place {
         let names = [&self.names[0], &self.names[1]];
-        let settled = |pair: usize| self.settled(pair);
-        (self.globals(images)).place(&self.prepared, names, address, &settled, images)
+        (self.globals(images)).place(&self.prepared, names, address, images)
     }
 
     /// Where the group of virtual tables of `size` bytes at `start` is.
     pub fn table_group(&self, start: u64, size: u64, images: [&Image; 2]) -> Place {
-        let settled = |pair: usize| self.settled(pair);
-        (self.globals(images)).table_group(&self.prepared, (start, size), &settled, images[1])
+        (self.globals(images)).table_group(&self.prepared, (start, size), images[1])
     }
 
     /// The members of the object of `size` bytes at `old` that code uses at

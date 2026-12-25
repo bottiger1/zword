@@ -158,6 +158,12 @@ struct Tree : Named { int name(int) override; };
 #endif
 int Tree::name(int by) { return (tag ^ by) * 0x1d1d + 0x2e2e; }
 EX void tree_make(void *at) { Tree *tree = new (at) Tree; tree->tag = 8; }
+
+// 17. A function in the only table of a class changes what it does.
+struct Drum { virtual int beat(int); virtual int roll(int); int skin; };
+int Drum::beat(int by) { V(, if (by > 900) return -by;) return skin * 0x3f3f + by * 0x4d4d; }
+int Drum::roll(int by) { return (skin ^ by) * 0x5a5a - 0x6b6b; }
+EX void drum_make(void *at) { Drum *drum = new (at) Drum; drum->skin = 9; }
 #else
 // 11. With a name in both files: used alike, of another size, and exchanged.
 VAR own_speed = 41;
