@@ -1816,7 +1816,7 @@ pub(crate) fn upper_lanes(function: &Function, value: ValueId, width: u16) -> Up
                         // lane (`xorps xmm0, __xmm@80000000...`), also one it
                         // loaded, with zeros above it: the lanes above the
                         // scalar are then what scalar code leaves, unless a
-                        // caller reads them.
+                        // caller may read them.
                         let sign = 1_u128 << (width - 1);
                         if *op == BinaryOp::Xor
                             && lanes == UpperLanes::Zero

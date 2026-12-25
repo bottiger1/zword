@@ -13322,6 +13322,41 @@ fn a_negated_load_is_a_number_and_a_moved_constant_shows_its_value() {
     }
 }
 
+/// `tests/fixtures/xmm_upper/callers.c`: the same negated number in five
+/// functions with one caller each. Four of the callers use the lanes above
+/// it, after a call that leaves XMM0 alone, moved down to the low lane, or
+/// behind a function that hands the vector on: those return the vector the
+/// source declares. The fifth stores the number and loads another.
+#[test]
+fn a_negated_load_is_a_number_only_if_every_caller_takes_it_for_one() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/xmm_upper/callers_cl.dll"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-xmm-callers", &bytes);
+    let store = cold.store("store");
+    let text = |address: &str| {
+        ok(&store, &["decompile", cold.path.as_str(), address])["pseudocode"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    for (name, address) in [
+        ("kept", "0x180001050"),
+        ("lowered", "0x1800010b0"),
+        ("handed", "0x180001030"),
+        ("kept_double", "0x180001070"),
+    ] {
+        let text = text(address);
+        assert!(text.contains("/*xmm0*/ uint128_t sub_"), "{name}: {text}");
+        assert!(!text.contains("not shown"), "{name}: {text}");
+        assert!(!text.contains("return -"), "{name}: {text}");
+    }
+    let text = text("0x1800010d0");
+    assert!(text.contains("float sub_1800010d0("), "{text}");
+    assert!(text.contains("return -rcx[3];"), "{text}");
+}
+
 /// A wide load under a returned low lane reads a vector unless its
 /// address is a constant: a packed value reloaded from the stack slot it
 /// was kept in across a call, and vector data loaded through a pointer,

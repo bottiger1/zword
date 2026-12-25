@@ -164,3 +164,17 @@ that reads the upper lane, and the linker makes `xs_neg` and `xs_vector` one
 function: the register is shown whole. `xs_moved` stores a constant it also
 multiplies by, `xs_variable` the same with a variable of the module, whose
 value the text must not give, and `xs_rows` copies numbers among zeros.
+
+## callers.c
+
+Built with cl 19.50 by build.sh.
+
+| file | sha256 |
+|---|---|
+| callers_cl.dll | 709acc5f469226b1b85bcac2cdde0ea21441349c8c6a426901aa1de70ff525c2 |
+
+`kept` (0x180001050), `kept_double` (0x180001070), `lowered` (0x1800010b0),
+`handed` (0x180001030) and `number` (0x1800010d0) flip the sign of every lane
+over one loaded number. The callers of the first four use the lanes above it:
+after a call that leaves XMM0 alone, moved down, or behind `between`, which
+returns the vector. The caller of `number` stores it and loads another number.

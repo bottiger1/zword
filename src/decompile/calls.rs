@@ -608,6 +608,14 @@ pub trait CalleeSource {
         false
     }
 
+    /// Whether some caller of the function at `address` the image shows is
+    /// not proven to use only the low lane of `lane_bits` of XMM0
+    /// (`CallerIndex::xmm0_vector_possible`). A function of the image, the
+    /// address and the width alone.
+    fn xmm0_vector_possible(&self, _address: u64, _lane_bits: u16) -> bool {
+        false
+    }
+
     /// Whether the image's code clears call-used registers before its
     /// returns (`CallerIndex::clears_call_used`). A function of the image
     /// alone.

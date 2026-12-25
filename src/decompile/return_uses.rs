@@ -1780,15 +1780,47 @@ impl CallerIndex {
         targeted(&self.calls, entry)
             .iter()
             .take(MAX_CALL_SITES)
-            .any(|&(_, next)| self.vector_read_after(next, lane_bits, &mut factory))
+            .any(|&(_, next)| self.vector_read_after(next, lane_bits, false, &mut factory))
     }
 
+    /// Whether some caller of `entry` the scan found is not proven to use
+    /// only the low lane of `lane_bits` of what the function leaves in XMM0,
+    /// or nothing of it: the question of [`Self::xmm0_vector_read`] turned
+    /// round. The upper lanes must be gone from the registers before each
+    /// call (a compiler may know that the callee leaves them alone), return
+    /// and jump out of the function that could hand them on; a jump to the
+    /// entry from another function hands them on, and more than
+    /// [`MAX_CALL_SITES`] calls are not all looked at. `false` where no
+    /// caller was found.
+    pub fn xmm0_vector_possible(&self, entry: u64, lane_bits: u16) -> bool {
+        let mut factory = InstructionInfoFactory::new();
+        let calls = targeted(&self.calls, entry);
+        calls.len() > MAX_CALL_SITES
+            || targeted(&self.jumps, entry)
+                .iter()
+                .any(|&(_, site)| self.owner(site) != Some(entry))
+            || calls
+                .iter()
+                .any(|&(_, next)| self.vector_read_after(next, lane_bits, true, &mut factory))
+    }
+
+    /// Whether the code at `next` reads an upper lane of the vector in XMM0,
+    /// or (`handed`) may hand one to other code.
     fn vector_read_after(
         &self,
         next: u64,
         lane_bits: u16,
+        handed: bool,
         factory: &mut InstructionInfoFactory,
     ) -> bool {
+        // System V passes vectors in XMM0 to XMM7, Microsoft x64 in fewer
+        // and has the callee keep XMM6 and XMM7.
+        let passed: UpperLanes = match self.image_base {
+            Some(_) => 0xff_ffff,
+            None => 0xffff_ffff,
+        };
+        // XMM0 and XMM1.
+        const RETURNED: UpperLanes = 0xff;
         let mut seen: HashSet<(u64, UpperLanes)> = HashSet::new();
         let upper = if lane_bits == 32 { 0b1110 } else { 0b1100 };
         let mut work: Vec<(u64, UpperLanes, Recent)> = vec![(next, upper, Recent::default())];
@@ -1829,14 +1861,23 @@ impl CallerIndex {
                     // Microsoft x64 and System V let a callee overwrite
                     // XMM0 to XMM5.
                     FlowControl::Call | FlowControl::IndirectCall => {
+                        if handed && tracked & passed != 0 {
+                            return true;
+                        }
                         tracked &= !0xff_ffff;
                         address = instruction.next_ip();
                     }
+                    FlowControl::Return if handed && tracked & RETURNED != 0 => return true,
                     // A return hands the value on; a trap ends the path.
                     FlowControl::Return | FlowControl::Exception | FlowControl::Interrupt => {
                         break;
                     }
-                    FlowControl::IndirectBranch if tail_jump(window) => break,
+                    FlowControl::IndirectBranch if tail_jump(window) => {
+                        if handed && tracked & passed != 0 {
+                            return true;
+                        }
+                        break;
+                    }
                     FlowControl::IndirectBranch => {
                         let Some(targets) = self.table_targets(&recent, factory) else {
                             return true;

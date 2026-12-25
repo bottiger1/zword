@@ -1106,3 +1106,45 @@ fn a_vector_is_read_where_one_of_its_upper_lanes_arrives() {
     // haddps xmm0, xmm0: the sum of two lanes.
     assert!(read(&[&[0xf2, 0x0f, 0x7c, 0xc0], store_float], 32));
 }
+
+/// A caller is proven to use the low lane alone where nothing of the lanes
+/// above it is left in a register other code may read when it gets to run:
+/// a callee, the caller's own caller, what a tail jump goes to.
+#[test]
+fn a_caller_that_may_hand_the_upper_lanes_on_is_no_proof_of_a_scalar() {
+    let scan = |after: &[&[u8]], extra: &[(u64, &[u8])]| {
+        CallerIndex::scan(code(0x1000, &after.concat(), extra), &[], None, 0)
+    };
+    let possible = |after: &[&[u8]]| scan(after, &[]).xmm0_vector_possible(0x1000 + CALLEE, 32);
+    let ret: &[u8] = &[0xc3];
+    // movss [rcx], xmm0; movss xmm0, [rdx]; movaps xmm7, xmm0; movaps xmm8, xmm0
+    let store: &[u8] = &[0xf3, 0x0f, 0x11, 0x01];
+    let load: &[u8] = &[0xf3, 0x0f, 0x10, 0x02];
+    let to_seventh: &[u8] = &[0x0f, 0x28, 0xf8];
+    let to_eighth: &[u8] = &[0x44, 0x0f, 0x28, 0xc0];
+    // call to the int3 after it; jmp rax with a REX.W prefix; mulss xmm0, xmm0
+    let call: &[u8] = &[0xe8, 0, 0, 0, 0];
+    let tail: &[u8] = &[0x48, 0xff, 0xe0];
+    let square: &[u8] = &[0xf3, 0x0f, 0x59, 0xc0];
+    assert!(!possible(&[store, load, ret]));
+    assert!(!possible(&[store, load, call, ret]));
+    assert!(!possible(&[to_eighth, load, call, ret]));
+    // Returned, also after scalar arithmetic, which leaves them.
+    assert!(possible(&[ret]));
+    assert!(possible(&[square, store, ret]));
+    // Over a call, in XMM0 and where System V passes an argument.
+    assert!(possible(&[store, call, load, ret]));
+    assert!(possible(&[to_seventh, load, call, ret]));
+    assert!(possible(&[store, tail]));
+    // shufps xmm0, xmm0, 0 spreads the low lane, 0xaa the third.
+    assert!(!possible(&[&[0x0f, 0xc6, 0xc0, 0], ret]));
+    assert!(possible(&[&[0x0f, 0xc6, 0xc0, 0xaa], ret]));
+    // The other question: only a lane read in sight.
+    assert!(!scan(&[store, call, load, ret], &[]).xmm0_vector_read(0x1000 + CALLEE, 32));
+    // No caller at all, and a jump to the entry.
+    assert!(!scan(&[ret], &[]).xmm0_vector_possible(0x9000, 32));
+    let to = |from: u64| (0x1000 + CALLEE).wrapping_sub(from + 5) as u32;
+    let mut jump = vec![0xe9];
+    jump.extend(to(0x1140).to_le_bytes());
+    assert!(scan(&[store, load, ret], &[(0x140, &jump)]).xmm0_vector_possible(0x1000 + CALLEE, 32));
+}
