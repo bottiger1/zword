@@ -281,13 +281,15 @@ impl Context<'_> {
     /// Shows the variables of [`Self::plan_parked`] by their names, once
     /// every other edit is made. A name something else in the text has gets
     /// a number (`s_2`), as another variable of that name does. A page of
-    /// the text has the names `whole` the whole of it gave.
+    /// the text has the names `whole` the whole of it gave. `settled` are the
+    /// edits before the text's own words were moved between its lines.
     pub(super) fn name_parked(
         &self,
         function: &[SourceLine],
         definitions: &[SourceLine],
         lines: &[SourceLine],
         whole: Option<&BTreeMap<String, String>>,
+        settled: Option<&[Vec<LineEdit>]>,
         edits: &mut [Vec<LineEdit>],
     ) -> BTreeMap<String, String> {
         let mut given = BTreeMap::new();
@@ -360,7 +362,7 @@ impl Context<'_> {
                                         || self.set.global_name(address) == Some(from))
                         })
                     })
-                    || !is_variable_alone(from, lines, edits);
+                    || !is_variable_alone(from, lines, settled.unwrap_or(edits));
             let kept = whole.map(|whole| whole.get(from));
             if kept.map_or(ambiguous, |name| name.is_none()) {
                 continue;

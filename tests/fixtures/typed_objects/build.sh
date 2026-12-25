@@ -6,7 +6,8 @@
 # the path).
 # notes_o{d,2}.dll and .pdb: notes.cpp with debug information and notes_lib.cpp
 # without, by the same compiler.
-# mirrors_o2.dll and .pdb: mirrors.cpp by the same compiler; waits_o2: waits.cpp.
+# mirrors_o2.dll and .pdb: mirrors.cpp by the same compiler; waits_o2: waits.cpp;
+# once_o{d,2}: once.cpp.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here"
@@ -34,4 +35,9 @@ for level in d 2; do
     link /nologo /DLL /NOENTRY /NODEFAULTLIB /DEBUG:FULL /INCREMENTAL:NO /OPT:NOICF /OPT:REF \
         /Brepro /PDB:$name.pdb /PDBALTPATH:$name.pdb /OUT:$name.dll notes.obj notes_lib.obj
     rm -f notes.obj notes_lib.obj $name.lib $name.exp
+    name=once_o$level
+    cl /nologo /c /O$level /GS- /Z7 /Brepro /TP once.cpp
+    link /nologo /DLL /NOENTRY /NODEFAULTLIB /DEBUG:FULL /INCREMENTAL:NO /OPT:NOICF /OPT:REF \
+        /Brepro /PDB:$name.pdb /PDBALTPATH:$name.pdb /OUT:$name.dll once.obj
+    rm -f once.obj $name.lib $name.exp
 done

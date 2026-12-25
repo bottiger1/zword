@@ -102,6 +102,7 @@ pub(crate) use own::{STATED_VOID, caller_reads};
 mod globals;
 mod members;
 mod mirrors;
+mod once;
 mod own;
 mod parked;
 mod references;
@@ -2168,6 +2169,7 @@ fn apply_under(
         false => naming.clone(),
     };
     naming.apply(lines, &mut edits);
+    let mut settled = None;
     // The readable view alone converts no more than the numbers need.
     if neighbours.is_some_and(|neighbours| neighbours.readable()) {
         if whole_text {
@@ -2178,6 +2180,7 @@ fn apply_under(
         }
         // After the signs: a variable now has its member's type.
         if function.len() == lines.len() {
+            settled = (!context.parked.is_empty()).then(|| edits.clone());
             let twice = mirrors::read_in_place(&context, lines, &mut edits, &names);
             if let Some(clause) = mirrors::unchanged_between(&twice) {
                 assume(&mut edits, clause);
@@ -2293,6 +2296,7 @@ fn apply_under(
         definitions,
         lines,
         (!whole_text).then_some(&naming.parked),
+        settled.as_deref(),
         &mut edits,
     );
     naming.parked = parked;

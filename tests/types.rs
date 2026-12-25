@@ -3026,10 +3026,10 @@ fn a_function_without_parameters_is_passed_what_the_caller_sets_for_it() {
                 .to_owned()
         };
         let drawn = text("drawn");
-        assert!(drawn.contains("= draw()"), "{drawn}");
+        assert!(drawn.contains("return draw() % 0x64;"), "{drawn}");
         assert!(drawn.contains("code does not show it: draw"), "{drawn}");
         let with = text("drawn_with");
-        assert!(with.contains("= draw(5, 7)"), "{with}");
+        assert!(with.contains("return draw(5, 7) % 0x64;"), "{with}");
         let shaped = text("shaped");
         assert!(
             shaped.contains("shaped(struct Shape *s, int change) {"),

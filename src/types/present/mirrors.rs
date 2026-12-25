@@ -34,12 +34,12 @@ struct Root {
 
 /// A member the types place: `size` bytes at `offset` of what `root` is, or
 /// (`pointer`) points to.
-struct Member {
+pub(super) struct Member {
     root: String,
     pointer: bool,
     offset: u64,
-    size: u64,
-    ty: Ty,
+    pub(super) size: u64,
+    pub(super) ty: Ty,
 }
 
 /// What a line does to memory and variables.
@@ -100,7 +100,7 @@ fn identifier(text: &str) -> bool {
 }
 
 /// Where `code` names the variable `name`, members of that name aside.
-fn mentions(code: &str, name: &str) -> Vec<usize> {
+pub(super) fn mentions(code: &str, name: &str) -> Vec<usize> {
     let bytes = code.as_bytes();
     code.match_indices(name)
         .map(|(at, _)| at)
@@ -144,7 +144,7 @@ fn pieces(text: &str) -> Vec<&str> {
 }
 
 /// The type and the name of one declaration, `struct list *v1`.
-fn declared(text: &str) -> Option<(&str, &str)> {
+pub(super) fn declared(text: &str) -> Option<(&str, &str)> {
     let text = text.trim();
     let name = text.rsplit([' ', '*']).next()?;
     let spelling = text[..text.len() - name.len()].trim_end();
@@ -160,7 +160,7 @@ fn declared(text: &str) -> Option<(&str, &str)> {
 
 /// Where the lists of the calls in `code` open: a bracket right after a name
 /// or a closing bracket. A cast of a value in brackets counts as one.
-fn calls(code: &str) -> Vec<usize> {
+pub(super) fn calls(code: &str) -> Vec<usize> {
     let bytes = code.as_bytes();
     (1..bytes.len())
         .filter(|&at| {
@@ -172,7 +172,7 @@ fn calls(code: &str) -> Vec<usize> {
 }
 
 /// Where the assignments of `code` stand, `=` and `+=` alike.
-fn assignments(code: &str) -> Vec<usize> {
+pub(super) fn assignments(code: &str) -> Vec<usize> {
     let bytes = code.as_bytes();
     (1..bytes.len())
         .filter(|&at| {
@@ -185,7 +185,7 @@ fn assignments(code: &str) -> Vec<usize> {
 }
 
 /// Whether the integer type `spelling` is signed, and its bytes.
-fn integer(spelling: &str) -> Option<(bool, u32)> {
+pub(super) fn integer(spelling: &str) -> Option<(bool, u32)> {
     Some(match spelling {
         "int8_t" => (true, 1),
         "uint8_t" => (false, 1),
@@ -205,19 +205,43 @@ fn cast(text: &str) -> Option<(&str, &str)> {
     integer(spelling).map(|_| (spelling, value))
 }
 
-struct Body<'c> {
-    context: &'c Context<'c>,
+pub(super) struct Body<'c> {
+    pub(super) context: &'c Context<'c>,
     roots: HashMap<String, Root>,
     /// The function's own variables no text takes the address of, and how
     /// each is declared; `None` for one declared beside others or twice.
     locals: HashMap<String, Option<String>>,
     /// The parameters that are objects of the caller's.
     references: Vec<String>,
+    /// The global arrays the text declares.
+    arrays: BTreeSet<String>,
+    /// The parameters, where no text takes the address of one.
+    parameters: BTreeSet<String>,
 }
 
 impl Body<'_> {
+    /// Whether `name` is a variable of the function's own that no text takes
+    /// the address of.
+    pub(super) fn own(&self, name: &str) -> bool {
+        self.locals.contains_key(name) || self.parameters.contains(name)
+    }
+
+    /// The type the variable `name` of the function's own is declared with,
+    /// once and alone.
+    pub(super) fn declared_as(&self, name: &str) -> Option<&str> {
+        self.locals.get(name)?.as_deref()
+    }
+
+    /// Whether `path` is an array, `g_table` or `p->rows`: an index of
+    /// anything else reads the pointer it is.
+    pub(super) fn array(&self, path: &str) -> bool {
+        self.arrays.contains(path)
+            || (self.member(path))
+                .is_some_and(|member| matches!(self.context.strip(&member.ty), Ty::Array { .. }))
+    }
+
     /// The member `text` names: `list.data`, `p->list.size`.
-    fn member(&self, text: &str) -> Option<Member> {
+    pub(super) fn member(&self, text: &str) -> Option<Member> {
         let length = text.bytes().take_while(|&b| word(b)).count();
         let (name, mut rest) = text.split_at(length);
         let root = self.roots.get(name)?;
@@ -275,7 +299,7 @@ impl Body<'_> {
     }
 
     /// Whether `ty` is `volatile`, itself or through a typedef.
-    fn volatile(&self, ty: &Ty) -> bool {
+    pub(super) fn volatile(&self, ty: &Ty) -> bool {
         let mut ty = ty.clone();
         for _ in 0..32 {
             ty = match ty {
@@ -304,7 +328,7 @@ impl Body<'_> {
 
     /// Whether a variable declared `spelling` has the values and the
     /// arithmetic of a member of type `ty`.
-    fn alike(&self, spelling: &str, ty: &Ty) -> bool {
+    pub(super) fn alike(&self, spelling: &str, ty: &Ty) -> bool {
         let ty = self.context.strip(ty);
         if spelling == c::render(&ty, "").trim_end() {
             return matches!(ty, Ty::Base { .. } | Ty::Pointer { .. })
@@ -436,6 +460,7 @@ pub(super) fn read_in_place(
     let Some(header) = guesses::declaration(&shown) else {
         return twice;
     };
+    let callees = context.callees_shown(lines, edits, header + 1);
     let Some(end) = shown[header + 1..].iter().position(|line| line == "}") else {
         return twice;
     };
@@ -462,23 +487,20 @@ pub(super) fn read_in_place(
         return twice;
     }
     // Other threads store what this function works on.
-    if codes.iter().any(|code| {
+    let threads = codes.iter().any(|code| {
         ["_Interlocked", "__atomic_", "__sync_", "fence("]
             .iter()
             .any(|word| code.contains(word))
-    }) {
-        return twice;
-    }
+    });
     let mut body = Body {
         context,
         roots: HashMap::new(),
         locals: HashMap::new(),
         references: references.to_vec(),
+        arrays: BTreeSet::new(),
+        parameters: BTreeSet::new(),
     };
     body.declare(&shown[header], &codes, lines, first);
-    if body.roots.is_empty() {
-        return twice;
-    }
     let mut steps: Vec<Step> = codes.iter().map(|code| body.step(code)).collect();
     for (step, line) in steps.iter_mut().zip(&shown[first..]) {
         step.anywhere |= line.trim_start().starts_with("//");
@@ -487,6 +509,7 @@ pub(super) fn read_in_place(
     for step in &steps {
         if let Some((name, value)) = &step.whole
             && !constant(value)
+            && !threads
             && !names.iter().any(|(known, _)| known == name)
         {
             names.push((name.clone(), value.clone()));
@@ -517,6 +540,24 @@ pub(super) fn read_in_place(
             step.anywhere |= line.trim_start().starts_with("//") && line.trim() != READ_IN_PLACE;
         }
     }
+    // After the mirrors: what is left of a value is read where it was made.
+    let mut lines_of: Vec<String> = shown.drain(first..).collect();
+    let after = lines_of.split_off(codes.len());
+    for at in (0..codes.len()).rev() {
+        // The notes the quiet view leaves out it finds on their own line.
+        if let Some(quiet) = crate::decompile::quiet::project(&lines[first + at], &lines_of[at])
+            && let Some((to, text)) = once::folded(&body, &callees, &lines_of, &codes, at, &quiet)
+            && let Some(code) = operand::code(&text)
+        {
+            lines_of[to] = text;
+            codes[to] = code;
+            READ_IN_PLACE.clone_into(&mut lines_of[at]);
+            codes[at].clear();
+            changed.extend([first + at, first + to]);
+        }
+    }
+    shown.extend(lines_of);
+    shown.extend(after);
     for at in changed {
         edits[at] = vec![LineEdit {
             start: 0,
@@ -558,18 +599,23 @@ impl Body<'_> {
             (lines.iter().skip(first)).any(|line| !mentions(&line.text, name).is_empty())
         };
         let mut found: Vec<(Option<String>, String, bool)> = Vec::new();
+        // The stored header has the names the stored text has for them.
+        let stored_header = (lines[..first].iter().rev())
+            .find_map(|line| line.text.split_once(") {").map(|(head, _)| head));
+        if let Some(stored) = stored_header
+            && parameters(stored)
+                .iter()
+                .all(|piece| declared(piece).is_none_or(|(_, name)| !addressed(name)))
+            && let Some(list) = header.strip_suffix(") {")
+        {
+            self.parameters = (parameters(list).iter())
+                .filter_map(|piece| declared(piece))
+                .map(|(_, name)| name.to_owned())
+                .filter(|name| !self.references.contains(name) && !addressed(name))
+                .collect();
+        }
         if let Some(list) = header.strip_suffix(") {") {
-            let mut depth = 0i32;
-            let open = list.bytes().rposition(|byte| {
-                match byte {
-                    b')' => depth += 1,
-                    b'(' if depth == 0 => return true,
-                    b'(' => depth -= 1,
-                    _ => {}
-                }
-                false
-            });
-            for piece in open.map_or(Vec::new(), |open| pieces(&list[open + 1..])) {
+            for piece in parameters(list) {
                 if let Some((spelling, name)) = declared(piece)
                     && !self.references.iter().any(|known| known == name)
                 {
@@ -586,6 +632,12 @@ impl Body<'_> {
                 let own = !["extern ", "static "]
                     .iter()
                     .any(|word| left.starts_with(word));
+                if let Some(object) = left.strip_prefix("extern ")
+                    && let Some((array, _)) = object.split_once('[')
+                    && let Some((_, name)) = declared(array)
+                {
+                    self.arrays.insert(name.to_owned());
+                }
                 let left = left.trim_start_matches("extern ");
                 let several = pieces(left);
                 let one = several.len() == 1;
@@ -618,6 +670,21 @@ impl Body<'_> {
             }
         }
     }
+}
+
+/// The parameters `head` declares, a header up to the end of its list.
+fn parameters(head: &str) -> Vec<&str> {
+    let mut depth = 0i32;
+    let open = head.bytes().rposition(|byte| {
+        match byte {
+            b')' => depth += 1,
+            b'(' if depth == 0 => return true,
+            b'(' => depth -= 1,
+            _ => {}
+        }
+        false
+    });
+    open.map_or(Vec::new(), |open| pieces(&head[open + 1..]))
 }
 
 /// `struct list` and `struct list *`, a `volatile` one aside.

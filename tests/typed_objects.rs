@@ -358,3 +358,89 @@ fn a_member_other_threads_change_is_read_as_often_as_the_code_does() {
         assert!(!text.contains("other thread"), "{function}:\n{text}");
     }
 }
+
+/// `tests/fixtures/typed_objects/once.cpp`: `slot->entry = table().find("one");`
+/// and `if (compare(one, two) > 0)` read as written, without a variable for
+/// the result between.
+#[test]
+fn a_value_read_once_by_the_next_statement_stands_in_it() {
+    let typed = Fixture::typed("once_o2.dll");
+    let text = typed.text("fill", &["--no-pdb", "--readable"]);
+    for line in [
+        "    slot->entry = Table::find(&table(), \"one\");\n",
+        "    slot->resets = table().resets;\n",
+        "    slot->entry = Table::find(&table(), \"another\");\n",
+    ] {
+        assert!(text.contains(line), "{line}:\n{text}");
+    }
+    let text = typed.text("greater", &["--no-pdb", "--readable"]);
+    assert!(
+        text.contains("if (compare(one, two) <= 0) return;"),
+        "{text}"
+    );
+}
+
+/// C does not say which operand it evaluates first, and `compare` writes
+/// memory: beside a read of `total` or of the place the statement stores to,
+/// or where another call came first, its result stays a variable. So it does
+/// where a statement stands between, and in the default view.
+#[test]
+fn a_value_read_beside_what_its_call_changes_stays_a_variable() {
+    let typed = Fixture::typed("once_o2.dll");
+    for (function, made, read) in [
+        ("beside_memory", "v1 = compare(one, two);", "v1 <= total"),
+        ("beside_call", "v1 = table().first;", "v1[1]"),
+        ("into_read", "v1 = compare(one, one);", " = v1;"),
+        ("one_way", "v1 = compare(one, two);", "v1 <= 2"),
+    ] {
+        let text = typed.text(function, &["--no-pdb", "--readable"]);
+        let at = text
+            .find(made)
+            .unwrap_or_else(|| panic!("{function}:\n{text}"));
+        assert!(text[at..].contains(read), "{function}:\n{text}");
+    }
+    let text = typed.text("greater", &["--no-pdb"]);
+    assert!(text.contains("v1 = compare(one, two)"), "{text}");
+}
+
+/// Without optimisation the source's `key` is in a register for as long as
+/// its slot has it. It keeps its name in a line that takes in another value,
+/// where `compare(one + key, two) > 0` reads as written.
+#[test]
+fn a_variable_keeps_its_name_beside_a_value_that_moved() {
+    let typed = Fixture::typed("once_od.dll");
+    let text = typed.text("named", &["--no-pdb", "--readable"]);
+    for part in [
+        "int key = at * 3u + 1;",
+        "if (compare(one + (uint64_t)key, two) > 0) put(key, 2);",
+        "if (compare(two, one + (uint64_t)key) <= 5) return;",
+    ] {
+        assert!(text.contains(part), "{part}:\n{text}");
+    }
+}
+
+/// The layers after the types' go by the lines of the stored text: the name
+/// `i` of a loop's counter, and the note on a virtual call. Both follow the
+/// value into the line that shows it.
+#[test]
+fn a_counter_and_a_note_follow_the_value_that_moved() {
+    let typed = Fixture::typed("once_o2.dll");
+    let text = typed.text("counted", &["--no-pdb", "--readable"]);
+    let line = (text.lines())
+        .find(|line| {
+            line.trim_start()
+                .starts_with("keep(Table::find(&the_table, ")
+        })
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(line.contains("(uint64_t)i << 5"), "{text}");
+    assert!(text.contains("total = total + i;"), "{text}");
+    let text = typed.text("Level::climb", &["--no-pdb", "--readable"]);
+    assert!(!text.contains("read where it is used"), "{text}");
+    let line = (text.lines())
+        .find(|line| line.contains("doubled("))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(
+        line.contains("if (doubled(") && line.contains("  // virtual: "),
+        "{text}"
+    );
+}

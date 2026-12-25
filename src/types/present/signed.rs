@@ -227,26 +227,13 @@ impl Context<'_> {
                 stated.insert(name.into_owned(), int);
             }
         }
-        for (index, line) in lines.iter().enumerate().skip(header + 1) {
-            for token in &line.tokens {
-                let Some(callee) = called(token) else {
-                    continue;
-                };
-                let Some(from) = texts[index].start(token.start as usize, line, &edits[index])
-                else {
-                    continue;
-                };
-                let text = &texts[index].text;
-                let Some(open) = text[from..].find('(').map(|at| from + at) else {
-                    continue;
-                };
-                said.callees
-                    .entry(text[from..open].to_owned())
-                    .and_modify(|known| *known = known.filter(|known| *known == callee))
-                    .or_insert(Some(callee));
-                if let Some(signature) = self.callee_signature(callee) {
-                    said.calls.insert((index - header - 1, open), signature);
-                }
+        for (index, (from, open), callee) in called_names(lines, edits, &texts, header + 1) {
+            said.callees
+                .entry(texts[index].text[from..open].to_owned())
+                .and_modify(|known| *known = known.filter(|known| *known == callee))
+                .or_insert(Some(callee));
+            if let Some(signature) = self.callee_signature(callee) {
+                said.calls.insert((index - header - 1, open), signature);
             }
         }
         // Signed since the prototype says so; `long long int` and a typedef
@@ -297,6 +284,51 @@ impl Context<'_> {
         out
     }
 
+    /// The functions the lines from `first` on call, by the names the text
+    /// has for them; `None` for a name of two.
+    pub(super) fn callees_shown(
+        &self,
+        lines: &[SourceLine],
+        edits: &[Vec<LineEdit>],
+        first: usize,
+    ) -> HashMap<String, Option<u64>> {
+        let texts: Vec<Shown> = (lines.iter().zip(edits))
+            .map(|(line, edits)| shown(line, edits))
+            .collect();
+        let mut callees = HashMap::new();
+        for (index, (from, open), callee) in called_names(lines, edits, &texts, first) {
+            // `&names()`: the address belongs to no name.
+            let name = texts[index].text[from..open].trim_start_matches('&');
+            callees
+                .entry(name.to_owned())
+                .and_modify(|known: &mut Option<u64>| {
+                    *known = known.filter(|known| *known == callee)
+                })
+                .or_insert(Some(callee));
+        }
+        // A call written anew with what stands around it, `&names()`.
+        for (line, edits) in lines.iter().zip(edits).skip(first) {
+            for token in &line.tokens {
+                let from = token.start as usize;
+                let to = from + usize::from(token.len);
+                if let Some(callee) = called(token)
+                    && let Some(name) = line.text.get(from..to)
+                    && let Some(edit) =
+                        (edits.iter()).find(|edit| edit.start <= from && to <= edit.end)
+                    && edit.text.contains(&format!("{name}("))
+                {
+                    callees
+                        .entry(name.to_owned())
+                        .and_modify(|known: &mut Option<u64>| {
+                            *known = known.filter(|known| *known == callee)
+                        })
+                        .or_insert(Some(callee));
+                }
+            }
+        }
+        callees
+    }
+
     /// Makes the lines read as `signs` says ([`Self::settle_signs`]).
     pub(super) fn write_signs(
         &self,
@@ -317,6 +349,28 @@ impl Context<'_> {
             }
         }
     }
+}
+
+/// Each call of a function known by its address in the lines from `first`
+/// on: the line, where the name stands in its text, and the function.
+fn called_names(
+    lines: &[SourceLine],
+    edits: &[Vec<LineEdit>],
+    texts: &[Shown],
+    first: usize,
+) -> Vec<(usize, (usize, usize), u64)> {
+    let mut found = Vec::new();
+    for (index, line) in lines.iter().enumerate().skip(first) {
+        for token in &line.tokens {
+            if let Some(callee) = called(token)
+                && let Some(from) = texts[index].start(token.start as usize, line, &edits[index])
+                && let Some(open) = texts[index].text[from..].find('(').map(|at| from + at)
+            {
+                found.push((index, (from, open), callee));
+            }
+        }
+    }
+    found
 }
 
 struct Parameter {

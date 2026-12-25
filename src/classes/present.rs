@@ -2980,9 +2980,14 @@ fn virtual_layer(
             if shown.insert(call.site) && rows.len() < MAX_ROWS {
                 rows.push(stated.row(call));
             }
-            let Some(text) = texts.get_mut(position) else {
+            // The line that shows the call: a later one where the types
+            // layer moved the value.
+            let Some(position) = (position..texts.len())
+                .find(|&at| texts[at].trim() != crate::types::present::READ_IN_PLACE)
+            else {
                 continue;
             };
+            let text = &mut texts[position];
             // What a user states of the call stands for the guess, not for
             // what the object's class proves.
             if call.row["dynamic"] != true && targets.contains(&call.site) {

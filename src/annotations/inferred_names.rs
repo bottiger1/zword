@@ -42,6 +42,7 @@ use crate::decompile::{
     protos::{self, Family},
     tokens::{EntityRef, TokenKind},
 };
+use crate::types::present::READ_IN_PLACE;
 
 /// Names listed in an answer.
 const MAX_LISTED: usize = 64;
@@ -1049,8 +1050,9 @@ pub fn infer(
 /// Show `names` in the page `shown` of the stored lines `stored` (one
 /// shown line per stored line). A stored identifier that another layer
 /// rewrote on any line of the page (its code spells it a different number
-/// of times than the stored line) keeps that layer's text. Returns the
-/// new lines and the names applied.
+/// of times than the stored line) keeps that layer's text. A line whose
+/// value the types layer shows in the next one ([`READ_IN_PLACE`]) counts
+/// with that one. Returns the new lines and the names applied.
 pub fn rename_page<'n>(
     stored: &[SourceLine],
     shown: &[&str],
@@ -1059,9 +1061,16 @@ pub fn rename_page<'n>(
     let applied: Vec<&Inferred> = names
         .iter()
         .filter(|inferred| {
+            let mut moved = 0;
             stored.iter().zip(shown).all(|(line, shown)| {
-                occurrences(&line.text, &inferred.was) == occurrences(shown, &inferred.was)
-            })
+                let expected = moved + occurrences(&line.text, &inferred.was);
+                moved = 0;
+                if shown.trim() == READ_IN_PLACE {
+                    moved = expected;
+                    return true;
+                }
+                expected == occurrences(shown, &inferred.was)
+            }) && moved == 0
         })
         .collect();
     let by_was: HashMap<&str, &str> = applied
