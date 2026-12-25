@@ -207,6 +207,12 @@ pub(super) struct Body<'l> {
     pub addressed: BTreeSet<String>,
     /// The types the declarations give the variables.
     pub types: BTreeMap<String, String>,
+    /// The variables the body declares, which are the text's own. A name of
+    /// the same form that is none of them is an object of the program: a
+    /// global (`extern`), or what a parameter refers to.
+    pub locals: BTreeSet<String>,
+    /// The parameters that are no references.
+    values: BTreeSet<String>,
     /// The members of the structures the text defines: offset and type.
     members: BTreeMap<String, BTreeMap<String, (i64, String)>>,
 }
@@ -373,6 +379,8 @@ impl<'l> Body<'l> {
             close,
             addressed,
             types: BTreeMap::new(),
+            locals: BTreeSet::new(),
+            values: BTreeSet::new(),
             members: BTreeMap::new(),
         };
         body.declared(declaration, range);
@@ -385,19 +393,32 @@ impl<'l> Body<'l> {
         let head = stack_objects::without_comments(&self.lines[declaration]);
         if let (Some(open), Some(end)) = (head.find('('), head.rfind(')')) {
             for parameter in head[open + 1..end.max(open + 1)].split(',') {
-                self.declare(parameter.trim());
+                let parameter = parameter.trim();
+                if self.declare(parameter).is_some()
+                    && !parameter.contains('&')
+                    && let Some((_, name)) = words(parameter).last()
+                {
+                    self.values.insert(name.to_owned());
+                }
             }
         }
         for at in range {
             let text = self.code[at].trim().to_owned();
             let text = text.strip_prefix("for (").unwrap_or(&text);
             let declarator = text.split([';', '=']).next().unwrap_or("").trim_end();
+            // `extern float *v5;` and `*v5 = 1.0f;` declare no variable.
+            let own = !text.starts_with("extern ") && declarator.starts_with(char::is_alphabetic);
             let mut names = declarator.split(", ");
             let first = names.next().unwrap_or("");
             if let Some(spelled) = self.declare(first) {
                 let base = spelled.trim_end_matches(['*', ' ']).to_owned();
                 for name in names {
                     self.declare(&format!("{base} {name}"));
+                }
+                if own {
+                    let declared = declarator.split(", ").filter_map(|name| words(name).last());
+                    self.locals
+                        .extend(declared.map(|(_, name)| name.to_owned()));
                 }
             }
         }
@@ -523,7 +544,7 @@ impl<'l> Body<'l> {
     /// one the text declares, whose address nothing has. A global is written
     /// by calls and through pointers too.
     fn keeps(&self, name: &str) -> bool {
-        self.types.contains_key(name) && !self.addressed.contains(name)
+        (self.locals.contains(name) || self.values.contains(name)) && !self.addressed.contains(name)
     }
 
     /// What `line` gives `name` whenever it runs, and it alone.
@@ -1478,12 +1499,12 @@ pub(super) fn apply(
     declaration: usize,
     facts: &StackFacts,
     private_slots: &[i64],
-) -> usize {
+) -> stack_objects::Made {
     if lines.iter().any(|line| line.contains("rsp"))
-        && let Some((text, guessed)) = with_arrays(lines, declaration, facts, private_slots)
+        && let Some((text, made)) = with_arrays(lines, declaration, facts, private_slots)
     {
         *lines = text;
-        return guessed;
+        return made;
     }
     stack_objects::apply(lines, declaration, facts, private_slots)
 }
@@ -1563,7 +1584,7 @@ fn with_arrays(
     declaration: usize,
     facts: &StackFacts,
     private_slots: &[i64],
-) -> Option<(Vec<String>, usize)> {
+) -> Option<(Vec<String>, stack_objects::Made)> {
     let body = Body::of(lines, declaration)?;
     let range = stack_objects::routine(lines, declaration);
     let elsewhere = lines[range.end..]
@@ -1706,7 +1727,7 @@ fn with_arrays(
     for &line in dropped.iter().rev() {
         out.remove(line);
     }
-    let guessed = stack_objects::apply(&mut out, declaration, &facts, &private_slots);
+    let made = stack_objects::apply(&mut out, declaration, &facts, &private_slots);
     let declaration = super::guesses::declaration(&out)?;
     let say = |out: &mut Vec<String>| {
         if !registers.is_empty()
@@ -1721,17 +1742,14 @@ fn with_arrays(
         }
         stack_objects::settle_clauses(&mut out, &[]);
         say(&mut out);
-        return Some((out, guessed));
+        return Some((out, made));
     }
     // The frame has to be there, or its only object for it.
-    if guessed == 0 {
+    if made.guessed == 0 {
         return None;
     }
-    let frame = out[declaration..]
-        .iter()
-        .any(|line| line.starts_with("    struct frame_") && line.contains(" frame __attribute__"));
     for (path, name, local) in paths {
-        let to = if frame {
+        let to = if made.frame {
             format!("frame.{name}[")
         } else {
             format!("{local}[")
@@ -1741,7 +1759,7 @@ fn with_arrays(
         }
     }
     say(&mut out);
-    Some((out, guessed))
+    Some((out, made))
 }
 
 #[cfg(test)]

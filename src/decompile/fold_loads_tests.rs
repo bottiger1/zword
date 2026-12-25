@@ -28,10 +28,14 @@ fn folded(body: &[&str]) -> Vec<String> {
 }
 
 fn folded_in(head: &[&str], body: &[&str], entered: bool) -> Vec<String> {
+    folded_with(head, body, entered, true)
+}
+
+fn folded_with(head: &[&str], body: &[&str], entered: bool, frame: bool) -> Vec<String> {
     let mut lines: Vec<String> = head.iter().map(|&line| line.to_owned()).collect();
     lines.extend(body.iter().map(|line| format!("    {line}")));
     lines.push("}".to_owned());
-    apply(&mut lines, entered);
+    apply(&mut lines, entered, frame);
     assert_eq!(lines[..head.len()], *head);
     lines[head.len()..lines.len() - 1]
         .iter()
@@ -333,4 +337,59 @@ fn a_member_of_a_known_type_stands_where_it_is_used() {
     ];
     let body = ["float v1 = rcx->field_0;", "rcx->field_0 = v1;"];
     assert_eq!(folded_in(&head, &body, true), body);
+}
+
+/// `v5` of `double &v5`, a global `v41` and a `frame` of the program are
+/// memory, which the pointer of the load may reach.
+#[test]
+fn an_object_of_the_program_is_no_variable_whatever_its_name() {
+    let head = ["float f(float *rcx, float &v5, struct Frame &frame, float *&v6) {"];
+    let global = "extern float v41;";
+    let pointer = "extern float *v42;";
+    for store in [
+        "v5 = 2.0f;",
+        "v41 = 2.0f;",
+        "*v42 = 2.0f;",
+        "v42 = rcx;",
+        "*v6 = 2.0f;",
+        "v6 = rcx;",
+        "frame.x = 2.0f;",
+    ] {
+        for load in [
+            "float v1 = rcx[0];",
+            "float v1 = *(float*)(rcx + 8);",
+            "float v1 = v6[1];",
+            "float v1 = frame.y;",
+        ] {
+            let body = [global, pointer, load, store, "return v1;"];
+            assert_eq!(folded_with(&head, &body, true, false), body);
+        }
+    }
+    // One of the text's own of the same form is passed.
+    let body = [
+        global,
+        "float v1 = rcx[0];",
+        "float v2 = 2.0f;",
+        "return v1 * v2;",
+    ];
+    assert_eq!(
+        folded_with(&head, &body, true, false),
+        [global, "float v2 = 2.0f;", "return rcx[0] * v2;"]
+    );
+    // A sum in a slot, beside stores in the program's objects.
+    for store in ["v5 = 2.0f;", "v41 = 2.0f;"] {
+        let head = [
+            &HEAD[..HEAD.len() - 1],
+            &["float f(float *rcx, float &v5) {"],
+        ]
+        .concat();
+        let body = [
+            global,
+            "frame.slot_40 = rcx[0] * rcx[2];",
+            store,
+            "frame.slot_40 = frame.slot_40 + rcx[1];",
+            "return frame.slot_40;",
+        ];
+        assert_eq!(folded_with(&head, &body, true, true), body);
+    }
 }

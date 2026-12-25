@@ -28,12 +28,18 @@ const MAX_FOLLOWED: usize = 256;
 /// while this module reads the text: a store to it is no value's.
 const OF_PROGRAM: &str = "__of_program";
 
-/// The objects the `extern` lines of `lines` declare whose names are those of
-/// values.
+/// The objects whose names are those of values: what the `extern` lines of
+/// `lines` declare, and the parameters that are references, which name an
+/// object of the caller's.
 fn program_values(lines: &[String]) -> Vec<String> {
+    let header = super::guesses::declaration(lines)
+        .map(|at| without_notes(&lines[at]))
+        .unwrap_or_default();
+    let list = header.split_once('(').map_or("", |(_, list)| list);
     lines
         .iter()
         .filter_map(|line| line.trim_start().strip_prefix("extern "))
+        .chain(list.split(',').filter(|parameter| parameter.contains('&')))
         .flat_map(|line| words(line).map(|(_, word)| word))
         .filter(|word| numbered(word))
         .map(str::to_owned)
@@ -83,7 +89,8 @@ pub(super) fn with_marks<T>(
     out
 }
 
-/// Whether `name` is an object the function `lines` declares `extern`.
+/// Whether `name` is an object of the program and no value: see
+/// [`program_values`].
 pub(super) fn of_program(lines: &[String], name: &str) -> bool {
     program_values(lines).iter().any(|object| object == name)
 }

@@ -536,3 +536,24 @@ fn the_entry_of_a_jump_table_nothing_reads_goes_with_its_switch() {
         format!("{declared}\n    v2 = *(uint8_t*)((uint64_t)*(uint32_t*)v1 + {table};\n{switch}");
     assert_eq!(left(&text), text);
 }
+
+/// `v1 = x;` through `float &v1` is a store the caller sees.
+#[test]
+fn what_a_reference_called_as_a_value_names_stays() {
+    let lines = [
+        "void f(const float *rcx, float &v0, struct Pair *const &v1) {",
+        "    float v2 = rcx[0];",
+        "    v0 = rcx[1] * 3.0f;",
+        "    v1 = v2 * rcx[2];",
+        "    float v3 = v2 + v2;",
+        "    return;",
+        "}",
+    ]
+    .map(str::to_owned);
+    let mut out = lines.to_vec();
+    drop_unread_values(&mut out);
+    // The text's own `v3` goes.
+    let mut expected = lines.to_vec();
+    expected.remove(4);
+    assert_eq!(out, expected);
+}

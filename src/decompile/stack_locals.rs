@@ -455,6 +455,8 @@ pub(super) struct Edits {
     /// The locals: type and declarator.
     pub locals: Vec<(String, String)>,
     pub replacements: Vec<(usize, Range<usize>, String)>,
+    /// Whether they are the frame structure.
+    pub structure: bool,
     /// The function's declaration with the parameters it does not list.
     pub declaration: Option<String>,
     /// The objects with a loaded type, by what the text calls them.

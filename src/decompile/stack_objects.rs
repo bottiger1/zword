@@ -729,14 +729,13 @@ pub(super) fn join_buffers(lines: &mut Vec<String>, declaration: usize) {
 
 /// Render the stack of the function in `lines` (the declaration at
 /// `declaration`) as variables, given what its graph says about it
-/// ([`super::stack_floor::stack_facts`]). Returns the guesses made: 1 for a
-/// frame structure.
+/// ([`super::stack_floor::stack_facts`]).
 pub fn apply(
     lines: &mut Vec<String>,
     declaration: usize,
     facts: &StackFacts,
     private_slots: &[i64],
-) -> usize {
+) -> Made {
     let stored = lines;
     let body = routine(stored, declaration);
     // The text as the rules here read it: without the comments between the
@@ -834,7 +833,7 @@ pub fn apply(
         || register_written(lines, &registers)
         || !registers.is_empty() && all.iter().any(above)
     {
-        return 0;
+        return Made::default();
     }
     // A routine printed after this one in the same frame would name the
     // bytes another way.
@@ -843,7 +842,7 @@ pub fn apply(
         occurrences(index, line, &mut later);
     }
     if !later.is_empty() || all.is_empty() {
-        return 0;
+        return Made::default();
     }
     let (upper, lower): (Vec<&Occurrence>, Vec<&Occurrence>) =
         all.iter().partition(|occurrence| above(occurrence));
@@ -880,12 +879,26 @@ pub fn apply(
         let guessed = usize::from(edits.is_some());
         (edits, guessed)
     };
+    let structure = frame.as_ref().is_some_and(|edits| edits.structure);
     write(
         stored,
         declaration,
         [caller, frame].into_iter().flatten().collect(),
     );
-    guessed
+    Made {
+        guessed,
+        frame: structure,
+    }
+}
+
+/// What [`apply`] did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Made {
+    /// The guesses: 1 for a frame structure.
+    pub guessed: usize,
+    /// Whether the variable `frame` of the text is the structure declared
+    /// here. A program may have a `frame` of its own, and then none is.
+    pub frame: bool,
 }
 
 /// Put `edits` in the text.
@@ -1483,6 +1496,7 @@ fn structure_of(
     } else {
         ""
     };
+    edits.structure = true;
     edits.locals.push((
         format!("struct {structure_name}"),
         format!(

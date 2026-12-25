@@ -396,14 +396,14 @@ pub fn apply_framed_with(
         if let Some(at) = declaration(lines) {
             super::stack_objects::join_buffers(lines, at);
         }
+        let mut frame = false;
         if let Some(mut stack) = stack.cloned() {
             let typed;
             (stack.typed, typed) = super::stack_types::retype_locals(lines, &stack.typed);
             if let Some(at) = declaration(lines) {
-                guesses.add(
-                    Candidate::StackFrame,
-                    typed + super::stack_arrays::apply(lines, at, &stack, private_slots),
-                );
+                let made = super::stack_arrays::apply(lines, at, &stack, private_slots);
+                frame = made.frame;
+                guesses.add(Candidate::StackFrame, typed + made.guessed);
             }
         }
         let unordered = unordered_operands(lines);
@@ -449,7 +449,11 @@ pub fn apply_framed_with(
             Candidate::PositionRegister,
             position_registers(lines, convention),
         );
-        super::fold_loads::apply(lines, stack.is_some_and(|stack| stack.entered_by_call));
+        super::fold_loads::apply(
+            lines,
+            stack.is_some_and(|stack| stack.entered_by_call),
+            frame,
+        );
     }
     if let Some(line) = guesses.count_line() {
         let at = declaration(lines).unwrap_or(0);

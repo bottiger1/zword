@@ -428,6 +428,22 @@ fn an_index_read_from_memory_stays_where_it_was_read() {
         &[-0x38],
     );
     assert!(text.contains("    local_18[r8 & 3] = 9;\n"), "{text}");
+    // Nor is a pointer the program declares, which a call may set.
+    for global in ["gp", "v8"] {
+        let text = shown(
+            &[
+                &format!("extern uint32_t *{global};"),
+                filled,
+                &format!("uint64_t v1 = (uint64_t){global} & 3;"),
+                "use(rdx);",
+                &format!("*{global} = 1;"),
+                store,
+                end,
+            ],
+            &[-0x38],
+        );
+        assert!(text.contains("    local_18[v1] = 9;\n"), "{text}");
+    }
     // Unless a call has its address.
     let text = shown(
         &[

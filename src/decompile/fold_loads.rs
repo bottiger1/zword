@@ -47,6 +47,8 @@ enum Place<'t> {
 struct Text<'l> {
     body: Body<'l>,
     structures: Structures,
+    /// Whether `frame` is the function's own frame.
+    frame: bool,
     /// The parameters nothing writes, of a function entered by a call.
     parameters: Vec<String>,
     /// The types of the parameters that are references.
@@ -56,14 +58,16 @@ struct Text<'l> {
 }
 
 /// Puts what is used once into its use. `entered` says that the function is
-/// entered by a call, so that its frame is its own.
-pub(super) fn apply(lines: &mut Vec<String>, entered: bool) {
+/// entered by a call, so that its frame is its own, and `frame` that the
+/// variable `frame` is the structure declared for it: the program may call
+/// an object of its own so.
+pub(super) fn apply(lines: &mut Vec<String>, entered: bool, frame: bool) {
     let Some(declaration) = super::guesses::declaration(lines) else {
         return;
     };
     let mut stored = lines.clone();
     let mut dropped = vec![false; lines.len()];
-    let Some(mut text) = Text::of(lines, declaration, entered) else {
+    let Some(mut text) = Text::of(lines, declaration, entered, frame) else {
         return;
     };
     let range = super::stack_objects::routine(lines, declaration);
@@ -107,13 +111,6 @@ fn structures(lines: &[String]) -> Structures {
     found
 }
 
-/// `v12`: a variable of the text's own.
-fn own(name: &str) -> bool {
-    name.strip_prefix('v').is_some_and(|digits| {
-        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
-    })
-}
-
 fn number(ty: &str) -> bool {
     matches!(ty, "float" | "double")
 }
@@ -148,14 +145,6 @@ fn addressed(code: &str, name: &str) -> bool {
             && code[..at].ends_with('&')
             && !after.starts_with("->")
             && !after.starts_with('[')
-    })
-}
-
-/// `frame.slot_18` or `frame.obj_28.f_8`, with nothing after it.
-fn member_path(text: &str) -> bool {
-    text.strip_prefix("frame.").is_some_and(|path| {
-        path.split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(word))
     })
 }
 
@@ -197,13 +186,14 @@ fn places(code: &str, name: &str) -> Vec<usize> {
 }
 
 impl<'l> Text<'l> {
-    fn of(lines: &'l [String], declaration: usize, entered: bool) -> Option<Text<'l>> {
+    fn of(lines: &'l [String], declaration: usize, entered: bool, frame: bool) -> Option<Text<'l>> {
         let body = Body::of(lines, declaration)?;
         let head = super::stack_objects::without_comments(&lines[declaration]);
         let list = head.split_once('(').map_or("", |(_, list)| list);
         let parameters = list
             .trim_end_matches(") {")
             .split(',')
+            .filter(|parameter| !parameter.contains('&'))
             .filter_map(|parameter| words(parameter).last())
             .map(|(_, name)| name.to_owned())
             .filter(|name| {
@@ -227,12 +217,13 @@ impl<'l> Text<'l> {
             .collect();
         let mut named: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
         for (at, code) in body.code.iter().enumerate() {
-            for (_, name) in words(code).filter(|(_, name)| own(name)) {
+            for (_, name) in words(code).filter(|(_, name)| body.locals.contains(*name)) {
                 named.entry(name.to_owned()).or_default().insert(at);
             }
         }
         Some(Text {
             named,
+            frame,
             references,
             structures: structures(&lines[..declaration]),
             body,
@@ -260,6 +251,21 @@ impl<'l> Text<'l> {
         dropped[from] = true;
     }
 
+    /// Whether `name` is a variable the text declares. What only looks like
+    /// one (`v5` of `double &v5`, or a global) is memory.
+    fn own(&self, name: &str) -> bool {
+        self.body.locals.contains(name)
+    }
+
+    /// `frame.slot_18` or `frame.obj_28.f_8`, with nothing after it.
+    fn member_path(&self, text: &str) -> bool {
+        self.frame
+            && text.strip_prefix("frame.").is_some_and(|path| {
+                path.split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(word))
+            })
+    }
+
     /// The type of the number `load` reads, and where from: `rcx[3]`,
     /// `*rcx`, `v1->field_8`, `frame.slot_18` or `*(float*)(v2 + 0x18)`.
     fn load<'t>(&self, load: &'t str) -> Option<(String, Place<'t>)> {
@@ -275,7 +281,7 @@ impl<'l> Text<'l> {
                 && !index.contains(['*', '[', '.', '"', '\'', '&', ',', '=', '?', '(', ')'])
                 && !index.contains("->")
         };
-        if member_path(load) {
+        if self.member_path(load) {
             let mut at = self
                 .structures
                 .iter()
@@ -434,7 +440,7 @@ impl<'l> Text<'l> {
             // `float v1, v2;`
             return statement.split(", ").enumerate().all(|(at, part)| {
                 let name = words(part).last().map_or("", |(_, name)| name);
-                own(name) && (at == 0 || part.trim_start_matches('*') == name)
+                self.own(name) && (at == 0 || part.trim_start_matches('*') == name)
             }) && statement.contains(' ')
                 && statement
                     .bytes()
@@ -449,18 +455,18 @@ impl<'l> Text<'l> {
             let declares = target.strip_suffix(name).is_some_and(|ty| {
                 ty.is_empty() || ty.ends_with([' ', '*']) && !ty.contains(['(', '['])
             });
-            if own(name) && declares && !target.starts_with('*') {
+            if self.own(name) && declares && !target.starts_with('*') {
                 return !names.contains(&name) && !self.body.addressed.contains(name);
             }
             // A store.
             let through = through(target);
             match place {
                 Place::Frame(path) => {
-                    member_path(target) && apart(path, target)
+                    self.member_path(target) && apart(path, target)
                         || through
                             .is_some_and(|name| self.parameters.iter().any(|known| known == name))
                 }
-                Place::Caller => member_path(target),
+                Place::Caller => self.member_path(target),
                 Place::Unknown => false,
             }
         })
@@ -473,7 +479,9 @@ impl<'l> Text<'l> {
         let (target, load) = code.strip_suffix(';')?.split_once(" = ")?;
         let (ty, name) = target.split_once(' ')?;
         if !number(ty)
-            || !own(name)
+            || !self.own(name)
+            // A name of the program's says something.
+            || !super::literals::generated_name(name)
             || stored[at].trim() != code
             || self.body.types.get(name).is_none_or(|known| known != ty)
             || self.body.addressed.contains(name)
@@ -515,7 +523,7 @@ impl<'l> Text<'l> {
         let new = match uses[..] {
             [_] => {
                 let before = &old[..start];
-                if before.ends_with(['&', '/', '.', '>']) {
+                if before.ends_with(['&', '/', '.', '>', ':']) {
                     return None;
                 }
                 format!("{before}{load}{}", &old[start + name.len()..])
@@ -574,7 +582,7 @@ impl<'l> Text<'l> {
     fn accumulated(&self, stored: &[String], at: usize) -> Option<(usize, String)> {
         let code = self.body.code[at].trim();
         let (slot, value) = code.strip_suffix(';')?.split_once(" = ")?;
-        if !member_path(slot) || value.contains(" = ") {
+        if !self.member_path(slot) || value.contains(" = ") {
             return None;
         }
         let (ty, place) = self.load(slot)?;
@@ -639,7 +647,7 @@ impl<'l> Text<'l> {
         let code = self.body.code[line].trim();
         let target = code.split_once(" = ").map_or("", |(target, _)| target);
         let name = words(target).last().map_or("", |(_, name)| name);
-        code.is_empty() || own(name) && self.passes(line, names, place)
+        code.is_empty() || self.own(name) && self.passes(line, names, place)
     }
 
     /// Whether every load of the expression `value` reads other bytes than
