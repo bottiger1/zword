@@ -360,7 +360,9 @@ pub fn annotate(session: &Session<'_>, items: &[Value], writer: &Writer) -> Resu
     }
     let batch: Vec<Edit> = edits.iter().map(|(_, edit)| edit.clone()).collect();
     let applied = super::apply(session.root, session.binary_id, &batch, &writer.options())?;
-    Ok(applied_json(session.binary_id, &edits, applied))
+    let mut answer = applied_json(session.binary_id, &edits, applied);
+    super::call_targets::check(session, &mut answer, "edits");
+    Ok(answer)
 }
 
 fn outcomes_json(edits: &[(usize, Edit)], outcomes: &[Outcome]) -> (Value, Value) {
@@ -483,6 +485,15 @@ pub struct Listing {
 }
 
 /// List or search the annotations of a binary, or the history of one.
+/// [`list`], with what speaks against the stated calls it lists.
+pub fn list_checked(session: &Session<'_>, listing: &Listing) -> Result<Value> {
+    let mut answer = list(session.root, session.binary_id, listing)?;
+    if !listing.history {
+        super::call_targets::check(session, &mut answer, "entries");
+    }
+    Ok(answer)
+}
+
 pub fn list(root: &Path, binary_id: &str, listing: &Listing) -> Result<Value> {
     ensure!(
         (1..=MAX_LIST).contains(&listing.limit),

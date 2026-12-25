@@ -542,3 +542,163 @@ fn a_target_stated_for_a_direct_call_is_not_shown() {
         "{after}"
     );
 }
+
+/// A stated function is for a call the code leaves open. The image says what
+/// a call of an import goes to; an address without a call has none; and code
+/// that stands apart from its function is still of that function.
+#[test]
+fn a_stated_target_yields_to_what_the_image_says() {
+    struct Case {
+        file: &'static str,
+        /// A call through a pointer in a part of `holder` that stands apart.
+        open: &'static str,
+        holder: &'static str,
+        /// The start of a function, inside a call, a call of an import.
+        idle: [(&'static str, &'static str); 3],
+        /// `rank` through its slot in `drive`.
+        slot: &'static str,
+        drive: &'static str,
+        import: &'static str,
+        target: &'static str,
+    }
+    for case in [
+        Case {
+            file: "calls.dll",
+            open: "0x1800012dc",
+            holder: "spread",
+            idle: [
+                ("0x180001180", "no call"),
+                ("0x1800012dd", "no instruction starts there"),
+                ("0x18000134c", "GetTickCount"),
+            ],
+            slot: "0x1800011a5",
+            drive: "0x180001180",
+            import: "GetTickCount();",
+            target: "0x180001370",
+        },
+        Case {
+            file: "calls.so",
+            open: "0x101c",
+            holder: "rarely",
+            idle: [
+                ("0x1100", "no call"),
+                ("0x101d", "no instruction starts there"),
+                ("0x12cc", "time_now"),
+            ],
+            slot: "0x1137",
+            drive: "0x1100",
+            import: "time_now(?);",
+            target: "0x11c0",
+        },
+    ] {
+        let file = case.file;
+        let scratch = fixtures::Scratch::new(&format!("annotations-yields-{file}"));
+        let store = scratch.0.join("store");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/stated_calls")
+            .join(file);
+        let path = path.to_str().unwrap();
+        let text = |function: &str| {
+            zword(&store, &["decompile", path, function])["pseudocode"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let state = |site: &str, target: &str| {
+            let answer = zword(
+                &store,
+                &[
+                    "annotate",
+                    path,
+                    "--kind",
+                    "call_target",
+                    "--address",
+                    site,
+                    "--value",
+                    target,
+                ],
+            );
+            answer["edits"][0]["warning"].clone()
+        };
+        let ticks = text("ticks");
+        assert!(ticks.contains(case.import), "{file}: {ticks}");
+        for (site, reason) in case.idle {
+            let warning = state(site, case.target);
+            assert!(
+                warning.as_str().is_some_and(|text| text.contains(reason)),
+                "{file} {site}: {warning}"
+            );
+        }
+        assert_eq!(text("ticks"), ticks, "{file}");
+
+        // Outside the image, inside a function, and right.
+        assert!(state(case.open, "0x10").to_string().contains("outside"));
+        let inside = format!("{:#x}", parse(case.target) + 1);
+        assert!(
+            state(case.open, &inside)
+                .to_string()
+                .contains("no function"),
+            "{file}"
+        );
+        assert!(state(case.open, case.target).is_null(), "{file}");
+        let comment = format!("  // call target stated: twice at {}", case.open);
+        assert!(text(case.holder).contains(&comment), "{file}");
+
+        let listed = zword(&store, &["annotations", path, "--kind", "call_target"]);
+        for entry in listed["entries"].as_array().unwrap() {
+            let open = entry["key"] == case.open;
+            assert_eq!(entry["warning"].is_null(), open, "{file}: {listed}");
+        }
+
+        let callees = zword(&store, &["callees", path, case.holder]);
+        let calls = callees["stated_callees"]["calls"].as_array().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|row| row["site"] == case.open && row["warning"].is_null()),
+            "{file}: {callees}"
+        );
+        let callers = zword(&store, &["callers", path, "twice"]);
+        for row in callers["stated_callers"]["calls"].as_array().unwrap() {
+            if row["site"] == case.open {
+                assert_eq!(row["fragment_of"]["name"], case.holder, "{file}: {callers}");
+                assert!(row["warning"].is_null(), "{file}: {callers}");
+            } else {
+                assert!(row["warning"].is_string(), "{file}: {callers}");
+            }
+        }
+
+        // The class of a parameter is a guess at the function a slot runs.
+        zword(
+            &store,
+            &[
+                "types-define",
+                path,
+                "--c",
+                "struct Shape { void *table; };",
+            ],
+        );
+        zword(
+            &store,
+            &[
+                "types-apply",
+                path,
+                "--address",
+                case.drive,
+                "--signature",
+                "int drive(struct Shape *s, int n)",
+            ],
+        );
+        assert!(text(case.drive).contains("Shape::slot_2"), "{file}");
+        assert!(state(case.slot, case.target).is_null(), "{file}");
+        let drive = text(case.drive);
+        assert!(!drive.contains("Shape::slot_2"), "{file}: {drive}");
+        assert!(drive.contains("Shape::slot_1"), "{file}: {drive}");
+        let comment = format!("// call target stated: twice at {}", case.slot);
+        assert!(drive.contains(&comment), "{file}: {drive}");
+    }
+}
+
+fn parse(address: &str) -> u64 {
+    u64::from_str_radix(address.trim_start_matches("0x"), 16).unwrap()
+}

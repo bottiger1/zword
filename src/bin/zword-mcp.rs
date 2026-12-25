@@ -12465,7 +12465,7 @@ impl Zword {
             destructive_hint = true,
             open_world_hint = false
         ),
-        description = "Save names, comments and conclusions about a binary, by path or binary_id, so later answers use them. edits (1 to 4096, applied together or not at all) are objects such as {\"kind\":\"function_name\",\"address\":\"0x401000\",\"value\":\"parse_header\"}. Kinds: function_name, function_comment, address_comment, global_name (address, value); variable_name (address of the function, variable as the pseudocode prints it, e.g. v3, and value), checked against and pinned to the current pseudocode; call_target (address of an indirect call, value the address of the function it calls); note (key, value text); tag (key). op remove deletes. Every entry records by (agent or user), author and time. status applied, unchanged, rejected (each bad edit listed; nothing applied) or conflict (expected_revision). Afterwards decompile, callers, callees, xrefs, find_function, function_at and list_functions show annotated names beside the observed ones, marked annotation."
+        description = "Save names, comments and conclusions about a binary, by path or binary_id, so later answers use them. edits (1 to 4096, applied together or not at all) are objects such as {\"kind\":\"function_name\",\"address\":\"0x401000\",\"value\":\"parse_header\"}. Kinds: function_name, function_comment, address_comment, global_name (address, value); variable_name (address of the function, variable as the pseudocode prints it, e.g. v3, and value), checked against and pinned to the current pseudocode; call_target (address of an indirect call, as decompile with evidence lists it under call_sites, value the address of the function it calls); note (key, value text); tag (key). op remove deletes. Every entry records by (agent or user), author and time. status applied, unchanged, rejected (each bad edit listed; nothing applied) or conflict (expected_revision). Afterwards decompile, callers, callees, xrefs, find_function, function_at and list_functions show annotated names beside the observed ones, marked annotation."
     )]
     async fn annotate(
         &self,
@@ -12533,9 +12533,7 @@ impl Zword {
             Needs::FUNCTIONS,
             None,
             None,
-            move |session| {
-                zword::annotations::tools::list(session.root, session.binary_id, &listing)
-            },
+            move |session| zword::annotations::tools::list_checked(session, &listing),
         )
         .await
     }

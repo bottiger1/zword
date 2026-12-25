@@ -70,8 +70,9 @@ pub struct AnnotateArgs {
     pub edits: Option<String>,
     /// function_name, function_comment, address_comment, global_name,
     /// variable_name, call_target (--address of an indirect call, --value
-    /// address of the function it calls), note, tag, or vtable_size (value {"name": "_ZTV...",
-    /// "size": bytes}, with --edits).
+    /// address of the function it calls; `decompile --evidence` lists the
+    /// address of each call under call_sites), note, tag, or vtable_size
+    /// (value {"name": "_ZTV...", "size": bytes}, with --edits).
     #[arg(long)]
     pub kind: Option<String>,
     /// The address (hex); for variable_name, the function.
@@ -169,9 +170,8 @@ pub struct ListArgs {
 }
 
 pub fn list(session: &Session<'_>, args: &ListArgs) -> Result<Value> {
-    tools::list(
-        session.root,
-        session.binary_id,
+    tools::list_checked(
+        session,
         &Listing {
             kind: args.kind.clone(),
             query: args.query.clone(),

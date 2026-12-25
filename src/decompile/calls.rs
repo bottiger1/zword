@@ -2968,6 +2968,22 @@ pub struct RecoveredCall {
 }
 
 impl RecoveredCall {
+    /// The name of the function the call goes to, where the image says it.
+    /// The name of a variable that holds the address says none, nor does the
+    /// dispatcher of Control Flow Guard.
+    pub(crate) fn known_callee(&self) -> Option<&str> {
+        let known = match self.kind {
+            CalleeKind::Import | CalleeKind::Address => true,
+            CalleeKind::Symbol => self.target.is_some() || self.slot.is_some(),
+            CalleeKind::Indirect => false,
+        };
+        self.name
+            .as_deref()
+            .filter(|name| known && !self.cfg_dispatch && *name != GUARD_DISPATCH)
+    }
+}
+
+impl RecoveredCall {
     /// The values the text shows with the call that are not in its
     /// argument list.
     pub(crate) fn beside(&self) -> impl Iterator<Item = &RecoveredArg> {

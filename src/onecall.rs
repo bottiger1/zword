@@ -2065,8 +2065,35 @@ fn fragment_parent_with_basis(
         .map(|parent| (index.function(parent as usize), "single_branching_function"))
 }
 
+/// The function that holds the code at `address`, and where it is a part of
+/// another one, that one with the basis. `build` reads the references where
+/// the store has none.
+pub(crate) fn function_holding(
+    session: &Session<'_>,
+    index: &FunctionIndex,
+    address: u64,
+    build: bool,
+) -> Option<(Function, Option<(Function, &'static str)>)> {
+    let Containing::Inside(function) = index.containing(address) else {
+        return None;
+    };
+    let refs = if build {
+        session
+            .references(index, 0, 1, &|_| Value::Null)
+            .ok()
+            .and_then(std::result::Result::ok)
+    } else {
+        match quick_refs::load(session.root, session.binary_id, index.index_id()) {
+            Ok(quick_refs::Stored::Ready(refs)) => Some(Arc::new(refs)),
+            _ => None,
+        }
+    };
+    let parent = refs.and_then(|refs| fragment_parent_with_basis(index, refs.as_ref(), &function));
+    Some((function, parent))
+}
+
 /// The `fragment_of` value: the parent's address and name, and the basis.
-fn fragment_json(index: &FunctionIndex, parent: &Function, basis: &str) -> Value {
+pub(crate) fn fragment_json(index: &FunctionIndex, parent: &Function, basis: &str) -> Value {
     let mut row = brief(index, parent);
     row["basis"] = json!(basis);
     row

@@ -392,6 +392,21 @@ impl StatedNames {
     }
 }
 
+/// The calls of the function at `entry` whose object has a class known
+/// exactly, with the slot's function each then runs.
+pub(crate) fn proven_callees(session: &Session<'_>, entry: u64) -> BTreeMap<u64, String> {
+    let stated = StatedNames::of(session);
+    calls_record(session, entry, None)
+        .iter()
+        .flat_map(|record| &record.calls)
+        .filter(|call| call.row["dynamic"] == true && call.target.is_some())
+        .map(|call| {
+            let name = stated.of_call(call).unwrap_or_else(|| call.name.clone());
+            (call.site, name)
+        })
+        .collect()
+}
+
 fn call_row(model: &ClassModel, index: &FunctionIndex, call: &VirtualCall) -> Value {
     let (name, pure) = call_name(model, index, call);
     let macho = model.format == "macho";
@@ -2866,6 +2881,7 @@ fn virtual_layer(
     let by_site: BTreeMap<u64, &RecordedCall> =
         record.calls.iter().map(|call| (call.site, call)).collect();
     let stated = StatedNames::of(session);
+    let targets = crate::annotations::call_targets::sites_shown(session);
     let page_offset = answer["offset"].as_u64().unwrap_or(0) as usize;
     let mut by_line: BTreeMap<usize, Vec<&RecordedCall>> = BTreeMap::new();
     for call in &record.calls {
@@ -2896,6 +2912,11 @@ fn virtual_layer(
             let Some(text) = texts.get_mut(position) else {
                 continue;
             };
+            // What a user states of the call stands for the guess, not for
+            // what the object's class proves.
+            if call.row["dynamic"] != true && targets.contains(&call.site) {
+                continue;
+            }
             // The name a user gave the slot's function, else the image's.
             let named = stated.of_call(call);
             let name = named.as_ref().unwrap_or(&call.name);

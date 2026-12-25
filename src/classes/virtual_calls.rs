@@ -422,26 +422,14 @@ fn opened_image(session: &Session<'_>) -> Option<Arc<crate::image::Image>> {
     }
 }
 
-/// The SSA function of the stored graph `graph` of the function at `entry`
-/// (the best stored one when `None`), its calling convention's stack
-/// pointer and argument registers, and where its decompilation prints its
-/// calls.
+/// The stored graph `graph` of the function at `entry` (the best stored one
+/// when `None`) decompiled again, and the names its calls were given.
 #[allow(clippy::type_complexity)]
-fn ssa_of(
+fn decompiled(
     session: &Session<'_>,
     entry: u64,
     graph: Option<&str>,
-) -> Result<
-    std::result::Result<
-        (
-            hir::Function,
-            Option<crate::ir::CallConvention>,
-            Arc<callees::CalleeNames>,
-            PrintedCalls,
-        ),
-        String,
-    >,
-> {
+) -> Result<std::result::Result<(pipeline::Output, Arc<callees::CalleeNames>), String>> {
     let graph = match crate::store::load_function_graph(
         session.root,
         session.binary_id,
@@ -468,6 +456,44 @@ fn ssa_of(
     if context.is_cancelled() {
         bail!("the analysis was cancelled before it finished");
     }
+    Ok(Ok((output, names)))
+}
+
+/// The instructions of the function at `entry` and its calls, as the stored
+/// graph `graph` (or the best one) shows them.
+pub(crate) fn read_calls(
+    session: &Session<'_>,
+    entry: u64,
+    graph: Option<&str>,
+) -> Option<crate::decompile::ReadCode> {
+    let (output, _) = decompiled(session, entry, graph).ok()?.ok()?;
+    crate::decompile::read_calls(&output)
+}
+
+/// The SSA function of the stored graph `graph` of the function at `entry`
+/// (the best stored one when `None`), its calling convention's stack
+/// pointer and argument registers, and where its decompilation prints its
+/// calls.
+#[allow(clippy::type_complexity)]
+fn ssa_of(
+    session: &Session<'_>,
+    entry: u64,
+    graph: Option<&str>,
+) -> Result<
+    std::result::Result<
+        (
+            hir::Function,
+            Option<crate::ir::CallConvention>,
+            Arc<callees::CalleeNames>,
+            PrintedCalls,
+        ),
+        String,
+    >,
+> {
+    let (output, names) = match decompiled(session, entry, graph)? {
+        Ok(decompiled) => decompiled,
+        Err(message) => return Ok(Err(message)),
+    };
     let convention = calls::function_convention(&output.ir, output.side.as_ref());
     let text = PrintedCalls::of(&output.decompilation.lines);
     match output.ssa {
@@ -479,8 +505,9 @@ fn ssa_of(
 }
 
 /// Where the stored text of the function at `entry`, `line_count` lines of
-/// it made from `graph` (or the current one), prints its indirect calls: for lines that do not
-/// say so themselves. `None` where the text made anew is another.
+/// it made from `graph` (or the best stored one), prints its indirect calls:
+/// for lines that do not say so themselves. `None` where the text made anew
+/// is another.
 pub(crate) fn printed_calls(
     session: &Session<'_>,
     entry: u64,

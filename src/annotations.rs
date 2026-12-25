@@ -111,7 +111,7 @@ fn verify_annotation_directory(path: &Path, held: &File) -> Result<()> {
     Ok(())
 }
 
-mod call_targets;
+pub(crate) mod call_targets;
 pub mod cli;
 pub mod inferred_names;
 pub mod present;

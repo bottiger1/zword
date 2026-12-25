@@ -331,6 +331,56 @@ fn call_site_evidence(
     ))
 }
 
+/// A call of a function as the decompiler reads it.
+#[derive(Debug, Clone)]
+pub(crate) struct ReadCall {
+    /// The code computes the target.
+    pub indirect: bool,
+    /// The function it goes to all the same: a named one, or the import
+    /// bound to the slot it reads.
+    pub callee: Option<String>,
+}
+
+/// The addresses of the instructions the decompiler read, and its calls.
+pub(crate) type ReadCode = (std::collections::BTreeSet<u64>, BTreeMap<u64, ReadCall>);
+
+/// The calls of the function `output` is of, by the address of each.
+pub(crate) fn read_calls(output: &pipeline::Output) -> Option<ReadCode> {
+    let pipeline::SsaDocument::Pruned(ssa) = &output.ssa else {
+        return None;
+    };
+    let instructions = output
+        .ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .map(|instruction| instruction.address)
+        .collect();
+    let shown: BTreeMap<u64, bool> = output
+        .decompilation
+        .lines
+        .iter()
+        .flat_map(|line| &line.call_sites)
+        .map(|site| (site.source.address, site.indirect))
+        .collect();
+    let calls = &output.emitted.as_ref()?.calls.calls;
+    let read = calls
+        .iter()
+        .filter_map(|call| {
+            let at = original_instruction(&output.ir, &ssa.function, call.instruction)?.address;
+            let indirect = shown.get(&at).copied().unwrap_or(call.target.is_none());
+            Some((
+                at,
+                ReadCall {
+                    indirect,
+                    callee: call.known_callee().map(str::to_owned),
+                },
+            ))
+        })
+        .collect();
+    Some((instructions, read))
+}
+
 fn evidence_from_instruction(
     instruction: &InstructionIr,
     indirect: bool,
