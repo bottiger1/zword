@@ -3,7 +3,6 @@
 //! results of functions that return nothing.
 
 use super::*;
-use crate::decompile::guesses;
 use crate::types::decorated;
 
 /// Starts the note on the registers a call hands on past its prototype's

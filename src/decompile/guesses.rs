@@ -1723,28 +1723,39 @@ fn tidy_declarations(lines: &mut Vec<String>) {
     lines.splice(from..from + count, tidy);
 }
 
+/// Where the string or character literal that starts at `at` in `text` ends;
+/// `None` where none does. What it holds is no code: a bracket, comma or
+/// `/*` in it is no list's and no note's.
+pub(crate) fn literal_end(text: &str, at: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    match bytes.get(at)? {
+        b'"' => {
+            let mut end = at + 1;
+            while end < bytes.len() && bytes[end] != b'"' {
+                end += if bytes[end] == b'\\' { 2 } else { 1 };
+            }
+            Some((end + 1).min(bytes.len()))
+        }
+        b'\'' => match (bytes.get(at + 1), bytes.get(at + 2), bytes.get(at + 3)) {
+            (Some(b'\\'), Some(_), Some(b'\'')) => Some(at + 4),
+            (Some(c), Some(b'\''), _) if *c != b'\\' && *c != b'\'' => Some(at + 3),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The byte ranges of `line` that are code: outside string and character
 /// literals and comments. A `'` starts a character literal only where one
 /// is spelled whole (`'a'`, `'\n'`); otherwise it is part of a name.
-pub(super) fn code_ranges(line: &str) -> Vec<Range<usize>> {
+pub(crate) fn code_ranges(line: &str) -> Vec<Range<usize>> {
     let bytes = line.as_bytes();
     let mut ranges = Vec::new();
     let mut start = 0;
     let mut at = 0;
     while at < bytes.len() {
         let skip_to = match bytes[at] {
-            b'"' => {
-                let mut end = at + 1;
-                while end < bytes.len() && bytes[end] != b'"' {
-                    end += if bytes[end] == b'\\' { 2 } else { 1 };
-                }
-                Some((end + 1).min(bytes.len()))
-            }
-            b'\'' => match (bytes.get(at + 1), bytes.get(at + 2), bytes.get(at + 3)) {
-                (Some(b'\\'), Some(_), Some(b'\'')) => Some(at + 4),
-                (Some(c), Some(b'\''), _) if *c != b'\\' && *c != b'\'' => Some(at + 3),
-                _ => None,
-            },
+            b'"' | b'\'' => literal_end(line, at),
             b'/' if bytes.get(at + 1) == Some(&b'*') => Some(
                 line[at + 2..]
                     .find("*/")
@@ -1770,7 +1781,7 @@ pub(super) fn code_ranges(line: &str) -> Vec<Range<usize>> {
     ranges
 }
 
-pub(super) fn in_code(ranges: &[Range<usize>], at: usize) -> bool {
+pub(crate) fn in_code(ranges: &[Range<usize>], at: usize) -> bool {
     ranges.iter().any(|range| range.contains(&at))
 }
 
