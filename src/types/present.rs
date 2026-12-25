@@ -486,6 +486,10 @@ struct Context<'a> {
     /// RAX under an x86-64 convention, once the header shows it: a
     /// `return` converts its value to that width.
     integer_result: Option<u64>,
+    /// The same of a pointer too.
+    register_result: Option<u64>,
+    /// Every line of the function, as stored, or those of the page.
+    function: &'a [SourceLine],
     /// Whether a narrow System V integer parameter is shown by its name
     /// where the code reads it up to 32 bits ([`EXTENDED_ARGUMENTS`]).
     extension_assumed: std::cell::Cell<bool>,
@@ -545,6 +549,11 @@ struct Context<'a> {
     pointer_loads: HashMap<String, (String, Vec<i64>)>,
     /// The calls through members of the line shown last.
     member_calls: Vec<members::MemberCall>,
+    /// The place of that line in the function, where all of it is shown.
+    line_index: Option<usize>,
+    /// The indirect calls on each line, for lines that do not say so
+    /// ([`flow::World::printed_calls`]); None until asked for.
+    printed_calls: Option<HashMap<usize, Vec<u64>>>,
     /// What the text says of its variables at each line.
     ranges: ranges::Ranges,
     /// The address of the line at hand.
@@ -1469,6 +1478,8 @@ fn apply_under(
         tables: HashMap::new(),
         pointer_loads: HashMap::new(),
         member_calls: Vec::new(),
+        line_index: None,
+        printed_calls: None,
         ranges: Default::default(),
         source: None,
         one_member: Default::default(),
@@ -1510,6 +1521,8 @@ fn apply_under(
         stored_float: stored_float(if function.is_empty() { lines } else { function }),
         bool_result: false,
         integer_result: None,
+        register_result: None,
+        function: declaring,
         extension_assumed: std::cell::Cell::new(false),
         bool_kept: false,
         shared_bools: HashSet::new(),
@@ -1787,6 +1800,7 @@ fn apply_under(
             context.float_result = context.float_result(sig);
             context.bool_result = context.bool_result(sig);
             context.integer_result = context.integer_result(sig);
+            context.register_result = context.register_result(sig);
             if context.float_result.is_some() && returns_nothing(line) {
                 context.unproven.set(Some(NO_FLOAT_SHOWN));
             }
@@ -1806,12 +1820,14 @@ fn apply_under(
                 return_shown = true;
                 context.bool_result = context.bool_result(sig);
                 context.integer_result = context.integer_result(sig);
+                context.register_result = context.register_result(sig);
                 line_edits.push(edit);
             }
             let before = context.place_types(
                 &travelled.solved,
                 (function.len() == lines.len()).then_some(index),
             );
+            context.line_index = (function.len() == lines.len()).then_some(index);
             context.line(line, &mut line_edits);
             // The readable view alone writes a store as several.
             if readable && let Some(wide) = context.wide_store(line) {
@@ -5805,11 +5821,18 @@ impl Context<'_> {
             out.push(LineEdit {
                 start: close + 1,
                 end: close + 1,
-                text: format!(
-                    " /* the prototype has {} parameters; the code sets {} */",
-                    params.len(),
-                    count
-                ),
+                // Those a caller of a function known by its address leaves
+                // out it does not pass. What a call through a member passes
+                // is known by the text alone, which may have missed some.
+                text: if callee.is_some() {
+                    format!(
+                        " /* the prototype has {} parameters; the code sets {} */",
+                        params.len(),
+                        count
+                    )
+                } else {
+                    format!(" /* {} */", members::UNCHECKED)
+                },
                 kind: "argument",
                 was: String::new(),
             });
@@ -6136,6 +6159,18 @@ impl Context<'_> {
                     }
                 )
             })
+    }
+
+    /// The bytes `sig` returns in RAX as one integer or pointer, 0 for none.
+    fn register_result(&self, sig: &Signature) -> Option<u64> {
+        let Some(ty) = &sig.ret else {
+            return Some(0);
+        };
+        self.integer_result(sig).or_else(|| match self.strip(ty) {
+            Ty::Pointer { .. } => Some(8),
+            Ty::Void => Some(0),
+            _ => None,
+        })
     }
 
     /// The bytes of the integer, `bool` or enum `sig` returns in RAX under

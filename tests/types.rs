@@ -5226,7 +5226,7 @@ fn a_call_through_a_stated_table_names_its_member() {
             ("call_many", "s->vt->many(s, 1, 2, 3, 4, 5, 6)"),
             ("tail_area", "return s->vt->area(s, unit"),
             // No class's table, with its functions 8 bytes in.
-            ("stream_open", "s->codec->open(s, (uint32_t)mode | 1)"),
+            ("stream_open", "s->codec->open(s, "),
             ("stream_close", "s->codec->close(s"),
             ("stream_spare", "s->codec->spare[1](s"),
             // A function in the object itself.
@@ -5296,11 +5296,11 @@ fn a_wrongly_stated_table_is_said_or_not_used() {
         for (name, holds) in [
             (
                 "call_area",
-                "the prototype returns 2 bytes; the code reads 4",
+                "whether the code reads more than the 2 bytes the prototype returns could not",
             ),
             (
                 "call_move",
-                "the prototype has 4 parameters; the code sets 3",
+                "the arguments shown could not be checked against the prototype",
             ),
             (
                 "call_next",
@@ -5320,7 +5320,7 @@ fn a_wrongly_stated_table_is_said_or_not_used() {
             ),
             (
                 "call_wide",
-                "the prototype returns 4 bytes; the code reads 8",
+                "whether the code reads more than the 4 bytes the prototype returns could not",
             ),
         ] {
             let text = text(name, &[]);
@@ -5341,6 +5341,11 @@ fn a_wrongly_stated_table_is_said_or_not_used() {
 
 const CHECKED_TABLE: &str = "
 struct Pair { float x; float y; };
+struct Id { long long number; double weight; };
+#pragma pack(push, 1)
+struct Tight { char kind; double weight; };
+#pragma pack(pop)
+struct Noted { double weight; };
 union By {
     int (*count)(struct Meter *m, int i);
     float (*size)(struct Meter *m, float x);
@@ -5355,10 +5360,17 @@ struct Table {
     double (*level)(struct Meter *m);
     signed char (*sign)(struct Meter *m, int i);
     void (*reset)(struct Meter *m);
+    struct Meter *(*next)(struct Meter *m);
+    struct Id (*id)(struct Meter *m, int i);
+    int (*tight)(struct Meter *m, struct Tight t, float x, double y);
+    int (*noted)(struct Meter *m, struct Noted n, double y, float x);
+    struct Pair (*two)(struct Meter *m, int i);
+    float (*half)(struct Meter *m, float x);
+    int (*many)(struct Meter *m, int a, int b, int c, int d, int e);
 };
 struct Meter { const struct Table *table; int id; float f; double d; short last; };";
 
-const CHECKED: [&str; 13] = [
+const CHECKED: [&str; 21] = [
     "int total(struct Meter *m, int n)",
     "float pick_one(struct Meter *m, int k)",
     "int place(struct Meter *m)",
@@ -5372,6 +5384,14 @@ const CHECKED: [&str; 13] = [
     "int keep_sign(struct Meter *m)",
     "int keep_low(struct Meter *m, unsigned char *to, int n)",
     "int reset_all(struct Meter *m)",
+    "struct Meter *next_of(struct Meter *m)",
+    "struct Meter *next_kept(struct Meter *m)",
+    "double id_sum(struct Meter *m)",
+    "int pass_tight(struct Meter *m)",
+    "int pass_noted(struct Meter *m)",
+    "float halves(struct Meter *m)",
+    "int pass_many(struct Meter *m, int a, int b, int c)",
+    "int get_twice(struct Meter *m, int i)",
 ];
 
 /// Whether `text` says that the code and a stated prototype do not agree, or
@@ -5403,6 +5423,9 @@ fn a_rightly_stated_table_gets_no_note() {
             ("keep_sign", "->sign(m, 7"),
             ("keep_low", "->sum(m, 1"),
             ("reset_all", "->reset(m"),
+            ("next_of", "->next(m"),
+            ("next_kept", "->next(m"),
+            ("get_twice", "->get(m, "),
         ] {
             for flags in [&[][..], &["--readable"]] {
                 let text = text(name, flags);
@@ -5416,6 +5439,111 @@ fn a_rightly_stated_table_gets_no_note() {
         assert!(text.contains("(**("), "{extension}: {text}");
         assert!(!text.contains("by."), "{extension}: {text}");
         assert!(!speaks_of_a_prototype(&text), "{extension}: {text}");
+    }
+}
+
+/// The rows of `sweep-export` of `image`, by address.
+fn exported(
+    store: &Path,
+    image: &str,
+    output: &Path,
+) -> std::collections::BTreeMap<String, String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    run(
+        store,
+        &["sweep-export", image, "--output", output.to_str().unwrap()],
+    );
+    std::fs::read_to_string(output)
+        .unwrap()
+        .lines()
+        .map(|row| {
+            let mut fields = row.split('\t');
+            let address = fields.next().unwrap().to_owned();
+            let text = STANDARD.decode(fields.nth(1).unwrap()).unwrap();
+            (address, String::from_utf8(text).unwrap())
+        })
+        .collect()
+}
+
+/// Where an object goes by value hangs on more than its members, and one
+/// moves the parameters after it. Of a right prototype with one, or with
+/// more parameters than there are registers, a note says at most that it
+/// could not be checked.
+#[test]
+fn objects_by_value_are_never_said_not_to_fit() {
+    for extension in ["dll", "so"] {
+        let scratch = fixtures::Scratch::new(&format!("types-objects-{extension}"));
+        let file = format!("checked.{extension}");
+        let text = stated(&scratch.0, &file, CHECKED_TABLE, &CHECKED);
+        for (name, member) in [
+            // g++ returns the number in RAX and the weight in XMM0.
+            ("id_sum", "->id("),
+            // On the stack, the float in XMM0 and the double in XMM1.
+            ("pass_tight", "->tight("),
+            // By its address, in RSI or RDX.
+            ("pass_noted", "->noted("),
+            // `p.x` is the lower half of the register `p` came in.
+            ("halves", "->half("),
+            // The code sets five registers and stack slots, and hands on `c`.
+            ("pass_many", "->many("),
+        ] {
+            let text = text(name, &[]);
+            assert!(
+                text.contains(member) || name == "halves",
+                "{extension} {name}: {text}"
+            );
+            for line in text.lines().filter(|line| speaks_of_a_prototype(line)) {
+                assert!(
+                    line.contains("could not be checked"),
+                    "{extension} {name}: {text}"
+                );
+                for accusation in [
+                    "the code sets",
+                    "the code reads 8",
+                    "the code passes",
+                    "this function returns 8",
+                ] {
+                    assert!(!line.contains(accusation), "{extension} {name}: {text}");
+                }
+            }
+        }
+    }
+}
+
+/// The lines of a sweep do not say which calls they print. A note on one of
+/// two calls of a member is there all the same.
+#[test]
+fn a_sweep_says_of_a_stated_table_what_decompile_says() {
+    let wrong = CHECKED_TABLE.replace("int (*get)", "double (*get)");
+    for extension in ["dll", "so"] {
+        let scratch = fixtures::Scratch::new(&format!("types-table-sweep-{extension}"));
+        let file = format!("checked.{extension}");
+        let _ = stated(&scratch.0, &file, &wrong, &CHECKED);
+        let store = scratch.0.join("store");
+        let image = scratch.0.join("in").join(&file);
+        let image = image.to_str().unwrap();
+        let rows = exported(&store, image, &scratch.0.join("rows.tsv"));
+        let notes = |text: &str| -> Vec<String> {
+            text.split("/* ")
+                .skip(1)
+                .filter_map(|part| part.split(" */").next())
+                .chain(text.lines().filter(|line| line.starts_with("// partial")))
+                .filter(|note| speaks_of_a_prototype(note))
+                .map(str::to_owned)
+                .collect()
+        };
+        for signature in CHECKED {
+            let name = signature.split('(').next().unwrap();
+            let name = name.rsplit([' ', '*']).next().unwrap();
+            let one = run(&store, &["decompile", image, name]);
+            let one_text = one["pseudocode"].as_str().unwrap();
+            let row = &rows[one["address"].as_str().unwrap()];
+            assert_eq!(notes(row), notes(one_text), "{extension} {name}: {row}");
+            if name == "get_twice" {
+                let note = "the prototype returns nothing in RAX; this function returns it";
+                assert!(row.contains(note), "{extension}: {row}");
+            }
+        }
     }
 }
 
@@ -5440,6 +5568,7 @@ fn a_prototype_the_code_contradicts_is_said_at_each_call() {
             "int (*put)(struct Meter *m, double",
         ),
         ("double (*level)", "float (*level)"),
+        ("struct Meter *(*next)", "int (*next)"),
     ]);
     let kinds = with(&[
         ("int (*get)", "void (*get)"),
@@ -5457,14 +5586,19 @@ fn a_prototype_the_code_contradicts_is_said_at_each_call() {
     let returns_xmm0 = "the prototype returns no float; this function returns XMM0";
     let void =
         "// partial: a value is taken from a call through a member whose prototype returns none";
-    let float = "// partial: an integer is taken from a call through a member whose prototype returns a float";
+    let maybe_void = "// partial: whether a value is taken from a call through a member whose prototype returns none could not be checked";
+    let maybe_float = "// partial: whether an integer is taken from a call through a member whose prototype returns a float could not be checked";
     let registers = "the code does not set the registers the prototype's parameters take";
     for (what, types, notes) in [
         (
             "widths",
             &widths,
             &[
-                ("total", "the prototype returns 2 bytes; the code reads 4"),
+                // Of a sum of more bytes fewer may be used.
+                (
+                    "total",
+                    "whether the code reads more than the 2 bytes the prototype returns could not",
+                ),
                 (
                     "pick_one",
                     "parameter 2 of the prototype is a float; the code passes a double",
@@ -5475,16 +5609,22 @@ fn a_prototype_the_code_contradicts_is_said_at_each_call() {
                 ),
                 (
                     "get_more",
-                    "the prototype returns 2 bytes; the code reads 4",
+                    "whether the code reads more than the 2 bytes the prototype returns could not",
+                ),
+                (
+                    "next_of",
+                    "the prototype returns 4 bytes; this function returns 8",
+                ),
+                (
+                    "next_kept",
+                    "the prototype returns 4 bytes; this function returns 8",
                 ),
                 (
                     "put_twice",
                     "parameter 2 of the prototype is a double; the code passes a float",
                 ),
-                (
-                    "put_given",
-                    "parameter 2 of the prototype is a double; the code passes a float",
-                ),
+                // Handed on: how wide it is only the header says.
+                ("put_given", "the arguments shown could not be checked"),
                 (
                     "level_more",
                     "the prototype returns a float; the code reads a double",
@@ -5503,7 +5643,7 @@ fn a_prototype_the_code_contradicts_is_said_at_each_call() {
                     "tail_get",
                     "the prototype returns nothing in RAX; this function returns it",
                 ),
-                ("get_more", void),
+                ("get_more", maybe_void),
                 ("put_twice", registers),
                 ("put_given", "the arguments shown could not be checked"),
                 ("level_more", no_float),
@@ -5516,11 +5656,15 @@ fn a_prototype_the_code_contradicts_is_said_at_each_call() {
             "shifted",
             &shifted,
             &[
-                ("total", float),
-                ("pick_one", no_float),
+                ("total", maybe_float),
+                // `at` takes an object, which leaves nothing certain.
+                (
+                    "pick_one",
+                    "the prototype returns no float; whether the code reads XMM0 could not",
+                ),
                 ("tail_get", registers),
                 ("get_more", registers),
-                ("put_twice", float),
+                ("put_twice", maybe_float),
                 ("level_more", no_float),
                 ("tail_level", returns_xmm0),
                 ("keep_sign", void),

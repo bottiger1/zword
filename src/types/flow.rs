@@ -66,7 +66,7 @@ use super::{
     places::{self, Event, Place, Ways},
     ranges::{Bounds, Ranges},
 };
-pub(crate) use crate::decompile::call_agreement::{Placed, ResultUse};
+pub(crate) use crate::decompile::call_agreement::{Placed, Read, ResultUse};
 pub(crate) use crate::decompile::call_leftovers::Called;
 use crate::{
     annotations::inferred_names::{bare, group, identifiers, statement_start, written},
@@ -2877,6 +2877,18 @@ pub(crate) trait World {
     fn handed_on(&self, _entry: u64, _sites: &[u64], _callee: Called, _registers: &[&str]) -> bool {
         false
     }
+    /// The indirect calls on each of the `count` lines of decompilation
+    /// `artifact` of the function at `entry`, for lines stored without them
+    /// (those of a sweep). None where that is not known.
+    fn printed_calls(
+        &self,
+        _entry: u64,
+        _artifact: &str,
+        _count: usize,
+    ) -> Option<HashMap<usize, Vec<u64>>> {
+        None
+    }
+
     /// What the function at `entry` does with the result of its calls of
     /// `callee` at `sites` (`crate::decompile::call_agreement`), under the
     /// ABI named `abi`. None where that is not known.
@@ -3598,6 +3610,28 @@ impl World for Stored<'_> {
     fn handed_on(&self, entry: u64, sites: &[u64], callee: Called, registers: &[&str]) -> bool {
         self.code(entry)
             .is_some_and(|code| code.handed_on(sites, callee, registers))
+    }
+
+    fn printed_calls(
+        &self,
+        entry: u64,
+        artifact: &str,
+        count: usize,
+    ) -> Option<HashMap<usize, Vec<u64>>> {
+        let printed = crate::classes::virtual_calls::printed_calls(
+            self.session,
+            entry,
+            None,
+            artifact,
+            count,
+        )?;
+        let mut out: HashMap<usize, Vec<u64>> = HashMap::new();
+        for (site, lines) in printed.calls {
+            for line in lines {
+                out.entry(line).or_default().push(site);
+            }
+        }
+        Some(out)
     }
 
     fn result_use(

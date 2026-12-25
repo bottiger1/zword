@@ -64,6 +64,37 @@ fn the_width_of_a_number_is_that_of_the_instruction() {
     assert!(!ones.number_read && !ones.number_returned);
 }
 
+#[test]
+fn only_the_first_read_is_certain() {
+    use super::Read::{Bytes, Returned};
+    let certain = |bytes: &[u8]| {
+        let used = after(bytes);
+        (used.first, used.first_number)
+    };
+    // ret
+    assert_eq!(certain(&[0xc3]), (Some(Returned), Some(Returned)));
+    // cdqe; ret
+    assert_eq!(certain(&[0x48, 0x98, 0xc3]).0, Some(Bytes(4)));
+    // mov rcx, rax; mov [rdi], rcx; ret: a copy may be of more than counts.
+    let copied = after(&[0x48, 0x89, 0xc1, 0x48, 0x89, 0x0f, 0xc3]);
+    assert_eq!((copied.first, copied.needed), (None, 8));
+    // mov [rdi], rax; ret
+    assert_eq!(certain(&[0x48, 0x89, 0x07, 0xc3]).0, Some(Bytes(8)));
+    // mov [rsp+8], rax; ret: kept, as an int may be.
+    assert_eq!(certain(&[0x48, 0x89, 0x44, 0x24, 8, 0xc3]).0, None);
+    // test eax, 1; ret
+    assert_eq!(certain(&[0xa9, 1, 0, 0, 0, 0xc3]).0, Some(Bytes(1)));
+    // xor eax, eax; ret
+    assert_eq!(certain(&[0x31, 0xc0, 0xc3]).0, None);
+    // addsd xmm0, xmm0; movq [rdi], xmm0; ret
+    assert_eq!(
+        certain(&[0xf2, 0x0f, 0x58, 0xc0, 0x66, 0x0f, 0xd6, 0x07, 0xc3]).1,
+        Some(Bytes(8))
+    );
+    // movq [rdi], xmm0; ret: one number or two.
+    assert_eq!(certain(&[0x66, 0x0f, 0xd6, 0x07, 0xc3]).1, None);
+}
+
 /// The arguments before `call [rax+8]` against the registers `taken`.
 fn placed(bytes: &[u8], taken: &[(usize, &str, Option<u8>)], win64: bool) -> Placed {
     let at = 0x1000 + bytes.len() as u64;
@@ -93,7 +124,12 @@ fn arguments_are_checked_by_the_registers_the_code_sets() {
     assert_eq!(placed(&single, &integer, true), Placed::OtherKind);
     // Received as a float and handed on.
     assert_eq!(placed(&[], &float, true), Placed::Agrees);
-    assert_eq!(placed(&[], &double, true), Placed::OtherNumber(1, 4));
+    // How wide that is only the function's own type says.
+    assert_eq!(placed(&[], &double, true), Placed::AnyNumber(1));
+    // movsd xmm1, [rdx]: a double, or two floats of which one is passed.
+    let loaded = [0xf2, 0x0f, 0x10, 0x0a];
+    assert_eq!(placed(&loaded, &double, true), Placed::Agrees);
+    assert_eq!(placed(&loaded, &float, true), Placed::AnyNumber(1));
     // xorps xmm1, xmm1: a zero of either width.
     assert_eq!(placed(&[0x0f, 0x57, 0xc9], &double, true), Placed::Agrees);
     // mov edx, 5

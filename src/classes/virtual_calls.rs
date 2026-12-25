@@ -478,6 +478,32 @@ fn ssa_of(
     }
 }
 
+/// Where the stored text of the function at `entry`, `line_count` lines of
+/// it made from `graph` (or the current one), prints its indirect calls: for lines that do not
+/// say so themselves. `None` where the text made anew is another.
+pub(crate) fn printed_calls(
+    session: &Session<'_>,
+    entry: u64,
+    graph: Option<&str>,
+    artifact: &str,
+    line_count: usize,
+) -> Option<PrintedCalls> {
+    let (_, _, _, printed) = ssa_of(session, entry, graph).ok()?.ok()?;
+    let stored = crate::onecall::answer_lines(
+        session.root,
+        session.binary_id,
+        None,
+        entry,
+        artifact,
+        0,
+        line_count,
+    )
+    .ok()?;
+    let digest = text_digest(stored.iter().map(|line| line.text.as_str()));
+    (stored.len() == line_count && printed.lines == line_count && printed.digest == digest)
+        .then_some(printed)
+}
+
 /// The function's own symbol, decoded.
 fn own_symbol(
     index: &FunctionIndex,

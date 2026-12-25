@@ -12,7 +12,7 @@ use super::{
 };
 use crate::annotations::inferred_names::group;
 use crate::decompile::SourceLine;
-use crate::types::flow::{self, ResultUse};
+use crate::types::flow::{self, Read, ResultUse};
 use crate::types::model::{DefKind, Encoding, Signature, Ty};
 
 /// The value of a call through a member whose prototype returns nothing.
@@ -24,9 +24,16 @@ const VOID_MEMBER: &str = "a value is taken from a call through a member whose p
 const FLOAT_MEMBER: &str = "an integer is taken from a call through a member whose \
      prototype returns a float";
 
+/// The same where the text takes a value and the code may not: a register
+/// left as it was is a part of what the text computes.
+const MAYBE_VOID_MEMBER: &str = "whether a value is taken from a call through a member whose \
+     prototype returns none could not be checked";
+const MAYBE_FLOAT_MEMBER: &str = "whether an integer is taken from a call through a member whose \
+     prototype returns a float could not be checked";
+
 /// What is said where neither the code nor the text tells whether a call
 /// passes what the prototype takes.
-const UNCHECKED: &str = "the arguments shown could not be checked against the prototype";
+pub(super) const UNCHECKED: &str = "the arguments shown could not be checked against the prototype";
 
 /// A call through a member that points to a function.
 #[derive(Debug, Clone)]
@@ -303,10 +310,77 @@ impl Context<'_> {
                 name: chain.name,
                 offset: chain.offset,
                 signature: chain.signature,
-                sites: sites(line),
+                sites: self.printed_sites(line),
             });
         }
         out
+    }
+
+    /// The call instructions of `line`: [`sites`], or, where the lines were
+    /// stored without them, those of the text made anew. The notes are the
+    /// same whether a function was decompiled alone or in a sweep.
+    fn printed_sites(&mut self, line: &SourceLine) -> Vec<u64> {
+        let (Some(index), Some(neighbours)) = (self.line_index, self.neighbours) else {
+            return sites(line);
+        };
+        if self.function.iter().any(|line| !line.call_sites.is_empty()) {
+            return sites(line);
+        }
+        let printed = self.printed_calls.get_or_insert_with(|| {
+            neighbours
+                .printed_calls(self.entry, self.artifact, self.function.len())
+                .unwrap_or_default()
+        });
+        printed
+            .get(&index)
+            .filter(|sites| sites.len() == 1)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Whether where each parameter of `signature` and its result are is
+    /// beyond doubt: integers, pointers, `float` and `double`, one register
+    /// or stack slot each. How an object goes hangs on more than its
+    /// members (a copy constructor, their alignment), and one before them
+    /// moves the others: nothing is said against such a prototype.
+    fn placeable(&self, signature: &Signature) -> bool {
+        let plain =
+            |ty: &Ty| self.scalar(ty).is_some() || integer_class(ty, &self.abi, &self.resolvers, 0);
+        !signature.variadic
+            && signature
+                .calling_convention
+                .as_deref()
+                .is_none_or(|convention| convention != "vectorcall")
+            && signature.params.iter().all(|(_, ty)| plain(ty))
+            && signature
+                .ret
+                .as_ref()
+                .is_none_or(|ty| matches!(self.strip(ty), Ty::Void) || plain(ty))
+    }
+
+    /// The bytes of RAX the function shown returns, by its prototype, or by
+    /// its header where none is stated.
+    fn returned_bytes(&self) -> u64 {
+        if self.float_result.is_some() {
+            return 0;
+        }
+        if let Some(bytes) = self.register_result {
+            return bytes;
+        }
+        let header = self.function.iter().find(|line| {
+            let text = &line.text;
+            !text.starts_with([' ', '/', '}', '#']) && text.ends_with('{') && text.contains('(')
+        });
+        let Some(before) = header.and_then(|line| line.text.split('(').next()) else {
+            return 8;
+        };
+        let name = before.trim_end();
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let spelled = name.trim_end_matches(word).trim();
+        match spelled {
+            "void" | "float" | "double" => 0,
+            _ => integer_bytes(spelled).unwrap_or(8),
+        }
     }
 
     /// Shows the callees of `calls` by the members they are, and the
@@ -563,15 +637,17 @@ impl Context<'_> {
             else {
                 continue;
             };
-            // One on how many there are says what is not known too.
-            let counted = edits
-                .iter()
-                .any(|edit| edit.start == close + 1 && edit.text.contains("the prototype has "));
-            if let Some(note) = self
-                .arguments_checked(&line.text, call)
-                .filter(|note| !counted || note != UNCHECKED)
-            {
-                self.note_after(close + 1, format!(" /* {note} */"), edits);
+            if let Some(note) = self.arguments_checked(&line.text, call) {
+                // Fewer listed than there are parameters: already said.
+                let unchecked = |edit: &LineEdit| {
+                    edit.start == close + 1 && edit.text == format!(" /* {UNCHECKED} */")
+                };
+                if note != UNCHECKED {
+                    edits.retain(|edit| !unchecked(edit));
+                }
+                if !edits.iter().any(unchecked) {
+                    self.note_after(close + 1, format!(" /* {note} */"), edits);
+                }
             }
             let used = self.neighbours.and_then(|neighbours| {
                 neighbours.result_use(
@@ -602,21 +678,33 @@ impl Context<'_> {
                 },
             };
             let signature = &call.signature;
-            let unproven = match &signature.ret {
-                None | Some(Ty::Void) => Some(VOID_MEMBER),
-                _ if self.float_result(signature).is_some() => Some(FLOAT_MEMBER),
-                _ => None,
+            let placeable = self.placeable(signature);
+            let read_there =
+                placeable && used.is_some_and(|used| matches!(used.first, Some(Read::Bytes(_))));
+            let unproven = match (&signature.ret, read_there) {
+                (None | Some(Ty::Void), true) => Some(VOID_MEMBER),
+                (None | Some(Ty::Void), false) => Some(MAYBE_VOID_MEMBER),
+                _ if self.float_result(signature).is_none() => None,
+                (_, true) => Some(FLOAT_MEMBER),
+                (_, false) => Some(MAYBE_FLOAT_MEMBER),
             };
             // What of RAX the function returns is told by its own header.
-            let returned =
-                |used: ResultUse| self.integer_result.map_or(0, |bytes| used.returned(bytes));
+            let own = self.returned_bytes();
+            let returned = |used: ResultUse| used.returned(own);
             if let Some(unproven) = unproven {
                 if matches!(result, Taken::Returned) {
+                    let certain = placeable
+                        && self.register_result.is_some()
+                        && used.is_some_and(|used| used.first == Some(Read::Returned));
                     if used.is_some_and(|used| returned(used) > 0) {
+                        let what = if certain {
+                            "this function returns it"
+                        } else {
+                            "whether this function returns it could not be checked"
+                        };
                         self.note_after(
                             close + 1,
-                            " /* the prototype returns nothing in RAX; this function returns it */"
-                                .to_owned(),
+                            format!(" /* the prototype returns nothing in RAX; {what} */"),
                             edits,
                         );
                     }
@@ -653,25 +741,29 @@ impl Context<'_> {
                 continue;
             };
             let plural = if given == 1 { "" } else { "s" };
-            let (needed, possible) = match used {
-                Some(used) => (used.needed.max(returned(used)), used.possible),
-                // The width of a variable is none the code reads.
-                None => (0, read.map_or(0, |read| read as u8)),
+            let certain = match used.and_then(|used| used.first).filter(|_| placeable) {
+                Some(Read::Bytes(bytes)) => Some((u64::from(bytes), "the code reads")),
+                Some(Read::Returned) => self
+                    .register_result
+                    .map(|bytes| (bytes, "this function returns")),
+                None => None,
             };
-            let note = if u64::from(needed) > given {
-                let whom = if matches!(result, Taken::Returned) {
-                    "this function returns"
-                } else {
-                    "the code reads"
-                };
-                format!("the prototype returns {given} byte{plural}; {whom} {needed}")
-            } else if u64::from(possible) > given {
-                format!(
+            // As far as is known, where the code was not seen the bytes of
+            // the variable.
+            let possible = match used {
+                Some(used) => u64::from(used.needed.max(used.possible).max(returned(used))),
+                None if matches!(result, Taken::Returned) && self.neighbours.is_some() => own,
+                None => read.unwrap_or(0),
+            };
+            let note = match certain.filter(|(bytes, _)| *bytes > given) {
+                Some((bytes, whom)) => {
+                    format!("the prototype returns {given} byte{plural}; {whom} {bytes}")
+                }
+                None if possible > given => format!(
                     "whether the code reads more than the {given} byte{plural} the prototype \
                      returns could not be checked"
-                )
-            } else {
-                continue;
+                ),
+                None => continue,
             };
             self.note_after(close + 1, format!(" /* {note} */"), edits);
         }
@@ -683,11 +775,12 @@ impl Context<'_> {
     fn arguments_checked(&self, text: &str, call: &MemberCall) -> Option<String> {
         let signature = &call.signature;
         if signature.variadic || self.hidden_return(signature) != Ok(None) {
-            return None;
+            return Some(UNCHECKED.to_owned());
         }
-        let Some((taken, kinds, scalars)) = self.parameters_taken(signature) else {
+        let Some((taken, kinds)) = self.parameters_taken(signature) else {
             return Some(UNCHECKED.to_owned());
         };
+        let placeable = self.placeable(signature);
         let taken: Vec<(usize, &str, Option<u8>)> = taken
             .iter()
             .map(|(index, name, bytes)| (*index, name.as_str(), *bytes))
@@ -709,8 +802,10 @@ impl Context<'_> {
         let number = |bytes: u8| if bytes == 4 { "float" } else { "double" };
         let spans = super::call_arguments(text, call.end).unwrap_or_default();
         match placed {
-            // How an object is passed may be another matter still.
-            flow::Placed::OtherKind if scalars => Some(
+            flow::Placed::OtherKind | flow::Placed::OtherNumber(..) if !placeable => {
+                Some(UNCHECKED.to_owned())
+            }
+            flow::Placed::OtherKind => Some(
                 "the code does not set the registers the prototype's parameters take".to_owned(),
             ),
             flow::Placed::OtherNumber(index, given) => Some(format!(
@@ -734,7 +829,7 @@ impl Context<'_> {
             {
                 Some(UNCHECKED.to_owned())
             }
-            flow::Placed::Missing => Some(UNCHECKED.to_owned()),
+            flow::Placed::Missing | flow::Placed::Unknown => Some(UNCHECKED.to_owned()),
             _ => (!self.same_kinds(text, &spans, &kinds)
                 || self.part_of_a_number(text, &spans, signature))
             .then(|| UNCHECKED.to_owned()),
@@ -790,18 +885,17 @@ impl Context<'_> {
     }
 
     /// The registers the parameters of `signature` are in, each with the
-    /// parameter's index and the bytes of a `float` or `double`; for each
+    /// parameter's index and the bytes of a `float` or `double`; and for each
     /// part of one, in a register or not, whether it is a number in an XMM
-    /// register; and whether every parameter is a scalar. None where the
-    /// convention for a type is not known here.
+    /// register. None where the convention for a type is not known here.
     #[allow(clippy::type_complexity)]
     fn parameters_taken(
         &self,
         signature: &Signature,
-    ) -> Option<(Vec<(usize, String, Option<u8>)>, Vec<bool>, bool)> {
+    ) -> Option<(Vec<(usize, String, Option<u8>)>, Vec<bool>)> {
         let registers = crate::types::store::argument_registers(&self.abi);
         let win64 = self.abi.name == "win64";
-        let (mut taken, mut kinds, mut scalars) = (Vec::new(), Vec::new(), true);
+        let (mut taken, mut kinds) = (Vec::new(), Vec::new());
         let (mut integers, mut numbers) = (0, 0);
         for (index, (_, ty)) in signature.params.iter().enumerate() {
             let scalar = self.scalar(ty).map(|bytes| bytes as u8);
@@ -809,7 +903,6 @@ impl Context<'_> {
             let parts = if scalar.is_some() || integer {
                 vec![scalar.is_some()]
             } else {
-                scalars = false;
                 let Ty::Named {
                     kind: DefKind::Struct | DefKind::Union,
                     name,
@@ -867,7 +960,7 @@ impl Context<'_> {
                 taken.push((index, name, scalar));
             }
         }
-        Some((taken, kinds, scalars))
+        Some((taken, kinds))
     }
 
     /// The System V class of each eight bytes of an object of type `ty` that
@@ -934,53 +1027,66 @@ impl Context<'_> {
         if self.hidden_return(signature) != Ok(None) {
             return None;
         }
+        let certain = used
+            .and_then(|used| used.first_number)
+            .filter(|_| self.placeable(signature));
         let returned = |used: &ResultUse| self.float_result.filter(|_| used.number_returned);
         if let Some(given) = self.float_result(signature) {
             let used = used?;
-            if let Some(read) = returned(&used).filter(|read| *read != given) {
-                return Some(format!(
-                    "the prototype returns a {}; this function returns it as a {}",
-                    name(given),
-                    name(read)
-                ));
-            }
-            return match used.number {
-                Some(read) if u64::from(read) != given => Some(format!(
+            return match certain {
+                Some(Read::Bytes(read)) if u64::from(read) != given => Some(format!(
                     "the prototype returns a {}; the code reads a {}",
                     name(given),
                     name(read.into())
                 )),
-                None if used.number_read => Some(format!(
-                    "whether the code reads the {} the prototype returns could not be checked",
-                    name(given)
-                )),
+                Some(Read::Returned) if self.float_result.is_some_and(|own| own != given) => {
+                    Some(format!(
+                        "the prototype returns a {}; this function returns it as a {}",
+                        name(given),
+                        name(12 - given)
+                    ))
+                }
+                _ if returned(&used).is_some_and(|own| own != given)
+                    || used.number_read && used.number.map(u64::from) != Some(given) =>
+                {
+                    Some(format!(
+                        "whether the code reads the {} the prototype returns could not be checked",
+                        name(given)
+                    ))
+                }
                 _ => None,
             };
         }
         if self.returned_in_xmm0(signature, 4) || self.returned_in_xmm0(signature, 8) {
             return None;
         }
-        let Some(used) = used else {
-            let next = whole.and_then(|lines| {
-                let at = lines.iter().position(|other| std::ptr::eq(other, line))?;
-                lines.get(at + 1)
-            });
-            // The text may hand XMM0 on where no code reads it.
-            return [line.text.get(close..), next.map(|next| next.text.as_str())]
+        match certain {
+            Some(Read::Bytes(_)) => {
+                return Some("the prototype returns no float; the code reads XMM0".to_owned());
+            }
+            Some(Read::Returned) if self.float_result.is_some() => {
+                return Some(
+                    "the prototype returns no float; this function returns XMM0".to_owned(),
+                );
+            }
+            _ => {}
+        }
+        // The text may hand XMM0 on where no code reads it.
+        let next = whole.and_then(|lines| {
+            let at = lines.iter().position(|other| std::ptr::eq(other, line))?;
+            lines.get(at + 1)
+        });
+        let handed_on = || {
+            [line.text.get(close..), next.map(|next| next.text.as_str())]
                 .into_iter()
                 .flatten()
                 .any(|text| text.contains("__result_xmm0()"))
-                .then(|| {
-                    "the prototype returns no float; whether the code reads XMM0 could not be \
-                     checked"
-                        .to_owned()
-                });
         };
-        if used.number_read {
-            return Some("the prototype returns no float; the code reads XMM0".to_owned());
-        }
-        returned(&used)
-            .map(|_| "the prototype returns no float; this function returns XMM0".to_owned())
+        (used.is_some_and(|used| used.number_read || returned(&used).is_some()) || handed_on())
+            .then(|| {
+                "the prototype returns no float; whether the code reads XMM0 could not be checked"
+                    .to_owned()
+            })
     }
 
     /// The most bytes of the variable `name`, which `line` writes, that the

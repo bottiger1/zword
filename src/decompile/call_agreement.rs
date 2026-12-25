@@ -2,6 +2,11 @@
 //! given: how many bytes of its result they use, and which registers they
 //! put arguments in.
 //!
+//! Only a few plain facts speak against a prototype: the first instruction
+//! that reads the result, in the block of the call, and the last one there
+//! that writes the register of an argument. All else that does not fit may
+//! be the walk's own limit, and is only not known.
+//!
 //! A prototype a user states for a function no code of the image shows can be
 //! wrong, and only the caller can tell. Each question has three answers: what
 //! the code shows, that it shows nothing, and that it was not seen whole. The
@@ -17,9 +22,22 @@ use super::call_leftovers::{Called, Code, argument, calls, forgets, used};
 /// The states of a walk after which it is given up.
 const MAX_STATES: usize = 4000;
 
+/// The first that is done with a register of the result, in the block of the
+/// call, where that alone tells how much of it is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Read {
+    /// So many of its lowest bytes.
+    Bytes(u8),
+    /// The function returns with it as the call left it.
+    Returned,
+}
+
 /// What the code does with the result of a call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ResultUse {
+    /// What is certain of RAX, and of the number in XMM0.
+    pub first: Option<Read>,
+    pub first_number: Option<Read>,
     /// The bytes of RAX, from the lowest, that something depends on.
     pub needed: u8,
     /// Those that something may depend on: they are handed to a call, kept
@@ -233,6 +251,142 @@ fn is_immediate(kind: OpKind) -> bool {
     )
 }
 
+/// What is first done with `register` in `rest`, the code after a call in
+/// its block: by `width` of the instruction that reads it.
+fn first_read(
+    rest: &[Instruction],
+    register: Register,
+    width: fn(&Instruction) -> Option<u8>,
+) -> Option<Read> {
+    for instruction in rest {
+        if instruction.flow_control() == FlowControl::Return {
+            return Some(Read::Returned);
+        }
+        let one = used(instruction, register);
+        if one.reads && !forgets(instruction) {
+            return width(instruction).map(Read::Bytes);
+        }
+        if one.reads || one.writes || calls(instruction) {
+            return None;
+        }
+    }
+    None
+}
+
+/// The lowest bytes of RAX that `instruction`, which reads it, cannot do
+/// without. A copy or a sum may be of more than is used of it later.
+fn width_read(instruction: &Instruction) -> Option<u8> {
+    use Mnemonic::*;
+    let mnemonic = instruction.mnemonic();
+    if matches!(mnemonic, Nop | Lea) {
+        return None;
+    }
+    let low = |register: Register| {
+        matches!(
+            register,
+            Register::AL | Register::AX | Register::EAX | Register::RAX
+        )
+        .then(|| register.size() as u8)
+    };
+    let in_address = [instruction.memory_base(), instruction.memory_index()];
+    if in_address.contains(&Register::RAX) {
+        return Some(8);
+    }
+    let operand = |at: u32| {
+        (at < instruction.op_count() && instruction.op_kind(at) == OpKind::Register)
+            .then(|| low(instruction.op_register(at)))
+            .flatten()
+    };
+    match mnemonic {
+        Cbw => Some(1),
+        Cwde => Some(2),
+        Cdqe | Cdq => Some(4),
+        Cqo => Some(8),
+        // Of `test eax, 1` one byte counts.
+        Test => match immediate(instruction) {
+            Some(bits) => operand(0).map(|size| {
+                let bits = bits & (u64::MAX >> (64 - 8 * u32::from(size)));
+                (64 - bits.leading_zeros()).div_ceil(8) as u8
+            }),
+            None => operand(0).or(operand(1)),
+        },
+        Cmp => operand(0).or(operand(1)),
+        Movsx | Movsxd | Movzx | Cvtsi2ss | Cvtsi2sd => operand(1),
+        Mov if instruction.op0_kind() == OpKind::Memory && !on_stack(instruction) => operand(1),
+        Call | Jmp => operand(0),
+        _ => None,
+    }
+}
+
+/// The bytes of the number in XMM0 that `instruction`, which reads the
+/// register, computes with or stores.
+fn number_taken(instruction: &Instruction) -> Option<u8> {
+    use Mnemonic::*;
+    let is_xmm0 = |at: u32| {
+        instruction.op_kind(at) == OpKind::Register && instruction.op_register(at) == Register::XMM0
+    };
+    match instruction.mnemonic() {
+        // Eight bytes may be two numbers.
+        Movd | Movq => None,
+        Movss | Movsd
+            if instruction.op0_kind() != OpKind::Memory || on_stack(instruction) || !is_xmm0(1) =>
+        {
+            None
+        }
+        Addss | Subss | Mulss | Divss | Minss | Maxss | Comiss | Ucomiss | Addsd | Subsd
+        | Mulsd | Divsd | Minsd | Maxsd | Comisd | Ucomisd => scalar_read(instruction),
+        _ => scalar_read(instruction).filter(|_| is_xmm0(1)),
+    }
+}
+
+/// What an instruction puts in the register of an argument, where it can be
+/// nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Put {
+    Integer,
+    Number(u8),
+}
+
+fn puts(instruction: &Instruction, register: Register) -> Option<Put> {
+    use Mnemonic::*;
+    if instruction.op0_kind() != OpKind::Register
+        || instruction.op0_register().full_register() != register
+    {
+        return None;
+    }
+    if register.is_gpr64() {
+        return (instruction.op0_register().size() >= 4
+            && matches!(
+                instruction.mnemonic(),
+                Mov | Movzx
+                    | Movsx
+                    | Movsxd
+                    | Lea
+                    | Add
+                    | Sub
+                    | Xor
+                    | And
+                    | Or
+                    | Shl
+                    | Shr
+                    | Sar
+                    | Neg
+                    | Not
+                    | Inc
+                    | Dec
+            )
+            || instruction.mnemonic() == Imul && instruction.op_count() > 1)
+            .then_some(Put::Integer);
+    }
+    match instruction.mnemonic() {
+        // Eight bytes loaded or moved may be two numbers.
+        Movd | Movq | Movsd => None,
+        Movss if instruction.op1_kind() != OpKind::Memory => None,
+        Xorps | Xorpd | Pxor => None,
+        _ => scalar_written(instruction).map(Put::Number),
+    }
+}
+
 impl ResultUse {
     /// How many bytes of the result a function returns that itself returns
     /// so many bytes in RAX.
@@ -259,19 +413,24 @@ impl ResultUse {
         self.number_read = true;
     }
 
-    /// Of two calls the text shows as one: what both show.
+    /// Of two calls the text shows as one: certain is what both show, and
+    /// possible what either does.
     fn and(self, other: Self) -> Self {
         Self {
-            needed: self.needed.min(other.needed),
-            possible: self
-                .possible
-                .max(other.possible)
-                .max(self.needed)
-                .max(other.needed),
-            returned: Bytes::made(|at| self.returned.at(at).min(other.returned.at(at))),
-            number_read: self.number_read && other.number_read,
-            number: self.number.filter(|_| self.number == other.number),
-            number_returned: self.number_returned && other.number_returned,
+            first: self.first.filter(|_| self.first == other.first),
+            first_number: self
+                .first_number
+                .filter(|_| self.first_number == other.first_number),
+            needed: self.needed.max(other.needed),
+            possible: self.possible.max(other.possible),
+            returned: self.returned.and(other.returned),
+            number_read: self.number_read || other.number_read,
+            number: match (self.number_read, other.number_read) {
+                (true, true) => self.number.filter(|_| self.number == other.number),
+                (true, false) => self.number,
+                _ => other.number,
+            },
+            number_returned: self.number_returned || other.number_returned,
         }
     }
 
@@ -288,6 +447,16 @@ impl ResultUse {
         }
         self.step_number(instruction, held);
         let mnemonic = instruction.mnemonic();
+        // `sbb eax, eax`: 0 or all ones, by the flags alone.
+        if mnemonic == Sbb
+            && instruction.op1_kind() == OpKind::Register
+            && instruction.op0_register() == instruction.op1_register()
+            && instruction.op0_register().size() >= 4
+        {
+            held.registers[instruction.op0_register().full_register().number()] = Bytes::NONE;
+            held.flags = 0;
+            return;
+        }
         let moves = instruction.condition_code() != ConditionCode::None
             && instruction.op_count() == 2
             && instruction.op0_kind() == OpKind::Register;
@@ -653,8 +822,13 @@ impl Code {
             // A jump: the caller gets all of it.
             out.returned = Bytes::RESULT;
             out.number_returned = true;
+            out.first = Some(Read::Returned);
+            out.first_number = Some(Read::Returned);
             return Some(out);
         }
+        let rest = self.blocks.get(&start)?.get(index + 1..)?;
+        out.first = first_read(rest, Register::RAX, width_read);
+        out.first_number = first_read(rest, Register::ZMM0, number_taken);
         let mut registers = [Bytes::NONE; 16];
         registers[0] = Bytes::RESULT;
         let held = Held {
@@ -744,13 +918,10 @@ impl Code {
         win64: bool,
         received: &dyn Fn(&str) -> Option<u8>,
     ) -> Placed {
-        if !self.open.iter().all(|address| sites.contains(address)) {
-            return Placed::Unknown;
-        }
         let calls = self.calls_of(sites, callee);
         let mut out = None;
         for (start, index) in calls {
-            let one = self.placed_at(start, index, taken, win64, received);
+            let one = self.placed_at((start, index), sites, taken, win64, received);
             if *out.get_or_insert(one) != one {
                 return Placed::Unknown;
             }
@@ -760,8 +931,8 @@ impl Code {
 
     fn placed_at(
         &self,
-        start: u64,
-        index: usize,
+        (start, index): (u64, usize),
+        sites: &[u64],
         taken: &[(usize, &str, Option<u8>)],
         win64: bool,
         received: &dyn Fn(&str) -> Option<u8>,
@@ -784,25 +955,28 @@ impl Code {
         let put = |name: &str| {
             argument(name).is_some_and(|register| {
                 call.is_some_and(|call| !used(call, register).reads)
-                    && self
-                        .origin(register, start, index, &given)
-                        .is_some_and(|origin| origin.set && !origin.left)
-                    && !self.left_in(register, start, index)
+                    && self.put_there(register, start, index, true).is_some()
             })
         };
         for &(parameter, name, bytes) in taken {
-            let Some(origin) =
-                argument(name).and_then(|register| self.origin(register, start, index, &given))
-            else {
+            let Some((register, origin)) = argument(name).and_then(|register| {
+                Some((
+                    register,
+                    self.origin(register, start, index, sites, &given)?,
+                ))
+            }) else {
                 return Placed::Unknown;
             };
             if origin.set {
-                match (bytes, origin.number) {
-                    (Some(_), None) => unknown = unknown.or(Some(parameter)),
-                    (Some(bytes), Some(given)) if given != 0 && given != bytes => {
+                let Some(bytes) = bytes else {
+                    continue;
+                };
+                match self.put_there(register, start, index, false) {
+                    Some(Put::Number(given)) if given != bytes => {
                         return Placed::OtherNumber(parameter, given);
                     }
-                    _ => {}
+                    _ if matches!(origin.number, Some(given) if given == 0 || given == bytes) => {}
+                    _ => unknown = unknown.or(Some(parameter)),
                 }
                 continue;
             }
@@ -811,7 +985,8 @@ impl Code {
                 && given != 0
                 && given != bytes
             {
-                return Placed::OtherNumber(parameter, given);
+                unknown = unknown.or(Some(parameter));
+                continue;
             }
             let other = |name: &str| taken.iter().all(|(_, taken, _)| *taken != name);
             let elsewhere = if win64 {
@@ -847,6 +1022,33 @@ impl Code {
         unknown.map_or(Placed::Agrees, Placed::AnyNumber)
     }
 
+    /// What the last instruction to write `register` before instruction
+    /// `index` of the block at `start` puts there, in that block and after
+    /// any other call. With `alone`, nothing before the call reads it: it is
+    /// there for the call.
+    fn put_there(&self, register: Register, start: u64, index: usize, alone: bool) -> Option<Put> {
+        let mut register = register;
+        let mut alone = alone;
+        for instruction in self.blocks.get(&start)?.get(..index)?.iter().rev() {
+            if calls(instruction) {
+                return None;
+            }
+            let one = used(instruction, register);
+            if one.writes {
+                if register.is_zmm() && copies(instruction) {
+                    register = instruction.op1_register().full_register();
+                    alone = false;
+                    continue;
+                }
+                return puts(instruction, register);
+            }
+            if one.reads && alone {
+                return None;
+            }
+        }
+        None
+    }
+
     /// How `register` gets what it holds before instruction `index` of the
     /// block at `start`; `given`: the bytes of the number the function shown
     /// has as a parameter in an XMM register.
@@ -855,6 +1057,7 @@ impl Code {
         register: Register,
         start: u64,
         index: usize,
+        sites: &[u64],
         given: &dyn Fn(Register) -> Option<u8>,
     ) -> Option<Origin> {
         let mut out = Origin::default();
@@ -904,6 +1107,13 @@ impl Code {
                 continue;
             }
             let before = self.before.get(&at).map_or(&[][..], Vec::as_slice);
+            // A jump nothing says where it goes may come here too, though
+            // not to where the function starts.
+            if !(at == self.entry && before.is_empty())
+                && !self.open.iter().all(|address| sites.contains(address))
+            {
+                return None;
+            }
             if at == self.entry {
                 if copy {
                     out.number_of(given(register));
