@@ -408,3 +408,67 @@ fn a_function_that_returns_a_structure_has_its_slots() {
     );
     assert!(shown.contains("return g(&frame.obj_18);"), "{shown}");
 }
+
+/// `if (first) scale = scale * scale;` for the seventh argument, a float the
+/// function keeps in its own slot: the sixth, which it does not use, comes
+/// before it.
+#[test]
+fn an_argument_the_function_writes_is_a_parameter() {
+    let source = "float f(uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9, uint64_t stack_28) {\n\
+         \x20   if (rcx != 0) {\n\
+         \x20       *(float*)(rsp + 0x38) = *(float*)(rsp + 0x38) * *(float*)(rsp + 0x38);\n\
+         \x20   }\n\
+         \x20   return *(float*)(rsp + 0x38) + (float)stack_28;\n\
+         }";
+    let mut facts = windows(&[], &[0x38]);
+    facts.entry_reads = BTreeSet::from([0x28, 0x38]);
+    assert_eq!(
+        readable(source, &facts),
+        "float f(uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9, uint64_t stack_28, \
+         uint64_t stack_30, float stack_38) {\n\
+         \x20   if (rcx != 0) {\n\
+         \x20       stack_38 = stack_38 * stack_38;\n\
+         \x20   }\n\
+         \x20   return stack_38 + (float)stack_28;\n\
+         }"
+    );
+    // The declaration does not say where the arguments before it are.
+    for list in [
+        "uint64_t rcx",
+        "uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9, uint64_t stack_30",
+    ] {
+        let text = source.replace(
+            "uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9, uint64_t stack_28",
+            list,
+        );
+        unchanged(&text, &facts);
+    }
+    // Its address goes somewhere, or a tail call takes the slot.
+    let mut other = facts.clone();
+    other.addresses = BTreeSet::from([0x38]);
+    unchanged(source, &other);
+    let mut other = facts.clone();
+    other.handed = BTreeSet::from([0x38]);
+    unchanged(source, &other);
+    // Never read before it is written: a local in a slot of the caller's.
+    facts.entry_reads.remove(&0x38);
+    assert!(!readable(source, &facts).contains("float stack_38)"));
+}
+
+/// `mov rax, rsp` of a prologue is a value of RAX nothing reads once the
+/// function returns a byte: the stack has its names.
+#[test]
+fn a_prologue_that_copies_the_stack_pointer_keeps_no_address() {
+    let source = "uint64_t f(uint64_t rcx) {\n\
+         \x20   uint64_t v1 = rsp;\n\
+         \x20   *(uint32_t*)(rsp + 0x10) = 1;\n\
+         \x20   use(rcx);\n\
+         \x20   return *(uint32_t*)(rsp + 0x10);\n\
+         }";
+    let text = readable(source, &windows(&[], &[0x10]));
+    assert!(text.contains("    home_10 = 1;\n"), "{text}");
+    assert!(!text.contains("rsp"), "{text}");
+    // Read: it stays, and so do the addresses.
+    let source = source.replace("use(rcx)", "use(v1)");
+    unchanged(&source, &windows(&[], &[0x10]));
+}

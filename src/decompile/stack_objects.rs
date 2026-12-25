@@ -896,6 +896,9 @@ fn write(lines: &mut Vec<String>, declaration: usize, edits: Vec<Edits>) {
     let mut clauses = Vec::new();
     let mut objects = Vec::new();
     for edit in edits {
+        if let Some(text) = edit.declaration {
+            lines[declaration] = text;
+        }
         replacements.extend(edit.replacements);
         definitions.extend(edit.definitions);
         locals.extend(stack_locals::declarations(&edit.locals));

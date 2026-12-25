@@ -385,6 +385,14 @@ pub fn apply_framed_with(
         tidy_declarations(lines);
         // The stack's arrays read what a loop counts.
         guesses.add(Candidate::CountedLoop, counted_loops(lines));
+        guesses.add(Candidate::InferredReturn, inferred_return(lines));
+        guesses.add(Candidate::LikelyVoid, likely_void(lines));
+        guesses.add(Candidate::ByteResult, byte_result(lines));
+        // `mov rax, rsp` of a prologue, once no return shows what is left of
+        // it.
+        if stack.is_some() && lines.iter().any(|line| line.ends_with(" = rsp;")) {
+            super::unread_text::drop_unread_values(lines);
+        }
         if let Some(at) = declaration(lines) {
             super::stack_objects::join_buffers(lines, at);
         }
@@ -407,9 +415,6 @@ pub fn apply_framed_with(
             }
         }
         guesses.add(Candidate::NoNanCompare, compares);
-        guesses.add(Candidate::InferredReturn, inferred_return(lines));
-        guesses.add(Candidate::LikelyVoid, likely_void(lines));
-        guesses.add(Candidate::ByteResult, byte_result(lines));
         let mut arguments = 0;
         for line in lines.iter_mut() {
             if let Some((text, count)) = int_arguments(line) {

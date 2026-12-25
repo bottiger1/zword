@@ -455,6 +455,8 @@ pub(super) struct Edits {
     /// The locals: type and declarator.
     pub locals: Vec<(String, String)>,
     pub replacements: Vec<(usize, Range<usize>, String)>,
+    /// The function's declaration with the parameters it does not list.
+    pub declaration: Option<String>,
     /// The objects with a loaded type, by what the text calls them.
     pub objects: Vec<(String, super::stack_types::ObjectType)>,
     /// Clauses of the `// assumes:` line.
@@ -574,6 +576,41 @@ fn parameter(line: &str, name: &str) -> Option<(String, i64)> {
         i64::try_from(spelling_bytes(spelling)?).ok()?
     };
     (bytes <= 8).then(|| (spelling.to_owned(), bytes))
+}
+
+/// The declaration `header` with `added` as its last parameters: `None`
+/// unless it lists a parameter for each of the `registers` and after them
+/// only stack arguments, from the first on.
+fn with_parameters(header: &str, registers: i64, added: &[String]) -> Option<String> {
+    let close = header.strip_suffix(" {")?.strip_suffix(')')?;
+    let ranges = code_ranges(header);
+    let mut depth = 0;
+    let open = (0..close.len())
+        .rev()
+        .filter(|&at| in_code(&ranges, at))
+        .find(|&at| {
+            match header.as_bytes()[at] {
+                b')' => depth += 1,
+                b'(' if depth == 0 => return true,
+                b'(' => depth -= 1,
+                _ => {}
+            }
+            false
+        })?;
+    let list = &close[open + 1..];
+    // The type of a function pointer or a template has commas of its own.
+    if list.contains(['(', '<', '.']) || list.contains("/*") {
+        return None;
+    }
+    let mut listed = list.split(", ").skip(usize::try_from(registers).ok()?);
+    let mut at = 8 * registers + 8;
+    let count = list.split(", ").count() as i64;
+    let stack = listed.all(|parameter| {
+        let whole = parameter.ends_with(&format!("stack_{at:x}"));
+        at += 8;
+        whole
+    });
+    (count >= registers && stack).then(|| format!("{close}, {}) {{", added.join(", ")))
 }
 
 /// The home slots whose store of their own register the header says is left
@@ -732,6 +769,9 @@ pub(super) fn caller(
         }
     }
     let mut paths: Vec<(Storage, String, Vec<&Occurrence>)> = Vec::new();
+    // Stack arguments the declaration does not list, as the function stores
+    // in them too.
+    let mut passed: Vec<(i64, Vec<(i64, String, i64)>, Vec<&Occurrence>)> = Vec::new();
     for run in &runs {
         if matches!(run[..], [at] if !escaped.contains(&at)) {
             continue;
@@ -828,6 +868,9 @@ pub(super) fn caller(
             continue;
         }
         if facts.read_at_entry(at) {
+            if at >= home_end && facts.microsoft {
+                passed.push((at, accesses, uses));
+            }
             continue;
         }
         for variable in storages(&accesses) {
@@ -839,6 +882,39 @@ pub(super) fn caller(
                 .collect();
             edits.locals.push(variable.local(&name));
             paths.push((variable, name, uses));
+        }
+    }
+    if let Some((last, ..)) = passed.last() {
+        // The slots below it are arguments too.
+        let mut parameters = Vec::new();
+        for at in (home_end..=*last).step_by(8) {
+            let name = format!("stack_{at:x}");
+            if names(std::slice::from_ref(header), &name) {
+                continue;
+            }
+            let known = passed.iter().find(|(slot, ..)| *slot == at);
+            let variable = match known.map(|(_, accesses, _)| storages(accesses)) {
+                Some(mut one) if one.len() == 1 && one[0].offset == at => one.remove(0),
+                _ => Storage {
+                    offset: at,
+                    bytes: 8,
+                    spelling: "uint64_t".to_owned(),
+                    elements: None,
+                },
+            };
+            if variable.elements.is_some() || names(&lines[declaration + 1..], &name) {
+                return Edits::default();
+            }
+            parameters.push(variable.declaration(&name));
+            if let Some((.., uses)) = known {
+                paths.push((variable, name, uses.clone()));
+            }
+        }
+        edits.declaration = with_parameters(header, (home_end - 8) / 8, &parameters);
+        if edits.declaration.is_none() {
+            paths.retain(|(variable, ..)| {
+                !passed.iter().any(|(at, ..)| *at == slot(variable.offset))
+            });
         }
     }
     for (variable, path, uses) in &paths {
