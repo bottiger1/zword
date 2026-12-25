@@ -446,6 +446,17 @@ fn names_must_be_plain_identifiers() {
         assert!(generated_name(name), "{name}");
     }
     assert!(!generated_name("vtable") && !generated_name("subtotal"));
+    for name in [
+        "v12",
+        "local_28",
+        "local_c0_2",
+        "frame",
+        "state_t",
+        "_mm_or_ps",
+    ] {
+        assert!(printer_name(name), "{name}");
+    }
+    assert!(!printer_name("local_table") && !printer_name("frames"));
 }
 
 // The propagated-types layer (`PassSet::PROPAGATED_TYPES`): strings given

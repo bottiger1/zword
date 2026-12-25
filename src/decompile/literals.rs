@@ -733,7 +733,7 @@ pub(crate) fn resolve_hooked(
             }
             continue;
         };
-        if !identifier(&name) || generated_name(&name) || reserved.contains(name.as_str()) {
+        if !identifier(&name) || printer_name(&name) || reserved.contains(name.as_str()) {
             continue;
         }
         let offset = address - start;
@@ -1315,6 +1315,26 @@ fn reserved_names(function: &Function) -> HashSet<String> {
         names.insert(function.var_name(var as u16));
     }
     names
+}
+
+/// Whether the printer gives a name spelled like `name` to something of its
+/// own: a [`generated_name`], a slot of the frame or the frame, a type or an
+/// intrinsic. An object of the program called so prints as its address.
+pub(crate) fn printer_name(name: &str) -> bool {
+    generated_name(name)
+        || slot_name(name)
+        || name == "frame"
+        || name.starts_with("_mm_")
+        || name.ends_with("_t")
+}
+
+/// Whether `name` is that of a slot of the frame: `local_28`, or `local_p8`
+/// above the return address.
+pub(crate) fn slot_name(name: &str) -> bool {
+    let hex = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_hexdigit());
+    name.strip_prefix("local_")
+        .map(|rest| rest.strip_prefix('p').unwrap_or(rest))
+        .is_some_and(|rest| rest.split('_').all(hex))
 }
 
 /// Whether a name is one of the generated forms (`v12`, `sub_401000`,

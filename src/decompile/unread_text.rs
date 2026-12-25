@@ -28,7 +28,8 @@ const MAX_FOLLOWED: usize = 256;
 /// while this module reads the text: a store to it is no value's.
 const OF_PROGRAM: &str = "__of_program";
 
-/// The objects whose names are those of values: what the `extern` lines of
+/// The objects whose names are those of values, or of anything else the
+/// printer names itself (`local_20`, `frame`): what the `extern` lines of
 /// `lines` declare, and the parameters that are references, which name an
 /// object of the caller's.
 fn program_values(lines: &[String]) -> Vec<String> {
@@ -43,7 +44,37 @@ fn program_values(lines: &[String]) -> Vec<String> {
         .flat_map(|line| words(line).map(|(_, word)| word))
         .filter(|word| numbered(word))
         .map(str::to_owned)
+        .chain(
+            (lines.iter())
+                .filter_map(|line| declared_object(line))
+                .filter(|name| of_the_printer(name))
+                .map(str::to_owned),
+        )
         .collect()
+}
+
+/// The object an `extern` line declares: `table` of
+/// `extern struct s_1 (*table)[4];`.
+fn declared_object(line: &str) -> Option<&str> {
+    let line = line.trim_start().strip_prefix("extern ")?;
+    let line = line.split([';', '=']).next()?;
+    let line = match line.split_once("(*") {
+        Some((_, inner)) => inner.split(')').next()?,
+        None => line,
+    };
+    words(line.split('[').next()?).last().map(|(_, word)| word)
+}
+
+/// Whether the printer gives a name spelled like `word` to a value, a
+/// register, its own frame or an intrinsic of its own.
+fn of_the_printer(word: &str) -> bool {
+    numbered(word)
+        || register(word)
+        || word == "frame"
+        || word.starts_with("unknown_")
+        || super::literals::slot_name(word)
+        || word.starts_with("_mm_")
+        || word.ends_with("_t")
 }
 
 /// Marks the `objects` in `lines`, where there are any.
@@ -1023,18 +1054,14 @@ pub(super) fn loads(value: &str, own: &[String]) -> bool {
         || value.contains("->")
         || unary(&value, '*')
         || variables(&value).iter().any(|word| {
-            !(numbered(word)
-                // What the function received in a register.
-                || register(word)
-                || own.contains(word)
-                || word.starts_with("unknown_")
-                || word.starts_with("local_")
-                || word.starts_with("_mm_")
-                || word.ends_with("_t")
-                || matches!(
-                    word.as_str(),
-                    "float" | "double" | "__m128" | "__m128d" | "__m128i"
-                ))
+            // The program's own object, whatever its name.
+            word.ends_with(OF_PROGRAM)
+                || !(of_the_printer(word) && word != "frame"
+                    || own.contains(word)
+                    || matches!(
+                        word.as_str(),
+                        "float" | "double" | "__m128" | "__m128d" | "__m128i"
+                    ))
         })
 }
 

@@ -411,7 +411,7 @@ fn shown(
         AddressName::ImportThunk(name) => {
             if super::address_constants::stub_is_another(function, id)
                 || !super::literals::identifier(&name)
-                || super::literals::generated_name(&name)
+                || super::literals::printer_name(&name)
                 || reserved.contains(&name)
             {
                 return None;
