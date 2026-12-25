@@ -16,6 +16,11 @@ struct Job {
     int grow(int extra);
 };
 
+struct Meter {
+    virtual int read(unsigned long long at) = 0;
+    virtual int count(int *into) = 0;
+};
+
 #define API extern "C" __declspec(dllexport)
 
 int Job::grow(int extra) { return size += extra; }
@@ -64,4 +69,21 @@ API int resize(Job *j, int count) {
     if (next)
         return j->table->grow(j, next, size) + 1;
     return j->table->make(j, size) + 2;
+}
+
+// The number is passed with its upper half zero, whatever its sign.
+API int wide(Meter *m, Job *j, int least) {
+    int now = j->used, most = j->size;
+    if (most < least) {
+        j->used = now / 3;
+        return 7;
+    }
+    return m->read((unsigned)now) + 1;
+}
+
+// The address of a member, stored before it is passed.
+int *volatile kept;
+API int place(Meter *m, Job *j) {
+    kept = &j->total;
+    return m->count(&j->total) + 1;
 }

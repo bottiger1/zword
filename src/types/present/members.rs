@@ -1129,6 +1129,44 @@ impl Context<'_> {
         (most < 8).then_some(most)
     }
 
+    /// Takes the mark of an argument the callee may not take off those that
+    /// the prototype `signature` of the callee lists, in the call whose
+    /// callee ends at `after`: up to the first parameter that is no integer
+    /// or pointer, which another register passes, or value not shown.
+    pub(super) fn declared_arguments(
+        &self,
+        text: &str,
+        after: usize,
+        signature: &Signature,
+        edits: &mut Vec<LineEdit>,
+    ) {
+        const MARK: &str = "/*?*/ ";
+        if signature.variadic || self.hidden_return(signature) != Ok(None) {
+            return;
+        }
+        let Some((spans, _)) = super::argument_list(text, after) else {
+            return;
+        };
+        for ((from, to), (_, ty)) in spans.into_iter().zip(&signature.params) {
+            let integer = match self.strip(ty) {
+                Ty::Pointer { .. }
+                | Ty::Named {
+                    kind: DefKind::Enum,
+                    ..
+                } => true,
+                Ty::Base { encoding, .. } => !matches!(encoding, Encoding::Float | Encoding::Other),
+                _ => false,
+            };
+            let at = to - text[from..to].trim_start().len();
+            if !integer || text[at..to].trim() == "?" {
+                return;
+            }
+            if text[at..to].starts_with(MARK) && self.whole(at, at + MARK.len(), edits) {
+                own::replace(edits, text, at, at + MARK.len(), String::new(), "argument");
+            }
+        }
+    }
+
     /// What of the arguments of a call through a pointer reads as the
     /// prototype `signature` of what it points to says; see
     /// [`Self::virtual_calls`].

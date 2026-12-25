@@ -92,3 +92,48 @@ fn what_another_way_uses_is_a_doubtful_argument_of_an_unknown_callee() {
         }
     }
 }
+
+/// `m->read((unsigned)now)` passes `now` with its upper half zero, and
+/// `m->count(&j->total)` the address of a member. The class says that both
+/// methods take one number: no mark, and the values as they are.
+#[test]
+fn what_a_virtual_method_declares_is_no_doubtful_argument() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/member_calls");
+    let store = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("zword-virtual-calls-{}", std::process::id()));
+    let (image, debug) = (fixtures.join("job.dll"), fixtures.join("job.pdb"));
+    let (image, store) = (image.to_str().unwrap(), store.to_str().unwrap());
+    zword(&[
+        "types-load",
+        image,
+        debug.to_str().unwrap(),
+        "--store",
+        store,
+    ]);
+    let text = |function: &str, view: &[&str]| {
+        let mut arguments = vec!["decompile", image, function, "--text", "--store", store];
+        arguments.extend(view);
+        zword(&arguments)
+    };
+    for view in [&["--readable"][..], &[]] {
+        let wide = text("wide", view);
+        assert!(wide.contains("->read(m, "), "{wide}");
+        assert!(!wide.contains("/*?*/"), "{wide}");
+        // Declared signed, the variable would hand on its sign.
+        assert!(
+            wide.contains("(uint32_t)v1)") || !wide.contains(" int32_t v1"),
+            "{wide}"
+        );
+        let place = text("place", view);
+        assert!(place.contains("->count(m, "), "{place}");
+        assert!(!place.contains("/*?*/"), "{place}");
+    }
+    assert!(
+        text("place", &["--readable"]).contains("->count(m, &j->total)"),
+        "{}",
+        text("place", &["--readable"])
+    );
+    std::fs::remove_dir_all(store).unwrap();
+}

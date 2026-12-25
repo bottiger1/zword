@@ -188,6 +188,7 @@ impl Context<'_> {
                 && let Some(function) = function
                 && {
                     self.computed_pointer(text, (open, end), &function.function.signature, edits);
+                    self.declared_arguments(text, end, &function.function.signature, edits);
                     true
                 }
                 && let Some((start, stop, list)) =
