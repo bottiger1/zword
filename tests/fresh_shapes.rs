@@ -56,30 +56,18 @@ fn a_switch_far_from_its_bounds_check_has_its_cases() {
     }
 }
 
-/// `name == "..." || differ(name, "...") == 0`: the compilers keep one object
-/// for identical literals, and no other of the image has these characters
-/// (`a_string_whose_address_is_a_value_prints_as_the_address` has two). The
-/// text says that it takes them for one.
+/// `name == "..." || differ(name, "...") == 0`: the comparison is with the
+/// object the compiler put the string in, which another literal is not. The
+/// call takes that object too.
 #[test]
-fn a_string_only_one_object_has_is_compared_as_its_literal() {
+fn a_string_compared_by_address_and_passed_prints_as_the_address() {
     let store = fixtures::Scratch::new("fresh_compared");
     for image in BOTH {
         let text = text(&store.0, image, "command");
-        let code = without_comments(&text);
-        // In the ELF the first follows a jump table without a NUL between:
-        // nothing says that a string starts there, and it stays an address.
-        let known = if image == DLL {
-            assert!(!code.contains("&g_"), "{image}:\n{text}");
-            &["\"first command\"", "\"second command\""][..]
-        } else {
-            &["\"second command\""]
-        };
-        for literal in known {
-            // Compared, and given to the call.
-            assert_eq!(code.matches(*literal).count(), 2, "{image}:\n{text}");
-        }
+        assert!(!without_comments(&text).contains('"'), "{image}:\n{text}");
+        assert!(text.contains(" == (uint64_t)&g_"), "{image}:\n{text}");
         assert!(
-            text.contains("identical string literals are one object"),
+            text.contains(" /* \"second command\" */, "),
             "{image}:\n{text}"
         );
     }
