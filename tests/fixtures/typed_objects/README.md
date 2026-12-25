@@ -6,11 +6,15 @@
 `notes_o2` (`.dll` with `.pdb`) are `notes.cpp` with debug information and `notes_lib.cpp` without
 (no `/Z7`), by the same MSVC with `/Od` and `/O2`. `mirrors_o2.dll` (with
 `.pdb`) is `mirrors.cpp` and `waits_o2.dll` `waits.cpp`, by the same MSVC with `/O2`; `once_od.dll` and
-`once_o2.dll` are `once.cpp`, with `/Od` and `/O2`, and `once_o2.so` by g++ 13 with `-O2 -g`. Synthetic names only; none is
+`once_o2.dll` are `once.cpp`, with `/Od` and `/O2`, and `once_o2.so` by g++ 13 with `-O2 -g`.
+`carry_o1.dll` (with `.pdb`) and `carry_o2.so` are `carry.cpp`, by the same MSVC with `/O1` and by g++ 13 with `-O2 -g`. Synthetic names only; none is
 ever run. SHA-256:
 
 | File | SHA-256 |
 |---|---|
+| `carry_o1.dll` | `15da02f9ecdb3bd518b6b2e2dcb0c611942d87b721ab19a8fd9ca7376c9b0051` |
+| `carry_o1.pdb` | `5095b87fe7fa863d1bf15d92a6c1fc5115b6c41541b918556fc8a2080e34288c` |
+| `carry_o2.so` | `2f46d91d4a55af8f3bf961cf1f301232620beb0976ff2d0c48310224621a6c74` |
 | `mirrors_o2.dll` | `c008a77356003ff7602fad0b18320a878971d0d49592629ce0f6a43ce664cff3` |
 | `mirrors_o2.pdb` | `46da4968409faac2730850f93a27346bde669e37f3b3a74125b2ade47e8f2d34` |
 | `notes_o2.dll` | `760ee6d64afead7540aecd9d1e4479bcbb56e6a846230d21811909e8fe078896` |

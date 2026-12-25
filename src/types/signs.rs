@@ -183,6 +183,9 @@ struct Node {
     to: usize,
     kind: Kind,
     ty: Type,
+    /// `f(x)` of a function declared to return a signed 64-bit integer: the
+    /// line computes with all of the register, `ty`, and C has this.
+    call: Option<Int>,
 }
 
 /// An expression written anew.
@@ -277,7 +280,13 @@ impl Reader<'_> {
     }
 
     fn add(&mut self, from: usize, to: usize, kind: Kind, ty: Type) -> usize {
-        self.nodes.push(Node { from, to, kind, ty });
+        self.nodes.push(Node {
+            from,
+            to,
+            kind,
+            ty,
+            call: None,
+        });
         self.nodes.len() - 1
     }
 
@@ -408,10 +417,13 @@ impl Reader<'_> {
                 return self.opaque(from, to);
             };
             if close + 1 == to {
+                let first = self.nodes.len();
                 let inner = self.read(from + 1, close, depth + 1);
-                // A comment beside the value stays where it is.
+                // A comment beside the value stays where it is. Behind a
+                // compare of such a call it leaves that to be read.
+                let called = self.nodes[first..].iter().any(|node| node.call.is_some());
                 if self.text[from + 1..self.nodes[inner].from].contains("/*")
-                    || self.text[self.nodes[inner].to..close].contains("/*")
+                    || !called && self.text[self.nodes[inner].to..close].contains("/*")
                 {
                     return self.opaque(from, to);
                 }
@@ -554,7 +566,24 @@ impl Reader<'_> {
         let ty = element
             .or_else(|| self.places.place(code))
             .unwrap_or(Type::Other);
-        self.add(from, to, Kind::Path(parts), ty)
+        let register = Int {
+            bits: 64,
+            signed: false,
+        };
+        let called = code.ends_with(')');
+        let node = self.add(from, to, Kind::Path(parts), ty);
+        if let Type::Int(
+            int @ Int {
+                bits: 64,
+                signed: true,
+            },
+        ) = ty
+            && called
+        {
+            self.nodes[node].ty = Type::Int(register);
+            self.nodes[node].call = Some(int);
+        }
+        node
     }
 }
 
@@ -795,6 +824,12 @@ impl<'l> Writer<'l> {
         &self.line.text[node.from..node.to]
     }
 
+    /// The type C gives `node` as it stands.
+    fn shown(&self, node: usize) -> Type {
+        let node = self.node(node);
+        node.call.map_or(node.ty, Type::Int)
+    }
+
     /// The text of `node` with `parts` of it written anew.
     fn with(&self, node: usize, parts: &[(usize, &Out)], ty: Type, tight: bool) -> Out {
         let Node { from, to, .. } = *self.node(node);
@@ -876,7 +911,9 @@ impl<'l> Writer<'l> {
             Kind::Name => self.name(node, need),
             Kind::Group(inner) => {
                 let out = self.write(inner, need)?;
-                if out.changes > 0 && self.plain(&out) {
+                // A comment behind the value stays where it is.
+                let noted = self.line.text[self.node(inner).to..self.node(node).to].contains("/*");
+                if out.changes > 0 && self.plain(&out) && !noted {
                     return Some(out);
                 }
                 let mut whole = self.with(node, &[(inner, &out)], out.ty, true);
@@ -910,7 +947,15 @@ impl<'l> Writer<'l> {
                     written.iter().map(|(part, out)| (*part, out)).collect();
                 let mut whole = self.with(node, &parts, ty, true);
                 whole.same = true;
-                Some(whole)
+                let (Some(now), Type::Int(was)) = (self.node(node).call, ty) else {
+                    return Some(whole);
+                };
+                whole.ty = Type::Int(now);
+                whole.same = false;
+                if need.low().is_some_and(|low| low <= now.bits) {
+                    return Some(whole);
+                }
+                Some(self.cast(was, &whole, (false, true)))
             }
             Kind::Binary(operator, one, two) => self.binary(node, operator, (one, two), need),
             Kind::Choice(test, one, two) => {
@@ -1073,6 +1118,12 @@ impl<'l> Writer<'l> {
                     changes: out.changes + 1,
                     ..out.clone()
                 }
+            }
+            // Rather the other side: `(uint64_t)f(x) - 3`.
+            Kind::Number(_) => {
+                let mut out = self.cast(of, out, (false, same));
+                out.changes += 1;
+                out
             }
             _ => self.cast(of, out, (false, same)),
         });
@@ -1371,7 +1422,7 @@ impl<'l> Writer<'l> {
                 self.signed_sum(one, to) && self.signed_sum(two, to)
             }
             Kind::Number(value) => value < 1 << 31,
-            Kind::Path(_) => of(self.node(node).ty),
+            Kind::Path(_) => of(self.shown(node)),
             Kind::Name => match self.now.get(self.text(node)) {
                 Some(now) => of(Type::Int(*now)),
                 None => of(self.node(node).ty),
@@ -1437,7 +1488,7 @@ impl<'l> Writer<'l> {
         }
         let need = match self.places.argument(self.index, at, index, count) {
             Some(Type::Int(to)) => self.taken(node, to, true),
-            _ => Need::Typed,
+            _ => self.kept(node),
         };
         self.write(node, need)
     }
@@ -1465,13 +1516,23 @@ impl<'l> Writer<'l> {
         }
     }
 
+    /// What a reader takes of `node` whose type is not known. A call given
+    /// whole gives it the register, whatever the sign.
+    fn kept(&self, node: usize) -> Need {
+        match self.node(node).kind {
+            Kind::Group(inner) => self.kept(inner),
+            _ if self.node(node).call.is_some() => Need::Low(64),
+            _ => Need::Typed,
+        }
+    }
+
     /// `node`, converted to `to` as an assignment does; `declared` as in
     /// [`taken`](Self::taken).
     fn given(&mut self, node: usize, to: Type, declared: bool) -> Option<Out> {
         let need = match to {
             Type::Int(to) => self.taken(node, to, declared),
             Type::Float => Need::Same,
-            _ => Need::Typed,
+            _ => self.kept(node),
         };
         let mut out = self.write(node, need)?;
         let beside = Out {
@@ -1732,12 +1793,20 @@ pub(crate) fn settle(
             })
         })
     };
+    // `f(x) < 9` of a `long long`: the line has the register, without a sign,
+    // and no conversion yet that says so.
+    let calls = |index: usize| {
+        (lines[index].iter())
+            .flat_map(|line| &line.nodes)
+            .any(|node| node.call.is_some())
+    };
     let mut out = HashMap::new();
     for (index, was) in text.lines.iter().enumerate() {
         if let Some(Some(new)) = write(index, &now, &stated)
             && new.text != *was
             && (new.casts <= conversions_of(&lines[index]) && new.changes > 0
                 || having_changed(&codes[index], &now)
+                || calls(index)
                 || wraps(index, &now, &stated))
         {
             out.insert(index, new.text);
@@ -1775,7 +1844,7 @@ mod tests {
             match text {
                 "s->n" | "s->m" | "g_n" => int(32, true),
                 "s->u" => int(32, false),
-                "s->w" => int(64, true),
+                "s->w" | "wide(s)" => int(64, true),
                 "s->c" => int(8, true),
                 "s->x" => Some(Type::Float),
                 _ => None,
@@ -1802,6 +1871,42 @@ mod tests {
         (lines.iter().enumerate())
             .map(|(index, line)| written.get(&index).cloned().unwrap_or((*line).to_owned()))
             .collect()
+    }
+
+    /// The stored text has the register a call returns, 64 bits without a
+    /// sign: `seen(wide(s) < 1)` is `cmp rax, 1; setb`. `wide` returns a
+    /// `long long`, so C compares, divides, shifts right and widens it as
+    /// signed unless the text says otherwise.
+    #[test]
+    fn a_call_that_returns_a_long_long_is_the_register() {
+        for (stored, shown) in [
+            ("v = wide(s) < 1;", "v = (uint64_t)wide(s) < 1;"),
+            ("v = (int64_t)wide(s) < 1;", "v = wide(s) < 1;"),
+            ("if (wide(s) > 9) {", "if ((uint64_t)wide(s) > 9) {"),
+            (
+                "if (wide(s) - 3 <= 6) {",
+                "if ((uint64_t)wide(s) - 3 <= 6) {",
+            ),
+            (
+                "v = 0 - (s->u < wide(s) /* note */);",
+                "v = 0 - (s->u < (uint64_t)wide(s) /* note */);",
+            ),
+            ("v = wide(s) / 3;", "v = (uint64_t)wide(s) / 3;"),
+            ("v = wide(s) >> 3;", "v = (uint64_t)wide(s) >> 3;"),
+            ("v = (int64_t)wide(s) >> 3;", "v = wide(s) >> 3;"),
+            ("s->x = (float)wide(s);", "s->x = (float)(uint64_t)wide(s);"),
+            ("s->x = (float)(int64_t)wide(s);", "s->x = (float)wide(s);"),
+            // The same either way.
+            ("v = wide(s) == 1;", "v = wide(s) == 1;"),
+            ("if (wide(s)) {", "if (wide(s)) {"),
+            ("v = wide(s);", "v = wide(s);"),
+            ("s->n = wide(s);", "s->n = wide(s);"),
+            ("seen(wide(s));", "seen(wide(s));"),
+            ("return wide(s);", "return wide(s);"),
+        ] {
+            let lines = settled("int64_t", &["    uint64_t v;", &format!("    {stored}")]);
+            assert_eq!(lines[1].trim(), shown, "{stored}");
+        }
     }
 
     /// A local that is only compared, divided and shifted as an `int` is
@@ -2235,7 +2340,9 @@ mod tests {
 
     impl Value<'_> {
         fn of(&mut self, node: usize) -> Option<i128> {
-            let Node { from, to, kind, ty } = self.line.nodes[node].clone();
+            let Node {
+                from, to, kind, ty, ..
+            } = self.line.nodes[node].clone();
             // An address is a number of 64 bits here.
             let whole = Int {
                 bits: 64,

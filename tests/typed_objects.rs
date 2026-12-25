@@ -297,6 +297,31 @@ fn a_copy_older_than_its_member_stays_a_variable() {
     }
 }
 
+/// `tests/fixtures/typed_objects/carry.cpp`: the carry flag compares all of
+/// what `balance` returns, a `long long`, without a sign. The text says so,
+/// or a balance below 0 would come out as none; the signed ones need no word.
+#[test]
+fn an_unsigned_compare_of_a_signed_result_says_so() {
+    for (image, function, shown) in [
+        (
+            "carry_o1.dll",
+            "settled_mask",
+            "((uint64_t)balance(of) > 0)",
+        ),
+        ("carry_o1.dll", "above", "((uint64_t)balance(of) > 9)"),
+        ("carry_o1.dll", "within", "(uint64_t)balance(of) - 3 <= 6 "),
+        ("carry_o1.dll", "in_debt", "return balance(of) < 0 ? 7 : 3;"),
+        ("carry_o1.dll", "few", "return balance(of) <= 9 ? 7 : 3;"),
+        ("carry_o2.so", "settled_mask", "((uint64_t)balance(of) > 0)"),
+        ("carry_o2.so", "above", "((uint64_t)balance(of) > 9)"),
+        ("carry_o2.so", "within", "((uint64_t)balance(of) - 3 < 7)"),
+        ("carry_o2.so", "few", "(balance(of) <= 9)"),
+    ] {
+        let text = Fixture::typed(image).text(function, &["--no-pdb", "--readable"]);
+        assert!(text.contains(shown), "{image} {function}:\n{text}");
+    }
+}
+
 /// `share` reads `queue.count` once where the text without the variable reads
 /// it twice, and another thread's store between the two would show: the header
 /// says that there is none. A text that reads it as often as the code says
