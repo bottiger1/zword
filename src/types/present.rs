@@ -16206,6 +16206,34 @@ mod tests {
                 ],
                 None,
             ),
+            // The read stands before the next value, on no way there.
+            (
+                "void",
+                &[
+                    "    v1 = 5;",
+                    "    if (rdi != 0) {",
+                    "        v1 = sub_2700(3);",
+                    "        return v1;",
+                    "    }",
+                    "    sub_2800(v1);",
+                    "    v1 = sub_2700(3);",
+                    "    return v1;",
+                ],
+                None,
+            ),
+            (
+                "void",
+                &[
+                    "    v1 = 5;",
+                    "    if (rdi != 0) {",
+                    "        v1 = sub_2700(3);",
+                    "    }",
+                    "    sub_2800(v1);",
+                    "    v1 = sub_2700(3);",
+                    "    return v1;",
+                ],
+                Some(VOID_RESULT),
+            ),
             (
                 "int",
                 &["    v1 = sub_2700(3);", "    return /*?*/ v1;"],

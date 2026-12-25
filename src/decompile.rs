@@ -119,6 +119,7 @@ pub mod return_uses;
 pub(crate) mod rides;
 pub mod rules;
 pub mod sccp;
+mod shared_ends;
 pub mod simplify;
 pub mod ssa_build;
 mod stack;

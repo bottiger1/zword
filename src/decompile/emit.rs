@@ -8948,6 +8948,54 @@ fn finish_in_order(
     tree
 }
 
+/// The tree with the tails several arms end in written once after them
+/// (`shared_ends`); `None` where there are
+/// none or the text would be harder to read. For the layout already chosen:
+/// which one that is does not depend on this.
+pub(super) fn ends_shared(function: &Function, calls: &CallTable, tree: &Tree) -> Option<Tree> {
+    if !super::shared_ends::repeated(&tree.nodes) {
+        return None;
+    }
+    let silent = |value| left_out_call(function, calls, value);
+    let tested = tested_results(function, &tree.var_of);
+    let folds = |statement: &Stmt| folds_in_test(function, &tested, statement);
+    let rides = |statement: &Stmt, cond: &Cond| {
+        may_ride(function, &tree.var_of, &tree.riders, statement, cond)
+    };
+    let returned = |statement: &Stmt, block| {
+        returned_in_place(
+            function,
+            calls,
+            (&tree.var_of, &tree.kind, &tree.returned),
+            statement,
+            block,
+        )
+    };
+    let ends = super::shared_ends::Ends {
+        function,
+        used: &tree.label_used,
+        lines: &super::structure_merge::Lines {
+            silent: &silent,
+            folds: &folds,
+            rides: &rides,
+            returned: &returned,
+        },
+        tests: std::cell::Cell::new(0),
+        gone: std::cell::Cell::new(0),
+    };
+    let mut nodes = tree.nodes.clone();
+    let gone = ends.shared(&mut nodes);
+    if gone == 0 {
+        return None;
+    }
+    let mut shared = tree.clone();
+    shared.nodes = nodes;
+    shared.lines.set(None);
+    shared.unshortened = None;
+    (deep_rank(function, calls, &shared).cost.0 < deep_rank(function, calls, tree).cost.0 + gone)
+        .then_some(shared)
+}
+
 /// The blocks an indirect jump or another non-branch terminator may
 /// reach: their labels stay named.
 fn indirect_targets(function: &Function) -> Vec<bool> {

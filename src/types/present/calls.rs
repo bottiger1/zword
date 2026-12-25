@@ -1988,7 +1988,7 @@ impl Context<'_> {
             let read =
                 reads.iter().any(|&read| match next {
                     Some(next) => {
-                        (index..=next).contains(&read)
+                        (index..=next).contains(&read) && order.reaches(codes, index, read)
                             || order.blocks.iter().zip(&order.loops).any(
                                 |(&(open, close), &looped)| {
                                     looped

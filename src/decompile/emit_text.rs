@@ -10084,6 +10084,11 @@ fn emit_once(
             ir, function, calls, summary, profile, record, types, &switches, &refusals, tree,
         )
     };
+    let share = |tree: &Tree| {
+        profile
+            .has_readable_structure()
+            .then(|| emit::ends_shared(function, calls, tree))?
+    };
     let mut failed = Vec::new();
     for round in 0..=MAX_RIDE_ROUNDS {
         let riders = if profile.has_readable_structure() && round < MAX_RIDE_ROUNDS {
@@ -10091,7 +10096,8 @@ fn emit_once(
         } else {
             Riders::None
         };
-        match emit_laid_out(build(riders)?, &render)? {
+        let (printed, shared) = emit_laid_out(build(riders)?, &render, &share)?;
+        match printed {
             // The layout that counts on rides is another one, and may copy
             // more for them than they save.
             Printed::Text(text) if text.0.stats.rides != 0 => {
@@ -10099,18 +10105,20 @@ fn emit_once(
                 let partial = text.0.decompilation.status != DecompilationStatus::Complete
                     && !partial_in_any_layout(function);
                 if !partial && text.0.decompilation.lines.len() > MAX_COMPARED_LINES {
-                    return Ok(*text);
+                    return Ok(with_shared_ends(*text, shared, &render));
                 }
                 let tree = build(Riders::None)?;
                 if !partial && emit::surely_pays(function, calls, &text.0.tree, &tree) {
-                    return Ok(*text);
+                    return Ok(with_shared_ends(*text, shared, &render));
                 }
-                return Ok(match emit_laid_out(tree, &render) {
-                    Ok(Printed::Text(plain)) if !pays(&text.0, &plain.0) => *plain,
-                    _ => *text,
+                return Ok(match emit_laid_out(tree, &render, &share) {
+                    Ok((Printed::Text(plain), shared)) if !pays(&text.0, &plain.0) => {
+                        with_shared_ends(*plain, shared, &render)
+                    }
+                    _ => with_shared_ends(*text, shared, &render),
                 });
             }
-            Printed::Text(text) => return Ok(*text),
+            Printed::Text(text) => return Ok(with_shared_ends(*text, shared, &render)),
             Printed::Unridden(vars) => failed.extend(vars),
         }
     }
@@ -10131,33 +10139,78 @@ fn pays(text: &Emitted, plain: &Emitted) -> bool {
     emit::shortening_pays(lines(plain) - lines(text), added, gotos)
 }
 
+/// A layout with the tails several arms end in written once behind them
+/// ([`emit::ends_shared`]).
+type Shared = Option<Tree>;
+
+/// The text chosen for a function, or that of its layout with shared ends:
+/// where that is as complete, needs no more jumps and no more lines (a test
+/// printed for several arms may have come apart), and says something fewer
+/// times. The printer joins some copies itself, `a || b` for two arms of one
+/// body: the shared ends would only turn such a test around.
+fn with_shared_ends(
+    text: (Emitted, Option<Recorded>),
+    shared: Shared,
+    render: &dyn Fn(Tree) -> Result<Printed, EmitError>,
+) -> (Emitted, Option<Recorded>) {
+    let Some(tree) = shared else {
+        return text;
+    };
+    let Ok(Printed::Text(other)) = render(tree) else {
+        return text;
+    };
+    // Lines, and those of them that hold a statement.
+    let size = |emitted: &Emitted| {
+        let lines = &emitted.decompilation.lines;
+        let says = |line: &&SourceLine| {
+            let text = line.text.trim();
+            !text.is_empty() && !text.starts_with('}') && text != "break;"
+        };
+        (lines.len(), lines.iter().filter(says).count())
+    };
+    let (before, after) = (size(&text.0), size(&other.0));
+    if other.0.decompilation.status == text.0.decompilation.status
+        && emit::more_gotos(&other.0.tree, &text.0.tree) <= 0
+        && after.0 <= before.0
+        && after != before
+        && after.1 <= before.1
+    {
+        *other
+    } else {
+        text
+    }
+}
+
 /// The text of a tree, or of the one made without the shortening passes
-/// (`Tree::unshortened`).
+/// (`Tree::unshortened`), and the tree that `share` makes of the one printed.
 fn emit_laid_out(
     mut tree: Tree,
     render: &dyn Fn(Tree) -> Result<Printed, EmitError>,
-) -> Result<Printed, EmitError> {
+    share: &dyn Fn(&Tree) -> Shared,
+) -> Result<(Printed, Shared), EmitError> {
     let unshortened = tree.unshortened.take();
+    let shared = share(&tree);
     let shortened = match (render(tree)?, &unshortened) {
         (Printed::Text(text), Some(_)) => text,
-        (printed, _) => return Ok(printed),
+        (printed, _) => return Ok((printed, shared)),
     };
     let Some(plain) = unshortened else {
-        return Ok(Printed::Text(shortened));
+        return Ok((Printed::Text(shortened), shared));
     };
     // A tail printed once, or a cleanup chain behind one label, stays only
     // where the finished text is shorter by more lines than its jumps and
     // depth cost (`emit::shortening_pays`): tests the printer joins (`a || b`, `a && b`) can
     // make the copies print shorter than the tree suggests.
+    let of_plain = share(&plain);
     let plain = match render(*plain) {
         Ok(Printed::Text(text)) => text,
-        Ok(unridden) => return Ok(unridden),
-        Err(_) => return Ok(Printed::Text(shortened)),
+        Ok(unridden) => return Ok((unridden, None)),
+        Err(_) => return Ok((Printed::Text(shortened), shared)),
     };
     if pays(&shortened.0, &plain.0) {
-        Ok(Printed::Text(shortened))
+        Ok((Printed::Text(shortened), shared))
     } else {
-        Ok(Printed::Text(plain))
+        Ok((Printed::Text(plain), of_plain))
     }
 }
 
