@@ -11,6 +11,7 @@ struct Table {
     int (*long_mixed)(Object *, int, float, int, int, int, int);
     int (*widened)(Object *, int, float, int, double, int);
     int (*scaled)(Object *, float, float, int);
+    int (*with_table)(Object *, const Table *, int);
 };
 struct Object {
     const Table *table;
@@ -59,4 +60,23 @@ API int computed_before(Object *o, float f, float g, int k) {
 // It passes the number received in xmm2 and, as a double, on the stack.
 API int widened(Object *o, int i, float f) {
     return o->table->widened(o, i, f, 2, f, i + 5) + 1;
+}
+
+// The table itself is the second argument. The function also received a
+// number in xmm1, which it stores; the table is copied into rdx for the call.
+API int passes_table(Object *o, float f) {
+    o->weight = f;
+    return o->table->with_table(o, o->table, 7) + 1;
+}
+
+// The same through a method that the class declares.
+struct Method {
+    virtual int first() = 0;
+    virtual int with_table(const void *, int) = 0;
+    int count;
+    float weight;
+};
+API int passes_vtable(Method *m, float f) {
+    m->weight = f;
+    return m->with_table(*(void **)m, 7) + 1;
 }

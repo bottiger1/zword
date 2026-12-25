@@ -95,7 +95,8 @@ fn what_another_way_uses_is_a_doubtful_argument_of_an_unknown_callee() {
 
 /// `m->read((unsigned)now)` passes `now` with its upper half zero, and
 /// `m->count(&j->total)` the address of a member. The class says that both
-/// methods take one number: no mark, and the values as they are.
+/// methods take one number: no mark, and the values as they are. So does
+/// `m->scaled(by)`, where XMM1 holds a number the function received.
 #[test]
 fn what_a_virtual_method_declares_is_no_doubtful_argument() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/member_calls");
@@ -130,6 +131,10 @@ fn what_a_virtual_method_declares_is_no_doubtful_argument() {
         assert!(place.contains("->count(m, "), "{place}");
         assert!(!place.contains("/*?*/"), "{place}");
     }
+    let scale = text("scale", &["--readable"]);
+    assert!(scale.contains("->scaled(m, v1)"), "{scale}");
+    let untyped = zword(&["decompile", image, "scale", "--no-pdb", "--text"]);
+    assert!(untyped.contains(", /*?*/ v1 /* or xmm1 */)"), "{untyped}");
     assert!(
         text("place", &["--readable"]).contains("->count(m, &j->total)"),
         "{}",

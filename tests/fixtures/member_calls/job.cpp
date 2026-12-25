@@ -19,6 +19,7 @@ struct Job {
 struct Meter {
     virtual int read(unsigned long long at) = 0;
     virtual int count(int *into) = 0;
+    virtual int scaled(int by) = 0;
 };
 
 #define API extern "C" __declspec(dllexport)
@@ -87,3 +88,16 @@ API int place(Meter *m, Job *j) {
     kept = &j->total;
     return m->count(&j->total) + 1;
 }
+
+// edx still holds `limit * 3`, which the function computed for itself and
+// passes, and xmm1 the number it received and compares.
+extern "C" int _fltused = 0;
+#pragma optimize("s", on)
+int sum;
+API int scale(Meter *m, float from, int limit) {
+    int by = limit * 3;
+    if (by > 77)
+        sum = by;
+    return limit + m->scaled(by) + (from > 0.5f);
+}
+#pragma optimize("", on)

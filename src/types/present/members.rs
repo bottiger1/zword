@@ -400,6 +400,7 @@ impl Context<'_> {
                 }
                 self.computed_pointer(text, (call.start, call.end), &call.signature, edits);
             }
+            self.declared_arguments(text, call.end, &call.signature, edits);
             let callee = flow::Called::Entry(call.offset);
             if let Some((from, to, list)) = self.pointed_arguments(
                 text,
@@ -1129,10 +1130,11 @@ impl Context<'_> {
         (most < 8).then_some(most)
     }
 
-    /// Takes the mark of an argument the callee may not take off those that
+    /// Takes the marks of an argument the callee may not take off those that
     /// the prototype `signature` of the callee lists, in the call whose
-    /// callee ends at `after`: up to the first parameter that is no integer
-    /// or pointer, which another register passes, or value not shown.
+    /// callee ends at `after`: `/*?*/ v1 /* or xmm1 */` is `v1` where the
+    /// parameter is an integer or a pointer. A parameter that is neither
+    /// moves the integers after it under System V.
     pub(super) fn declared_arguments(
         &self,
         text: &str,
@@ -1141,6 +1143,7 @@ impl Context<'_> {
         edits: &mut Vec<LineEdit>,
     ) {
         const MARK: &str = "/*?*/ ";
+        const OTHER: &str = " /* or xmm";
         if signature.variadic || self.hidden_return(signature) != Ok(None) {
             return;
         }
@@ -1148,7 +1151,8 @@ impl Context<'_> {
             return;
         };
         for ((from, to), (_, ty)) in spans.into_iter().zip(&signature.params) {
-            let integer = match self.strip(ty) {
+            let stripped = self.strip(ty);
+            let integer = match &stripped {
                 Ty::Pointer { .. }
                 | Ty::Named {
                     kind: DefKind::Enum,
@@ -1158,11 +1162,24 @@ impl Context<'_> {
                 _ => false,
             };
             let at = to - text[from..to].trim_start().len();
-            if !integer || text[at..to].trim() == "?" {
+            if text[at..to].trim() == "?" || !integer && self.abi.name != "win64" {
                 return;
             }
-            if text[at..to].starts_with(MARK) && self.whole(at, at + MARK.len(), edits) {
-                own::replace(edits, text, at, at + MARK.len(), String::new(), "argument");
+            if !integer {
+                continue;
+            }
+            let mut take = |from: usize, to: usize| {
+                if self.whole(from, to, edits) {
+                    own::replace(edits, text, from, to, String::new(), "argument");
+                }
+            };
+            if text[at..to].starts_with(MARK) {
+                take(at, at + MARK.len());
+            }
+            if let Some(note) = text[at..to].rfind(OTHER).map(|note| at + note)
+                && text[note..to].trim_end().ends_with("*/")
+            {
+                take(note, note + text[note..to].trim_end().len());
             }
         }
     }

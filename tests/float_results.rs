@@ -224,45 +224,55 @@ fn a_number_below_an_integer_argument_is_named_beside_a_leftover() {
 }
 
 /// `f` came in XMM2 and is passed on as it came. MSVC loads the table into
-/// R8 because the call does not pass that register: the function reads `f`
-/// itself, so the third argument is that number, not the table.
+/// R8 and calls through it there: R8 or XMM2 may pass the third argument, and
+/// the function reads `f` itself. Both are named, and neither replaces the
+/// other.
 #[test]
-fn a_received_number_is_passed_and_not_the_table_beside_it() {
+fn a_received_number_is_named_beside_the_table() {
     const TABLE: &str = "float_results/table_calls.dll";
     let store = fixtures::Scratch::new("float_results_handed_table");
-    let shown = |function: &str| exports::body(&exports::decompile(&store.0, TABLE, function, &[]));
-    for (function, call) in [
-        // The store keeps the parameter a register of 128 bits.
-        (
-            "stored_received",
-            "(rcx, rdx, /*float*/ _mm_cvtss_f32((__m128)xmm2), 2, ",
-        ),
-        ("widened", "(rcx, rdx, /*float*/ xmm2, 2, "),
-    ] {
-        let text = shown(function);
-        assert!(text.contains(call), "{text}");
-        // What it rests on is said once, and names the call.
-        assert_eq!(
-            text.matches("takes the floating-point argument this function received")
-                .count(),
-            1,
+    let text = |function: &str| exports::body(&exports::decompile(&store.0, TABLE, function, &[]));
+    for function in ["stored_received", "widened"] {
+        let text = text(function);
+        assert!(
+            text.contains("(rcx, rdx, /*?*/ v1 /* or xmm2 */, 2, "),
             "{text}"
         );
+        assert!(!text.contains("takes the floating-point"), "{text}");
     }
     // Nothing here says that XMM2 holds a number: the table stays, and the
     // text says what it may be instead.
-    let text = shown("table_in_r8");
-    assert!(text.contains("(rcx, rdx, v1, 2, "), "{text}");
+    let shown = text("table_in_r8");
+    assert!(shown.contains("(rcx, rdx, v1, 2, "), "{shown}");
     assert_eq!(
-        text.matches("instead of the address of the call's table shown (at 0x")
+        shown
+            .matches("instead of the address of the call's table shown (at 0x")
             .count(),
         1,
-        "{text}"
+        "{shown}"
     );
     // R8 was written for the call, or XMM2 by the function itself.
     for function in ["stored_beside", "stored_number"] {
-        let text = shown(function);
-        assert!(!text.contains("of the call's table"), "{text}");
+        let shown = text(function);
+        assert!(!shown.contains("of the call's table"), "{shown}");
+    }
+}
+
+/// `with_table(o, o->table, 7)`: `mov rdx, rax` and `call [rax + 0xc8]` say
+/// that the table is an argument, whatever the function received in XMM1.
+#[test]
+fn a_table_copied_for_the_call_is_passed() {
+    let store = fixtures::Scratch::new("float_results_passed_table");
+    for function in ["passes_table", "passes_vtable"] {
+        for view in [&[][..], &["--readable"]] {
+            let answer =
+                exports::decompile(&store.0, "float_results/table_calls.dll", function, view);
+            let text = exports::body(&answer);
+            assert!(text.contains(", v1, 7)"), "{text}");
+            assert!(!text.contains("/*?*/ v1"), "{text}");
+            assert!(!text.contains("xmm1 */"), "{text}");
+            assert!(!text.contains("of the call's table"), "{text}");
+        }
     }
 }
 

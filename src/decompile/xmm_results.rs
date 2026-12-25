@@ -2189,6 +2189,69 @@ pub(crate) fn call_slot(instruction: &InstructionIr) -> Option<u64> {
     })
 }
 
+/// By the address of each call (or jump) through a pointer in memory: the
+/// register the address of the pointer is in, `r8` for `call [r8 + 0x80]` and
+/// for `mov rax, [r8 + 0x80]; call rax` in one block.
+pub(crate) fn table_registers(ir: &FunctionIr) -> BTreeMap<u64, String> {
+    use crate::ir::{Location, Value};
+    let through = |value: &Value| match value {
+        Value::Read { location } => match location.as_ref() {
+            Location::Memory { address, .. } if address.index.is_none() => {
+                address.base.as_ref().map(|base| base.root.to_string())
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut out = BTreeMap::new();
+    for block in &ir.blocks {
+        for (index, instruction) in block.instructions.iter().enumerate() {
+            let target = instruction.effects.iter().find_map(|effect| match effect {
+                Effect::Call {
+                    target: ControlTarget::Indirect { value },
+                }
+                | Effect::AbiCall {
+                    target: ControlTarget::Indirect { value },
+                    ..
+                }
+                | Effect::Branch {
+                    target: ControlTarget::Indirect { value },
+                    condition: None,
+                } => Some(value),
+                _ => None,
+            });
+            let Some(target) = target else {
+                continue;
+            };
+            let table = through(target).or_else(|| {
+                let Value::Read { location } = target else {
+                    return None;
+                };
+                let Location::Register { slice } = location.as_ref() else {
+                    return None;
+                };
+                block.instructions[..index]
+                    .iter()
+                    .rev()
+                    .find_map(|earlier| {
+                        earlier.effects.iter().find_map(|effect| match effect {
+                            Effect::Write {
+                                destination: Location::Register { slice: written },
+                                value,
+                                ..
+                            } if written.root == slice.root => Some(through(value)),
+                            _ => None,
+                        })
+                    })?
+            });
+            if let Some(table) = table {
+                out.insert(instruction.address, table);
+            }
+        }
+    }
+    out
+}
+
 /// The slot an unconditional jump through a pointer at a fixed address
 /// loads its target from ([`pointer_slot`]).
 fn jump_slot(instruction: &InstructionIr) -> Option<u64> {

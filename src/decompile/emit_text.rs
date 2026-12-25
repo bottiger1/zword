@@ -8552,30 +8552,21 @@ impl Printer<'_> {
                 "a call of a function with no known prototype may also take {kind}arguments this function received"
             ));
         }
-        // A number this function received and an XMM argument register still
-        // holds at the call, where the integer register of the position
-        // holds a leftover: which of them the text shows.
-        for (number, clause) in [
-            (
-                super::calls::ReceivedNumber::Shown,
-                "a call of a function with no known prototype takes the floating-point argument this function received, not the address of the call's table in the integer register of the position",
-            ),
-            (
-                super::calls::ReceivedNumber::Possible,
-                "a call of a function with no known prototype may take a floating-point argument this function received instead of the address of the call's table shown",
-            ),
-        ] {
-            let mut calls: Vec<u64> = (self.calls.calls.iter())
-                .filter(|call| call.received.contains(&number))
-                .filter_map(|call| self.function.insns.get(call.instruction as usize))
-                .map(|insn| insn.address)
-                .collect();
-            calls.sort_unstable();
-            calls.dedup();
-            if !calls.is_empty() {
-                let calls: Vec<String> = calls.iter().map(|at| format!("{at:#x}")).collect();
-                parts.push(format!("{clause} (at {})", calls.join(", ")));
-            }
+        // Nothing says whether the function received a number in the XMM
+        // register beside the table a call is shown with.
+        let mut calls: Vec<u64> = (self.calls.calls.iter())
+            .filter(|call| call.table_or_number)
+            .filter_map(|call| self.function.insns.get(call.instruction as usize))
+            .map(|insn| insn.address)
+            .collect();
+        calls.sort_unstable();
+        calls.dedup();
+        if !calls.is_empty() {
+            let calls: Vec<String> = calls.iter().map(|at| format!("{at:#x}")).collect();
+            parts.push(format!(
+                "a call through a table may take a floating-point argument this function received instead of the address of the call's table shown (at {})",
+                calls.join(", ")
+            ));
         }
         // What the inferred-types layer's frame names rest on. Only while
         // the body prints such a name (`settle_assumptions`).
