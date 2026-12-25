@@ -38,7 +38,12 @@ fn a_loaded_number_that_is_compared_is_returned() {
     let store = fixtures::Scratch::new("float_results_weight");
     let text = text(&store.0, "item_weight");
     assert!(text.contains("float item_weight("), "{text}");
-    assert_eq!(text.matches("return v1;").count(), 3, "{text}");
+    // The three ends share one return; each path sets the value first.
+    assert_eq!(text.matches("return v1;").count(), 1, "{text}");
+    assert!(!text.contains("return;"), "{text}");
+    for value in ["v1 = xmm1;", "v1 = v2;", "v1 = xmm1 * rcx[2] + 1.0f"] {
+        assert!(text.contains(value), "{value}\n{text}");
+    }
 }
 
 /// What a store or a comparison left in XMM0 is no result.
