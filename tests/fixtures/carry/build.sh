@@ -4,6 +4,8 @@ set -e
 cd "$(dirname "$0")"
 gcc-14 -O2 -fPIC -shared -nostdlib -o carry_old.so carry.c
 gcc-14 -O2 -fPIC -shared -nostdlib -DNEXT -o carry_new.so carry.c
+# The first with debug information.
+gcc-14 -O2 -fPIC -shared -nostdlib -g -ffile-prefix-map="$PWD"=. -o carry_debug.so carry.c
 g++-14 -O2 -fPIC -shared -nostartfiles -o siblings_old.so siblings.cpp
 g++-14 -O2 -fPIC -shared -nostartfiles -DNEXT -o siblings_new.so siblings.cpp
 # Where cl is (without folding, which would leave one of each two twins):

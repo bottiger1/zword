@@ -9,10 +9,11 @@
 //! has is never replaced.
 //!
 //! The entries are written as one revision, each with the source, author and
-//! time it had. A [`REVIEW`] entry marks what needs a check, and an
+//! time it had. Whatever was not carried as it was has a [`REVIEW`] entry
+//! (see [`super::review`]), so that nothing of the old build is lost, and an
 //! [`ORIGIN`] entry records the build the revision came from.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value, json};
@@ -24,12 +25,15 @@ use super::{
     parse_address_key, tools,
 };
 use crate::{
-    bindiff::carry::{Carrier, Counterpart},
+    bindiff::carry::{Carrier, Counterpart, MovedMember},
     image::Image,
     interop,
     onecall::{Session, hex},
     patch,
-    types::store as types,
+    types::{
+        model::{DefKind, Ty, TypeDef},
+        store as types,
+    },
 };
 
 /// What needs a look after a carry. Key `<old binary, 16 digits>/<kind>/<old
@@ -48,6 +52,10 @@ pub const MAX_LIMIT: usize = 256;
 /// Bytes of an old value a review entry repeats; a longer one is given by
 /// its digest and stays in the old build's set.
 const MAX_REVIEWED_VALUE: usize = 48 * 1024;
+/// Rows of moved members a review entry holds, and functions of each.
+const MAX_SHIFTS: usize = 32;
+const MAX_EXAMPLES: usize = 4;
+const FROM_DEBUG_FILE: &str = "from_debug_file";
 /// Numbers below this are not read as addresses in a text.
 const MIN_TEXT_ADDRESS: u64 = 0x1000;
 
@@ -139,6 +147,10 @@ struct Item<'a> {
     kept: Option<Value>,
     /// Whether an earlier carry left a [`REVIEW`] entry of it.
     reviewed: bool,
+    /// The types it uses that make it need a check.
+    types: Vec<String>,
+    /// The members of a type that moved.
+    shifts: Option<Value>,
 }
 
 impl<'a> Item<'a> {
@@ -155,6 +167,8 @@ impl<'a> Item<'a> {
             matched: None,
             kept: None,
             reviewed: false,
+            types: Vec::new(),
+            shifts: None,
         }
     }
 
@@ -222,6 +236,12 @@ impl<'a> Item<'a> {
         }
         if let Some(kept) = &self.kept {
             row["kept_value"] = kept.clone();
+        }
+        if !self.types.is_empty() {
+            row["types"] = json!(self.types);
+        }
+        if let Some(shifts) = &self.shifts {
+            row["shifts"] = shifts.clone();
         }
     }
 }
@@ -296,6 +316,197 @@ fn names_address(text: &str, image: &Image) -> bool {
             })
         })
     })
+}
+
+/// The [`REVIEW`] key that stands for all entries of one debug file, which
+/// has too many for one each, where the item is one of them.
+fn debug_file_key(old: &str, item: &Item<'_>) -> Option<String> {
+    (item.reason == FROM_DEBUG_FILE).then(|| {
+        let value = types::unpack(&item.entry.value);
+        let file = &value["debug_file"];
+        let file = file
+            .as_str()
+            .map_or_else(|| file.to_string(), str::to_owned);
+        review_key(old, FROM_DEBUG_FILE, &file)
+    })
+}
+
+/// How many entries of the old build each debug file gave, by review key.
+fn debug_files(old: &str, items: &[Item<'_>]) -> BTreeMap<String, usize> {
+    let mut files = BTreeMap::new();
+    for key in items.iter().filter_map(|item| debug_file_key(old, item)) {
+        *files.entry(key).or_default() += 1;
+    }
+    files
+}
+
+/// The types a type names, by value alone or behind pointers too.
+fn named_types(ty: &Ty, pointers: bool, out: &mut Vec<(DefKind, String)>) {
+    match ty {
+        Ty::Named { kind, name } => out.push((*kind, name.clone())),
+        Ty::Pointer { to, .. } if pointers => named_types(to, pointers, out),
+        Ty::Array { of, .. } => named_types(of, pointers, out),
+        Ty::Qualified { ty, .. } => named_types(ty, pointers, out),
+        Ty::Function(signature) if pointers => {
+            named_types(&signature.ret(), pointers, out);
+            for (_, ty) in &signature.params {
+                named_types(ty, pointers, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn def_kind(kind: &str) -> Option<DefKind> {
+    match kind {
+        types::STRUCT => Some(DefKind::Struct),
+        types::UNION => Some(DefKind::Union),
+        types::ENUM => Some(DefKind::Enum),
+        types::TYPEDEF => Some(DefKind::Typedef),
+        _ => None,
+    }
+}
+
+/// The types an entry names: those a signature or a variable is made of, and
+/// those that lie in a structure or that a typedef stands for.
+fn types_of(item: &Item<'_>) -> Vec<(DefKind, String)> {
+    let mut out = Vec::new();
+    let value = &item.entry.value;
+    match item.kind {
+        types::SIGNATURE => {
+            if let Ok(signature) = types::signature_from_json(value) {
+                named_types(&Ty::Function(Box::new(signature)), true, &mut out);
+            }
+        }
+        types::VARIABLE => {
+            if let Ok(ty) = types::ty_from_json(&types::unpack(value)["type"]) {
+                named_types(&ty, true, &mut out);
+            }
+        }
+        _ => {
+            if let Some(def) = definition(item) {
+                for field in &def.fields {
+                    named_types(&field.ty, false, &mut out);
+                }
+                if let Some(target) = &def.target {
+                    named_types(target, true, &mut out);
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn definition(item: &Item<'_>) -> Option<TypeDef> {
+    types::def_from_json(def_kind(item.kind)?, item.key, &item.entry.value).ok()
+}
+
+/// Mark what rests on a type whose members moved, and on one the new build
+/// defines another way. A type is never changed here: which member was added
+/// is for the reader to say.
+fn mark_types(builds: &Builds<'_, '_>, items: &mut [Item<'_>]) {
+    let uses: Vec<Vec<(DefKind, String)>> = items.iter().map(types_of).collect();
+    // What the typedefs stand for, and what lies in each structure.
+    let mut within: HashMap<(DefKind, String), Vec<(DefKind, String)>> = HashMap::new();
+    for (item, uses) in items.iter().zip(&uses) {
+        if let Some(kind) = def_kind(item.kind) {
+            within.insert((kind, item.key.to_owned()), uses.clone());
+        }
+    }
+    let reached = |uses: &[(DefKind, String)]| {
+        let mut all = BTreeSet::new();
+        let mut ahead = uses.to_vec();
+        while let Some(one) = ahead.pop() {
+            if let Some(more) = within.get(&one)
+                && !all.contains(&one)
+            {
+                ahead.extend(more.iter().cloned());
+            }
+            all.insert(one);
+        }
+        all
+    };
+    // The members that moved in the functions that use a type.
+    let mut moved: HashMap<(DefKind, String), BTreeMap<MovedMember, Vec<u64>>> = HashMap::new();
+    let mut known: HashMap<u64, Vec<MovedMember>> = HashMap::new();
+    for (item, uses) in items.iter().zip(&uses) {
+        if !matches!(item.kind, types::SIGNATURE | types::VARIABLE) || uses.is_empty() {
+            continue;
+        }
+        let Some(address) = item.address() else {
+            continue;
+        };
+        let members = known
+            .entry(address)
+            .or_insert_with(|| builds.carrier.moved_members(address, builds.images));
+        for one in reached(uses) {
+            let functions = moved.entry(one).or_default();
+            for member in members.iter() {
+                let list = functions.entry(*member).or_default();
+                if !list.contains(&address) {
+                    list.push(address);
+                }
+            }
+        }
+    }
+    let mut marked: HashMap<(DefKind, String), &'static str> = HashMap::new();
+    for item in items.iter_mut() {
+        let Some(kind) = def_kind(item.kind) else {
+            continue;
+        };
+        let one = (kind, item.key.to_owned());
+        if item.outcome == Outcome::NotCarried && item.reason == "conflict" {
+            marked.insert(one, "uses_conflicting_type");
+            continue;
+        }
+        let Some(size) = definition(item).and_then(|def| def.size) else {
+            continue;
+        };
+        let inside: Vec<_> = moved
+            .get(&one)
+            .into_iter()
+            .flatten()
+            .filter(|(member, _)| u64::try_from(member.offset).is_ok_and(|at| at < size))
+            .collect();
+        if inside.is_empty() {
+            continue;
+        }
+        marked.insert(one, "uses_shifted_type");
+        if item.outcome == Outcome::Carried {
+            item.outcome = Outcome::Check;
+            "shifted_members".clone_into(&mut item.reason);
+            let rows: Vec<Value> = inside
+                .iter()
+                .take(MAX_SHIFTS)
+                .map(|(member, functions)| {
+                    let functions = functions.iter().take(MAX_EXAMPLES).copied();
+                    let (offset, new_offset) = member.offsets();
+                    json!({
+                        "offset": offset,
+                        "new_offset": new_offset,
+                        "seen_in": functions.map(hex).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            item.shifts = Some(json!(rows));
+        }
+    }
+    for (item, uses) in items.iter_mut().zip(&uses) {
+        if item.outcome != Outcome::Carried {
+            continue;
+        }
+        let found: Vec<(&'static str, String)> = reached(uses)
+            .into_iter()
+            .filter_map(|one| Some((*marked.get(&one)?, one.1)))
+            .collect();
+        if let Some((reason, _)) = found.first() {
+            item.outcome = Outcome::Check;
+            (*reason).clone_into(&mut item.reason);
+            item.types = found.into_iter().map(|(_, name)| name).collect();
+        }
+    }
 }
 
 /// The builds of one carry and what was asked of them so far.
@@ -483,7 +694,7 @@ fn place<'a>(
             && (matches!(kind, types::PUBLIC | types::ENUM_PART)
                 || types::unpack(&entry.value)["source"] == types::DEBUG_INFO);
         match (kind, parse_address_key(key)) {
-            _ if from_debug_file => item.leave("from_debug_file"),
+            _ if from_debug_file => item.leave(FROM_DEBUG_FILE),
             (
                 FUNCTION_NAME | FUNCTION_COMMENT | types::SIGNATURE | interop::PROTOTYPE,
                 Some(address),
@@ -534,7 +745,14 @@ fn place<'a>(
 /// Compare what is to be carried with what the new build has: that is kept.
 fn settle(builds: &Builds<'_, '_>, items: &mut [Item<'_>], new_set: &AnnotationSet) {
     let old = builds.old.binary_id;
+    let files = debug_files(old, items);
     for item in items {
+        if let Some(key) = debug_file_key(old, item) {
+            item.reviewed = new_set
+                .get(REVIEW, &key)
+                .is_some_and(|review| review.value["entries"] == files[&key]);
+            continue;
+        }
         if let Some(review) = new_set.get(REVIEW, &review_key(old, item.kind, item.key))
             && is_review_of(&review.value, &item.entry.value)
         {
@@ -614,14 +832,16 @@ pub fn carry(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<
         Err(reply) => return Ok(reply),
     };
     settle(&builds, &mut items, &new_set);
-    let edits = edits(old.binary_id, &old_set, &items);
+    mark_types(&builds, &mut items);
+    let forwarded = forwarded(&mut builds, &old_set, &new_set);
+    let edits = edits(old.binary_id, &old_set, &new_set, &items, &forwarded);
     let mut reply = if request.dry_run {
         json!({ "status": "dry_run", "revision": new_set.revision() })
     } else {
-        let author = format!("carry:{}", &old.binary_id[..16]);
         let options = WriteOptions {
             by: Source::Agent,
-            author: Some(&author),
+            // An entry without an author stays without one.
+            author: None,
             expected_revision: Some(new_set.revision()),
         };
         match super::apply(new.root, new.binary_id, &edits, &options)? {
@@ -653,16 +873,86 @@ pub fn carry(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<
         }
     };
     if !request.dry_run {
-        check_written(new, old.binary_id, &items)?;
+        check_written(new, old.binary_id, &items, &forwarded)?;
     }
     report(&mut reply, &builds, &old_set, &items, request)?;
     Ok(reply)
 }
 
+/// The open reviews of the old build whose entries it does not have either,
+/// for the new build: what an earlier carry could not place is still to be
+/// placed. Their addresses go through the matches too.
+fn forwarded(
+    builds: &mut Builds<'_, '_>,
+    old_set: &AnnotationSet,
+    new_set: &AnnotationSet,
+) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    for (key, entry) in old_set.kind(REVIEW) {
+        if entry.value["state"] != "open"
+            || entry.value["carried"] == true
+            || new_set.get(REVIEW, key).is_some()
+        {
+            continue;
+        }
+        let mut value = entry.value.clone();
+        let mut candidates = Vec::new();
+        for name in ["new_function", "candidates"] {
+            let Some(places) = value.as_object_mut().and_then(|value| value.remove(name)) else {
+                continue;
+            };
+            let places = match places {
+                Value::Array(places) => places,
+                one => vec![one],
+            };
+            for place in places.iter().filter_map(Value::as_str) {
+                if let Some(address) = parse_address_key(place) {
+                    let found = builds.counterpart(address);
+                    candidates.extend(found.address);
+                    candidates.extend(&found.candidates);
+                }
+            }
+        }
+        if let Some(value) = value.as_object_mut() {
+            // It is a key of the build between.
+            value.remove("new_key");
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        if !candidates.is_empty() {
+            value["candidates"] = json!(candidates.into_iter().map(hex).collect::<Vec<_>>());
+        }
+        value["through"] = json!(builds.old.binary_id);
+        out.push((key.to_owned(), value));
+    }
+    out
+}
+
 /// The edits that carry `items`, none where all of it is in place.
-fn edits(old: &str, old_set: &AnnotationSet, items: &[Item<'_>]) -> Vec<Edit> {
+fn edits(
+    old: &str,
+    old_set: &AnnotationSet,
+    new_set: &AnnotationSet,
+    items: &[Item<'_>],
+    forwarded: &[(String, Value)],
+) -> Vec<Edit> {
+    let author = format!("carry:{}", &old[..16]);
+    // What the carry itself writes.
+    let own = |kind: &str, key: &str, value: Value| Edit::Restore {
+        kind: kind.to_owned(),
+        key: key.to_owned(),
+        value,
+        by: Some(Source::Agent),
+        author: Some(author.clone()),
+        time_ms: None,
+    };
     let mut edits = Vec::new();
+    let mut files: BTreeMap<String, &Item<'_>> = BTreeMap::new();
     for item in items.iter().filter(|item| !item.reviewed) {
+        if let Some(key) = debug_file_key(old, item) {
+            files.entry(key).or_insert(item);
+            continue;
+        }
         if matches!(item.outcome, Outcome::Carried | Outcome::Check)
             && let Some(key) = &item.new_key
         {
@@ -678,16 +968,35 @@ fn edits(old: &str, old_set: &AnnotationSet, items: &[Item<'_>]) -> Vec<Edit> {
                 time_ms: Some(item.entry.time_ms),
             });
         }
-        if item.outcome == Outcome::Check {
-            edits.push(Edit::set(
-                REVIEW,
-                review_key(old, item.kind, item.key),
-                review_value(old, item),
-            ));
+        let key = review_key(old, item.kind, item.key);
+        if matches!(item.outcome, Outcome::Check | Outcome::NotCarried) {
+            edits.push(own(REVIEW, &key, review_value(old, item)));
+        } else if new_set
+            .get(REVIEW, &key)
+            .is_some_and(|review| review.value["state"] == "open")
+        {
+            // It was of another value, and this one has its place.
+            edits.push(Edit::remove(REVIEW, key));
         }
     }
+    let counts = debug_files(old, items);
+    for (key, item) in files {
+        let value = json!({
+            "state": "open",
+            "reason": FROM_DEBUG_FILE,
+            "carried": false,
+            "old_binary": old,
+            "kind": FROM_DEBUG_FILE,
+            "key": types::unpack(&item.entry.value)["debug_file"],
+            "entries": counts[&key],
+        });
+        edits.push(own(REVIEW, &key, value));
+    }
+    for (key, value) in forwarded {
+        edits.push(own(REVIEW, key, value.clone()));
+    }
     if !edits.is_empty() {
-        edits.push(Edit::set(
+        edits.push(own(
             ORIGIN,
             old,
             json!({ "old_revision": old_set.revision() }),
@@ -696,11 +1005,25 @@ fn edits(old: &str, old_set: &AnnotationSet, items: &[Item<'_>]) -> Vec<Edit> {
     edits
 }
 
-/// Read the new set back: what the reply says was carried is there.
-fn check_written(new: &Session<'_>, old: &str, items: &[Item<'_>]) -> Result<()> {
+/// Read the new set back: every entry of the old build is there, or has a
+/// review entry.
+fn check_written(
+    new: &Session<'_>,
+    old: &str,
+    items: &[Item<'_>],
+    forwarded: &[(String, Value)],
+) -> Result<()> {
     let set = load(new.root, new.binary_id)?;
+    let files = debug_files(old, items);
     for item in items {
-        let review = || set.get(REVIEW, &review_key(old, item.kind, item.key));
+        let review = || match debug_file_key(old, item) {
+            Some(key) => set
+                .get(REVIEW, &key)
+                .is_some_and(|review| review.value["entries"] == files[&key]),
+            None => set
+                .get(REVIEW, &review_key(old, item.kind, item.key))
+                .is_some_and(|review| is_review_of(&review.value, &item.entry.value)),
+        };
         let carried = || {
             let value = item.new_value.as_ref().unwrap_or(&item.entry.value);
             let there = item
@@ -710,16 +1033,23 @@ fn check_written(new: &Session<'_>, old: &str, items: &[Item<'_>]) -> Result<()>
             there.is_some_and(|there| same_value(item.kind, &there.value, value))
         };
         let holds = match item.outcome {
-            _ if item.reviewed => review().is_some(),
+            // The new build's own entry may have changed since.
+            _ if item.reviewed => review(),
             Outcome::Carried | Outcome::AlreadyThere => carried(),
-            Outcome::Check => carried() && review().is_some(),
-            Outcome::NotCarried => true,
+            Outcome::Check => carried() && review(),
+            Outcome::NotCarried => review(),
         };
         ensure!(
             holds,
             "the new build's annotations do not hold what the carry wrote for {} {}: another writer changed them, or the carry is wrong. Look at the last revision before you rely on it",
             item.kind,
             item.key
+        );
+    }
+    for (key, _) in forwarded {
+        ensure!(
+            set.get(REVIEW, key).is_some(),
+            "the new build's annotations lack the review entry {key} of the old build's"
         );
     }
     Ok(())
@@ -830,7 +1160,7 @@ fn report(
 }
 
 /// What each reason says.
-const REASONS: &[(&str, &str)] = &[
+pub(super) const REASONS: &[(&str, &str)] = &[
     (
         "function_changed",
         "the function's code differs in the new build",
@@ -895,6 +1225,18 @@ const REASONS: &[(&str, &str)] = &[
     (
         "no_pseudocode",
         "one of the two functions has no pseudocode",
+    ),
+    (
+        "shifted_members",
+        "functions that use the type read its members at other offsets in the new build",
+    ),
+    (
+        "uses_shifted_type",
+        "it uses a type whose members seem to have moved (types)",
+    ),
+    (
+        "uses_conflicting_type",
+        "it uses a type the new build defines another way (types)",
     ),
     ("global", "data addresses are not matched between builds"),
     (

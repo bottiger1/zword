@@ -1,6 +1,6 @@
 //! Arguments and handlers of the CLI's annotation commands: `annotate`,
-//! `annotations`, `annotations-export`, `annotations-import` and
-//! `annotations-carry`. The target (binary ID or path, store) is the CLI's
+//! `annotations`, `annotations-export`, `annotations-import`,
+//! `annotations-carry` and `annotations-review`. The target (binary ID or path, store) is the CLI's
 //! one-call target; `annotations-carry` takes two.
 
 use std::{fs, io::Read, path::PathBuf};
@@ -25,7 +25,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
 use super::{
-    MAX_REVISION_BYTES, Source, carry,
+    MAX_REVISION_BYTES, Source, carry, review,
     tools::{self, Listing, Writer},
 };
 use crate::onecall::{Detail, Session};
@@ -502,6 +502,52 @@ pub fn carry(old: &Session<'_>, new: &Session<'_>, args: &CarryArgs) -> Result<V
             list: args.list,
             reason: args.reason.clone(),
             kind: args.kind.clone(),
+            offset: args.offset,
+            limit: args.limit,
+        },
+    )
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct ReviewArgs {
+    /// Only the entries with this reason.
+    #[arg(long)]
+    pub reason: Option<String>,
+    /// Only those of annotations of this kind (function_name, ...).
+    #[arg(long)]
+    pub kind: Option<String>,
+    /// Only those about this address (hex) of the old or the new build.
+    #[arg(long)]
+    pub address: Option<String>,
+    /// open, closed or all.
+    #[arg(long, default_value = "open", value_parser = ["open", "closed", "all"])]
+    pub state: String,
+    #[arg(long, default_value_t = 0)]
+    pub offset: usize,
+    /// Entries per page, from 1 to 256.
+    #[arg(long, default_value_t = carry::DEFAULT_LIMIT)]
+    pub limit: usize,
+    /// Close the entry with this key: it was looked at.
+    #[arg(long, conflicts_with = "reopen")]
+    pub close: Option<String>,
+    /// Open the entry with this key again.
+    #[arg(long)]
+    pub reopen: Option<String>,
+    #[command(flatten)]
+    pub writer: WriterArgs,
+}
+
+pub fn review(session: &Session<'_>, args: &ReviewArgs) -> Result<Value> {
+    if let Some(key) = args.close.as_ref().or(args.reopen.as_ref()) {
+        return review::set_state(session, key, args.reopen.is_some(), &args.writer.writer()?);
+    }
+    review::list(
+        session,
+        &review::Request {
+            reason: args.reason.clone(),
+            kind: args.kind.clone(),
+            address: args.address.clone(),
+            state: args.state.clone(),
             offset: args.offset,
             limit: args.limit,
         },

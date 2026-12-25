@@ -2162,6 +2162,14 @@ enum Command {
         #[command(flatten)]
         args: zword::annotations::cli::CarryArgs,
     },
+    /// List what annotations-carry left to look at in a binary, or close
+    /// one entry.
+    AnnotationsReview {
+        #[command(flatten)]
+        target: OneCallTarget,
+        #[command(flatten)]
+        args: zword::annotations::cli::ReviewArgs,
+    },
     /// Compare two builds of one binary: matched, changed, added and removed
     /// functions, and what differs inside a matched pair. One call from two
     /// paths or binary IDs; repeat the same call while it answers preparing.
@@ -4816,6 +4824,9 @@ fn run(command: Command) -> Result<()> {
         }
         Command::AnnotationsImport { target, args } => {
             target.run(|session| zword::annotations::cli::import(session, &args))?
+        }
+        Command::AnnotationsReview { target, args } => {
+            target.run(|session| zword::annotations::cli::review(session, &args))?
         }
         Command::AnnotationsCarry { builds, args } => {
             let result = builds.run(|old, new| zword::annotations::cli::carry(old, new, &args))?;

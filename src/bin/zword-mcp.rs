@@ -669,6 +669,7 @@ const TOOL_GROUPS: &[(&str, &[&str])] = &[
             "export_annotations",
             "import_annotations",
             "carry_annotations",
+            "review_annotations",
         ],
     ),
     (
@@ -12638,7 +12639,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Bring the saved annotations of an old build to a new build of the same program, through the function matches of diff_binaries, as one revision of the new build. An entry of a function is carried only where the match says which new function it belongs to; where that function changed or the match is not proven, it is carried with outcome check and an entry of kind carry.review. Not carried, with a reason: entries of functions without a sure match, of data addresses, comments and variables of changed functions, and what an entry of the new build contradicts (that one is kept). Entries keep their by, author and time; repeating the call changes nothing. counts, by_kind and reasons sum all entries; rows page those of list (default check and not_carried), filtered by reason and kind. dry_run writes nothing. On status preparing repeat the same call."
+        description = "Bring the saved annotations of an old build to a new build of the same program, through the function matches of diff_binaries, as one revision of the new build. An entry of a function is carried only where the match says which new function it belongs to; where that function changed or the match is not proven, it is carried with outcome check. Not carried, with a reason: entries of functions without a sure match, of data addresses, comments and variables of changed functions, and what an entry of the new build contradicts (that one is kept). Whatever is not carried as it was gets a review entry in the new build: see review_annotations. Entries keep their by, author and time; repeating the call changes nothing. counts, by_kind and reasons sum all entries; rows page those of list (default check and not_carried), filtered by reason and kind. dry_run writes nothing. On status preparing repeat the same call."
     )]
     async fn carry_annotations(
         &self,
@@ -12660,6 +12661,45 @@ impl Zword {
         self.two_builds(old, new, retry, request.budget_ms, move |old, new| {
             zword::annotations::carry::carry(old, new, &options)
         })
+        .await
+    }
+
+    #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        ),
+        description = "List what carry_annotations left to look at in the new build, by path or binary_id: annotations carried with a check, and those not carried, each with reason, kind, old address and value, author, and the new function or candidates where known. Filter by reason, kind, address (of either build) and state (open by default, closed, all); page with offset, limit and next_offset. close with an entry's key marks it as looked at, reopen undoes that; nothing else changes. decompile of a function with open entries says so in review and in one comment line."
+    )]
+    async fn review_annotations(
+        &self,
+        Parameters(request): Parameters<annotation_tools::ReviewAnnotationsRequest>,
+    ) -> CallToolResult {
+        let (writer, change) = match (request.writer(), request.change()) {
+            (Ok(writer), Ok(change)) => (writer, change),
+            (Err(error), _) | (_, Err(error)) => return failure(error),
+        };
+        let options = request.request();
+        self.one_call(
+            "review_annotations",
+            request.binary,
+            json!({
+                "reason": options.reason, "kind": options.kind, "address": options.address,
+                "state": options.state, "offset": options.offset, "limit": options.limit,
+                "close": request.close, "reopen": request.reopen,
+                "by": writer.by.as_str(), "author": writer.author,
+            }),
+            Needs::FUNCTIONS,
+            None,
+            None,
+            move |session| match &change {
+                Some((key, open)) => {
+                    zword::annotations::review::set_state(session, key, *open, &writer)
+                }
+                None => zword::annotations::review::list(session, &options),
+            },
+        )
         .await
     }
 

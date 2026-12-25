@@ -91,6 +91,23 @@ impl Counterpart {
     }
 }
 
+/// A displacement from a register that moved between two builds of one
+/// function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct MovedMember {
+    /// The old displacement.
+    pub offset: i64,
+    pub delta: i64,
+}
+
+impl MovedMember {
+    /// The old displacement and the new one, in hex.
+    pub fn offsets(&self) -> (String, String) {
+        let new = self.offset.wrapping_add(self.delta);
+        (shifts::hex(self.offset), shifts::hex(new))
+    }
+}
+
 /// The diff of two builds, asked for one old function at a time.
 pub(crate) struct Carrier {
     prepared: Prepared,
@@ -237,6 +254,28 @@ impl Carrier {
         }
         let at = old.iter().position(|one| one.ip() == address)?;
         Some(new[at].ip())
+    }
+
+    /// The displacements from a register (the stack's aside) that moved in
+    /// the old function at `function`: known where its counterpart is the
+    /// same instructions one by one but for their operands.
+    pub fn moved_members(&self, function: u64, images: [&Image; 2]) -> Vec<MovedMember> {
+        let Some([old, new]) = self.instructions(function, images) else {
+            return Vec::new();
+        };
+        if old.len() != new.len() {
+            return Vec::new();
+        }
+        let mut moved: Vec<MovedMember> = old
+            .iter()
+            .zip(&new)
+            .flat_map(|(old, new)| shifts::moved(old, new).0)
+            .filter(|(kind, ..)| *kind == shifts::Kind::Member)
+            .map(|(_, offset, delta)| MovedMember { offset, delta })
+            .collect();
+        moved.sort_unstable();
+        moved.dedup();
+        moved
     }
 }
 

@@ -391,7 +391,8 @@ fn a_type_that_differs_is_kept() {
     };
     define(
         &pair.old,
-        "struct box { int width; int height; }; struct lid { int hinge; };",
+        "struct box { int width; int height; }; struct lid { int hinge; }; \
+         struct crate { struct box inner; int last; };",
     );
     define(
         &pair.new,
@@ -414,6 +415,272 @@ fn a_type_that_differs_is_kept() {
     let has = |kind: &str, key: String| entries.contains_key(&(kind.to_owned(), key));
     assert!(has("type.struct", "lid".to_owned()));
     assert!(has("type.function_signature", pair.new.at("box_area")));
+    // What rests on the type the new release lays out another way is marked;
+    // an entry without an author stays without one.
+    let list = pair.run(&["annotations-review", &pair.new.path]);
+    let rows = list["rows"].as_array().unwrap();
+    for key in ["crate".to_owned(), pair.old.at("box_area")] {
+        let row = rows.iter().find(|row| row["old_key"] == key.as_str());
+        let row = row.unwrap_or_else(|| panic!("{key}: {list}"));
+        assert_eq!(row["reason"], "uses_conflicting_type", "{row}");
+        assert_eq!(row["types"], json!(["box"]));
+    }
+    let lid = &entries[&("type.struct".to_owned(), "lid".to_owned())];
+    assert!(lid["author"].is_null(), "{lid}");
+}
+
+/// Every entry of the old release is in the new one, or has a review entry
+/// there that holds it.
+fn nothing_is_lost(pair: &Pair, reply: &Value) {
+    let old = pair.entries(&pair.old);
+    let new = pair.entries(&pair.new);
+    let mut held = BTreeMap::new();
+    for ((kind, _), entry) in &new {
+        if kind == "carry.review" {
+            let value = &entry["value"];
+            let text = |name: &str| value[name].as_str().unwrap().to_owned();
+            held.insert((text("kind"), text("key")), value.clone());
+        }
+    }
+    let mut in_place = 0;
+    for ((kind, key), entry) in &old {
+        match held.get(&(kind.clone(), key.clone())) {
+            Some(review) => {
+                assert_eq!(review["value"], entry["value"], "{review}");
+                assert_eq!(review["author"], entry["author"], "{review}");
+                assert!(!review["reason"].as_str().unwrap().is_empty());
+            }
+            None => {
+                let there = new.iter().any(|((known, _), new_entry)| {
+                    let same = match kind.as_str() {
+                        // The text it is pinned to is the new one's.
+                        "variable_name" => new_entry["value"]["name"] == entry["value"]["name"],
+                        _ => new_entry["value"] == entry["value"],
+                    };
+                    known == kind && same
+                });
+                assert!(there, "{kind} {key} is lost");
+                in_place += 1;
+            }
+        }
+    }
+    let counts = &reply["counts"];
+    let sum = |names: [&str; 2]| {
+        names
+            .iter()
+            .map(|name| counts[*name].as_u64().unwrap())
+            .sum()
+    };
+    let (unmarked, marked): (u64, u64) = (
+        sum(["carried", "already_there"]),
+        sum(["check", "not_carried"]),
+    );
+    assert_eq!(in_place, unmarked, "{reply}");
+    assert_eq!(held.len() as u64, marked, "{reply}");
+}
+
+#[test]
+fn what_is_not_carried_has_a_review_entry() {
+    for extension in PAIRS {
+        let pair = Pair::new(&format!("carry-review-{extension}"), extension);
+        pair.name_all();
+        let (line, _) = pair.old.instruction("changed", 3);
+        pair.annotate(
+            &pair.old,
+            &json!([
+                {"kind": "address_comment", "address": line, "value": "a line"},
+                {"kind": "global_name", "address": "0x3fff0", "value": "g_total"},
+            ]),
+        );
+        let reply = pair.carry(&[]);
+        nothing_is_lost(&pair, &reply);
+        let review = |more: &[&str]| {
+            let mut args = vec!["annotations-review", &pair.new.path];
+            args.extend(more);
+            pair.run(&args)
+        };
+        let all = review(&[]);
+        let open = all["open"].as_u64().unwrap();
+        assert_eq!(all["total"], open);
+        // One the new release does not have is kept, without an address there.
+        let rows = all["rows"].as_array().unwrap();
+        let removed = rows
+            .iter()
+            .find(|row| row["value"] == "was_removed")
+            .unwrap();
+        assert_eq!(removed["old_address"], pair.old.at("removed"));
+        assert!(removed["new_function"].is_null() && removed["new_key"].is_null());
+        let globals = review(&["--reason", "global"]);
+        assert_eq!(globals["total"], 1, "{globals}");
+        assert_eq!(globals["rows"][0]["value"], "g_total");
+        let kinds = review(&["--kind", "address_comment"]);
+        assert_eq!(kinds["rows"][0]["value"], "a line", "{kinds}");
+        let here = review(&["--address", &pair.new.at("box_weight")]);
+        assert_eq!(here["rows"][0]["value"], "was_box_weight", "{here}");
+
+        // The function's own answer says so, and no other's does.
+        let text = |name: &str| pair.run(&["decompile", &pair.new.path, &pair.new.at(name)]);
+        let shown = text("box_weight");
+        assert_eq!(shown["review"]["open"], 1, "{shown}");
+        assert!(
+            shown["pseudocode"]
+                .as_str()
+                .unwrap()
+                .contains("// review: 1 annotation of the old build to check here"),
+            "{shown}"
+        );
+        let plain = text("box_area");
+        assert!(plain.get("review").is_none(), "{plain}");
+        assert!(!plain["pseudocode"].as_str().unwrap().contains("// review"));
+
+        // Closed, it stays closed whatever is carried again.
+        let key = here["rows"][0]["key"].as_str().unwrap();
+        let closed = review(&["--close", key]);
+        assert_eq!(closed["status"], "applied", "{closed}");
+        assert_eq!(review(&["--close", key])["status"], "unchanged");
+        assert_eq!(review(&["--close", "nothing"])["status"], "not_found");
+        assert!(text("box_weight").get("review").is_none());
+        let again = pair.carry(&[]);
+        assert_eq!(again["status"], "unchanged", "{again}");
+        assert_eq!(review(&[])["open"], open - 1);
+        let closed = review(&["--state", "closed"]);
+        assert_eq!(closed["total"], 1);
+        assert_eq!(closed["rows"][0]["value"], "was_box_weight");
+        // A name given since is a new entry to place.
+        pair.annotate(
+            &pair.old,
+            &json!([{"kind": "function_name", "address": pair.old.at("box_weight"),
+                     "value": "was_weighed"}]),
+        );
+        pair.carry(&[]);
+        let here = review(&["--address", &pair.new.at("box_weight")]);
+        assert_eq!(here["rows"][0]["value"], "was_weighed", "{here}");
+        assert_eq!(here["rows"][0]["reason"], "conflict");
+    }
+}
+
+#[test]
+fn a_moved_member_is_said_of_the_type_and_of_what_uses_it() {
+    for extension in PAIRS {
+        let pair = Pair::new(&format!("carry-shift-{extension}"), extension);
+        let text = "struct box { int width; int height; int weight; int limit; }; \
+                    struct lid { int hinge; };";
+        let reply = pair.run(&["types-define", &pair.old.path, "--c", text]);
+        assert_eq!(reply["status"], "applied", "{reply}");
+        for (function, signature) in [
+            ("box_weight", "int weigh(struct box *p, int by)"),
+            ("box_area", "int area(struct box *p)"),
+            ("moved", "int moved(int a, int b)"),
+        ] {
+            let address = pair.old.at(function);
+            let args = ["types-apply", &pair.old.path, "--address", &address];
+            let reply = pair.run(&[&args[..], &["--signature", signature]].concat());
+            assert_eq!(reply["status"], "applied", "{reply}");
+        }
+        let reply = pair.carry(&[]);
+        nothing_is_lost(&pair, &reply);
+        let entries = pair.entries(&pair.new);
+        let old = pair.entries(&pair.old);
+        // Never changed, whatever moved.
+        for name in ["box", "lid"] {
+            let key = ("type.struct".to_owned(), name.to_owned());
+            assert_eq!(entries[&key]["value"], old[&key]["value"]);
+        }
+        let list = pair.run(&["annotations-review", &pair.new.path]);
+        let row = |key: &str| {
+            let mut rows = list["rows"].as_array().unwrap().iter();
+            rows.find(|row| row["old_key"] == key)
+        };
+        // `weight` was at 8 and `limit` at 12; a member of 4 bytes is before
+        // them now.
+        let kind = row("box").unwrap_or_else(|| panic!("{list}"));
+        assert_eq!(kind["reason"], "shifted_members", "{kind}");
+        let shifts: Vec<_> = kind["shifts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|shift| (&shift["offset"], &shift["new_offset"]))
+            .collect();
+        assert_eq!(
+            shifts,
+            [
+                (&json!("0x8"), &json!("0xc")),
+                (&json!("0xc"), &json!("0x10"))
+            ]
+        );
+        assert!(row("lid").is_none(), "{list}");
+        // Its code is the same, and its type is in doubt all the same.
+        let area = row(&pair.old.at("box_area")).unwrap_or_else(|| panic!("{list}"));
+        assert_eq!(area["reason"], "uses_shifted_type", "{area}");
+        assert_eq!(area["types"], json!(["box"]));
+    }
+}
+
+#[test]
+fn what_was_open_in_the_old_release_stays_open() {
+    let pair = Pair::new("carry-chain", "so");
+    pair.name_all();
+    pair.carry(&[]);
+    let document = pair.scratch.0.join("new.json");
+    let document = document.to_str().unwrap();
+    pair.run(&["annotations-export", &pair.new.path, "--out", document]);
+    // From the second release to one that has nothing saved: the first.
+    let next = Pair {
+        scratch: Scratch::new("carry-chain-next"),
+        old: Build::new("carry_new.so"),
+        new: Build::new("carry_old.so"),
+    };
+    next.run(&["annotations-import", &next.old.path, document]);
+    next.carry(&[]);
+    let list = next.run(&["annotations-review", &next.new.path]);
+    let rows = list["rows"].as_array().unwrap();
+    let reason = |name: &str| {
+        let row = rows.iter().find(|row| row["value"] == name);
+        row.map(|row| row["reason"].as_str().unwrap())
+    };
+    // Never placed, and still to be placed.
+    assert!(reason("was_removed").is_some(), "{list}");
+    assert_eq!(reason("was_twin_first"), Some("ambiguous_match"));
+    assert!(reason("was_box_weight").is_some());
+    // Carried twice without a doubt.
+    assert_eq!(reason("was_box_area"), None);
+    let again = next.carry(&[]);
+    assert_eq!(again["status"], "unchanged", "{again}");
+}
+
+#[test]
+fn a_debug_file_has_one_review_entry() {
+    let pair = Pair {
+        scratch: Scratch::new("carry-debug"),
+        old: Build::new("carry_debug.so"),
+        new: Build::new("carry_new.so"),
+    };
+    let reply = pair.run(&["types-load", &pair.old.path]);
+    assert_eq!(reply["status"], "applied", "{reply}");
+    pair.annotate(
+        &pair.old,
+        &json!([{"kind": "function_name", "address": pair.old.at("box_area"),
+                 "value": "was_box_area"}]),
+    );
+    let reply = pair.carry(&[]);
+    let given = reply["reasons"]["not_carried"]["from_debug_file"].as_u64();
+    // At least a signature of each of the twelve functions and the structure.
+    assert!(given.unwrap() > 12, "{reply}");
+    let list = pair.run(&[
+        "annotations-review",
+        &pair.new.path,
+        "--reason",
+        "from_debug_file",
+    ]);
+    assert_eq!(list["total"], 1, "{list}");
+    assert_eq!(list["rows"][0]["entries"].as_u64(), given);
+    let types = pair.entries(&pair.new);
+    let kept: Vec<_> = types
+        .keys()
+        .filter(|(kind, _)| kind.starts_with("type.") && kind != "type.config")
+        .collect();
+    assert!(kept.is_empty(), "{kept:?}");
+    assert_eq!(pair.carry(&[])["status"], "unchanged");
 }
 
 /// The part of a function's name the source gives, whichever compiler

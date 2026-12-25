@@ -4,7 +4,7 @@
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use zword::annotations::{Source, carry, tools::Writer};
+use zword::annotations::{Source, carry, review, tools::Writer};
 
 use super::BinaryRef;
 
@@ -199,5 +199,59 @@ impl CarryAnnotationsRequest {
                 "offset": self.offset, "limit": self.limit, "budget_ms": self.budget_ms,
             },
         })
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct ReviewAnnotationsRequest {
+    #[serde(flatten)]
+    pub binary: BinaryRef,
+    /// Only the entries with this reason.
+    pub reason: Option<String>,
+    /// Only those of annotations of this kind (function_name, ...).
+    pub kind: Option<String>,
+    /// Only those about this address (hex) of the old or the new build.
+    pub address: Option<String>,
+    /// open (default), closed or all.
+    pub state: Option<String>,
+    /// The previous next_offset.
+    pub offset: Option<usize>,
+    /// Entries per page, 1 to 256 (default 64).
+    pub limit: Option<usize>,
+    /// Close the entry with this key, instead of a list.
+    pub close: Option<String>,
+    /// Open the entry with this key again, instead of a list.
+    pub reopen: Option<String>,
+    /// agent (default) or user: who closes it.
+    pub by: Option<String>,
+    /// Optional writer label.
+    pub author: Option<String>,
+}
+
+impl ReviewAnnotationsRequest {
+    pub fn writer(&self) -> anyhow::Result<Writer> {
+        writer(self.by.as_deref(), &self.author, None)
+    }
+
+    /// The key to close or, with true, to open again.
+    pub fn change(&self) -> anyhow::Result<Option<(String, bool)>> {
+        match (&self.close, &self.reopen) {
+            (Some(_), Some(_)) => anyhow::bail!("give close or reopen, not both"),
+            (Some(key), None) => Ok(Some((key.clone(), false))),
+            (None, Some(key)) => Ok(Some((key.clone(), true))),
+            (None, None) => Ok(None),
+        }
+    }
+
+    pub fn request(&self) -> review::Request {
+        let default = review::Request::default();
+        review::Request {
+            reason: self.reason.clone(),
+            kind: self.kind.clone(),
+            address: self.address.clone(),
+            state: self.state.clone().unwrap_or(default.state),
+            offset: self.offset.unwrap_or(0),
+            limit: self.limit.unwrap_or(default.limit),
+        }
     }
 }

@@ -358,7 +358,40 @@ pub fn finish_view(
             &private_slots,
         );
     }
+    if view.annotations && !view.rows {
+        say_open_reviews(session, &mut shaped);
+    }
     shaped
+}
+
+/// Say in the answer of a function, and at the start of its text, that a
+/// carry left entries about it to check (see [`super::review`]).
+fn say_open_reviews(session: &Session<'_>, shaped: &mut Value) {
+    if !shaped["pseudocode"].is_string() && !shaped["lines"].is_array() {
+        return;
+    }
+    let Some((line, review)) = shaped
+        .get("address")
+        .and_then(parse_hex)
+        .zip(super::load(session.root, session.binary_id).ok())
+        .and_then(|(address, set)| super::review::of_function(&set, address))
+    else {
+        return;
+    };
+    shaped["review"] = review;
+    if shaped["offset"].as_u64().unwrap_or(0) != 0 {
+        return;
+    }
+    if let Some(text) = shaped["pseudocode"].as_str() {
+        // The `// partial:` line stays the first.
+        let at = if text.starts_with("// partial:") {
+            text.find('\n').map_or(text.len(), |at| at + 1)
+        } else {
+            0
+        };
+        let (head, rest) = text.split_at(at);
+        shaped["pseudocode"] = json!(format!("{head}{line}\n{rest}"));
+    }
 }
 
 /// Leave out of a whole text under loaded types the structures of the

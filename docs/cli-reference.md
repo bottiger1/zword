@@ -285,7 +285,16 @@ zword annotations-carry <old-path-or-id> <new-path-or-id> [--dry-run] [--no-name
 | Types you declared, notes, tags | always | a note that names an address of the old image | the new build has another value |
 | Globals, vtable sizes, patches, what a debug file gave | | | always |
 
-A function's name is a guess where several functions have the same code, or the same but for numbers: one member or enumeration value inserted before them makes the code of each that of its neighbour. Such a function is carried unmarked only where something else tells it: its name in both builds, an import, a text or a function it refers to that no other of them does, a caller that is told apart itself and refers to matched functions in all the same places, or a virtual table slot between two functions told apart. `reason` says what is missing, and `reason_texts` what it means. What needs a check has an entry of kind `carry.review` in the new build (`zword annotations <new> --kind carry.review`), with the reason, the old address and value, and the match it rests on. `counts` sums to the number of the old build's entries. `rows` pages the entries that need a check or were not carried, or those of `--list`.
+A function's name is a guess where several functions have the same code, or the same but for numbers: one member or enumeration value inserted before them makes the code of each that of its neighbour. Such a function is carried unmarked only where something else tells it: its name in both builds, an import, a text or a function it refers to that no other of them does, a caller that is told apart itself and refers to matched functions in all the same places, or a virtual table slot between two functions told apart. `reason` says what is missing, and `reason_texts` what it means. `counts` sums to the number of the old build's entries. `rows` pages the entries that need a check or were not carried, or those of `--list`.
+
+What needs a check or was not carried also gets an entry of kind `carry.review` in the new build, which stays until somebody looks at it (what a debug file gave has one for the file). It holds the reason, the kind, old address and value, the author, and the new function or the candidates where known. A type gets one where functions that use it read its members at other offsets (`shifted_members`), and so does what uses the type.
+
+```text
+zword annotations-review <path-or-id> [--reason R] [--kind K] [--address A] [--state open|closed|all] [--offset N] [--limit N]
+zword annotations-review <path-or-id> --close <key> | --reopen <key>
+```
+
+`--address` takes an address of either build. A closed entry stays closed when the carry is repeated, unless the old build's value changed. `decompile` of a function with open entries says so in `review` and in one comment line. The next carry, from this build to a later one, takes the open entries along.
 
 ## Build
 
