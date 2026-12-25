@@ -25,6 +25,7 @@ mod index_bounds;
 mod matcher;
 mod operands;
 mod places;
+mod proof;
 mod result;
 mod runtime;
 mod shifts;

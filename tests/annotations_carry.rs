@@ -392,11 +392,12 @@ fn a_type_that_differs_is_kept() {
     define(
         &pair.old,
         "struct box { int width; int height; }; struct lid { int hinge; }; \
-         struct crate { struct box inner; int last; };",
+         struct crate { struct box inner; int last; }; \
+         union tub { int cold; float hot; };",
     );
     define(
         &pair.new,
-        "struct box { int width; int height; int depth; };",
+        "struct box { int width; int height; int depth; }; struct tub { int cold; };",
     );
     let reply = pair.run(&[
         "types-apply",
@@ -409,6 +410,10 @@ fn a_type_that_differs_is_kept() {
     assert_eq!(reply["status"], "applied", "{reply}");
     let kept = pair.carry(&["--dry-run", "--kind", "type.struct"]);
     assert_eq!(kept["rows"][0]["key"], "box", "{kept}");
+    assert_eq!(kept["rows"][0]["reason"], "conflict");
+    // Another kind of type has the tag.
+    let kept = pair.carry(&["--dry-run", "--kind", "type.union"]);
+    assert_eq!(kept["rows"][0]["key"], "tub", "{kept}");
     assert_eq!(kept["rows"][0]["reason"], "conflict");
     pair.carry(&[]);
     let entries = pair.entries(&pair.new);
@@ -646,6 +651,29 @@ fn what_was_open_in_the_old_release_stays_open() {
     assert_eq!(reason("was_box_area"), None);
     let again = next.carry(&[]);
     assert_eq!(again["status"], "unchanged", "{again}");
+
+    // The first release's name is changed, and both steps are repeated.
+    pair.annotate(
+        &pair.old,
+        &json!([{"kind": "function_name", "address": pair.old.at("removed"),
+                 "value": "was_put_out"}]),
+    );
+    pair.carry(&[]);
+    std::fs::remove_file(document).unwrap();
+    pair.run(&["annotations-export", &pair.new.path, "--out", document]);
+    next.run(&["annotations-import", &next.old.path, document]);
+    let reply = next.carry(&[]);
+    assert_eq!(reply["status"], "applied", "{reply}");
+    assert_eq!(reply["open_entries_taken_along"], 1, "{reply}");
+    let list = next.run(&["annotations-review", &next.new.path]);
+    let rows = list["rows"].as_array().unwrap();
+    let count = |name: &str| rows.iter().filter(|row| row["value"] == name).count();
+    assert_eq!(
+        (count("was_put_out"), count("was_removed")),
+        (1, 0),
+        "{list}"
+    );
+    assert_eq!(next.carry(&[])["status"], "unchanged");
 }
 
 #[test]
@@ -710,8 +738,8 @@ fn a_function_a_number_tells_from_its_siblings_is_never_carried_unmarked() {
         };
         // The compilers' own functions aside.
         let own = [
-            "trim_", "mix_", "call_", "sum_", "shift_", "may_", "pays", "waits", "walks", "note",
-            "measure", "deliver", "entry",
+            "trim_", "mix_", "call_", "sum_", "shift_", "may_", "pays", "waits", "walks", "say",
+            "note", "measure", "deliver", "entry",
         ];
         let edits: Vec<Value> = pair
             .old
@@ -746,8 +774,8 @@ fn a_function_a_number_tells_from_its_siblings_is_never_carried_unmarked() {
         for name in ["may_sit", "may_eat", "may_leave", "may_smoke"] {
             assert!(!sure.iter().any(|sure| sure == name), "{extension} {name}");
         }
-        // Their own code tells these from the others.
-        for name in ["measure", "pays", "waits"] {
+        // Their own numbers, which no size gives, tell these from the others.
+        for name in ["waits", "walks"] {
             assert!(
                 sure.iter().any(|sure| sure == name),
                 "{extension} {name}: {sure:?}"
@@ -755,5 +783,56 @@ fn a_function_a_number_tells_from_its_siblings_is_never_carried_unmarked() {
         }
         // One slot between two such functions is no other's.
         assert!(sure.iter().any(|name| name == "may_ask"), "{extension}");
+    }
+}
+
+/// Each of the functions `own` names gets a name in the old release; the names
+/// that a carry puts on the new one without a mark, all of which are right.
+fn carried_unmarked(source: &str, extension: &str, own: &[&str]) -> Vec<String> {
+    let pair = Pair {
+        scratch: Scratch::new(&format!("carry-{source}-{extension}")),
+        old: Build::new(&format!("{source}_old.{extension}")),
+        new: Build::new(&format!("{source}_new.{extension}")),
+    };
+    let edits: Vec<Value> = pair
+        .old
+        .functions
+        .keys()
+        .filter(|name| own.iter().any(|part| name.starts_with(part)))
+        .map(|name| {
+            json!({"kind": "function_name", "address": pair.old.at(name),
+                   "value": format!("was_{name}")})
+        })
+        .collect();
+    assert!(edits.len() >= own.len(), "{edits:?}");
+    pair.annotate(&pair.old, &json!(edits));
+    let reply = pair.carry(&["--list", "carried", "--limit", "256"]);
+    assert!(reply["next_offset"].is_null(), "{reply}");
+    let rows = reply["rows"].as_array().unwrap().iter();
+    rows.map(|row| {
+        let was = row["value"].as_str().unwrap().strip_prefix("was_").unwrap();
+        let is = pair.new.name_at(row["new_key"].as_str().unwrap());
+        assert_eq!(was, is, "{extension}: {row}");
+        was.to_owned()
+    })
+    .collect()
+}
+
+#[test]
+fn a_function_with_the_code_another_one_had_is_never_carried_unmarked() {
+    let own = [
+        "room_", "left_", "ring_", "read_", "crumb_", "greet", "leave", "fetch",
+    ];
+    for extension in PAIRS {
+        let sure = carried_unmarked("swaps", extension, &own);
+        // Whatever instructions the compiler chose, a number tells these.
+        for group in ["room_", "left_", "ring_", "read_", "crumb_"] {
+            let found = sure.iter().find(|name| name.starts_with(group));
+            assert_eq!(found, None, "{extension}");
+        }
+        // Numbers no size gives tell these.
+        for name in ["greet", "leave"] {
+            assert!(sure.iter().any(|sure| sure == name), "{extension} {name}");
+        }
     }
 }

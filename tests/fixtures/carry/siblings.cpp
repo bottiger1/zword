@@ -136,10 +136,10 @@ struct SHOWN guest {
 #ifndef NEXT
     virtual bool may_smoke() { return false; }
 #endif
-    virtual int waits(int by) { while (by > seat) by ^= age * by; return by; }
-    // Between two that nothing else is like.
+    virtual int waits(int by) { while (by > seat) by ^= age * by; return by * 0x9e3779b1u; }
+    // Between two with a number that no size or place gives.
     virtual bool may_ask() { return true; }
-    virtual int walks(int by) { return by > age ? (seat ^ by) * age : by & seat; }
+    virtual int walks(int by) { return (by > age ? (seat ^ by) * age : by & seat) ^ 0xc2b2ae35u; }
 };
 
 // Told apart by what they refer to, whatever their numbers.

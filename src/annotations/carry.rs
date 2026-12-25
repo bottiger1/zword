@@ -270,6 +270,13 @@ fn is_review_of(review: &Value, value: &Value) -> bool {
     }
 }
 
+/// Whether two reviews are of the same value.
+fn same_review(left: &Value, right: &Value) -> bool {
+    ["value", "value_sha256", "entries"]
+        .iter()
+        .all(|name| left.get(*name) == right.get(*name))
+}
+
 fn review_value(old: &str, item: &Item<'_>) -> Value {
     let mut out = json!({
         "state": "open",
@@ -777,7 +784,16 @@ fn settle(builds: &Builds<'_, '_>, items: &mut [Item<'_>], new_set: &AnnotationS
             continue;
         };
         let value = item.new_value.as_ref().unwrap_or(&item.entry.value);
-        if let Some(known) = new_set.get(item.kind, &key) {
+        // C has one name for a structure, a union and an enumeration.
+        let tags = [types::STRUCT, types::UNION, types::ENUM];
+        let other = tags.iter().filter(|kind| **kind != item.kind);
+        let other = other
+            .filter(|_| tags.contains(&item.kind))
+            .find_map(|kind| new_set.get(kind, &key));
+        if let Some(other) = other {
+            item.kept = Some(other.value.clone());
+            item.leave("conflict");
+        } else if let Some(known) = new_set.get(item.kind, &key) {
             if same_value(item.kind, &known.value, value) {
                 item.outcome = Outcome::AlreadyThere;
                 item.reason.clear();
@@ -876,6 +892,9 @@ pub fn carry(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<
         check_written(new, old.binary_id, &items, &forwarded)?;
     }
     report(&mut reply, &builds, &old_set, &items, request)?;
+    if !forwarded.is_empty() {
+        reply["open_entries_taken_along"] = json!(forwarded.len());
+    }
     Ok(reply)
 }
 
@@ -889,9 +908,18 @@ fn forwarded(
 ) -> Vec<(String, Value)> {
     let mut out = Vec::new();
     for (key, entry) in old_set.kind(REVIEW) {
+        let text = |name: &str| entry.value.get(name).and_then(Value::as_str);
+        // One that was carried goes with the entry it is about, unless
+        // that was removed since.
+        let goes_along = entry.value["carried"] == true
+            && text("kind")
+                .zip(text("new_key"))
+                .is_some_and(|(kind, key)| old_set.get(kind, key).is_some());
         if entry.value["state"] != "open"
-            || entry.value["carried"] == true
-            || new_set.get(REVIEW, key).is_some()
+            || goes_along
+            || new_set
+                .get(REVIEW, key)
+                .is_some_and(|known| same_review(&known.value, &entry.value))
         {
             continue;
         }
@@ -916,6 +944,7 @@ fn forwarded(
         if let Some(value) = value.as_object_mut() {
             // It is a key of the build between.
             value.remove("new_key");
+            value.insert("carried".to_owned(), json!(false));
         }
         candidates.sort_unstable();
         candidates.dedup();
@@ -1046,9 +1075,10 @@ fn check_written(
             item.key
         );
     }
-    for (key, _) in forwarded {
+    for (key, value) in forwarded {
         ensure!(
-            set.get(REVIEW, key).is_some(),
+            set.get(REVIEW, key)
+                .is_some_and(|review| same_review(&review.value, value)),
             "the new build's annotations lack the review entry {key} of the old build's"
         );
     }
@@ -1175,11 +1205,11 @@ pub(super) const REASONS: &[(&str, &str)] = &[
     ),
     (
         "other_callers",
-        "the code is the same, but no caller of the old function is matched with a caller of the new one",
+        "the code is the same, but the callers do not show it to be the same function: none that is carried without a mark calls both, or some call one of them alone",
     ),
     (
         "only_numbers_differ",
-        "another function may be the same code but for its numbers (a member's offset, a size, a constant), and an inserted member makes one the other",
+        "the code is the same and no other function has it, but that is no proof: where a member, a size or a constant moved, one function gets the code another one had, and nothing the function refers to, no caller and no place tells it from those",
     ),
     (
         "enters_changed_code",

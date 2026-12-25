@@ -4213,7 +4213,7 @@ fn pe_words(image: &Image, at: u64, count: u64) -> Option<Vec<u32>> {
 }
 
 /// An MSVC type descriptor's decorated name, 16 bytes in, with its NUL.
-fn type_name(image: &Image, descriptor: u64) -> Option<Vec<u8>> {
+pub(super) fn type_name(image: &Image, descriptor: u64) -> Option<Vec<u8>> {
     let start = descriptor.checked_add(16)?;
     let name = mapped_bytes(image, start, start.saturating_add(MAX_STRING_BYTES as u64));
     let end = name.iter().position(|byte| *byte == 0)?;
@@ -4260,7 +4260,7 @@ fn locator_material(image: &Image, base: u64, target: u64) -> Option<Vec<u8>> {
 /// image whose base is `base`: its signature is 1, its last field is its
 /// own address relative to the image base, its type descriptor's name
 /// starts `.?A` and its class hierarchy lies in the image.
-fn locator_end(image: &Image, base: u64, target: u64) -> Option<u64> {
+pub(super) fn locator_end(image: &Image, base: u64, target: u64) -> Option<u64> {
     let bytes = mapped_bytes(image, target, target.checked_add(24)?);
     if bytes.len() != 24 {
         return None;

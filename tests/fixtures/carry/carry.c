@@ -84,7 +84,7 @@ __attribute__((visibility("default")))
 __declspec(dllexport)
 #endif
 int entry(struct box *p, int a, int b) {
-    int out = moved(a, b) + changed(a, b);
+    int out = changed(a, b);
     out += twin_first(a) - lone_second(b);
     out ^= twin_second(b);
 #ifdef NEXT
@@ -92,6 +92,16 @@ int entry(struct box *p, int a, int b) {
 #else
     out += removed(a, b) + lone_first(a);
 #endif
+    return out + box_weight(p, a);
+}
+
+/* Nothing calls it, and no size or place gives its number: it tells what it
+   calls. */
+#ifdef _MSC_VER
+__declspec(dllexport)
+#endif
+unsigned stays(struct box *p, int a, int b) {
+    unsigned out = moved(a, b) + box_area(p);
     out += text_first()[a & 7] + text_second()[b & 7];
-    return out + box_weight(p, a) + box_area(p);
+    return out * 0x9e3779b1u;
 }
