@@ -31,17 +31,17 @@ const NUMBERS: [Register; 4] = [
 
 /// The instructions of an x86-64 function's blocks.
 pub(crate) struct Code {
-    entry: u64,
-    blocks: BTreeMap<u64, Vec<Instruction>>,
-    successors: BTreeMap<u64, Vec<u64>>,
-    before: BTreeMap<u64, Vec<u64>>,
+    pub(super) entry: u64,
+    pub(super) blocks: BTreeMap<u64, Vec<Instruction>>,
+    pub(super) successors: BTreeMap<u64, Vec<u64>>,
+    pub(super) before: BTreeMap<u64, Vec<u64>>,
     /// Jumps nothing says where they go.
-    open: Vec<u64>,
+    pub(super) open: Vec<u64>,
 }
 
 /// The register an x86-64 argument named `name` arrives in, as
 /// `Register::full_register` names it.
-fn argument(name: &str) -> Option<Register> {
+pub(super) fn argument(name: &str) -> Option<Register> {
     Some(match name {
         "rdi" => Register::RDI,
         "rsi" => Register::RSI,
@@ -79,7 +79,7 @@ pub(crate) enum Called {
 impl Called {
     /// Whether `instruction` calls it, or may do so: a call through a
     /// register does not say what was loaded there.
-    fn called_by(self, instruction: &Instruction) -> bool {
+    pub(super) fn called_by(self, instruction: &Instruction) -> bool {
         match self {
             Called::Function(address) => instruction.near_branch_target() == address,
             Called::Entry(offset) => {
@@ -98,12 +98,12 @@ impl Called {
 
 /// What an instruction does with a register.
 #[derive(Debug, Clone, Copy, Default)]
-struct Use {
-    reads: bool,
-    writes: bool,
+pub(super) struct Use {
+    pub(super) reads: bool,
+    pub(super) writes: bool,
 }
 
-fn used(instruction: &Instruction, register: Register) -> Use {
+pub(super) fn used(instruction: &Instruction, register: Register) -> Use {
     let mut out = Use::default();
     let mut factory = InstructionInfoFactory::new();
     for used in factory.info(instruction).used_registers() {
@@ -126,7 +126,7 @@ fn used(instruction: &Instruction, register: Register) -> Use {
 /// Whether what an instruction writes to its first operand owes nothing to
 /// what was there: `xor r8d, r8d`, `xorps xmm1, xmm1`, and `cvtsi2ss xmm1,
 /// eax`, which keeps the lanes above the number.
-fn forgets(instruction: &Instruction) -> bool {
+pub(super) fn forgets(instruction: &Instruction) -> bool {
     use iced_x86::Mnemonic;
     let same = instruction.op_count() == 2
         && instruction.op0_register() == instruction.op1_register()
@@ -142,7 +142,7 @@ fn forgets(instruction: &Instruction) -> bool {
 }
 
 /// Whether control leaves for a function there and comes back, or does not.
-fn calls(instruction: &Instruction) -> bool {
+pub(super) fn calls(instruction: &Instruction) -> bool {
     matches!(
         instruction.flow_control(),
         FlowControl::Call | FlowControl::IndirectCall
@@ -335,7 +335,7 @@ impl Code {
 
     /// [`Self::left_over`] of `register` before instruction `index` of the
     /// block at `start`.
-    fn left_in(&self, register: Register, start: u64, index: usize) -> bool {
+    pub(super) fn left_in(&self, register: Register, start: u64, index: usize) -> bool {
         let mut seen = HashSet::new();
         let mut work = vec![(start, index)];
         while let Some((at, end)) = work.pop() {
@@ -411,4 +411,4 @@ impl Code {
 
 #[cfg(test)]
 #[path = "call_leftovers_tests.rs"]
-mod tests;
+pub(super) mod tests;

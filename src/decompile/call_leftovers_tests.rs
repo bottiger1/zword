@@ -2,7 +2,7 @@ use super::*;
 
 /// Code of blocks of one function at 0x1000: where each starts, its bytes
 /// and where it goes on.
-fn code(blocks: &[(u64, &[u8], &[u64])]) -> Code {
+pub(crate) fn code(blocks: &[(u64, &[u8], &[u64])]) -> Code {
     let mut out = Code {
         entry: 0x1000,
         blocks: BTreeMap::new(),

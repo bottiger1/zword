@@ -5152,15 +5152,7 @@ fn stated_tables(
     extension: &str,
     types: &str,
 ) -> impl Fn(&str, &[&str]) -> String + use<> {
-    let image = fixture(
-        &format!("../stated_tables/tables.{extension}"),
-        &scratch.join("in"),
-    );
-    let store = scratch.join("store");
-    let path = image.to_str().unwrap().to_owned();
-    let defined = run(&store, &["types-define", &path, "--c", types]);
-    assert_eq!(defined["status"], "applied", "{defined}");
-    for signature in [
+    let signatures = [
         "int call_area(struct Shape *s, int unit)",
         "int call_move(struct Holder *h)",
         "int call_next(struct Shape *s)",
@@ -5176,7 +5168,23 @@ fn stated_tables(
         "int stream_spare(struct Stream *s)",
         "int stream_notify(struct Stream *s)",
         "int other_object(struct Shape *s, struct Shape *t)",
-    ] {
+    ];
+    stated(scratch, &format!("tables.{extension}"), types, &signatures)
+}
+
+/// The same of any `file` of the directory, with `signatures`.
+fn stated(
+    scratch: &Path,
+    file: &str,
+    types: &str,
+    signatures: &[&str],
+) -> impl Fn(&str, &[&str]) -> String + use<> {
+    let image = fixture(&format!("../stated_tables/{file}"), &scratch.join("in"));
+    let store = scratch.join("store");
+    let path = image.to_str().unwrap().to_owned();
+    let defined = run(&store, &["types-define", &path, "--c", types]);
+    assert_eq!(defined["status"], "applied", "{defined}");
+    for signature in signatures {
         let name = signature.split('(').next().unwrap();
         let name = name.rsplit([' ', '*']).next().unwrap();
         let found = run(&store, &["decompile", &path, name]);
@@ -5242,6 +5250,11 @@ fn a_call_through_a_stated_table_names_its_member() {
         assert!(tail.contains("->move"), "{extension}: {tail}");
         assert!(tail.contains("(v1, &h->spot, 9"), "{extension}: {tail}");
         assert!(!tail.contains("    return "), "{extension}: {tail}");
+        // MSVC loads the table into r9 for the jump: no fourth argument.
+        if extension == "dll" {
+            let tail = text("tail_move", &["--readable"]);
+            assert!(tail.contains("->move(v1, &h->spot, 9);"), "{tail}");
+        }
     }
 }
 
@@ -5322,6 +5335,247 @@ fn a_wrongly_stated_table_is_said_or_not_used() {
             let text = text(name, &[]);
             assert!(!text.contains("->vt->"), "{extension} {name}: {text}");
             assert!(text.contains("s->vt"), "{extension} {name}: {text}");
+        }
+    }
+}
+
+const CHECKED_TABLE: &str = "
+struct Pair { float x; float y; };
+union By {
+    int (*count)(struct Meter *m, int i);
+    float (*size)(struct Meter *m, float x);
+};
+struct Table {
+    int (*sum)(struct Meter *m, int i);
+    float (*pick)(struct Meter *m, double x, int k);
+    int (*at)(struct Meter *m, struct Pair p);
+    union By by;
+    int (*get)(struct Meter *m, int i);
+    int (*put)(struct Meter *m, float x);
+    double (*level)(struct Meter *m);
+    signed char (*sign)(struct Meter *m, int i);
+    void (*reset)(struct Meter *m);
+};
+struct Meter { const struct Table *table; int id; float f; double d; short last; };";
+
+const CHECKED: [&str; 13] = [
+    "int total(struct Meter *m, int n)",
+    "float pick_one(struct Meter *m, int k)",
+    "int place(struct Meter *m)",
+    "float by_size(struct Meter *m, float x)",
+    "int tail_get(struct Meter *m)",
+    "int get_more(struct Meter *m)",
+    "int put_twice(struct Meter *m, float x)",
+    "int put_given(struct Meter *m, float x)",
+    "double level_more(struct Meter *m)",
+    "double tail_level(struct Meter *m)",
+    "int keep_sign(struct Meter *m)",
+    "int keep_low(struct Meter *m, unsigned char *to, int n)",
+    "int reset_all(struct Meter *m)",
+];
+
+/// Whether `text` says that the code and a stated prototype do not agree, or
+/// that this is not known.
+fn speaks_of_a_prototype(text: &str) -> bool {
+    text.contains("the prototype") || text.contains("// partial")
+}
+
+/// The table the source has: nothing the code does speaks against it, so
+/// nothing is said.
+#[test]
+fn a_rightly_stated_table_gets_no_note() {
+    for extension in ["dll", "so"] {
+        let scratch = fixtures::Scratch::new(&format!("types-right-table-{extension}"));
+        let file = format!("checked.{extension}");
+        let text = stated(&scratch.0, &file, CHECKED_TABLE, &CHECKED);
+        for (name, holds) in [
+            // Added in 32 bits, whatever the width of the sum's variable.
+            ("total", "->sum(m, i"),
+            ("pick_one", "/*double*/ (double)m->f"),
+            // g++ passes the pair in XMM0, MSVC in RDX.
+            ("place", "->at(m, "),
+            ("tail_get", "->get(m, 2"),
+            ("get_more", "->get(m, 2"),
+            ("put_twice", "->put("),
+            ("put_given", "->put("),
+            ("level_more", "->level(m"),
+            ("tail_level", "->level(m"),
+            ("keep_sign", "->sign(m, 7"),
+            ("keep_low", "->sum(m, 1"),
+            ("reset_all", "->reset(m"),
+        ] {
+            for flags in [&[][..], &["--readable"]] {
+                let text = text(name, flags);
+                assert!(text.contains(holds), "{extension} {name}: {text}");
+                assert!(!speaks_of_a_prototype(&text), "{extension} {name}: {text}");
+            }
+        }
+        // The union has two functions there, and the code does not say
+        // which one the source calls.
+        let text = text("by_size", &[]);
+        assert!(text.contains("(**("), "{extension}: {text}");
+        assert!(!text.contains("by."), "{extension}: {text}");
+        assert!(!speaks_of_a_prototype(&text), "{extension}: {text}");
+    }
+}
+
+/// Where the code contradicts a stated prototype, the call says how, in tail
+/// position too; what it does not contradict gets no note.
+#[test]
+fn a_prototype_the_code_contradicts_is_said_at_each_call() {
+    let with = |changes: &[(&str, &str)]| {
+        changes
+            .iter()
+            .fold(CHECKED_TABLE.to_owned(), |types, (is, was)| {
+                assert!(types.contains(is), "{is}");
+                types.replace(is, was)
+            })
+    };
+    let widths = with(&[
+        ("int (*sum)", "short (*sum)"),
+        ("struct Meter *m, double x,", "struct Meter *m, float x,"),
+        ("int (*get)", "short (*get)"),
+        (
+            "int (*put)(struct Meter *m, float",
+            "int (*put)(struct Meter *m, double",
+        ),
+        ("double (*level)", "float (*level)"),
+    ]);
+    let kinds = with(&[
+        ("int (*get)", "void (*get)"),
+        (
+            "int (*put)(struct Meter *m, float x)",
+            "int (*put)(struct Meter *m, int x)",
+        ),
+        ("double (*level)", "long long (*level)"),
+        ("signed char (*sign)", "void (*sign)"),
+        ("float (*pick)", "int (*pick)"),
+    ]);
+    // Without its first function, each member is the one after it.
+    let shifted = with(&[("    int (*sum)(struct Meter *m, int i);\n", "")]);
+    let no_float = "the prototype returns no float; the code reads XMM0";
+    let returns_xmm0 = "the prototype returns no float; this function returns XMM0";
+    let void =
+        "// partial: a value is taken from a call through a member whose prototype returns none";
+    let float = "// partial: an integer is taken from a call through a member whose prototype returns a float";
+    let registers = "the code does not set the registers the prototype's parameters take";
+    for (what, types, notes) in [
+        (
+            "widths",
+            &widths,
+            &[
+                ("total", "the prototype returns 2 bytes; the code reads 4"),
+                (
+                    "pick_one",
+                    "parameter 2 of the prototype is a float; the code passes a double",
+                ),
+                (
+                    "tail_get",
+                    "the prototype returns 2 bytes; this function returns 4",
+                ),
+                (
+                    "get_more",
+                    "the prototype returns 2 bytes; the code reads 4",
+                ),
+                (
+                    "put_twice",
+                    "parameter 2 of the prototype is a double; the code passes a float",
+                ),
+                (
+                    "put_given",
+                    "parameter 2 of the prototype is a double; the code passes a float",
+                ),
+                (
+                    "level_more",
+                    "the prototype returns a float; the code reads a double",
+                ),
+                (
+                    "tail_level",
+                    "the prototype returns a float; this function returns it as a double",
+                ),
+            ][..],
+        ),
+        (
+            "kinds",
+            &kinds,
+            &[
+                (
+                    "tail_get",
+                    "the prototype returns nothing in RAX; this function returns it",
+                ),
+                ("get_more", void),
+                ("put_twice", registers),
+                ("put_given", "the arguments shown could not be checked"),
+                ("level_more", no_float),
+                ("tail_level", returns_xmm0),
+                ("keep_sign", void),
+                ("pick_one", no_float),
+            ],
+        ),
+        (
+            "shifted",
+            &shifted,
+            &[
+                ("total", float),
+                ("pick_one", no_float),
+                ("tail_get", registers),
+                ("get_more", registers),
+                ("put_twice", float),
+                ("level_more", no_float),
+                ("tail_level", returns_xmm0),
+                ("keep_sign", void),
+            ],
+        ),
+    ] {
+        for extension in ["dll", "so"] {
+            let scratch = fixtures::Scratch::new(&format!("types-{what}-{extension}"));
+            let file = format!("checked.{extension}");
+            let text = stated(&scratch.0, &file, types, &CHECKED);
+            for (name, holds) in notes {
+                let text = text(name, &[]);
+                assert!(
+                    text.contains(holds),
+                    "{what} {extension} {name}: no `{holds}` in\n{text}"
+                );
+            }
+            if what == "widths" {
+                // One byte of the sum is stored: two are enough.
+                for name in ["keep_low", "keep_sign", "reset_all", "place"] {
+                    let text = text(name, &[]);
+                    assert!(!speaks_of_a_prototype(&text), "{extension} {name}: {text}");
+                }
+            }
+        }
+    }
+}
+
+/// A table that ends before the member a call reads, or whose members do not
+/// start where it reads, names nothing.
+#[test]
+fn a_table_without_the_member_a_call_reads_names_none() {
+    let end = CHECKED_TABLE.find("    int (*at)").unwrap();
+    let close = CHECKED_TABLE.find("};\nstruct Meter {").unwrap();
+    let short = format!("{}{}", &CHECKED_TABLE[..end], &CHECKED_TABLE[close..]);
+    let moved = CHECKED_TABLE.replace(
+        "struct Table {",
+        "#pragma pack(4)\nstruct Table { int before;",
+    );
+    for (what, types, still) in [("short", &short, true), ("moved", &moved, false)] {
+        for extension in ["dll", "so"] {
+            let scratch = fixtures::Scratch::new(&format!("types-table-{what}-{extension}"));
+            let file = format!("checked.{extension}");
+            let text = stated(&scratch.0, &file, types, &CHECKED);
+            assert_eq!(text("total", &[]).contains("->sum("), still, "{what}");
+            for name in ["place", "tail_get", "put_twice", "level_more"] {
+                let text = text(name, &[]);
+                assert!(text.contains("(**("), "{what} {extension} {name}: {text}");
+                for member in ["at", "get", "put", "level", "sign", "pick"] {
+                    assert!(
+                        !text.contains(&format!("->{member}(")),
+                        "{what} {extension} {name}: {text}"
+                    );
+                }
+            }
         }
     }
 }

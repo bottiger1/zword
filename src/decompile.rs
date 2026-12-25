@@ -28,6 +28,7 @@ pub mod atomic;
 #[cfg(test)]
 mod bit_count_text_tests;
 mod block_order;
+pub(crate) mod call_agreement;
 pub(crate) mod call_leftovers;
 pub mod call_results;
 pub mod callee_reads;

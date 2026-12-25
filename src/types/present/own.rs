@@ -1662,10 +1662,9 @@ impl Context<'_> {
                             name,
                             "enumerator",
                         )
+                        && let Some(callee) = argument.callee
                     {
-                        if let Some(callee) = argument.callee {
-                            self.note_unseen_fold(callee);
-                        }
+                        self.note_unseen_fold(callee);
                     }
                 }
             }

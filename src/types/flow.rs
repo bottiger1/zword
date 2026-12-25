@@ -66,6 +66,7 @@ use super::{
     places::{self, Event, Place, Ways},
     ranges::{Bounds, Ranges},
 };
+pub(crate) use crate::decompile::call_agreement::{Placed, ResultUse};
 pub(crate) use crate::decompile::call_leftovers::Called;
 use crate::{
     annotations::inferred_names::{bare, group, identifiers, statement_start, written},
@@ -2876,6 +2877,31 @@ pub(crate) trait World {
     fn handed_on(&self, _entry: u64, _sites: &[u64], _callee: Called, _registers: &[&str]) -> bool {
         false
     }
+    /// What the function at `entry` does with the result of its calls of
+    /// `callee` at `sites` (`crate::decompile::call_agreement`), under the
+    /// ABI named `abi`. None where that is not known.
+    fn result_use(
+        &self,
+        _entry: u64,
+        _sites: &[u64],
+        _callee: Called,
+        _abi: &str,
+    ) -> Option<ResultUse> {
+        None
+    }
+    /// Whether those calls find their arguments in the registers `taken` of
+    /// a prototype's parameters.
+    fn arguments_placed(
+        &self,
+        _entry: u64,
+        _sites: &[u64],
+        _callee: Called,
+        _taken: &[(usize, &str, Option<u8>)],
+        _abi: &str,
+        _received: &dyn Fn(&str) -> Option<u8>,
+    ) -> Placed {
+        Placed::Unknown
+    }
 }
 
 /// How many parameters a function's own code reads, up to the last one.
@@ -3572,6 +3598,30 @@ impl World for Stored<'_> {
     fn handed_on(&self, entry: u64, sites: &[u64], callee: Called, registers: &[&str]) -> bool {
         self.code(entry)
             .is_some_and(|code| code.handed_on(sites, callee, registers))
+    }
+
+    fn result_use(
+        &self,
+        entry: u64,
+        sites: &[u64],
+        callee: Called,
+        abi: &str,
+    ) -> Option<ResultUse> {
+        self.code(entry)?.result_use(sites, callee, abi == "win64")
+    }
+
+    fn arguments_placed(
+        &self,
+        entry: u64,
+        sites: &[u64],
+        callee: Called,
+        taken: &[(usize, &str, Option<u8>)],
+        abi: &str,
+        received: &dyn Fn(&str) -> Option<u8>,
+    ) -> Placed {
+        self.code(entry).map_or(Placed::Unknown, |code| {
+            code.arguments_placed(sites, callee, taken, abi == "win64", received)
+        })
     }
 
     /// From the image alone: the answer is the same whichever functions
