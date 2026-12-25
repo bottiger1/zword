@@ -605,15 +605,14 @@ const MAX_COUNTED: u64 = 200;
 /// not the bytes for. `whole`: no more memory is behind `bytes`.
 ///
 /// A number beside a string is far more often none of its length, `f("size",
-/// 0x40)`. One larger than the memory from there on is none; any other is
-/// where the string has one character or none, which so few bytes do not show
-/// to be one, and else
-///
-/// * where the first byte behind the NULs stands at an address no literal of
-///   MSVC starts at (`apart`: the image has such literals only);
-/// * where nothing but NULs is in the counted bytes; and
-/// * where the counted bytes, or those with the next, end in a NUL, as those
-///   of `sizeof` do, up to [`MAX_COUNTED`].
+/// 0x40)`: in one large image no literal of 2111 with a number past its end was
+/// longer than its text by the PDB. One larger than the memory from there on is
+/// none; any other is where the string has one character or none, which so few
+/// bytes do not show to be one. Else the counted bytes, or those with the next,
+/// have to end in a NUL, as those of `sizeof` and of a length do, for a number
+/// up to [`MAX_COUNTED`]; and in an image of MSVC's literals (`apart`) more has
+/// to follow the first NULs at an address where none starts: `"report"`, 14 is
+/// no count because the next literal ends 14 bytes on.
 pub(crate) fn goes_on(
     bytes: &[u8],
     (length, unit): (usize, usize),
@@ -636,16 +635,18 @@ pub(crate) fn goes_on(
             return true;
         }
         let shown = &bytes[..counted.min(bytes.len())];
-        let behind = shown.iter().skip(length * unit).position(|&byte| byte != 0);
-        let Some(behind) = behind else {
-            return true;
-        };
-        let behind = length * unit + behind / unit * unit;
         let nul = |at: usize| bytes[at * unit..].iter().take(unit).all(|&byte| byte == 0);
-        apart && !(address + behind as u64).is_multiple_of(4)
-            || count <= MAX_COUNTED
-                && counted <= bytes.len()
-                && (nul(count as usize - 1) || nul(count as usize))
+        let ends = count <= MAX_COUNTED
+            && counted <= bytes.len()
+            && (nul(count as usize - 1) || nul(count as usize));
+        let inside = || {
+            let behind = shown.iter().skip(length * unit).position(|&byte| byte != 0);
+            behind.is_some_and(|behind| {
+                let behind = length * unit + behind / unit * unit;
+                !(address + behind as u64).is_multiple_of(4)
+            })
+        };
+        ends && (!apart || inside())
     })
 }
 

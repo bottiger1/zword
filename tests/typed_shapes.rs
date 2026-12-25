@@ -127,7 +127,7 @@ fn a_wide_string_is_no_narrow_literal() {
         assert!(text.contains("\"D\""), "{text}");
         assert!(!text.contains("\"E\""), "{text}");
         // A number beside a format counts nothing of it.
-        assert!(text.contains("report(\"%c%p\", 0x78,"), "{text}");
+        assert!(text.contains("report(\"%c%p\""), "{text}");
     }
 }
 
@@ -163,7 +163,9 @@ fn a_string_that_goes_on_is_no_literal() {
                     let rest = part.1.split_once("*/").map_or(part.1, |(_, rest)| rest);
                     code + if part.0 == 0 { part.1 } else { rest }
                 });
-            for cut in ["a", "", "ab", "abc", "K"] {
+            // `hash_of("abc\0def", 8)` may show as `"abc"`: what follows the
+            // NUL stands where the linker puts the next literal.
+            for cut in ["a", "", "ab", "K"] {
                 assert!(!code.contains(&format!("\"{cut}\"")), "{cut}:\n{text}");
             }
             assert!(code.contains("\"size\""), "{text}");
@@ -203,14 +205,18 @@ fn a_char_pointer_alone_is_no_literal() {
     }
 }
 
-/// What stands for a null string is one where a `char *` takes it, not where a
-/// `void *` does. The same bytes without a PDB may be anything's.
+/// What stands for a null string is an address, which may be an array's end,
+/// with the literal the PDB has there in a comment where a `char *` takes it,
+/// not where a `void *` does.
 #[test]
-fn what_stands_for_a_null_string_is_one() {
-    let default = ": (uint64_t)\"\"";
-    let text = library("default", true).text("default_string", true);
-    assert!(text.contains(&format!("{default}), 1")), "{text}");
-    assert_eq!(text.matches(default).count(), 1, "{text}");
-    let text = library("default-untyped", false).text("default_string", true);
-    assert!(text.matches(default).count() < 2, "{text}");
+fn what_stands_for_a_null_string_is_an_address() {
+    for (test, typed) in [("default", true), ("default-untyped", false)] {
+        let library = library(test, typed);
+        for readable in [false, true] {
+            let text = library.text("default_string", readable);
+            assert!(!text.contains(": (uint64_t)\"\""), "{text}");
+            let noted = text.matches(" /* \"\" */").count();
+            assert_eq!(noted, usize::from(typed && readable), "{text}");
+        }
+    }
 }

@@ -1,18 +1,17 @@
 //! Strings the set's types say are strings, where the text has an address.
 //!
-//! * [`Context::string_arguments`]: what stands for a null pointer passed to a
-//!   `char *` parameter, `f(p != 0 ? p : (uint64_t)"")`, and what a format
-//!   reads with `%s`, is the string the image holds there. Any other constant
-//!   passed there stays an address, `f(&g_5000 /* "0" */)`.
-//! * [`Context::default_strings`]: `v1 != 0 ? v1 : (uint64_t)&g_5000` is `v1 !=
-//!   0 ? v1 : (uint64_t)""` where `v1` is a `char *`.
+//! * [`Context::string_arguments`]: what a format reads with `%s` is the
+//!   string the image holds there. Any other constant passed to a `char *`
+//!   parameter stays an address, `f(&g_5000 /* "0" */)`.
+//! * [`Context::default_strings`]: so does what stands for a null pointer,
+//!   `v1 != 0 ? v1 : (uint64_t)&g_5000 /* "" */`, and a result.
 //!
 //! The type of the place says that it takes characters of one byte: the bytes
 //! `A\0\0\0` are `"A"` or `L"A"`. It says neither that a literal starts there,
-//! `f(p, p + 5)`, nor that it ends at the first NUL, `f("a\0b", n)`. So an
-//! address is a literal only where a format reads it with `%s`, up to its NUL,
-//! or where it is no end of anything, a null's default or a result, and a PDB
-//! has the symbol of a literal of that size there.
+//! `f(p, p + 5)`, nor that it ends at the first NUL, `f("a\0b", n)`. Nor does
+//! the symbol a PDB has of a literal there: the linker may put it right behind
+//! the array whose end is meant. The comment, in the readable view, is that
+//! symbol's literal.
 
 use super::*;
 use crate::decompile::guesses::{code_ranges, in_code};
@@ -188,12 +187,26 @@ impl Context<'_> {
         (length == size).then(|| self.text_there(address)).flatten()
     }
 
+    /// The edit that says in a comment, in the readable view, which literal of
+    /// one character or none starts at the `address` that ends at `end`. It
+    /// does not say that it is meant: `f(a, a + 4)` is the end of the array
+    /// before it.
+    fn note_literal(&self, address: u64, text: &str, end: usize, out: &mut Vec<LineEdit>) {
+        if self.neighbours.is_some_and(|world| world.readable())
+            && !text[end..].starts_with(" /* ")
+            && let Some(literal) = self.short_literal(address)
+        {
+            let digits = text[..end].trim_end_matches(|c: char| c.is_ascii_hexdigit());
+            let start = digits.len() - "&g_".len();
+            let shown = format!("{} /* {literal} */", &text[start..end]);
+            own::replace(out, text, start, end, shown, "string");
+        }
+    }
+
     /// The edits that show the constants `span` of `text` is, or chooses, as
     /// strings: a `char *` stands there, which is read up to its NUL where
-    /// `ends`. Else only a null's default is a literal: what starts at an
-    /// argument's address may follow the array whose end is meant. Its text
-    /// is a comment then, in the readable view. An address whose comment has the string stays: something
-    /// compares it, or may read on behind the NUL.
+    /// `ends`; else see [`Self::note_literal`]. An address whose comment has
+    /// the string stays: something compares it, or may read on behind the NUL.
     fn strings_of(&self, text: &str, span: (usize, usize), ends: bool, out: &mut Vec<LineEdit>) {
         let mut values = Vec::new();
         arms(text, span, 0, &mut values);
@@ -210,17 +223,8 @@ impl Context<'_> {
             let literal = match placeholder(value) {
                 Some(address) if ends => self.text_there(address),
                 Some(address) => {
-                    let literal = self.short_literal(address);
-                    let place = value_place(text, start, end, "", [""; 2]);
-                    let default = matches!(place, Some(ValuePlace::NullsDefault { .. }));
-                    if !default && self.neighbours.is_some_and(|world| world.readable()) {
-                        if let Some(literal) = literal {
-                            let shown = format!("{value} /* {literal} */");
-                            own::replace(out, text, start, end, shown, "string");
-                        }
-                        continue;
-                    }
-                    literal.filter(|_| default)
+                    self.note_literal(address, text, end, out);
+                    continue;
                 }
                 None if whole => cast_literal(value).map(str::to_owned),
                 None => None,
@@ -377,10 +381,7 @@ impl Context<'_> {
                 if !string {
                     continue;
                 }
-                if let Some(literal) = self.short_literal(address) {
-                    let shown = format!("(uint64_t){literal}");
-                    own::replace(&mut edits[index], text, start, end, shown, "string");
-                }
+                self.note_literal(address, text, end, &mut edits[index]);
             }
         }
     }

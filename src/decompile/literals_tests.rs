@@ -738,13 +738,18 @@ fn a_string_a_call_counts_past_may_go_on() {
     assert!(!on(five, 3, 0x5000, false, &[0, 2, 3]));
     assert!(!on(five, 3, 0x5000, false, &[9]));
     assert!(!on(five, 3, 0x5000, false, &[0x2000]));
-    // MSVC starts no literal at 0x5003.
-    assert!(on(five, 3, 0x5000, true, &[9]));
-    assert!(!on(b"abc\0defghijkl", 4, 0x5000, true, &[9]));
+    // MSVC starts no literal at 0x5003, but one at 0x5004 and at 0x5008: that
+    // the one behind `"report"` ends 14 bytes on says nothing of this one.
+    assert!(on(five, 3, 0x5000, true, &[5]));
+    assert!(!on(five, 3, 0x5000, true, &[9]));
+    assert!(!on(b"abc\0def\0", 4, 0x5000, true, &[7]));
+    assert!(!on(b"report\0\0rows \0\0\0", 7, 0x5018, true, &[14]));
     // One character or none is shown by its end alone.
     assert!(on(b"a\0bcdefg", 2, 0x5000, false, &[4]));
     assert!(on(b"\0\0\0\0", 1, 0x5000, false, &[3]));
-    assert!(on(b"abc\0\0\0\0", 4, 0x5000, true, &[6]));
+    // NULs up to the next literal of MSVC's are no part of this one.
+    assert!(on(b"abc\0\0\0\0", 4, 0x5000, false, &[6]));
+    assert!(!on(b"abc\0\0\0\0", 4, 0x5000, true, &[6]));
     // A symbol says that it is an object of its own size.
     let window = StringWindow {
         bytes: five.to_vec(),
