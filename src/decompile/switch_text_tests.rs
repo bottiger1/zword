@@ -320,3 +320,216 @@ fn a_case_that_is_run_into_or_runs_on_stays() {
     return 3;"
     );
 }
+
+/// `switch (kind(rcx)) { case 2: case 5: ..; case 3: .. }` with other reads
+/// of the difference the table is entered with: the test of the bounds takes
+/// the difference, and a copy nothing reads goes.
+#[test]
+fn a_difference_the_bounds_test_reads_too_is_taken_there() {
+    assert_eq!(
+        written(
+            "    uint64_t v5;
+    uint32_t v1 = kind(rcx) - 2;
+    uint64_t v2 = v1;
+    if (v1 > 8) return 0;
+    v2 = (int32_t)v1;
+    switch (v1) {
+    case 5: case 7:
+        v2 = sub_2000(rcx);
+        return v2;
+    case 0 ... 4: case 6: case 8:
+        return 1;
+    }"
+        ),
+        "    uint64_t v5;
+    uint32_t v1 = kind(rcx);
+    uint64_t v2;
+    switch (v1) {
+    case 7: case 9:
+        v2 = sub_2000(rcx);
+        return v2;
+    case 2 ... 6: case 8: case 0xa:
+        return 1;
+    default:
+        return 0;
+    }"
+    );
+    // What follows the `switch` runs for its values alone.
+    assert_eq!(
+        written(
+            "    uint32_t v1 = (v9 >> 3) - 1;
+    if (v1 <= 1 && rcx != 0) {
+        v5 = (int32_t)v1;
+        switch (v1) {
+        case 0:
+            return 1;
+        case 1:
+            sub_2000();
+        }
+        v5 = 3;
+        sub_3000(v5);
+    }
+    return 2;"
+        ),
+        "    uint32_t v1 = v9 >> 3;
+    if (v1 - 1 <= 1 && rcx != 0) {
+        switch (v1) {
+        case 1:
+            return 1;
+        case 2:
+            sub_2000();
+        }
+        v5 = 3;
+        sub_3000(v5);
+    }
+    return 2;"
+    );
+}
+
+/// A read of the difference that is no test of it keeps it, and so does one
+/// of a copy, a comment that says a register holds it, and an address.
+#[test]
+fn a_difference_the_code_uses_stays() {
+    for read in [
+        "sub_3000(v1);",
+        "v2 = v1;\n    sub_3000(v2);",
+        "sub_3000(rcx /* r8=v1? */);",
+        "sub_3000(&v1);",
+        "if (rcx + v1 > 8) return 2;",
+    ] {
+        stays(&format!(
+            "    uint32_t v1 = kind(rcx) - 2;
+    {read}
+    switch (v1) {{
+    case 0:
+        return 4;
+    case 1:
+        return 5;
+    }}
+    return 3;"
+        ));
+    }
+    // 64 bits may hold a difference that wrapped at 32.
+    stays(
+        "    uint64_t v1 = kind(rcx) - 2;
+    if (v1 > 8) return 2;
+    sub_2000();
+    switch (v1) {
+    case 0:
+        return 4;
+    }
+    return 3;",
+    );
+}
+
+/// `switch (kind - 1u)` is one on `kind`, whose labels are `int`s: a label
+/// below the constant added to it, or past `INT_MAX`, has none.
+#[test]
+fn a_difference_in_the_switch_itself_is_moved_too() {
+    assert_eq!(
+        written(
+            "    if ((kind - 1u) > 2) return 0;
+    switch (kind - 1u) {
+    case 0:
+        return 4;
+    case 1 ... 2:
+        return 5;
+    }"
+        ),
+        "    switch (kind) {
+    case 1:
+        return 4;
+    case 2 ... 3:
+        return 5;
+    default:
+        return 0;
+    }"
+    );
+    assert_eq!(
+        written(
+            "    switch ((uint32_t)(rdx - 0xab)) {
+    case 0:
+        return 4;
+    default:
+        return 5;
+    }"
+        ),
+        "    switch ((uint32_t)rdx) {
+    case 0xab:
+        return 4;
+    default:
+        return 5;
+    }"
+    );
+    for (sum, label) in [("kind + 1", "0"), ("kind - 1u", "0x7fffffff")] {
+        stays(&format!(
+            "    switch ({sum}) {{
+    case {label}:
+        return 4;
+    }}
+    return 3;"
+        ));
+    }
+}
+
+/// The names the types give the moved values replace the numbers
+/// (`types::present`).
+#[test]
+fn noted_names_are_the_labels() {
+    let red = label_note("RED", 5);
+    let blue = label_note("ns::BLUE", 9);
+    assert_eq!(
+        written(&format!(
+            "    uint32_t v1 = kind(rcx) - 5u;
+    switch (v1) {{
+    case 0{red}: case 1:
+        return 1;
+    case 2 ... 4{blue}:
+        return 2;
+    }}
+    return 3;"
+        )),
+        "    uint32_t v1 = kind(rcx);
+    switch (v1) {
+    case RED: case 6:
+        return 1;
+    case 7 ... ns::BLUE:
+        return 2;
+    }
+    return 3;"
+    );
+}
+
+/// The label of a `goto` stands where a case does, and belongs to the arm.
+#[test]
+fn a_label_in_an_arm_does_not_hide_the_switch() {
+    assert_eq!(
+        written(
+            "    uint32_t v1 = kind(rcx) - 2;
+    if (v1 > 1) return 0;
+    switch (v1) {
+    case 0:
+        if (rdx != 0) goto L_1000;
+        return 4;
+    case 1:
+        sub_2000();
+    L_1000:
+        sub_3000();
+        return 5;
+    }"
+        ),
+        "    uint32_t v1 = kind(rcx);
+    switch (v1) {
+    case 2:
+        if (rdx != 0) goto L_1000;
+        return 4;
+    case 3:
+        sub_2000();
+    L_1000:
+        sub_3000();
+        return 5;
+    default:
+        return 0;
+    }"
+    );
+}
