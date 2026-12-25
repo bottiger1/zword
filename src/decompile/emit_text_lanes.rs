@@ -274,6 +274,14 @@ impl Printer<'_> {
             self.lane_moves(changed, LaneRead::Into(var), 1);
             return mark;
         }
+        // A register whose low lane changes its sign (`v1 = v1 ^ mask`): the
+        // lanes above it are the operand's with the mask's bits, so a
+        // variable read for its low lane alone takes that lane alone.
+        if self.bits(id) == 128
+            && let Some((_, operand, _)) = crate::decompile::calls::sign_idiom(self.function, id)
+        {
+            return self.lane_read_as(operand, LaneRead::Into(var));
+        }
         let source = match self.function.value(id).op {
             Op::Extract { lo: 0, v } | Op::Ext { signed: false, v } => v,
             Op::Load { .. } => id,
@@ -577,8 +585,11 @@ impl Printer<'_> {
         if !self.floats || !matches!(bits, 32 | 64) {
             return (mark, None);
         }
-        // One lane of what a packed operation gives.
-        if self.tree.var(v).is_none() && float::packed_lane(self.function, v) {
+        // One lane of what a packed operation gives, or a number loaded for
+        // the store.
+        if self.tree.var(v).is_none()
+            && (float::packed_lane(self.function, v) || self.loaded_number(v).is_some())
+        {
             return (mark, Some(bits));
         }
         let to = self.lane_place(id, bits, address);
@@ -738,6 +749,9 @@ impl Printer<'_> {
         {
             return Some(bits);
         }
+        if let Some(bits) = self.loaded_number(id) {
+            return Some(bits);
+        }
         if self.bits(id) != 128 {
             return None;
         }
@@ -751,6 +765,27 @@ impl Printer<'_> {
             }
             _ => crate::decompile::calls::sign_idiom(function, id).map(|(_, _, lane)| lane.bits()),
         }
+    }
+
+    /// The lane `id` is, alone or with zeros above it, where MOVSS or MOVSD
+    /// loads it from read-only data and it is an ordinary number other than
+    /// zero: compilers keep `float` and `double` constants so, and put an
+    /// integer into the instruction that stores it.
+    fn loaded_number(&self, id: ValueId) -> Option<u16> {
+        let function = self.function;
+        let load = match function.value(id).op {
+            Op::Ext { signed: false, v } if self.tree.var(v).is_none() => v,
+            _ => id,
+        };
+        let value = function.value(load);
+        if !matches!(value.op, Op::Load { .. }) {
+            return None;
+        }
+        let constant = *function.read_only.get(&load)?;
+        (constant != 0
+            && super::vector::ordinary_number(constant, value.bits)
+            && self.vector_register_load(value.origin) == Some(Some(value.bits)))
+        .then_some(value.bits)
     }
 
     /// The lane a direct callee returns in the XMM0 `id`: the scalar its own

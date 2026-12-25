@@ -3724,6 +3724,41 @@ impl Printer<'_> {
         if let Some(place) = place {
             self.note_lane_place(place, id, lane);
         }
+        // Half of one, or a scalar loaded into a register of them, that is
+        // only moved: its bits, with its address.
+        if lane.is_none()
+            && self.deref_vector.is_none()
+            && self.floats
+            && matches!(bits, 32 | 64)
+            && matches!(value.op, Op::Load { .. })
+            && let Some(constant) = self.function.read_only.get(&id).copied()
+            && let Some(from) = self.constant_address(address)
+            && let Some(scalar) = self.vector_register_load(value.origin)
+        {
+            self.read_only_literal = true;
+            self.cite(line, address);
+            let number = scalar
+                .filter(|&size| size == bits && vector::ordinary_number(constant, bits))
+                .and_then(|_| float::float_literal(constant, bits));
+            let helper = number.is_some().then(|| float::bits_helper(bits));
+            if let Some(helper) = helper {
+                self.token(
+                    line,
+                    helper,
+                    TokenKind::Intrinsic,
+                    value.origin,
+                    value.basis,
+                );
+                line.text.push('(');
+            }
+            let text = number.unwrap_or_else(|| literal(constant));
+            self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
+            let _ = write!(line.text, " /* {from:#x} */");
+            if helper.is_some() {
+                line.text.push(')');
+            }
+            return;
+        }
         let float = lane.map(float::float_type).or_else(|| {
             self.deref_vector.take().map(|domain| {
                 if self.vector_access_aligned(value.origin) {

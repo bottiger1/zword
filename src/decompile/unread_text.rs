@@ -1058,6 +1058,7 @@ pub(super) fn loads(value: &str, own: &[String]) -> bool {
             word.ends_with(OF_PROGRAM)
                 || !(of_the_printer(word) && word != "frame"
                     || own.contains(word)
+                    || super::fold_loads::BIT_HELPERS.contains(&word.as_str())
                     || matches!(
                         word.as_str(),
                         "float" | "double" | "__m128" | "__m128d" | "__m128i"
@@ -1542,6 +1543,10 @@ fn pure(text: &str) -> bool {
         }
         // `0+(...)`: brackets after an operator, not a call.
         bare.replace_range(at..end, "0+");
+    }
+    // Nor do the helpers between a number and its bits do anything.
+    for helper in super::fold_loads::BIT_HELPERS {
+        bare = bare.replace(&format!("{helper}("), "0+(");
     }
     // A cast before a bracket, `(uint64_t)(x)`, is no call either.
     for ty in [

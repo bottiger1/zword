@@ -1812,6 +1812,20 @@ pub(crate) fn upper_lanes(function: &Function, value: ValueId, width: u16) -> Up
                             };
                         }
                         let ones = (1_u128 << width) - 1;
+                        // MSVC negates a scalar with the sign bit of every
+                        // lane (`xorps xmm0, __xmm@80000000...`), also one it
+                        // loaded, with zeros above it: the lanes above the
+                        // scalar are then what scalar code leaves, unless a
+                        // caller reads them.
+                        let sign = 1_u128 << (width - 1);
+                        if *op == BinaryOp::Xor
+                            && lanes == UpperLanes::Zero
+                            && !function.vector_result_read
+                            && value.bits > width
+                            && (0..value.bits / width).all(|k| (bits >> (k * width)) & ones == sign)
+                        {
+                            return UpperLanes::Scalar;
+                        }
                         (1..value.bits / width)
                             .map(|k| lane(*op, (bits >> (k * width)) & ones, width, lanes))
                             .max()
@@ -2252,6 +2266,31 @@ pub(crate) fn shuffle_return_bits(
         }
         _ => None,
     })
+}
+
+/// The lane width a caller check asks about for a scalar a return of
+/// `values` shows in XMM0 whose sign was changed in every lane, over lanes
+/// known to be zero (`-*p`, or `_mm_xor_ps(_mm_load_ss(p),
+/// _mm_set1_ps(-0.0f))`): the lanes above it are a vector's where a caller
+/// reads them ([`upper_lanes`]).
+pub(crate) fn negated_return_bits(
+    function: &mut Function,
+    values: &[(RetLoc, ValueId)],
+) -> Option<u16> {
+    let (value, width) = values.iter().find_map(|&(loc, value)| match loc {
+        RetLoc::Vector(var) if function.var_name(var) == "xmm0" => {
+            let (_, lane) = super::calls::float_lane(function, value)?;
+            Some((value, lane_width(lane)?))
+        }
+        _ => None,
+    })?;
+    if upper_lanes(function, value, width) != UpperLanes::Scalar {
+        return None;
+    }
+    let read = std::mem::replace(&mut function.vector_result_read, true);
+    let vector = upper_lanes(function, value, width) == UpperLanes::Packed;
+    function.vector_result_read = read;
+    vector.then_some(width)
 }
 
 /// The values a sign-bit mask ([`super::hir::ValueOp::MoveMask`]) reads

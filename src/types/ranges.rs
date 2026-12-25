@@ -206,6 +206,7 @@ fn calls(code: &str) -> Vec<(usize, usize)> {
                 } else {
                     before.ends_with([']', '>'])
                         || !word.is_empty()
+                            && !crate::decompile::BIT_HELPERS.contains(&word)
                             && !matches!(
                                 word,
                                 "if" | "while" | "for" | "switch" | "return" | "sizeof"

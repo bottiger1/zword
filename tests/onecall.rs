@@ -13273,6 +13273,55 @@ fn complements_of_zero_lanes_and_returned_vectors_are_the_whole_register() {
     }
 }
 
+/// `tests/fixtures/xmm_upper/signs.c`: cl negates a loaded number with the
+/// sign bit of every lane, which is a `float`; the same code is a vector
+/// where a caller reads the upper lane. A constant that is only moved shows
+/// its value, a variable of the module does not.
+#[test]
+fn a_negated_load_is_a_number_and_a_moved_constant_shows_its_value() {
+    let texts = |file: &str| {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/xmm_upper")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-xmm-signs-{file}"), &bytes);
+        let store = cold.store("store");
+        move |name: &str| {
+            let cold = &cold;
+            ok(&store, &["decompile", cold.path.as_str(), name])["pseudocode"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let gcc = texts("signs_gcc.so");
+    let cl = texts("signs_cl.dll");
+
+    let text = cl("xs_negf");
+    assert!(text.contains("float xs_negf(float *rcx) {"), "{text}");
+    assert!(text.contains("return -*rcx;"), "{text}");
+    assert!(text.contains("upper lanes are not shown"), "{text}");
+    let text = cl("xs_vector");
+    assert!(text.contains("/*xmm0*/ uint128_t"), "{text}");
+    assert!(!text.contains("not shown"), "{text}");
+    let text = gcc("xs_vector");
+    assert!(text.contains("/*xmm0*/ __m128 xs_vector"), "{text}");
+
+    let text = gcc("xs_moved");
+    assert!(text.contains("rdi[1] = 0.3f /* 0x2040 */;"), "{text}");
+    let text = gcc("xs_rows");
+    assert!(
+        text.contains("*(uint128_t*)rdi = (uint128_t)__float_bits(1.0f /* 0x2020 */);"),
+        "{text}"
+    );
+    for text in [gcc("xs_variable"), cl("xs_variable")] {
+        assert!(!text.contains("0.3f"), "{text}");
+        assert!(!text.contains("0x3e99999a"), "{text}");
+    }
+}
+
 /// A wide load under a returned low lane reads a vector unless its
 /// address is a constant: a packed value reloaded from the stack slot it
 /// was kept in across a call, and vector data loaded through a pointer,

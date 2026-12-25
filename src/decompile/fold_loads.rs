@@ -19,11 +19,10 @@ use super::stack_arrays::{Body, is_type, matching, operators, word, words};
 const LONGEST: usize = 160;
 
 /// Functions whose value depends on their arguments alone.
-const PURE: [&str; 8] = [
-    "sqrtf",
-    "sqrt",
-    "fabsf",
-    "fabs",
+const PURE: [&str; 4] = ["sqrtf", "sqrt", "fabsf", "fabs"];
+
+/// The helpers of the text between a number and its bits, which call nothing.
+pub(crate) const BIT_HELPERS: [&str; 4] = [
     "__float_bits",
     "__float_from_bits",
     "__double_bits",
@@ -118,8 +117,11 @@ fn number(ty: &str) -> bool {
 /// Whether `code` calls nothing whose value or effect is not that of its
 /// arguments, and steps nothing.
 fn calls_nothing(code: &str) -> bool {
-    let named = words(code)
-        .all(|(at, name)| !code[at + name.len()..].starts_with('(') || PURE.contains(&name));
+    let named = words(code).all(|(at, name)| {
+        !code[at + name.len()..].starts_with('(')
+            || PURE.contains(&name)
+            || BIT_HELPERS.contains(&name)
+    });
     // `(*v1)(rcx)`, unlike the casts of `*(float*)(v1 + 8)`.
     let through = code.match_indices(")(").any(|(end, _)| {
         let mut depth = 0;

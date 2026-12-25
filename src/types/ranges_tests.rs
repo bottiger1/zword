@@ -225,3 +225,11 @@ fn limits_hold_for_every_value() {
     }
     assert_eq!(limits("if (a > 6) return 1;\na = b;\nuse(a);", "a"), None);
 }
+
+/// The helper between a number and its bits is no call: what is known of an
+/// object holds past it.
+#[test]
+fn the_bits_of_a_number_are_no_call() {
+    assert_eq!(calls("f(v1, __float_bits(0.5f))"), [(1, 24)]);
+    assert_eq!(calls("__double_from_bits(v1) + 1.0"), []);
+}

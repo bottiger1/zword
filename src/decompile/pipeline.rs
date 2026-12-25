@@ -4962,13 +4962,28 @@ pub(crate) fn native(
                 // XMM0 is read as a vector by some caller (asked only of a
                 // function that returns one).
                 // So is a shuffle's result, under both conventions.
-                if let Some(bits) = function.blocks.iter().find_map(|block| match &block.term {
+                // And a scalar negated in every lane of its register.
+                let converted = function.blocks.iter().find_map(|block| match &block.term {
                     super::hir::Terminator::Return { values, .. } => {
                         super::emit::conversion_return_bits(&function, values)
                             .or_else(|| super::emit::shuffle_return_bits(&function, values))
                     }
                     _ => None,
-                }) {
+                });
+                let asked = converted.or_else(|| {
+                    let returns: Vec<_> = function
+                        .blocks
+                        .iter()
+                        .filter_map(|block| match &block.term {
+                            super::hir::Terminator::Return { values, .. } => Some(values.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    returns
+                        .iter()
+                        .find_map(|values| super::emit::negated_return_bits(&mut function, values))
+                });
+                if let Some(bits) = asked {
                     function.vector_result_read = callees.xmm0_vector_read(function.entry, bits);
                 }
                 // The arena still has the room construction and rewriting

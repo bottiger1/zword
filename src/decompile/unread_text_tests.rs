@@ -561,3 +561,21 @@ fn what_a_reference_called_as_a_value_names_stays() {
     expected.remove(4);
     assert_eq!(out, expected);
 }
+
+/// The bits of a number are a value: a variable that holds them and is not
+/// read goes, one whose value a call makes keeps the call.
+#[test]
+fn the_unread_bits_of_a_number_go() {
+    let lines = [
+        "void f(float *rcx) {",
+        "    uint128_t v1 = (uint128_t)__float_bits(-0.0f /* 0x2000 */);",
+        "    uint32_t v2 = __float_bits(g(1.0f));",
+        "    rcx[0] = 1.0f;",
+        "}",
+    ]
+    .map(str::to_owned);
+    let mut out = lines.to_vec();
+    drop_unread_values(&mut out);
+    assert!(!out.contains(&lines[1]), "{out:?}");
+    assert!(out.iter().any(|line| line.contains("g(1.0f)")), "{out:?}");
+}

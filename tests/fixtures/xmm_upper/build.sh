@@ -43,3 +43,9 @@ gcc -O2 -msse2 -shared -fPIC -nostdlib -o nots_gcc.so "$here/nots.c"
 "$cl/cl" /nologo /O2 /Oi /GS- /Brepro /c "$here/nots.c" /Fonots.obj
 "$cl/link" /nologo /DLL /NOENTRY /NODEFAULTLIB /Brepro /OUT:nots_cl.dll nots.obj
 rm -f nots.obj nots_cl.lib nots_cl.exp
+# signs.c, signs flipped over loaded lanes and constants that are moved (gcc
+# 13.3 and cl 19.50).
+gcc -O2 -msse2 -shared -fPIC -nostdlib -o signs_gcc.so "$here/signs.c"
+"$cl/cl" /nologo /O2 /Oi /GS- /Brepro /c "$here/signs.c" /Fosigns.obj
+"$cl/link" /nologo /DLL /NOENTRY /NODEFAULTLIB /Brepro /OUT:signs_cl.dll signs.obj
+rm -f signs.obj signs_cl.lib signs_cl.exp

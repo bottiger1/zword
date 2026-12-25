@@ -771,6 +771,35 @@ impl Printer<'_> {
         })
     }
 
+    /// Whether the load `origin` stands for puts what it reads into an XMM
+    /// register (every instruction it comes from that loads does),
+    /// with the bits each reads where that is one scalar (MOVSS, MOVSD).
+    pub(super) fn vector_register_load(&self, origin: OriginId) -> Option<Option<u16>> {
+        use iced_x86::{Mnemonic, OpKind};
+        let mut found = None;
+        for instruction in self.instructions(origin)? {
+            // What it was stored by, where one instruction stands for both.
+            if (1..instruction.op_count()).all(|op| instruction.op_kind(op) != OpKind::Memory) {
+                continue;
+            }
+            if instruction.op0_kind() != OpKind::Register
+                || !instruction.op0_register().is_vector_register()
+            {
+                return None;
+            }
+            let scalar = match instruction.mnemonic() {
+                Mnemonic::Movss | Mnemonic::Vmovss => Some(32),
+                Mnemonic::Movsd | Mnemonic::Vmovsd => Some(64),
+                _ => None,
+            };
+            if found.is_some_and(|found| found != scalar) {
+                return None;
+            }
+            found = Some(scalar);
+        }
+        found
+    }
+
     /// The x86 instructions `origin` stands for, decoded; `None` where one
     /// is not known.
     pub(super) fn instructions(&self, origin: OriginId) -> Option<Vec<iced_x86::Instruction>> {
@@ -1624,6 +1653,17 @@ pub(super) fn vector_constant(constant: u128, want: Domain) -> String {
     }
 }
 
+/// Whether the low `bits` of `constant` are zero or a number of an ordinary
+/// size as a `float` or a `double`.
+pub(super) fn ordinary_number(constant: u128, bits: u16) -> bool {
+    let size = if bits == 32 {
+        f64::from(f32::from_bits(constant as u32)).abs()
+    } else {
+        f64::from_bits(constant as u64).abs()
+    };
+    size == 0.0 || (1e-9..1e18).contains(&size)
+}
+
 /// The vector with the bits `constant` that is only copied, so that no
 /// instruction says what its lanes are: numbers where they are ordinary
 /// ones in all lanes, `float` or `double` by which are written shorter
@@ -1635,13 +1675,7 @@ pub(super) fn copied_constant(constant: u128) -> String {
             .map(|lane| (constant >> (lane * bits)) & ((1u128 << bits) - 1))
             .filter(|&lane| lane != 0)
             .map(|lane| {
-                let size = if bits == 32 {
-                    f64::from(f32::from_bits(lane as u32)).abs()
-                } else {
-                    f64::from_bits(lane as u64).abs()
-                };
-                let ordinary = size == 0.0 || (1e-9..1e18).contains(&size);
-                ordinary
+                ordinary_number(lane, bits)
                     .then(|| super::float::float_literal(lane, bits))
                     .flatten()
                     .map(|text| text.trim_end_matches('f').len())

@@ -148,3 +148,19 @@ scalar operation on the entry vector on the other: the header is the
 register whole. The text shows the register whole in each. `xn_clamp`
 returns a scalar (cl selects with `andps`, `andnps` and `orps`) and
 stays a `float`.
+
+## signs.c
+
+Built with gcc 13.3 and cl 19.50 by build.sh.
+
+| file | sha256 |
+|---|---|
+| signs_gcc.so | ded996ea057fbc33d0f7f7b6a44c7a844d92e6a18e425b46d0c807f2ed98c00e |
+| signs_cl.dll | a42328ff532eb5cb7cc4f3d0154a04942376367d539521d8e688057d43ec4327 |
+
+cl negates a loaded number by flipping the sign of every lane: `xs_negf`
+returns a `float`. `xs_vector` is the same code for a `double` with a caller
+that reads the upper lane, and the linker makes `xs_neg` and `xs_vector` one
+function: the register is shown whole. `xs_moved` stores a constant it also
+multiplies by, `xs_variable` the same with a variable of the module, whose
+value the text must not give, and `xs_rows` copies numbers among zeros.
