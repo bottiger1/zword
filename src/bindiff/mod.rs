@@ -13,6 +13,7 @@
 //! match, similarity and classification, and the pseudocode.
 
 mod align;
+pub(crate) mod carry;
 mod class_tables;
 mod contents;
 pub(crate) mod detail;
@@ -769,6 +770,45 @@ fn exported_functions(session: &Session<'_>) -> HashSet<u64> {
         .unwrap_or_default()
 }
 
+/// The pairs of `diff` that no name supports (see [`weak`]), by their place
+/// in it.
+fn weak_pairs(
+    diff: &Diff,
+    sessions: [&Session<'_>; 2],
+    sides: [&FunctionIndex; 2],
+) -> HashSet<u32> {
+    let pairs = |takes: fn(&Pair, &FunctionIndex, &FunctionIndex) -> bool| {
+        let pairs = diff.pairs.iter().enumerate();
+        pairs
+            .filter(|(_, pair)| {
+                !pair.part && pair.basis != basis::NAME && takes(pair, sides[0], sides[1])
+            })
+            .map(|(at, _)| at as u32)
+            .collect::<HashSet<u32>>()
+    };
+    let mut found = pairs(weak::is_weak);
+    let once = pairs(weak::is_named_once);
+    if !once.is_empty() {
+        let exported = sessions.map(exported_functions);
+        let names = sides.map(|index| {
+            (0..index.name_count())
+                .map(|ordinal| index.name(ordinal))
+                .filter(|name| name.inferred_from.is_none())
+                .map(|name| name.name)
+                .collect::<HashSet<&str>>()
+        });
+        found.extend(once.into_iter().filter(|at| {
+            weak::is_export_of_one(
+                &diff.pairs[*at as usize],
+                sides,
+                [&exported[0], &exported[1]],
+                [&names[0], &names[1]],
+            )
+        }));
+    }
+    found
+}
+
 /// The features of one build: stored, or built within the deadline.
 fn features_of(
     session: &Session<'_>,
@@ -891,6 +931,102 @@ fn causes(old: &SideHeader, new: &SideHeader, work_bound: bool) -> Vec<String> {
     causes
 }
 
+/// A diff with what it was made from.
+struct Prepared {
+    old_index: Arc<FunctionIndex>,
+    new_index: Arc<FunctionIndex>,
+    old_features: Features,
+    new_features: Features,
+    isa: Isa,
+    diff: Diff,
+}
+
+/// The diff of two builds, from the store or made within the budget the two
+/// sessions share; the reply to give instead where it is not ready or the
+/// builds are not compared.
+fn prepare(
+    old: &Session<'_>,
+    new: &Session<'_>,
+    use_names: bool,
+) -> Result<std::result::Result<Box<Prepared>, Value>> {
+    let started = Instant::now();
+    let ms = old.budget.ms.unwrap_or(onecall::MAX_BUDGET_MS);
+    let deadline = started + Duration::from_millis(ms);
+    macro_rules! stage {
+        ($expression:expr) => {
+            match $expression? {
+                Ok(value) => value,
+                Err(reply) => return Ok(Err(reply)),
+            }
+        };
+    }
+    let old_index = stage!(old.functions(0, 2));
+    let new_index = stage!(new.functions(1, 2));
+    let (format, architecture) = (&old_index.header.format, &old_index.header.architecture);
+    if format != &new_index.header.format || architecture != &new_index.header.architecture {
+        return Ok(Err(unsupported(format!(
+            "the two builds differ in format or architecture: old is {format} {architecture}, new is {} {}",
+            new_index.header.format, new_index.header.architecture
+        ))));
+    }
+    let Some(isa) = Isa::for_format(format, architecture) else {
+        return Ok(Err(unsupported(format!(
+            "the diff decodes x86-64, i386 and AArch64 code; these builds are {format} {architecture}"
+        ))));
+    };
+    let old_features = stage!(features_of(old, &old_index, Which::Old, deadline, ms));
+    if Instant::now() >= deadline
+        && features::load(new.root, new.binary_id, new_index.index_id())?.is_absent()
+    {
+        return Ok(Err(preparing(new, "diff_features", Which::New, 0.0, ms)));
+    }
+    let new_features = stage!(features_of(new, &new_index, Which::New, deadline, ms));
+    let old_header = side_header(old, &old_index, &old_features);
+    let new_header = side_header(new, &new_index, &new_features);
+    let id = result::diff_id(&old_header, &new_header, use_names);
+    let diff = match result::load(old.root, &id)? {
+        Some(diff) => diff,
+        None => {
+            let matching = Instant::now();
+            let old_side = matcher::Side::new(
+                &old_features,
+                &old_index,
+                &tied(old, &old_index)?,
+                &new_features,
+                &new_index,
+            );
+            let new_side = matcher::Side::new(
+                &new_features,
+                &new_index,
+                &tied(new, &new_index)?,
+                &old_features,
+                &old_index,
+            );
+            let outcome = matcher::run(&old_side, &new_side, use_names);
+            let header = result::Header {
+                profile: result::DIFF_PROFILE.to_owned(),
+                causes: causes(&old_header, &new_header, outcome.work_bound_reached),
+                old: old_header,
+                new: new_header,
+                use_names,
+                counts: result::counts(&outcome),
+                rounds: outcome.rounds,
+                scores: outcome.scores,
+                match_ms: matching.elapsed().as_millis() as u64,
+            };
+            result::write(old.root, &id, header, outcome)?
+        }
+    };
+    Ok(Ok(Box::new(Prepared {
+        old_index,
+        new_index,
+        old_features,
+        new_features,
+        isa,
+        diff,
+    })))
+}
+
 /// Compare two builds. `old` and `new` are sessions on the two binaries;
 /// their budgets are shared: the call stops preparing at the first
 /// deadline.
@@ -939,73 +1075,16 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
         request.view != View::Pair || request.function.is_some(),
         "the pair view needs a function of the old or new build"
     );
-    let started = Instant::now();
-    let ms = old.budget.ms.unwrap_or(onecall::MAX_BUDGET_MS);
-    let deadline = started + Duration::from_millis(ms);
-    macro_rules! stage {
-        ($expression:expr) => {
-            match $expression? {
-                Ok(value) => value,
-                Err(reply) => return Ok(reply),
-            }
-        };
-    }
-    let old_index = stage!(old.functions(0, 2));
-    let new_index = stage!(new.functions(1, 2));
-    let (format, architecture) = (&old_index.header.format, &old_index.header.architecture);
-    if format != &new_index.header.format || architecture != &new_index.header.architecture {
-        return Ok(unsupported(format!(
-            "the two builds differ in format or architecture: old is {format} {architecture}, new is {} {}",
-            new_index.header.format, new_index.header.architecture
-        )));
-    }
-    let Some(isa) = Isa::for_format(format, architecture) else {
-        return Ok(unsupported(format!(
-            "the diff decodes x86-64, i386 and AArch64 code; these builds are {format} {architecture}"
-        )));
-    };
-    let old_features = stage!(features_of(old, &old_index, Which::Old, deadline, ms));
-    if Instant::now() >= deadline
-        && features::load(new.root, new.binary_id, new_index.index_id())?.is_absent()
-    {
-        return Ok(preparing(new, "diff_features", Which::New, 0.0, ms));
-    }
-    let new_features = stage!(features_of(new, &new_index, Which::New, deadline, ms));
-    let old_header = side_header(old, &old_index, &old_features);
-    let new_header = side_header(new, &new_index, &new_features);
-    let id = result::diff_id(&old_header, &new_header, request.use_names);
-    let diff = match result::load(old.root, &id)? {
-        Some(diff) => diff,
-        None => {
-            let matching = Instant::now();
-            let old_side = matcher::Side::new(
-                &old_features,
-                &old_index,
-                &tied(old, &old_index)?,
-                &new_features,
-                &new_index,
-            );
-            let new_side = matcher::Side::new(
-                &new_features,
-                &new_index,
-                &tied(new, &new_index)?,
-                &old_features,
-                &old_index,
-            );
-            let outcome = matcher::run(&old_side, &new_side, request.use_names);
-            let header = result::Header {
-                profile: result::DIFF_PROFILE.to_owned(),
-                causes: causes(&old_header, &new_header, outcome.work_bound_reached),
-                old: old_header,
-                new: new_header,
-                use_names: request.use_names,
-                counts: result::counts(&outcome),
-                rounds: outcome.rounds,
-                scores: outcome.scores,
-                match_ms: matching.elapsed().as_millis() as u64,
-            };
-            result::write(old.root, &id, header, outcome)?
-        }
+    let Prepared {
+        old_index,
+        new_index,
+        old_features,
+        new_features,
+        isa,
+        diff,
+    } = match prepare(old, new, request.use_names)? {
+        Ok(prepared) => *prepared,
+        Err(reply) => return Ok(reply),
     };
     let mut against = Against {
         runtime: request.except_runtime_binding,
@@ -1967,39 +2046,7 @@ impl<'a> Context<'a> {
             if !self.request.use_names {
                 return HashSet::new();
             }
-            let pairs = |takes: fn(&Pair, &FunctionIndex, &FunctionIndex) -> bool| {
-                let pairs = self.diff.pairs.iter().enumerate();
-                pairs
-                    .filter(|(_, pair)| {
-                        !pair.part
-                            && pair.basis != basis::NAME
-                            && takes(pair, self.old_index, self.new_index)
-                    })
-                    .map(|(at, _)| at as u32)
-                    .collect::<HashSet<u32>>()
-            };
-            let mut found = pairs(weak::is_weak);
-            let once = pairs(weak::is_named_once);
-            if !once.is_empty() {
-                let exported = self.sessions.map(exported_functions);
-                let sides = [self.old_index, self.new_index];
-                let names = sides.map(|index| {
-                    (0..index.name_count())
-                        .map(|ordinal| index.name(ordinal))
-                        .filter(|name| name.inferred_from.is_none())
-                        .map(|name| name.name)
-                        .collect::<HashSet<&str>>()
-                });
-                found.extend(once.into_iter().filter(|at| {
-                    weak::is_export_of_one(
-                        &self.diff.pairs[*at as usize],
-                        sides,
-                        [&exported[0], &exported[1]],
-                        [&names[0], &names[1]],
-                    )
-                }));
-            }
-            found
+            weak_pairs(self.diff, self.sessions, [self.old_index, self.new_index])
         })
     }
 

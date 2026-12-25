@@ -2152,6 +2152,16 @@ enum Command {
         #[command(flatten)]
         args: zword::annotations::cli::ImportArgs,
     },
+    /// Bring the saved annotations of an old build to a new build of the
+    /// same program, through the function matches of diff. Written as one
+    /// revision of the new build, whose own entries are kept; the reply
+    /// lists what needs a check and what was not carried, with the reason.
+    AnnotationsCarry {
+        #[command(flatten)]
+        builds: TwoBuilds,
+        #[command(flatten)]
+        args: zword::annotations::cli::CarryArgs,
+    },
     /// Compare two builds of one binary: matched, changed, added and removed
     /// functions, and what differs inside a matched pair. One call from two
     /// paths or binary IDs; repeat the same call while it answers preparing.
@@ -4807,6 +4817,10 @@ fn run(command: Command) -> Result<()> {
         Command::AnnotationsImport { target, args } => {
             target.run(|session| zword::annotations::cli::import(session, &args))?
         }
+        Command::AnnotationsCarry { builds, args } => {
+            let result = builds.run(|old, new| zword::annotations::cli::carry(old, new, &args))?;
+            println!("{result}");
+        }
         Command::TypesDefine { target, args } => {
             target.run(|session| zword::types::cli::define(session, &args))?
         }
@@ -4953,13 +4967,72 @@ fn run(command: Command) -> Result<()> {
     Ok(())
 }
 
-/// Arguments of `zword diff`.
+/// The two builds a command works on.
 #[derive(Args)]
-struct DiffArgs {
+struct TwoBuilds {
     /// The old build: a 64-digit binary ID or a path.
     old: String,
     /// The new build: a 64-digit binary ID or a path.
     new: String,
+    /// Milliseconds of preparation this call may spend before it returns
+    /// status preparing. Defaults to 2000.
+    #[arg(long)]
+    budget_ms: Option<u64>,
+    #[arg(long, default_value = ".zword")]
+    store: PathBuf,
+    #[arg(long, default_value_t = store::default_max_input_bytes())]
+    max_input_bytes: u64,
+}
+
+impl TwoBuilds {
+    /// What `command` answers for the two builds' sessions, with the inputs
+    /// that were given as paths.
+    fn run(
+        &self,
+        command: impl FnOnce(&onecall::Session<'_>, &onecall::Session<'_>) -> Result<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        let old = onecall::resolve_cli_target(&self.store, &self.old, self.max_input_bytes)?;
+        let new = onecall::resolve_cli_target(&self.store, &self.new, self.max_input_bytes)?;
+        let opener = |target: &onecall::Target| {
+            let snapshot = target.snapshot.clone();
+            let binary_id = target.binary_id.clone();
+            let store = self.store.clone();
+            move || {
+                let snapshot = match &snapshot {
+                    Some(snapshot) => snapshot.clone(),
+                    None => store::open_snapshot(&store, &binary_id)?,
+                };
+                let image = lookup::open_image(&snapshot, |path| {
+                    native_view::ImageSource::resolve_in_store(&store, path)
+                })?;
+                Ok((snapshot, image))
+            }
+        };
+        let (open_old, open_new) = (opener(&old), opener(&new));
+        let budget = onecall::Budget::new(self.budget_ms);
+        let retry = serde_json::json!({
+            "command": std::env::args().collect::<Vec<_>>(),
+            "note": "Run the same command again. Passing binary IDs instead of paths skips the path check.",
+        });
+        let mut old_session = onecall::Session::new(&self.store, &old.binary_id, &open_old);
+        old_session.budget = budget;
+        old_session.retry = retry.clone();
+        let mut new_session = onecall::Session::new(&self.store, &new.binary_id, &open_new);
+        new_session.budget = budget;
+        new_session.retry = retry;
+        let mut result = command(&old_session, &new_session)?;
+        if old.path.is_some() || new.path.is_some() {
+            result["input"] = serde_json::json!({ "old": old, "new": new });
+        }
+        Ok(result)
+    }
+}
+
+/// Arguments of `zword diff`.
+#[derive(Args)]
+struct DiffArgs {
+    #[command(flatten)]
+    builds: TwoBuilds,
     /// summary (counts and the most changed pairs), changed, same_code
     /// (the same code with references not proven to correspond),
     /// identical, added, removed, unmatched (ambiguous groups), or pair
@@ -5083,14 +5156,6 @@ struct DiffArgs {
     demangle: bool,
     #[command(flatten)]
     detail: DetailArgument,
-    /// Milliseconds of preparation this call may spend before it returns
-    /// status preparing. Defaults to 2000.
-    #[arg(long)]
-    budget_ms: Option<u64>,
-    #[arg(long, default_value = ".zword")]
-    store: PathBuf,
-    #[arg(long, default_value_t = store::default_max_input_bytes())]
-    max_input_bytes: u64,
 }
 
 impl DiffArgs {
@@ -5159,39 +5224,9 @@ impl DiffArgs {
                 path.display()
             );
         }
-        let old = onecall::resolve_cli_target(&self.store, &self.old, self.max_input_bytes)?;
-        let new = onecall::resolve_cli_target(&self.store, &self.new, self.max_input_bytes)?;
-        let opener = |target: &onecall::Target| {
-            let snapshot = target.snapshot.clone();
-            let binary_id = target.binary_id.clone();
-            let store = self.store.clone();
-            move || {
-                let snapshot = match &snapshot {
-                    Some(snapshot) => snapshot.clone(),
-                    None => store::open_snapshot(&store, &binary_id)?,
-                };
-                let image = lookup::open_image(&snapshot, |path| {
-                    native_view::ImageSource::resolve_in_store(&store, path)
-                })?;
-                Ok((snapshot, image))
-            }
-        };
-        let (open_old, open_new) = (opener(&old), opener(&new));
-        let budget = onecall::Budget::new(self.budget_ms);
-        let retry = serde_json::json!({
-            "command": std::env::args().collect::<Vec<_>>(),
-            "note": "Run the same command again. Passing binary IDs instead of paths skips the path check.",
-        });
-        let mut old_session = onecall::Session::new(&self.store, &old.binary_id, &open_old);
-        old_session.budget = budget;
-        old_session.retry = retry.clone();
-        let mut new_session = onecall::Session::new(&self.store, &new.binary_id, &open_new);
-        new_session.budget = budget;
-        new_session.retry = retry;
-        let mut result = zword::bindiff::diff(&old_session, &new_session, &request)?;
-        if old.path.is_some() || new.path.is_some() {
-            result["input"] = serde_json::json!({ "old": old, "new": new });
-        }
+        let mut result = self
+            .builds
+            .run(|old, new| zword::bindiff::diff(old, new, &request))?;
         if let Some(path) = &self.names_out
             && let Some(names) = result.get_mut("names").map(serde_json::Value::take)
         {

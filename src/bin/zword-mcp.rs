@@ -668,6 +668,7 @@ const TOOL_GROUPS: &[(&str, &[&str])] = &[
             "annotations",
             "export_annotations",
             "import_annotations",
+            "carry_annotations",
         ],
     ),
     (
@@ -4931,6 +4932,35 @@ impl Zword {
                 router.call(context).await
             })
         })
+    }
+
+    /// Run `command` on the sessions of two builds.
+    async fn two_builds(
+        &self,
+        old: String,
+        new: String,
+        retry: Value,
+        budget_ms: Option<u64>,
+        command: impl FnOnce(&onecall::Session<'_>, &onecall::Session<'_>) -> anyhow::Result<Value>
+        + Send
+        + 'static,
+    ) -> CallToolResult {
+        self.run(Lane::Heavy, None, None, move |state, _| {
+            let handle = tokio::runtime::Handle::current();
+            let open_old = || state.open_native(&handle, &old);
+            let open_new = || state.open_native(&handle, &new);
+            let budget = onecall::Budget::new(budget_ms);
+            let mut old_session = onecall::Session::new(&state.store, &old, &open_old);
+            old_session.cache = Some(&state.nav);
+            old_session.budget = budget;
+            old_session.retry = retry.clone();
+            let mut new_session = onecall::Session::new(&state.store, &new, &open_new);
+            new_session.cache = Some(&state.nav);
+            new_session.budget = budget;
+            new_session.retry = retry;
+            command(&old_session, &new_session)
+        })
+        .await
     }
 
     /// The binary ID a `binary_id` argument denotes: an ID as given, or a
@@ -11847,21 +11877,8 @@ impl Zword {
             Err(result) => return result,
         };
         let retry = request.retry(&old, &new);
-        let budget_ms = request.budget_ms;
-        self.run(Lane::Heavy, None, None, move |state, _| {
-            let handle = tokio::runtime::Handle::current();
-            let open_old = || state.open_native(&handle, &old);
-            let open_new = || state.open_native(&handle, &new);
-            let budget = onecall::Budget::new(budget_ms);
-            let mut old_session = onecall::Session::new(&state.store, &old, &open_old);
-            old_session.cache = Some(&state.nav);
-            old_session.budget = budget;
-            old_session.retry = retry.clone();
-            let mut new_session = onecall::Session::new(&state.store, &new, &open_new);
-            new_session.cache = Some(&state.nav);
-            new_session.budget = budget;
-            new_session.retry = retry;
-            zword::bindiff::diff(&old_session, &new_session, &options)
+        self.two_builds(old, new, retry, request.budget_ms, move |old, new| {
+            zword::bindiff::diff(old, new, &options)
         })
         .await
     }
@@ -12612,6 +12629,37 @@ impl Zword {
                 )
             },
         )
+        .await
+    }
+
+    #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        ),
+        description = "Bring the saved annotations of an old build to a new build of the same program, through the function matches of diff_binaries, as one revision of the new build. An entry of a function is carried only where the match says which new function it belongs to; where that function changed or the match is not proven, it is carried with outcome check and an entry of kind carry.review. Not carried, with a reason: entries of functions without a sure match, of data addresses, comments and variables of changed functions, and what an entry of the new build contradicts (that one is kept). Entries keep their by, author and time; repeating the call changes nothing. counts, by_kind and reasons sum all entries; rows page those of list (default check and not_carried), filtered by reason and kind. dry_run writes nothing. On status preparing repeat the same call."
+    )]
+    async fn carry_annotations(
+        &self,
+        Parameters(request): Parameters<annotation_tools::CarryAnnotationsRequest>,
+    ) -> CallToolResult {
+        let ((old, new), options) = match (request.targets(), request.request()) {
+            (Ok(targets), Ok(options)) => (targets, options),
+            (Err(error), _) | (_, Err(error)) => return failure(error),
+        };
+        let old = match self.resolve_binary(&old).await {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let new = match self.resolve_binary(&new).await {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let retry = request.retry(&old, &new);
+        self.two_builds(old, new, retry, request.budget_ms, move |old, new| {
+            zword::annotations::carry::carry(old, new, &options)
+        })
         .await
     }
 

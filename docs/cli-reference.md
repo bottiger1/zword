@@ -269,6 +269,24 @@ With `--types apply` (the default), a function prototype whose every type is kno
 
 `interop-export` renders the annotations as a Ghidra Java script, an IDAPython script, a map, a symbol list or CSV. Types with `source: "imported"` are not written in zword's rendering; the text the other tool stated goes back instead. The IDA formats are tested as text only; IDA was not run. [Coming from Ghidra or IDA](coming-from-ghidra.md) explains the exchange workflow.
 
+## Carry annotations to the next build
+
+```text
+zword annotations-carry <old-path-or-id> <new-path-or-id> [--dry-run] [--no-names]
+        [--list carried|check|not_carried|already_there] [--reason R] [--kind K] [--offset N] [--limit N]
+```
+
+`annotations-carry` brings what was saved about an old build to a new build of the same program, through the function matches of `diff`, as one revision of the new build. Every entry keeps its `by`, `author` and time; the revision's own entries carry the author `carry:<first 16 digits of the old ID>`. It never replaces an entry of the new build, and running it again changes nothing.
+
+| Entry | Carried | Carried, needs a check | Not carried |
+| --- | --- | --- | --- |
+| Names, comments, signatures and prototypes of a function | identical code and a match that tells the function from all others | the function changed, or its code is the same and something is not proven | no match, or one that only the order in the image, a caller or likeness suggests |
+| Comments on an instruction, names and types of variables | as above, at the same instruction or variable | same code, something not proven | the function changed, or the variable is not in the same places of the new pseudocode |
+| Types you declared, notes, tags | always | a note that names an address of the old image | the new build has another value |
+| Globals, vtable sizes, patches, what a debug file gave | | | always |
+
+A function's name is a guess where several functions have the same code, or differ in a member's offset alone, so those need a check or are not carried: `reason` says which, and `reason_texts` what it means. What needs a check has an entry of kind `carry.review` in the new build (`zword annotations <new> --kind carry.review`), with the reason, the old address and value, and the match it rests on. `counts` sums to the number of the old build's entries. `rows` pages the entries that need a check or were not carried, or those of `--list`.
+
 ## Build
 
 ```text

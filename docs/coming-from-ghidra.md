@@ -69,7 +69,7 @@ The generated script checks the program digest, accounts for an image-base diffe
 - The other decompiler's local and register variable names, bookmarks, equates, and references are not imported.
 - Enum and function-pointer declarations can remain text when their types cannot be promoted.
 - Structure layouts can be stored as text without applying their fields to pseudocode.
-- Annotations do not travel inside `sweep-export` archives; use `annotations-export` and `annotations-import`.
+- Annotations do not travel inside `sweep-export` archives; use `annotations-export` and `annotations-import`. To the next build of the program, use `annotations-carry`.
 - An exchange file is tied to the exact binary from which it was made.
 
 ## IDA

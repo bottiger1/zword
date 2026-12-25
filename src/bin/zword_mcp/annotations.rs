@@ -3,8 +3,8 @@
 
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
-use serde_json::Value;
-use zword::annotations::{Source, tools::Writer};
+use serde_json::{Value, json};
+use zword::annotations::{Source, carry, tools::Writer};
 
 use super::BinaryRef;
 
@@ -122,5 +122,82 @@ impl ImportAnnotationsRequest {
             Some("replace") => Ok(true),
             Some(other) => anyhow::bail!("mode must be merge or replace, not {other}"),
         }
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CarryAnnotationsRequest {
+    /// 64-digit binary ID of the annotated old build. Provide old_binary_id
+    /// or old_path, not both.
+    pub old_binary_id: Option<String>,
+    /// Local file of the old build under the server's import root.
+    pub old_path: Option<String>,
+    /// 64-digit binary ID of the new build. Provide new_binary_id or
+    /// new_path, not both.
+    pub new_binary_id: Option<String>,
+    /// Local file of the new build under the server's import root.
+    pub new_path: Option<String>,
+    /// Say what would be carried and write nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Match without the names both builds observe.
+    #[serde(default)]
+    pub no_names: bool,
+    /// The entries to list: carried, check, not_carried or already_there.
+    /// By default check and not_carried.
+    pub list: Option<String>,
+    /// List only the entries with this reason.
+    pub reason: Option<String>,
+    /// List only the entries of this kind.
+    pub kind: Option<String>,
+    /// The previous next_offset.
+    pub offset: Option<usize>,
+    /// Entries per page, 1 to 256 (default 64).
+    pub limit: Option<usize>,
+    /// Milliseconds of preparation before status preparing (default 2000).
+    pub budget_ms: Option<u64>,
+}
+
+impl CarryAnnotationsRequest {
+    pub fn targets(&self) -> anyhow::Result<(String, String)> {
+        let pick = |id: &Option<String>, path: &Option<String>, label: &str| match (id, path) {
+            (Some(one), None) | (None, Some(one)) => Ok(one.clone()),
+            _ => anyhow::bail!("provide exactly one of {label}_binary_id or {label}_path"),
+        };
+        Ok((
+            pick(&self.old_binary_id, &self.old_path, "old")?,
+            pick(&self.new_binary_id, &self.new_path, "new")?,
+        ))
+    }
+
+    pub fn request(&self) -> anyhow::Result<carry::Request> {
+        anyhow::ensure!(
+            self.budget_ms
+                .is_none_or(|ms| ms <= zword::onecall::MAX_BUDGET_MS),
+            "budget_ms must be at most {}",
+            zword::onecall::MAX_BUDGET_MS
+        );
+        Ok(carry::Request {
+            dry_run: self.dry_run,
+            use_names: !self.no_names,
+            list: self.list.as_deref().map(str::parse).transpose()?,
+            reason: self.reason.clone(),
+            kind: self.kind.clone(),
+            offset: self.offset.unwrap_or(0),
+            limit: self.limit.unwrap_or(carry::DEFAULT_LIMIT),
+        })
+    }
+
+    pub fn retry(&self, old: &str, new: &str) -> Value {
+        json!({
+            "tool": "carry_annotations",
+            "arguments": {
+                "old_binary_id": old, "new_binary_id": new,
+                "dry_run": self.dry_run, "no_names": self.no_names,
+                "list": self.list, "reason": self.reason, "kind": self.kind,
+                "offset": self.offset, "limit": self.limit, "budget_ms": self.budget_ms,
+            },
+        })
     }
 }

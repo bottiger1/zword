@@ -1,6 +1,7 @@
 //! Arguments and handlers of the CLI's annotation commands: `annotate`,
-//! `annotations`, `annotations-export` and `annotations-import`. The target
-//! (binary ID or path, store) is the CLI's one-call target.
+//! `annotations`, `annotations-export`, `annotations-import` and
+//! `annotations-carry`. The target (binary ID or path, store) is the CLI's
+//! one-call target; `annotations-carry` takes two.
 
 use std::{fs, io::Read, path::PathBuf};
 
@@ -24,7 +25,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
 use super::{
-    MAX_REVISION_BYTES, Source,
+    MAX_REVISION_BYTES, Source, carry,
     tools::{self, Listing, Writer},
 };
 use crate::onecall::{Detail, Session};
@@ -462,6 +463,48 @@ pub fn import(session: &Session<'_>, args: &ImportArgs) -> Result<Value> {
         args.replace,
         args.allow_other_binary,
         &args.writer.writer()?,
+    )
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct CarryArgs {
+    /// Say what would be carried and write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Match the builds without the names both observe, as diff --no-names
+    /// does.
+    #[arg(long)]
+    pub no_names: bool,
+    /// The entries to list: carried, check (carried, needs a check),
+    /// not_carried or already_there. By default check and not_carried.
+    #[arg(long)]
+    pub list: Option<carry::Outcome>,
+    /// List only the entries with this reason.
+    #[arg(long)]
+    pub reason: Option<String>,
+    /// List only the entries of this kind.
+    #[arg(long)]
+    pub kind: Option<String>,
+    #[arg(long, default_value_t = 0)]
+    pub offset: usize,
+    /// Entries per page, from 1 to 256.
+    #[arg(long, default_value_t = carry::DEFAULT_LIMIT)]
+    pub limit: usize,
+}
+
+pub fn carry(old: &Session<'_>, new: &Session<'_>, args: &CarryArgs) -> Result<Value> {
+    carry::carry(
+        old,
+        new,
+        &carry::Request {
+            dry_run: args.dry_run,
+            use_names: !args.no_names,
+            list: args.list,
+            reason: args.reason.clone(),
+            kind: args.kind.clone(),
+            offset: args.offset,
+            limit: args.limit,
+        },
     )
 }
 

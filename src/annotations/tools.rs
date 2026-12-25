@@ -3,7 +3,10 @@
 //! `import_annotations`. Requests arrive as JSON values so both front ends
 //! parse them the same way.
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+};
 
 use anyhow::{Result, bail, ensure};
 use serde_json::{Map, Value, json};
@@ -180,16 +183,21 @@ fn parse_item(item: &Value) -> Result<Requested> {
 }
 
 /// The pseudocode a variable name is checked against.
-struct Pseudocode {
-    entry: u64,
-    artifact: String,
-    identifiers: std::collections::BTreeSet<String>,
+pub(super) struct Pseudocode {
+    pub entry: u64,
+    pub artifact: String,
+    /// The parameters and locals, each with the places it is printed at: the
+    /// line and which parameter or local of the line it is.
+    pub identifiers: BTreeMap<String, Vec<(usize, usize)>>,
+    /// The lines of the text, and whether all of them were read.
+    pub lines: usize,
+    pub whole: bool,
 }
 
 /// Decompile the function at `address` and collect the identifiers of its
 /// parameters and locals. `Err(answer)` is a decompile answer without
 /// pseudocode (preparing, unsupported, not found).
-fn pseudocode(
+pub(super) fn pseudocode(
     session: &Session<'_>,
     address: u64,
 ) -> Result<std::result::Result<Pseudocode, Value>> {
@@ -211,7 +219,7 @@ fn pseudocode(
         return Ok(Err(answer));
     };
     let line_count = answer["decompilation"]["line_count"].as_u64().unwrap_or(0) as usize;
-    let mut identifiers = std::collections::BTreeSet::new();
+    let mut identifiers: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
     let mut at = 0;
     while at < line_count.min(MAX_CHECKED_LINES) {
         let page = decomp_store::read_decompilation_page(
@@ -225,22 +233,27 @@ fn pseudocode(
         if page.lines.is_empty() {
             break;
         }
-        at += page.lines.len();
-        for line in &page.lines {
-            for token in &line.tokens {
-                if matches!(token.kind, TokenKind::Local | TokenKind::Param) {
-                    let start = token.start as usize;
-                    if let Some(text) = line.text.get(start..start + usize::from(token.len)) {
-                        identifiers.insert(text.to_owned());
-                    }
+        for (row, line) in page.lines.iter().enumerate() {
+            let variables = line
+                .tokens
+                .iter()
+                .filter(|token| matches!(token.kind, TokenKind::Local | TokenKind::Param));
+            for (place, token) in variables.enumerate() {
+                let start = token.start as usize;
+                if let Some(text) = line.text.get(start..start + usize::from(token.len)) {
+                    let places = identifiers.entry(text.to_owned()).or_default();
+                    places.push((at + row, place));
                 }
             }
         }
+        at += page.lines.len();
     }
     Ok(Ok(Pseudocode {
         entry,
         artifact: artifact.to_owned(),
         identifiers,
+        lines: line_count,
+        whole: at == line_count,
     }))
 }
 
@@ -293,8 +306,8 @@ pub fn annotate(session: &Session<'_>, items: &[Value], writer: &Writer) -> Resu
                     errors.push(error_row(index, message.clone()));
                     continue;
                 }
-                Ok(code) if !code.identifiers.contains(&identifier) => {
-                    let known: Vec<&String> = code.identifiers.iter().take(32).collect();
+                Ok(code) if !code.identifiers.contains_key(&identifier) => {
+                    let known: Vec<&String> = code.identifiers.keys().take(32).collect();
                     errors.push(error_row(
                         index,
                         format!(
