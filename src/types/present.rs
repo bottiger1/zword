@@ -2117,7 +2117,7 @@ fn apply_under(
     if neighbours.is_some_and(|neighbours| neighbours.readable()) {
         if whole_text {
             let signature = signature.as_ref().map(|(_, signature, _)| signature);
-            naming.signs = context.settle_signs(lines, &mut edits, signature);
+            naming.signs = context.settle_signs(lines, &mut edits, signature, prototype.1);
         } else {
             context.write_signs(&naming.signs, lines, &mut edits);
         }

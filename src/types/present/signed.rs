@@ -126,6 +126,17 @@ impl Context<'_> {
         }
     }
 
+    /// The integer type `spelling` names, its words in any order.
+    fn integer(&self, spelling: &str) -> Option<Int> {
+        signs::int(spelling).or_else(|| {
+            let ty = c::parse_type(spelling, &self.abi, &self.resolvers).ok()?;
+            match self.said(&ty) {
+                Type::Int(int) => Some(int),
+                _ => None,
+            }
+        })
+    }
+
     fn said_element(&self, element: &Ty) -> Option<Int> {
         match self.strip(element) {
             element @ Ty::Base { .. } => match self.said(&element) {
@@ -137,12 +148,14 @@ impl Context<'_> {
     }
 
     /// Writes the lines of the whole function with the conversions its
-    /// integers need, and gives what each line changed reads as.
+    /// integers need, and gives what each line changed reads as. The header
+    /// has the result of `signature` where `result_shown`.
     pub(super) fn settle_signs(
         &self,
         lines: &[SourceLine],
         edits: &mut [Vec<LineEdit>],
         signature: Option<&Signature>,
+        result_shown: bool,
     ) -> HashMap<String, String> {
         let mut out = HashMap::new();
         if lines.len() > MAX_LINES || !matches!(self.abi.name, "sysv-x86_64" | "win64") {
@@ -158,6 +171,18 @@ impl Context<'_> {
         let Some((ret, parameters)) = header_parts(&head) else {
             return out;
         };
+        // The type the header was written from, else what it says; not read,
+        // the result keeps every conversion.
+        let result = signature
+            .filter(|_| result_shown)
+            .map(|signature| signature.ret.clone());
+        let returns = match result {
+            Some(result) => result.map(|ty| self.said(&ty)),
+            None => ret.and_then(|ret| self.integer(&ret)).map(Type::Int),
+        };
+        let returns = returns
+            .filter(|ty| matches!(ty, Type::Int(_)))
+            .unwrap_or(Type::Other);
         let mut said = Said {
             context: self,
             roots: HashMap::new(),
@@ -210,7 +235,7 @@ impl Context<'_> {
                 .iter()
                 .map(|shown| shown.text.as_str())
                 .collect(),
-            returns: &ret,
+            returns,
             parameters: parameters
                 .iter()
                 .map(|parameter| (parameter.name.clone(), parameter.ty.clone()))
@@ -270,8 +295,9 @@ struct Parameter {
     name: String,
 }
 
-/// The type of the result and the parameters `head` declares.
-fn header_parts(head: &str) -> Option<(String, Vec<Parameter>)> {
+/// The integer type of the result, where it is one ([`returned`]), and the
+/// parameters `head` declares.
+fn header_parts(head: &str) -> Option<(Option<String>, Vec<Parameter>)> {
     let code = operand::code(head)?;
     let end = code.trim_end().strip_suffix('{')?.trim_end();
     let close = end.strip_suffix(')')?.len();
@@ -323,23 +349,44 @@ fn header_parts(head: &str) -> Option<(String, Vec<Parameter>)> {
             })
         })
         .collect();
-    Some((returned(&code[..open]).to_owned(), parameters))
+    Some((returned(&code[..open]).map(str::to_owned), parameters))
 }
 
-/// The integer type the function named at the end of `lead` returns, or
-/// nothing: `int f` returns an `int`, `int *f`, `int &f` and `int const *f`
-/// an address, whose upper half is read too.
-fn returned(lead: &str) -> &str {
-    lead.trim_start()
-        .split_once(' ')
-        .filter(|(first, _)| signs::int(first).is_some())
-        .filter(|(_, rest)| {
-            // The name may hold spaces (`list<int, 3>::operator int`).
-            let rest = rest.trim_start();
-            let more = ["const ", "volatile ", "long ", "int "];
-            !rest.starts_with(['*', '&', '(']) && !more.iter().any(|word| rest.starts_with(word))
-        })
-        .map_or("", |(first, _)| first)
+/// The words of an integer type in whatever order (`short unsigned int`,
+/// `unsigned const long long`) that `lead`, a header up to its parameters,
+/// says the function returns. None where that is no integer or `lead` is
+/// not read: `short unsigned int *f` returns an address, whose upper half is
+/// read too.
+fn returned(lead: &str) -> Option<&str> {
+    let lead = lead.trim();
+    let mut end = 0;
+    loop {
+        let rest = lead[end..].trim_start();
+        let from = lead.len() - rest.len();
+        let length = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        let word = &rest[..length];
+        let integer = signs::int(word).is_some()
+            || matches!(word, "signed" | "unsigned" | "long" | "const" | "volatile");
+        if !integer {
+            break;
+        }
+        end = from + length;
+    }
+    // What stands behind them is the name, which may hold spaces and signs
+    // in its arguments and as an operator (`list<int *, 3>::operator int`).
+    let name = lead[end..].trim_start();
+    let plain = name.split("operator").next().unwrap_or_default();
+    let mut depth = 0i32;
+    let named = plain.chars().all(|c| {
+        depth += i32::from(c == '<') - i32::from(c == '>');
+        depth > 0 || !matches!(c, '*' | '&' | '(' | ')')
+    });
+    let typed = ["float", "double", "struct", "union", "enum", "class"]
+        .iter()
+        .any(|word| name.split(' ').next() == Some(word));
+    (end > 0 && !name.is_empty() && named && !typed).then_some(&lead[..end])
 }
 
 /// The words, numbers and signs of `text`.
@@ -416,28 +463,92 @@ mod tests {
 
     /// A returned address is read whole: `return p + (n - m);` of an `int`
     /// function reads the low half of it alone, one of an `int *` does not.
+    /// The words of a type stand in any order, as debug information and
+    /// people write them; what is not read is no integer.
     #[test]
     fn the_result_is_an_integer_where_the_function_returns_one() {
-        for (head, returns) in [
-            ("int f(int n) {", "int"),
-            ("uint64_t sub_1000(uint64_t rcx) {", "uint64_t"),
-            ("int __cdecl f(int n) {", "int"),
-            ("int list<int, 3>::at(int n) {", "int"),
-            ("int counted::operator*(int n) {", "int"),
-            ("int <lambda_1>::operator()(int n) {", "int"),
-            ("int *f(int *p, int n, int m) {", ""),
-            ("int **f(int n) {", ""),
-            ("int &f(int n) {", ""),
-            ("int * __cdecl f(int n) {", ""),
-            ("int &__cdecl f(int n) {", ""),
-            ("int const *f(int n) {", ""),
-            ("int (*f(int n))(int) {", ""),
-            ("char *f(char *p, int n) {", ""),
-            ("struct s *f(int n) {", ""),
-            ("float f(int n) {", ""),
+        let types = [
+            "int",
+            "uint64_t",
+            "int8_t",
+            "char",
+            "signed char",
+            "unsigned char",
+            "short",
+            "short int",
+            "short unsigned int",
+            "unsigned short",
+            "unsigned int",
+            "unsigned",
+            "long int",
+            "long unsigned int",
+            "unsigned long",
+            "long long int",
+            "long long unsigned int",
+            "int long unsigned long",
+            "const int",
+            "int const",
+            "unsigned const short volatile int",
+        ];
+        for ty in types {
+            for name in [
+                "f",
+                "__cdecl f",
+                "list<int, 3>::at",
+                "list<int *, 3>::at",
+                "counted::operator*",
+                "counted::operator()",
+                "counted::operator int *",
+                "<lambda_1>::operator()",
+                "A::B::~B",
+            ] {
+                let (ret, _) = header_parts(&format!("{ty} {name}(int n) {{")).unwrap();
+                assert_eq!(ret.as_deref(), Some(ty), "{ty} {name}");
+            }
+            for lead in [
+                "*f",
+                "**f",
+                "&f",
+                "&&f",
+                "* f",
+                "*const *f",
+                "*const f",
+                "*__cdecl f",
+                "&__cdecl f",
+                "__cdecl *f",
+                "const *f",
+                "*A::B::f",
+                "*list<int, 3>::at",
+                "*counted::operator()",
+            ] {
+                let (ret, _) = header_parts(&format!("{ty} {lead}(int n) {{")).unwrap();
+                assert_eq!(ret, None, "{ty} {lead}");
+            }
+            let (ret, _) = header_parts(&format!("{ty} (*f(int n))(int) {{")).unwrap();
+            assert_eq!(ret, None, "{ty}");
+        }
+        for lead in [
+            "u16 *f",
+            "u16 f",
+            "enum X *f",
+            "enum X f",
+            "struct X *f",
+            "const struct X *f",
+            "struct A::B *f",
+            "A::B *f",
+            "struct list<int, 3> *f",
+            "list<short unsigned int> *f",
+            "long double f",
+            "float f",
+            "void f",
+            "void *f",
+            "auto f",
+            "f",
+            "A::operator int *",
+            "int",
         ] {
-            let (ret, _) = header_parts(head).unwrap();
-            assert_eq!(ret, returns, "{head}");
+            let (ret, _) = header_parts(&format!("{lead}(int n) {{")).unwrap();
+            assert_eq!(ret, None, "{lead}");
         }
     }
 }

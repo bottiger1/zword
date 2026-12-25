@@ -2546,7 +2546,20 @@ fn a_width_that_decides_a_value_stays() {
     assert!(narrow.contains("switch ((uint8_t)v"), "{narrow}");
     for (image, text) in [("msvc", &msvc), ("gcc", &gcc)] {
         // `p + (n - m)` is before `p` where `n < m`: the index is an `int`.
-        for name in ["address_back", "member_back", "name_back"] {
+        for name in [
+            "address_back",
+            "member_back",
+            "name_back",
+            // `short unsigned int *`, `long long unsigned int *` in DWARF.
+            "short_back",
+            "const_back",
+            "rows_back",
+            "byte_back",
+            "signed_back",
+            "wide_back",
+            "long_back",
+            "ulong_back",
+        ] {
             let text = text(name);
             assert!(text.contains("(int32_t)("), "{image} {name}:\n{text}");
         }

@@ -6,9 +6,9 @@ DWARF. Synthetic names only; neither is ever run. SHA-256:
 
 | File | SHA-256 |
 |---|---|
-| `widths.dll` | `f141f026cb6a765506ae806d33122bb44886561e443847bdd6e6348e2c19e100` |
-| `widths.pdb` | `43f855f3ece7e0b489bfd2c641b09ea38ff270fbbdf478072fbae5eb40174d63` |
-| `widths.so` | `d0cf0ab6f1773896434b07ae6a05881c5f5eeb2a03cebace6ec99176b91870c0` |
+| `widths.dll` | `629cd3ae050dc40311c6c61e4e11e5165759e9f811c020ecf8a7cc57df5a7016` |
+| `widths.pdb` | `ec3c7ae8dbbd1c8ba74f416fd485f7136809469ae4338c26215694d7a06ca036` |
+| `widths.so` | `d92b00c5b6d99290e9c3c822e724e2d9d43fe0a93e3094263edfce128db1e75f` |
 
 A `switch` on the low byte of a value, returned addresses with an index of 32 bits that may be
 negative, an element written after the loop's counter went on, and members of a returned reference.

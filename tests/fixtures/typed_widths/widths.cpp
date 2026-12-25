@@ -84,6 +84,19 @@ EX int narrow_switch(Rows *r, int k) {
 EX int *address_back(int *p, int n, int m) { return p + (n - m); }
 EX int *member_back(Rows *r, int k) { return r->data + (k - r->count); }
 EX char *name_back(Rows *r, int k) { return r->name + (k - r->count); }
+// g++ names these types `short unsigned int`, `long long unsigned int`,
+// `long int`: the address is as whole behind each. No two bodies are the
+// same, which g++ would merge.
+EX unsigned short *short_back(unsigned short *p, int n, int m) { return p + (n - m); }
+EX const short *const_back(const short *p, int n, int m) { return p + (m - n); }
+EX unsigned short *const *rows_back(unsigned short **p, int n, int m) { return p + (n - m); }
+EX unsigned char *byte_back(unsigned char *p, int n, int m) { return p + (n - m); }
+EX signed char *signed_back(signed char *p, int n, int m) { return p + (m - n); }
+EX unsigned long long *wide_back(unsigned long long *p, int n, int m) { return p + (m - n); }
+EX long *long_back(long *p, int n, int m) { return p + (m * 3 - n); }
+EX unsigned long *ulong_back(unsigned long *p, int n, int m) { return p + (n * 3 - m); }
+// The low half is all these have.
+EX unsigned short short_number(int n, int m) { return (unsigned short)(n - m); }
 EX int number_back(int n, int m) { return n - m; }
 
 // The element is that of `i` before the counter went on.

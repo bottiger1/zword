@@ -1383,8 +1383,8 @@ fn ungrouped(mut out: Out, was: &Kind) -> Out {
 /// What a function's text shows, from its header line on.
 pub(crate) struct Text<'t> {
     pub lines: Vec<&'t str>,
-    /// Its result's type.
-    pub returns: &'t str,
+    /// Its result's type, [`Type::Other`] where that is not known.
+    pub returns: Type,
     /// The parameters as the header declares them: where in the line, the
     /// type and the name.
     pub parameters: Vec<(String, String)>,
@@ -1439,7 +1439,6 @@ pub(crate) fn settle(
             }
         }
     }
-    let returns = spelled(text.returns);
     let mut now: HashMap<String, Int> = HashMap::new();
     let mut stated: HashSet<String> = HashSet::new();
     let write = |index: usize, now: &HashMap<String, Int>, stated: &HashSet<String>| {
@@ -1454,7 +1453,7 @@ pub(crate) fn settle(
             now,
             stated,
             places,
-            returns,
+            returns: text.returns,
             known: HashMap::new(),
         };
         writer.whole().map(Some)
@@ -1599,7 +1598,7 @@ mod tests {
     fn settled(returns: &str, lines: &[&str]) -> Vec<String> {
         let text = Text {
             lines: lines.to_vec(),
-            returns,
+            returns: spelled(returns),
             parameters: vec![("s".to_owned(), "struct rec *".to_owned())],
             stated: HashMap::new(),
         };
@@ -1770,7 +1769,7 @@ mod tests {
         let settled = |line: &str| {
             let text = Text {
                 lines: vec![line],
-                returns: "int",
+                returns: Type::Int(INT),
                 parameters: vec![("n".to_owned(), "uint64_t".to_owned())],
                 stated: HashMap::from([("n".to_owned(), INT)]),
             };
@@ -1803,6 +1802,52 @@ mod tests {
             ],
         ] {
             assert_eq!(settled("int", lines), lines);
+        }
+    }
+
+    /// A type spelled as debug information spells it (`long unsigned int`)
+    /// is one this does not know: a value of it, converted to it or read
+    /// through a pointer to it keeps the conversions its reader needs.
+    #[test]
+    fn a_type_spelled_another_way_keeps_every_conversion() {
+        for ty in [
+            "short unsigned int",
+            "short int",
+            "long int",
+            "long unsigned int",
+            "long long int",
+            "long long unsigned int",
+            "int unsigned",
+            "const unsigned",
+        ] {
+            assert_eq!(spelled(ty), Type::Other, "{ty}");
+            assert_eq!(spelled(&format!("{ty} *")), Type::Pointer(None), "{ty}");
+            for line in [
+                "    return (uint64_t)(int32_t)k >> 3;".to_owned(),
+                "    return (uint64_t)(uint32_t)k / 3;".to_owned(),
+                "    return (uint64_t)(int32_t)*p >> 3;".to_owned(),
+                "    return (uint64_t)(int32_t)p[1] >> 3;".to_owned(),
+                "    return (uint64_t)(int32_t)v1 >> 3;".to_owned(),
+                format!("    return (uint64_t)(int32_t)({ty})(n) >> 3;"),
+                format!("    return (uint64_t)(int32_t)*({ty} *)(n) >> 3;"),
+            ] {
+                let declares = format!("    {ty} v1 = f(n);");
+                let text = Text {
+                    lines: vec![&declares, &line],
+                    returns: Type::Other,
+                    parameters: vec![
+                        ("k".to_owned(), ty.to_owned()),
+                        ("p".to_owned(), format!("{ty} *")),
+                        ("n".to_owned(), "uint64_t".to_owned()),
+                    ],
+                    stated: HashMap::new(),
+                };
+                let (written, restated) = settle(&text, &Set);
+                assert!(
+                    written.is_empty() && restated.is_empty(),
+                    "{ty}: {written:?}"
+                );
+            }
         }
     }
 
@@ -2103,7 +2148,7 @@ mod tests {
             let whole = int("uint64_t").unwrap();
             let text = Text {
                 lines: old,
-                returns: "int",
+                returns: Type::Int(INT),
                 parameters: vec![("n".to_owned(), "uint64_t".to_owned())],
                 stated: HashMap::from([("n".to_owned(), INT)]),
             };
