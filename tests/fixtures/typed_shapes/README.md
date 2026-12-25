@@ -6,8 +6,8 @@ never run. SHA-256:
 
 | File | SHA-256 |
 |---|---|
-| `shapes.dll` | `e1d91416860d092c178a42e5066c671c297e80f8b1434b0abf7207953a3e7c12` |
-| `shapes.pdb` | `c0e37b0c044edd8c5f799862a95077a0bbb98d10b4c4f020de1f2b06af36fb10` |
+| `shapes.dll` | `208eae2f6a44d9b1a50978bf1fd6d2d462b3e55e8eb38d334d4c728205f864c1` |
+| `shapes.pdb` | `437fa36f0f7d0871f88de13e89245d7f4ddad75e40d93f5f4c07bffff9394bf9` |
 
 A `switch` on an enum whose lowest case is not 0, strings of one character and none, tests and
 stores of bit-fields, and tests in tests whose innermost arm returns.

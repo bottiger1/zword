@@ -96,9 +96,9 @@ fn a_parameter_of_characters_takes_the_string() {
         let text = library.text("short_strings", readable);
         for part in [
             "put(\"0\", 1",
-            "put(\"\", 2",
+            "put(\"\", 1",
             "put(\"%d\"",
-            "item->print(\"1\", 4",
+            "item->print(\"1\", 2",
         ] {
             assert!(text.contains(part), "{part}:\n{text}");
         }
@@ -108,13 +108,76 @@ fn a_parameter_of_characters_takes_the_string() {
     }
 }
 
-/// What stands for a null string is one, also where a `void *` takes it. The
-/// same bytes without a PDB may be anything's.
+/// The same bytes are `"A"` and `L"A"`: a wide string is no literal of
+/// characters of one byte, wherever it stands. A format says which it reads.
+#[test]
+fn a_wide_string_is_no_narrow_literal() {
+    let library = library("wide", true);
+    for readable in [false, true] {
+        for (function, letters) in [("wide_strings", &["A", "B"][..]), ("wide_result", &["C"])] {
+            let text = library.text(function, readable);
+            for letter in letters {
+                assert!(!text.contains(&format!("\"{letter}\"")), "{text}");
+            }
+            assert!(text.contains("&g_"), "{text}");
+        }
+        let text = library.text("formats", readable);
+        assert!(text.contains("\"D\""), "{text}");
+        assert!(!text.contains("\"E\""), "{text}");
+        // A number beside a format counts nothing of it.
+        assert!(text.contains("report(\"%c%p\", 0x78,"), "{text}");
+    }
+}
+
+/// The address of an array is another than a literal's, wherever the function
+/// has it.
+#[test]
+fn a_compared_array_is_no_literal() {
+    for (test, typed) in [("array", true), ("array-untyped", false)] {
+        let library = library(test, typed);
+        for readable in [false, true] {
+            let text = library.text("is_none", readable);
+            let passed = text.lines().filter(|line| line.contains("hash_of("));
+            for line in passed {
+                assert!(!line.contains("hash_of(\"none\""), "{text}");
+            }
+        }
+    }
+}
+
+/// A `char *` with a size need not end at its first NUL: `hash_of("ab\0cd",
+/// 5)` is not `hash_of("ab", 5)`, which reads past the literal.
+#[test]
+fn a_string_that_goes_on_is_no_literal() {
+    for (test, typed) in [("counted", true), ("counted-untyped", false)] {
+        let library = library(test, typed);
+        for readable in [false, true] {
+            let text = library.text("counted", readable);
+            // The address may have the string in a comment.
+            let code: String = text
+                .split("/*")
+                .enumerate()
+                .fold(String::new(), |code, part| {
+                    let rest = part.1.split_once("*/").map_or(part.1, |(_, rest)| rest);
+                    code + if part.0 == 0 { part.1 } else { rest }
+                });
+            for cut in ["a", "", "ab", "abc", "K"] {
+                assert!(!code.contains(&format!("\"{cut}\"")), "{cut}:\n{text}");
+            }
+            assert!(code.contains("\"size\""), "{text}");
+            assert!(!typed || code.contains("\"F\""), "{text}");
+        }
+    }
+}
+
+/// What stands for a null string is one where a `char *` takes it, not where a
+/// `void *` does. The same bytes without a PDB may be anything's.
 #[test]
 fn what_stands_for_a_null_string_is_one() {
     let default = ": (uint64_t)\"\"";
     let text = library("default", true).text("default_string", true);
-    assert_eq!(text.matches(default).count(), 2, "{text}");
+    assert!(text.contains(&format!("{default}), 1")), "{text}");
+    assert_eq!(text.matches(default).count(), 1, "{text}");
     let text = library("default-untyped", false).text("default_string", true);
     assert!(text.matches(default).count() < 2, "{text}");
 }
