@@ -309,3 +309,108 @@ fn a_load_in_front_of_an_atomic_operation_is_not_repeated_behind_it() {
         }
     }
 }
+
+/// Each operation of `tests/fixtures/atomic_steps` is one locked instruction
+/// in both images, wherever its object lies, so the text holds its builtin
+/// once and names the object nowhere else: an old value, a new value and a
+/// test of either come from the builtin's result. The source reads the
+/// object a second time in `again` alone.
+#[test]
+fn an_atomic_operation_is_one_step_wherever_its_object_lies() {
+    const ADD2: [&str; 2] = ["__atomic_fetch_add(", "_InterlockedExchangeAdd16("];
+    const SUB2: [&str; 2] = ["__atomic_fetch_sub(", "_InterlockedExchangeAdd16("];
+    const AND2: [&str; 2] = ["__atomic_fetch_and(", "_InterlockedAnd16("];
+    const OR1: [&str; 2] = ["__atomic_fetch_or(", "_InterlockedOr8("];
+    const ADD8: [&str; 2] = ["__atomic_fetch_add(", "_InterlockedExchangeAdd64("];
+    const SUB8: [&str; 2] = ["__atomic_fetch_sub(", "_InterlockedExchangeAdd64("];
+    const XOR: [&str; 2] = ["__atomic_fetch_xor(", "_InterlockedXor("];
+    let store = fixtures::Scratch::new("atomic_steps");
+    // The operation, whether its result is used, and the reads of the object
+    // that follow it.
+    for (name, builtins, used, reads) in [
+        ("inc", ADD, false, 0),
+        ("dec", SUB, false, 0),
+        ("add", ADD, false, 0),
+        ("add_five", ADD, false, 0),
+        ("sub", ADD, false, 0),
+        ("and", AND, false, 0),
+        ("or", OR, false, 0),
+        ("xor", XOR, false, 0),
+        ("not", XOR, false, 0),
+        ("swap", PUT, false, 0),
+        ("from", SWAP, false, 0),
+        ("cas", CAS, false, 0),
+        ("inc2", ADD2, false, 0),
+        ("dec2", SUB2, false, 0),
+        ("and2", AND2, false, 0),
+        ("or1", OR1, false, 0),
+        ("inc8", ADD8, false, 0),
+        ("dec8", SUB8, false, 0),
+        ("add8", ADD8, false, 0),
+        ("again", ADD, false, 1),
+        ("old_add", ADD, true, 0),
+        ("old_inc", ADD, true, 0),
+        ("old_swap", SWAP, true, 0),
+        ("old_cas", CAS, true, 0),
+        ("new_inc", ADD, true, 0),
+        ("new_dec", ADD, true, 0),
+        ("new_add", ADD, true, 0),
+        ("new_inc8", ADD8, true, 0),
+        ("last", SUB, true, 0),
+        ("first", ADD, true, 0),
+        ("below", SUB, true, 0),
+    ] {
+        for place in ["fixed", "indexed", "through"] {
+            for image in ["atomic_steps/steps.so", "atomic_steps/steps.dll"] {
+                let function = format!("{place}_{name}");
+                let answer = exports::decompile(&store.0, image, &function, &[]);
+                let text = code(&answer);
+                let case = format!("{image} {function}:\n{text}");
+                let builtin = builtins[usize::from(image.ends_with(".dll"))];
+                assert_eq!(text.matches(builtin).count(), 1, "{case}");
+                let (before, rest) = text.split_once(builtin).unwrap();
+                let (line, after) = rest.split_once('\n').unwrap();
+                let object = line.split_once('&').expect("an address").1;
+                let object = object.split_once(", ").unwrap().0;
+                // `uint32_t *v1 = ` declares the pointer to it.
+                let declared = format!("_t {object} = ");
+                let count = |part: &str| {
+                    part.replace(&declared, "")
+                        .lines()
+                        .filter(|line| !line.trim_start().starts_with("extern "))
+                        .map(|line| line.matches(object).count())
+                        .sum::<usize>()
+                };
+                assert_eq!(count(before), 0, "{case}");
+                assert_eq!(count(line), 1, "{case}");
+                assert_eq!(count(after), reads, "{case}");
+                if used {
+                    let old = before.lines().last().unwrap().trim();
+                    let old = old.strip_suffix(" =").expect(&case);
+                    let old = old.rsplit(' ').next().unwrap();
+                    assert!(after.contains(old), "{case}");
+                }
+                assert_eq!(never_set(&text), [""; 0], "{case}");
+            }
+        }
+    }
+}
+
+/// `return ADD(&count, n) + n;` of an object of the frame that a call was
+/// given: another thread may have changed it since.
+#[test]
+fn an_object_of_the_frame_is_updated_in_one_step() {
+    let store = fixtures::Scratch::new("atomic_steps_local");
+    for (image, builtin) in [
+        ("atomic_steps/steps.so", ADD[0]),
+        ("atomic_steps/steps.dll", ADD[1]),
+    ] {
+        let answer = exports::decompile(&store.0, image, "local_new", &[]);
+        let text = code(&answer);
+        assert_eq!(text.matches(builtin).count(), 2, "{image}:\n{text}");
+        let last = text.lines().rfind(|line| line.contains(builtin)).unwrap();
+        let old = last.trim().split_once(" = ").expect("a kept result").0;
+        let old = old.rsplit(' ').next().unwrap();
+        assert!(text.contains(&format!("{old} + ")), "{image}:\n{text}");
+    }
+}

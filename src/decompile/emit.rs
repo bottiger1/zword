@@ -4868,6 +4868,9 @@ fn plan(
     for &store in &variadic.stores {
         kind[store as usize] = Kind::HiddenSave;
     }
+    // What the operation computes from its old value prints behind it: read
+    // again there, the memory would hold the new one.
+    let atomic_values: HashSet<ValueId> = atomic_olds.union(&atomic_loads).copied().collect();
     super::condense_loads::rematerialize(
         function,
         calls,
@@ -4875,7 +4878,7 @@ fn plan(
         &mut kind,
         &mut var_of,
         &vars,
-        &atomic_loads,
+        &atomic_values,
         aliasing,
         budget,
     )?;

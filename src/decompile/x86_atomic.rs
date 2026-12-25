@@ -300,6 +300,30 @@ pub(super) fn writes_back(function: &Function, v: ValueId) -> bool {
     }
 }
 
+/// Whether `a` and `b` are the same address: one value, or two values that
+/// compute the same from the same ones. A constant is a value of its own at
+/// each use, so an object at a fixed address, or a table indexed there, has
+/// one for the load of an instruction and one for its store.
+fn same_address(function: &Function, a: ValueId, b: ValueId) -> bool {
+    fn same(function: &Function, a: ValueId, b: ValueId, depth: usize) -> bool {
+        let (left, right) = (function.value(a), function.value(b));
+        a == b
+            || left.bits == right.bits
+                && match (&left.op, &right.op) {
+                    (Op::Const(left), Op::Const(right)) => left.get() == right.get(),
+                    (Op::SlotAddr(left), Op::SlotAddr(right)) => left == right,
+                    (&Op::Bin(op, a, b), &Op::Bin(other, c, d)) => {
+                        op == other
+                            && depth < 4
+                            && same(function, a, c, depth + 1)
+                            && same(function, b, d, depth + 1)
+                    }
+                    _ => false,
+                }
+    }
+    same(function, a, b, 0)
+}
+
 /// The value `id` is a copy of, through widenings and back: the low bits
 /// alone count, and at least `bits` of them are kept on the way.
 fn copied(function: &Function, id: ValueId, bits: u16) -> ValueId {
@@ -402,7 +426,8 @@ fn form(function: &Function, ir: &FunctionIr, store: ValueId) -> Option<Form> {
     let load_of = |id: ValueId| {
         let id = copied(function, id, bits);
         let load = function.value(id);
-        (matches!(load.op, Op::Load { mem, addr: from } if mem == mem_in && from == addr)
+        (matches!(load.op, Op::Load { mem, addr: from }
+            if mem == mem_in && same_address(function, from, addr))
             && load.bits == bits)
             .then_some(id)
     };
@@ -544,7 +569,8 @@ fn reads_load(function: &Function, v: ValueId, addr: ValueId, mem: ValueId) -> b
     let mut operands = Vec::new();
     while let Some((id, depth)) = pending.pop() {
         let value = function.value(id);
-        if matches!(value.op, Op::Load { mem: from_mem, addr: from } if from_mem == mem && from == addr)
+        if matches!(value.op, Op::Load { mem: from_mem, addr: from }
+            if from_mem == mem && same_address(function, from, addr))
         {
             return true;
         }
