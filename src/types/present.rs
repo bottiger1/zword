@@ -15873,8 +15873,15 @@ mod tests {
             set.insert_for_tests(store::def_kind_name(def.kind), &def.name, entry(value));
         }
         for (address, prototype) in prototypes {
-            let (name, sig) =
-                c::parse_prototype(prototype, &abi, &store::SetResolver::new(&set)).unwrap();
+            // `struct rec &s`, which is no C: a pointer marked as a reference.
+            let pointers = prototype.replace('&', "*");
+            let (name, mut sig) =
+                c::parse_prototype(&pointers, &abi, &store::SetResolver::new(&set)).unwrap();
+            for (parameter, spelled) in sig.params.iter_mut().zip(prototype.split(',')) {
+                if let Ty::Pointer { reference, .. } = &mut parameter.1 {
+                    *reference = spelled.contains('&');
+                }
+            }
             set.insert_for_tests(
                 store::SIGNATURE,
                 address,
@@ -17128,6 +17135,47 @@ mod tests {
         }
         let (shown, _) = bool_after(&["    return *(uint8_t*)(rsi + 5) == 1 ? 7 : 9;"]);
         assert!(shown[1].contains("h->plain == 1"), "{shown:?}");
+    }
+
+    /// `s.idx` of a reference is the `int` that `s->idx` of a pointer is, and
+    /// `k`, which the header makes an `int`, still wraps in a product.
+    #[test]
+    fn the_readable_view_converts_the_members_of_a_reference_as_those_of_a_pointer() {
+        struct Readable;
+        impl flow::World for Readable {
+            fn text(&self, _entry: u64) -> Option<flow::Text> {
+                None
+            }
+
+            fn callers(&self, _entry: u64) -> Option<Vec<(u64, u64)>> {
+                None
+            }
+
+            fn readable(&self) -> bool {
+                true
+            }
+        }
+        for (prototype, member) in [
+            ("unsigned long own(struct rec *s, int k)", "s->idx"),
+            ("unsigned long own(struct rec &s, int k)", "s.idx"),
+        ] {
+            let texts = [
+                "uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {",
+                "    if ((int32_t)*(uint32_t*)(rdi + 0x2c) > 0) return 1;",
+                "    uint32_t v1 = rsi * 8;",
+                "    return v1;",
+                "}",
+            ];
+            let lines: Vec<SourceLine> = texts
+                .iter()
+                .map(|text| crate::types::flow::tests::stored(text, None))
+                .collect();
+            let applied = rec_applied_in(&[("0x1000", prototype)], &lines, Some(&Readable));
+            assert_eq!(applied.unproven, None);
+            let shown = edited(&texts, &applied);
+            assert_eq!(shown[0], format!("    if ({member} > 0) return 1;"));
+            assert_eq!(shown[1], "    uint32_t v1 = k * 8u;");
+        }
     }
 
     /// A callee may find the object in ways the text does not show. A
