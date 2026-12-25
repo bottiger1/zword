@@ -1750,6 +1750,16 @@ fn keyword_before(line: &str, at: usize) -> bool {
 /// The mark of a declaration that claims no return type (`return_type`).
 pub(super) const UNCLAIMED: &str = "/*?*/ ";
 
+/// `before`, the text in front of a value, without the mark of an argument
+/// the callee may not take. The mark says how sure the argument is and
+/// nothing of its value: what the text shows of it stays the same.
+pub(crate) fn before_mark(before: &str) -> &str {
+    before
+        .trim_end()
+        .strip_suffix(UNCLAIMED.trim_end())
+        .unwrap_or(before)
+}
+
 /// The line of the function's declaration: the first line that starts a
 /// definition (`T name(...) {`, also `struct T *name(...) {`, which no
 /// definition of a structure looks like) at the left margin, perhaps claiming no

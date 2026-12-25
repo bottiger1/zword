@@ -5966,14 +5966,16 @@ impl Context<'_> {
             }
             // A stack slot the prototype has a parameter for.
             const LIKELY: &str = "/*?*/ ";
-            if callee.is_none() && text[at..end].starts_with(LIKELY) {
-                out.push(LineEdit {
-                    start: at,
-                    end: at + LIKELY.len(),
-                    text: String::new(),
-                    kind: "argument",
-                    was: LIKELY.to_owned(),
-                });
+            if text[at..end].starts_with(LIKELY) {
+                if callee.is_none() {
+                    out.push(LineEdit {
+                        start: at,
+                        end: at + LIKELY.len(),
+                        text: String::new(),
+                        kind: "argument",
+                        was: LIKELY.to_owned(),
+                    });
+                }
                 at += LIKELY.len();
             }
             // `/*low 32*/ `: the bits the caller wrote.
@@ -7323,7 +7325,7 @@ impl Context<'_> {
             return None;
         }
         let end = start + ident.len();
-        let before = text[..start].trim_end();
+        let before = crate::decompile::guesses::before_mark(&text[..start]).trim_end();
         let argument = (before.ends_with(',')
             || before.strip_suffix('(').is_some_and(|call| {
                 call.ends_with(|last: char| last.is_ascii_alphanumeric() || last == '_')

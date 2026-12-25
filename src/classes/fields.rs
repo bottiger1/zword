@@ -548,7 +548,7 @@ pub(crate) fn occurrence(
 ) -> Occurrence {
     let end = start + len;
     let after = &text[end..];
-    let before = &text[..start];
+    let before = crate::decompile::guesses::before_mark(&text[..start]);
     let bare = |shown| Occurrence { start, end, shown };
     // Postfix forms bind before any prefix.
     let mut inner: Option<(Access, usize)> = None;

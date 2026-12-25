@@ -1427,14 +1427,6 @@ impl<'l> Writer<'l> {
     }
 
     fn argument(&mut self, node: usize, (at, index, count): (usize, usize, usize)) -> Option<Out> {
-        // `/*?*/ v3`: it may be no argument; the register has what it has.
-        let start = self.node(node).from;
-        if matches!(self.node(node).kind, Kind::Name)
-            && self.line.text[..start].trim_end().ends_with("/*?*/")
-        {
-            let ty = self.node(node).ty;
-            return Some(self.with(node, &[], ty, true));
-        }
         // `(uint32_t)(((uint64_t)v1 & 0xffffffffffffff00) | 1)`: without the
         // conversion the readable view would take the byte alone for the
         // argument, which is a guess (`guesses::byte_merge`).
@@ -1993,6 +1985,38 @@ mod tests {
             settled("    s->w = n;"),
             ("    s->w = n;".to_owned(), false)
         );
+    }
+
+    /// `/*?*/` says that the callee may not take the argument, not what the
+    /// register holds: `v1` was loaded with 32 bits, the upper half zero.
+    #[test]
+    fn a_mark_changes_no_argument() {
+        for call in [
+            "    (*v2)(s, /*?*/ v1);",
+            "    (*v2)(/*?*/ v1);",
+            "    (*v2)(/*?*/ (uint32_t)v1, /*?*/ v1);",
+            "    v3 = f(/*?*/ v1, /*?*/ v1, /*?*/ v1);",
+        ] {
+            let lines = |call: &str| {
+                settled(
+                    "int",
+                    &[
+                        "    uint32_t v1 = (uint32_t)s->n;",
+                        "    if ((int32_t)v1 < 3) s->m = (uint32_t)((int32_t)v1 / 3);",
+                        call,
+                    ],
+                )
+            };
+            let marked = lines(call);
+            let plain = lines(&call.replace("/*?*/ ", ""));
+            let unmarked: Vec<String> = (marked.iter())
+                .map(|line| line.replace("/*?*/ ", ""))
+                .collect();
+            assert_eq!(unmarked, plain);
+            if marked[0].contains(" int32_t v1") && call.contains("(*v2)") {
+                assert!(!marked[2].contains("/*?*/ v1"), "{marked:?}");
+            }
+        }
     }
 
     /// The header has `int n` and the code computes with an unsigned register:

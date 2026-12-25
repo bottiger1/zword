@@ -2033,7 +2033,7 @@ impl Context<'_> {
                 (start, end + 3 + length, count.checked_mul(step)?)
             }
         };
-        let before = &text[..from];
+        let before = crate::decompile::guesses::before_mark(&text[..from]);
         let code = operand::code(text)?;
         let after = code[to..].trim_start();
         // A call's argument: `f(`, `, `; not a cast's or a group's.

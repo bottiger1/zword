@@ -221,7 +221,7 @@ fn called_pointer(text: &str) -> bool {
 /// Whether `rsp - N` between `before` and `after` is a whole operand of
 /// the operators around it.
 fn whole_operand(before: &str, after: &str) -> bool {
-    let before = before.trim_end();
+    let before = super::guesses::before_mark(before).trim_end();
     let after = after.trim_start();
     let left = before.is_empty()
         || before.ends_with("return")
