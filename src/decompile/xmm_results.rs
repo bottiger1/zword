@@ -397,19 +397,21 @@ pub(crate) fn sites_for(ir: &FunctionIr, abi: Abi) -> Sites {
 }
 
 /// Microsoft x64: list the XMM registers below an argument written for a call
-/// (a number, `Sites::arguments`, or an integer) as ones that may pass their
-/// position's argument (`Sites::spare`), where the integer register of the
-/// position holds nothing written for this place alone (the table the target
-/// is loaded from is no argument for certain) and the XMM register
-/// holds what every path to the call wrote since the last call, or a number
-/// the function received there and reads itself. That something the text shows
-/// also read the number, a compare or a store say, tells no more than that it
-/// had another use: one of the two registers passes the argument.
+/// as ones that may pass their position's argument (`Sites::spare`), where
+/// every path to the call wrote them since the last call and the integer
+/// register of the position holds nothing written for this call alone. That
+/// something the text shows also read the number, a compare or a store say,
+/// tells no more than that it had another use: one of the two registers
+/// passes the argument.
+///
+/// Below a number (`Sites::arguments`) that holds for every call. Below an
+/// integer it holds only for a call through a register, `call [r8 + 0x80]`,
+/// whose callee nothing here can tell; what the target is loaded from is no
+/// argument for certain.
 fn list_below_arguments(ir: &FunctionIr, sites: &mut Sites) {
     const ALL: u8 = (1 << ARGUMENTS) - 1;
     let read = read_integers_by(ir, Abi::Microsoft, false);
     let read_at_all = read_integers(ir, Abi::Microsoft);
-    let received = received_numbers(ir);
     let targets = target_integers(ir);
     for (address, written) in written_numbers(ir) {
         let of = |found: &BTreeMap<u64, u8>| found.get(&address).copied().unwrap_or(0);
@@ -418,19 +420,22 @@ fn list_below_arguments(ir: &FunctionIr, sites: &mut Sites) {
             Some(last) => (1_u8 << last) - 1,
             None => 0,
         };
-        let read = of(&read) | of(&targets);
         let numbers = of(&sites.arguments) & ALL;
-        let more = (below(numbers) & written & of(&read_at_all)
-            | below(numbers | (ALL & !read)) & (written | of(&received)) & read)
-            & !numbers;
+        let mut more = below(numbers) & of(&read_at_all);
+        if let Some(target) = targets.get(&address) {
+            let read = of(&read) | target;
+            more |= below(numbers | (ALL & !read)) & read;
+        }
+        more &= written & !numbers;
         if more != 0 {
             *sites.spare.entry(address).or_default() |= more;
         }
     }
 }
 
-/// Microsoft x64: the integer argument registers each call reads to find its
-/// target, `call [r8 + 0x80]`: what they hold was written for that.
+/// Microsoft x64: the calls whose target is found through a register, and the
+/// integer argument registers among those, `call [r8 + 0x80]`: what they hold
+/// was written for that.
 fn target_integers(ir: &FunctionIr) -> BTreeMap<u64, u8> {
     let registers = super::calls::argument_registers(crate::ir::CallConvention::MicrosoftX64);
     let bit = |variable: &Variable| match variable {
@@ -449,35 +454,14 @@ fn target_integers(ir: &FunctionIr) -> BTreeMap<u64, u8> {
                 target: target.clone(),
             };
             if let Some((read, _)) = effect_variables(&target, ir.schema_version) {
-                let read = read.iter().map(bit).fold(0, |mask, bit| mask | bit);
-                found.insert(instruction.address, read);
+                if read.iter().any(|variable| *variable != Variable::Memory) {
+                    let read = read.iter().map(bit).fold(0, |mask, bit| mask | bit);
+                    found.insert(instruction.address, read);
+                }
             }
         }
     }
     found
-}
-
-/// Microsoft x64: the XMM argument registers that hold the function's entry
-/// value before each instruction ([`entry_held_before`]) and that some
-/// instruction reads while they do: numbers the function received.
-fn received_numbers(ir: &FunctionIr) -> BTreeMap<u64, u8> {
-    let mut held = entry_held_before(ir, Abi::Microsoft, &BTreeMap::new());
-    let received = (ir.blocks.iter())
-        .flat_map(|block| &block.instructions)
-        .map(
-            |instruction| match step(instruction, ir.schema_version, &Sites::NONE) {
-                Step::Plain { reads, .. } => {
-                    reads as u8 & held.get(&instruction.address).copied().unwrap_or(0)
-                }
-                _ => 0,
-            },
-        )
-        .fold(0, |all, bits| all | bits);
-    held.retain(|_, held| {
-        *held &= received;
-        *held != 0
-    });
-    held
 }
 
 /// At each call and each jump out of the blocks, the XMM argument registers

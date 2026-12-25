@@ -202,8 +202,8 @@ fn a_declared_number_is_the_value_of_the_call() {
 }
 
 /// Calls through a table. The callee's prototype decides between R8 and XMM2
-/// and is not in the image: where the function wrote neither for the call
-/// alone, the text shows neither without a doubt.
+/// and is not in the image: a number the function wrote is named beside the
+/// integer register it did not write.
 #[test]
 fn a_number_below_an_integer_argument_is_named_beside_a_leftover() {
     const TABLE: &str = "float_results/table_calls.dll";
@@ -216,8 +216,4 @@ fn a_number_below_an_integer_argument_is_named_beside_a_leftover() {
     shown("stored_number", ", /*?*/ r8 /* or xmm2=v2 */, 2)");
     // `integers(o, i, i + 1, 2)`: R8 was written for the call.
     shown("stored_beside", "(rcx, rdx, (uint32_t)(rdx + 1), 2)");
-    // `call [r8+...]`, with XMM2 as received.
-    shown("table_in_r8", "(rcx, rdx, ?, 2, ");
-    shown("stored_received", "(rcx, rdx, /*?*/ v1 /* or xmm2 */, 2, ");
-    shown("widened", "/*?*/ v1 /* or xmm2 */, 2, ");
 }
