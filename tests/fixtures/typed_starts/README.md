@@ -6,10 +6,12 @@ Synthetic names only; neither is ever run. SHA-256:
 
 | File | SHA-256 |
 |---|---|
-| `starts.dll` | `b6c6436b2c04f502d8a0ecc00c6757d076eeccba576401c91d9f150c634ea2b5` |
-| `starts.pdb` | `555714ae11ca589721c4b5f99a60626300198128974d9060ad1d9c30f365a49e` |
-| `starts.so` | `e7b3da612b766dabb373a82aa8902d998f75fdd916e5a08fbd5d5dc6db726df4` |
+| `starts.dll` | `6c99800dac9748610d4a2636c7fd55c7304aa692f9c1d3305665107db9cc4dae` |
+| `starts.pdb` | `e320588e5f97e8386efe0cd37faf22e1546a979c2ecb7470e350844806b2981a` |
+| `starts.so` | `fe2b950449fd7006034e3a829cbce762bb06b2ce4a6a998c6824b4d5bd3417fb` |
 
 Objects given to a reference parameter whose address is also that of a member, of a class derived
 from them, or the result of a call that returns a reference, and other types at such an address.
+Parameters that are references, members that a class hides or has from two bases, and a function
+with an overload for the base.
 Read by the test `an_object_at_the_start_of_a_place_is_given_by_name`.
