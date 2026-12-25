@@ -197,7 +197,7 @@ impl Context<'_> {
                 !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit())
                     && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                     // The frame's own names.
-                    && !["obj_", "slot_"].iter().any(|own| name.starts_with(own))
+                    && !["obj_", "slot_", "arr_"].iter().any(|own| name.starts_with(own))
             }) else {
                 continue;
             };
@@ -231,6 +231,7 @@ impl Context<'_> {
             shared: Vec::new(),
             settled: false,
             variable: None,
+            counted: false,
         };
         match ty {
             Ty::Array { .. } => self.object_member(ty, 0, "", 0, &mut out),

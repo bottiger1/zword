@@ -36,6 +36,9 @@
 //! each member sits at its frame offset, and the frame is aligned as the
 //! entry stack pointer is (8 below a multiple of 16).
 //!
+//! An array the function indexes itself is a member, or a variable, where
+//! every value of the index is known (`super::stack_arrays`).
+//!
 //! An object whose type a callee's prototype gives (`super::stack_types`)
 //! is a member of that type instead, `struct Point obj_28`, and its bytes
 //! are its own members.
@@ -277,8 +280,52 @@ fn constants_added(rest: &str) -> i64 {
     sum
 }
 
+/// Where the constants `+ N` and `- N` are that are whole terms of the sum
+/// `rest` continues, with their sum: none where something in it binds other
+/// than a sum does.
+fn constant_terms(rest: &str) -> Vec<(std::ops::Range<usize>, i64)> {
+    let bytes = rest.as_bytes();
+    let mut depth = 0usize;
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' if depth > 0 => depth -= 1,
+            b')' | b']' | b',' | b';' => break,
+            b'<' | b'>' | b'&' | b'|' | b'^' | b'=' | b'!' | b'?' | b':' | b'"' | b'/'
+                if depth == 0 =>
+            {
+                // `v1->x` is an operand.
+                if bytes[at] == b'>' && bytes[at - 1] == b'-' {
+                    at += 1;
+                    continue;
+                }
+                return Vec::new();
+            }
+            b'+' | b'-' if depth == 0 && at > 0 && bytes[at - 1] == b' ' => {
+                if let Some(text) = rest[at + 1..].strip_prefix(' ')
+                    && let Some((value, length)) = number(text)
+                {
+                    let end = &text[length..];
+                    if end.is_empty() || end.starts_with([')', ']', ',', ';', ' ']) {
+                        let next = end.trim_start();
+                        if next.is_empty() || next.starts_with([')', ']', ',', ';', '+', '-']) {
+                            let value = if bytes[at] == b'-' { -value } else { value };
+                            found.push((at - 1..at + 2 + length, value));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    found
+}
+
 /// The uses of `rsp` in the code of `line`.
-fn occurrences(index: usize, line: &str, out: &mut Vec<Occurrence>) {
+pub(super) fn occurrences(index: usize, line: &str, out: &mut Vec<Occurrence>) {
     let ranges = code_ranges(line);
     let bytes = line.as_bytes();
     for (start, _) in line.match_indices("rsp") {
@@ -350,7 +397,7 @@ fn occurrences(index: usize, line: &str, out: &mut Vec<Occurrence>) {
 }
 
 /// `line` with a space for each byte of its `/* */` comments.
-fn without_comments(line: &str) -> String {
+pub(super) fn without_comments(line: &str) -> String {
     let mut text = String::with_capacity(line.len());
     let mut at = 0;
     for range in code_ranges(line) {
@@ -373,7 +420,7 @@ fn without_comments(line: &str) -> String {
 
 /// The function's own routine: the lines after its declaration up to its
 /// closing brace.
-fn routine(lines: &[String], declaration: usize) -> std::ops::Range<usize> {
+pub(super) fn routine(lines: &[String], declaration: usize) -> std::ops::Range<usize> {
     let end = lines[declaration + 1..]
         .iter()
         .position(|line| line == "}")
@@ -872,7 +919,7 @@ fn write(lines: &mut Vec<String>, declaration: usize, edits: Vec<Edits>) {
 /// more (the comment of a frame structure still does).
 const STACK_POINTER: &str = "rsp is the stack pointer this code is entered with";
 
-fn settle_clauses(lines: &mut Vec<String>, added: &[&str]) {
+pub(super) fn settle_clauses(lines: &mut Vec<String>, added: &[&str]) {
     const HEAD: &str = "// assumes: ";
     let named = lines.iter().any(|line| {
         !line.starts_with("//") && !line.starts_with("struct ") && {
@@ -1005,8 +1052,12 @@ fn lone(
     let after = end - start - bytes;
     if let Some(object) = object {
         let room = object.bytes.min(super::stack_types::PADDING);
-        let fits = object.variable.is_some()
-            || below < room && (after == 0 || object.settled && after < room);
+        let fits = if object.counted {
+            below == 0 && after == 0
+        } else {
+            object.variable.is_some()
+                || below < room && (after == 0 || object.settled && after < room)
+        };
         if !fits {
             return None;
         }
@@ -1017,7 +1068,7 @@ fn lone(
         Some(object) => object.name(&offset_name(start)),
         None => format!("obj_{}", offset_name(start)),
     };
-    let own = object.filter(|object| object.variable.is_some());
+    let own = object.filter(|object| object.variable.is_some() && !object.counted);
     let name = if own.is_some() {
         member.clone()
     } else {
@@ -1027,15 +1078,18 @@ fn lone(
         return None;
     }
     Some(Lone {
-        member,
         name: name.clone(),
         start,
         end,
         declared: object.map(|object| match own {
             Some(own) => own.declaration(&offset_name(start)),
+            None if object.counted => object
+                .declaration(&offset_name(start))
+                .replace(&member, &name),
             None => format!("{} {name}", object.spelled),
         }),
         shown: shown.then_some(bytes),
+        member,
     })
 }
 
@@ -1291,6 +1345,42 @@ fn structure_of(
         Some((format!("frame.slot_{}", offset_name(at)), &slots[&at]))
     };
     for occurrence in found {
+        // The constants an index is added to belong to the address:
+        // `rsp - 0x5f + v1 - 0x69` is `v1` bytes from `rsp - 0xc8`.
+        let mut occurrence = (*occurrence).clone();
+        if let Kind::Address {
+            argument: false,
+            base: false,
+            reach,
+        } = occurrence.kind
+            && reach != occurrence.offset
+        {
+            let terms = constant_terms(&lines[occurrence.line][occurrence.span.end..]);
+            let sum: i64 = terms.iter().map(|&(_, value)| value).sum();
+            if !terms.is_empty() && occurrence.offset + sum == reach && reach < top {
+                for (span, _) in terms {
+                    let from = occurrence.span.end;
+                    edits.replacements.push((
+                        occurrence.line,
+                        from + span.start..from + span.end,
+                        String::new(),
+                    ));
+                }
+                occurrence.offset = reach;
+                // Where nothing of the frame starts, it is a place in it.
+                let starts = named.contains_key(&reach)
+                    || slots.contains_key(&reach)
+                    || objects.iter().any(|&(start, _)| start == reach);
+                if !starts {
+                    occurrence.kind = Kind::Address {
+                        argument: false,
+                        base: false,
+                        reach: i64::MAX,
+                    };
+                }
+            }
+        }
+        let occurrence = &occurrence;
         let offset = occurrence.offset;
         let line = &lines[occurrence.line];
         let object = named_at(offset).map(|(start, object)| {
@@ -1365,6 +1455,12 @@ fn structure_of(
                     }
                     (None, _) if *argument => {
                         format!("(uint8_t*)&frame + {}", hex(relative(offset)))
+                    }
+                    // A slot an index starts at is what is indexed there.
+                    (None, Some((path, storage)))
+                        if *reach == offset && slots.contains_key(&offset) =>
+                    {
+                        storage.address(&path, offset, false)
                     }
                     (None, _) => format!("((uint64_t)&frame + {})", hex(relative(offset))),
                 }

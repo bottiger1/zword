@@ -104,7 +104,7 @@ fn arithmetic_on_a_frame_address_stays_inside_the_frame() {
         "    uint32_t slot_28;\n",
         "    uint64_t slot_8;\n",
         "    frame.slot_8 = rbp;\n",
-        "    *(uint32_t*)(((uint64_t)&frame + 0x20) + (rdi % 6) * 4 - 0x20) = 9;\n",
+        "    *(uint32_t*)((uint64_t)&frame.slot_28 + (rdi % 6) * 4) = 9;\n",
         "    return frame.slot_28;\n",
         "/*~ 0x28 bytes from rsp - 0x28 */",
     ] {
@@ -317,9 +317,7 @@ fn the_frame_reaches_as_low_as_an_address_plus_its_constants() {
     );
     assert!(text.contains("/*~ 0x48 bytes from rsp - 0x48 */"), "{text}");
     assert!(
-        text.contains(
-            "*(uint32_t*)(((uint64_t)&frame + 0x40) + (uint64_t)(rdi % 6) * 4 - 0x40) = 9;"
-        ),
+        text.contains("*(uint32_t*)(((uint64_t)&frame + 0) + (uint64_t)(rdi % 6) * 4) = 9;"),
         "{text}"
     );
 }
@@ -663,6 +661,7 @@ fn the_only_object_has_its_type_where_no_second_one_fits() {
         parts: Vec::new(),
         settled: true,
         variable: None,
+        counted: false,
     };
     let text = "void f() {\n\
          \x20   fill(rsp - 0x28);\n\

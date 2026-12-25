@@ -20,6 +20,7 @@ fn hit() -> ObjectType {
         shared: Vec::new(),
         settled: true,
         variable: None,
+        counted: false,
     }
 }
 
@@ -165,6 +166,7 @@ fn mix() -> ObjectType {
         shared: Vec::new(),
         settled: true,
         variable: None,
+        counted: false,
     }
 }
 

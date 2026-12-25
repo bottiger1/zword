@@ -122,6 +122,7 @@ pub mod sccp;
 pub mod simplify;
 pub mod ssa_build;
 mod stack;
+mod stack_arrays;
 pub mod stack_floor;
 #[cfg(test)]
 mod stack_floor_tests;

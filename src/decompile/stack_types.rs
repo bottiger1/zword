@@ -35,6 +35,9 @@ pub struct ObjectType {
     /// The variable the debug information says it is: its name and its
     /// declaration.
     pub variable: Option<(String, String)>,
+    /// An array whose elements are the ones the function's own indices take
+    /// (`super::stack_arrays`); a callee it is given to may know more.
+    pub counted: bool,
 }
 
 /// The bytes of an object's place that the alignment of the frame can leave

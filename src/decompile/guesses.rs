@@ -383,6 +383,8 @@ pub fn apply_framed_with(
     let mut guesses = prior.clone();
     if whole {
         tidy_declarations(lines);
+        // The stack's arrays read what a loop counts.
+        guesses.add(Candidate::CountedLoop, counted_loops(lines));
         if let Some(at) = declaration(lines) {
             super::stack_objects::join_buffers(lines, at);
         }
@@ -392,7 +394,7 @@ pub fn apply_framed_with(
             if let Some(at) = declaration(lines) {
                 guesses.add(
                     Candidate::StackFrame,
-                    typed + super::stack_objects::apply(lines, at, &stack, private_slots),
+                    typed + super::stack_arrays::apply(lines, at, &stack, private_slots),
                 );
             }
         }
@@ -408,7 +410,6 @@ pub fn apply_framed_with(
         guesses.add(Candidate::InferredReturn, inferred_return(lines));
         guesses.add(Candidate::LikelyVoid, likely_void(lines));
         guesses.add(Candidate::ByteResult, byte_result(lines));
-        guesses.add(Candidate::CountedLoop, counted_loops(lines));
         let mut arguments = 0;
         for line in lines.iter_mut() {
             if let Some((text, count)) = int_arguments(line) {
