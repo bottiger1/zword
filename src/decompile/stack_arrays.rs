@@ -195,28 +195,28 @@ impl Value {
 }
 
 /// The body of the function as the rules here read it.
-struct Body<'l> {
+pub(super) struct Body<'l> {
     /// Its lines without comments and indentation.
-    code: Vec<String>,
+    pub code: Vec<String>,
     lines: &'l [String],
     /// The line of the `{` each line is inside, for the lines of the body.
-    inside: Vec<Option<usize>>,
+    pub inside: Vec<Option<usize>>,
     /// The line of the `}` of each `{`.
     close: BTreeMap<usize, usize>,
     /// The identifiers whose address is taken.
-    addressed: BTreeSet<String>,
+    pub addressed: BTreeSet<String>,
     /// The types the declarations give the variables.
-    types: BTreeMap<String, String>,
+    pub types: BTreeMap<String, String>,
     /// The members of the structures the text defines: offset and type.
     members: BTreeMap<String, BTreeMap<String, (i64, String)>>,
 }
 
-fn word(byte: u8) -> bool {
+pub(super) fn word(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
 /// The identifiers of `code` and where each starts.
-fn words(code: &str) -> impl Iterator<Item = (usize, &str)> {
+pub(super) fn words(code: &str) -> impl Iterator<Item = (usize, &str)> {
     let bytes = code.as_bytes();
     let mut at = 0;
     std::iter::from_fn(move || {
@@ -238,7 +238,7 @@ fn words(code: &str) -> impl Iterator<Item = (usize, &str)> {
 }
 
 /// The end of the bracket that opens at `open`.
-fn matching(code: &str, open: usize) -> Option<usize> {
+pub(super) fn matching(code: &str, open: usize) -> Option<usize> {
     let mut depth = 0usize;
     for (at, byte) in code.bytes().enumerate().skip(open) {
         match byte {
@@ -264,7 +264,7 @@ fn constant(text: &str) -> Option<i64> {
 }
 
 /// A type a cast or a declaration names.
-fn is_type(text: &str) -> bool {
+pub(super) fn is_type(text: &str) -> bool {
     let statement = ["return", "goto", "else", "case"]
         .iter()
         .any(|word| text.split(' ').next() == Some(word));
@@ -287,7 +287,7 @@ fn pointee(text: &str) -> Option<i64> {
 
 /// The operators between spaces at the top level of `text`: where each
 /// starts, itself, and how loosely it binds.
-fn operators(text: &str) -> Option<Vec<(usize, &str, u8)>> {
+pub(super) fn operators(text: &str) -> Option<Vec<(usize, &str, u8)>> {
     let mut found = Vec::new();
     let bytes = text.as_bytes();
     let mut at = 0;
@@ -333,7 +333,7 @@ fn plain(text: &str) -> bool {
 }
 
 impl<'l> Body<'l> {
-    fn of(lines: &'l [String], declaration: usize) -> Option<Body<'l>> {
+    pub fn of(lines: &'l [String], declaration: usize) -> Option<Body<'l>> {
         let range = stack_objects::routine(lines, declaration);
         if range.end >= lines.len() || range.len() > MAX_LINES {
             return None;
@@ -467,7 +467,7 @@ impl<'l> Body<'l> {
     }
 
     /// Whether `line` writes `name`.
-    fn writes(&self, line: usize, name: &str) -> bool {
+    pub fn writes(&self, line: usize, name: &str) -> bool {
         let text = &self.code[line];
         words(text).any(|(at, found)| {
             let after = text[at + found.len()..].trim_start();

@@ -1,0 +1,336 @@
+//! Loads and slots used once (`fold_loads`): the expected texts are the
+//! source's expressions.
+
+use super::fold_loads::apply;
+
+const HEAD: [&str; 17] = [
+    "struct s_1000_1 {",
+    "    float field_0;",
+    "    float field_4;",
+    "    uint32_t field_8;",
+    "};",
+    "struct obj_28 {",
+    "    float f_0;",
+    "    float f_4;",
+    "} __attribute__((packed));",
+    "struct frame_f {",
+    "    float slot_40;",
+    "    float slot_3c;",
+    "    uint32_t slot_38;",
+    "    double slot_30;",
+    "    struct obj_28 obj_28;",
+    "} __attribute__((packed));",
+    "float f(float *rcx, struct s_1000_1 *rdx, uint32_t r8) {",
+];
+
+fn folded(body: &[&str]) -> Vec<String> {
+    folded_in(&HEAD, body, true)
+}
+
+fn folded_in(head: &[&str], body: &[&str], entered: bool) -> Vec<String> {
+    let mut lines: Vec<String> = head.iter().map(|&line| line.to_owned()).collect();
+    lines.extend(body.iter().map(|line| format!("    {line}")));
+    lines.push("}".to_owned());
+    apply(&mut lines, entered);
+    assert_eq!(lines[..head.len()], *head);
+    lines[head.len()..lines.len() - 1]
+        .iter()
+        .map(|line| line.strip_prefix("    ").unwrap().to_owned())
+        .collect()
+}
+
+#[track_caller]
+fn stays(body: &[&str]) {
+    assert_eq!(folded(body), body);
+}
+
+/// `m[4] = 2.0f * q[3] * q[2] + 2.0f * q[0] * q[1];`: MSVC adds what it
+/// loaded to itself.
+#[test]
+fn a_load_used_once_stands_where_it_is_used() {
+    assert_eq!(
+        folded(&[
+            "float v3 = rcx[3];",
+            "float v4 = *rcx;",
+            "rdx->field_4 = (v3 + v3) * rcx[2] + (v4 + v4) * rcx[1];",
+            "float v5 = rdx->field_0;",
+            "return r8 < (v5 + v5) ? -v5 : 0.0f;",
+        ]),
+        [
+            "rdx->field_4 = rcx[3] * 2.0f * rcx[2] + *rcx * 2.0f * rcx[1];",
+            "float v5 = rdx->field_0;",
+            "return r8 < (v5 + v5) ? -v5 : 0.0f;",
+        ]
+    );
+    // The product stays one operand.
+    assert_eq!(
+        folded(&["float v1 = rcx[1];", "return rcx[0] / (v1 + v1);"]),
+        ["return rcx[0] / (rcx[1] * 2.0f);"]
+    );
+    assert_eq!(
+        folded(&[
+            "float v1 = *(float*)(r8 + 0x10);",
+            "float v2 = 1.0f /* 0x1000 */ / v1;",
+            "if (rdx->field_4 > v2) {",
+            "    return v2;",
+            "}",
+        ]),
+        [
+            "float v2 = 1.0f /* 0x1000 */ / *(float*)(r8 + 0x10);",
+            "if (rdx->field_4 > v2) {",
+            "    return v2;",
+            "}",
+        ]
+    );
+}
+
+#[test]
+fn a_load_does_not_move_past_what_may_change_it() {
+    // A store through a pointer, which may be the same object.
+    stays(&["float v1 = rcx[0];", "rdx->field_0 = 0.0f;", "return v1;"]);
+    stays(&["float v1 = rcx[0];", "g_1000 = 0.0f;", "return v1;"]);
+    // A call before the use, or in it.
+    stays(&["float v1 = rcx[0];", "use(rcx);", "return v1;"]);
+    stays(&["float v1 = rcx[0];", "return use(rcx) + v1;"]);
+    stays(&[
+        "float v1 = rcx[0];",
+        "float v2 = (*v9)(rcx);",
+        "return v1 + v2;",
+    ]);
+    // Its pointer or its index.
+    stays(&[
+        "float v1 = rcx[r8];",
+        "r8 = r8 + 1;",
+        "return v1 * rcx[r8];",
+    ]);
+    stays(&[
+        "float *v7 = rcx;",
+        "float v1 = v7[0];",
+        "v7 = v7 + 1;",
+        "return v1 * v7[0];",
+    ]);
+    // Another block may run more or less often, or later.
+    stays(&[
+        "float v1 = rcx[0];",
+        "while (r8 != 0) {",
+        "    rdx->field_0 = rdx->field_0 + v1;",
+        "    r8 = r8 - 1;",
+        "}",
+    ]);
+    stays(&["float v1 = rcx[0];", "L_1000:", "rdx->field_0 = v1;"]);
+    // A store that reads what it changes, in every place it may be.
+    for store in ["frame.slot_40 += v2;", "rcx[1] += v2;", "gi += v2;"] {
+        stays(&["float v1 = frame.slot_40;", store, "return v1;"]);
+        stays(&["float v1 = rcx[1];", store, "return v1;"]);
+    }
+    // The load runs whichever way the condition before it turns out.
+    stays(&["float v1 = rcx[0];", "return r8 != 0 ? v1 : 1.0f;"]);
+    stays(&[
+        "float v1 = rcx[0];",
+        "if (r8 != 0 && v1 > 1.0f) {",
+        "    r8 = 1;",
+        "}",
+    ]);
+}
+
+/// `float t = a[g]; f(); return t;`: a global in the address of a load is
+/// memory a call or a store may change, as what the load reads is.
+#[test]
+fn a_load_whose_address_names_a_global_stays() {
+    for index in ["g_1000", "gi", "Class::count"] {
+        let load = format!("float v1 = rcx[{index}];");
+        for between in [
+            "use(r8);",
+            "uint32_t v2 = use(r8);",
+            "rdx->field_8 = 1;",
+            "*v9 = 1;",
+            "g_1000 = r8;",
+            "Class::count = 1;",
+            "_InterlockedIncrement(&gi);",
+            "_mm_mfence();",
+            "gi++;",
+        ] {
+            stays(&[&load, between, "return v1;"]);
+        }
+        stays(&[&load, "if (r8 != 0) {", "    use(r8);", "}", "return v1;"]);
+    }
+    stays(&["float v1 = gf;", "use(r8);", "return v1;"]);
+}
+
+#[test]
+fn a_load_used_otherwise_stays() {
+    // Twice, not as a sum of itself.
+    stays(&["float v1 = rcx[0];", "return v1 * v1;"]);
+    stays(&["float v1 = rcx[0];", "return (v1 + v1) * v1;"]);
+    // Assigned again, and with its address used.
+    stays(&["float v1 = rcx[0];", "v1 = v1 + 1.0f;", "return v1;"]);
+    stays(&["float v1 = rcx[0];", "return *(uint32_t*)&v1;"]);
+    // A conversion the declaration makes.
+    stays(&["double v1 = rcx[0];", "return v1 / 3.0;"]);
+    stays(&["float v1 = rdx->field_8;", "return v1 / 3.0f;"]);
+}
+
+/// The frame of a function is no memory its caller can point at.
+#[test]
+fn a_slot_passes_stores_to_other_places() {
+    let body = [
+        "float v1 = frame.slot_40;",
+        "frame.slot_3c = 0.0f;",
+        "rdx->field_0 = 1.0f;",
+        "return v1;",
+    ];
+    assert_eq!(
+        folded(&body),
+        [
+            "frame.slot_3c = 0.0f;",
+            "rdx->field_0 = 1.0f;",
+            "return frame.slot_40;"
+        ]
+    );
+    // What it points at has its address taken, which changes no pointer; the
+    // address of the pointer itself may.
+    let with = |last| [&body[..3], &[last]].concat();
+    assert_eq!(
+        folded(&with("return v1 + *(float*)&rdx->field_8;")).len(),
+        3
+    );
+    stays(&with("return v1 + *(float*)&rdx;"));
+    // A part of a function works on the frame of another, whose address the
+    // register may hold.
+    assert_eq!(folded_in(&HEAD, &body, false), body);
+    // The slot itself, the object around it, a store of more bytes and one
+    // through a pointer made here.
+    for store in [
+        "frame.slot_40 = 0.0f;",
+        "*(uint128_t*)&frame.slot_40 = 0;",
+        "v9[0] = 0.0f;",
+        "g_1000 = 0;",
+        // Through a pointer the caller's object holds, which this function
+        // may have pointed at the slot.
+        "rdx->field_8[0] = 0.0f;",
+        "rdx->field_8->field_0 = 0.0f;",
+        "rcx[1][2] = 0.0f;",
+    ] {
+        stays(&["float v1 = frame.slot_40;", store, "return v1;"]);
+    }
+    stays(&[
+        "float v1 = frame.obj_28.f_0;",
+        "frame.obj_28 = v9;",
+        "return v1;",
+    ]);
+}
+
+/// `s = a * b + c * d; s += e * g;` with the sum kept in the frame.
+#[test]
+fn a_sum_kept_in_a_slot_is_one_sum() {
+    assert_eq!(
+        folded(&[
+            "float v1, v2, v3;",
+            "frame.slot_40 = v1 * v2 + v3 * rcx[1];",
+            "float v4 = rcx[2];",
+            "frame.slot_40 = frame.slot_40 + v3 * v4;",
+            "return frame.slot_40 * v4;",
+        ]),
+        [
+            "float v1, v2, v3;",
+            "float v4 = rcx[2];",
+            "frame.slot_40 = v1 * v2 + v3 * rcx[1] + v3 * v4;",
+            "return frame.slot_40 * v4;",
+        ]
+    );
+    assert_eq!(
+        folded(&[
+            "frame.slot_40 = rcx[0] + rcx[1];",
+            "frame.slot_40 = rcx[2] - frame.slot_40;",
+        ]),
+        ["frame.slot_40 = rcx[2] - (rcx[0] + rcx[1]);"]
+    );
+}
+
+#[test]
+fn a_store_something_may_read_stays() {
+    // The callee was given the frame, or a pointer may be one into it.
+    stays(&[
+        "frame.slot_40 = rcx[0] + rcx[1];",
+        "use(&frame.obj_28);",
+        "frame.slot_40 = frame.slot_40 + rcx[2];",
+    ]);
+    stays(&[
+        "frame.slot_40 = rcx[0] + rcx[1];",
+        "frame.slot_40 = frame.slot_40 + *(float*)(r8 + 4);",
+    ]);
+    stays(&[
+        "frame.slot_40 = rcx[0] + rcx[1];",
+        "frame.slot_40 = frame.slot_40 + *(float*)&frame.slot_40;",
+    ]);
+    // Read twice, or before the second store.
+    stays(&[
+        "frame.slot_40 = rcx[0] + rcx[1];",
+        "frame.slot_40 = frame.slot_40 * frame.slot_40;",
+    ]);
+    stays(&[
+        "frame.slot_40 = rcx[0] + rcx[1];",
+        "rdx->field_4 = frame.slot_40;",
+        "frame.slot_40 = frame.slot_40 + rcx[2];",
+    ]);
+    // The store converts: a double sum in a float, a number in an integer.
+    stays(&[
+        "double v1, v2;",
+        "frame.slot_40 = v1 * v2;",
+        "frame.slot_40 = frame.slot_40 + rcx[2];",
+    ]);
+    stays(&[
+        "frame.slot_38 = r8 * 3;",
+        "frame.slot_38 = frame.slot_38 + r8;",
+    ]);
+    // What the value was made of has changed.
+    stays(&[
+        "float v1, v2;",
+        "frame.slot_40 = v1 * v2;",
+        "v1 = 0.0f;",
+        "frame.slot_40 = frame.slot_40 + v1;",
+    ]);
+}
+
+/// `m[0][1] = 2.0f * q.x * q.y - 2.0f * q.w * q.z;` with the types the
+/// debug information gives.
+#[test]
+fn a_member_of_a_known_type_stands_where_it_is_used() {
+    let head = ["void f(const struct Quaternion &q, struct Pose *rdx, struct matrix &m) {"];
+    let fold = |body: &[&str]| folded_in(&head, body, true);
+    assert_eq!(
+        fold(&[
+            "float v1 = q.x;",
+            "float v2 = q.w;",
+            "m.v[0][1] = (v1 + v1) * q.y - (v2 + v2) * q.z;",
+            "float v3 = rdx->origin.x;",
+            "float v4 = m.v[1][0];",
+            "m.v[0][0] = v3 - v4;",
+        ]),
+        [
+            "m.v[0][1] = q.x * 2.0f * q.y - q.w * 2.0f * q.z;",
+            "m.v[0][0] = rdx->origin.x - m.v[1][0];",
+        ]
+    );
+    // A store in another object may change it, as a call may; a member of
+    // another type and an object no declaration names say nothing.
+    for body in [
+        ["float v1 = q.x;", "m.v[0][0] = 0.0f;", "rdx->x = v1;"],
+        ["float v1 = m.v[0][0];", "use(rdx);", "rdx->x = v1;"],
+        ["float v1 = m.v[r8][0];", "r8 = r8 + 1;", "rdx->x = v1;"],
+        ["float v1 = *(float*)&q.n;", "use(rdx);", "rdx->x = v1;"],
+        ["float v1 = Class::at.x;", "r8 = 1;", "rdx->x = v1;"],
+        ["float v1 = (float)q.n;", "r8 = 1;", "rdx->x = v1;"],
+    ] {
+        assert_eq!(fold(&body), body);
+    }
+    // Neither does a structure the text lays out with another type.
+    let head = [
+        "struct s_1000_1 {",
+        "    uint32_t field_0;",
+        "};",
+        "void f(struct s_1000_1 *rcx) {",
+    ];
+    let body = ["float v1 = rcx->field_0;", "rcx->field_0 = v1;"];
+    assert_eq!(folded_in(&head, &body, true), body);
+}

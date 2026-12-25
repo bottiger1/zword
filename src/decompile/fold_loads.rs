@@ -1,0 +1,676 @@
+//! Floating-point loads and slots used once, in the expression that uses
+//! them (the readable view).
+//!
+//! `float v3 = rcx[3]; ... rdx[4] = v3 * rcx[2];` is `rdx[4] = rcx[3] *
+//! rcx[2];`. The load moves down to its use, so between the two only
+//! statements stand that call nothing and write no memory the load may read;
+//! the load still runs once. A compiler has no instruction that loads and
+//! doubles: `2.0f * q[3]` is a load and `addss x, x`, whose `(v3 + v3)` is
+//! printed as the product, the same value for every number.
+//!
+//! `frame.slot_160 = a * b; frame.slot_160 = frame.slot_160 + c * d;` is one
+//! sum: nothing reads the first store but the second statement.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::stack_arrays::{Body, is_type, matching, operators, word, words};
+
+/// No line gets longer than this by what it takes in.
+const LONGEST: usize = 160;
+
+/// Functions whose value depends on their arguments alone.
+const PURE: [&str; 8] = [
+    "sqrtf",
+    "sqrt",
+    "fabsf",
+    "fabs",
+    "__float_bits",
+    "__float_from_bits",
+    "__double_bits",
+    "__double_from_bits",
+];
+
+/// The members of the structures the text defines, with their types.
+type Structures = BTreeMap<String, BTreeMap<String, String>>;
+
+/// What a load reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place<'t> {
+    /// A member of the function's own frame.
+    Frame(&'t str),
+    /// Something a parameter the function never writes points at, which no
+    /// pointer into its own frame is.
+    Caller,
+    Unknown,
+}
+
+struct Text<'l> {
+    body: Body<'l>,
+    structures: Structures,
+    /// The parameters nothing writes, of a function entered by a call.
+    parameters: Vec<String>,
+    /// The types of the parameters that are references.
+    references: BTreeMap<String, String>,
+    /// The lines that name each identifier.
+    named: BTreeMap<String, BTreeSet<usize>>,
+}
+
+/// Puts what is used once into its use. `entered` says that the function is
+/// entered by a call, so that its frame is its own.
+pub(super) fn apply(lines: &mut Vec<String>, entered: bool) {
+    let Some(declaration) = super::guesses::declaration(lines) else {
+        return;
+    };
+    let mut stored = lines.clone();
+    let mut dropped = vec![false; lines.len()];
+    let Some(mut text) = Text::of(lines, declaration, entered) else {
+        return;
+    };
+    let range = super::stack_objects::routine(lines, declaration);
+    for at in range.clone() {
+        if let Some((to, line)) = text.accumulated(&stored, at) {
+            text.replace(&mut stored, &mut dropped, at, to, line);
+        }
+    }
+    for at in range {
+        if let Some((to, line)) = text.used_once(&stored, at) {
+            text.replace(&mut stored, &mut dropped, at, to, line);
+        }
+    }
+    if dropped.contains(&true) {
+        let mut dropped = dropped.into_iter();
+        stored.retain(|_| dropped.next() != Some(true));
+        *lines = stored;
+    }
+}
+
+fn structures(lines: &[String]) -> Structures {
+    let mut found = Structures::new();
+    let mut open: Option<String> = None;
+    for line in lines {
+        if let Some(name) = line
+            .strip_suffix(" {")
+            .filter(|name| name.starts_with("struct ") && !name.contains('('))
+        {
+            open = Some(name.to_owned());
+        } else if line.starts_with('}') {
+            open = None;
+        } else if let Some(name) = &open
+            && let Some((ty, member)) = line.trim().trim_end_matches(';').rsplit_once(' ')
+        {
+            found
+                .entry(name.clone())
+                .or_default()
+                .insert(member.to_owned(), ty.to_owned());
+        }
+    }
+    found
+}
+
+/// `v12`: a variable of the text's own.
+fn own(name: &str) -> bool {
+    name.strip_prefix('v').is_some_and(|digits| {
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+fn number(ty: &str) -> bool {
+    matches!(ty, "float" | "double")
+}
+
+/// Whether `code` calls nothing whose value or effect is not that of its
+/// arguments, and steps nothing.
+fn calls_nothing(code: &str) -> bool {
+    let named = words(code)
+        .all(|(at, name)| !code[at + name.len()..].starts_with('(') || PURE.contains(&name));
+    // `(*v1)(rcx)`, unlike the casts of `*(float*)(v1 + 8)`.
+    let through = code.match_indices(")(").any(|(end, _)| {
+        let mut depth = 0;
+        let open = code[..=end].bytes().rposition(|byte| {
+            match byte {
+                b')' => depth += 1,
+                b'(' => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        });
+        open.is_none_or(|open| !is_type(&code[open + 1..end]))
+    });
+    named && !through && !code.contains("++") && !code.contains("--")
+}
+
+/// Whether `code` takes the address of the variable `name`: `&rcx->field_8`
+/// and `&rcx[1]` are ones of what it points at.
+fn addressed(code: &str, name: &str) -> bool {
+    words(code).any(|(at, found)| {
+        let after = &code[at + name.len().min(code.len() - at)..];
+        found == name
+            && code[..at].ends_with('&')
+            && !after.starts_with("->")
+            && !after.starts_with('[')
+    })
+}
+
+/// `frame.slot_18` or `frame.obj_28.f_8`, with nothing after it.
+fn member_path(text: &str) -> bool {
+    text.strip_prefix("frame.").is_some_and(|path| {
+        path.split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(word))
+    })
+}
+
+/// The pointer a store in `rcx->field_8` or `rcx[3]` goes through.
+/// `rcx->field_8[3]` and `rcx[1][2]` go through one read from memory.
+fn through(target: &str) -> Option<&str> {
+    let end = target.bytes().position(|byte| !word(byte))?;
+    let (name, rest) = target.split_at(end);
+    let once = if let Some(member) = rest.strip_prefix("->") {
+        member.bytes().all(|byte| word(byte) || byte == b'.')
+    } else {
+        rest.starts_with('[') && matching(rest, 0) == Some(rest.len() - 1)
+    };
+    (once && !name.is_empty()).then_some(name)
+}
+
+/// Whether two member paths name different bytes.
+fn apart(one: &str, other: &str) -> bool {
+    let inside = |outer: &str, inner: &str| {
+        inner
+            .strip_prefix(outer)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    };
+    !inside(one, other) && !inside(other, one)
+}
+
+/// Where `name` is in `code`, as a whole path.
+fn places(code: &str, name: &str) -> Vec<usize> {
+    code.match_indices(name)
+        .map(|(at, _)| at)
+        .filter(|&at| {
+            let before = code[..at].bytes().next_back();
+            let after = &code[at + name.len()..];
+            before.is_none_or(|byte| !word(byte) && byte != b'.')
+                && !after.starts_with(['.', '['])
+                && after.bytes().next().is_none_or(|byte| !word(byte))
+        })
+        .collect()
+}
+
+impl<'l> Text<'l> {
+    fn of(lines: &'l [String], declaration: usize, entered: bool) -> Option<Text<'l>> {
+        let body = Body::of(lines, declaration)?;
+        let head = super::stack_objects::without_comments(&lines[declaration]);
+        let list = head.split_once('(').map_or("", |(_, list)| list);
+        let parameters = list
+            .trim_end_matches(") {")
+            .split(',')
+            .filter_map(|parameter| words(parameter).last())
+            .map(|(_, name)| name.to_owned())
+            .filter(|name| {
+                entered
+                    && !body.code.iter().any(|code| addressed(code, name))
+                    && !(declaration + 1..lines.len()).any(|line| body.writes(line, name))
+            })
+            .collect();
+        let references = list
+            .trim_end_matches(") {")
+            .split(',')
+            .filter_map(|parameter| parameter.trim().split_once('&'))
+            .filter(|(ty, name)| {
+                !name.is_empty()
+                    && name.bytes().all(word)
+                    && ty
+                        .bytes()
+                        .all(|byte| word(byte) || matches!(byte, b' ' | b':'))
+            })
+            .map(|(ty, name)| (name.to_owned(), ty.trim_end().to_owned()))
+            .collect();
+        let mut named: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+        for (at, code) in body.code.iter().enumerate() {
+            for (_, name) in words(code).filter(|(_, name)| own(name)) {
+                named.entry(name.to_owned()).or_default().insert(at);
+            }
+        }
+        Some(Text {
+            named,
+            references,
+            structures: structures(&lines[..declaration]),
+            body,
+            parameters,
+        })
+    }
+
+    fn replace(
+        &mut self,
+        stored: &mut [String],
+        dropped: &mut [bool],
+        from: usize,
+        to: usize,
+        line: String,
+    ) {
+        self.body.code[to] = super::stack_objects::without_comments(&line);
+        stored[to] = line;
+        let moved = std::mem::take(&mut self.body.code[from]);
+        for (_, name) in words(&moved) {
+            if let Some(lines) = self.named.get_mut(name) {
+                lines.remove(&from);
+                lines.insert(to);
+            }
+        }
+        dropped[from] = true;
+    }
+
+    /// The type of the number `load` reads, and where from: `rcx[3]`,
+    /// `*rcx`, `v1->field_8`, `frame.slot_18` or `*(float*)(v2 + 0x18)`.
+    fn load<'t>(&self, load: &'t str) -> Option<(String, Place<'t>)> {
+        let of = |name: &str| {
+            if self.parameters.iter().any(|known| known == name) {
+                Place::Caller
+            } else {
+                Place::Unknown
+            }
+        };
+        let plain = |index: &str| {
+            !index.is_empty()
+                && !index.contains(['*', '[', '.', '"', '\'', '&', ',', '=', '?', '(', ')'])
+                && !index.contains("->")
+        };
+        if member_path(load) {
+            let mut at = self
+                .structures
+                .iter()
+                .find(|(name, _)| name.starts_with("struct frame_"))?
+                .1;
+            let mut parts = load.split('.').skip(1).peekable();
+            while let Some(part) = parts.next() {
+                let ty = at.get(part)?;
+                if parts.peek().is_none() {
+                    return number(ty).then(|| (ty.clone(), Place::Frame(load)));
+                }
+                at = self.structures.get(ty)?;
+            }
+            return None;
+        }
+        if let Some(rest) = load.strip_prefix("*(") {
+            let close = matching(load, 1)?;
+            let ty = load[2..close].strip_suffix('*')?.trim_end();
+            let address = &load[close + 1..];
+            let whole = address.starts_with('(')
+                && matching(address, 0) == Some(address.len() - 1)
+                && !address.contains(['[', '.', '"', '?', '&', '=', ','])
+                && !address.contains("->")
+                && !address.contains("*(")
+                && !address.contains("(*")
+                && !address.contains("rsp")
+                && calls_nothing(address);
+            return (number(ty) && whole && !rest.is_empty())
+                .then(|| (ty.to_owned(), Place::Unknown));
+        }
+        let pointed = |name: &str| {
+            let ty = self.body.types.get(name)?.strip_suffix('*')?.trim_end();
+            Some(ty.to_owned())
+        };
+        if let Some(name) = load.strip_prefix('*') {
+            return pointed(name)
+                .filter(|ty| number(ty))
+                .map(|ty| (ty, of(name)));
+        }
+        if let Some((name, member)) = load.split_once("->") {
+            let members = self.structures.get(&pointed(name)?)?;
+            let ty = members.get(member)?;
+            return number(ty).then(|| (ty.clone(), of(name)));
+        }
+        let (name, index) = load.strip_suffix(']')?.split_once('[')?;
+        let ty = pointed(name)?;
+        (number(&ty) && plain(index)).then(|| (ty, of(name)))
+    }
+
+    /// Whether `load` is a member of an object whose type the text names and
+    /// does not lay out: `q.z`, `rcx->origin.x`, `matrix.m[0][2]`. Such a
+    /// member is printed as itself only where it has the type its reader
+    /// has; one of another type is `*(float*)&q.n` (`types::present`).
+    fn member_of_known(&self, load: &str) -> bool {
+        let Some(end) = load.bytes().position(|byte| !word(byte)) else {
+            return false;
+        };
+        let (name, mut path) = load.split_at(end);
+        let Some(ty) = self
+            .references
+            .get(name)
+            .or_else(|| self.body.types.get(name))
+        else {
+            return false;
+        };
+        let of = ty
+            .strip_prefix("const ")
+            .unwrap_or(ty)
+            .trim_end_matches(['*', '&', ' ']);
+        if of.is_empty()
+            || number(of)
+            || crate::classes::fields::spelling_bytes(of).is_some()
+            || self.structures.contains_key(of)
+            || !path.starts_with(['.', '-'])
+        {
+            return false;
+        }
+        while !path.is_empty() {
+            let member = path.strip_prefix("->").or_else(|| path.strip_prefix('.'));
+            let end = if let Some(member) = member {
+                let length = member.bytes().take_while(|&byte| word(byte)).count();
+                if length == 0 {
+                    return false;
+                }
+                path.len() - member.len() + length
+            } else if path.starts_with('[')
+                && let Some(close) = matching(path, 0)
+                && close > 1
+                && path[1..close].bytes().all(word)
+            {
+                close + 1
+            } else {
+                return false;
+            };
+            path = &path[end..];
+        }
+        true
+    }
+
+    /// The type of `expression` where it is one of numbers of that type
+    /// alone.
+    fn numeric(&self, expression: &str) -> Option<String> {
+        let expression = expression.trim();
+        let found = operators(expression)?;
+        if found.is_empty() {
+            if expression.starts_with('(') && matching(expression, 0) == Some(expression.len() - 1)
+            {
+                return self.numeric(&expression[1..expression.len() - 1]);
+            }
+            if let Some(ty) = self.body.types.get(expression) {
+                return number(ty).then(|| ty.clone());
+            }
+            if let Some(digits) = expression.strip_suffix('f')
+                && digits.starts_with(|c: char| c.is_ascii_digit())
+                && !digits.starts_with("0x")
+                && digits.parse::<f64>().is_ok()
+            {
+                return Some("float".to_owned());
+            }
+            return self.load(expression).map(|(ty, _)| ty);
+        }
+        let mut start = 0;
+        let mut ty: Option<String> = None;
+        for (at, operator) in found
+            .iter()
+            .map(|&(at, operator, _)| (at, operator))
+            .chain(std::iter::once((expression.len(), "")))
+        {
+            if !matches!(operator, "+" | "-" | "*" | "/" | "") {
+                return None;
+            }
+            let operand = self.numeric(&expression[start..at])?;
+            if ty.get_or_insert_with(|| operand.clone()) != &operand {
+                return None;
+            }
+            start = at + operator.len();
+        }
+        ty
+    }
+
+    /// Whether the statement at `line` runs before a load of `place` that
+    /// names `names` as well as after it.
+    fn passes(&self, line: usize, names: &[&str], place: Place) -> bool {
+        let code = self.body.code[line].trim();
+        if code.is_empty() {
+            return true;
+        }
+        let Some(statement) = code.strip_suffix(';') else {
+            return false;
+        };
+        if statement.contains(';') || !calls_nothing(statement) {
+            return false;
+        }
+        let mut parts: Vec<&str> = statement.split(" = ").collect();
+        if parts.len() == 1 {
+            // `float v1, v2;`
+            return statement.split(", ").enumerate().all(|(at, part)| {
+                let name = words(part).last().map_or("", |(_, name)| name);
+                own(name) && (at == 0 || part.trim_start_matches('*') == name)
+            }) && statement.contains(' ')
+                && statement
+                    .bytes()
+                    .all(|byte| word(byte) || matches!(byte, b' ' | b'*' | b','))
+                && !["return", "goto"]
+                    .iter()
+                    .any(|word| statement.starts_with(word));
+        }
+        parts.pop();
+        parts.iter().all(|target| {
+            let name = words(target).last().map_or("", |(_, name)| name);
+            let declares = target.strip_suffix(name).is_some_and(|ty| {
+                ty.is_empty() || ty.ends_with([' ', '*']) && !ty.contains(['(', '['])
+            });
+            if own(name) && declares && !target.starts_with('*') {
+                return !names.contains(&name) && !self.body.addressed.contains(name);
+            }
+            // A store.
+            let through = through(target);
+            match place {
+                Place::Frame(path) => {
+                    member_path(target) && apart(path, target)
+                        || through
+                            .is_some_and(|name| self.parameters.iter().any(|known| known == name))
+                }
+                Place::Caller => member_path(target),
+                Place::Unknown => false,
+            }
+        })
+    }
+
+    /// The line `at` is a load into a variable used once: the line that uses
+    /// it, with the load in it.
+    fn used_once(&self, stored: &[String], at: usize) -> Option<(usize, String)> {
+        let code = self.body.code[at].trim();
+        let (target, load) = code.strip_suffix(';')?.split_once(" = ")?;
+        let (ty, name) = target.split_once(' ')?;
+        if !number(ty)
+            || !own(name)
+            || stored[at].trim() != code
+            || self.body.types.get(name).is_none_or(|known| known != ty)
+            || self.body.addressed.contains(name)
+        {
+            return None;
+        }
+        let (read, place) = match self.load(load) {
+            Some(read) => read,
+            None if self.member_of_known(load) => (ty.to_owned(), Place::Unknown),
+            None => return None,
+        };
+        if read != ty {
+            return None;
+        }
+        let uses: Vec<(usize, usize)> = self
+            .named
+            .get(name)?
+            .iter()
+            .copied()
+            .filter(|&line| line != at)
+            .flat_map(|line| {
+                words(&self.body.code[line])
+                    .filter(|&(_, word)| word == name)
+                    .map(move |(start, _)| (line, start))
+            })
+            .collect();
+        let &(to, start) = uses.first()?;
+        if self.body.writes(to, name) {
+            return None;
+        }
+        let old = &stored[to];
+        // The load runs whichever way a condition before it turns out.
+        if ["&&", "||", " ? "]
+            .iter()
+            .any(|choice| old.get(..start).is_none_or(|left| left.contains(choice)))
+        {
+            return None;
+        }
+        let new = match uses[..] {
+            [_] => {
+                let before = &old[..start];
+                if before.ends_with(['&', '/', '.', '>']) {
+                    return None;
+                }
+                format!("{before}{load}{}", &old[start + name.len()..])
+            }
+            [_, (line, second)] if line == to => {
+                let twice = format!("({name} + {name})");
+                let open = start.checked_sub(1)?;
+                if !old[open..].starts_with(&twice) || second != start + name.len() + 3 {
+                    return None;
+                }
+                let (before, after) = (&old[..open], &old[open + twice.len()..]);
+                let two = if ty == "float" { "2.0f" } else { "2.0" };
+                let first = ["= ", " + ", " - ", "(", ", ", "return "]
+                    .iter()
+                    .any(|left| before.ends_with(left));
+                let last = [" *", " /", " +", " -", ")", ";", ","]
+                    .iter()
+                    .any(|right| after.starts_with(right));
+                if first && last {
+                    format!("{before}{load} * {two}{after}")
+                } else {
+                    format!("{before}({load} * {two}){after}")
+                }
+            }
+            _ => return None,
+        };
+        if new.trim_end().len() > LONGEST.max(old.len()) || !self.takes(at, to) {
+            return None;
+        }
+        let names: Vec<&str> = words(load).map(|(_, name)| name).collect();
+        (at + 1..to)
+            .all(|line| self.passes(line, &names, place))
+            .then_some((to, new))
+    }
+
+    /// Whether `to` is one statement, or an `if`, after `at` in its block
+    /// that evaluates what it names before it has any effect.
+    fn takes(&self, at: usize, to: usize) -> bool {
+        let code = self.body.code[to].trim();
+        let one = match code.strip_suffix(';') {
+            Some(statement) => !statement.contains(';'),
+            None => code.starts_with("if (") && code.ends_with(") {"),
+        };
+        to > at
+            && one
+            && self.body.inside[at] == self.body.inside[to]
+            && !["for (", "while (", "do ", "}", "goto ", "case ", "else"]
+                .iter()
+                .any(|start| code.starts_with(start))
+            && calls_nothing(code.strip_prefix("if (").unwrap_or(code))
+    }
+
+    /// The line `at` stores a number in a slot of the frame that the next
+    /// store in it alone reads: the line of that store, with the value of
+    /// the first in it.
+    fn accumulated(&self, stored: &[String], at: usize) -> Option<(usize, String)> {
+        let code = self.body.code[at].trim();
+        let (slot, value) = code.strip_suffix(';')?.split_once(" = ")?;
+        if !member_path(slot) || value.contains(" = ") {
+            return None;
+        }
+        let (ty, place) = self.load(slot)?;
+        if self.numeric(value)? != ty {
+            return None;
+        }
+        let names: Vec<&str> = words(value).map(|(_, name)| name).collect();
+        // What the statements between and the second one read lies outside
+        // the frame, or is another of its members.
+        let elsewhere = |line: usize| {
+            let code = self.body.code[line].trim();
+            let Some((_, value)) = code
+                .strip_suffix(';')
+                .and_then(|code| code.split_once(" = "))
+            else {
+                return code.is_empty();
+            };
+            self.reads_apart(value, slot)
+        };
+        let to = (at + 1..self.body.code.len().min(at + 9)).find(|&line| {
+            !places(&self.body.code[line], slot).is_empty() || !self.moves(line, &names, place)
+        })?;
+        if !(at + 1..to).all(elsewhere) || !self.takes(at, to) {
+            return None;
+        }
+        let next = &self.body.code[to];
+        let [first, second] = places(next, slot)[..] else {
+            return None;
+        };
+        let head = first + slot.len();
+        let right = next[head..]
+            .strip_prefix(" = ")?
+            .trim_end()
+            .strip_suffix(';')?;
+        if !next[..first].trim().is_empty() || right.contains(" = ") {
+            return None;
+        }
+        let rest = right.replacen(slot, "0.0f", 1);
+        if !self.reads_apart(&rest, slot) {
+            return None;
+        }
+        // `right` starts with the slot, a term or the first factor of one.
+        let shown = &stored[at];
+        let from = shown.find(" = ")? + 3;
+        let value = shown[from..].trim_end().strip_suffix(';')?;
+        let after = &stored[to][second + slot.len()..];
+        let leads = second == head + 3
+            && (after.starts_with(" + ") || after.starts_with(" - "))
+            && operators(right)?.iter().all(|&(_, _, binds)| binds >= 9);
+        let old = &stored[to];
+        let new = if leads {
+            format!("{}{value}{after}", &old[..second])
+        } else {
+            format!("{}({value}){after}", &old[..second])
+        };
+        (new.len() <= LONGEST.max(old.len())).then_some((to, new))
+    }
+
+    /// Whether a store in a slot of the frame moves down past the statement
+    /// at `line`, which only gives a variable a value.
+    fn moves(&self, line: usize, names: &[&str], place: Place) -> bool {
+        let code = self.body.code[line].trim();
+        let target = code.split_once(" = ").map_or("", |(target, _)| target);
+        let name = words(target).last().map_or("", |(_, name)| name);
+        code.is_empty() || own(name) && self.passes(line, names, place)
+    }
+
+    /// Whether every load of the expression `value` reads other bytes than
+    /// the slot `slot`, as far as its spelling shows.
+    fn reads_apart(&self, value: &str, slot: &str) -> bool {
+        let Some(found) = operators(value) else {
+            return false;
+        };
+        let value = value.trim();
+        if found.is_empty() {
+            if value.starts_with('(') && matching(value, 0) == Some(value.len() - 1) {
+                return self.reads_apart(&value[1..value.len() - 1], slot);
+            }
+            if value.bytes().all(|byte| word(byte) || byte == b'.') && !value.contains("frame") {
+                return true;
+            }
+            return match self.load(value) {
+                Some((_, Place::Frame(path))) => apart(path, slot),
+                Some((_, Place::Caller)) => true,
+                _ => false,
+            };
+        }
+        let mut start = 0;
+        found
+            .iter()
+            .map(|&(at, operator, _)| (at, operator.len()))
+            .chain(std::iter::once((value.len(), 0)))
+            .all(|(at, length)| {
+                let operand = &value[start.min(at)..at];
+                start = at + length;
+                self.reads_apart(operand, slot)
+            })
+    }
+}

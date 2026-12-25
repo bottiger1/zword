@@ -449,6 +449,7 @@ pub fn apply_framed_with(
             Candidate::PositionRegister,
             position_registers(lines, convention),
         );
+        super::fold_loads::apply(lines, stack.is_some_and(|stack| stack.entered_by_call));
     }
     if let Some(line) = guesses.count_line() {
         let at = declaration(lines).unwrap_or(0);
