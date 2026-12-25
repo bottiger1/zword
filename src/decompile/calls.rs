@@ -166,6 +166,20 @@ impl Prototype {
         })
     }
 
+    /// The width of the `float` or `double` the callee is declared to
+    /// return; `None` where it is not shown to be the declared function.
+    fn scalar_result(self) -> Option<u16> {
+        use super::protos::{FloatKind, RowId, TypeKind, by_row_id};
+        if self.only_named() {
+            return None;
+        }
+        match by_row_id(RowId(self.row))?.return_type().resolved().kind() {
+            TypeKind::Float(FloatKind::Float) => Some(32),
+            TypeKind::Float(FloatKind::Double) => Some(64),
+            _ => None,
+        }
+    }
+
     /// The registers of the parameters where the row declares one of them a
     /// floating-point number ([`declared_numbers`]): the parameters are then
     /// no sequence of integer registers.
@@ -2770,6 +2784,10 @@ pub struct RecoveredCall {
     /// it after the call.
     #[serde(skip)]
     pub(crate) float_result: bool,
+    /// The width of that result where the prototype is the callee's own and
+    /// it is a `float` or a `double`: the call itself has the value.
+    #[serde(skip)]
+    pub(crate) scalar_result: Option<u16>,
     /// Why a fixed arity is trusted beyond the general prototype database.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature_evidence: Option<SignatureEvidence>,
@@ -8130,6 +8148,7 @@ fn describe(
         args,
         arity,
         float_result: prototype.is_some_and(Prototype::returns_float),
+        scalar_result: prototype.and_then(Prototype::scalar_result),
         signature_evidence: prototype.and_then(|prototype| match (arc_contracts, prototype.row) {
             (true, row) if row == u32::MAX - 1 => Some(SignatureEvidence::ObjcArcRuntimeContract),
             (true, row) if row == u32::MAX - 2 => Some(SignatureEvidence::DarwinRuntimeDeclaration),

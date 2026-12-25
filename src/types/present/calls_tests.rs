@@ -896,3 +896,117 @@ fn a_slot_a_named_operation_reads_keeps_its_address() {
         assert!(named == 0 || named == 2, "{shown:?}");
     }
 }
+
+/// `body` of `void read(void *data, const char *text)`, which the stored
+/// text gives a `float *`, where 0x6000 is `callee`.
+fn read_body(callee: &str, body: &[&str]) -> Vec<String> {
+    let mut texts = vec!["void sub_5000(float *rcx, uint64_t rdx) {"];
+    texts.extend(body);
+    texts.push("}");
+    let code = Code(&[(0x6000, 1, true)], false);
+    let shown = shown(
+        Abi::WIN64,
+        &[
+            ("0x5000", "void read(void *data, const char *text)"),
+            ("0x6000", callee),
+        ],
+        &code,
+        &texts,
+    );
+    shown[1..=body.len()].to_vec()
+}
+
+/// A callee declared to return a `double` returns it in XMM0: the call has
+/// the number the next line reads there, and what the text had it leave in
+/// RAX is nothing.
+#[test]
+fn a_call_gives_the_number_its_prototype_returns() {
+    const READ: &str = "    double v4 = _mm_cvtsd_f64((__m128d)__result_xmm0());";
+    const NUMBER: &str = "double number(const char *text)";
+    for call in ["    uint64_t v3 = sub_6000(rdx);", "    sub_6000(rdx);"] {
+        assert_eq!(
+            read_body(NUMBER, &[call, READ]),
+            ["    double v4 = number(text);", ""],
+        );
+    }
+    assert_eq!(
+        read_body(
+            "float number(const char *text)",
+            &[
+                "    sub_6000(rdx);",
+                "    v5 = _mm_cvtss_f32((__m128)__result_xmm0());",
+            ]
+        ),
+        ["    v5 = number(text);", ""],
+    );
+    for (callee, body) in [
+        // The other width, and a result in RAX.
+        (
+            "float number(const char *text)",
+            &["    sub_6000(rdx);", READ][..],
+        ),
+        (
+            "long long number(const char *text)",
+            &["    sub_6000(rdx);", READ],
+        ),
+        // Something reads RAX.
+        (
+            NUMBER,
+            &[
+                "    uint64_t v3 = sub_6000(rdx);",
+                READ,
+                "    sub_7000(v3);",
+            ],
+        ),
+        // More of the register is read behind it.
+        (
+            NUMBER,
+            &[
+                "    sub_6000(rdx);",
+                READ,
+                "    __m128 v6 = (__m128)__result_xmm0();",
+            ],
+        ),
+        // Two statements.
+        (NUMBER, &["    v2 = 1; sub_6000(rdx);", READ]),
+    ] {
+        let shown = read_body(callee, body);
+        assert_eq!(shown[1], READ, "{callee} {body:?}");
+        assert!(!shown[0].contains("double"), "{shown:?}");
+    }
+}
+
+/// A `void *` of which one member is a `float` is no array of `float`: its
+/// members are at the offsets in bytes. A pointer the function steps
+/// through by a variable keeps its element.
+#[test]
+fn members_of_a_void_pointer_are_at_byte_offsets() {
+    let number = "double number(const char *text)";
+    assert_eq!(
+        read_body(
+            number,
+            &[
+                "    rcx[0x106] = 1.0f;",
+                "    rcx[0] = 2.0f;",
+                "    *(uint8_t*)(rcx + 0x109 /* 0x424 bytes */) = 1;",
+                "    *(uint8_t*)((uint64_t)rcx + 0x426) = 1;",
+            ],
+        ),
+        [
+            "    *(float *)((uint8_t *)data + 0x418) = 1.0f;",
+            "    *(float *)data = 2.0f;",
+            "    *(uint8_t*)((uint8_t *)data + 0x424) = 1;",
+            "    *(uint8_t*)((uint64_t)data + 0x426) = 1;",
+        ],
+    );
+    for body in [
+        &["    rcx[1] = 1.0f;", "    rcx[2] = 2.0f;"][..],
+        &[
+            "    rcx[v1] = 1.0f;",
+            "    *(uint8_t*)((uint64_t)rcx + 5) = 1;",
+        ],
+    ] {
+        let shown = read_body(number, body);
+        assert!(shown[0].contains("((float *)data)["), "{shown:?}");
+    }
+}

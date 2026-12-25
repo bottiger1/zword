@@ -438,6 +438,7 @@ pub fn apply_framed_with(
         super::switch_text::as_written(lines);
         // The header says it.
         lines.retain(|line| line != crate::types::present::STATED_VOID);
+        drop_joined_reads(lines);
         guesses.add(Candidate::NoIntegerArguments, no_integer_arguments(lines));
         guesses.add(
             Candidate::PositionRegister,
@@ -1589,6 +1590,26 @@ pub(super) fn declaration(lines: &[String]) -> Option<usize> {
             && line.ends_with(") {")
             && line.contains('(')
     })
+}
+
+/// Leaves out the empty lines of the body: the read of a number the types
+/// put on the line of the call before it.
+fn drop_joined_reads(lines: &mut Vec<String>) {
+    let Some(body) = declaration(lines) else {
+        return;
+    };
+    // The declarations at its top are `tidy_declarations`' to order.
+    let from = lines
+        .iter()
+        .rposition(|line| line.starts_with("    extern "))
+        .map_or(body, |last| last.max(body));
+    let mut at = 0;
+    let mut code = false;
+    lines.retain(|line| {
+        at += 1;
+        code |= at > from + 1 && !line.is_empty();
+        !(code && line.is_empty())
+    });
 }
 
 /// Puts each `extern` declaration on a line of its own where the types

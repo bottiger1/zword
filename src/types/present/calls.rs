@@ -2010,6 +2010,242 @@ impl Context<'_> {
         Some((from, step.value.0))
     }
 
+    /// The lines of `function` that call a function declared to return a
+    /// `float` or a `double` and whose next line reads just that out of
+    /// XMM0, where nothing reads what the text has the call leave in RAX:
+    /// `f(x);` and `double v2 = _mm_cvtsd_f64((__m128d)__result_xmm0());` are
+    /// `double v2 = f(x);`. The declaration says that the callee returns the
+    /// scalar, also where other code reads more of the register. `void`: the
+    /// function itself returns nothing.
+    pub(super) fn plan_float_results(&mut self, function: &[SourceLine], void: bool) {
+        self.float_calls.clear();
+        let mut codes: Vec<Option<String>> = Vec::new();
+        for (index, pair) in function.windows(2).enumerate() {
+            let Some((place, size)) = read_from_xmm0(&pair[1].text) else {
+                continue;
+            };
+            let text = pair[0].text.as_str();
+            let indent = text.len() - text.trim_start().len();
+            // Another result of the call would be read behind the number.
+            if !pair[1].text[..indent.min(pair[1].text.len())]
+                .trim()
+                .is_empty()
+                || pair[1].text[indent..].starts_with(' ')
+                || function
+                    .get(index + 2)
+                    .is_some_and(|next| next.text.contains("__result_"))
+            {
+                continue;
+            }
+            if codes.is_empty() {
+                codes = function
+                    .iter()
+                    .map(|line| operand::code(&line.text))
+                    .collect();
+            }
+            let Some(code) = codes[index].as_deref() else {
+                continue;
+            };
+            let range = if own::moves(code).is_empty() {
+                Some((indent, indent))
+            } else {
+                self.unread_result(function, &codes, index, void)
+            };
+            let Some((from, to)) = range.filter(|&(from, _)| from == indent) else {
+                continue;
+            };
+            if !self.returns_scalar(&pair[0], code, to, size) {
+                continue;
+            }
+            let (declared, name) = place
+                .rsplit_once(' ')
+                .map_or(("", place), |(ty, name)| (ty, name));
+            let space = if declared.is_empty() { "" } else { " " };
+            let given = format!("{declared}{space}{} = ", self.display(name));
+            self.float_calls.insert(index, (from, to, given));
+        }
+    }
+
+    /// Whether the statement `at..` of `line` is one call of a function
+    /// declared to return a `float` or a `double` of `size` bytes.
+    fn returns_scalar(&self, line: &SourceLine, code: &str, at: usize, size: u64) -> bool {
+        let Some(semi) = code[at..].find(';').map(|semi| at + semi) else {
+            return false;
+        };
+        let end = at + code[at..semi].trim_end().len();
+        at < end
+            && self.is_call(line, code, at, end)
+            && line
+                .tokens
+                .iter()
+                .find(|token| token.start as usize == at)
+                .and_then(called)
+                .and_then(|address| {
+                    self.callee_signature(address)
+                        .and_then(|signature| self.float_result(&signature))
+                        .or_else(|| self.runtime_number(address))
+                })
+                == Some(size)
+    }
+
+    /// The bytes of the `float` or `double` the C runtime's routine at
+    /// `callee` returns, by its documented declaration: where its PDB has
+    /// nothing of it but one public symbol, or, for a routine written in
+    /// assembly, `void fmod(void)`. A function of the program would have a
+    /// record of its own, or a decorated name.
+    fn runtime_number(&self, callee: u64) -> Option<u64> {
+        use crate::decompile::protos::{self, FloatKind, TypeKind};
+        if self.abi.name != "win64" {
+            return None;
+        }
+        let key = annotations::address_key(callee);
+        let value = match self.set.get(store::SIGNATURE, &key) {
+            Some(entry) => {
+                let value = store::unpack(&entry.value);
+                let stated = store::signature_from_json(&value).ok()?;
+                (value["source"] == store::DEBUG_INFO
+                    && value["assembly"] == true
+                    && stated.ret.is_none()
+                    && stated.params.is_empty())
+                .then_some(value)?
+            }
+            None => {
+                let value = store::unpack(&self.set.get(store::PUBLIC, &key)?.value);
+                (value["names"].as_u64() == Some(1)).then_some(value)?
+            }
+        };
+        let name = value["name"].as_str()?;
+        if value["linkage_name"]
+            .as_str()
+            .is_some_and(|linkage| linkage != name)
+        {
+            return None;
+        }
+        let known = protos::lookup_exact(protos::Family::Windows, name)?;
+        match known.return_type().resolved().kind() {
+            TypeKind::Float(FloatKind::Float) => Some(4),
+            TypeKind::Float(FloatKind::Double) => Some(8),
+            _ => None,
+        }
+    }
+
+    /// The edits of [`Self::plan_float_results`] on line `index`: the call
+    /// gives the number, and the line that read it goes. Whether the line is
+    /// such a call.
+    pub(super) fn float_call(
+        &self,
+        line: &SourceLine,
+        index: usize,
+        edits: &mut Vec<LineEdit>,
+    ) -> bool {
+        if let Some((from, to, given)) = self.float_calls.get(&index) {
+            own::replace(edits, &line.text, *from, *to, given.clone(), "return");
+            return true;
+        }
+        if index > 0 && self.float_calls.contains_key(&(index - 1)) {
+            edits.clear();
+            own::replace(
+                edits,
+                &line.text,
+                0,
+                line.text.len(),
+                String::new(),
+                "return",
+            );
+        }
+        false
+    }
+
+    /// `f(x); return _mm_cvtsd_f64((__m128d)__result_xmm0());` where `f` is
+    /// declared to return that `double` is `return f(x);`.
+    pub(super) fn float_tail(&self, line: &SourceLine, edits: &mut Vec<LineEdit>) {
+        const BETWEEN: &str = "; return ";
+        let text = line.text.as_str();
+        let Some(read) = text
+            .find("_mm_cvts")
+            .filter(|&at| text[..at].ends_with(BETWEEN))
+        else {
+            return;
+        };
+        let Some((size, length)) = xmm0_number(&text[read..]) else {
+            return;
+        };
+        let Some(code) = operand::code(text) else {
+            return;
+        };
+        let at = code.len() - code.trim_start().len();
+        let from = read - BETWEEN.len();
+        let to = read + length;
+        if text[to..].starts_with(';')
+            && code[at..].find(';') == Some(from - at)
+            && self.returns_scalar(line, &code, at, size)
+            && own::replace(edits, text, from, to, String::new(), "return")
+        {
+            own::replace(edits, text, at, at, "return ".to_owned(), "return");
+        }
+    }
+
+    /// The `void *` parameters the text declares pointers to one element
+    /// and reaches others through as well, all at constant offsets: a
+    /// structure, not an array of that element.
+    pub(super) fn plan_byte_pointers(&mut self, function: &[SourceLine]) {
+        let candidates: Vec<(String, String)> = self
+            .stored_params
+            .iter()
+            .filter(|(name, _)| {
+                self.vars.get(*name).is_some_and(|var| {
+                    matches!(self.strip(&var.ty), Ty::Pointer { to, .. }
+                        if matches!(self.strip(&to), Ty::Void))
+                })
+            })
+            .filter_map(|(name, spelled)| {
+                let element = spelled.strip_suffix('*')?.trim_end();
+                // A pointer to bytes has them already.
+                let wide = fields::spelling_bytes(element).is_some_and(|bytes| bytes > 1);
+                (wide && !element.ends_with('*')).then(|| (name.clone(), element.to_owned()))
+            })
+            .collect();
+        let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+        for (name, element) in candidates {
+            let (mut other, mut constant) = (false, true);
+            for text in function.iter().map(|line| line.text.as_str()) {
+                if text.starts_with("//") {
+                    continue;
+                }
+                for (at, _) in text.match_indices(name.as_str()) {
+                    let end = at + name.len();
+                    let after = &text[end..];
+                    if at > 0 && word(text.as_bytes()[at - 1])
+                        || after.bytes().next().is_some_and(word)
+                    {
+                        continue;
+                    }
+                    let index = after
+                        .strip_prefix('[')
+                        .and_then(|rest| Some(&rest[..rest.find(']')?]))
+                        .or_else(|| {
+                            after
+                                .strip_prefix(" + ")?
+                                .split([' ', ')', ',', ';'])
+                                .next()
+                        });
+                    constant &= index.is_none_or(|index| literal_value(index).is_some());
+                    // `*(uint8_t*)(p + 5 ..`, `*(uint8_t*)((uint64_t)p + 5)`
+                    let before = &text[..at];
+                    let before = before.strip_suffix("(uint64_t)").unwrap_or(before);
+                    other |= before
+                        .strip_suffix("*)(")
+                        .or_else(|| before.strip_suffix("*)"))
+                        .and_then(|before| before.rsplit("*(").next())
+                        .is_some_and(|read| read.trim_end() != element && !read.contains('('));
+                }
+            }
+            if other && constant {
+                self.byte_pointers.insert(name);
+            }
+        }
+    }
+
     /// The edit that leaves out the variable [`Self::plan_void_results`]
     /// found unread on line `index` of the function.
     pub(super) fn void_call(&self, line: &SourceLine, index: usize, edits: &mut Vec<LineEdit>) {
@@ -2064,6 +2300,30 @@ impl Context<'_> {
             }
         }
     }
+}
+
+/// The size of the number and the length of
+/// `_mm_cvtss_f32((__m128)__result_xmm0())` or
+/// `_mm_cvtsd_f64((__m128d)__result_xmm0())` where `text` starts with it.
+fn xmm0_number(text: &str) -> Option<(u64, usize)> {
+    [
+        ("_mm_cvtss_f32((__m128)__result_xmm0())", 4),
+        ("_mm_cvtsd_f64((__m128d)__result_xmm0())", 8),
+    ]
+    .into_iter()
+    .find(|(read, _)| text.starts_with(read))
+    .map(|(read, size)| (size, read.len()))
+}
+
+/// `float v2` and 4 of `float v2 = _mm_cvtss_f32((__m128)__result_xmm0());`,
+/// `v2` where the variable is declared elsewhere.
+fn read_from_xmm0(text: &str) -> Option<(&str, u64)> {
+    let (place, read) = text.trim_start().split_once(" = ")?;
+    let (size, length) = xmm0_number(read)?;
+    let name = place
+        .strip_prefix(if size == 4 { "float " } else { "double " })
+        .unwrap_or(place);
+    (&read[length..] == ";" && own::is_value(name)).then_some((place, size))
 }
 
 #[cfg(test)]

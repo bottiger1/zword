@@ -1017,3 +1017,16 @@ fn an_object_replaced_after_the_table_load_has_a_table_pointer_until_then() {
     let (shown, guesses) = text("    v2 = sub_3000(rcx);\n");
     assert_eq!(guesses.count(Candidate::TablePointer), 0, "{shown}");
 }
+
+/// The types leave the line empty that read a number they put on the line
+/// of its call: it goes, and the line above the first statement stays.
+#[test]
+fn the_empty_line_of_a_joined_read_goes() {
+    let (text, _) = readable(
+        "void f(uint64_t rcx) {\n    uint32_t v1;\n\n    double v2 = atof(rcx);\n\n    g(v2);\n}",
+    );
+    assert!(
+        text.contains("    double v2 = atof(rcx);\n    g(v2);\n}"),
+        "{text}"
+    );
+}

@@ -4160,8 +4160,10 @@ impl Printer<'_> {
     /// `name(args)` of a recovered call, or `(*target)(args)`.
     /// Whether the result `bind` of the call `id`, which the `float` or
     /// `double` variable `var` takes, is the callee's value of that type:
-    /// a direct callee whose own code leaves its value in XMM0 and of which
-    /// no caller reads more than that lane (`Function::scalar_results`).
+    /// a prototype declares the callee to return it
+    /// (`RecoveredCall::scalar_result`), or a direct callee's own code leaves
+    /// its value in XMM0 and no caller reads more than that lane
+    /// (`Function::scalar_results`).
     fn scalar_result(
         &self,
         site: &super::hir::CallSite,
@@ -4176,18 +4178,21 @@ impl Printer<'_> {
         else {
             return false;
         };
-        let Target::Direct { address } = site.target else {
+        let Some(call) = self.calls.of_value(id) else {
             return false;
         };
         self.floats
             && self.function.var_name(register) == "xmm0"
-            && self.calls.of_value(id).is_some()
             && self
                 .float_vars
                 .get(var as usize)
                 .copied()
                 .flatten()
-                .is_some_and(|bits| self.function.scalar_results.contains(&(address, bits)))
+                .is_some_and(|bits| {
+                    call.scalar_result == Some(bits)
+                        || matches!(site.target, Target::Direct { address }
+                            if self.function.scalar_results.contains(&(address, bits)))
+                })
     }
 
     fn call(

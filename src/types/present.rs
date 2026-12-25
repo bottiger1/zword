@@ -561,6 +561,14 @@ struct Context<'a> {
     /// By line, the `v1 = ` before a call that returns nothing, where
     /// nothing reads the variable ([`Self::plan_void_results`]).
     void_calls: HashMap<usize, (usize, usize)>,
+    /// By line, a call that gives the number the next line reads out of
+    /// XMM0 ([`Self::plan_float_results`]): the range before it, and what
+    /// stands there instead.
+    float_calls: HashMap<usize, (usize, usize, String)>,
+    /// The `void *` parameters the text declares pointers to an element,
+    /// through which it reaches others as well at constant offsets
+    /// ([`Self::plan_byte_pointers`]).
+    byte_pointers: HashSet<String>,
     /// The variables whose one value is the result of a direct call, by
     /// the callee.
     result_vars: HashMap<String, u64>,
@@ -1461,6 +1469,8 @@ fn apply_under(
         parameter_names: HashMap::new(),
         slot_names: HashMap::new(),
         void_calls: HashMap::new(),
+        float_calls: HashMap::new(),
+        byte_pointers: HashSet::new(),
         result_vars: HashMap::new(),
         bools: std::cell::RefCell::new(Vec::new()),
         plain: std::cell::RefCell::new(Vec::new()),
@@ -1730,6 +1740,7 @@ fn apply_under(
                 .as_ref()
                 .is_some_and(|(_, sig, _)| context.gives_nothing(sig));
         context.plan_void_results(function, void);
+        context.plan_float_results(function, void);
         if let Some(neighbours) = neighbours.filter(|neighbours| neighbours.readable()) {
             neighbours.keep_stack_types(entry, context.stack_types(function));
         }
@@ -1760,6 +1771,7 @@ fn apply_under(
         {
             header_done = true;
             header_line = Some(edits.len());
+            context.plan_byte_pointers(function);
             context.float_result = context.float_result(sig);
             context.bool_result = context.bool_result(sig);
             context.integer_result = context.integer_result(sig);
@@ -1800,8 +1812,11 @@ fn apply_under(
             context.float_argument_values(line, &mut line_edits);
             context.placed_floats(line, &mut line_edits);
             context.left_over_integers(line, &mut line_edits);
+            context.float_tail(line, &mut line_edits);
             if context.void_calls.contains_key(&edits.len()) {
                 context.void_call(line, edits.len(), &mut line_edits);
+            } else if context.float_call(line, edits.len(), &mut line_edits) {
+                // The call gives its number, and nothing reads RAX after it.
             } else {
                 context.void_result(
                     line,
@@ -5912,6 +5927,11 @@ impl Context<'_> {
             return None;
         }
         let step = declared.map_or(Some(1), |declared| declared.step());
+        if self.byte_pointers.contains(ident)
+            && let Some(edit) = byte_pointer_use(text, (start, end), shown, declared)
+        {
+            return Some(edit);
+        }
         // The same element: the text steps as the type does.
         if let Some(to) = to
             && matches!(self.strip(to), Ty::Base { .. })
@@ -11114,6 +11134,73 @@ fn pointer_use(text: &str, start: usize, end: usize) -> Option<PointerUse> {
             PointerUse::Value
         }
     })
+}
+
+/// `ident` at `start..end`, which the text declares a pointer to `declared`
+/// and the types a `void *` shown as `shown`, with its offset in bytes where
+/// that is a constant: `p[3]` is `*(float *)((uint8_t *)p + 0xc)`,
+/// `*(uint8_t*)(p + 5 /* 0x14 bytes */)` is `*(uint8_t*)((uint8_t *)p + 0x14)`,
+/// and `(uint64_t)p` stays.
+fn byte_pointer_use(
+    text: &str,
+    (start, end): (usize, usize),
+    shown: &str,
+    declared: Option<&fields::Declared>,
+) -> Option<LineEdit> {
+    let Some(fields::Declared::Pointer { element, bytes }) = declared else {
+        return None;
+    };
+    let edit = |end: usize, new: String| {
+        Some(LineEdit {
+            start,
+            end,
+            text: new,
+            kind: "parameter",
+            was: text[start..end].to_owned(),
+        })
+    };
+    let (before, after) = (&text[..start], &text[end..]);
+    let bytes_in = |step: u64| step.checked_mul(*bytes).filter(|&all| all < 1 << 31);
+    if before.ends_with("(uint64_t)") {
+        return edit(end, shown.to_owned());
+    }
+    if let Some(rest) = after.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let offset = bytes_in(literal_value(&rest[..close])?)?;
+        let past = &rest[close + 1..];
+        // A postfix operator would bind to the parenthesis.
+        if past.starts_with(['[', '.'])
+            || past.starts_with("->")
+            || past.starts_with("++")
+            || past.starts_with("--")
+            || before.ends_with(['&', '+', '-'])
+        {
+            return None;
+        }
+        let place = if offset == 0 {
+            shown.to_owned()
+        } else {
+            format!("((uint8_t *){shown} + {offset:#x})")
+        };
+        return edit(end + close + 2, format!("*({element} *){place}"));
+    }
+    // `*(uint8_t*)(p + 0x109 /* 0x424 bytes */)`
+    let rest = after.strip_prefix(" + ")?;
+    let close = rest.find(')')?;
+    let inside = &rest[..close];
+    let number = inside.split(" /*").next()?;
+    if !before.ends_with("*)(")
+        || inside
+            .strip_prefix(number)
+            .is_some_and(|note| !note.is_empty() && !note.ends_with(" bytes */"))
+    {
+        return None;
+    }
+    let offset = bytes_in(literal_value(number)?)?;
+    edit(
+        end + " + ".len() + close,
+        format!("(uint8_t *){shown} + {offset:#x}"),
+    )
 }
 
 /// How the stored text reads the bytes a member, a local or a global is
