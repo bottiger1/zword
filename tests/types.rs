@@ -3461,6 +3461,17 @@ fn a_rounding_conversion_stays_between_the_calls_around_it() {
                         .unwrap_or_else(|| panic!("{file} {name}, `{part}`: {text}"));
                     rest = &rest[at + part.len()..];
                 }
+                // CVTSI2SS reads a signed integer, which a `uint32_t` of the
+                // same bits is not.
+                if name == "float_twice" {
+                    assert!(
+                        text.contains("(float)(int32_t)v1")
+                            || text.contains("int32_t v1 = ")
+                                && !text.contains("uint32_t v1 = ")
+                                && text.contains("- (float)v1"),
+                        "{file}: {text}"
+                    );
+                }
                 // The conversion is printed once per instruction.
                 let twice = name == "round_twice" && file == "rounding.dll";
                 let rounds = text.matches("_mm_cvts").count();
