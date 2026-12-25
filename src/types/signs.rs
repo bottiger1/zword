@@ -549,7 +549,22 @@ fn declaration(code: &str, from: usize) -> Option<(usize, Type, Vec<String>)> {
     let rest = &code[from..];
     let rest = rest.trim_end().strip_suffix(';')?;
     let end = rest.find(" = ").unwrap_or(rest.len());
-    let head = rest[..end].trim_end();
+    // `struct S<a, b> *p`: what the angles hold names nothing here.
+    let mut angles = 0i32;
+    let named = ["struct ", "const ", "class ", "union ", "enum "]
+        .iter()
+        .any(|word| rest.starts_with(word));
+    let masked: String = rest[..end]
+        .chars()
+        .map(|c| {
+            angles += i32::from(named && c == '<') - i32::from(named && c == '>');
+            match angles > 0 && c.is_ascii() || c == '>' && named {
+                true => 'x',
+                false => c,
+            }
+        })
+        .collect();
+    let head = masked.trim_end();
     if head.contains(['(', '[', '.', '{']) || head.contains("->") {
         return None;
     }
@@ -1705,6 +1720,29 @@ mod tests {
         ] {
             assert_eq!(settled("int", lines), lines);
         }
+    }
+
+    /// A declaration names what stands behind its type, whatever the type's
+    /// arguments are called.
+    #[test]
+    fn a_type_with_arguments_declares_one_name() {
+        assert_eq!(
+            settled(
+                "int",
+                &[
+                    "    uint32_t v1 = s->n;",
+                    "    struct list<int,item<int> > *v2 = at(v1);",
+                    "    if ((int32_t)v1 < 3) return 1;",
+                    "    if ((int32_t)v1 > 9) return 2;",
+                ],
+            ),
+            [
+                "    int32_t v1 = s->n;",
+                "    struct list<int,item<int> > *v2 = at((uint32_t)v1);",
+                "    if (v1 < 3) return 1;",
+                "    if (v1 > 9) return 2;",
+            ]
+        );
     }
 
     /// A parameter the prototype declares `int` and the stored text reads

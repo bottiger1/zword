@@ -407,6 +407,7 @@ With loaded types, an address the code computes from a typed pointer, a constant
 - An address other members are read from as well is what several addresses have in common, not one of an element.
 - `(&p->x)[i]` over members that are no array stays an address.
 - A variable that is given a pointer to a base class, that is read past the end of the base, and that every call takes as one derived class, is of that class where all it is read as are members of it.
+- A scaled index held in a variable of a loop's body (`uint64_t v2 = (uint64_t)v1 << 5;`) stands for what it was computed from as long as no line up to its last use, or to the end of a block opened before that, gives one of those variables a value, and nothing jumps in between: `p->m_items[v1].m_size`.
 
 ### Names from loaded types (`plan_names`, `src/types/present/calls.rs`)
 

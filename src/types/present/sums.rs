@@ -209,6 +209,74 @@ fn never_given(codes: &[String], name: &str) -> bool {
     })
 }
 
+/// Whether every value `term` is computed from is the same at `line`, where
+/// `held` is declared with it, and at each use of `held`, also in a loop.
+/// Every way from there to a use stays in the block `held` is declared in,
+/// as long as nothing jumps into it, and passes only the lines up to the
+/// last use, or to the end of a block opened before it.
+fn stands_to_the_last_use(
+    codes: &[String],
+    uses: &BTreeMap<String, own::Uses>,
+    (line, held): (usize, &own::Uses),
+    term: &str,
+) -> bool {
+    if !matches!(held.moves.as_slice(), [(_, step)] if step.declares) {
+        return false;
+    }
+    let Some(last) = held.others.iter().map(|(line, ..)| *line).max() else {
+        return false;
+    };
+    let mut end = line;
+    let mut depth = 0i32;
+    for (index, code) in codes.iter().enumerate().skip(line + 1) {
+        if index > last && depth == 0 {
+            break;
+        }
+        for byte in code.bytes() {
+            depth += i32::from(byte == b'{') - i32::from(byte == b'}');
+            if depth < 0 {
+                return false;
+            }
+        }
+        // A `case` of a `switch` before it, or what a `goto` names.
+        if code.trim_end().ends_with(':') {
+            return false;
+        }
+        end = index;
+    }
+    if last <= line || end < last || depth != 0 {
+        return false;
+    }
+    // Numbers, conversions and variables alone: what is loaded may change.
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let plain = term.chars().all(|c| word(c) || " ()+-*&|^<>~".contains(c));
+    let calls = term
+        .match_indices('(')
+        .any(|(at, _)| term[..at].ends_with(word));
+    let loads = term.contains("*)") || term.contains("*(") || term.starts_with(['*', '&']);
+    if !plain || calls || loads || term.contains("--") || term.contains("++") {
+        return false;
+    }
+    let mut named = 0;
+    let stand = term
+        .split(|c| !word(c))
+        .filter(|name| !name.is_empty())
+        .all(|name| {
+            if name.starts_with(|c: char| c.is_ascii_digit())
+                || matches!(name, "uint32_t" | "int32_t" | "uint64_t" | "int64_t")
+            {
+                return true;
+            }
+            named += 1;
+            own::is_value(name)
+                && uses.get(name).is_some_and(|uses| {
+                    settled(codes, &uses.others)
+                        && (uses.moves.iter()).all(|(at, _)| *at < line || *at > end)
+                })
+        });
+    stand && named > 0
+}
+
 impl linear::Names for Context<'_> {
     fn integer(&self, name: &str) -> Option<u64> {
         match self.decls.get(name) {
@@ -890,6 +958,12 @@ impl Context<'_> {
                     &["(uint64_t)", "(int64_t)", "(uint32_t)", "(int32_t)"],
                 );
                 let term = &code[from..to];
+                if uses
+                    .get(name)
+                    .is_some_and(|held| stands_to_the_last_use(&codes, &uses, (line, held), term))
+                {
+                    return true;
+                }
                 if own::is_value(term) {
                     return uses.get(term).is_some_and(|uses| {
                         !repeats
@@ -1297,5 +1371,78 @@ impl Context<'_> {
             bytes: 8,
         });
         own::replace(edits, text, start, end, shown, "field").then_some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::flagged_texts;
+    use super::*;
+
+    /// `for (i = 0; i < 8; i++) c[i].state = 0;` with the scaled counter in
+    /// a variable of the loop's body: the element is that of the counter
+    /// where the counter still is what it was when the variable was made. A
+    /// change before the store, also one a later run of an inner loop
+    /// meets, or a jump to it leaves the sum.
+    #[test]
+    fn an_element_is_named_by_a_counter_nothing_changed_since() {
+        let store = "        *(uint32_t*)(rdi + v2 + 4) = 0;";
+        let held = "        uint64_t v2 = (uint64_t)v1 * 0x28;";
+        let next = "        v1 = v1 + 1;";
+        for (body, named) in [
+            (&[held, store, next][..], Some("c[v1].state = 0;")),
+            (
+                &[
+                    "        uint64_t v2 = (uint64_t)(uint32_t)(v1 + 1) * 0x28;",
+                    store,
+                    next,
+                ],
+                Some("c[(uint32_t)(v1 + 1)].state = 0;"),
+            ),
+            (&[held, next, store], None),
+            (
+                &[held, "        while (v3 < 8) {", store, next, "        }"],
+                None,
+            ),
+            (&[held, "        f(&v1);", store, next], None),
+            (&[held, "    L_2010:", store, next], None),
+            (
+                &[
+                    "        uint64_t v2 = (uint64_t)*(uint32_t*)rsi * 0x28;",
+                    "        f(rdi);",
+                    store,
+                    next,
+                ],
+                None,
+            ),
+        ] {
+            let mut texts = vec![
+                "uint64_t sub_2000(uint64_t rdi, uint64_t rsi) {",
+                "    uint32_t v1 = 0;",
+                "    uint32_t v3 = 0;",
+                "    do {",
+            ];
+            texts.extend(body);
+            texts.extend(["    } while (v1 < 8);", "    return v3;", "}"]);
+            let shown = flagged_texts(
+                Abi::SYSV_X86_64,
+                &[("0x2000", "long run(struct conn *c, unsigned long k)")],
+                &[],
+                0x2000,
+                &[],
+                &texts,
+                None,
+            );
+            match named {
+                Some(named) => assert!(
+                    shown.iter().any(|line| line.trim() == named),
+                    "{named} in {shown:#?}"
+                ),
+                None => assert!(
+                    shown.iter().any(|line| line.contains("+ v2 + 4) = 0;")),
+                    "{shown:#?}"
+                ),
+            }
+        }
     }
 }
