@@ -276,6 +276,52 @@ fn call_name(model: &ClassModel, index: &FunctionIndex, call: &VirtualCall) -> (
     }
 }
 
+/// The names annotated for functions, where the answer shows annotations.
+struct StatedNames(Option<Arc<crate::annotations::AnnotationSet>>);
+
+impl StatedNames {
+    fn of(session: &Session<'_>) -> Self {
+        Self(
+            session
+                .annotations_shown
+                .get()
+                .then(|| crate::annotations::load(session.root, session.binary_id).ok())
+                .flatten()
+                .filter(|set| set.kind(crate::annotations::FUNCTION_NAME).next().is_some()),
+        )
+    }
+
+    fn name(&self, function: u64) -> Option<String> {
+        crate::annotations::present::function_shown(self.0.as_deref()?, function)
+    }
+
+    /// The row of `call` with the names annotated for its target and the
+    /// functions that may run instead, each said to be an annotation.
+    fn row(&self, call: &RecordedCall) -> Value {
+        let mut row = call.row.clone();
+        if self.0.is_none() {
+            return row;
+        }
+        let rename = |row: &mut Value, function: Option<u64>| {
+            if let Some(name) = function.and_then(|function| self.name(function)) {
+                row["name"] = json!(name);
+                row["name_source"] = json!("annotation");
+            }
+        };
+        rename(&mut row, call.target);
+        for over in row
+            .get_mut("overriders")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let function = parse_hex(&over["target"]);
+            rename(over, function);
+        }
+        row
+    }
+}
+
 fn call_row(model: &ClassModel, index: &FunctionIndex, call: &VirtualCall) -> Value {
     let (name, pure) = call_name(model, index, call);
     let macho = model.format == "macho";
@@ -2749,6 +2795,7 @@ fn virtual_layer(
     };
     let by_site: BTreeMap<u64, &RecordedCall> =
         record.calls.iter().map(|call| (call.site, call)).collect();
+    let stated = StatedNames::of(session);
     let page_offset = answer["offset"].as_u64().unwrap_or(0) as usize;
     let mut by_line: BTreeMap<usize, Vec<&RecordedCall>> = BTreeMap::new();
     for call in &record.calls {
@@ -2774,12 +2821,14 @@ fn virtual_layer(
             );
         for call in sites {
             if shown.insert(call.site) && rows.len() < MAX_ROWS {
-                rows.push(call.row.clone());
+                rows.push(stated.row(call));
             }
             let Some(text) = texts.get_mut(position) else {
                 continue;
             };
-            let name = &call.name;
+            // The name a user gave the slot's function, else the image's.
+            let named = call.target.and_then(|function| stated.name(function));
+            let name = named.as_ref().unwrap_or(&call.name);
             // Only an object whose class is known exactly (its vtable
             // stored, or its constructor called, before the call, and no
             // call after that that may have rebuilt it) proves
@@ -3199,11 +3248,12 @@ fn callees(session: &Session<'_>, answer: &Value) -> Option<Addition> {
     if record.empty_model || record.calls.is_empty() {
         return None;
     }
+    let stated = StatedNames::of(session);
     let rows: Vec<Value> = record
         .calls
         .iter()
         .take(MAX_ROWS)
-        .map(|call| call.row.clone())
+        .map(|call| stated.row(call))
         .collect();
     Some(Addition {
         pseudocode: None,
@@ -3269,6 +3319,7 @@ fn callers(session: &Session<'_>, answer: &Value) -> Option<Addition> {
     let total = candidates.len();
     let mut rows = Vec::new();
     let mut failed = 0usize;
+    let stated = StatedNames::of(session);
     for &candidate in candidates.iter().take(MAX_CALLER_CANDIDATES) {
         let Some(record) = calls_record(session, candidate, None) else {
             failed += 1;
@@ -3276,10 +3327,12 @@ fn callers(session: &Session<'_>, answer: &Value) -> Option<Addition> {
         };
         for call in &record.calls {
             if call.target == Some(function) && rows.len() < MAX_ROWS {
-                let mut row = call.row.clone();
+                let mut row = stated.row(call);
                 row["function"] = json!({
                     "address": hex(candidate),
-                    "name": short_name(&index, candidate, macho),
+                    "name": stated
+                        .name(candidate)
+                        .or_else(|| short_name(&index, candidate, macho)),
                 });
                 rows.push(row);
             }

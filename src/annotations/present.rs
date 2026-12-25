@@ -83,6 +83,17 @@ fn import_origin(set: &AnnotationSet, kind: &str, address: u64) -> Option<Value>
     Some(origin)
 }
 
+/// The name annotated for the function at `address` as texts print it: an
+/// imported symbol demangled, any other as one identifier.
+pub(crate) fn function_shown(set: &AnnotationSet, address: u64) -> Option<String> {
+    let name = set.function_name(address)?;
+    Some(if import_origin(set, FUNCTION_NAME, address).is_some() {
+        crate::decompile::callees::display_name(name, "elf").into()
+    } else {
+        crate::ident::display(name).into()
+    })
+}
+
 /// The imports a set records, for the answer's `annotations` object.
 fn imports_of(set: &AnnotationSet) -> Option<Value> {
     let mut records = set.kind(crate::interop::ORIGIN).peekable();

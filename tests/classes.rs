@@ -1622,3 +1622,78 @@ fn members_only_the_shown_function_accesses_are_fields() {
         }
     }
 }
+
+/// `tests/fixtures/this_classes/shapes.dll`: `poke` calls `sound` through
+/// slot 2 of the object's table, at 0x10 of it, which `Dog` fills with the
+/// function at 0x1800011e0. A name a user gives that function is shown for
+/// the call, and only while annotations are.
+#[test]
+fn a_name_given_to_a_slot_function_names_the_virtual_call() {
+    let scratch = fixtures::Scratch::new("classes-stated-slot");
+    let store = scratch.0.join("store");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/this_classes/shapes.dll");
+    let path = path.to_str().unwrap();
+    zword(
+        &store,
+        &[
+            "types-define",
+            path,
+            "--c",
+            "struct Dog { void *vt; int legs; };",
+        ],
+    );
+    let signature = "int poke(struct Dog *d, int n)";
+    zword(
+        &store,
+        &[
+            "types-apply",
+            path,
+            "--address",
+            "0x180001090",
+            "--signature",
+            signature,
+        ],
+    );
+    let line = |flags: &[&str]| {
+        let mut arguments = vec!["decompile", path, "0x180001090"];
+        arguments.extend(flags);
+        let answer = zword(&store, &arguments);
+        let text = answer["pseudocode"].as_str().unwrap().to_owned();
+        text.lines()
+            .find(|line| line.contains("v1 = "))
+            .unwrap()
+            .to_owned()
+    };
+    assert!(
+        line(&[]).ends_with("  // virtual: Dog::slot_2"),
+        "{}",
+        line(&[])
+    );
+    zword(
+        &store,
+        &[
+            "annotate",
+            path,
+            "--kind",
+            "function_name",
+            "--address",
+            "0x1800011e0",
+            "--value",
+            "dog_sound",
+        ],
+    );
+    // Still the indirect call the code makes: a Puppy's may be another.
+    assert!(
+        line(&[]).ends_with("(**(uint64_t*)(d->vt + 0x10))(?);  // virtual: dog_sound"),
+        "{}",
+        line(&[])
+    );
+    assert!(line(&["--readable"]).contains("dog_sound/*~*/("));
+    assert!(line(&["--no-annotations"]).ends_with("  // virtual: Dog::slot_2"));
+    let callees = zword(&store, &["callees", path, "0x180001090"]);
+    let calls = callees["virtual_callees"]["calls"].as_array().unwrap();
+    assert_eq!(calls[0]["name"], "dog_sound", "{callees}");
+    assert_eq!(calls[0]["name_source"], "annotation", "{callees}");
+    assert_eq!(calls[1]["name"], "Dog::slot_3", "{callees}");
+    assert!(calls[1].get("name_source").is_none(), "{callees}");
+}
