@@ -6,9 +6,12 @@
 //!
 //! What the name leaves open gives no prototype at all: a constructor (one
 //! of a class with a virtual base takes a flag the name does not have), a
-//! thunk, a structure by value (whether it is returned through a hidden
-//! pointer depends on its size and members), a pointer to a member (its size
-//! depends on the class), and any form the decoder does not know.
+//! thunk, a structure by value as a parameter (whether the register has it or
+//! its address depends on its size), a pointer to a member (its size depends
+//! on the class), and any form the decoder does not know. A structure as the
+//! result is stated: a member function returns it through a hidden pointer
+//! whatever it is, and of another function the reader of the signature
+//! decides by the size.
 //!
 //! A virtual member may override a function of a base that is not at the
 //! start of its class. It is then called with the address of that base in
@@ -176,9 +179,21 @@ fn prototype(name: &str, one_table: &dyn Fn(&str) -> bool) -> Option<Signature> 
     signature.ret = match &**result {
         Type::Void(_) => None,
         Type::None if lifetime => None,
-        ty => Some(value(ty)?),
+        ty => Some(result_type(ty)?),
     };
     Some(signature)
+}
+
+/// The type of a result: one that takes a register, or a structure. The
+/// vector types come back in XMM0.
+fn result_type(ty: &Type<'_>) -> Option<Ty> {
+    let record = match ty {
+        Type::Struct(symbol, _) | Type::Class(symbol, _) => named(DefKind::Struct, symbol)?,
+        Type::Union(symbol, _) => named(DefKind::Union, symbol)?,
+        _ => return value(ty),
+    };
+    let vector = matches!(&record, Ty::Named { name, .. } if name.starts_with("__m"));
+    (!vector).then_some(record)
 }
 
 fn pointer(to: Ty, reference: bool) -> Ty {
@@ -361,6 +376,14 @@ mod tests {
                 "int * (struct Pool::Node *, const struct Pool &, unsigned long long)",
             ),
             ("??1Pool@@QEAA@XZ", "void (struct Pool *)"),
+            // Structures returned.
+            (
+                "?sizes@Pool@@QEAA?AULarge@@H@Z",
+                "struct Large (struct Pool *, int)",
+            ),
+            ("?large@@YA?AULarge@@H@Z", "struct Large (int)"),
+            ("?small@@YA?AVSmall@@H@Z", "struct Small (int)"),
+            ("?either@@YA?ATEither@@H@Z", "union Either (int)"),
             // virtual: private, protected and public, of a class that may
             // have a second base.
             ("?f@Pool@@EEAAHH@Z", "int (void *, int)"),
@@ -373,11 +396,9 @@ mod tests {
         for name in [
             // A constructor may take a flag for its virtual bases.
             "??0Joined@@QEAA@H@Z",
-            // Structures by value.
-            "?sizes@Pool@@QEAA?AULarge@@H@Z",
-            "?large@@YA?AULarge@@H@Z",
-            "?small@@YA?AUSmall@@H@Z",
+            // A structure as a parameter, a vector returned.
             "?whole@@YAXUSmall@@@Z",
+            "?vector@@YA?AU__m128@@H@Z",
             // __restrict, which the decoder takes for an `unsigned int`.
             "?copy@@YAXPEIADH@Z",
             // A pointer to a member, __vectorcall.

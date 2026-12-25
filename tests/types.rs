@@ -3083,13 +3083,12 @@ fn a_decorated_name_gives_a_prototype() {
         assert_eq!(calls(caller, callee), [call], "{caller}");
     }
     for (caller, callee, least) in [
-        // Variadic; two functions in one; structures; a pointer to a
-        // member; `__restrict`; `__vectorcall`.
+        // Variadic; two functions in one; a structure of eight bytes, which
+        // RAX or a hidden pointer has; a pointer to a member; `__restrict`;
+        // `__vectorcall`.
         ("use_logged", "logged", 1),
         ("use_same_a", "same_a", 1),
-        ("use_large", "large", 2),
         ("use_small", "small", 1),
-        ("use_sizes", "Pool::sizes", 3),
         ("use_through", "through", 1),
         ("use_copy", "copy", 2),
         ("use_fast", "sub_1800010a0", 1),
@@ -3107,10 +3106,24 @@ fn a_decorated_name_gives_a_prototype() {
                 "void Pool::add(struct Pool *this, struct Item *rdx) {",
             ),
             ("Pool::count", "int Pool::count(const struct Pool *this) {"),
+            // Returned through a pointer the caller passes: after `this`,
+            // or first.
+            (
+                "Pool::sizes",
+                "struct Large *Pool::sizes(struct Pool *this, struct Large *__return_storage_ptr, \
+                 uint32_t r8) {",
+            ),
+            (
+                "large",
+                "struct Large *large(struct Large *__return_storage_ptr, uint32_t rdx) {",
+            ),
         ] {
             let text = text(&store, id, name, view);
             assert!(text.contains(header), "{text}");
         }
+        // Whether eight bytes come back in RAX its class decides.
+        let small = text(&store, id, "small", view);
+        assert!(!small.contains("struct Small"), "{small}");
         // Another name of the same code may have other parameters.
         let text = text(&store, id, "same_a", view);
         assert!(!text.contains("void same_a("), "{text}");
