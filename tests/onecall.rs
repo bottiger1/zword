@@ -13357,6 +13357,45 @@ fn a_negated_load_is_a_number_only_if_every_caller_takes_it_for_one() {
     assert!(text.contains("return -rcx[3];"), "{text}");
 }
 
+/// `tests/fixtures/xmm_upper/declared.cpp`: the exported names say whether
+/// the result is a number or a vector, which the code leaves open. The callers
+/// of the numbers hand them on, and nothing calls the functions that return
+/// vectors.
+#[test]
+fn a_decorated_name_says_whether_a_result_is_a_number_or_a_vector() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/xmm_upper/declared_cl.dll"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-xmm-declared", &bytes);
+    let store = cold.store("store");
+    for (address, shown) in [
+        (
+            "0x180001000",
+            ["float converted(", "return (float)(int32_t)rcx["],
+        ),
+        ("0x180001020", ["float minus(", "return -*rcx;"]),
+        ("0x180001040", ["double minus_double(", "return -rcx[1];"]),
+        (
+            "0x180001010",
+            [
+                "__m128 converted_lanes(",
+                "return /*xmm0*/ _mm_cvtepi32_ps(",
+            ],
+        ),
+        (
+            "0x180001060",
+            ["uint128_t minus_lanes(", " ^ (uint128_t)_mm_set1_ps(-0.0f)"],
+        ),
+    ] {
+        let decompiled = ok(&store, &["decompile", cold.path.as_str(), address]);
+        let text = decompiled["pseudocode"].as_str().unwrap();
+        for part in shown {
+            assert!(text.contains(part), "{address}: {text}");
+        }
+    }
+}
+
 /// A wide load under a returned low lane reads a vector unless its
 /// address is a constant: a packed value reloaded from the stack slot it
 /// was kept in across a call, and vector data loaded through a pointer,

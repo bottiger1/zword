@@ -178,3 +178,17 @@ Built with cl 19.50 by build.sh.
 over one loaded number. The callers of the first four use the lanes above it:
 after a call that leaves XMM0 alone, moved down, or behind `between`, which
 returns the vector. The caller of `number` stores it and loads another number.
+
+## declared.cpp
+
+Built with cl 19.50 by build.sh.
+
+| file | sha256 |
+|---|---|
+| declared_cl.dll | 50fff11362e65b4b08c397a671793a4925a30b2eee4734fc6eb7d3e327fec6cf |
+
+The exported names carry the type of the result: `converted` (0x180001000) and
+`minus` (0x180001020) return a `float`, `minus_double` (0x180001040) a
+`double`, `converted_lanes` (0x180001010) and `minus_lanes` (0x180001060) a
+`__m128`. The callers of the first three hand the result to a function through
+a pointer, which may read every lane; nothing calls the last two.

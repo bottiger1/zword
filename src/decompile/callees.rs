@@ -536,6 +536,9 @@ pub struct CalleeNames {
     /// The argument counts the C++ symbols of the functions the image
     /// defines or imports allow ([`symbol_bounds`]), by address.
     symbol_bounds: HashMap<u64, calls::DeclaredArguments>,
+    /// The functions of a PE image that more than one decorated name was
+    /// given to: one body for several functions, whose results may differ.
+    decorated_twice: HashSet<u64>,
     /// ELF x86-64 starts, and import slots, whose every name is an Itanium
     /// symbol that says the function returns nothing
     /// (`classes::demangle::itanium_no_result`), with why: `Structor` when
@@ -1552,6 +1555,16 @@ impl CalleeNames {
 
     /// The database's declaration of `symbol`, or else the argument count
     /// its Itanium C++ decoration gives ([`Self::itanium_prototype`]).
+    /// Whether the function at `address` returns a vector in XMM0 (`true`)
+    /// or a number (`false`), by the one decorated name the image gives it.
+    fn decorated_vector_result(&self, address: u64) -> Option<bool> {
+        let entry = self.functions.get(&address)?;
+        (entry.source.defines()
+            && entry.raw.starts_with('?')
+            && !self.decorated_twice.contains(&address))
+        .then(|| crate::types::vector_result(&entry.raw))?
+    }
+
     fn prototype_for(&self, library: Option<&str>, symbol: &str) -> Option<Prototype> {
         self.database_prototype_for(library, symbol)
             .or_else(|| self.itanium_prototype(symbol))
@@ -2497,15 +2510,19 @@ impl CalleeSource for CalleeNames {
     }
 
     fn xmm0_vector_read(&self, address: u64, lane_bits: u16) -> bool {
-        self.reads
-            .as_ref()
-            .is_some_and(|reads| reads.xmm0_vector_read(address, lane_bits))
+        self.decorated_vector_result(address).unwrap_or_else(|| {
+            self.reads
+                .as_ref()
+                .is_some_and(|reads| reads.xmm0_vector_read(address, lane_bits))
+        })
     }
 
     fn xmm0_vector_possible(&self, address: u64, lane_bits: u16) -> bool {
-        self.reads
-            .as_ref()
-            .is_some_and(|reads| reads.xmm0_vector_possible(address, lane_bits))
+        self.decorated_vector_result(address).unwrap_or_else(|| {
+            self.reads
+                .as_ref()
+                .is_some_and(|reads| reads.xmm0_vector_possible(address, lane_bits))
+        })
     }
 
     fn clears_call_used(&self) -> bool {
@@ -4751,6 +4768,15 @@ impl Builder {
             && image
                 .elf_needed_libraries()
                 .is_ok_and(|needed| needed.iter().any(|library| library == "libc.so.6"));
+        let decorated_twice = self
+            .candidates
+            .iter()
+            .filter(|(_, source, raw, _)| source.defines() && raw.starts_with('?'))
+            .collect::<Vec<_>>()
+            .windows(2)
+            .filter(|pair| pair[0].0 == pair[1].0 && pair[0].2 != pair[1].2)
+            .map(|pair| pair[0].0)
+            .collect();
         self.candidates.dedup_by_key(|candidate| candidate.0);
         self.slots.sort();
         let slot_no_result = if itanium {
@@ -4839,6 +4865,7 @@ impl Builder {
             bound_functions,
             structor_twins,
             symbol_bounds,
+            decorated_twice,
             no_result,
             slot_no_result,
             structors_void,

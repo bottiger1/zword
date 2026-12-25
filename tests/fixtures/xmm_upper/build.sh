@@ -55,3 +55,8 @@ rm -f signs.obj signs_cl.lib signs_cl.exp
 "$cl/link" /nologo /DLL /NOENTRY /NODEFAULTLIB /INCREMENTAL:NO /Brepro \
     /MAP:callers.map /OUT:callers_cl.dll callers.obj
 rm -f callers.obj callers_cl.lib callers_cl.exp
+# declared.cpp, results whose type the exported name says (cl 19.50).
+"$cl/cl" /nologo /O2 /Oi /GS- /Brepro /c "$here/declared.cpp" /Fodeclared.obj
+"$cl/link" /nologo /DLL /NOENTRY /NODEFAULTLIB /INCREMENTAL:NO /Brepro \
+    /MAP:declared.map /OUT:declared_cl.dll declared.obj
+rm -f declared.obj declared_cl.lib declared_cl.exp
