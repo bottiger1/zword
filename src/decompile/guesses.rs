@@ -1660,7 +1660,7 @@ fn tidy_declarations(lines: &mut Vec<String>) {
 /// The byte ranges of `line` that are code: outside string and character
 /// literals and comments. A `'` starts a character literal only where one
 /// is spelled whole (`'a'`, `'\n'`); otherwise it is part of a name.
-pub(super) fn code_ranges(line: &str) -> Vec<Range<usize>> {
+pub(crate) fn code_ranges(line: &str) -> Vec<Range<usize>> {
     let bytes = line.as_bytes();
     let mut ranges = Vec::new();
     let mut start = 0;
@@ -1704,7 +1704,7 @@ pub(super) fn code_ranges(line: &str) -> Vec<Range<usize>> {
     ranges
 }
 
-pub(super) fn in_code(ranges: &[Range<usize>], at: usize) -> bool {
+pub(crate) fn in_code(ranges: &[Range<usize>], at: usize) -> bool {
     ranges.iter().any(|range| range.contains(&at))
 }
 

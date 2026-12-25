@@ -86,3 +86,35 @@ fn the_cases_of_a_switch_are_the_enumerators() {
     }
     assert!(!text.contains("- 0xc"), "{text}");
 }
+
+/// A `char *` parameter takes a string, of one character and none too, from a
+/// direct call and one through a member.
+#[test]
+fn a_parameter_of_characters_takes_the_string() {
+    let library = library("strings", true);
+    for readable in [false, true] {
+        let text = library.text("short_strings", readable);
+        for part in [
+            "put(\"0\", 1",
+            "put(\"\", 2",
+            "put(\"%d\"",
+            "item->print(\"1\", 4",
+        ] {
+            assert!(text.contains(part), "{part}:\n{text}");
+        }
+        // Its bytes are a number's, `0x32`, and it has a name.
+        let text = library.text("no_strings", readable);
+        assert!(text.contains("keep(&number_table[1], 4"), "{text}");
+    }
+}
+
+/// What stands for a null string is one, also where a `void *` takes it. The
+/// same bytes without a PDB may be anything's.
+#[test]
+fn what_stands_for_a_null_string_is_one() {
+    let default = ": (uint64_t)\"\"";
+    let text = library("default", true).text("default_string", true);
+    assert_eq!(text.matches(default).count(), 2, "{text}");
+    let text = library("default-untyped", false).text("default_string", true);
+    assert!(text.matches(default).count() < 2, "{text}");
+}

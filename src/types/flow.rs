@@ -2827,6 +2827,11 @@ pub(crate) trait World {
     fn converted_class(&self, _globals: &[Option<u64>]) -> Option<String> {
         None
     }
+    /// The bytes of the string at `address`, at most `max` before its NUL, and
+    /// the byte before it, in memory of the image that nothing writes.
+    fn string_at(&self, _address: u64, _max: usize) -> Option<(Vec<u8>, Option<u8>)> {
+        None
+    }
     /// Whether the text is shown in the readable view, which marks its
     /// guesses (`crate::decompile::guesses`).
     fn readable(&self) -> bool {
@@ -3578,6 +3583,33 @@ impl World for Stored<'_> {
             }
         };
         image.elf_bound_definition(&slots, address)
+    }
+
+    fn string_at(&self, address: u64, max: usize) -> Option<(Vec<u8>, Option<u8>)> {
+        let Ok(Ok((_, image))) = self.session.image() else {
+            return None;
+        };
+        let constant = |at: u64| {
+            let mut holding = (image.info.segments.iter()).filter(|segment| {
+                at.checked_sub(segment.address)
+                    .is_some_and(|offset| offset < segment.memory_size)
+            });
+            holding
+                .next()
+                .is_some_and(|segment| !segment.writable && !segment.executable)
+                && holding.next().is_none()
+        };
+        if !constant(address) {
+            return None;
+        }
+        let mut bytes = image.read_mapped_prefix(address, max + 1).ok()?.bytes;
+        let end = bytes.iter().position(|&byte| byte == 0)?;
+        bytes.truncate(end);
+        let previous = (address.checked_sub(1))
+            .filter(|&before| constant(before))
+            .and_then(|before| image.read_mapped_prefix(before, 1).ok())
+            .and_then(|read| read.bytes.first().copied());
+        Some((bytes, previous))
     }
 
     fn table_class(&self, address: u64) -> Option<String> {
