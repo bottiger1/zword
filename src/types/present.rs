@@ -9354,6 +9354,72 @@ fn bit_values(
 }
 
 impl BoolLine<'_> {
+    /// Whether a condition (of `if`, `while` or `?:`) asks whether `access`
+    /// is 0 and nothing else is done with its value.
+    fn tested(&self, access: &BoolAccess) -> bool {
+        let Some(code) = self.code.as_deref() else {
+            return false;
+        };
+        let (mut start, mut end) = (access.start, access.end);
+        let mut compared = false;
+        loop {
+            let Ok(group) = operand::enclosing(code, start, end) else {
+                return false;
+            };
+            let (from, to) = group.map_or((0, code.len()), |(open, close)| (open + 1, close));
+            let all = operand::operators(code, from, to);
+            let mut before: Vec<&operand::Operator<'_>> =
+                all.iter().filter(|it| it.at < start).collect();
+            let behind = end;
+            let mut after = all.iter().filter(move |it| it.at >= behind).peekable();
+            // Nothing but `!` between it and the operator before it.
+            let first = before.last().map_or(from, |operator| operator.end());
+            if !code[first..start].trim_matches([' ', '!']).is_empty()
+                || (before.pop())
+                    .is_some_and(|it| !matches!(it.text, "&&" | "||" | "=" | "?" | ":"))
+            {
+                return false;
+            }
+            if !compared && let Some(equality) = after.next_if(|it| matches!(it.text, "==" | "!="))
+            {
+                let until = after.peek().map_or(to, |operator| operator.at);
+                let other = code[equality.end()..until].trim().trim_end_matches(';');
+                if !code[end..equality.at].trim().is_empty() || other != "0" {
+                    return false;
+                }
+                compared = true;
+                end = until;
+            }
+            let next = after.peek().map_or(to, |operator| operator.at);
+            if !code[end..next].trim().is_empty()
+                || (after.peek()).is_some_and(|it| !matches!(it.text, "&&" | "||" | "?"))
+            {
+                return false;
+            }
+            // `a && b ? c : d`: what ends the condition.
+            let ends = |it: &&operand::Operator<'_>| matches!(it.text, "?" | ":" | "=" | ",");
+            if let Some(ends) = after.find(ends) {
+                return ends.text == "?";
+            }
+            let Some((open, close)) = group else {
+                return false;
+            };
+            if all.iter().any(|it| ends(&it)) || code.as_bytes()[open] != b'(' {
+                return false;
+            }
+            let head = code[..open].trim_end();
+            let word = head
+                .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or("");
+            match word {
+                "if" | "while" => return true,
+                "" if !head.ends_with([')', ']']) => (start, end) = (open, close + 1),
+                _ => return false,
+            }
+        }
+    }
+
     /// Whether the expression at `from..to` is 0 or 1.
     fn bit(
         &self,
@@ -9423,8 +9489,10 @@ impl Context<'_> {
     /// with `!= 0`, the code stores the byte. Such a `_Bool` is then read as
     /// its byte in the function too: a compiler takes a `_Bool` it reads to
     /// be 0 or 1. So is one the function reads as no `_Bool`
-    /// ([`Self::bools_read_as_bytes`]). `bools` are those [`Self::line`]
-    /// found on each of `lines`.
+    /// ([`Self::bools_read_as_bytes`]). Where a condition only asks whether
+    /// it is 0 the code tests the byte as C tests the `_Bool`, and it is
+    /// shown as one. `bools` are those [`Self::line`] found on each of
+    /// `lines`.
     fn settle_bools(
         &mut self,
         lines: &[SourceLine],
@@ -9518,7 +9586,7 @@ impl Context<'_> {
                 let raw = if access.written() {
                     access.memory && !line.writes_bit(access, &raw, &bits, &calls)
                 } else {
-                    access.may_be(&raw)
+                    access.may_be(&raw) && !line.tested(access)
                 };
                 if raw
                     && let Some(edit) = edits
@@ -17116,6 +17184,67 @@ mod tests {
             "    if (v2 == 3 && v2 <= 4) sub_9000(v2 >= 2, v2 != 3);",
         ] {
             assert_eq!(shown(store), "    v1 = s->flag;", "{store}");
+        }
+    }
+
+    /// `if (s->flag)` compiles to a test of the byte, whatever is in it: the
+    /// condition has the `bool`. What does anything else with the byte does it
+    /// with all of its bits, and `s->flag` would have 0 or 1 for it.
+    #[test]
+    fn a_condition_tests_a_bool_whatever_its_byte_is() {
+        let shown = |read: &str| {
+            let (shown, unproven) = rec_texts(
+                &[
+                    ("0x1000", "unsigned long own(struct rec *s, struct rec *n)"),
+                    ("0x2500", "void look(struct rec *s, int k)"),
+                    ("0x2600", "int seen(struct rec *s, int k)"),
+                ],
+                &[
+                    "uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {",
+                    "    uint64_t v1, v2;",
+                    "    *(uint32_t*)(v2 + 8) = v1;",
+                    read,
+                    "}",
+                ],
+            );
+            assert_eq!(unproven, None, "{read}");
+            shown[2..].join("\n")
+        };
+        let byte = "*(uint8_t*)(rdi + 0x30)";
+        for read in [
+            "    if (BYTE != 0) return 1;",
+            "    if (BYTE == 0) return 1;",
+            "    if (v1 > 3 && BYTE != 0) return 1;",
+            "    if ((v1 & 2) != 0 || (BYTE == 0 && v1 < 9)) return 1;",
+            "    if (!(BYTE != 0)) return 1;",
+            "    while (BYTE != 0) v1 = v1 + 1;",
+            "    v1 = BYTE != 0 ? 5 : v2;",
+            "    v1 = v2 + (v2 > 1 && BYTE != 0 ? 5 : 6);",
+        ] {
+            let shown = shown(&read.replace("BYTE", byte));
+            assert!(
+                shown.contains("s->flag") && !shown.contains("uint8_t"),
+                "{shown}"
+            );
+        }
+        for read in [
+            "    v1 = BYTE;",
+            "    v1 = v2 + BYTE;",
+            "    v1 = BYTE != 0;",
+            "    if (BYTE == 2) return 1;",
+            "    if (BYTE != v1) return 1;",
+            "    if ((BYTE & 2) != 0) return 1;",
+            "    if (v2 + BYTE != 0) return 1;",
+            "    if ((v1 != 0 ? BYTE : v2) != 0) return 1;",
+            "    if (v1 != 0) v2 = BYTE;",
+            "    if (sub_2600(rdi, BYTE) != 0) return 1;",
+            "    return BYTE;",
+            "    return BYTE != 0;",
+            "    *(uint8_t*)(rsi + 0x40) = BYTE;",
+            "    sub_2500(rdi, BYTE);",
+        ] {
+            let shown = shown(&read.replace("BYTE", byte));
+            assert!(shown.contains("*(uint8_t*)&s->flag"), "{read}: {shown}");
         }
     }
 
