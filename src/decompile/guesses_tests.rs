@@ -372,6 +372,37 @@ fn an_inferred_void_return_comments_out_its_value_without_the_notes() {
 }
 
 #[test]
+fn an_inferred_return_type_keeps_the_whole_name() {
+    // The type goes, the name stays: also one with spaces of its own.
+    for (old, name) in [
+        ("uint64_t ", "f"),
+        ("uint64_t ", "Pool<Node<char,Less<char> > >::get"),
+        ("uint64_t ", "Pool<Node<char,Less<char> >,void *>::get"),
+        ("uint64_t ", "`anonymous namespace'::get"),
+        ("uint64_t ", "Grid::operator unsigned int"),
+        ("uint64_t ", "Grid::operator char const *"),
+        ("struct Pool<Node<char,void *> > *", "Grid::get"),
+        ("/*double*/ uint64_t ", "Pool<Map<int,int> >::get"),
+    ] {
+        for (said, new) in [
+            ("void (no caller reads RAX, RDX or XMM0)", "void"),
+            ("integer (RAX, or XMM0; 2 call sites read RAX)", "uint64_t"),
+        ] {
+            let (shown, guesses) = readable(&format!(
+                "// return type: inferred {said}\n\
+                 /*?*/ {old}{name}(uint64_t rdi) {{\n\
+                 \x20   g_1 = rdi;\n\
+                 \x20   return /*?*/ 0;\n\
+                 }}"
+            ));
+            let header = format!("\n{new} /*~*/ {name}(uint64_t rdi) {{\n");
+            assert!(shown.contains(&header), "{header}\n{shown}");
+            assert_eq!(guesses.count(Candidate::InferredReturn), 1);
+        }
+    }
+}
+
+#[test]
 fn an_inferred_void_return_of_a_call_becomes_a_statement() {
     // C returns no call's value from a `void` function, and the call must
     // stay.

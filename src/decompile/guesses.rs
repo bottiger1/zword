@@ -2204,12 +2204,7 @@ fn inferred_return(lines: &mut Vec<String>) -> usize {
         "double" => "double",
         _ => return 0,
     };
-    // The declared type: what precedes the name, the last word before `(`.
-    let Some(open) = rest.find('(') else {
-        return 0;
-    };
-    let head = rest[..open].trim_end();
-    let Some(name) = head.rfind([' ', '*']).map(|space| space + 1) else {
+    let Some(name) = declared_name(&rest) else {
         return 0;
     };
     let Some(end) = lines[at + 1..].iter().position(|line| line == "}") else {
@@ -2255,6 +2250,69 @@ fn inferred_return(lines: &mut Vec<String>) -> usize {
     lines[at] = format!("{ty} {MARKER} {}", &rest[name..]);
     lines[at + 1..at + 1 + end].clone_from_slice(&body);
     1
+}
+
+/// Where the name of the function a declaration line gives starts: after
+/// its return type. Read from the left, as the name itself can hold spaces
+/// (`Pool<Map<int,int> >::get`, `Grid::operator bool`,
+/// `` `anonymous namespace'::run ``).
+fn declared_name(line: &str) -> Option<usize> {
+    let mut at = 0;
+    // The words before the one that names the type, and its notes.
+    loop {
+        let rest = &line[at..];
+        if rest.starts_with("/*") {
+            at += rest.find("*/")? + 2;
+        } else if rest.starts_with(' ') {
+            at += 1;
+        } else if let Some(word) = [
+            "struct ",
+            "class ",
+            "union ",
+            "enum ",
+            "const ",
+            "volatile ",
+            "unsigned ",
+            "signed ",
+            "long ",
+            "short ",
+        ]
+        .iter()
+        .find(|word| rest.starts_with(**word))
+        {
+            at += word.len();
+        } else {
+            break;
+        }
+    }
+    // That word, with its template arguments.
+    let mut depth = 0_usize;
+    let mut end = None;
+    for (offset, byte) in line[at..].bytes().enumerate() {
+        match byte {
+            b'<' | b'(' | b'[' => depth += 1,
+            b'>' | b')' | b']' => depth = depth.checked_sub(1)?,
+            b' ' | b'*' if depth == 0 => {
+                end = Some(at + offset);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let mut at = end?;
+    loop {
+        let rest = &line[at..];
+        if rest.starts_with("/*") {
+            at += rest.find("*/")? + 2;
+        } else if rest.starts_with([' ', '*', '&']) {
+            at += 1;
+        } else if rest.starts_with("const ") {
+            at += "const ".len();
+        } else {
+            break;
+        }
+    }
+    (!line[at..].starts_with(['(', '{']) && at < line.len()).then_some(at)
 }
 
 /// `expression` without the `/* ... */` notes the text puts after its
