@@ -74,7 +74,7 @@ impl Context<'_> {
     }
 
     /// Whether `name` is one member of `def` and its bases.
-    fn one_member(&self, def: &TypeDef, name: &str) -> bool {
+    pub(super) fn one_member(&self, def: &TypeDef, name: &str) -> bool {
         let key = (def.name.clone(), name.to_owned());
         if let Some(known) = self.one_member.borrow().get(&key) {
             return *known;
