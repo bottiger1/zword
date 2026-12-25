@@ -59,3 +59,32 @@ fn a_pointer_to_a_member_function_says_what_its_call_passes() {
     );
     std::fs::remove_dir_all(store).unwrap();
 }
+
+/// `j->table->ready(j)` passes the object alone, where RDX (and R8) hold what
+/// the other way out of the function stores. Without a prototype nothing
+/// tells that from an argument, so it is marked; what was made for the call
+/// alone is not.
+#[test]
+fn what_another_way_needs_is_a_doubtful_argument_of_an_unknown_callee() {
+    let image = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/member_calls/job.dll");
+    let call = |function: &str| {
+        let text = zword(&[
+            "decompile",
+            image.to_str().unwrap(),
+            function,
+            "--no-pdb",
+            "--readable",
+            "--text",
+        ]);
+        let call = text.lines().find(|line| line.contains(")(rcx, "));
+        call.unwrap_or_else(|| panic!("{text}")).trim().to_owned()
+    };
+    for (function, passed) in [
+        ("left", "(rcx, /*?*/ v1)"),
+        ("since", "(rcx, /*?*/ rdx, /*?*/ v2)"),
+        ("room", "(rcx, v1 - rcx->field_8)"),
+    ] {
+        let call = call(function);
+        assert!(call.contains(passed), "{function}: {call}");
+    }
+}

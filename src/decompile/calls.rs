@@ -6815,6 +6815,7 @@ fn leftovers(
             .find(|(_, arg)| arg.float.is_none() && joined(arg.value))
             .map_or(usize::MAX, |(index, _)| index)
     };
+    let unknown = matches!(site.target, Target::Indirect { .. });
     let last = |wanted: &dyn Fn(usize, &RecoveredArg) -> bool| {
         let mut any = behind;
         args.iter()
@@ -6844,11 +6845,13 @@ fn leftovers(
                                 || matches!(site.target, Target::Indirect { value } if value == raw.value)
                                 // Read on another way than the one to the
                                 // call: it was not made for the call alone.
-                                // Where nothing speaks against the callee's
-                                // taking it, it is an argument all the same.
+                                // Where nothing speaks against a known callee's
+                                // taking it, it is an argument all the same;
+                                // of a function reached through a pointer
+                                // nothing is known.
                                 || position.is_some_and(|index| {
                                     let unread = unread & (1 << index) != 0;
-                                    raw.elsewhere && (unread || index >= unset)
+                                    raw.elsewhere && (unread || index >= unset || unknown)
                                         || unread && leftover(function, raw.value, false)
                                 })
                         }
