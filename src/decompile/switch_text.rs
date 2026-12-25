@@ -21,12 +21,15 @@
 //!   the cases list each of these values once, so the other arm of the test
 //!   is the `default`. What stands between the test and the `switch` would
 //!   then run for every value: it must be a value nothing reads, and goes.
-//! * [`source_labels`]: `v1 = x - c;` that only the `switch` reads is `x`, and
-//!   a label `n` is `n + c`. Both wrap at the width of `v1`, so no two labels
-//!   become one; a range that would wrap keeps the labels as they are.
+//! * [`source_labels`]: `v1 = x - c;` that only the `switch` and tests of its
+//!   bounds read is `x`, a label `n` is `n + c`, and a test `v1 > 8` is
+//!   `v1 - c > 8`. All wrap at the width of `v1`, so no two labels become
+//!   one; a range that would wrap keeps the labels as they are. The same of
+//!   `switch (x - c)`, where no label leaves an `int`.
 //!
 //! No guess: the text computes the same.
 
+use super::guesses::ident_byte;
 use super::text_flow::Flow;
 use super::unread_text::{
     address_taken, computes, jump_target, loads, mentions, parameters, places, unread_value,
@@ -62,7 +65,7 @@ struct Switch {
 
 /// Both on the function `lines` declares.
 pub(super) fn as_written(lines: &mut Vec<String>) {
-    if !lines.iter().any(|line| line.contains("switch (v")) {
+    if !lines.iter().any(|line| line.contains("switch (")) {
         return;
     }
     with_marks(lines, |lines| {
@@ -73,8 +76,9 @@ pub(super) fn as_written(lines: &mut Vec<String>) {
             return;
         };
         let mut body = lines[at + 1..at + 1 + end].to_vec();
-        let joined = join_guards(&mut body, &parameters(&lines[at]));
-        let moved = source_labels(&mut body);
+        let own = parameters(&lines[at]);
+        let joined = join_guards(&mut body, &own);
+        let moved = source_labels(&mut body, &own);
         if joined || moved {
             lines.splice(at + 1..at + 1 + end, body);
         }
@@ -95,9 +99,36 @@ fn number(text: &str) -> Option<u64> {
     }
 }
 
+/// The note on a label of a moved `switch`, which names the constant `value`
+/// of an enum the label stands for before the move ([`source_labels`]):
+/// ` /* RED = 5 */`.
+pub(crate) fn label_note(name: &str, value: u64) -> String {
+    format!(" /* {name} = {} */", literal(value))
+}
+
+/// The names the notes of a line of labels give values ([`label_note`]).
+fn noted(line: &str) -> Vec<(u64, &str)> {
+    line.split(" /* ")
+        .skip(1)
+        .filter_map(|rest| rest.split_once(" */")?.0.rsplit_once(" = "))
+        .filter_map(|(name, value)| Some((number(value)?, name)))
+        .collect()
+}
+
+/// `line` without the notes on its labels.
+fn unnoted(line: &str) -> String {
+    let mut parts = line.split(" /* ");
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        out.push_str(part.split_once(" */").map_or(part, |(_, rest)| rest));
+    }
+    out
+}
+
 /// `case 1: case 3 ... 5:` as ranges.
 fn labels(line: &str) -> Option<Vec<(u64, u64)>> {
-    line.trim()
+    unnoted(line)
+        .trim()
         .strip_suffix(':')?
         .split(": ")
         .map(|label| {
@@ -120,12 +151,6 @@ fn literal(value: u64) -> String {
 fn switch_at(body: &[String], head: usize) -> Option<Switch> {
     let line = body.get(head)?;
     let selector = line.trim().strip_prefix("switch (")?.strip_suffix(") {")?;
-    let variable = selector
-        .strip_prefix('v')
-        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
-    if !variable {
-        return None;
-    }
     let own = indent(line);
     let mut groups: Vec<Group> = Vec::new();
     for (at, line) in body.iter().enumerate().skip(head + 1) {
@@ -137,14 +162,22 @@ fn switch_at(body: &[String], head: usize) -> Option<Switch> {
             groups.last()?;
             continue;
         }
-        if let Some(group) = groups.last_mut() {
-            group.end = at;
-        }
         if deep < own {
             return None;
         }
         let text = line.trim();
+        // The label of a `goto` in the arm of a case.
+        if text
+            .strip_suffix(':')
+            .is_some_and(|label| label.starts_with("L_") && label.bytes().all(ident_byte))
+        {
+            groups.last()?;
+            continue;
+        }
         if text == "}" {
+            if let Some(group) = groups.last_mut() {
+                group.end = at;
+            }
             return Some(Switch {
                 selector: selector.to_owned(),
                 indent: own,
@@ -152,6 +185,9 @@ fn switch_at(body: &[String], head: usize) -> Option<Switch> {
                 close: at,
                 groups,
             });
+        }
+        if let Some(group) = groups.last_mut() {
+            group.end = at;
         }
         groups.push(Group {
             labels: if text == "default:" {
@@ -215,10 +251,26 @@ fn unsigned_bits(body: &[String], name: &str) -> Option<u32> {
     found
 }
 
+/// Whether the selector `x - 1u` or `(uint32_t)(x - 1)` is unsigned as it is
+/// written and computes a value of what no call and no line that only gives
+/// another variable a value changes.
+fn unsigned_sum(selector: &str) -> bool {
+    let unsigned = match selector.strip_prefix("(uint32_t)(") {
+        Some(rest) => rest.ends_with(')'),
+        None => selector.ends_with('u'),
+    };
+    unsigned && computes(selector) && split_sum(selector).is_some() == selector.ends_with('u')
+}
+
 /// The highest value of `name` for which the test `condition` holds
 /// (`below`), or for which it fails.
 fn bound(condition: &str, name: &str, below: bool) -> Option<u64> {
-    let rest = condition.strip_prefix(name)?;
+    let rest = condition.strip_prefix(name).or_else(|| {
+        condition
+            .strip_prefix('(')?
+            .strip_prefix(name)?
+            .strip_prefix(')')
+    })?;
     let (inclusive, exclusive) = if below {
         (" <= ", " < ")
     } else {
@@ -250,8 +302,8 @@ pub(super) fn join_guards(body: &mut Vec<String>, own: &[String]) -> bool {
 fn joined(body: &[String], switch: &Switch, own: &[String]) -> Option<Vec<String>> {
     let name = switch.selector.as_str();
     let rows = switch.rows()?;
-    unsigned_bits(body, name)?;
-    if address_taken(body, name) {
+    let sum = unsigned_sum(name);
+    if !sum && (unsigned_bits(body, name).is_none() || address_taken(body, name)) {
         return None;
     }
     // The values computed between the test and the `switch`.
@@ -265,6 +317,7 @@ fn joined(body: &[String], switch: &Switch, own: &[String]) -> Option<Vec<String
             .strip_suffix(';')
             .and_then(|step| step.split_once(" = "))
         && target != name
+        && !(sum && mentions(name, target))
         && target.starts_with('v')
         && number(&target[1..]).is_some()
         && computes(value)
@@ -375,8 +428,11 @@ fn other_arm(
     let inner = " ".repeat(level + STEP);
     let text = line.trim();
     if text != "}" {
-        let (condition, arm) = text.strip_prefix("if (")?.split_once(") ")?;
-        return (wanted(condition) && leaves(arm)).then(|| (test, vec![format!("{inner}{arm}")]));
+        let text = text.strip_prefix("if (")?;
+        return text.match_indices(") ").find_map(|(at, end)| {
+            let (condition, arm) = (&text[..at], &text[at + end.len()..]);
+            (wanted(condition) && leaves(arm)).then(|| (test, vec![format!("{inner}{arm}")]))
+        });
     }
     let head = body[..test]
         .iter()
@@ -403,20 +459,32 @@ fn other_arm(
 
 /// Show the value a `switch` tests before the compiler moved its lowest case
 /// to 0, where the text computes the moved one for the `switch` alone.
-pub(super) fn source_labels(body: &mut [String]) -> bool {
+pub(super) fn source_labels(body: &mut Vec<String>, own: &[String]) -> bool {
     let mut changed = false;
-    for head in 0..body.len() {
+    let mut head = 0;
+    while head < body.len() {
         if let Some(switch) = switch_at(body, head)
-            && let Some(edits) = moved_back(body, &switch)
+            && let Some(edits) =
+                moved_back(body, &switch, own).or_else(|| moved_inline(body, &switch))
         {
-            for (at, line) in edits {
-                body[at] = line;
+            for (at, line) in edits.into_iter().rev() {
+                match line {
+                    Some(line) => body[at] = line,
+                    None => {
+                        body.remove(at);
+                        head -= usize::from(at < head);
+                    }
+                }
             }
             changed = true;
         }
+        head += 1;
     }
     changed
 }
+
+/// What becomes of lines of a body, by line, in their order.
+type Edits = Vec<(usize, Option<String>)>;
 
 /// Whether a line of declarations gives `name` its type and no value.
 fn declared_alone(line: &str, name: &str) -> bool {
@@ -427,48 +495,15 @@ fn declared_alone(line: &str, name: &str) -> bool {
     })
 }
 
-fn moved_back(body: &[String], switch: &Switch) -> Option<Vec<(usize, String)>> {
-    let name = switch.selector.as_str();
-    let bits = unsigned_bits(body, name)?;
-    let mask = if bits == 64 {
-        u64::MAX
-    } else {
-        (1 << bits) - 1
-    };
-    // Named where it is declared, given its one value and tested.
-    let mut step = None;
-    for (at, line) in body.iter().enumerate() {
-        let named = places(line, name).len();
-        if named == 0 || at == switch.head {
-            continue;
-        }
-        let Some((before, after)) = line.split_once(&format!("{name} = ")) else {
-            // `uint32_t v1; uint64_t v2;`
-            if named == 1 && declared_alone(line, name) {
-                continue;
-            }
-            return None;
-        };
-        let declares = matches!(before.trim(), "" | "uint32_t" | "uint64_t");
-        if named != 1 || !declares || step.is_some() || mentions(after, name) {
-            return None;
-        }
-        step = Some((at, line.len() - after.len()));
-    }
-    let (at, from) = step?;
-    let line = &body[at];
-    let code = super::guesses::code_ranges(line);
-    let end = from
-        + line[from..]
-            .match_indices(';')
-            .map(|(offset, _)| offset)
-            .find(|&offset| super::guesses::in_code(&code, from + offset))?;
-    let value = &line[from..end];
-    // The last operator outside every bracket, with none that binds less.
+/// `x - c` or `x + c`, whose last operator outside every bracket adds the
+/// constant: the length of `x`, the operator and `c`. Nothing in it binds
+/// less than the operator.
+pub(crate) fn split_sum(value: &str) -> Option<(usize, u8, u64)> {
+    let code = super::guesses::code_ranges(value);
     let mut depth = 0usize;
     let mut last = None;
     for (offset, byte) in value.bytes().enumerate() {
-        if !super::guesses::in_code(&code, from + offset) {
+        if !super::guesses::in_code(&code, offset) {
             continue;
         }
         match byte {
@@ -492,7 +527,224 @@ fn moved_back(body: &[String], switch: &Switch) -> Option<Vec<(usize, String)>> 
         }
     }
     let (offset, operator) = last?;
-    let constant = number(value[offset + 2..].trim())?;
+    let constant = value[offset + 2..].trim();
+    // `x - 12u`, where the types make `x` signed.
+    let constant = number(constant.strip_suffix('u').unwrap_or(constant))?;
+    Some((value[..offset].trim_end().len(), operator, constant))
+}
+
+/// The labels of `switch`, each moved by `moved`, `None` where one has no
+/// place there or a range would wrap.
+fn moved_labels(
+    body: &[String],
+    switch: &Switch,
+    moved: impl Fn(u64) -> Option<u64>,
+) -> Option<Edits> {
+    let margin = " ".repeat(switch.indent);
+    let mut edits = Vec::new();
+    for group in &switch.groups {
+        let Some(ranges) = &group.labels else {
+            continue;
+        };
+        let names = noted(&body[group.at]);
+        let shown = |value: u64| {
+            names
+                .iter()
+                .find(|(known, _)| *known == value)
+                .map_or_else(|| literal(value), |(_, name)| (*name).to_owned())
+        };
+        let mut text = Vec::new();
+        for &(first, last) in ranges {
+            let (first, last) = (moved(first)?, moved(last)?);
+            if first > last {
+                return None;
+            }
+            text.push(if first == last {
+                format!("case {}:", shown(first))
+            } else {
+                format!("case {} ... {}:", shown(first), shown(last))
+            });
+        }
+        edits.push((group.at, Some(format!("{margin}{}", text.join(" ")))));
+    }
+    Some(edits)
+}
+
+/// `switch (x - c)`. How wide the difference is the text does not say, nor
+/// whether `x` has a sign: a label is one value of both where neither it nor
+/// what it becomes leaves an `int`.
+fn moved_inline(body: &[String], switch: &Switch) -> Option<Edits> {
+    let selector = switch.selector.as_str();
+    // `(uint32_t)(x - c)` has the low half of `x`.
+    let (cast, value) = match selector.strip_prefix("(uint32_t)(") {
+        Some(rest) => ("(uint32_t)", rest.strip_suffix(')')?),
+        None => ("", selector),
+    };
+    let (length, operator, constant) = split_sum(value)?;
+    let whole = &value[..length];
+    // The cast binds the operand alone.
+    let simple = whole.bytes().all(ident_byte);
+    if whole.is_empty() || !cast.is_empty() && !simple {
+        return None;
+    }
+    let int = |value: u64| (value <= i32::MAX as u64).then_some(value);
+    let mut edits = vec![(
+        switch.head,
+        Some(format!(
+            "{}switch ({cast}{whole}) {{",
+            " ".repeat(switch.indent)
+        )),
+    )];
+    edits.extend(moved_labels(body, switch, |label| {
+        let label = int(label)?;
+        match operator {
+            b'-' => int(label.checked_add(constant)?),
+            _ => label.checked_sub(constant),
+        }
+    })?);
+    Some(edits)
+}
+
+/// `line`, whose code names the unsigned `name` only where it compares it
+/// with constants, `name > 8`, with the difference `sum` in its place.
+fn compared(line: &str, name: &str, sum: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut from = 0;
+    for at in places(line, name) {
+        let rest = &line[at + name.len()..];
+        let (operator, rest) = rest.strip_prefix(' ')?.split_once(' ')?;
+        let end = rest.find([')', ' ', ';']).unwrap_or(rest.len());
+        let after = rest[end..].trim_start();
+        let opens = ["(", "&& ", "|| "]
+            .iter()
+            .any(|open| line[..at].ends_with(open));
+        if !matches!(operator, "<" | "<=" | ">" | ">=" | "==" | "!=")
+            || !opens
+            || number(&rest[..end]).is_none()
+            || !(after.starts_with(')') || after.starts_with("&& ") || after.starts_with("|| "))
+        {
+            return None;
+        }
+        out.push_str(&line[from..at]);
+        out.push_str(sum);
+        from = at + name.len();
+    }
+    out.push_str(&line[from..]);
+    Some(out)
+}
+
+/// `line` without the value a statement on it alone gives a variable by a
+/// copy of `name`, `v2 = v1;` or `uint64_t v2 = (int32_t)v1;`, where nothing
+/// reads it there: the type stays, for the values the variable takes later.
+fn without_copy(
+    body: &[String],
+    at: usize,
+    name: &str,
+    own: &[String],
+    flow: Option<&Flow>,
+) -> Option<Option<String>> {
+    let line = &body[at];
+    let (left, value) = line.trim().strip_suffix(';')?.split_once(" = ")?;
+    let (ty, target) = left.rsplit_once(' ').unwrap_or(("", left));
+    let numbered = |word: &str| {
+        word.strip_prefix('v')
+            .is_some_and(|digits| number(digits).is_some() && !digits.starts_with("0x"))
+    };
+    if !numbered(target)
+        || target == name
+        || mentions(value, target)
+        || !["", "uint32_t", "int32_t", "uint64_t", "int64_t"].contains(&ty)
+        || !computes(value)
+        || (loads(value, own) && !jump_target(body, at, value, own))
+        || address_taken(body, target)
+        || !unread_value(flow?, &uses_of(body, target), at)
+    {
+        return None;
+    }
+    let others = (0..body.len()).any(|other| other != at && mentions(&body[other], target));
+    // No arm is left empty.
+    if at > 0
+        && body[at - 1].ends_with('{')
+        && (body.get(at + 1)).is_some_and(|next| next.trim_start().starts_with('}'))
+    {
+        return None;
+    }
+    Some((!ty.is_empty() && others).then(|| format!("{}{ty} {target};", " ".repeat(indent(line)))))
+}
+
+/// `value` without the parentheses all of it is in: `(v2 >> 3)`.
+fn bare(value: &str) -> &str {
+    let mut depth = 0usize;
+    let whole = value.starts_with('(')
+        && !value.contains(['"', '\''])
+        && value.bytes().enumerate().all(|(at, byte)| {
+            match byte {
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth > 0 || at + 1 == value.len()
+        });
+    if whole {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    }
+}
+
+fn moved_back(body: &[String], switch: &Switch, own: &[String]) -> Option<Edits> {
+    let name = switch.selector.as_str();
+    let bits = unsigned_bits(body, name)?;
+    let mask = if bits == 64 {
+        u64::MAX
+    } else {
+        (1 << bits) - 1
+    };
+    // A comment that names it, `/* r8=v1? */`, says what a register holds.
+    let commented = |line: &String| {
+        let words = line.match_indices(name).filter(|(at, _)| {
+            !line[..*at].bytes().next_back().is_some_and(ident_byte)
+                && !line[at + name.len()..]
+                    .bytes()
+                    .next()
+                    .is_some_and(ident_byte)
+        });
+        words.count() != places(line, name).len()
+    };
+    if address_taken(body, name) || body.iter().any(commented) {
+        return None;
+    }
+    // Named where it is declared, given its one value and tested.
+    let mut step = None;
+    let mut others = Vec::new();
+    for (at, line) in body.iter().enumerate() {
+        let named = places(line, name).len();
+        if named == 0 || at == switch.head {
+            continue;
+        }
+        let Some((before, after)) = line.split_once(&format!("{name} = ")) else {
+            // `uint32_t v1; uint64_t v2;`
+            if named != 1 || !declared_alone(line, name) {
+                others.push(at);
+            }
+            continue;
+        };
+        let declares = matches!(before.trim(), "" | "uint32_t" | "uint64_t");
+        if named != 1 || !declares || step.is_some() || mentions(after, name) {
+            return None;
+        }
+        step = Some((at, line.len() - after.len()));
+    }
+    let (at, from) = step?;
+    let line = &body[at];
+    let code = super::guesses::code_ranges(line);
+    let end = from
+        + line[from..]
+            .match_indices(';')
+            .map(|(offset, _)| offset)
+            .find(|&offset| super::guesses::in_code(&code, from + offset))?;
+    let value = &line[from..end];
+    let (length, operator, constant) = split_sum(value)?;
     // A 64-bit variable may hold a difference taken in 32 bits, which wraps
     // earlier: the same below 2^31 alone.
     let whole = |last: u64| match bits {
@@ -511,38 +763,33 @@ fn moved_back(body: &[String], switch: &Switch) -> Option<Vec<(usize, String)>> 
     } & mask;
     let mut edits = vec![(
         at,
-        format!(
+        Some(format!(
             "{}{}{}",
             &line[..from],
-            value[..offset].trim_end(),
+            bare(&value[..length]),
             &line[end..]
-        ),
+        )),
     )];
-    let margin = " ".repeat(switch.indent);
-    for group in &switch.groups {
-        let Some(ranges) = &group.labels else {
-            continue;
-        };
-        let mut text = Vec::new();
-        for &(first, last) in ranges {
-            if last > mask || !whole(last) {
-                return None;
-            }
-            let (first, last) = (
-                first.wrapping_add(bias) & mask,
-                last.wrapping_add(bias) & mask,
-            );
-            if first > last {
-                return None;
-            }
-            text.push(if first == last {
-                format!("case {}:", literal(first))
-            } else {
-                format!("case {} ... {}:", literal(first), literal(last))
-            });
+    if !others.is_empty() {
+        let sum = format!("{name} {} {}", operator as char, literal(constant));
+        let flow = Flow::of(body);
+        for at in others {
+            // A test reads the difference in the width of the variable. One
+            // of 64 bits holds a wrapped 32-bit difference otherwise.
+            let test = (bits == 32)
+                .then(|| compared(&body[at], name, &sum))
+                .flatten();
+            let line = match test {
+                Some(line) => Some(line),
+                None => without_copy(body, at, name, own, flow.as_ref())?,
+            };
+            edits.push((at, line));
         }
-        edits.push((group.at, format!("{margin}{}", text.join(" "))));
     }
+    edits.extend(moved_labels(body, switch, |label| {
+        (label <= mask && whole(label)).then(|| label.wrapping_add(bias) & mask)
+    })?);
+    edits.sort_by_key(|(at, _)| *at);
     Some(edits)
 }
 
