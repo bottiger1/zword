@@ -453,11 +453,11 @@ fn target_integers(ir: &FunctionIr) -> BTreeMap<u64, u8> {
             let target = Effect::Call {
                 target: target.clone(),
             };
-            if let Some((read, _)) = effect_variables(&target, ir.schema_version) {
-                if read.iter().any(|variable| *variable != Variable::Memory) {
-                    let read = read.iter().map(bit).fold(0, |mask, bit| mask | bit);
-                    found.insert(instruction.address, read);
-                }
+            if let Some((read, _)) = effect_variables(&target, ir.schema_version)
+                && read.iter().any(|variable| *variable != Variable::Memory)
+            {
+                let read = read.iter().map(bit).fold(0, |mask, bit| mask | bit);
+                found.insert(instruction.address, read);
             }
         }
     }
