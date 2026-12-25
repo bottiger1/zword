@@ -73,6 +73,14 @@ fn what_the_function_reads_or_stores_stays() {
         "    extern uint64_t g_5000;\n    g_5000 = 1;\n    uint64_t v1 = g_5000;\n    \
          return /*~ v1 */;"
     );
+    // Not even where the object is called like a helper of the printer's.
+    let named = "    extern uint32_t __float_bits;\n    __float_bits = 1;\n    \
+                 uint64_t v1 = __float_bits;\n    return /*?*/ v1;";
+    assert_eq!(
+        body(named).unwrap(),
+        "    extern uint32_t __float_bits;\n    __float_bits = 1;\n    \
+         uint64_t v1 = __float_bits;\n    return /*~ v1 */;"
+    );
     // The address of one is no load.
     assert_eq!(
         body(
