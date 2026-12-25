@@ -1,0 +1,61 @@
+//! What calls through a pointer are shown to pass, on
+//! `tests/fixtures/member_calls`, the source beside it.
+
+use std::path::Path;
+use std::process::Command;
+
+fn zword(arguments: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+        .env("ZWORD_SYMBOL_PATH", "")
+        .args(arguments)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{arguments:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// `(j->*j->overflow)(extra + j->used)` passes the object and one number.
+/// The type of the member says so: what R8 still holds of the line before is
+/// no argument.
+#[test]
+fn a_pointer_to_a_member_function_says_what_its_call_passes() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/member_calls");
+    let store = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("zword-member-calls-{}", std::process::id()));
+    let (image, debug) = (fixtures.join("job.dll"), fixtures.join("job.pdb"));
+    let (image, store) = (image.to_str().unwrap(), store.to_str().unwrap());
+    zword(&[
+        "types-load",
+        image,
+        debug.to_str().unwrap(),
+        "--store",
+        store,
+    ]);
+    let call = |view: &[&str]| {
+        let mut arguments = vec!["decompile", image, "need", "--text", "--store", store];
+        arguments.extend(view);
+        let text = zword(&arguments).replace("(uint32_t)", "");
+        // The store the source makes stays.
+        assert!(text.contains("j->total = "), "{text}");
+        let call = text.lines().find(|line| line.contains("overflow("));
+        call.unwrap_or_else(|| panic!("{text}")).to_owned()
+    };
+    let readable = call(&["--readable"]);
+    assert!(
+        readable.contains("j->overflow(j, extra + j->used)"),
+        "{readable}"
+    );
+    // The exact text lists the register, and says that it is doubtful.
+    let exact = call(&[]);
+    assert!(
+        exact.contains("j->overflow(j, extra + j->used, /*?*/ v1)"),
+        "{exact}"
+    );
+    std::fs::remove_dir_all(store).unwrap();
+}

@@ -140,6 +140,9 @@ const LF_MODIFIER: u16 = 0x1001;
 const LF_POINTER: u16 = 0x1002;
 const LF_PROCEDURE: u16 = 0x1008;
 const LF_MFUNCTION: u16 = 0x1009;
+/// `CV_PMTYPE_F_Single`: the pointer to a member function of a class with
+/// single inheritance.
+const PMTYPE_F_SINGLE: u16 = 5;
 const LF_ARGLIST: u16 = 0x1201;
 const LF_FIELDLIST: u16 = 0x1203;
 const LF_BITFIELD: u16 = 0x1205;
@@ -1123,6 +1126,27 @@ impl<'a> Conv<'a> {
                 };
                 let size = pointer_size(attr);
                 let mode = (attr >> 5) & 7;
+                // A pointer to a member function of a class with single
+                // inheritance is the address of the code to call, which
+                // takes the object first: the same eight bytes and the same
+                // call as a pointer to a function with `this` in front. The
+                // other representations hold more than the address.
+                if mode == 3
+                    && size == 8
+                    && let (Some(_class), Some(PMTYPE_F_SINGLE)) = (c.u32(), c.u16())
+                    && let Some((LF_MFUNCTION, body)) = self.rec(r)
+                    && let Some(signature) = self.signature(LF_MFUNCTION, body, depth + 1)
+                    && signature
+                        .params
+                        .first()
+                        .is_some_and(|(name, _)| name == "this")
+                {
+                    return Ty::Pointer {
+                        to: Box::new(Ty::Function(Box::new(signature))),
+                        size,
+                        reference: false,
+                    };
+                }
                 if mode == 2 || mode == 3 {
                     return Ty::Unknown {
                         reason: "pointer to member".into(),
