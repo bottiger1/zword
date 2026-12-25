@@ -289,7 +289,9 @@ Code proves no function, even if no other one has it. One member or enumeration 
 
 - an export, or a symbol of global or weak binding, or the import a stub jumps to. A symbol of hidden visibility becomes a local one when a library is linked, and does not count;
 - no other address in either file has it;
-- a plain identifier, or a mangled C++ name that is read in full, in which nothing is numbered or local to a function or file: no `.` or `$` and what follows it, no lambda or type without a name, no class of a function, no namespace without a name. An MSVC name of a template has a `$` and does not count.
+- a plain identifier, or a mangled C++ name that is read in full, in which nothing is a number, or local to a function or file: no `.` or `$` and what follows it, no lambda or type without a name, no class of a function, no namespace without a name, no template argument that is a value (an enumerator is written as its number there) and no array length. An MSVC name of a template has a `$` and does not count.
+
+Names that a macro (`__COUNTER__`) or a code generator numbers cannot be recognised: they look like any other, are carried unmarked, and can be on another function when one was added. Look at the names of generated code yourself.
 
 So most names of a stripped build come with a mark. `reason` says what is missing, and `reason_texts` what it means. Of what is carried with a mark, `check_levels` counts two levels.
 

@@ -514,7 +514,9 @@ pub struct ReviewArgs {
     /// and what the function refers to, its callers or its place tell it from
     /// all others, or it has the same name in both builds, but one another
     /// function can have; so functions that differ only by numbers, lambdas
-    /// and static functions can be mistaken. check: all others.
+    /// and static functions can be mistaken. check: all others. A name that a
+    /// macro or a code generator numbers is not recognised, and is carried
+    /// without an entry here: look at the names of generated code yourself.
     #[arg(long, value_parser = ["likely", "check"])]
     pub level: Option<String>,
     /// Only the entries with this reason.

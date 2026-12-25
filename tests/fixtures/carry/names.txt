@@ -1,6 +1,6 @@
 names_old.dll 0x180001000
 names_old.dll 0x180001050
 names_old.dll 0x180001070
-names_old.dll 0x180001250
-names_old.dll 0x1800012e0
-names_old.dll 0x180001370
+names_old.dll 0x180001290
+names_old.dll 0x180001320
+names_old.dll 0x1800013b0

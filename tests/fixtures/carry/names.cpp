@@ -58,6 +58,29 @@ API void sort_menu(Item *items, int count) {
 }
 #endif
 #elif PART == 3
+// Functions of a template by an enumerator, whose number is in their names.
+enum class Field {
+    id,
+#ifdef NEXT
+    brightness,
+#endif
+    volume,
+    speed
+};
+struct Values {
+    int fields[8];
+    int changed;
+};
+template <Field F> API void set_field(Values &values, int value) {
+    values.fields[(int)F] = value * 7 + 3;
+    values.changed = 1;
+}
+#ifdef NEXT
+template API void set_field<Field::brightness>(Values &, int);
+#endif
+template API void set_field<Field::volume>(Values &, int);
+template API void set_field<Field::speed>(Values &, int);
+
 // Functions without a name, which the compiler numbers as they come.
 static int clamp(int value) { return value < 0 ? 0 : value > 100 ? 100 : value; }
 

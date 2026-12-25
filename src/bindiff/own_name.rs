@@ -8,9 +8,12 @@
 //! - it is an export, or a symbol of global or weak binding, of the function;
 //! - no other address has it, in either build;
 //! - it is a plain identifier, or a mangled C++ name that is read in full and
-//!   in which nothing is numbered, local to a function or to a file.
+//!   in which nothing is numbered, a value, local to a function or to a file. The
+//!   name of a template has an enumerator by its number, and an array by its
+//!   length, which another one gets when the source changes.
 //!
-//! What is not known to be such a name is none.
+//! What is not known to be such a name is none. One that a macro
+//! (`__COUNTER__`) or a code generator numbers cannot be told from others.
 
 use std::collections::{HashMap, hash_map::Entry};
 
@@ -166,6 +169,11 @@ fn identifies(name: &str) -> bool {
                 "BlockInvoke(",
                 "GlobalCtorDtor(",
                 "GuardTemporary(",
+                // The number of an enumerator or a size, as an argument.
+                "SimpleExpression(",
+                "Primary(",
+                "Literal(",
+                "DimensionNumber(",
             ]
             .iter()
             .any(|made| parts.contains(made))
@@ -195,6 +203,8 @@ mod tests {
             "_ZN3UltC1Ev",
             "_ZNSt6vectorIiSaIiEE9push_backERKi",
             "_ZThn16_N4Tree4walkEv",
+            "_Z3putI4ItemEvRT_i",
+            "_ZN4ListI5FieldE3L5EEv",
             "?area@@YAHPEAUItem@@@Z",
             "??0Util@@QEAA@XZ",
         ] {
@@ -226,6 +236,16 @@ mod tests {
             "?run@<lambda_1>@@QEAAXXZ",
             "?run@<unnamed-type-one>@@QEAAXXZ",
             "?dtor$0@?0??init@@YAXXZ@4HA",
+            // Of a template by a value: an enumerator, a number, a function, an
+            // array's length, and in the type of a parameter.
+            "_Z9set_fieldIL5Field1EEvR8Settingsi",
+            "_Z3getILi3EEii",
+            "_Z4callIXadL_Z4areavEEEvv",
+            "_Z4callIL_Z4areavEEvv",
+            "_ZN4ListIiLm4EE4pushEi",
+            "_Z4showIA6_cEvRKT_",
+            "_Z4sizeRK4ListIiLj8EE",
+            "??$set_field@$00@@YAXAEAUSettings@@H@Z",
             // Not read in full.
             "_ZN4area",
             "_ZQ",

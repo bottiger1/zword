@@ -1261,6 +1261,7 @@ fn a_name_another_function_can_get_carries_none_unmarked() {
             ("compare", 1),
             ("register_optionsvENUl", 2),
             ("_M_invoke", 2),
+            ("set_fieldIL5Field", 2),
         ] {
             let rows = marked(part);
             assert!(rows.len() >= count, "{part}: {rows:?}");
