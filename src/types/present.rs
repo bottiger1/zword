@@ -93,6 +93,7 @@ use crate::{
 };
 
 mod bases;
+mod bits;
 mod bytes;
 mod calls;
 pub(crate) use calls::BEYOND;
@@ -8337,6 +8338,9 @@ impl Context<'_> {
         });
         let Some((member, member_ty)) = found_member else {
             let bytes = (access.offset, bytes);
+            if let Some(edit) = self.bit_field(text, place, &base_text, &pointee, bytes) {
+                return Some(edit);
+            }
             let shown = self.part_place(text, place, &base_text, &pointee, bytes, spelling)?;
             return Some(part_edit(text, shown));
         };
@@ -8429,6 +8433,9 @@ impl Context<'_> {
         });
         let Some((member, member_ty)) = found else {
             let (place, bytes) = ((start, end), (offset, size));
+            if let Some(edit) = self.bit_field(text, place, &base_text, &pointee, bytes) {
+                return Some(edit);
+            }
             let shown = self.part_place(text, place, &base_text, &pointee, bytes, &spelled)?;
             return Some(part_edit(text, shown));
         };

@@ -1547,7 +1547,7 @@ fn typed_text_is_the_source_again() {
         // One byte of the enum, and two fields at once, are not `mode`.
         ("mode_byte", " = 3;", "item->mode"),
         ("clear_pair", "*(uint64_t*)", "item->mode"),
-        ("kind_of", " >> 3)", "item->rest"),
+        ("kind_of", "item->kind", " >> "),
         ("place", "item->weight = weight;", "xmm"),
         ("place", "item->mode = mode;", "xmm"),
         ("place_end", "place(item->next, ", "xmm"),

@@ -220,3 +220,37 @@ fn what_stands_for_a_null_string_is_an_address() {
         }
     }
 }
+
+/// A test, a read and a store of all bits of one bit-field are the member's.
+#[test]
+fn the_bits_of_a_field_are_the_member() {
+    let library = library("bits", true);
+    for readable in [false, true] {
+        // The exact view marks each argument it inferred.
+        let text = library.text("tests", readable);
+        let text = text.replace(" /* arguments inferred */", "");
+        for part in [
+            "if (item->active != 0) work(1);",
+            "if (item->visible == 0) work(2);",
+            "if (item->level == 5) work(3);",
+            "if (item->count > 0x64) work(4);",
+            "if (item->active != 0 && item->locked != 0) work(5);",
+            "if (item->green != 0) work(6);",
+            "item->mode;",
+        ] {
+            assert!(text.contains(part), "{part}:\n{text}");
+        }
+        let text = library.text("stores", readable);
+        for part in [
+            "item->active = 1;",
+            "item->visible = 0;",
+            "item->count = 0x4d;",
+            "item->green = 1;",
+        ] {
+            assert!(text.contains(part), "{part}:\n{text}");
+        }
+        // The value of a signed field, whose bits are not, is no such test.
+        let text = library.text("signed_field", readable);
+        assert!(!text.contains("item->side"), "{text}");
+    }
+}
