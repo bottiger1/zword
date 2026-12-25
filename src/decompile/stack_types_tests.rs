@@ -105,6 +105,42 @@ fn a_type_smaller_than_the_room_keeps_the_bytes_after_it() {
     assert!(lines.contains(&"    struct s_1000_1 local_28;".to_owned()));
 }
 
+/// `h.what = p;` stores the address the text keeps as an integer. Where
+/// something takes the value of the store or it is an update, the address
+/// would be converted or stepped by what it points to: it stays a cast.
+#[test]
+fn a_pointer_member_is_given_an_address_kept_as_an_integer() {
+    let shown = |line: &str| {
+        let lines = retyped(&["    g(&local_28);", line]);
+        assert_eq!(lines[1], "    struct Hit local_28 /*~*/;", "{lines:?}");
+        lines[3].clone()
+    };
+    assert_eq!(
+        shown("    local_28.field_8 = rdi;"),
+        "    local_28.what = rdi;"
+    );
+    assert_eq!(
+        shown("    local_28.field_8 = rdi + 8;"),
+        "    local_28.what = rdi + 8;"
+    );
+    for (line, kept) in [
+        (
+            "    local_28.field_8 += 8;",
+            "    *(uint64_t*)&local_28.what += 8;",
+        ),
+        (
+            "    return (local_28.field_8 = rdi) + 8;",
+            "    return (*(uint64_t*)&local_28.what = rdi) + 8;",
+        ),
+        (
+            "    local_28.field_8 = *(uint64_t*)(rcx + 8) = rdi;",
+            "    *(uint64_t*)&local_28.what = *(uint64_t*)(rcx + 8) = rdi;",
+        ),
+    ] {
+        assert_eq!(shown(line), kept);
+    }
+}
+
 /// Bytes past the type are of another object, and a copy of the whole is of
 /// the inferred structure: the variable stays.
 #[test]
