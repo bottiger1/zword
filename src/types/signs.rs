@@ -18,9 +18,9 @@
 //!   C has no signed overflow. An operand that is signed only since the
 //!   types say so (a member, a global, a parameter, a call's result) says
 //!   nothing of the operation, which wraps in the code. The one exception is
-//!   a statement that stores a sum or a difference whole into a member
-//!   declared signed, all of whose operands are declared signed too:
-//!   `s->n = s->n + 1;`;
+//!   a sum or a difference whose operands are all declared signed, given
+//!   whole to a place declared signed of the same width: `s->n = s->n + 1;`,
+//!   `return n + 1;`, `f(n + 1)`, `int32_t v1 = n + 1;`;
 //! - what is not read here (a pointer, a `bool`, a floating-point number, a
 //!   call's result) keeps every conversion around it.
 //!
@@ -760,6 +760,7 @@ struct Writer<'l> {
     declares: &'l HashMap<String, Option<Type>>,
     places: &'l dyn Places,
     returns: Type,
+    returns_declared: bool,
     known: HashMap<(usize, Need), Option<Out>>,
 }
 
@@ -780,6 +781,7 @@ impl<'l> Writer<'l> {
             declares: &names.types,
             places,
             returns: text.returns,
+            returns_declared: text.returns_declared,
             known: HashMap::new(),
         }
     }
@@ -1442,7 +1444,7 @@ impl<'l> Writer<'l> {
             return (!known).then(|| self.with(node, &[], ty, false));
         }
         let need = match self.places.argument(self.index, at, index, count) {
-            Some(Type::Int(to)) => Need::Low(to.bits),
+            Some(Type::Int(to)) => self.taken(node, to, true),
             _ => Need::Typed,
         };
         self.write(node, need)
@@ -1456,18 +1458,26 @@ impl<'l> Writer<'l> {
             Some(now) => self.with(place, &[], Type::Int(now), true),
             None => self.write(place, Need::Typed)?,
         };
-        let member = matches!(self.node(place).kind, Kind::Path(_));
-        let value_out = self.given(value, place_out.ty, member)?;
+        let value_out = self.given(value, place_out.ty, changed.is_none())?;
         Some((place_out, value_out))
     }
 
-    /// `node`, converted to `to` as an assignment does.
-    fn given(&mut self, node: usize, to: Type, member: bool) -> Option<Out> {
+    /// What a place of the type `to` takes of `node`, all of it: where
+    /// `declared` says that the type is the code's or a declaration's own, a
+    /// sum of values declared signed may be the signed sum it reads as.
+    fn taken(&self, node: usize, to: Int, declared: bool) -> Need {
+        if declared && to.signed && to.bits >= 32 && self.signed_sum(node, to) {
+            Need::Stored(to.bits)
+        } else {
+            Need::Low(to.bits)
+        }
+    }
+
+    /// `node`, converted to `to` as an assignment does; `declared` as in
+    /// [`taken`](Self::taken).
+    fn given(&mut self, node: usize, to: Type, declared: bool) -> Option<Out> {
         let need = match to {
-            Type::Int(to) if member && to.signed && to.bits >= 32 && self.signed_sum(node, to) => {
-                Need::Stored(to.bits)
-            }
-            Type::Int(to) => Need::Low(to.bits),
+            Type::Int(to) => self.taken(node, to, declared),
             Type::Float => Need::Same,
             _ => Need::Typed,
         };
@@ -1515,11 +1525,12 @@ impl<'l> Writer<'l> {
                     Type::Int(of) => self.whole_number(root, of.promoted().bits)?,
                     _ => self.write(root, Need::Typed)?,
                 },
-                Role::Returned => self.given(root, self.returns, false)?,
+                Role::Returned => self.given(root, self.returns, self.returns_declared)?,
                 Role::Given(from, to, ty) => {
                     let name = &self.line.text[from..to];
-                    let ty = self.now.get(name).map_or(ty, |now| Type::Int(*now));
-                    self.given(root, ty, false)?
+                    let now = self.now.get(name);
+                    let ty = now.map_or(ty, |now| Type::Int(*now));
+                    self.given(root, ty, now.is_none())?
                 }
             };
             let node = self.node(root);
@@ -1560,6 +1571,8 @@ pub(crate) struct Text<'t> {
     pub lines: Vec<&'t str>,
     /// Its result's type, [`Type::Other`] where that is not known.
     pub returns: Type,
+    /// A prototype says so.
+    pub returns_declared: bool,
     /// The parameters as the header declares them: where in the line, the
     /// type and the name.
     pub parameters: Vec<(String, String)>,
@@ -1788,6 +1801,7 @@ mod tests {
         let text = Text {
             lines: lines.to_vec(),
             returns: spelled(returns),
+            returns_declared: true,
             parameters: vec![("s".to_owned(), "struct rec *".to_owned())],
             stated: HashMap::new(),
             wrapping: HashSet::new(),
@@ -1960,6 +1974,7 @@ mod tests {
             let text = Text {
                 lines: vec![line],
                 returns: Type::Int(INT),
+                returns_declared: true,
                 parameters: vec![("n".to_owned(), "uint64_t".to_owned())],
                 stated: HashMap::from([("n".to_owned(), INT)]),
                 wrapping: HashSet::new(),
@@ -1990,7 +2005,23 @@ mod tests {
                 "    uint32_t v1 = (n * 8) | 2;",
                 "    uint32_t v1 = (n * 8u) | 2;",
             ),
-            ("    int32_t v1 = n - 1;", "    int32_t v1 = n - 1u;"),
+            // Given whole to what is declared signed, as the source has it.
+            ("    int32_t v1 = n - 1;", "    int32_t v1 = n - 1;"),
+            ("    return n + 1;", "    return n + 1;"),
+            ("    f(n + 1, 2, 3);", "    f(n + 1, 2, 3);"),
+            ("    f(1, n + 1, 3);", "    f(1, n + 1u, 3);"),
+            ("    uint32_t v1 = n - 1;", "    uint32_t v1 = n - 1u;"),
+            (
+                "    int64_t v1 = n + 1;",
+                "    int64_t v1 = (int32_t)(n + 1u);",
+            ),
+            ("    return n * 2;", "    return n * 2u;"),
+            ("    return s->u + n + 1;", "    return s->u + n + 1;"),
+            (
+                "    if (n + 1 == 3) return 1;",
+                "    if (n + 1u == 3) return 1;",
+            ),
+            ("    s->x = n + 1;", "    s->x = (int32_t)(n + 1u);"),
             (
                 "    if (n + 1 < 3) return 1;",
                 "    if ((int32_t)(n + 1u) < 3) return 1;",
@@ -2005,6 +2036,7 @@ mod tests {
             let text = Text {
                 lines: vec![line],
                 returns: Type::Int(INT),
+                returns_declared: true,
                 parameters: vec![("n".to_owned(), "int".to_owned())],
                 stated: HashMap::new(),
                 wrapping: HashSet::from(["n".to_owned()]),
@@ -2025,6 +2057,7 @@ mod tests {
             let text = Text {
                 lines: vec![line],
                 returns: Type::Int(INT),
+                returns_declared: true,
                 parameters: vec![("k".to_owned(), k.to_owned())],
                 stated: HashMap::new(),
                 wrapping: HashSet::from(["k".to_owned()]),
@@ -2050,7 +2083,7 @@ mod tests {
             ),
             ("int", "s->n = s->m << 3;", "s->n = (uint32_t)s->m << 3;"),
             ("int", "s->u = -s->m;", "s->u = -(uint32_t)s->m;"),
-            ("int", "return g_n + 1;", "return g_n + 1u;"),
+            ("int", "return g_n * 3;", "return g_n * 3u;"),
             (
                 "int",
                 "if (g_n * 3 < 4) return 1;",
@@ -2117,6 +2150,7 @@ mod tests {
                 let text = Text {
                     lines: vec![&declares, &line],
                     returns: Type::Other,
+                    returns_declared: true,
                     parameters: vec![
                         ("k".to_owned(), ty.to_owned()),
                         ("p".to_owned(), format!("{ty} *")),
@@ -2250,8 +2284,30 @@ mod tests {
             kept
         }
 
+        /// Whether `node` is a sum of names and numbers.
+        fn sum(&self, node: usize) -> bool {
+            match self.line.nodes[node].kind {
+                Kind::Group(inner) | Kind::Cast(_, inner) => self.sum(inner),
+                Kind::Binary("+" | "-", one, two) => self.sum(one) && self.sum(two),
+                Kind::Number(_) | Kind::Path(_) | Kind::Name => true,
+                _ => false,
+            }
+        }
+
+        /// The number of `node` given whole to a place declared `to`. A sum
+        /// that is signed there too, as `s->n = s->n + 1;` is shown, may
+        /// overflow.
+        fn given(&mut self, node: usize, to: Int) -> Option<i128> {
+            let before = self.overflows;
+            let value = converted(self.of(node)?, to);
+            if to.signed && to.bits >= 32 && self.sum(node) {
+                self.overflows = before;
+            }
+            Some(value)
+        }
+
         /// What the reader of each expression of the line gets, and whether
-        /// an `int` overflowed that no member took.
+        /// an `int` overflowed elsewhere than in [`given`](Self::given).
         fn read(&mut self) -> Option<Vec<(i128, Option<Int>)>> {
             let int = Type::int;
             let mut out = Vec::new();
@@ -2270,26 +2326,22 @@ mod tests {
                         out.push((converted(self.of(root)?, bits), Some(bits)));
                     }
                     Role::Returned => {
-                        out.push((converted(self.of(root)?, INT), None));
+                        out.push((self.given(root, INT)?, None));
                     }
                     Role::Given(..) => out.push((self.of(root)?, None)),
                     Role::Whole => match self.line.nodes[root].kind.clone() {
                         Kind::Assign(place, value) => {
                             let to = int(self.line.nodes[place].ty)?;
-                            let value = converted(self.of(value)?, to);
-                            // As `s->n = s->n + 1;` is shown.
-                            self.overflows &= to != INT;
-                            out.push((value, None));
+                            out.push((self.given(value, to)?, None));
                         }
                         Kind::Path(parts) => {
                             let known = self.line.text.trim().starts_with("f(");
                             for (index, (part, _)) in parts.iter().enumerate() {
                                 let own = int(self.line.nodes[*part].ty);
-                                let value = self.of(*part)?;
                                 let to = Set.argument(0, 0, index, 3).and_then(Type::int);
                                 out.push(match to.filter(|_| known) {
-                                    Some(to) => (converted(value, to), None),
-                                    None => (value, own.map(Int::promoted)),
+                                    Some(to) => (self.given(*part, to)?, None),
+                                    None => (self.of(*part)?, own.map(Int::promoted)),
                                 });
                             }
                         }
@@ -2438,6 +2490,7 @@ mod tests {
             let text = Text {
                 lines: old,
                 returns: Type::Int(INT),
+                returns_declared: true,
                 parameters: vec![("n".to_owned(), whole.spelled())],
                 stated: if headed {
                     HashMap::new()

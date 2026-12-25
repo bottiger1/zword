@@ -2563,12 +2563,10 @@ fn a_width_that_decides_a_value_stays() {
             let text = text(name);
             assert!(text.contains("(int32_t)("), "{image} {name}:\n{text}");
         }
-        // The low 32 bits are all an `int` has.
+        // The low 32 bits are all an `int` has, and `int`s are what the
+        // difference is of and is returned as.
         let number = text("number_back");
-        assert!(
-            number.contains("return n - (uint32_t)m;"),
-            "{image}:\n{number}"
-        );
+        assert!(number.contains("return n - m;"), "{image}:\n{number}");
         let member = text("by_reference");
         assert!(
             member.contains("    cell(r, i).mark = v;"),

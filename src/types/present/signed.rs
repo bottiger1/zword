@@ -194,6 +194,7 @@ impl Context<'_> {
         let result = signature
             .filter(|_| result_shown)
             .map(|signature| signature.ret.clone());
+        let returns_declared = result.is_some();
         let returns = match result {
             Some(result) => result.map(|ty| self.said(&ty)),
             None => ret.and_then(|ret| self.integer(&ret)).map(Type::Int),
@@ -261,6 +262,7 @@ impl Context<'_> {
                 .map(|shown| shown.text.as_str())
                 .collect(),
             returns,
+            returns_declared,
             parameters: parameters
                 .iter()
                 .map(|parameter| {

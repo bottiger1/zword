@@ -438,7 +438,7 @@ Where debug information, a PDB or a declaration gives a direct callee's prototyp
 - With loaded types a member, a global, a parameter and what a call returns stand in the type they are declared with, and the readable view converts them only where C would compute something else: `(uint32_t)s->count == v1` is `s->count == v1`, `(int32_t)s->count < 3` is `s->count < 3`.
 - A 32-bit local is declared `int32_t` where that leaves fewer conversions in the whole function, a parameter as its prototype says where the text reads no more bits of it than that has.
 - An unsigned comparison or division of an `int` says so: `(uint32_t)s->count < 8`. So do a zero extension and a shift to the right of the unsigned number.
-- C has no signed overflow, so a sum, a difference or a product that was unsigned stays so: `v1 + 1u` with an `int32_t v1`. A statement that stores the sum whole in an `int` member shows it as the member's: `s->count = s->count + 1;`.
+- C has no signed overflow, so a sum, a difference or a product that was unsigned stays so: `v1 + 1u` with an `int32_t v1`. An operand that is signed only by its declared type (a member, a global, a parameter, a call's result) says nothing of the operation either: `s->a * (uint32_t)s->b`, unless no value of the operands can leave the type. One exception: a sum or a difference of values all declared signed, given whole to a place declared signed of the same width (a member, a variable, a result or an argument of a prototype), is shown as `s->count = s->count + 1;` or `return n + 1;`, as a source of such types most likely had it, although the code wraps where C defines no result.
 
 ### Virtual functions (`src/types/present/virtuals.rs`)
 
