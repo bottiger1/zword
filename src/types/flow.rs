@@ -2838,8 +2838,8 @@ pub(crate) trait World {
     fn converted_class(&self, _globals: &[Option<u64>]) -> Option<String> {
         None
     }
-    /// The bytes of the string at `address`, at most `max` before its NUL, and
-    /// the byte before it, in memory of the image that nothing writes.
+    /// At most `max` bytes from `address` on, where a string is, and the byte
+    /// before it, in memory of the image that nothing writes.
     fn string_at(&self, _address: u64, _max: usize) -> Option<(Vec<u8>, Option<u8>)> {
         None
     }
@@ -3613,9 +3613,7 @@ impl World for Stored<'_> {
         if !constant(address) {
             return None;
         }
-        let mut bytes = image.read_mapped_prefix(address, max + 1).ok()?.bytes;
-        let end = bytes.iter().position(|&byte| byte == 0)?;
-        bytes.truncate(end);
+        let bytes = image.read_mapped_prefix(address, max).ok()?.bytes;
         let previous = (address.checked_sub(1))
             .filter(|&before| constant(before))
             .and_then(|before| image.read_mapped_prefix(before, 1).ok())

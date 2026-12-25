@@ -723,3 +723,46 @@ fn literals_of_a_stored_sweep() {
         pass_time.as_secs_f64()
     );
 }
+
+#[test]
+fn a_string_a_call_counts_past_may_go_on() {
+    let on = |bytes: &[u8], length, address, apart, counts: &[u64]| {
+        goes_on(bytes, (length, 1), address, (true, apart), counts)
+    };
+    // `hash("ab\0cd", 5)`, `hash("ab\0cd", 6)`.
+    let five = b"ab\0cd\0xyzxyz\0";
+    assert!(on(five, 3, 0x5000, false, &[5]));
+    assert!(on(five, 3, 0x5000, false, &[1, 6]));
+    // Up to its NUL, another number, and one no memory is behind.
+    assert!(!on(five, 3, 0x5000, false, &[]));
+    assert!(!on(five, 3, 0x5000, false, &[0, 2, 3]));
+    assert!(!on(five, 3, 0x5000, false, &[9]));
+    assert!(!on(five, 3, 0x5000, false, &[0x2000]));
+    // MSVC starts no literal at 0x5003.
+    assert!(on(five, 3, 0x5000, true, &[9]));
+    assert!(!on(b"abc\0defghijkl", 4, 0x5000, true, &[9]));
+    // One character or none is shown by its end alone.
+    assert!(on(b"a\0bcdefg", 2, 0x5000, false, &[4]));
+    assert!(on(b"\0\0\0\0", 1, 0x5000, false, &[3]));
+    assert!(on(b"abc\0\0\0\0", 4, 0x5000, true, &[6]));
+    assert!(followed_on(five, 3, 0x5000));
+    assert!(!followed_on(five, 3, 0x5001));
+    assert!(!followed_on(b"ab\0\0cd", 3, 0x5000));
+    // A symbol says that it is an object of its own size.
+    let window = StringWindow {
+        bytes: five.to_vec(),
+        previous: Some(0),
+        pure: false,
+        wide: false,
+    };
+    assert!(window_goes_on(&window, 0x5000, &[9], &|| true));
+    assert!(!window_goes_on(&window, 0x5000, &[9], &|| false));
+    assert!(!window_goes_on(&window, 0x5000, &[3, 0x2000], &|| true));
+    // Characters of two bytes are counted as such.
+    let wide = |counts: &[u64]| {
+        let bytes = b"a\0b\0\0\0c\0d\0\0\0";
+        goes_on(bytes, (3, 2), 0x5000, (true, false), counts)
+    };
+    assert!(wide(&[5]));
+    assert!(!wide(&[3]));
+}
