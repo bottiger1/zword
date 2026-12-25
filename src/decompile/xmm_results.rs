@@ -268,6 +268,11 @@ pub struct Sites {
     /// some way from where it was written, not always the way to the call
     /// ([`read_elsewhere`]).
     pub read_elsewhere: BTreeMap<u64, u8>,
+    /// The integer argument registers of [`Self::read_elsewhere`] that are
+    /// left when a test against zero and a copy into another argument
+    /// register do not count as reads: something else on some path has a use
+    /// of its own for the value ([`read_for_more`]).
+    pub read_for_more: BTreeMap<u64, u8>,
     /// Microsoft x64: at a call or a jump out whose callee may hand its
     /// stack arguments on, what the calls since each argument register was
     /// last written may have done to it
@@ -287,6 +292,7 @@ impl Sites {
         pair: None,
         read_integers: BTreeMap::new(),
         read_elsewhere: BTreeMap::new(),
+        read_for_more: BTreeMap::new(),
         since_written: BTreeMap::new(),
     };
 
@@ -721,6 +727,28 @@ fn call_places(ir: &FunctionIr) -> BTreeSet<u64> {
 
 /// [`Sites::read_elsewhere`]. Empty when the analysis does not settle.
 pub(crate) fn read_elsewhere(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, u8> {
+    read_elsewhere_by(ir, abi, false)
+}
+
+/// [`Sites::read_for_more`]. `if (p) o->grow(p, size); else o->make(size);`
+/// tests one argument and moves the other into its new place: both are
+/// arguments all the same. Empty when the analysis does not settle.
+pub(crate) fn read_for_more(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, u8> {
+    read_elsewhere_by(ir, abi, true)
+}
+
+/// Whether an instruction only tests a value against zero.
+fn tests_for_zero(instruction: &crate::ir::InstructionIr) -> bool {
+    let zero =
+        |value: &crate::ir::Value| matches!(value, crate::ir::Value::Constant { value: 0, .. });
+    !instruction.effects.is_empty()
+        && instruction.effects.iter().all(|effect| {
+            matches!(effect, Effect::Flags { left, right, .. }
+                if left == right || zero(left) || zero(right))
+        })
+}
+
+fn read_elsewhere_by(ir: &FunctionIr, abi: Abi, for_more: bool) -> BTreeMap<u64, u8> {
     /// What an instruction does with the argument registers.
     #[derive(Clone, Copy)]
     struct Step {
@@ -765,6 +793,8 @@ pub(crate) fn read_elsewhere(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, u8> {
                         call: false,
                         unknown: false,
                     };
+                    // Whether it only puts registers into argument registers.
+                    let mut copies = !instruction.effects.is_empty();
                     for effect in &instruction.effects {
                         step.call |= matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. });
                         match effect_variables(effect, ir.schema_version) {
@@ -772,9 +802,18 @@ pub(crate) fn read_elsewhere(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, u8> {
                                 step.reads |= read.iter().map(bit).fold(0, |mask, bit| mask | bit);
                                 step.writes |=
                                     written.iter().map(bit).fold(0, |mask, bit| mask | bit);
+                                copies &= !read.contains(&Variable::Memory)
+                                    && !written.is_empty()
+                                    && written.iter().all(|variable| bit(variable) != 0);
                             }
-                            None => step.unknown = !step.call,
+                            None => {
+                                step.unknown = !step.call;
+                                copies = false;
+                            }
                         }
+                    }
+                    if for_more && (copies || tests_for_zero(instruction)) {
+                        step.reads &= step.writes;
                     }
                     step
                 })
@@ -2427,7 +2466,8 @@ fn keeps_own_value(destination: &crate::ir::Location, value: &crate::ir::Value) 
     use crate::ir::{BinaryOp, Value};
     let own =
         |value: &Value| matches!(value, Value::Read { location } if **location == *destination);
-    let zero = |value: &Value| matches!(value, Value::Constant { value: 0, .. });
+    let zero =
+        |value: &crate::ir::Value| matches!(value, crate::ir::Value::Constant { value: 0, .. });
     match value {
         Value::Read { .. } => own(value),
         Value::Binary {
@@ -3363,6 +3403,49 @@ mod tests {
         );
         // R8 is written for the call alone; RCX and R9 are not written.
         assert_eq!(found.get(&0x10), Some(&0b1011));
+    }
+
+    #[test]
+    fn a_test_against_zero_and_a_move_to_another_place_are_no_use_of_their_own() {
+        use crate::decompile::ssa_build::tests::{
+            block, branch, call, compare, constant, function, read, write,
+        };
+        // 0: rdx = 7; r8 = 9; r9 = 5; if (rdx == 0) goto 0x10
+        // 5: call
+        // 0x10: rdx = r8; compare r9, 5; call
+        let ir = function(vec![
+            block(
+                0,
+                &[5, 0x10],
+                vec![
+                    write("rdx", constant(7)),
+                    write("r8", constant(9)),
+                    write("r9", constant(5)),
+                    compare(read("rdx"), constant(0)),
+                    branch(0x10, Some("e")),
+                ],
+            ),
+            block(
+                5,
+                &[],
+                vec![call(crate::ir::CallConvention::MicrosoftX64, None)],
+            ),
+            block(
+                0x10,
+                &[],
+                vec![
+                    write("rdx", read("r8")),
+                    compare(read("r9"), constant(5)),
+                    call(crate::ir::CallConvention::MicrosoftX64, None),
+                ],
+            ),
+        ]);
+        // All but RCX have another reader; only R9 has one that computes
+        // with it. RCX was never written.
+        let elsewhere = read_elsewhere(&ir, Abi::Microsoft);
+        assert_eq!(elsewhere.get(&5), Some(&0b1111));
+        let for_more = read_for_more(&ir, Abi::Microsoft);
+        assert_eq!(for_more.get(&5), Some(&0b1001));
     }
 
     #[test]

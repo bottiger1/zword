@@ -611,6 +611,10 @@ pub struct Arg {
     /// value written for it alone (`xmm_results::Sites::read_elsewhere`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub elsewhere: bool,
+    /// Such a register whose value something on another path has a use of
+    /// its own for (`xmm_results::Sites::read_for_more`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_more: bool,
     /// An XMM argument register that shares a number loaded for this call
     /// with another one, which nothing else reads
     /// (`xmm_results::Sites::copied`).

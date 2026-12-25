@@ -59,3 +59,36 @@ fn a_pointer_to_a_member_function_says_what_its_call_passes() {
     );
     std::fs::remove_dir_all(store).unwrap();
 }
+
+/// `j->table->ready(j)` passes the object alone, where RDX or R8 holds what
+/// the other way out of the function computes with. Without a prototype
+/// nothing tells that from an argument, so it is marked. What was made for
+/// the call alone is not, nor what the other way only tests against zero or
+/// moves to the place where another callee takes it.
+#[test]
+fn what_another_way_uses_is_a_doubtful_argument_of_an_unknown_callee() {
+    let image = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/member_calls/job.dll");
+    for (function, calls) in [
+        ("left", &["(rcx, /*?*/ v1)"][..]),
+        // The parameter is handed on, or left where it was: as before.
+        ("since", &["(rcx, rdx, /*?*/ v2)"]),
+        ("room", &["(rcx, v1 - rcx->field_8)"]),
+        ("resize", &["(rcx, v3 ", "(rcx, v1, v3 "]),
+    ] {
+        let text = zword(&[
+            "decompile",
+            image.to_str().unwrap(),
+            function,
+            "--no-pdb",
+            "--readable",
+            "--text",
+        ]);
+        let shown: Vec<&str> = (text.lines())
+            .filter(|line| line.contains(")(rcx, "))
+            .collect();
+        assert_eq!(shown.len(), calls.len(), "{text}");
+        for (shown, passed) in shown.iter().zip(calls) {
+            assert!(shown.contains(passed), "{function}: {shown}");
+        }
+    }
+}

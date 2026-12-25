@@ -3401,6 +3401,7 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
         // as its argument (`Sites::results`).
         let mut spare: Vec<VarId> = Vec::new();
         let mut elsewhere: Vec<VarId> = Vec::new();
+        let mut for_more: Vec<VarId> = Vec::new();
         if let Some(sites) = side.map(|side| &side.float_sites) {
             let handed = sites.results.get(&address).copied().unwrap_or(0);
             let mask = sites.candidates(address) | handed;
@@ -3497,6 +3498,7 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
             let registers = |read: &_| read_integers(function, read, address, convention);
             spare.extend(registers(&sites.read_integers));
             elsewhere.extend(registers(&sites.read_elsewhere));
+            for_more.extend(registers(&sites.read_for_more));
         }
         let args: Vec<Arg> = inputs
             .iter()
@@ -3513,6 +3515,7 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
                     written,
                     spare: spare.contains(&var),
                     elsewhere: elsewhere.contains(&var),
+                    for_more: for_more.contains(&var),
                     copied: false,
                 })
             })
@@ -3958,6 +3961,7 @@ pub fn complete_tail_inputs(function: &mut Function) -> u32 {
                     written: false,
                     spare: false,
                     elsewhere: false,
+                    for_more: false,
                     copied: false,
                 });
                 added += 1;
@@ -6823,8 +6827,14 @@ fn leftovers(
             .find(|(_, arg)| arg.float.is_none() && joined(arg.value))
             .map_or(usize::MAX, |(index, _)| index)
     };
+    // Nothing is known of a function reached through a pointer: a value that
+    // something on another path uses for itself may be left over from there.
+    let used_elsewhere = |raw: &Arg| raw.for_more && matches!(site.target, Target::Indirect { .. });
     let last = |wanted: &dyn Fn(usize, &RecoveredArg) -> bool| {
         let mut any = behind;
+        // That doubt says nothing of a parameter handed on in a lower
+        // register.
+        let mut only_elsewhere = false;
         args.iter()
             .rev()
             .take_while(|arg| {
@@ -6860,13 +6870,21 @@ fn leftovers(
                                         || unread && leftover(function, raw.value, false)
                                 })
                         }
-                        Held::Entry => any,
+                        Held::Entry => any && !only_elsewhere,
                         Held::Unknown => false,
                     });
+                let elsewhere = !doubtful
+                    && site.args.iter().any(|raw| {
+                        raw.loc == ArgLoc::Register(var)
+                            && used_elsewhere(raw)
+                            && held(function, raw) == Held::Set
+                    });
+                let doubtful = doubtful || elsewhere;
                 let last = arg.float.is_none()
                     && doubtful
                     && position.is_some_and(|index| index > 0 && wanted(index, arg));
                 any |= last;
+                only_elsewhere |= last && elsewhere;
                 last
             })
             .count()

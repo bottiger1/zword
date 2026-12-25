@@ -4,6 +4,8 @@ struct Job;
 struct Table {
     int (*ready)(Job *);
     int (*limit)(Job *, int);
+    int (*make)(Job *, int);
+    int (*grow)(Job *, Job *, int);
 };
 struct Job {
     const Table *table;
@@ -52,4 +54,14 @@ API int room(Job *j) {
     if (j->size > j->total)
         return 7;
     return j->table->limit(j, j->size - j->used) + 1;
+}
+
+// Both calls take what they are given: the test and the move of the size to
+// its other place are no use of their own.
+API int resize(Job *j, int count) {
+    Job *next = j->next;
+    int size = count * j->size + j->used;
+    if (next)
+        return j->table->grow(j, next, size) + 1;
+    return j->table->make(j, size) + 2;
 }
