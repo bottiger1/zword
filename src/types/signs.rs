@@ -15,9 +15,12 @@
 //! - a comparison, a division and a shift to the right are done in the type
 //!   they had;
 //! - a sum, a difference and a product are never signed where they were not:
-//!   C has no signed overflow. The one exception is a statement that stores
-//!   it whole into a member declared signed, as `s->n = s->n + 1;` is
-//!   already shown;
+//!   C has no signed overflow. An operand that is signed only since the
+//!   types say so (a member, a global, a parameter, a call's result) says
+//!   nothing of the operation, which wraps in the code. The one exception is
+//!   a statement that stores a sum or a difference whole into a member
+//!   declared signed, all of whose operands are declared signed too:
+//!   `s->n = s->n + 1;`;
 //! - what is not read here (a pointer, a `bool`, a floating-point number, a
 //!   call's result) keeps every conversion around it.
 //!
@@ -82,8 +85,18 @@ impl Int {
         self == other || self.bits > other.bits && (self.signed || !other.signed)
     }
 
-    fn spelled(self) -> String {
+    pub(crate) fn spelled(self) -> String {
         format!("{}int{}_t", if self.signed { "" } else { "u" }, self.bits)
+    }
+}
+
+/// The least and the greatest number of `ty`.
+fn bounds(ty: Int) -> (i128, i128) {
+    if ty.signed {
+        let half = 1i128 << (ty.bits - 1);
+        (-half, half - 1)
+    } else {
+        (0, (1i128 << ty.bits) - 1)
     }
 }
 
@@ -743,12 +756,34 @@ struct Writer<'l> {
     stated: &'l HashSet<String>,
     /// Parameters that are `int` to the header and unsigned in the code.
     wrapping: &'l HashSet<String>,
+    /// The names the text declares; any other has its type by the types.
+    declares: &'l HashMap<String, Option<Type>>,
     places: &'l dyn Places,
     returns: Type,
     known: HashMap<(usize, Need), Option<Out>>,
 }
 
-impl Writer<'_> {
+impl<'l> Writer<'l> {
+    fn new(
+        text: &'l Text,
+        names: &'l Names,
+        places: &'l dyn Places,
+        (line, index): (&'l Line, usize),
+        (now, stated): (&'l HashMap<String, Int>, &'l HashSet<String>),
+    ) -> Self {
+        Writer {
+            line,
+            index,
+            now,
+            stated,
+            wrapping: &text.wrapping,
+            declares: &names.types,
+            places,
+            returns: text.returns,
+            known: HashMap::new(),
+        }
+    }
+
     fn node(&self, node: usize) -> &Node {
         &self.line.nodes[node]
     }
@@ -1055,6 +1090,11 @@ impl Writer<'_> {
             }
             b'~' | b'-' if ty.int().is_some() => {
                 let of = ty.int()?;
+                let wraps = operator == b'-' && of.signed && self.negates(value);
+                if wraps && need.low().is_none_or(|low| low > of.bits) {
+                    let whole = self.write(node, Need::Low(of.bits))?;
+                    return Some(self.cast(of, &whole, (false, true)));
+                }
                 let low = need.low().filter(|low| *low <= of.bits);
                 let bits = low.unwrap_or(of.bits);
                 let unsigned = Int {
@@ -1071,7 +1111,7 @@ impl Writer<'_> {
                         || low.is_none() && now != of
                         || operator == b'-'
                             && now.signed
-                            && !(now == of && (bits == of.bits || out.same))
+                            && (wraps || !(now == of && (bits == of.bits || out.same)))
                     {
                         continue;
                     }
@@ -1223,12 +1263,119 @@ impl Writer<'_> {
     /// Whether `operator` at `node`, of which `one` is the left side, computes
     /// with a parameter that is signed only since the header says so.
     fn wraps(&self, node: usize, operator: &str, one: usize) -> bool {
-        let of = match operator {
-            "+" | "-" | "*" => node,
-            "<<" => one,
-            _ => return false,
+        match operator {
+            "+" | "-" | "*" => self.retyped(node) && !self.fits(node),
+            "<<" => self.retyped(one) && !self.fits(node),
+            _ => false,
+        }
+    }
+
+    /// Whether `-node` wraps where `node` is the least of its type.
+    fn negates(&self, node: usize) -> bool {
+        let Some(ty) = self.node(node).ty.int().map(Int::promoted) else {
+            return false;
         };
-        !self.wrapping.is_empty() && words(self.text(of)).any(|name| self.wrapping.contains(name))
+        let least = bounds(ty).0;
+        self.retyped(node) && self.range(node).is_none_or(|(low, _)| low <= least)
+    }
+
+    /// Whether no operand can make the number of `node` leave its type.
+    fn fits(&self, node: usize) -> bool {
+        let Some(ty) = self.node(node).ty.int().map(Int::promoted) else {
+            return false;
+        };
+        let (least, most) = bounds(ty);
+        self.range(node)
+            .is_some_and(|(low, high)| least <= low && high <= most)
+    }
+
+    /// The least and the greatest number `node` can have, if none of its
+    /// parts leaves its own type.
+    fn range(&self, node: usize) -> Option<(i128, i128)> {
+        let all = bounds(self.node(node).ty.int()?);
+        let within =
+            |(low, high): (i128, i128)| (all.0 <= low && high <= all.1).then_some((low, high));
+        let of = |low: &[i128]| Some((*low.iter().min()?, *low.iter().max()?));
+        match self.node(node).kind {
+            Kind::Number(value) => Some((i128::from(value), i128::from(value))),
+            Kind::Group(inner) => self.range(inner),
+            Kind::Cast(_, inner) => Some(
+                self.range(inner)
+                    .filter(|(low, high)| all.0 <= *low && *high <= all.1)
+                    .unwrap_or(all),
+            ),
+            Kind::Binary(operator @ ("+" | "-" | "*" | "<<" | "&"), one, two) => {
+                let (a, b) = (self.range(one)?, self.range(two)?);
+                match operator {
+                    "+" => Some((a.0 + b.0, a.1 + b.1)),
+                    "-" => Some((a.0 - b.1, a.1 - b.0)),
+                    "*" => of(&[
+                        a.0.checked_mul(b.0)?,
+                        a.0.checked_mul(b.1)?,
+                        a.1.checked_mul(b.0)?,
+                        a.1.checked_mul(b.1)?,
+                    ]),
+                    "<<" if a.0 >= 0 && b.0 == b.1 && (0..64).contains(&b.0) => {
+                        Some((a.0.checked_mul(1 << b.0)?, a.1.checked_mul(1 << b.0)?))
+                    }
+                    // A negative number has no shift to the left.
+                    "<<" => None,
+                    "&" if b.0 >= 0 => Some((0, b.1)),
+                    "&" if a.0 >= 0 => Some((0, a.1)),
+                    _ => Some(all),
+                }
+                .and_then(within)
+            }
+            _ => Some(all),
+        }
+    }
+
+    /// Whether `node` is signed, or a part of it that decides its type is,
+    /// only since the types say so: the code computes with the register or
+    /// the memory, whose sign nothing there tells. A conversion the text
+    /// writes is the code's own.
+    fn retyped(&self, node: usize) -> bool {
+        let signed = self.node(node).ty.int().is_some_and(|ty| ty.signed);
+        match self.node(node).kind {
+            Kind::Group(inner) | Kind::Unary(b'-' | b'~', inner) => self.retyped(inner),
+            Kind::Binary("<<" | ">>", one, _) => self.retyped(one),
+            Kind::Binary("+" | "-" | "*" | "/" | "%" | "&" | "|" | "^", one, two) => {
+                self.retyped(one) || self.retyped(two)
+            }
+            Kind::Choice(_, one, two) => self.retyped(one) || self.retyped(two),
+            Kind::Path(_) => signed,
+            Kind::Name => {
+                let name = self.text(node);
+                signed && (self.wrapping.contains(name) || !self.declares.contains_key(name))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `node` is a sum or a difference of nothing but values that are
+    /// declared as `to`, or signed and narrower.
+    fn signed_sum(&self, node: usize, to: Int) -> bool {
+        let of = |ty: Type| ty.int().is_some_and(|ty| ty.signed && ty.bits <= to.bits);
+        match self.node(node).kind {
+            Kind::Group(inner) => self.signed_sum(inner, to),
+            // `(uint64_t)(int32_t)v1 + 1`: a register, of which `to` takes
+            // the low half.
+            Kind::Cast(Type::Int(cast), inner)
+                if cast.bits >= to.bits && (to == INT || cast.signed) =>
+            {
+                self.signed_sum(inner, to)
+            }
+            Kind::Binary("+" | "-", one, two) => {
+                self.signed_sum(one, to) && self.signed_sum(two, to)
+            }
+            Kind::Number(value) => value < 1 << 31,
+            Kind::Path(_) => of(self.node(node).ty),
+            Kind::Name => match self.now.get(self.text(node)) {
+                Some(now) => of(Type::Int(*now)),
+                None => of(self.node(node).ty),
+            },
+            _ => false,
+        }
     }
 
     /// Whether every variable in `node` has the type a prototype gives it.
@@ -1317,7 +1464,9 @@ impl Writer<'_> {
     /// `node`, converted to `to` as an assignment does.
     fn given(&mut self, node: usize, to: Type, member: bool) -> Option<Out> {
         let need = match to {
-            Type::Int(to) if member && to == INT => Need::Stored(to.bits),
+            Type::Int(to) if member && to.signed && to.bits >= 32 && self.signed_sum(node, to) => {
+                Need::Stored(to.bits)
+            }
             Type::Int(to) => Need::Low(to.bits),
             Type::Float => Need::Same,
             _ => Need::Typed,
@@ -1477,17 +1626,9 @@ pub(crate) fn settle(
             let code = codes[index].as_deref().unwrap_or(text.lines[index]);
             return (!words(code).any(|name| now.contains_key(name))).then_some(None);
         };
-        let mut writer = Writer {
-            line,
-            index,
-            now,
-            stated,
-            wrapping: &text.wrapping,
-            places,
-            returns: text.returns,
-            known: HashMap::new(),
-        };
-        writer.whole().map(Some)
+        Writer::new(text, &names, places, (line, index), (now, stated))
+            .whole()
+            .map(Some)
     };
     let mut casts: Vec<Option<usize>> = (0..lines.len())
         .map(|index| write(index, &now, &stated).map(|out| out.map_or(0, |out| out.casts)))
@@ -1570,14 +1711,29 @@ pub(crate) fn settle(
             break;
         }
     }
+    // Whether the line computes something that wraps and is signed by the
+    // types alone: that takes conversions the line did not have.
+    let wraps = |index: usize, now: &HashMap<String, Int>, stated: &HashSet<String>| {
+        lines[index].as_ref().is_some_and(|line| {
+            let writer = Writer::new(text, &names, places, (line, index), (now, stated));
+            (0..line.nodes.len()).any(|node| {
+                let signed = line.nodes[node].ty.int().is_some_and(|ty| ty.signed);
+                signed
+                    && match line.nodes[node].kind {
+                        Kind::Binary(operator, one, _) => writer.wraps(node, operator, one),
+                        Kind::Unary(b'-', value) => writer.negates(value),
+                        _ => false,
+                    }
+            })
+        })
+    };
     let mut out = HashMap::new();
     for (index, was) in text.lines.iter().enumerate() {
         if let Some(Some(new)) = write(index, &now, &stated)
             && new.text != *was
             && (new.casts <= conversions_of(&lines[index]) && new.changes > 0
                 || having_changed(&codes[index], &now)
-                || (codes[index].iter().flat_map(|code| words(code)))
-                    .any(|name| text.wrapping.contains(name)))
+                || wraps(index, &now, &stated))
         {
             out.insert(index, new.text);
         }
@@ -1855,6 +2011,63 @@ mod tests {
             };
             let (mut written, _) = settle(&text, &Set);
             assert_eq!(written.remove(&0).as_deref().unwrap_or(line), expected);
+        }
+    }
+
+    /// `(unsigned)s->n * (unsigned)s->m`: the code multiplies two registers,
+    /// and that the members are `int` says nothing of the product. So for
+    /// every operator that can leave its type, and every operand: a member,
+    /// a global, a call, a parameter of either width. One that cannot leave
+    /// it needs no conversion.
+    #[test]
+    fn what_wraps_in_the_code_is_no_signed_operation() {
+        let said = |line: &str, k: &str| {
+            let text = Text {
+                lines: vec![line],
+                returns: Type::Int(INT),
+                parameters: vec![("k".to_owned(), k.to_owned())],
+                stated: HashMap::new(),
+                wrapping: HashSet::from(["k".to_owned()]),
+            };
+            let (mut written, _) = settle(&text, &Set);
+            written.remove(&0).unwrap_or(line.to_owned())
+        };
+        for (k, line, expected) in [
+            (
+                "int",
+                "s->n = s->n * s->m;",
+                "s->n = s->n * (uint32_t)s->m;",
+            ),
+            (
+                "int",
+                "s->n = s->u + k * 2 + k;",
+                "s->n = s->u + k * 2u + k;",
+            ),
+            (
+                "int",
+                "s->n = (s->m ^ 5) + k * 3;",
+                "s->n = (s->m ^ 5) + k * 3u;",
+            ),
+            ("int", "s->n = s->m << 3;", "s->n = (uint32_t)s->m << 3;"),
+            ("int", "s->u = -s->m;", "s->u = -(uint32_t)s->m;"),
+            ("int", "return g_n + 1;", "return g_n + 1u;"),
+            (
+                "int",
+                "if (g_n * 3 < 4) return 1;",
+                "if ((int32_t)(g_n * 3u) < 4) return 1;",
+            ),
+            // The low half of a product of 64 bits.
+            (
+                "int64_t",
+                "s->n = k * k * (uint32_t)s->m;",
+                "s->n = (uint32_t)k * (uint32_t)k * s->m;",
+            ),
+            // The numbers a `signed char` has, and a masked one.
+            ("int", "s->n = s->c * 4 + 1;", "s->n = s->c * 4 + 1;"),
+            ("int", "s->u = (k & 1) << 3;", "s->u = (k & 1) << 3;"),
+        ] {
+            let line = format!("    {line}");
+            assert_eq!(said(&line, k).trim(), expected, "{line}");
         }
     }
 

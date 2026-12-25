@@ -248,6 +248,13 @@ impl Context<'_> {
                 }
             }
         }
+        // Signed since the prototype says so; `long long int` and a typedef
+        // are read as the integers they are, or their sums would wrap unseen.
+        let signed: HashMap<&str, Int> = (parameters.iter())
+            .filter(|_| texts[header].text != lines[header].text)
+            .filter_map(|parameter| Some((parameter.name.as_str(), self.integer(&parameter.ty)?)))
+            .filter(|(_, ty)| ty.signed)
+            .collect();
         let text = signs::Text {
             lines: texts[header + 1..]
                 .iter()
@@ -256,15 +263,14 @@ impl Context<'_> {
             returns,
             parameters: parameters
                 .iter()
-                .map(|parameter| (parameter.name.clone(), parameter.ty.clone()))
+                .map(|parameter| {
+                    let ty = signed.get(parameter.name.as_str());
+                    let ty = ty.map_or_else(|| parameter.ty.clone(), |ty| ty.spelled());
+                    (parameter.name.clone(), ty)
+                })
                 .collect(),
             stated,
-            wrapping: parameters
-                .iter()
-                .filter(|_| texts[header].text != lines[header].text)
-                .filter(|parameter| self.integer(&parameter.ty).is_some_and(|ty| ty.signed))
-                .map(|parameter| parameter.name.clone())
-                .collect(),
+            wrapping: signed.keys().map(|&name| name.to_owned()).collect(),
         };
         let (written, restated) = signs::settle(&text, &said);
         for (index, new) in written {

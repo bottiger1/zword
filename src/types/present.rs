@@ -15189,6 +15189,37 @@ mod tests {
         }
     }
 
+    /// `(unsigned)k * (unsigned)k * (unsigned)s->idx` of a `long long`:
+    /// `k * k` would be a signed product of 64 bits, which the source never
+    /// computes. However the type is spelled, behind a condition as before it.
+    #[test]
+    fn the_low_half_of_a_wide_parameter_is_multiplied_as_one() {
+        for ty in ["long long", "long", "int64_t", "wide"] {
+            let prototype = format!("unsigned long own(struct rec *s, {ty} k)");
+            for before in ["", "if ((rsi & 7) != 0) "] {
+                let store = format!(
+                    "    {before}*(uint32_t*)(rdi + 0x2c) = \
+                     rsi * rsi * *(uint32_t*)(rdi + 0x2c);"
+                );
+                let texts = [
+                    "uint64_t sub_1000(uint64_t rdi, uint32_t rsi) {",
+                    &store,
+                    "    return 0;",
+                    "}",
+                ];
+                let lines: Vec<SourceLine> = (texts.iter())
+                    .map(|text| crate::types::flow::tests::stored(text, None))
+                    .collect();
+                let applied = rec_applied_in(&[("0x1000", &prototype)], &lines, Some(&Readable));
+                let shown = edited(&texts, &applied).join("\n");
+                assert!(
+                    shown.contains("s->idx = (uint32_t)k * (uint32_t)k * s->idx;"),
+                    "{ty}: {shown}"
+                );
+            }
+        }
+    }
+
     /// A narrow integer parameter read beyond the bytes the convention
     /// defines (System V: 32 bits, Microsoft x64: its own) stays the
     /// register; read within them, or narrowed first, it is the parameter.
@@ -15997,7 +16028,7 @@ mod tests {
              union twin { _Bool b; unsigned char c; }; \
              struct has { int k; union twin u; _Bool plain; }; \
              struct part { _Bool on; unsigned char rest[3]; }; \
-             struct val { unsigned char *to; long n; };",
+             struct val { unsigned char *to; long n; }; typedef long long wide;",
             &abi,
             &c::NoTypes,
             ParseOptions::default(),
