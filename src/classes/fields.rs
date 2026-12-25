@@ -954,9 +954,20 @@ fn function_accesses(
     keep: &dyn Fn(u64) -> bool,
     got: &dyn Fn(u64) -> Option<u64>,
 ) -> Option<Vec<Access>> {
-    let header = header(lines, entry, register)?;
+    header_accesses(lines, &header(lines, entry, register)?, register, keep, got)
+}
+
+/// The same of the parameter `register` anywhere in the declaration
+/// `header`.
+fn header_accesses(
+    lines: &[SourceLine],
+    header: &Header,
+    register: &str,
+    keep: &dyn Fn(u64) -> bool,
+    got: &dyn Fn(u64) -> Option<u64>,
+) -> Option<Vec<Access>> {
     let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
-    let found = body_occurrences(lines, &texts, &header, register)?;
+    let found = body_occurrences(lines, &texts, header, register)?;
     let guarded = speculated_lines(&texts[header.line + 1..header.end], register, got);
     Some(
         found
@@ -1960,13 +1971,7 @@ impl Family {
             let Some(lines) = self.texts.lines(session, entry) else {
                 continue;
             };
-            // Code inlined behind a test of a vtable slot counts only
-            // where the function tested for is this class's or a base's.
-            let keep = |target: u64| {
-                self.placed_class(target).is_some_and(|owner| {
-                    owner == class || self.bases(class).0.iter().any(|&(base, _)| base == owner)
-                })
-            };
+            let keep = |target: u64| self.runs_on(target, class);
             let got = |slot: u64| self.got_function(session, slot);
             let Some(found) = function_accesses(&lines, entry, self.register, &keep, &got) else {
                 continue;
@@ -1980,6 +1985,70 @@ impl Family {
             }));
         }
         accesses
+    }
+
+    /// Whether code inlined behind a test of a vtable slot for the function
+    /// `target` runs on objects of `class`: only where the function is this
+    /// class's or a base's.
+    fn runs_on(&self, target: u64, class: usize) -> bool {
+        self.placed_class(target).is_some_and(|owner| {
+            owner == class || self.bases(class).0.iter().any(|&(base, _)| base == owner)
+        })
+    }
+
+    /// `layout` with the fields the function at `entry` (`lines`) accesses through
+    /// `registers`, objects of `class`, in bytes no field of it has. The
+    /// layout comes from the methods the model places in the class; a class
+    /// the readable view gives by a guess has none of the function's own
+    /// accesses. Each field says that it is this function's alone.
+    fn with_own(
+        &self,
+        session: &Session<'_>,
+        layout: Arc<Layout>,
+        class: usize,
+        (entry, lines): (u64, &[SourceLine]),
+        registers: &[&str],
+    ) -> Arc<Layout> {
+        // The bytes of a base with a loaded layout get no field.
+        if !layout.loaded_bases.is_empty() {
+            return layout;
+        }
+        let keep = |target: u64| self.runs_on(target, class);
+        let got = |slot: u64| self.got_function(session, slot);
+        let end = |access: &Access| {
+            let bytes = spelling_bytes(&access.spelling)?;
+            access.offset.checked_add(i64::try_from(bytes).ok()?)
+        };
+        let own: BTreeSet<Access> = registers
+            .iter()
+            .filter_map(|register| {
+                let header = parameter_header(lines, entry, register)?;
+                header_accesses(lines, &header, register, &keep, &got)
+            })
+            .flatten()
+            .filter(|access| {
+                end(access).is_some_and(|end| {
+                    layout.fields.iter().all(|field| {
+                        end <= field.offset || field.offset + field.bytes as i64 <= access.offset
+                    })
+                })
+            })
+            .collect();
+        let mut fields = select(&own, &BTreeSet::new());
+        if fields.is_empty() {
+            return layout;
+        }
+        for field in &mut fields {
+            let own = "from this function's own accesses";
+            field.note = Some(match &field.note {
+                Some(note) => format!("{own}; {note}"),
+                None => own.to_owned(),
+            });
+        }
+        let mut layout = (*layout).clone();
+        layout.fields.extend(fields);
+        layout.fields.sort_by_key(|field| field.offset);
+        Arc::new(layout)
     }
 
     /// The structure of `class`.
@@ -2667,6 +2736,8 @@ pub(super) fn apply(
     // it is; another parameter it cannot type is left as it is.
     let strict = readable.is_none();
     let mut classes: Vec<(usize, Arc<Layout>, BTreeSet<usize>)> = Vec::new();
+    // The layouts with what this function alone accesses, by class.
+    let mut own_layouts: HashMap<usize, Arc<Layout>> = HashMap::new();
     let mut this_layout = None;
     let mut declaration = None;
     let mut accesses = 0usize;
@@ -2716,7 +2787,24 @@ pub(super) fn apply(
             continue;
         }
         let done = header.as_ref().and_then(|header| {
-            let layout = shown_layout(session, &family, typing.class)?;
+            let layout = match own_layouts.get(&typing.class) {
+                Some(layout) => Arc::clone(layout),
+                None => {
+                    let layout = shown_layout(session, &family, typing.class)?;
+                    let registers: Vec<&str> = typings
+                        .iter()
+                        .filter(|other| other.class == typing.class)
+                        .map(|other| other.register)
+                        .collect();
+                    if strict {
+                        layout
+                    } else {
+                        let function = (entry, lines);
+                        family.with_own(session, layout, typing.class, function, &registers)
+                    }
+                }
+            };
+            own_layouts.insert(typing.class, Arc::clone(&layout));
             let done = rewrite(lines, texts, changed, header, typing, &layout)?;
             Some((layout, done))
         });

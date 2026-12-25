@@ -1581,3 +1581,44 @@ fn a_class_that_rests_on_what_a_call_did_is_marked() {
         );
     }
 }
+
+/// `class_own/own.cpp`: the functions that set a `Meter` up are in no table,
+/// so the class layout has none of their members. The members they store are
+/// fields all the same, with the offsets and widths of the source, and each
+/// says that it comes from the function itself.
+#[test]
+fn members_only_the_shown_function_accesses_are_fields() {
+    let scratch = fixtures::Scratch::new("classes-own-fields");
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/class_own");
+    for file in ["own.so", "own.dll"] {
+        let store = scratch.0.join(file);
+        let image = folder.join(file);
+        for function in ["set_up", "set_up_twice"] {
+            let answer = zword(
+                &store,
+                &["decompile", image.to_str().unwrap(), function, "--readable"],
+            );
+            let text = format!(
+                "{}\n{}",
+                answer["class_layout"],
+                answer["pseudocode"].as_str().unwrap()
+            );
+            for (offset, bits) in [("8", 32), ("c", 32), ("10", 64), ("18", 16), ("20", 64)] {
+                assert!(
+                    text.contains(&format!("this->field_{offset} = ")),
+                    "{file} {function} {offset}:\n{text}"
+                );
+                assert!(
+                    text.contains(&format!(
+                        "uint{bits}_t field_{offset};  // from this function's own accesses"
+                    )),
+                    "{file} {function} {offset}:\n{text}"
+                );
+            }
+            assert!(
+                !text.contains("(uint8_t *)this"),
+                "{file} {function}:\n{text}"
+            );
+        }
+    }
+}
