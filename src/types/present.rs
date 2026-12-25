@@ -144,6 +144,9 @@ pub const EXTENDED_ARGUMENTS: &str =
 /// The `// assumes:` clause of a function that shows a `_Bool` as one where
 /// a call before the read may have stored another byte in it.
 pub const BOOL_KEPT: &str = "a `bool` read after a call still holds 0 or 1";
+/// The same of one the function itself may have stored another byte in.
+pub const BOOL_COVERED: &str =
+    "a `bool` read after a call or a store through another pointer still holds 0 or 1";
 
 /// The `// assumes:` clause of a function some of whose calls do not show
 /// the arguments after the parameters of the callee's prototype.
@@ -497,8 +500,8 @@ struct Context<'a> {
     /// where the code reads it up to 32 bits ([`EXTENDED_ARGUMENTS`]).
     extension_assumed: std::cell::Cell<bool>,
     /// Whether a `_Bool` is shown as one where a call before it may have
-    /// left another byte ([`BOOL_KEPT`]).
-    bool_kept: bool,
+    /// left another byte ([`BOOL_KEPT`]), or a store ([`BOOL_COVERED`]).
+    bool_kept: Option<&'static str>,
     /// The `_Bool`s met that share their byte with something else
     /// ([`Context::shares_byte`]).
     shared_bools: HashSet<Option<String>>,
@@ -1527,7 +1530,7 @@ fn apply_under(
         register_result: None,
         function: declaring,
         extension_assumed: std::cell::Cell::new(false),
-        bool_kept: false,
+        bool_kept: None,
         shared_bools: HashSet::new(),
         integer_vars: integer_vars(declaring.iter().map(|line| line.text.as_str())),
         integer_widths: integer_widths(declaring.iter().map(|line| line.text.as_str())),
@@ -2069,8 +2072,8 @@ fn apply_under(
     if context.extra_arguments_dropped {
         clauses.push(PROTOTYPE_ARGUMENTS.to_owned());
     }
-    if context.bool_kept {
-        clauses.push(BOOL_KEPT.to_owned());
+    if let Some(kept) = context.bool_kept {
+        clauses.push(kept.to_owned());
     }
     let results: Vec<String> = context
         .result_enums
@@ -9381,8 +9384,12 @@ fn bit_values(
 
 impl BoolLine<'_> {
     /// Whether a condition (of `if`, `while` or `?:`) asks whether `access`
-    /// is 0 and nothing else is done with its value.
+    /// is 0 and nothing else is done with its value. Where a union has
+    /// something else at its place, that may be what is asked.
     fn tested(&self, access: &BoolAccess) -> bool {
+        if access.shared {
+            return false;
+        }
         let Some(code) = self.code.as_deref() else {
             return false;
         };
@@ -9549,6 +9556,9 @@ impl Context<'_> {
         }
         let origins = Origins::new(texts);
         covered.extend(Self::bools_read_as_bytes(&origins, accesses));
+        // The line that does so, where one does.
+        let mut stores: Vec<(Option<usize>, Option<String>)> =
+            covered.iter().map(|place| (None, place.clone())).collect();
         for access in accesses.iter().flatten() {
             if access.memory && access.shared {
                 covered.push(access.place().map(str::to_owned));
@@ -9559,8 +9569,12 @@ impl Context<'_> {
             .iter()
             .flatten()
             .any(|access| access.standing != Standing::Stored);
-        for (line, accesses) in texts.iter().zip(accesses).filter(|_| read) {
+        for (index, (line, accesses)) in texts.iter().zip(accesses).enumerate() {
+            if !read {
+                break;
+            }
             for place in self.covered_bools(line, accesses, &calls, &origins) {
+                stores.push((Some(index), place.clone()));
                 if !covered.contains(&place) {
                     covered.push(place);
                 }
@@ -9599,7 +9613,22 @@ impl Context<'_> {
                 break bits;
             }
         };
-        self.bool_kept = self.reads_after_calls(texts, accesses, &origins, &raw);
+        for (index, line) in all.iter().enumerate() {
+            for access in line.accesses {
+                if access.memory
+                    && access.written()
+                    && !line.writes_bit(access, &raw, &bits, &calls)
+                {
+                    stores.push((Some(index), access.place().map(str::to_owned)));
+                }
+            }
+        }
+        self.bool_kept = if Self::tests_after_stores(&all, &origins, &stores) {
+            Some(BOOL_COVERED)
+        } else {
+            self.reads_after_calls(texts, &all, &origins, &raw)
+                .then_some(BOOL_KEPT)
+        };
         if raw.is_empty() {
             return;
         }
@@ -9625,12 +9654,40 @@ impl Context<'_> {
         }
     }
 
+    /// Whether a condition has a `_Bool` where one of `stores` may have come
+    /// before and left another byte in it. `stores` are the lines, or `None`
+    /// for all of the function, and the [`BoolAccess::place`]s.
+    fn tests_after_stores(
+        lines: &[BoolLine<'_>],
+        origins: &Origins<'_>,
+        stores: &[(Option<usize>, Option<String>)],
+    ) -> bool {
+        if stores.is_empty() {
+            return false;
+        }
+        let codes = &origins.codes;
+        let order = Order::new(codes);
+        lines.iter().enumerate().any(|(index, line)| {
+            line.accesses.iter().any(|access| {
+                access.memory
+                    && !access.written()
+                    && line.tested(access)
+                    && stores.iter().any(|(store, place)| {
+                        access.may_be(std::slice::from_ref(place))
+                            && store.is_none_or(|store| {
+                                store == index || order.reaches(codes, store, index)
+                            })
+                    })
+            })
+        })
+    }
+
     /// Whether a `_Bool` still shown as one is read where a call may have
     /// come before: whatever it is handed, the callee may find the object.
     fn reads_after_calls(
         &self,
         lines: &[SourceLine],
-        accesses: &[Vec<BoolAccess>],
+        all: &[BoolLine<'_>],
         origins: &Origins<'_>,
         raw: &[Option<String>],
     ) -> bool {
@@ -9643,7 +9700,7 @@ impl Context<'_> {
         let reads = |index: usize, access: &BoolAccess| {
             access.memory
                 && !access.written()
-                && !access.may_be(raw)
+                && (!access.may_be(raw) || all[index].tested(access))
                 // One of the frame whose address nothing is given.
                 && (frame
                     || !is_identifier(&access.member)
@@ -9658,8 +9715,8 @@ impl Context<'_> {
             .iter()
             .position(|line| line.text.trim_end() == "}")
             .unwrap_or(lines.len());
-        if (accesses.iter().enumerate().skip(body))
-            .any(|(index, accesses)| accesses.iter().any(|access| reads(index, access)))
+        if (all.iter().enumerate().skip(body))
+            .any(|(index, line)| line.accesses.iter().any(|access| reads(index, access)))
         {
             return true;
         }
@@ -9689,8 +9746,8 @@ impl Context<'_> {
             return false;
         }
         let order = Order::new(codes);
-        accesses.iter().enumerate().any(|(index, accesses)| {
-            accesses.iter().any(|access| {
+        all.iter().enumerate().any(|(index, line)| {
+            line.accesses.iter().any(|access| {
                 reads(index, access)
                     && calls.iter().any(|&(line, close)| {
                         line == index && close < access.start
@@ -17271,6 +17328,61 @@ mod tests {
         ] {
             let shown = shown(&read.replace("BYTE", byte));
             assert!(shown.contains("*(uint8_t*)&s->flag"), "{read}: {shown}");
+        }
+    }
+
+    /// C takes a `bool` to be 0 or 1, the code tests its byte: where a call or
+    /// a store may have left another one the text says what it rests on. Of
+    /// `union twin` the source may ask for the byte, which is no `bool`.
+    #[test]
+    fn a_condition_says_that_it_takes_a_bool_to_be_kept() {
+        const FLAG: &str = "    if (*(uint8_t*)(rdi + 0x30) != 0) return 1;";
+        const TWIN: &str = "    if (*(uint8_t*)(rsi + 4) != 0) return 1;";
+        const STORE: &str = "    *(uint32_t*)(rdx + 8) = v1;";
+        const CALL: &str = "    sub_2600(3);";
+        for (lines, read, clause) in [
+            ([STORE, FLAG], "s->flag", Some(BOOL_COVERED)),
+            ([CALL, FLAG], "s->flag", Some(BOOL_KEPT)),
+            ([FLAG, STORE], "s->flag", None),
+            (["    ;", FLAG], "s->flag", None),
+            (
+                ["    *(uint32_t*)(rdx + 8) = sub_2600(3);", FLAG],
+                "s->flag",
+                Some(BOOL_COVERED),
+            ),
+            (
+                [STORE, "    v1 = *(uint8_t*)(rdi + 0x30);"],
+                "*(uint8_t*)&s->flag",
+                None,
+            ),
+            ([STORE, TWIN], "*(uint8_t*)&h->u.b", None),
+            (["    ;", TWIN], "*(uint8_t*)&h->u.b", None),
+            ([CALL, TWIN], "*(uint8_t*)&h->u.b", None),
+        ] {
+            let texts = [
+                "uint64_t sub_1000(uint64_t rdi, uint64_t rsi, uint64_t rdx) {",
+                "    uint64_t v1;",
+                lines[0],
+                lines[1],
+                "}",
+            ];
+            let applied = rec_applied(
+                &[
+                    (
+                        "0x1000",
+                        "unsigned long own(struct rec *s, struct has *h, unsigned char *p)",
+                    ),
+                    ("0x2600", "int note(int k)"),
+                ],
+                &texts,
+            );
+            let shown = edited(&texts, &applied).join("\n");
+            assert!(shown.contains(&format!("({read}")) || shown.contains(&format!("= {read}")));
+            let said: Vec<&str> = (applied.edits.iter().flatten())
+                .flat_map(|edit| [BOOL_KEPT, BOOL_COVERED].map(|it| (it, edit.text.matches(it))))
+                .flat_map(|(it, found)| found.map(move |_| it))
+                .collect();
+            assert_eq!(said, clause.into_iter().collect::<Vec<_>>(), "{shown}");
         }
     }
 
