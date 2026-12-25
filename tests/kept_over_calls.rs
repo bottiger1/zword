@@ -203,12 +203,12 @@ fn an_argument_the_callee_hands_back_is_passed() {
     let handed = Fixture::typed("handed.so");
     let text = handed.text("second_of");
     assert_eq!(arguments(&text, "counted")[1..], ["5", "0x4d"], "{text}");
-    assert!(!text.contains("the code sets"), "{text}");
+    assert!(!text.contains("the call shows"), "{text}");
     let text = handed.text("both_of");
     let value = holding(&text, "(uint64_t)a[1]");
     let list = arguments(&text, "counted");
     assert_eq!((list.len(), &list[2]), (3, &value), "{text}");
-    assert!(!text.contains("the code sets"), "{text}");
+    assert!(!text.contains("the call shows"), "{text}");
     let text = handed.text("same_and_one");
     let value = holding(&text, "q[1]");
     assert_eq!(arguments(&text, "same"), ["p", &value], "{text}");
@@ -227,7 +227,7 @@ fn an_argument_the_caller_reads_again_is_passed() {
         let text = handed.text("down_and_add");
         let list = arguments(&text, "down");
         assert_eq!(list.len(), 3, "{file}: {text}");
-        assert!(!text.contains("the code sets"), "{file}: {text}");
+        assert!(!text.contains("the call shows"), "{file}: {text}");
         assert!(text.contains(&format!(" {} = ", list[2])), "{file}: {text}");
         let text = handed.text("skipped");
         let value = holding(&text, "q[1]");

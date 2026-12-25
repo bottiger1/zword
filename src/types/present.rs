@@ -87,7 +87,7 @@ use crate::{
     annotations::{self, AnnotationSet},
     classes::fields,
     decompile::{
-        SourceLine, argument_losses,
+        SourceLine, argument_losses, guesses,
         tokens::{EntityRef, TokenKind},
     },
 };
@@ -2396,6 +2396,11 @@ pub(crate) fn argument_list(text: &str, after: usize) -> Option<(Vec<(usize, usi
             noted = at + text[at..].find("*/")? + 2;
             continue;
         }
+        // Nor are a literal's: `f("a) b, c", 1)`.
+        if let Some(end) = guesses::literal_end(text, at) {
+            noted = end;
+            continue;
+        }
         match c {
             '(' | '[' => depth += 1,
             ')' | ']' => {
@@ -2483,8 +2488,10 @@ fn whole_argument(line: &SourceLine, index: usize) -> bool {
     // The parenthesis the argument list opens with.
     let mut depth = 0usize;
     let mut open = None;
+    let code = guesses::code_ranges(text);
     for (at, c) in text[..start].char_indices().rev() {
         match c {
+            _ if !guesses::in_code(&code, at) => {}
             ')' | ']' => depth += 1,
             '(' | '[' if depth > 0 => depth -= 1,
             '(' => {
@@ -5817,20 +5824,25 @@ impl Context<'_> {
             };
             removed.push((from, close));
         } else if count < params.len() && !open {
-            // The code passes fewer values than the prototype lists: which
+            // The text shows fewer values than the prototype lists: which
             // parameter each one is cannot be told by position, so none
             // takes the prototype's type or an enumerator name.
             out.push(LineEdit {
                 start: close + 1,
                 end: close + 1,
-                // Those a caller of a function known by its address leaves
-                // out it does not pass. What a call through a member passes
-                // is known by the text alone, which may have missed some.
+                // What the code sets is not known from that: a number in
+                // an XMM register or a value in a stack slot may be missing
+                // in the text, and a `?` stands for any count.
                 text: if callee.is_some() {
+                    let unknown = (spans[..listed].iter())
+                        .filter(|&&(from, to)| {
+                            more(text[from..to].split("/*").next().unwrap_or_default())
+                        })
+                        .count();
                     format!(
-                        " /* the prototype has {} parameters; the code sets {} */",
+                        " /* the prototype has {} parameters; the call shows {} */",
                         params.len(),
-                        count
+                        count - unknown
                     )
                 } else {
                     format!(" /* {} */", members::UNCHECKED)
@@ -14347,7 +14359,7 @@ mod tests {
             "    one(rcx, *(uint64_t *)rdx);",
             "    one(rcx, g_180001000);",
             // Fewer values than parameters: none is converted or named.
-            "    three(rcx, rdx) /* the prototype has 3 parameters; the code sets 2 */;",
+            "    three(rcx, rdx) /* the prototype has 3 parameters; the call shows 2 */;",
             "    pr(rcx, rdx, v2);",
             "    set(M_ON, (int)v2, 2, 3, 0xff, (int)v2);",
             // A value no enumerator has; a parameter wider than written.
@@ -14389,6 +14401,51 @@ mod tests {
             &texts[..2],
         );
         assert_eq!(shown[1], "    one(rdi, rsi);", "{shown:#?}");
+    }
+
+    /// A bracket, a comma or a `/*` in a string or a character is none of
+    /// the call's: the note stands behind the list, no text of the image is
+    /// changed, and the arguments count as the source wrote them. A `?` is
+    /// no argument the text shows.
+    #[test]
+    fn literals_do_not_end_an_argument_list() {
+        let prototypes: &[(&str, &str)] = &[
+            ("0x6000", "void one(const char *s)"),
+            (
+                "0x6100",
+                "char *join(char *to, const char *from, long size, int most)",
+            ),
+        ];
+        let shown = flagged_texts(
+            Abi::WIN64,
+            prototypes,
+            &[],
+            0x5000,
+            &[],
+            &[
+                "uint64_t sub_5000(uint64_t rcx, uint64_t rdx) {",
+                "    sub_6100(rcx, \" ) \");",
+                "    sub_6100(rcx, \"a, (b\", 0x100);",
+                "    sub_6100(rcx, \"\\\") /*\", ')', 0xffffffff);",
+                "    sub_6100(rcx, \"[\", ?);",
+                "    sub_6000(\"a, b\");",
+                "    return rcx;",
+                "}",
+            ],
+            None,
+        );
+        assert_eq!(
+            shown[1..6],
+            [
+                "    join(rcx, \" ) \") /* the prototype has 4 parameters; the call shows 2 */;",
+                "    join(rcx, \"a, (b\", 0x100) \
+                 /* the prototype has 4 parameters; the call shows 3 */;",
+                "    join(rcx, \"\\\") /*\", ')', 0xffffffff);",
+                "    join(rcx, \"[\", ?) /* the prototype has 4 parameters; the call shows 2 */;",
+                "    one(\"a, b\");",
+            ],
+            "{shown:#?}"
+        );
     }
 
     /// The texts of other functions: their headers, by entry.

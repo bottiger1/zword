@@ -5529,7 +5529,7 @@ fn objects_by_value_are_never_said_not_to_fit() {
                     "{extension} {name}: {text}"
                 );
                 for accusation in [
-                    "the code sets",
+                    "the call shows",
                     "the code reads 8",
                     "the code passes",
                     "this function returns 8",
