@@ -7736,12 +7736,12 @@ impl Context<'_> {
     /// conversion or call. A value that goes into an address, an index or a
     /// shift count on the way is used whole ([`operand::used_whole`]).
     fn truncated(&self, text: &str, start: usize, end: usize, bytes: u64) -> bool {
-        let indent = text.len() - text.trim_start().len();
-        let (at, from) = if let Some(value) = text.trim_start().strip_prefix("return ") {
+        let first = unconditional(text);
+        let (at, from) = if let Some(value) = text[first..].strip_prefix("return ") {
             let value = value.strip_prefix("/*?*/ ").unwrap_or(value);
-            (indent, text.len() - value.len())
+            (first, text.len() - value.len())
         } else {
-            match text.find(" = ") {
+            match text[first..].find(" = ").map(|at| first + at) {
                 Some(at) => (at, at + 3),
                 None => return false,
             }
@@ -7757,7 +7757,8 @@ impl Context<'_> {
             return false;
         }
         // Without the printer's notes (`/* 0x4010 */`).
-        let (Some(place), Some(rest)) = (without_comments(&text[..at]), without_comments(rest))
+        let (Some(place), Some(rest)) =
+            (without_comments(&text[first..at]), without_comments(rest))
         else {
             return false;
         };
@@ -7773,6 +7774,11 @@ impl Context<'_> {
             operand::integer(spelling)
         } else if place == text[start..end].trim() {
             Some(bytes)
+        } else if let Some((spelling, _)) =
+            (place.split_once(' ')).filter(|(_, name)| is_identifier(name))
+        {
+            // Declared where it is given its first value.
+            operand::integer(spelling)
         } else if let Some((base, field)) = place
             .rsplit_once("->")
             .filter(|(base, _)| is_identifier(base))
@@ -7786,6 +7792,10 @@ impl Context<'_> {
                 .get(place)
                 .filter(|(_, read)| matches!(read, Read::Integer { .. }))
                 .map(|(size, _)| *size)
+                .or_else(|| {
+                    let spelling = self.spellings.get(place)?;
+                    operand::integer(spelling)
+                })
         };
         if !width.is_some_and(|width| width <= bytes) {
             return false;
@@ -11520,6 +11530,23 @@ fn masked(expression: &str, limit: u64) -> bool {
     })
 }
 
+/// Where the statement of `text` starts that a condition in front of it, or
+/// none, decides on: `v1 = v2;` of `if (v3 < 2) v1 = v2;`.
+fn unconditional(text: &str) -> usize {
+    let first = text.len() - text.trim_start().len();
+    let after = || {
+        let at = first
+            + ["if (", "else if ("]
+                .iter()
+                .find(|start| text[first..].starts_with(**start))?
+                .len();
+        let code = operand::code(text)?;
+        let (_, close) = operand::enclosing(&code, at, at).ok()??;
+        text[close + 1..].starts_with(' ').then_some(close + 2)
+    };
+    after().unwrap_or(first)
+}
+
 /// Where the returned expression starts in a line that is a `return`
 /// statement, alone or under a condition (`if (v1 > 3) return v2;`).
 fn returned(text: &str) -> Option<usize> {
@@ -11539,7 +11566,7 @@ fn returned(text: &str) -> Option<usize> {
 /// (with `true`) or `place = expression;` (with `false`), without the
 /// printer's notes.
 fn statement(text: &str) -> Option<(bool, String)> {
-    let text = without_comments(text)?;
+    let text = without_comments(&text[unconditional(text)..])?;
     let body = text.trim().strip_suffix(';')?;
     if let Some(value) = body.strip_prefix("return ") {
         return Some((true, value.trim().to_owned()));
@@ -14915,6 +14942,54 @@ mod tests {
             for expected in ["    case 0:\n", "    case 1: case 4:\n"] {
                 assert!(kept.contains(expected), "{expected}\n{kept}");
             }
+        }
+    }
+
+    /// A parameter whose upper bytes the statement cuts off is the one the
+    /// prototype declares, wherever the cut is: a variable declared with its
+    /// first value or above, a condition in front, a `return`. One that
+    /// another statement uses whole keeps its register.
+    #[test]
+    fn an_int_whose_upper_half_is_cut_off_is_declared_as_one() {
+        let shown = |body: &[&str]| {
+            let mut texts = vec!["uint64_t sub_2000(uint64_t rcx, uint64_t rdx) {"];
+            texts.extend(body);
+            texts.push("}");
+            folded_texts(
+                Abi::WIN64,
+                &[("0x2000", "int f(int *p, int n)")],
+                &[],
+                0x2000,
+                &[],
+                &texts,
+            )
+        };
+        for body in [
+            &["    int32_t v1 = *(int32_t*)rcx + rdx;", "    return v1;"][..],
+            &["    int32_t v1;", "    v1 = rdx;", "    return v1;"],
+            &["    *(uint32_t*)rcx = rdx - 1;", "    return 0;"],
+            &["    if ((uint32_t)rdx == 0) return rdx;", "    return 0;"],
+            &[
+                "    int32_t v1 = 0;",
+                "    if (*(int32_t*)rcx < 9) v1 = rdx;",
+                "    return v1;",
+            ],
+        ] {
+            let shown = shown(body);
+            assert_eq!(shown[0], "int f(int *p, int n) {", "{shown:#?}");
+            assert!(!shown.join("\n").contains("rdx"), "{shown:#?}");
+        }
+        for body in [
+            &["    uint64_t v1 = rdx;", "    return v1;"][..],
+            &["    uint64_t v1;", "    v1 = rdx + 1;", "    return v1;"],
+            // The value decides, not the place.
+            &["    int32_t v1 = rdx / 3;", "    return v1;"],
+            &["    int32_t v1 = rdx < 3;", "    return v1;"],
+            &["    if (rdx == 0) return 1;", "    return 0;"],
+            &["    if (rdx < 9) *(uint32_t*)rcx = 1;", "    return 0;"],
+        ] {
+            let shown = shown(body);
+            assert_ne!(shown[0], "int f(int *p, int n) {", "{shown:#?}");
         }
     }
 
