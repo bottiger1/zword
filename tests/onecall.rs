@@ -13796,6 +13796,82 @@ fn a_value_printed_in_place_of_a_variable_keeps_the_operation_of_64_bits() {
     }
 }
 
+/// An index is what the global was before the call or the store through a
+/// pointer that may change it: the text reads the global no more after that.
+#[test]
+fn an_index_read_from_a_global_is_read_once() {
+    for (file, global, writers) in [
+        ("globals.dll", "g_1800030c0", ["sub_1800010d0(", "*v1 = "]),
+        ("globals_gcc.so", "&at ", ["bump(", "*v1 = "]),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/stack_locals")
+                .join(file),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-globals-{file}"), &bytes);
+        let store = cold.store("store");
+        for name in [
+            "over_a_call",
+            "over_a_pointer",
+            "scaled_over_calls",
+            "address_over_a_call",
+            "in_a_loop",
+            "on_one_arm",
+        ] {
+            let answer = ok(
+                &store,
+                &[
+                    "decompile",
+                    cold.path.as_str(),
+                    name,
+                    "--readable",
+                    "--quiet",
+                ],
+            );
+            let text = answer["pseudocode"].as_str().unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            let written = lines
+                .iter()
+                .rposition(|line| writers.iter().any(|writer| line.contains(writer)))
+                .unwrap_or_else(|| panic!("{file} {name}: {text}"));
+            assert!(
+                lines[..written].iter().any(|line| line.contains(global)),
+                "{file} {name}: {text}"
+            );
+            assert!(
+                !lines[written + 1..]
+                    .iter()
+                    .any(|line| line.contains(global)),
+                "{file} {name}: {text}"
+            );
+        }
+        // The variable is the index, whose values the mask says.
+        for (name, element) in [
+            ("over_a_call", "] = 9;"),
+            ("on_one_arm", "] = 9;"),
+            ("at_once", " & 3] = 9;"),
+        ] {
+            let answer = ok(
+                &store,
+                &[
+                    "decompile",
+                    cold.path.as_str(),
+                    name,
+                    "--readable",
+                    "--quiet",
+                ],
+            );
+            let text = answer["pseudocode"].as_str().unwrap();
+            assert!(
+                text.contains("local_18[4];") && text.contains(element),
+                "{file} {name}: {text}"
+            );
+        }
+    }
+}
+
 /// `tests/fixtures/stack_locals`, whose offsets are those `objdump -d` shows:
 /// the readable view names the slots of `locals.c` as variables with room for
 /// what a callee may reach, and keeps the addresses where the frame's size or

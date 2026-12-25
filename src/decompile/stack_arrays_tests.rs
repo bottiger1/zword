@@ -349,3 +349,116 @@ fn a_store_that_may_be_more_than_a_save_stays() {
     let text = with("*rcx = *(uint32_t*)(rsp - 0x48 + rdx);", &[-0xf, -0x48]);
     assert!(text.contains("= xmm11;"), "{text}");
 }
+
+/// `int i = gi & 3; f(k); a[i] = 9;`: the index was read before the call,
+/// which may write the global, so it stays the variable.
+#[test]
+fn an_index_read_from_memory_stays_where_it_was_read() {
+    let filled = "*(uint128_t*)(rsp - 0x18) = 0;";
+    let store = "*(uint32_t*)(rsp - 0x38 + v1 * 4 + 0x20) = 9;";
+    let end = "return *(uint32_t*)(rsp - 0x18);";
+    for global in ["g_180004028", "gi", "Class::count"] {
+        let load = format!("uint64_t v1 = {global} & 3;");
+        for between in [
+            // A call, stores through a pointer and to the global, and nothing
+            // at all: a load is never repeated.
+            &["use(r8);"][..],
+            &["*rcx = r8;"],
+            &["rcx[2] = r8;"],
+            &["gi = r8;"],
+            &["g_180004028 = r8;"],
+            &["__atomic_store_n(&gi, r8, __ATOMIC_SEQ_CST);"],
+            &["_ReadWriteBarrier();"],
+            &["if (r8 != 0) {", "    use(r8);", "}"],
+            &["while (r8 != 0) {", "    use(r8);", "    r8 = r8 - 1;", "}"],
+            &[],
+        ] {
+            let body = [&[filled, load.as_str()], between, &[store, end]].concat();
+            let text = shown(&body, &[-0x38]);
+            assert!(text.contains(&format!("{}\n", load)), "{text}");
+            assert!(text.contains("    local_18[v1] = 9;\n"), "{text}");
+        }
+    }
+    // The loop writes the global after the store of each turn but the first.
+    let text = shown(
+        &[
+            filled,
+            "uint64_t v1 = gi & 3;",
+            "while (r8 != 0) {",
+            "    *(uint32_t*)(rsp - 0x38 + v1 * 4 + 0x20) = 9;",
+            "    use(r8);",
+            "    r8 = r8 - 1;",
+            "}",
+            end,
+        ],
+        &[-0x38],
+    );
+    assert!(text.contains("        local_18[v1] = 9;\n"), "{text}");
+    // Twice through variables, and what a choice tests.
+    let text = shown(
+        &[
+            filled,
+            "uint32_t v1 = gi & 3;",
+            "uint64_t v2 = (uint64_t)v1 * 4;",
+            "uint64_t v3 = gi > 7 ? 1 : 0;",
+            "use(r8);",
+            "*(uint32_t*)(rsp - 0x18 + v2) = 9;",
+            "*(uint32_t*)(rsp - 0x18 + v3 * 4) = 9;",
+            end,
+        ],
+        &[-0x18],
+    );
+    assert!(text.contains("    local_18[v1] = 9;\n"), "{text}");
+    assert!(text.contains("    local_18[v3] = 9;\n"), "{text}");
+    // An address that was made before the call.
+    let text = shown(
+        &[
+            filled,
+            "uint32_t *v1 = (uint32_t *)(rsp - 0x18 + (uint64_t)(gi & 3) * 4);",
+            "use(r8);",
+            "*v1 = 9;",
+            end,
+        ],
+        &[-0x18],
+    );
+    assert!(text.contains("*v1 = 9;\n"), "{text}");
+    // A variable of the function that is not the global moves.
+    let text = shown(
+        &[filled, "uint64_t v1 = r8 & 3;", "use(rdx);", store, end],
+        &[-0x38],
+    );
+    assert!(text.contains("    local_18[r8 & 3] = 9;\n"), "{text}");
+    // Unless a call has its address.
+    let text = shown(
+        &[
+            filled,
+            "uint32_t v2 = r8;",
+            "use(&v2);",
+            "uint64_t v1 = v2 & 3;",
+            "use(rdx);",
+            store,
+            end,
+        ],
+        &[-0x38],
+    );
+    assert!(text.contains("    local_18[v1] = 9;\n"), "{text}");
+}
+
+/// A call in the loop may write the global that counts its turns.
+#[test]
+fn a_global_counts_no_turns() {
+    for counter in ["gi", "g_180004028"] {
+        let text = shown(
+            &[
+                "*(uint128_t*)(rsp - 0x18) = 0;",
+                &format!("for ({counter} = 0; {counter} < 4; {counter} = {counter} + 1) {{"),
+                &format!("    *(uint32_t*)(rsp - 0x18 + (uint64_t){counter} * 4) = 9;"),
+                "    use(r8);",
+                "}",
+                "return r8;",
+            ],
+            &[-0x18],
+        );
+        assert!(!text.contains(&format!("[{counter}]")), "{text}");
+    }
+}

@@ -123,6 +123,17 @@ impl Value {
         Some(range)
     }
 
+    /// What every value of the sum beside the stack pointer is a multiple of.
+    fn unit(&self) -> i64 {
+        self.terms
+            .iter()
+            .fold(self.constant, |unit, term| match term {
+                Term::Scaled { by, unit: each, .. } => common(unit, by.saturating_mul(*each)),
+                Term::Choice { a, b, .. } => common(common(unit, *a), *b),
+            })
+            .max(1)
+    }
+
     /// The value, unless it is one its type may not hold as it is.
     fn settled(self) -> Option<Value> {
         (self.wide || self.within(LARGEST)).then_some(self)
@@ -508,8 +519,18 @@ impl<'l> Body<'l> {
         Some((at, self.given(at, name)?))
     }
 
+    /// Whether only the statements that name the variable `name` write it:
+    /// one the text declares, whose address nothing has. A global is written
+    /// by calls and through pointers too.
+    fn keeps(&self, name: &str) -> bool {
+        self.types.contains_key(name) && !self.addressed.contains(name)
+    }
+
     /// What `line` gives `name` whenever it runs, and it alone.
     fn given(&self, line: usize, name: &str) -> Option<&str> {
+        if !self.keeps(name) {
+            return None;
+        }
         let (left, right) = self.code[line].trim().split_once(" = ")?;
         let length = left.bytes().rev().take_while(|&byte| word(byte)).count();
         let (before, target) = left.split_at(left.len() - length);
@@ -524,7 +545,7 @@ impl<'l> Body<'l> {
         while let Some(at) = block {
             let text = self.code[at].trim();
             let close = *self.close.get(&at)?;
-            if self.addressed.contains(name) || (at..=close).any(|line| self.label(line)) {
+            if !self.keeps(name) || (at..=close).any(|line| self.label(line)) {
                 return None;
             }
             if text.starts_with("for (") && self.writes(at, name) {
@@ -730,14 +751,22 @@ impl<'l> Body<'l> {
             .flatten()
             .and_then(|(at, text)| {
                 let value = self.value(text, at, depth + 1)?;
+                // A name the text does not declare is memory, which a call or
+                // a store may change (`v1 = g_4028 & 3; f(); a[v1] = 9;`).
                 let moves = value.terms.iter().all(|term| {
                     plain(term.text())
-                        && words(term.text())
-                            .all(|(_, name)| is_type(name) || self.unchanged(name, at, line))
+                        && words(term.text()).all(|(_, name)| {
+                            is_type(name) || self.keeps(name) && self.unchanged(name, at, line)
+                        })
                 });
-                moves.then_some(value)
+                let value = self.convert(value, spelled?)?;
+                if moves {
+                    return Some(value);
+                }
+                // The variable has the values all the same.
+                let (range, unit) = (value.range()?, value.unit());
+                (!value.stack).then(|| known(Some(range), unit))
             })
-            .and_then(|value| self.convert(value, spelled?))
             .filter(|value| value.stack || value.range().is_some());
         match followed {
             Some(mut value) => {
