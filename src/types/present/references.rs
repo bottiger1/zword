@@ -226,23 +226,23 @@ impl Context<'_> {
         // Where the object itself stands: in an argument of a reference.
         let mut objects = Vec::new();
         let mut changes: Vec<Change> = Vec::new();
-        for (from, to, ty) in self.passed_on(&calls, line, &shown) {
-            if names.iter().any(|name| *name == code[from..to])
-                && self
-                    .place(&code[from..to])
+        for (from, to, ty, alone) in self.passed_on(&calls, line, &shown) {
+            // A parameter that is a reference, and what a call returns by
+            // reference, are the object.
+            let within = if names.iter().any(|name| *name == code[from..to]) {
+                self.place(&code[from..to])
                     .and_then(|own| self.referred(&own))
-                    .is_some_and(|own| self.canonical(&own, 0) == self.canonical(&ty, 0))
-            {
-                objects.push((from, to));
-            } else if let Some(within) =
-                self.call_object(&calls, line, &shown, &code, (from, to), &ty)
-            {
+                    .and_then(|own| self.at_start(&own, &ty, alone, 0))
+            } else {
+                self.call_object(&calls, line, &shown, &code, (from, to), (&ty, alone))
+            };
+            if let Some(within) = within {
                 objects.push((from, to));
                 if !within.is_empty() {
                     changes.push((to, to, within));
                 }
             } else {
-                changes.extend(self.object(&code, from, to, &ty));
+                changes.extend(self.object(&code, from, to, &ty, alone));
             }
         }
         // A result that is a reference: `&f(x)` is the address the text
@@ -328,7 +328,7 @@ impl Context<'_> {
             {
                 objects.extend(arms);
             } else {
-                changes.extend(self.object(&code, from, to, result));
+                changes.extend(self.object(&code, from, to, result, true));
             }
         }
         for name in names {
@@ -405,7 +405,8 @@ impl Context<'_> {
         line.tokens
             .iter()
             .filter_map(|token| {
-                let signature = self.callee_signature(called(token)?)?;
+                let callee = called(token)?;
+                let signature = self.callee_signature(callee)?;
                 let refers = signature
                     .params
                     .iter()
@@ -417,22 +418,35 @@ impl Context<'_> {
                     at,
                     after: at + usize::from(token.len),
                     signature,
+                    alone: self.alone(callee),
                 })
             })
             .collect()
     }
 
+    /// Whether the debug information has one function of the name the callee
+    /// is called by. Of several, C++ takes the one for the class of the
+    /// argument, which need not be this one where that is a derived class.
+    fn alone(&self, callee: u64) -> bool {
+        let callee = self.bound_callees.get(&callee).copied().unwrap_or(callee);
+        !self.folded(callee) && globals::one_of_its_name(self.set, callee)
+    }
+
     /// The arguments of `calls` that a callee's prototype takes as
-    /// references, in the text shown, and what they refer to.
+    /// references, in the text shown, what they refer to, and whether the
+    /// callee is the one function of its name ([`Self::alone`]).
     fn passed_on(
         &self,
         calls: &[Referring],
         line: &SourceLine,
         shown: &Shown,
-    ) -> Vec<(usize, usize, Ty)> {
+    ) -> Vec<(usize, usize, Ty, bool)> {
         let mut out = Vec::new();
         for Referring {
-            after, signature, ..
+            after,
+            signature,
+            alone,
+            ..
         } in calls
         {
             let Some(spans) = call_arguments(&line.text, *after) else {
@@ -452,7 +466,7 @@ impl Context<'_> {
                     let lead = code.len() - code.trim_start().len();
                     let end = code.trim_end().len();
                     if lead < end {
-                        out.push((from + lead, from + end, ty));
+                        out.push((from + lead, from + end, ty, *alone));
                     }
                 }
             }
@@ -461,8 +475,9 @@ impl Context<'_> {
     }
 
     /// The argument at `from..to` of `code`, an address, as the `ty` there:
-    /// `*p`, `a.b` for `&a.b`, else `*(T *)` of it.
-    fn object(&self, code: &str, from: usize, to: usize, ty: &Ty) -> Vec<Change> {
+    /// `*p`, `a.b` for `&a.b`, else `*(T *)` of it. `bases` as for
+    /// [`Self::at_start`].
+    fn object(&self, code: &str, from: usize, to: usize, ty: &Ty, bases: bool) -> Vec<Change> {
         let value = &code[from..to];
         if value == "?" {
             return Vec::new();
@@ -470,7 +485,7 @@ impl Context<'_> {
         let single = operand::operators(code, from, to).is_empty();
         if single
             && let Some(place) = value.strip_prefix('&')
-            && let Some(object) = self.object_from(place, ty)
+            && let Some(object) = self.object_from(place, ty, bases)
         {
             let (first, kept) = match object.strip_prefix('*') {
                 Some(pointer) => ("*", pointer),
@@ -490,7 +505,7 @@ impl Context<'_> {
         if single
             && let Some(Ty::Pointer { to: object, .. }) =
                 self.place(value).map(|ty| self.strip(&ty))
-            && let Some(within) = self.at_start(&object, ty, 0)
+            && let Some(within) = self.at_start(&object, ty, bases, 0)
         {
             // `*p`, or the member `p->m` that is at its start.
             return match within.strip_prefix('.') {
@@ -514,11 +529,11 @@ impl Context<'_> {
     /// How the object of type `ty` that begins where the place `place` does
     /// is spelled: `a.b`, the member `a.b.c` at its start, or `a` where `b`
     /// is at the start of `a`.
-    fn object_from(&self, place: &str, ty: &Ty) -> Option<String> {
+    fn object_from(&self, place: &str, ty: &Ty, bases: bool) -> Option<String> {
         let mut place = place;
         loop {
             let found = self.place(place)?;
-            if let Some(within) = self.at_start(&found, ty, 0) {
+            if let Some(within) = self.at_start(&found, ty, bases, 0) {
                 return Some(format!("{place}{within}"));
             }
             if let Some(array) = place.strip_suffix("[0]") {
@@ -538,7 +553,7 @@ impl Context<'_> {
                     return None;
                 };
                 let first = self.first_member(&self.aggregate(&to)?, member, 0)?;
-                return (first && self.at_start(&to, ty, 0).as_deref() == Some(""))
+                return (first && self.at_start(&to, ty, bases, 0).as_deref() == Some(""))
                     .then(|| format!("*{pointer}"));
             }
             place = before.strip_suffix('.')?;
@@ -568,8 +583,10 @@ impl Context<'_> {
 
     /// What of an object of type `found` a reference to `ty` takes that has
     /// the object's address: nothing to add where it is one or `ty` is its
-    /// base, `.m` where the member `m` is one.
-    fn at_start(&self, found: &Ty, ty: &Ty, depth: usize) -> Option<String> {
+    /// base, `.m` where the member `m` is one. An object of a derived class
+    /// stands for its base only with `bases`; a member of a base only where
+    /// the class has no other of the name.
+    fn at_start(&self, found: &Ty, ty: &Ty, bases: bool, depth: usize) -> Option<String> {
         if self.canonical(found, 0) == self.canonical(ty, 0) {
             return Some(String::new());
         }
@@ -580,9 +597,15 @@ impl Context<'_> {
         (def.fields.iter())
             .filter(|field| field.offset == 0 && field.bits.is_none())
             .find_map(|field| {
-                let within = self.at_start(&field.ty, ty, depth + 1)?;
+                let within = self.at_start(&field.ty, ty, bases, depth + 1)?;
                 if field.name.starts_with("__base_") {
-                    return Some(within);
+                    let member = within.trim_start_matches('.').split('.').next()?;
+                    let stands = if member.is_empty() {
+                        bases
+                    } else {
+                        self.one_member(&def, member)
+                    };
+                    return stands.then_some(within);
                 }
                 (!field.name.is_empty() && field.name.bytes().all(|b| word(b.into())))
                     .then(|| format!(".{}{within}", field.name))
@@ -599,7 +622,7 @@ impl Context<'_> {
         shown: &Shown,
         code: &str,
         (from, to): (usize, usize),
-        ty: &Ty,
+        (ty, bases): (&Ty, bool),
     ) -> Option<String> {
         calls.iter().find_map(|call| {
             let at = shown.place(call.at, line)?;
@@ -609,7 +632,7 @@ impl Context<'_> {
                 return None;
             }
             let (_, close) = operand::enclosing(code, open + 1, open + 1).ok()??;
-            (close + 1 == to).then(|| self.at_start(&returned, ty, 0))?
+            (close + 1 == to).then(|| self.at_start(&returned, ty, bases, 0))?
         })
     }
 
@@ -682,6 +705,8 @@ struct Referring {
     at: usize,
     after: usize,
     signature: Signature,
+    /// See [`Context::alone`].
+    alone: bool,
 }
 
 /// Whether what follows `before` is a statement of its own, whose value

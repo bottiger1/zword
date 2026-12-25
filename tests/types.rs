@@ -2300,7 +2300,9 @@ fn what_is_read_before_an_object_is_made_is_not_of_it() {
 /// `typed_starts`: an object that begins where the place the text names does
 /// is given to a reference as itself, a base of it as the object, and what a
 /// callee returns by reference as the call. Another type at the same address
-/// stays a cast.
+/// stays a cast, and so does what C++ would read as another object or give to
+/// another function: a member the class hides, and the base of an object where
+/// the function has an overload.
 #[test]
 fn an_object_at_the_start_of_a_place_is_given_by_name() {
     let scratch = fixtures::Scratch::new("types-starts");
@@ -2328,11 +2330,31 @@ fn an_object_at_the_start_of_a_place_is_given_by_name() {
                 "of_picked_as",
                 "changes(*(const struct Held *)&pick(*a, *b, (int)which))",
             ),
+            ("ref_value", "far_off(h.value)"),
+            ("ref_whole", "changes(h)"),
+            ("ref_mark", "far_off(m)"),
+            // `n->pos` is another member, `t->at` no one of the two.
+            ("hidden", "far_off(*(const struct Point *)n)"),
+            ("hiding", "far_off(n->pos)"),
+            ("hidden_ref", "far_off(*(const struct Point *)&n)"),
+            (
+                "hidden_picked",
+                "far_off(*(const struct Point *)&pick_named(*a, *b, (int)which))",
+            ),
+            ("first_of_two", "far_off(*(const struct Point *)t)"),
+            // `feed(*d)` calls the function for a `Dog`.
+            ("fed_as_animal", "feed(*(const struct Animal *)d)"),
+            ("fed_as_dog", "feed(*d)"),
+            ("fed_inside", "feed(*(const struct Animal *)&p->dog)"),
+            ("fed_ref", "feed(*(const struct Animal *)&d)"),
         ] {
             let text = text(name).replace(" /* arguments inferred */", "");
             assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
         }
     }
+    // A PDB lists all a class declares; DWARF may leave out what hides it.
+    let text = msvc("inherited");
+    assert!(text.contains("far_off(p->pos)"), "{text}");
 }
 
 /// `typed_results`: a callee that returns `T &` gives an address, which C
