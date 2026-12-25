@@ -169,3 +169,34 @@ fn a_number_passed_twice_is_shown_twice() {
         "{compared}"
     );
 }
+
+/// 16 bytes of read-only data are the numbers the source copies; a section
+/// the program may write holds what it wrote last.
+#[test]
+fn a_copied_constant_shows_its_values() {
+    let store = fixtures::Scratch::new("float_results_constants");
+    let copied = text(&store.0, "copy_constants");
+    for value in [
+        "(uint128_t)_mm_setr_ps(0.0f, 0.0f, 1.0f, 0.0f) /* 0x",
+        "(uint128_t)_mm_setr_ps(0.5f, -2.0f, 0.1f, 3.0f) /* 0x",
+        "(uint128_t)_mm_setr_pd(0.1, 4.0) /* 0x",
+        "(uint128_t)_mm_setr_epi32(1, 2, 3, 4) /* 0x",
+    ] {
+        assert!(copied.contains(value), "{value}\n{copied}");
+    }
+    assert!(!copied.contains("&g_"), "{copied}");
+    let writable = text(&store.0, "copy_writable");
+    assert!(writable.contains("= *(uint128_t*)&g_"), "{writable}");
+    assert!(!writable.contains("_mm_set"), "{writable}");
+}
+
+/// The import table binds `atof`, which is declared to return a `double`:
+/// the call gives it, and that is no guess.
+#[test]
+fn a_declared_number_is_the_value_of_the_call() {
+    let store = fixtures::Scratch::new("float_results_declared");
+    let twice = text(&store.0, "parsed_twice");
+    assert!(twice.contains("double v1 = atof("), "{twice}");
+    assert!(!twice.contains("__result_xmm0"), "{twice}");
+    assert!(!twice.contains("/*~*/"), "{twice}");
+}

@@ -1624,6 +1624,43 @@ pub(super) fn vector_constant(constant: u128, want: Domain) -> String {
     }
 }
 
+/// The vector with the bits `constant` that is only copied, so that no
+/// instruction says what its lanes are: numbers where they are ordinary
+/// ones in all lanes, `float` or `double` by which are written shorter
+/// (`1.0` is `1.875f` in the upper half of its bits), integers otherwise.
+/// The bits are the same whichever is taken.
+pub(super) fn copied_constant(constant: u128) -> String {
+    let digits = |bits: u16| {
+        (0..128 / bits)
+            .map(|lane| (constant >> (lane * bits)) & ((1u128 << bits) - 1))
+            .filter(|&lane| lane != 0)
+            .map(|lane| {
+                let size = if bits == 32 {
+                    f64::from(f32::from_bits(lane as u32)).abs()
+                } else {
+                    f64::from_bits(lane as u64).abs()
+                };
+                let ordinary = size == 0.0 || (1e-9..1e18).contains(&size);
+                ordinary
+                    .then(|| super::float::float_literal(lane, bits))
+                    .flatten()
+                    .map(|text| text.trim_end_matches('f').len())
+            })
+            .collect::<Option<Vec<_>>>()
+            .and_then(|lengths| lengths.into_iter().max())
+    };
+    // The sign bits of two `double`s are no numbers of four `float`s.
+    let signs = constant & !(1 << 127 | 1 << 63) == 0;
+    let want = match (digits(32), digits(64)) {
+        _ if signs => Domain::Pd,
+        (Some(single), Some(double)) if double < single => Domain::Pd,
+        (Some(_), _) => Domain::Ps,
+        (None, Some(_)) => Domain::Pd,
+        (None, None) => Domain::Si,
+    };
+    vector_constant(constant, want)
+}
+
 /// The vector type a move mask of lanes of `lane_bits` reads.
 fn move_mask_domain(lane_bits: u16) -> Option<Domain> {
     match lane_bits {
@@ -2246,6 +2283,44 @@ pub(super) fn low_lane_source(
 mod tests {
     use super::integer_intrinsic;
     use crate::ir::PackedBinaryOp;
+
+    /// The bits of a constant that is only copied, by the numbers they are.
+    #[test]
+    fn a_copied_constant_shows_ordinary_numbers() {
+        let singles = |lanes: [f32; 4]| {
+            (0..4).fold(0, |all, lane| {
+                all | u128::from(lanes[lane].to_bits()) << (32 * lane)
+            })
+        };
+        let doubles =
+            |low: f64, high: f64| u128::from(low.to_bits()) | u128::from(high.to_bits()) << 64;
+        for (constant, text) in [
+            (
+                singles([0.0, 0.0, 1.0, 0.0]),
+                "_mm_setr_ps(0.0f, 0.0f, 1.0f, 0.0f)",
+            ),
+            (
+                singles([0.0, 1.0, 0.0, 0.0]),
+                "_mm_setr_ps(0.0f, 1.0f, 0.0f, 0.0f)",
+            ),
+            (singles([0.5; 4]), "_mm_set1_ps(0.5f)"),
+            (
+                singles([-0.0, 1.0, 0.0, 0.0]),
+                "_mm_setr_ps(-0.0f, 1.0f, 0.0f, 0.0f)",
+            ),
+            (doubles(1.0, 0.0), "_mm_setr_pd(1.0, 0.0)"),
+            (doubles(0.1, 0.1), "_mm_set1_pd(0.1)"),
+            (doubles(-0.0, -0.0), "_mm_set1_pd(-0.0)"),
+            (singles([-0.0; 4]), "_mm_set1_ps(-0.0f)"),
+            (
+                0x0000_0004_0000_0003_0000_0002_0000_0001,
+                "_mm_setr_epi32(1, 2, 3, 4)",
+            ),
+            (singles([f32::NAN; 4]), "_mm_set1_epi32(0x7fc00000)"),
+        ] {
+            assert_eq!(super::copied_constant(constant), text);
+        }
+    }
 
     #[test]
     fn the_sse4_integer_operations_have_their_intrinsics() {

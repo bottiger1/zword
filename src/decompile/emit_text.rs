@@ -3700,14 +3700,19 @@ impl Printer<'_> {
         // A vector of read-only data: its value, with its address.
         if lane.is_none()
             && bits == 128
-            && let Some(domain) = self.deref_vector
             && matches!(value.op, Op::Load { .. })
             && let Some(constant) = self.function.read_only.get(&id).copied()
+            && let domain = self.deref_vector
+            && (domain.is_some() || self.floats)
         {
             self.deref_vector = None;
             self.read_only_literal = true;
             self.cite(line, address);
-            let text = vector::vector_constant(constant, domain);
+            let text = match domain {
+                Some(domain) => vector::vector_constant(constant, domain),
+                None if constant == 0 => "0".to_owned(),
+                None => format!("(uint128_t){}", vector::copied_constant(constant)),
+            };
             self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
             if let Some(address) = self.constant_address(address) {
                 let _ = write!(line.text, " /* {address:#x} */");

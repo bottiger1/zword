@@ -1,7 +1,7 @@
 // Results and arguments in XMM registers: what a function returns where its
 // paths leave different things in XMM0, what a call through a table takes
 // where two registers of a position hold a value, and constants of 16 bytes.
-#include <xmmintrin.h>
+#include <emmintrin.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -117,6 +117,14 @@ API void reset(Matrix *m, Row *extra) {
     *m = unit;
     const Row other = {{0.5f, -2.0f, 0.1f, 3.0f}};
     *extra = other;
+}
+
+// Copies of constants the compiler keeps as 16 bytes of read-only data.
+API void copy_constants(float *to) {
+    _mm_storeu_ps(to, _mm_setr_ps(0.0f, 0.0f, 1.0f, 0.0f));
+    _mm_storeu_ps(to + 4, _mm_setr_ps(0.5f, -2.0f, 0.1f, 3.0f));
+    _mm_storeu_pd((double *)to + 4, _mm_setr_pd(0.1, 4.0));
+    _mm_storeu_si128((__m128i *)to + 3, _mm_setr_epi32(1, 2, 3, 4));
 }
 
 __declspec(align(16)) float writable[4] = {1.0f, 2.0f, 3.0f, 4.0f};
