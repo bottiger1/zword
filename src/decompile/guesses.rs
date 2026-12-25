@@ -382,6 +382,7 @@ pub fn apply_framed_with(
 ) -> Guesses {
     let mut guesses = prior.clone();
     if whole {
+        crate::types::present::wide::own_lines(lines);
         tidy_declarations(lines);
         // The stack's arrays read what a loop counts.
         guesses.add(Candidate::CountedLoop, counted_loops(lines));

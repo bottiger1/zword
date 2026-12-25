@@ -106,6 +106,7 @@ mod signed;
 mod stack;
 mod sums;
 mod virtuals;
+pub(crate) mod wide;
 
 /// One replacement of a byte range of a stored line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1762,6 +1763,8 @@ fn apply_under(
     // Only the return type of the stored header replaced.
     let mut return_shown = false;
     let mut header_line = None;
+    let readable = neighbours.is_some_and(|neighbours| neighbours.readable());
+    let mut wide_stores = Vec::new();
     for (index, line) in lines.iter().enumerate() {
         let mut line_edits = Vec::new();
         if !header_done
@@ -1802,6 +1805,10 @@ fn apply_under(
                 (function.len() == lines.len()).then_some(index),
             );
             context.line(line, &mut line_edits);
+            // The readable view alone writes a store as several.
+            if readable && let Some(wide) = context.wide_store(line) {
+                wide_stores.push((edits.len(), wide));
+            }
             context.leave_types(before);
             if !header_done
                 && let Some((_, sig, source)) = &signature
@@ -1933,6 +1940,9 @@ fn apply_under(
     for (line, edits) in lines.iter().zip(&mut edits) {
         context.enum_conversions(line, labels, edits);
         context.byte_conversions(line, edits);
+    }
+    for (index, wide) in &wide_stores {
+        wide::show(wide, &lines[*index].text, &mut edits[*index]);
     }
     // A `float` or `double` parameter every read of which shows it is no
     // register the caller left: the `// assumes:` line no longer says so,
@@ -8067,9 +8077,14 @@ impl Context<'_> {
         };
         let read = self.read_of(spelling);
         let place = (found.start, found.end);
-        let (member, member_ty) = self.reading(text, place, read, |context| {
+        let found_member = self.reading(text, place, read, |context| {
             context.member(&base_text, &pointee, access.offset, bytes)
-        })?;
+        });
+        let Some((member, member_ty)) = found_member else {
+            let bytes = (access.offset, bytes);
+            let shown = self.part_place(text, place, &base_text, &pointee, bytes, spelling)?;
+            return Some(part_edit(text, shown));
+        };
         if spelling.ends_with('*') && !matches!(self.strip(&member_ty), Ty::Pointer { .. }) {
             return None;
         }
@@ -8153,10 +8168,15 @@ impl Context<'_> {
         } else {
             shown
         };
-        let (member, member_ty) = self.reading(text, (start, end), Some(read), |context| {
-            context.member(&base_text, &pointee, offset, size)
-        })?;
         let spelled = declared_spelling(size, read);
+        let found = self.reading(text, (start, end), Some(read), |context| {
+            context.member(&base_text, &pointee, offset, size)
+        });
+        let Some((member, member_ty)) = found else {
+            let (place, bytes) = ((start, end), (offset, size));
+            let shown = self.part_place(text, place, &base_text, &pointee, bytes, &spelled)?;
+            return Some(part_edit(text, shown));
+        };
         let shown = self.exact(text, start, end, member, &member_ty, read, &spelled)?;
         Some(LineEdit {
             start,
@@ -8165,6 +8185,17 @@ impl Context<'_> {
             kind: "field",
             was: text[start..end].to_owned(),
         })
+    }
+}
+
+/// The edit that shows [`Context::part_place`].
+fn part_edit(text: &str, (start, end, shown): (usize, usize, String)) -> LineEdit {
+    LineEdit {
+        start,
+        end,
+        text: shown,
+        kind: "field",
+        was: text[start..end].to_owned(),
     }
 }
 

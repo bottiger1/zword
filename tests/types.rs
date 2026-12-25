@@ -2591,6 +2591,59 @@ fn a_width_that_decides_a_value_stays() {
     assert!(!store.contains(counter), "{down}");
 }
 
+/// `typed_wide`, the readable view: one store of a constant over two members
+/// is what each of them is given. With a byte no member has, a bit-field or a
+/// union among its bytes it stays one store.
+#[test]
+fn a_constant_over_several_members_is_given_to_each() {
+    let scratch = fixtures::Scratch::new("types-wide");
+    let [msvc, gcc] = both_images_as(&scratch.0, "wide", true);
+    for (image, text) in [("msvc", &msvc), ("gcc", &gcc)] {
+        let stores = |name: &str| -> Vec<String> {
+            let text = text(name);
+            let body = text.split_once(") {\n").expect("a body").1;
+            body.lines()
+                .map(str::trim)
+                .filter(|line| line.contains("->") && !line.contains("->id"))
+                .map(str::to_owned)
+                .collect()
+        };
+        let cases: [(&str, &[&str]); 8] = [
+            ("clear_pair", &["j->first = j->last = 0;"]),
+            ("clear_floats", &["j->scale = j->shift = 0.0f;"]),
+            ("both_unset", &["j->first = j->last = -1;"]),
+            ("one_scale", &["j->scale = 1.0f;", "j->shift = 0.0f;"]),
+            (
+                "small_ones",
+                &["j->on = 1;", "j->dirty = 0;", "j->kind = -1;"],
+            ),
+            ("clear_gap", &["*(uint64_t*)&g->size = 0;"]),
+            ("clear_bits", &["*(uint64_t*)&b->size = 0;"]),
+            ("clear_either", &["*(uint64_t*)&e->size = 0;"]),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(stores(name), expected, "{image} {name}");
+        }
+        // g++ tests one byte: `test byte ptr [rdi + 0x21], 0x40`.
+        let flagged = text("flagged");
+        assert!(
+            flagged.contains("(j->flags & 0x4000)"),
+            "{image}:\n{flagged}"
+        );
+    }
+    // g++ clears both pointers with one register, each has its statement.
+    let links = gcc("clear_links");
+    assert!(
+        links.contains("    j->next = 0;\n    j->prev = 0;\n"),
+        "{links}"
+    );
+    let table = msvc("clear_table");
+    assert!(
+        table.contains("    tables[2].from = tables[2].to = 0;"),
+        "{table}"
+    );
+}
+
 /// `typed_loads`: a value loaded from a member is of the type the member is
 /// declared with, the member of a union the one the bytes are read as, and a
 /// computed address in a global array the element. Where the code reads
