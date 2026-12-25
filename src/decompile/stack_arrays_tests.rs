@@ -6,6 +6,11 @@ use super::super::stack_floor::StackFacts;
 /// The readable text of `body`, a function whose frame is 0x48 bytes and
 /// that has the stack addresses `addresses` in registers.
 fn shown(body: &[&str], addresses: &[i64]) -> String {
+    shown_unwound(body, addresses, &[])
+}
+
+/// [`shown`], for an image whose unwind data names the saves `unwound`.
+fn shown_unwound(body: &[&str], addresses: &[i64], unwound: &[(i64, &str)]) -> String {
     let mut lines = vec!["uint32_t f(uint32_t *rcx, uint64_t rdx, uint32_t r8) {".to_owned()];
     lines.extend(body.iter().map(|line| format!("    {line}")));
     lines.push("}".to_owned());
@@ -14,6 +19,10 @@ fn shown(body: &[&str], addresses: &[i64]) -> String {
         microsoft: true,
         lowest: -0x48,
         addresses: addresses.iter().copied().collect(),
+        unwound: unwound
+            .iter()
+            .map(|(slot, register)| (*slot, (*register).to_owned()))
+            .collect(),
         ..StackFacts::default()
     };
     apply_framed_with(
@@ -233,4 +242,110 @@ fn a_sum_that_may_wrap_is_no_index() {
         let text = shown(&[&line], &[-0x28]);
         assert!(!text.contains("local_"), "{text}");
     }
+}
+
+/// `for (n = 4, m = 1; ; ) { if (r8 & m) *rcx = a[i]; ... }` as MSVC turns
+/// it: `v1` counts bytes, `v2` the turns left.
+#[test]
+fn a_variable_that_counts_bytes_is_divided() {
+    let body = |leave: &str| {
+        shown(
+            &[
+                "uint32_t v1, v2;",
+                "*(uint32_t*)(rsp - 0x38) = 0;",
+                "*(uint32_t*)(rsp - 0x34) = 1;",
+                "*(uint32_t*)(rsp - 0x30) = 2;",
+                "*(uint32_t*)(rsp - 0x2c) = 3;",
+                "v1 = 0;",
+                "v2 = 4;",
+                "while (true) {",
+                "    *rcx = *(uint32_t*)(rsp - 0x38 + v1);",
+                "    v1 = v1 + 4;",
+                leave,
+                "    v2 = v2 - 1;",
+                "}",
+                "return r8;",
+            ],
+            &[-0x38],
+        )
+    };
+    let text = body("    if (v2 == 1) break;");
+    for line in ["uint32_t local_38[4];\n", "*rcx = local_38[v1 / 4];\n"] {
+        assert!(text.contains(line), "{line}{text}");
+    }
+    // Something else ends it: nothing bounds the bytes.
+    let text = body("    if (*rcx == 1) break;");
+    assert!(!text.contains("v1 / 4"), "{text}");
+    // Never one at the test: 4, 1 - 3 and down.
+    let text = body("    if (v2 == 5) break;");
+    assert!(!text.contains("v1 / 4"), "{text}");
+}
+
+/// A load that steps by bytes no element starts at is no element.
+#[test]
+fn a_variable_that_counts_odd_bytes_is_not_divided() {
+    let text = shown(
+        &[
+            "uint32_t v1;",
+            "*(uint32_t*)(rsp - 0x38) = 0;",
+            "*(uint32_t*)(rsp - 0x34) = 1;",
+            "for (v1 = 0; (int32_t)v1 < 5; v1 = v1 + 2) {",
+            "    *rcx = *(uint32_t*)(rsp - 0x38 + v1);",
+            "}",
+            "return r8;",
+        ],
+        &[-0x38],
+    );
+    assert!(!text.contains("v1 / 4"), "{text}");
+}
+
+/// A function that saves `xmm11` and indexes an array whose base the
+/// compiler took inside the slot of the save.
+const SAVING: [&str; 6] = [
+    "uint32_t i;",
+    "*(uint128_t*)(rsp - 0x18) = xmm11;",
+    "for (i = 0; (int32_t)i < 3; i = i + 1) {",
+    "    *(uint32_t*)(rsp - 0xf + (uint64_t)i * 4 - 0x29) = r8;",
+    "}",
+    "return *(uint32_t*)(rsp - 0x34);",
+];
+
+#[test]
+fn a_save_the_unwind_data_names_is_left_out() {
+    let text = shown_unwound(&SAVING, &[-0xf], &[(-0x18, "xmm11")]);
+    assert!(text.contains("uint32_t local_38[3];\n"), "{text}");
+    assert!(!text.contains("= xmm11"), "{text}");
+    assert!(
+        text.contains("// assumes: saves of xmm11 not shown"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_store_that_may_be_more_than_a_save_stays() {
+    // The unwind data names no save, one of another register, or one in
+    // another slot.
+    for unwound in [&[][..], &[(-0x18, "xmm10")], &[(-0x28, "xmm11")]] {
+        let text = shown_unwound(&SAVING, &[-0xf], unwound);
+        assert!(text.contains("= xmm11;"), "{text}");
+        assert!(!text.contains("saves of"), "{text}");
+    }
+    let with = |line: &str, addresses: &[i64]| {
+        let mut body = SAVING.to_vec();
+        body.insert(5, line);
+        shown_unwound(&body, addresses, &[(-0x18, "xmm11")])
+    };
+    // Read in part, written again, given away, or below an object that was.
+    for (line, addresses) in [
+        ("*rcx = *(uint32_t*)(rsp - 0x14);", &[-0xf][..]),
+        ("*(uint32_t*)(rsp - 0x10) = 0;", &[-0xf]),
+        ("sub_1400(rsp - 0x18);", &[-0xf, -0x18]),
+        ("*(uint32_t*)(rsp - 0x18 + rdx) = 0;", &[-0xf, -0x18]),
+    ] {
+        let text = with(line, addresses);
+        assert!(text.contains("= xmm11;"), "{line}: {text}");
+    }
+    // An index that nothing bounds may reach it from below.
+    let text = with("*rcx = *(uint32_t*)(rsp - 0x48 + rdx);", &[-0xf, -0x48]);
+    assert!(text.contains("= xmm11;"), "{text}");
 }

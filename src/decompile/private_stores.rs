@@ -26,6 +26,11 @@ const LEFT: [&str; 2] = [
     " read as the caller left it; no parameter carries it",
 ];
 
+/// What follows the registers whose saves are left out.
+const SAVES: &str = " not shown, as the unwind data names these stores and assuming each \
+     call reaches only the objects it is handed and an access through a computed \
+     stack address stays in the object it starts from";
+
 /// What the one store of a line is, when only the compiler's own code reads
 /// the slot back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,12 +211,7 @@ fn routine(
         );
     }
     if !registers.is_empty() {
-        clauses.push(format!(
-            "saves of {} not shown, as the unwind data names these stores and assuming each \
-             call reaches only the objects it is handed and an access through a computed \
-             stack address stays in the object it starts from",
-            registers.join(", ")
-        ));
+        clauses.push(saves_clause(&registers.join(", ")));
     }
     clauses.extend(states.iter().map(|offset| {
         format!(
@@ -396,6 +396,18 @@ fn still_read(
     shown: &[Option<String>],
     declaration: usize,
 ) -> String {
+    reading(clauses, |register| {
+        stored
+            .iter()
+            .zip(shown)
+            .skip(declaration + 1)
+            .any(|(line, shown)| shown.is_some() && names(&line.text, register))
+    })
+}
+
+/// `clauses` whose list of the registers the text reads has only those that
+/// are `read`.
+fn reading(clauses: &str, read: impl Fn(&str) -> bool) -> String {
     let Some((end, left)) = LEFT
         .iter()
         .find_map(|left| Some((clauses.find(left)?, left)))
@@ -405,13 +417,7 @@ fn still_read(
     let start = clauses[..end].rfind("; ").map_or(0, |at| at + 2);
     let read: Vec<&str> = clauses[start..end]
         .split(", ")
-        .filter(|register| {
-            stored
-                .iter()
-                .zip(shown)
-                .skip(declaration + 1)
-                .any(|(line, shown)| shown.is_some() && names(&line.text, register))
-        })
+        .filter(|register| read(register))
         .collect();
     let (before, after) = (&clauses[..start], &clauses[end + left.len()..]);
     if read.is_empty() {
@@ -420,4 +426,34 @@ fn still_read(
     }
     let left = LEFT[usize::from(read.len() == 1)];
     format!("{before}{}{left}{after}", read.join(", "))
+}
+
+/// The clause that says why the saves of `registers` are not in the text.
+fn saves_clause(registers: &str) -> String {
+    format!("saves of {registers}{SAVES}")
+}
+
+/// Says in the header of the function declared at `declaration` that the
+/// saves of `registers` were left out of `lines`.
+pub(super) fn say_saved(lines: &mut Vec<String>, declaration: usize, registers: &[String]) {
+    let body = &lines[declaration + 1..];
+    let read = |register: &str| body.iter().any(|line| names(line, register));
+    let header = lines[..declaration]
+        .iter()
+        .position(|line| line.starts_with(ASSUMES));
+    let text = header.map_or("", |at| &lines[at][ASSUMES.len()..]);
+    let text = reading(text, read);
+    let added = registers.join(", ");
+    let text = if let Some(end) = text.find(SAVES) {
+        format!("{}, {added}{}", &text[..end], &text[end..])
+    } else if text.is_empty() {
+        saves_clause(&added)
+    } else {
+        format!("{text}; {}", saves_clause(&added))
+    };
+    let line = format!("{ASSUMES}{text}");
+    match header {
+        Some(at) => lines[at] = line,
+        None => lines.insert(declaration, line),
+    }
 }

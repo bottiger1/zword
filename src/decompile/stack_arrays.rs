@@ -41,6 +41,8 @@ enum Term {
         text: String,
         by: i64,
         range: Option<(i64, i64)>,
+        /// What every value of it is a multiple of.
+        unit: i64,
         /// Whether `text` has to be in parentheses beside an operator.
         compound: bool,
     },
@@ -515,8 +517,9 @@ impl<'l> Body<'l> {
             .then(|| right.strip_suffix(';'))?
     }
 
-    /// The values `name` takes at `line` as the counter of a loop around it.
-    fn counter(&self, name: &str, line: usize) -> Option<(i64, i64)> {
+    /// The values `name` takes at `line` as the counter of a loop around it:
+    /// from and up to, and what all are a multiple of.
+    fn counter(&self, name: &str, line: usize) -> Option<(i64, i64, i64)> {
         let mut block = self.inside[line];
         while let Some(at) = block {
             let text = self.code[at].trim();
@@ -531,9 +534,7 @@ impl<'l> Body<'l> {
                     .flatten();
             }
             if (at + 1..close).any(|line| self.writes(line, name)) {
-                return (text == "do {")
-                    .then(|| self.do_range(at, close, name, line))
-                    .flatten();
+                return self.turned(at, close, name, line);
             }
             block = self.inside[at];
         }
@@ -541,7 +542,7 @@ impl<'l> Body<'l> {
     }
 
     /// `for (i = 0; (int32_t)i < 3; i = i + 1) {`.
-    fn for_range(&self, text: &str, name: &str) -> Option<(i64, i64)> {
+    fn for_range(&self, text: &str, name: &str) -> Option<(i64, i64, i64)> {
         let head = text.strip_prefix("for (")?.strip_suffix(") {")?;
         let mut parts = head.split(';').map(str::trim);
         let (start, test, step) = (parts.next()?, parts.next()?, parts.next()?);
@@ -566,7 +567,7 @@ impl<'l> Body<'l> {
         {
             return None;
         }
-        match operator {
+        let (low, high) = match operator {
             "<" if up > 0 && first < last => Some((first, last - 1)),
             "<=" if up > 0 && first <= last => Some((first, last)),
             "!=" if up == 1 && first < last => Some((first, last - 1)),
@@ -575,7 +576,8 @@ impl<'l> Body<'l> {
             ">=" if up == -1 && first >= last && (signed || last > 0) => Some((last, first)),
             "!=" if up == -1 && first > last => Some((last + 1, first)),
             _ => None,
-        }
+        }?;
+        Some((low, high, common(first, up)))
     }
 
     /// The only line of the loop `at..close` that writes `name`, in none of
@@ -589,57 +591,99 @@ impl<'l> Body<'l> {
         Some((line, self.given(line, name)?))
     }
 
-    /// Whether each turn of the loop `at..close` adds one to `name`: the
-    /// line that does, from which on it is one more.
-    fn counts(&self, at: usize, close: usize, name: &str) -> Option<usize> {
+    /// What each turn of the loop `at..close` adds to `name`, and the line
+    /// that does.
+    fn counts(&self, at: usize, close: usize, name: &str) -> Option<(usize, i64)> {
         let (line, value) = self.step(at, close, name)?;
-        if value == format!("{name} + 1") {
-            return Some(line);
+        if let Some((from, by)) = stepped(value) {
+            return (from == name).then_some((line, by));
         }
+        // Through another variable, `v4 = v2 + 1; ...; v2 = v4;`.
         let (before, next) = self.step(at, close, value)?;
-        (before < line && next == format!("{name} + 1")).then_some(line)
+        let (from, by) = stepped(next)?;
+        (before < line && from == name).then_some((line, by))
     }
 
-    /// `do { ...; v = v + 1; } while ((int32_t)v < 3);`.
-    fn do_range(&self, at: usize, close: usize, name: &str, line: usize) -> Option<(i64, i64)> {
-        // The test may be skipped to.
-        if (at + 1..close).any(|line| self.code[line].trim() == "continue;") {
+    /// The values `name` takes at `line` in the loop `at..close`, each turn
+    /// of which adds the same to it: `do { ...; v = v + 1; } while
+    /// ((int32_t)v < 3);` or `while (true) { ...; v = v + 4; if (w == 1)
+    /// break; w = w - 1; }`.
+    fn turned(&self, at: usize, close: usize, name: &str, line: usize) -> Option<(i64, i64, i64)> {
+        // What follows a `continue` is skipped.
+        if (at + 1..close).any(|line| self.code[line].contains("continue;")) {
             return None;
         }
-        let stepped = self.counts(at, close, name)?;
-        let first = |name: &str| -> Option<i64> {
-            let (from, value) = self.definition_before(at, name)?;
-            (from < at).then(|| constant(value)).flatten()
+        let (at_step, by) = self.counts(at, close, name)?;
+        let first = |name: &str| {
+            let (_, value) = self.definition_before(at, name)?;
+            constant(value).filter(|value| (0..=LARGEST / 2).contains(value))
         };
         let start = first(name)?;
-        let test = self.code[close].trim();
-        let test = test.strip_prefix("} while (")?.strip_suffix(");")?;
+        // The turns after the first, by one test in the loop's own block
+        // that ends it.
+        let turns = match self.code[at].trim() {
+            "do {" => {
+                let test = self.code[close].trim();
+                let test = test.strip_prefix("} while (")?.strip_suffix(");")?;
+                self.turns(at, close, close, test, true, &first)
+            }
+            "while (true) {" => (at + 1..close)
+                .filter(|&line| self.inside[line] == Some(at))
+                .find_map(|line| {
+                    let test = self.code[line].trim();
+                    let test = test.strip_prefix("if (")?.strip_suffix(") break;")?;
+                    self.turns(at, close, line, test, false, &first)
+                }),
+            _ => None,
+        }?;
+        let start = if line > at_step { start + by } else { start };
+        let end = turns.checked_mul(by)?.checked_add(start)?;
+        let (low, high) = (start.min(end), start.max(end));
+        (low >= 0 && high <= LARGEST).then(|| (low, high, common(start, by)))
+    }
+
+    /// How often the loop `at..close` turns again at most, where `test` at
+    /// `line` is what it goes on for (`on`) or ends at.
+    fn turns(
+        &self,
+        at: usize,
+        close: usize,
+        line: usize,
+        test: &str,
+        on: bool,
+        first: &dyn Fn(&str) -> Option<i64>,
+    ) -> Option<i64> {
         let (tested, operator, last) = test_of(test)?;
         let tested = tested.trim_start_matches("(int32_t)");
-        // The counter in the test: itself, or what it is given.
-        let counter = if self.counts(at, close, tested).is_some() {
-            tested
-        } else {
-            let (_, value) = self.step(at, close, tested)?;
-            let counter = value.strip_suffix(" + 1")?;
-            let line = self.counts(at, close, counter)?;
-            (self.step(at, close, tested)?.0 < line).then_some(counter)?
-        };
-        let from = first(counter)?;
-        if !(0..=LARGEST / 2).contains(&start)
-            || !(0..=LARGEST / 2).contains(&from)
-            || !(0..=0x10000).contains(&last)
-        {
+        if !(0..=0x10000).contains(&last) {
             return None;
         }
-        // The turns after the first.
-        let turns = match operator {
-            "<" => (last - from - 1).max(0),
-            "!=" if from < last => last - from - 1,
-            _ => return None,
+        // Its value at the first test and what each turn adds.
+        let (value, by) = match self.counts(at, close, tested) {
+            Some((step, by)) => (first(tested)? + if step < line { by } else { 0 }, by),
+            // A variable given the counter's next value.
+            None => {
+                let (given, value) = self.step(at, close, tested)?;
+                let (counter, more) = stepped(value)?;
+                let (step, by) = self.counts(at, close, counter)?;
+                if given > line {
+                    return None;
+                }
+                let passed = if step < given { by } else { 0 };
+                (first(counter)? + more + passed, by)
+            }
         };
-        let past = i64::from(line > stepped);
-        Some((start + past, start + turns + past))
+        if value < 0 {
+            return None;
+        }
+        match (operator, on) {
+            ("<", true) if by > 0 => Some(((last - value).max(0) + by - 1) / by),
+            ("!=", true) | ("==", false) => {
+                let left = last - value;
+                (left % by == 0 && left / by >= 0).then_some(left / by)
+            }
+            _ => None,
+        }
     }
 
     /// What `name` is when the loop at `at` starts.
@@ -667,18 +711,19 @@ impl<'l> Body<'l> {
         let spelled = self.types.get(name).map(String::as_str);
         let pointer = spelled.is_some_and(|spelled| spelled.ends_with('*'));
         let wide = pointer || spelled.and_then(spelling_bytes) == Some(8);
-        let known = |range| Value {
+        let known = |range, unit| Value {
             wide,
             step: spelled.and_then(pointee),
             ..Value::of(Term::Scaled {
                 text: name.to_owned(),
                 by: 1,
                 range,
+                unit,
                 compound: false,
             })
         };
-        if let Some(range) = self.counter(name, line) {
-            return Some(known(Some(range)));
+        if let Some((low, high, unit)) = self.counter(name, line) {
+            return Some(known(Some((low, high)), unit));
         }
         let followed = (depth < DEPTH)
             .then(|| self.definition(name, line))
@@ -701,7 +746,7 @@ impl<'l> Body<'l> {
                 }
                 Some(value)
             }
-            None => Some(known(None)),
+            None => Some(known(None, 1)),
         }
     }
 
@@ -772,6 +817,7 @@ impl<'l> Body<'l> {
                     text: text.split_whitespace().collect::<Vec<_>>().join(" "),
                     by: 1,
                     range: Some((0, mask)),
+                    unit: 1 << mask.trailing_zeros().min(16),
                     compound: true,
                 }))
             }
@@ -861,6 +907,28 @@ impl<'l> Body<'l> {
     }
 }
 
+/// The largest number both are a multiple of.
+fn common(a: i64, b: i64) -> i64 {
+    let (mut a, mut b) = (a.abs(), b.abs());
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a.max(1)
+}
+
+/// `v + 4` or `v - 1`: the variable and what is added.
+fn stepped(text: &str) -> Option<(&str, i64)> {
+    let (name, by) = match text.split_once(" + ") {
+        Some((name, by)) => (name, constant(by)?),
+        None => {
+            let (name, by) = text.split_once(" - ")?;
+            (name, -constant(by)?)
+        }
+    };
+    let whole = by != 0 && by.abs() <= 0x10000 && name.bytes().all(word);
+    whole.then_some((name, by))
+}
+
 /// `(int32_t)i < 3`: the counter, the operator and the number.
 fn test_of(test: &str) -> Option<(&str, &str, i64)> {
     let mut parts = test.split_whitespace();
@@ -902,8 +970,27 @@ fn index(value: &Value, start: i64, bytes: i64) -> Option<String> {
     for term in &value.terms {
         match term {
             Term::Scaled {
-                text, by, compound, ..
+                text,
+                by,
+                unit,
+                compound,
+                ..
             } => {
+                // `v1 / 4` for a variable that counts bytes.
+                if by % bytes != 0 {
+                    let parts = bytes / by.abs();
+                    if bytes % by != 0 || unit % parts != 0 {
+                        return None;
+                    }
+                    let text = if *compound {
+                        format!("({text})")
+                    } else {
+                        text.clone()
+                    };
+                    let list = if *by > 0 { &mut added } else { &mut taken };
+                    list.push(format!("{text} / {}", hex(parts)));
+                    continue;
+                }
                 let by = exact(*by)?;
                 let alone = value.terms.len() == 1 && by == 1 && constant == 0;
                 let text = if *compound && !alone {
@@ -1372,6 +1459,76 @@ pub(super) fn apply(
     stack_objects::apply(lines, declaration, facts, private_slots)
 }
 
+/// The saves of registers the unwind data names, by their line, with their
+/// slots, and the registers. The function's own accesses all lie in arrays
+/// or in slots, and what it hands on are whole objects, so nothing else
+/// reads them but the return.
+fn saves(
+    body: &Body,
+    sites: &[Site],
+    text: &Text,
+    facts: &StackFacts,
+) -> (BTreeMap<usize, i64>, Vec<String>) {
+    let mut found = BTreeMap::new();
+    let mut registers = Vec::new();
+    let known = text.others.iter().all(|other| match other.kind {
+        Kind::Address {
+            argument,
+            base,
+            reach,
+        } => (argument || base) && reach == other.offset,
+        Kind::Access { .. } => true,
+        Kind::Register { .. } => false,
+    });
+    if !known {
+        return (found, registers);
+    }
+    for (at, other) in text.others.iter().enumerate() {
+        let Kind::Access {
+            bytes: Some(bytes), ..
+        } = other.kind
+        else {
+            continue;
+        };
+        let code = body.code[other.line].trim();
+        let start = body.code[other.line].len() - body.code[other.line].trim_start().len();
+        let Some(register) = body.code[other.line][other.span.end..]
+            .trim_end()
+            .strip_prefix(" = ")
+            .and_then(|value| value.strip_suffix(';'))
+            .filter(|_| other.span.start == start && !code.is_empty())
+        else {
+            continue;
+        };
+        let end = other.offset + bytes;
+        let beside = |start: i64, stop: i64| stop <= other.offset || start >= end;
+        let alone = text.others.iter().enumerate().all(|(index, one)| {
+            index == at
+                || match one.kind {
+                    Kind::Access { bytes, .. } => {
+                        beside(one.offset, one.offset + bytes.unwrap_or(i64::MAX / 2))
+                    }
+                    _ => beside(one.offset, one.offset + 1),
+                }
+        }) && sites.iter().all(|site| beside(site.start, site.end));
+        // An address in it is where an index starts or an object does.
+        let named = facts.addresses.range(other.offset..end).all(|address| {
+            sites
+                .iter()
+                .any(|site| site.value.addresses.contains(address))
+        });
+        if alone
+            && named
+            && !body.types.contains_key(register)
+            && facts.unwound.contains(&(other.offset, register.to_owned()))
+        {
+            found.insert(other.line, other.offset);
+            registers.push(register.to_owned());
+        }
+    }
+    (found, registers)
+}
+
 fn with_arrays(
     lines: &[String],
     declaration: usize,
@@ -1386,7 +1543,7 @@ fn with_arrays(
     if elsewhere || !facts.variable.is_empty() {
         return None;
     }
-    let (arrays, sites, dropped, text) = find(&body, declaration, facts, private_slots)?;
+    let (arrays, sites, mut dropped, text) = find(&body, declaration, facts, private_slots)?;
     // Whether every address made is one of the accesses': no other object
     // of the frame can reach a slot or be reached.
     let named: BTreeSet<i64> = sites
@@ -1406,6 +1563,13 @@ fn with_arrays(
                     && stack_locals::address_taken(&body.code[other.line][..other.span.start]))
                 || other.offset > 0 && !matches!(other.kind, Kind::Register { .. })
         });
+    let (saves, registers) = saves(&body, &sites, &text, facts);
+    dropped.extend(saves.keys());
+    let private_slots: Vec<i64> = private_slots
+        .iter()
+        .copied()
+        .chain(saves.into_values())
+        .collect();
     let mut facts = facts.clone();
     let mut edits: Vec<(usize, std::ops::Range<usize>, String)> = Vec::new();
     let mut declared = Vec::new();
@@ -1513,13 +1677,21 @@ fn with_arrays(
     for &line in dropped.iter().rev() {
         out.remove(line);
     }
-    let guessed = stack_objects::apply(&mut out, declaration, &facts, private_slots);
+    let guessed = stack_objects::apply(&mut out, declaration, &facts, &private_slots);
     let declaration = super::guesses::declaration(&out)?;
+    let say = |out: &mut Vec<String>| {
+        if !registers.is_empty()
+            && let Some(at) = super::guesses::declaration(out)
+        {
+            super::private_stores::say_saved(out, at, &registers);
+        }
+    };
     if alone {
         for text in declared.into_iter().rev() {
             out.insert(declaration + 1, text);
         }
         stack_objects::settle_clauses(&mut out, &[]);
+        say(&mut out);
         return Some((out, guessed));
     }
     // The frame has to be there, or its only object for it.
@@ -1539,6 +1711,7 @@ fn with_arrays(
             *line = line.replace(&format!("{path}["), &to);
         }
     }
+    say(&mut out);
     Some((out, guessed))
 }
 

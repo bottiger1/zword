@@ -105,6 +105,9 @@ pub struct StackFacts {
     /// are the arguments of a tail call then, which the target reads. The
     /// home space is the target's own.
     pub handed: BTreeSet<i64>,
+    /// The registers the image's unwind data says its prologue saves, by
+    /// their slots. Empty until the image was asked.
+    pub unwound: BTreeSet<(i64, String)>,
 }
 
 impl StackFacts {

@@ -1209,6 +1209,11 @@ impl<'a> Session<'a> {
         }
         if named && let Ok(Ok((_, image))) = self.kept_image() {
             facts.entered_by_call = crate::entered_by_call::shown(image, facts.entry, above);
+            facts.unwound = image
+                .register_saves(facts.entry)
+                .into_iter()
+                .map(|save| (save.offset, save.register.to_string()))
+                .collect();
         }
         Some(facts)
     }
