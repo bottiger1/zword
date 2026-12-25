@@ -5387,6 +5387,9 @@ struct Builder<'a> {
     switches: &'a Switches,
     plan: Plan,
     emitted: Vec<bool>,
+    /// Folded values written out as statements of their own ([`Self::flush`]):
+    /// each copy of their block does so at the same place.
+    flushed: Vec<bool>,
     reserved: Vec<u32>,
     label_used: Vec<bool>,
     /// Blocks that print nothing but a return or a trap.
@@ -5486,9 +5489,13 @@ impl Builder<'_> {
 
     /// Write a folded value out to a temporary at this point.
     fn flush(&mut self, pending: Pending, out: &mut Vec<Node>) {
-        let var = self.temp(pending.value);
-        self.plan.var_of[pending.value as usize] = var;
-        self.plan.kind[pending.value as usize] = Kind::Var;
+        let slot = pending.value as usize;
+        if self.plan.kind[slot] == Kind::Fold {
+            self.plan.var_of[slot] = self.temp(pending.value);
+            self.plan.kind[slot] = Kind::Var;
+            self.flushed[slot] = true;
+        }
+        let var = self.plan.var_of[slot];
         out.push(Node::Stmt(Stmt::Assign {
             var,
             value: pending.value,
@@ -5537,6 +5544,13 @@ impl Builder<'_> {
                 }
             }
             Kind::Var | Kind::Bound | Kind::Phi => {
+                if self.flushed[slot]
+                    && let Some(position) =
+                        self.pending.iter().position(|entry| entry.value == operand)
+                {
+                    let entry = self.pending.remove(position);
+                    self.flush(entry, out);
+                }
                 reads.size += 1;
                 let var = self.plan.var_of[slot];
                 if var == NONE {
@@ -5597,7 +5611,11 @@ impl Builder<'_> {
         }
         for &id in &source.body {
             self.budget.spend(1)?;
-            let kind = self.plan.kind[id as usize];
+            let kind = match self.plan.kind[id as usize] {
+                // Written out where another copy of this block writes it.
+                Kind::Var if self.flushed[id as usize] => Kind::Fold,
+                kind => kind,
+            };
             if kind == Kind::HiddenSave {
                 // It runs here, so a folded load of the bytes it writes must
                 // be read before it.
@@ -8393,11 +8411,11 @@ fn build_inner(
     )?;
     prepared.riders = std::rc::Rc::clone(riders);
     let prepared = &prepared;
-    let layout = |shorten: bool| {
+    let layout = |shorten: bool, late: bool| {
         move |extended: bool, unshared: &[bool], fired: &mut bool| {
             build_layout(
                 function, calls, switches, prepared, readable, structured, declared, extended,
-                unshared, fired, shorten,
+                unshared, fired, shorten, late,
             )
         }
     };
@@ -8405,13 +8423,26 @@ fn build_inner(
     // then run on the layout chosen, and on the one that copies its short
     // tails, whose copies they may be able to join.
     let (plain, (extended, unshared), shortens) =
-        choose_layout(function, calls, structured, layout(false))?;
+        choose_layout(function, calls, structured, layout(false, false))?;
     if shortens == (false, false) {
         return Ok(plain);
     }
     let again = |unshared: &[bool]| {
-        let (tree, _) = layout(true)(extended, unshared, &mut false).ok()?;
-        Some(finish(function, calls, tree, structured))
+        let made = |late: bool| {
+            let (tree, _) = layout(true, late)(extended, unshared, &mut false).ok()?;
+            Some(finish(function, calls, tree, structured))
+        };
+        let tree = made(false)?;
+        // Tests decided by what was just assigned are left out of a copy and
+        // not of the next, which then are not alike: merged first, one text
+        // serves them all.
+        let late = made(true);
+        Some(match late {
+            Some(late) if ranked(function, calls, &late).beats(&ranked(function, calls, &tree)) => {
+                late
+            }
+            _ => tree,
+        })
     };
     let mut shortened = shortens.0.then(|| again(&unshared)).flatten();
     if shortens.1
@@ -9147,6 +9178,7 @@ fn build_layout(
     unshared: &[bool],
     fired: &mut bool,
     shorten: bool,
+    late: bool,
 ) -> Result<(Tree, Vec<bool>), EmitError> {
     let mut budget = prepared.budget.clone();
     let mut graph = prepared.graph.clone();
@@ -9276,6 +9308,7 @@ fn build_layout(
             switches,
             plan: plan.clone(),
             emitted: vec![false; blocks],
+            flushed: vec![false; function.values.len()],
             reserved: vec![0; blocks],
             label_used: vec![false; blocks],
             bare_exit: bare_exit.clone(),
@@ -9333,7 +9366,8 @@ fn build_layout(
             stats.gotos = stats.gotos.saturating_sub(dropped);
         }
     }
-    if structured {
+    let undecided = (structured && !shorten).then(|| nodes.clone());
+    if structured && !late {
         let kept = indirect_targets(function);
         let var_of = &builder.plan.var_of;
         if super::assigned_tests::folded(function, var_of, &mut nodes, &label_used, &kept) > 0 {
@@ -9351,6 +9385,18 @@ fn build_layout(
     // Without the shortening passes, whether they would change anything:
     // run on a copy.
     let would_shorten = !shorten && {
+        let undecided = undecided.is_some_and(|mut nodes| {
+            let mut label_used = label_used.clone();
+            let mut chains = super::structure_merge::Chains::new(&silent, &folds, &rides);
+            super::structure_merge::merge_tails(
+                &mut nodes,
+                &mut label_used,
+                &builder.copied,
+                &mut goto_causes.clone(),
+                &mut chains,
+            );
+            chains.changed
+        });
         let mut nodes = nodes.clone();
         let mut label_used = label_used.clone();
         let mut chains = super::structure_merge::Chains::new(&silent, &folds, &rides);
@@ -9371,7 +9417,7 @@ fn build_layout(
             &label_used,
             &silent,
         );
-        chains.changed || super::structure_merge::cost(&nodes) < before
+        undecided || chains.changed || super::structure_merge::cost(&nodes) < before
     };
     if structured {
         let merged = super::structure_merge::merge_tails(
@@ -9387,6 +9433,14 @@ fn build_layout(
             super::structure_merge::fold_forward_jumps(&mut nodes, &mut label_used, &kept, false);
         stats.gotos = (stats.gotos + merged).saturating_sub(folded);
         stats.merged_tails += merged;
+    }
+    if structured && late {
+        let kept = indirect_targets(function);
+        let var_of = &builder.plan.var_of;
+        if super::assigned_tests::folded(function, var_of, &mut nodes, &label_used, &kept) > 0 {
+            super::block_order::unname(&mut nodes, &mut label_used, &kept);
+            stats.gotos = super::block_order::gotos(&nodes);
+        }
     }
     if shorten {
         super::tail_inversion::invert_shared_tails(

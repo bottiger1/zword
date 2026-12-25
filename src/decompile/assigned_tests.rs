@@ -492,10 +492,10 @@ mod tests {
         // What r10 holds is not known.
         let text = checked("unknown", &searched(read("r10")));
         assert!(!tests_what_it_assigns(&text, number), "{text}");
-        assert!(
-            tests_what_it_assigns(&text, |value| value == "r10"),
-            "{text}"
-        );
+        let name = (text.lines())
+            .find_map(|line| line.trim().strip_suffix(" = r10;"))
+            .expect("what r10 holds goes to a variable");
+        assert!(text.contains(&format!("if ({name} == 0)")), "{text}");
     }
 
     /// The trees of the next tests: `test` runs its first arm where `var`
