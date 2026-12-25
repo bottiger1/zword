@@ -2297,6 +2297,44 @@ fn what_is_read_before_an_object_is_made_is_not_of_it() {
     }
 }
 
+/// `typed_starts`: an object that begins where the place the text names does
+/// is given to a reference as itself, a base of it as the object, and what a
+/// callee returns by reference as the call. Another type at the same address
+/// stays a cast.
+#[test]
+fn an_object_at_the_start_of_a_place_is_given_by_name() {
+    let scratch = fixtures::Scratch::new("types-starts");
+    let [msvc, gcc] = both_images(&scratch.0, "starts");
+    for text in [&msvc, &gcc] {
+        for (name, holds) in [
+            ("of_value", "far_off(s->at.value)"),
+            ("of_held", "changes(s->at)"),
+            ("of_first", "far_off(held->value)"),
+            ("of_base", "far_off(s->mark)"),
+            ("of_mark", "far_off(*mark)"),
+            ("of_picked", "far_off(pick(*a, *b, (int)which))"),
+            (
+                "of_held_pick",
+                "far_off(pick_held(*a, *b, (int)which).value)",
+            ),
+            (
+                "of_second",
+                "far_off(*(const struct Point *)&s->at.value.y)",
+            ),
+            ("of_other", "far_off(*(const struct Point *)&s->other"),
+            ("of_floats", "far_off(*(const struct Point *)&s->more"),
+            ("of_smaller", "changes(*(const struct Held *)&s->mark"),
+            (
+                "of_picked_as",
+                "changes(*(const struct Held *)&pick(*a, *b, (int)which))",
+            ),
+        ] {
+            let text = text(name).replace(" /* arguments inferred */", "");
+            assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
+        }
+    }
+}
+
 /// `typed_results`: a callee that returns `T &` gives an address, which C
 /// steps by the size of a `T`. The text counts in bytes, so it computes with
 /// the number, through any element or cast the source reads it by; the whole
