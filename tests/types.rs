@@ -5614,7 +5614,8 @@ fn a_prototype_the_code_contradicts_is_said_at_each_call() {
     // Without its first function, each member is the one after it.
     let shifted = with(&[("    int (*sum)(struct Meter *m, int i);\n", "")]);
     let no_float = "the prototype returns no float; the code reads XMM0";
-    let returns_xmm0 = "the prototype returns no float; this function returns XMM0";
+    // A jump at the end: whether the callee comes back cannot be known.
+    let maybe_xmm0 = "the prototype returns no float; whether the code reads XMM0 could not";
     let void =
         "// partial: a value is taken from a call through a member whose prototype returns none";
     let maybe_void = "// partial: whether a value is taken from a call through a member whose prototype returns none could not be checked";
@@ -5636,7 +5637,7 @@ fn a_prototype_the_code_contradicts_is_said_at_each_call() {
                 ),
                 (
                     "tail_get",
-                    "the prototype returns 2 bytes; this function returns 4",
+                    "whether the code reads more than the 2 bytes the prototype returns could not",
                 ),
                 (
                     "get_more",
@@ -5644,7 +5645,7 @@ fn a_prototype_the_code_contradicts_is_said_at_each_call() {
                 ),
                 (
                     "next_of",
-                    "the prototype returns 4 bytes; this function returns 8",
+                    "whether the code reads more than the 4 bytes the prototype returns could not",
                 ),
                 (
                     "next_kept",
@@ -5662,7 +5663,7 @@ fn a_prototype_the_code_contradicts_is_said_at_each_call() {
                 ),
                 (
                     "tail_level",
-                    "the prototype returns a float; this function returns it as a double",
+                    "whether the code reads the float the prototype returns could not",
                 ),
             ][..],
         ),
@@ -5678,7 +5679,7 @@ fn a_prototype_the_code_contradicts_is_said_at_each_call() {
                 ("put_twice", registers),
                 ("put_given", "the arguments shown could not be checked"),
                 ("level_more", no_float),
-                ("tail_level", returns_xmm0),
+                ("tail_level", maybe_xmm0),
                 ("keep_sign", void),
                 ("pick_one", no_float),
             ],
@@ -5697,7 +5698,7 @@ fn a_prototype_the_code_contradicts_is_said_at_each_call() {
                 ("get_more", registers),
                 ("put_twice", maybe_float),
                 ("level_more", no_float),
-                ("tail_level", returns_xmm0),
+                ("tail_level", maybe_xmm0),
                 ("keep_sign", void),
             ],
         ),
@@ -5889,6 +5890,61 @@ fn a_class_is_stated_step_by_step() {
             assert!(!reason.contains("something else"), "{file}: {reason}");
             assert!(!reason.contains("computes"), "{file}: {reason}");
         }
+    }
+}
+
+/// `names.cpp`: `halt` does not come back. MSVC jumps to it at the end of a
+/// function with another result, as to `get`, whose result is handed on; to
+/// `level` both compilers make a call, and a return of the function follows.
+#[test]
+fn a_jump_at_the_end_does_not_say_what_the_callee_returns() {
+    let table = |level: &str| {
+        format!(
+            "struct Unit;
+             struct UnitTable {{
+                 int (*halt)(struct Unit *u, int n);
+                 char (*get)(struct Unit *u, int n);
+                 {level} (*level)(struct Unit *u, int n);
+             }};
+             struct Unit {{ struct UnitTable *table; int id; float f; char *text; }};"
+        )
+    };
+    let signatures = [
+        "float number_or_halt(struct Unit *u, int n)",
+        "char *text_or_halt(struct Unit *u, int n)",
+        "int hand_on(struct Unit *u, int n)",
+        "float level_kept(struct Unit *u, int n)",
+    ];
+    for extension in ["dll", "so"] {
+        let of = |level: &str| {
+            let scratch = fixtures::Scratch::new(&format!("types-halt-{level}-{extension}"));
+            let file = format!("../stated_calls/names.{extension}");
+            let shown = stated(&scratch.0, &file, &table(level), &signatures);
+            ["number_or_halt", "text_or_halt", "hand_on", "level_kept"].map(|name| shown(name, &[]))
+        };
+        let [number, text, hand_on, right] = of("float");
+        for shown in [&number, &text] {
+            assert!(shown.contains("->halt("), "{extension}: {shown}");
+            for line in shown.lines().filter(|line| line.contains("->halt(")) {
+                assert!(!line.contains("this function returns XMM0"), "{line}");
+                assert!(!line.contains("this function returns 8"), "{line}");
+            }
+        }
+        // `char get`, whose `int` the function returns: it may not come back.
+        assert!(
+            hand_on.contains("whether the code reads more than the 1 byte"),
+            "{extension}: {hand_on}"
+        );
+        assert!(right.contains("->level(u"), "{extension}: {right}");
+        assert!(
+            !right.contains("the prototype returns"),
+            "{extension}: {right}"
+        );
+        let [.., wrong] = of("int");
+        assert!(
+            wrong.contains("the prototype returns no float; this function returns XMM0"),
+            "{extension}: {wrong}"
+        );
     }
 }
 

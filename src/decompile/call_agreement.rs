@@ -834,27 +834,14 @@ impl Code {
         (&rest[..inside], (first..end).contains(&self.entry))
     }
 
-    /// Whether the jump at `index` of the block at `start` is certainly this
-    /// function's own.
-    fn own_jump(&self, start: u64, index: usize) -> bool {
-        let block = self.blocks.get(&start).map_or(&[][..], Vec::as_slice);
-        // Straight from the entry nothing but a call leads out.
-        start == self.entry && !block.iter().take(index).any(calls)
-            || block
-                .get(index)
-                .and_then(|jump| self.part(jump.ip()))
-                .is_some_and(|(first, end)| (first..end).contains(&self.entry))
-    }
-
     fn use_after(&self, start: u64, index: usize, sites: &[u64], win64: bool) -> Option<ResultUse> {
         let (lost, passed) = convention(win64);
         let mut out = ResultUse::default();
         if !calls(self.blocks.get(&start)?.get(index)?) {
-            // A jump: the caller gets all of it.
+            // A jump: the caller gets all of it, if the callee comes back.
+            // One that never does is jumped to alike, so nothing is certain.
             out.returned = Bytes::RESULT;
             out.number_returned = true;
-            out.first = self.own_jump(start, index).then_some(Read::Returned);
-            out.first_number = out.first;
             return Some(out);
         }
         let (rest, own) = self.follows(start, index, sites);

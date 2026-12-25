@@ -119,17 +119,22 @@ fn a_return_behind_the_end_is_another_functions() {
     assert_eq!(returned_there(&[], &[]), None);
     // The jump may go to what follows the call.
     assert_eq!(returned_there(&[(0x1000, 0x1010)], &[0x1008]), None);
-    // A tail call behind the end is of the next function too.
+    // A jump may be to what does not come back.
     let jump = [&CALL[..], &[0xff, 0x60, 0x08]].concat();
     let mut next = code(&[(0x1000, &jump, &[])]);
+    next.parts = [(0x1000, 0x1006)].into();
     let first = |code: &super::Code| {
         code.result_use(&[0x1003], Called::Entry(8), true)
             .unwrap()
             .first
     };
-    assert_eq!(first(&next), Some(Returned));
-    next.parts = [(0x1000, 0x1003), (0x1003, 0x1006)].into();
     assert_eq!(first(&next), None);
+    // Straight from the entry, too.
+    let used = code(&[(0x1000, &[0xff, 0x60, 0x08], &[])])
+        .result_use(&[0x1000], Called::Entry(8), true)
+        .unwrap();
+    assert_eq!((used.first, used.first_number), (None, None));
+    assert_eq!((used.returned(8), used.number_returned), (8, true));
 }
 
 /// The arguments before `call [rax+8]` against the registers `taken`.
