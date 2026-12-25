@@ -227,6 +227,9 @@ pub struct Sites {
     /// The same for a value an instruction has read since: an argument or
     /// a temporary.
     pub spare: BTreeMap<u64, u8>,
+    /// Microsoft x64: the registers of a call that hold one number loaded
+    /// for it and copied between them ([`copied_numbers`]).
+    pub copied: BTreeMap<u64, u8>,
     /// The return instructions XMM0 reaches with such a value.
     pub returns: BTreeSet<u64>,
     /// A direct call, by its address, with the result registers of the
@@ -276,6 +279,7 @@ impl Sites {
     pub const NONE: Self = Self {
         arguments: BTreeMap::new(),
         spare: BTreeMap::new(),
+        copied: BTreeMap::new(),
         results: BTreeMap::new(),
         returns: BTreeSet::new(),
         sysv: false,
@@ -381,6 +385,7 @@ pub(crate) fn sites_for(ir: &FunctionIr, abi: Abi) -> Sites {
     sites.arguments.retain(|_, mask| *mask != 0);
     if abi == Abi::Microsoft {
         list_below_numbers(ir, &mut sites);
+        sites.copied = copied_numbers(ir);
     }
     let mut results = handed_results(ir, abi);
     for (address, mask) in &mut results {
@@ -414,6 +419,82 @@ fn list_below_numbers(ir: &FunctionIr, sites: &mut Sites) {
             *sites.spare.entry(*address).or_default() |= more;
         }
     }
+}
+
+/// At each call and each jump out of the blocks, the XMM argument registers
+/// of Microsoft x64 that hold one number loaded in the block of the call and
+/// copied from one of them to another, where no instruction did anything
+/// else with it: `f(p, 1.0f, 1.0f)` loads one register and copies it to the
+/// next. A number that is compared, stored or computed with was loaded for
+/// that, and one loaded in an earlier block may have been for another call:
+/// a copy then says nothing of the register it was loaded into.
+fn copied_numbers(ir: &FunctionIr) -> BTreeMap<u64, u8> {
+    const ALL: u16 = (1 << ARGUMENTS) - 1;
+    let mut found = BTreeMap::new();
+    for block in &ir.blocks {
+        // The registers that hold each such number.
+        let mut numbers: Vec<u16> = Vec::new();
+        let several = |numbers: &[u16]| {
+            numbers
+                .iter()
+                .filter(|held| held.count_ones() > 1)
+                .fold(0, |all, held| all | held) as u8
+        };
+        for instruction in &block.instructions {
+            let partly = instruction
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::BoundedOpaque { .. }));
+            match step(instruction, ir.schema_version, &Sites::NONE) {
+                Step::Plain { reads, writes, .. } if !partly => {
+                    let copy = writes.count_ones() == 1
+                        && writes & ALL != 0
+                        && reads.count_ones() == 1
+                        && copies(instruction);
+                    if copy {
+                        for held in &mut numbers {
+                            if *held & reads != 0 {
+                                *held |= writes;
+                            } else {
+                                *held &= !writes;
+                            }
+                        }
+                        continue;
+                    }
+                    numbers.retain(|held| held & reads == 0);
+                    for held in &mut numbers {
+                        *held &= !writes;
+                    }
+                    if writes.count_ones() == 1
+                        && writes & ALL != 0
+                        && reads == 0
+                        && !computes(instruction, ir.schema_version)
+                    {
+                        numbers.push(writes);
+                    }
+                }
+                // A call, or a jump that may be one.
+                _ => {
+                    found.insert(instruction.address, several(&numbers));
+                    numbers.clear();
+                }
+            }
+        }
+    }
+    found.retain(|_, held| *held != 0);
+    found
+}
+
+/// Whether the instruction does nothing but give a register the value of
+/// another.
+fn copies(instruction: &InstructionIr) -> bool {
+    matches!(
+        instruction.effects.as_slice(),
+        [Effect::Write {
+            value: crate::ir::Value::Read { location },
+            ..
+        }] if matches!(**location, crate::ir::Location::Register { .. })
+    )
 }
 
 /// At each call and each jump out of the blocks, the XMM argument registers

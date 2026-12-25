@@ -102,3 +102,70 @@ fn a_number_that_may_be_the_argument_is_named() {
         assert!(text.contains("float v1 = rdx[4]"), "{text}");
     }
 }
+
+/// Numbers in two argument registers of which only one is meant: loaded for
+/// a compare, or for the call on the other path. The object of the call and
+/// the integer parameters stay, and none is added.
+#[test]
+fn a_number_left_beside_an_integer_argument_does_not_replace_it() {
+    const COPIED: &str = "float_results/copied_numbers.dll";
+    let store = fixtures::Scratch::new("float_results_beside");
+    let text = |function: &str| exports::body(&exports::decompile(&store.0, COPIED, function, &[]));
+    let one = "/*float*/ 1.0f /* 0x180002120 */";
+    let shown = |function: &str, calls: &[&str]| {
+        let text = text(function);
+        for call in calls {
+            assert!(text.contains(call), "{call}\n{text}");
+        }
+    };
+    // `next->both(1.0f, b, 1)`, `next->pair(0, a)`
+    let both = format!("->field_0)(v2, {one}, /*float*/ v1, 1)");
+    shown("compared_then_passed", &[&both, "->field_10)(v2, 0"]);
+    // `mixed(i, 1, 1.0f)`: XMM1 as the second argument cannot be ruled out.
+    let mixed = format!("(rcx, /*?*/ rdx /* or xmm1=1.0f */, 1, {one})");
+    shown("one_of_two_calls", &[&mixed]);
+    // `one(t)`, `mixed(k, i, t)`: XMM3 is not an argument of `one`.
+    shown(
+        "other_of_two_calls",
+        &[
+            "->field_20)(rcx, /*float*/ v1",
+            "->field_8)(rcx, v3, v2, /*float*/ v1)",
+        ],
+    );
+    assert_eq!(
+        text("other_of_two_calls").matches("/*float*/ v1").count(),
+        2
+    );
+    shown("in_a_loop", &["->field_8)(v3, rdx, 1, /*float*/ v1)"]);
+}
+
+/// `same(t, t)`: XMM1 and XMM2 hold one number loaded for the call. Where a
+/// compare read it too, RDX as the function received it may be meant.
+#[test]
+fn a_number_passed_twice_is_shown_twice() {
+    const COPIED: &str = "float_results/copied_numbers.dll";
+    let store = fixtures::Scratch::new("float_results_twice");
+    let text = |function: &str| exports::body(&exports::decompile(&store.0, COPIED, function, &[]));
+    let twice = "(rcx, /*float*/ v1, /*float*/ v1)";
+    let three = "/*float*/ 3.0f /* 0x180002128 */";
+    let passed = text("passed_twice");
+    assert!(passed.contains(twice), "{passed}");
+    assert!(
+        passed.contains(&format!("(rcx, {three}, {three})")),
+        "{passed}"
+    );
+    // `same(4.0f, 4.0f)`: RDX is a parameter the function has read.
+    let four = "/*float*/ 4.0f /* 0x18000212c */";
+    let tested = text("after_a_tested_register");
+    assert!(
+        tested.contains(&format!("(rcx, {four}, {four})")),
+        "{tested}"
+    );
+    let after = text("passed_then_compared");
+    assert!(after.contains(twice), "{after}");
+    let compared = text("compared_and_passed_twice");
+    assert!(
+        compared.contains("(rcx, /*?*/ rdx /* or xmm1=v1 */, /*float*/ v1)"),
+        "{compared}"
+    );
+}

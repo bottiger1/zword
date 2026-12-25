@@ -352,6 +352,7 @@ pub fn indirect_tail_calls(function: &mut Function, side: Option<&GraphSideInfo>
                     written,
                     spare,
                     elsewhere: elsewhere.contains(&var),
+                    copied: false,
                 })
             })
             .collect();

@@ -2575,15 +2575,18 @@ fn last_set(state: &[Option<(&Arg, Held)>]) -> usize {
         .map_or(0, |last| last + 1)
 }
 
-/// Whether the instructions that read the XMM argument register `arg`
-/// since it was written only copied it to other XMM argument registers of
-/// the same call: `f(p, 1.0f, 1.0f)` loads one register and copies it to
+/// Whether the number in the XMM argument register `arg` was loaded for
+/// this call alone and copied to another argument register of it
+/// (`Arg::copied`): `f(p, 1.0f, 1.0f)` loads one register and copies it to
 /// the next. A compiler that wanted the value only there would have loaded
 /// it there. A computed value says less: it stands where its operands were,
 /// a parameter's register say, and is then moved to its place. The
 /// positions between the two must hold arguments of this call as well
 /// (`state`: the integer registers): a number loaded into XMM3 and moved to
-/// XMM0 alone does not make four arguments.
+/// XMM0 alone does not make four arguments. Nor does it take the place of
+/// the object a virtual call finds its target through, or of an integer
+/// register the function wrote for the call or hands on as it received it:
+/// there either may be the argument.
 fn copied_on(
     function: &Function,
     site: &CallSite,
@@ -2602,7 +2605,17 @@ fn copied_on(
             .is_some_and(|held| held.is_some_and(|(_, held)| held == Held::Set))
             || number(position).is_some_and(|other| float_held(function, other) == Held::Set)
     };
-    super::emit::loaded_or_constant(function, arg.value)
+    let integer_may = match state.get(index).copied().flatten() {
+        Some((integer, held)) => {
+            held == Held::Set && !integer.spare
+                || index == 0 && target_through(function, site, integer.value)
+                || held == Held::Entry && !read_by_an_instruction(function, integer.value)
+        }
+        None => false,
+    };
+    arg.copied
+        && !integer_may
+        && super::emit::loaded_or_constant(function, arg.value)
         && !read_by_an_instruction(function, arg.value)
         && (0..super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS.len()).any(|other| {
             other != index
@@ -3439,6 +3452,7 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
                     written,
                     spare: spare.contains(&var),
                     elsewhere: elsewhere.contains(&var),
+                    copied: false,
                 })
             })
             .collect();
@@ -3883,6 +3897,7 @@ pub fn complete_tail_inputs(function: &mut Function) -> u32 {
                     written: false,
                     spare: false,
                     elsewhere: false,
+                    copied: false,
                 });
                 added += 1;
             }
