@@ -80,3 +80,27 @@ API int drained(Queue *q) {
     return count;
 }
 API int uses_drained(Queue *q) { return drained(q) * 3; }
+
+// The zero both store is in rax: `return 0;` needs no instruction of its
+// own. Nobody calls the first two.
+API int clear(Queue *q) {
+    q->next = 0;
+    q->last = 0;
+    q->count = 0;
+    return 0;
+}
+API void forget(Queue *q) {
+    q->next = 0;
+    q->last = 0;
+    q->limit = 0;
+}
+API void drop(Queue *q) {
+    q->last = 0;
+    q->next = 0;
+    q->limit = 0;
+}
+API void drop_both(Queue *q) {
+    drop(q->last);
+    drop(q);
+    seen = 6;
+}

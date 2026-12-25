@@ -10,8 +10,9 @@
 //! line of an unknown type says so and the type stays unknown; only the
 //! readable view acts on it (`super::guesses`), with its mark. Checked
 //! against the debug information of two images MSVC built, about 5,700
-//! functions the rule picks: 98 and 99 in 100 are `void`. In C libraries it
-//! is 91 to 94 in 100.
+//! functions the rule picks: 98 and 99 in 100 are `void`. In eight C and C++
+//! libraries it is 97 in 100: a result of an earlier call or a loaded value
+//! that is returned and read elsewhere as well makes most of the rest.
 //!
 //! What the last call left says nothing on its own (`return f();` and
 //! `f(); return;` are the same code), so a function that ends in a call is
@@ -49,11 +50,14 @@ enum Leaf {
 /// What the exits of a function leave in RAX.
 #[derive(Debug, Default)]
 struct Exits {
-    /// A leftover ([`Leaf::LeftOver`]).
+    /// A leftover ([`Leaf::LeftOver`]) that is not `zero_or_one`.
     left_over: bool,
     /// The same, one that no branch on the way tests and that is no
     /// constant: `return 0;` leaves a zero the function also stored.
     plain_left_over: bool,
+    /// The constant 0 or 1, which the function also uses elsewhere: a
+    /// compiler takes the register that holds it for `return 0;` too.
+    zero_or_one: bool,
     /// What the last call left on some exit, by a jump to it or not.
     last_call: bool,
     /// Every such exit is a jump, and there is no other exit.
@@ -68,18 +72,24 @@ impl Exits {
     /// Whether the function most likely returns nothing, where no call is
     /// known to read the result. `known`: all direct calls of the function
     /// could be followed, and no last call is one of a function that
-    /// returns a float or double. `unread`: there are such calls, and the
-    /// same is true of each function it ends in a jump to.
+    /// returns a float or double. `unread`: there are such calls.
+    /// `all_unread`: the same is true of each function it ends in a jump to.
+    ///
+    /// A 0 or 1 is evidence only where calls exist and none reads it: in C
+    /// libraries `return 0;` and `return 1;` made a third of the wrong
+    /// guesses.
     ///
     /// A function that ends in a call is picked where another exit leaves a
     /// value made for other work, or where nobody reads what the last call
     /// leaves. Among the functions this adds whose debug information gives
     /// a type, 1 in 100 returns a value, in C libraries as in C++ code.
-    fn left_over(&self, known: bool, unread: impl FnOnce() -> bool) -> bool {
+    fn left_over(&self, known: bool, unread: bool, all_unread: impl FnOnce() -> bool) -> bool {
         if !self.last_call {
-            return self.left_over;
+            return self.left_over || self.zero_or_one && unread;
         }
-        known && !self.tested_result && (self.plain_left_over || self.only_jumps && unread())
+        known
+            && !self.tested_result
+            && (self.plain_left_over || self.only_jumps && unread && all_unread())
     }
 }
 
@@ -149,7 +159,9 @@ pub(crate) fn rax_left_over(
                 }
                 let op = &function.value(id).op;
                 let tested = tested(function, id, from, to);
-                exits.left_over |= leaf == Leaf::LeftOver;
+                let small = matches!(op, Op::Const(number) if matches!(number.get(), 0 | 1));
+                exits.left_over |= leaf == Leaf::LeftOver && !small;
+                exits.zero_or_one |= leaf == Leaf::LeftOver && small;
                 exits.plain_left_over |=
                     leaf == Leaf::LeftOver && tested.is_none() && !matches!(op, Op::Const(_));
                 if let (Leaf::LastCall, Op::CallResult { call, .. }) = (leaf, op) {
@@ -164,14 +176,17 @@ pub(crate) fn rax_left_over(
         }
     }
     let calls = callees.direct_reads(function.entry);
-    let unread = || {
-        calls == DirectReads::Unread
-            && (jumped.iter()).all(|target| {
-                target.is_some_and(|target| callees.direct_reads(target) == DirectReads::Unread)
-            })
+    let all_unread = || {
+        jumped.iter().all(|target| {
+            target.is_some_and(|target| callees.direct_reads(target) == DirectReads::Unread)
+        })
     };
     calls != DirectReads::Read
-        && exits.left_over(!float && calls != DirectReads::Unknown, unread)
+        && exits.left_over(
+            !float && calls != DirectReads::Unknown,
+            calls == DirectReads::Unread,
+            all_unread,
+        )
         && !super::return_uses::writes_dedicated_result(ir)
 }
 

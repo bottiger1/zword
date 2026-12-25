@@ -70,3 +70,17 @@ fn a_result_a_caller_reads_is_a_result() {
         assert!(text.contains(&format!("{function}(")), "{text}");
     }
 }
+
+/// `return 0;` where RAX holds the zero the function stored is the code of a
+/// function that returns nothing: unknown for both, unless calls exist and
+/// ignore the result.
+#[test]
+fn a_zero_used_elsewhere_may_be_the_result() {
+    for function in ["clear", "forget"] {
+        let text = shown(function);
+        assert!(!is_void(&text, function), "{text}");
+        assert!(text.contains("return /*?*/ "), "{text}");
+    }
+    let text = shown("drop");
+    assert!(is_void(&text, "drop"), "{text}");
+}
