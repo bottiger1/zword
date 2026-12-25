@@ -3,7 +3,7 @@
 //! which shares nothing with the passes.
 
 use super::block_order::{self, arms_swapped, backward, gotos, inward, jumps_hold, ordered};
-use super::early_outs::{deep, flatten};
+use super::early_outs::{deep, flatten, shorter};
 use super::emit::{Cond, Node, Stmt, SwitchCase};
 use super::hir::BlockId;
 use super::structure_merge::Lines;
@@ -701,4 +701,29 @@ fn a_settled_test_goes_unless_a_jump_enters_it() {
     let mut other = nodes(effect(6));
     block_order::undecided(&mut other, &settled, &[false; 10]);
     assert_eq!(other, nodes(effect(6)), "another value was tested");
+}
+
+/// Of two arms that leave, the short and flat one may go first, not the deep
+/// one, one as long, one that prints nothing, and none that a jump goes to.
+#[test]
+fn the_shorter_of_two_arms_goes_first() {
+    let unused = vec![false; 4000];
+    let mut deep = nested();
+    deep.push(exit(8));
+    let first = vec![effect(2), exit(3)];
+    assert!(shorter(&first, &deep, &unused));
+    assert!(!shorter(&deep, &first, &unused));
+    assert!(!shorter(&[], &deep, &unused));
+    // Nothing nested is no reason to turn a test.
+    let flat = vec![effect(5), effect(6), effect(7), exit(8)];
+    assert!(!shorter(&first, &flat, &unused));
+    let long: Vec<Node> = (20..60).map(effect).chain([exit(3)]).collect();
+    assert!(!shorter(&long, &deep, &unused));
+    let labelled = vec![effect(2), Node::Label(30), exit(3)];
+    assert!(shorter(&labelled, &deep, &unused));
+    let mut one = unused;
+    one[30] = true;
+    assert!(!shorter(&labelled, &deep, &one));
+    let inner = vec![if_(1, vec![Node::Label(30)], Vec::new()), exit(3)];
+    assert!(!shorter(&inner, &deep, &one));
 }

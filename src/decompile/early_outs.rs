@@ -14,6 +14,10 @@
 //!   search loop. The loop's other `break`s go where they did, by the jump
 //!   that follows the loop or a `goto`.
 //!
+//! * [`shorter`]: where both arms leave, the printer has the one that nests
+//!   less deep first, `if (!c) { B } A`, also where one test of an `||` or
+//!   `&&` stands for several of the tree.
+//!
 //! The same nodes run in the same order; only where they stand changes. The
 //! caller compares the lines, jumps and depth of the two texts.
 
@@ -106,6 +110,28 @@ pub(super) fn deep(nodes: &[Node]) -> u32 {
             .sum()
     }
     walk(nodes, 1) / 4
+}
+
+/// Whether `first`, one of two arms that leave, is short beside `other` and
+/// the code of `other` nested, so that it reads better one level up behind
+/// `first`. Not where a jump may come to `first`: it would lead up the text.
+pub(super) fn shorter(first: &[Node], other: &[Node], used: &[bool]) -> bool {
+    let levels = nesting(other);
+    levels >= MIN_LEVELS
+        && nesting(first) < levels
+        && cost(first) > 0
+        && cost(first) < cost(other)
+        && !labelled(first, used)
+}
+
+/// Whether a list has a label some jump names, or one an indirect jump lands
+/// at.
+fn labelled(nodes: &[Node], used: &[bool]) -> bool {
+    nodes.iter().any(|node| match node {
+        Node::Label(block) => used.get(*block as usize) != Some(&false),
+        Node::Landing { .. } => true,
+        node => lists(node).into_iter().any(|list| labelled(list, used)),
+    })
 }
 
 impl Flat<'_> {

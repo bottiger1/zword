@@ -7421,12 +7421,14 @@ impl Printer<'_> {
         // `if (c) X else Y` where only Y never falls through prints as
         // `if (!c) Y` followed by X.
         // Where both leave and only Y is one jump: `if (c) X else Y`
-        // prints as `if (!c) Y` followed by X, one brace fewer.
+        // prints as `if (!c) Y` followed by X, one brace fewer. So it does
+        // where X nests deeper than Y: X stands one level less deep.
         if (!self.shown(else_).is_empty() && !self.leaves(then_) && self.leaves(else_))
             || (self.leaves(then_)
                 && self.leaves(else_)
                 && self.one_line_jump(then_).is_none()
-                && self.one_line_jump(else_).is_some())
+                && (self.one_line_jump(else_).is_some()
+                    || super::early_outs::shorter(else_, then_, &self.tree.label_used)))
         {
             test = test.negated();
             (then_, else_) = (else_, then_);
@@ -7775,6 +7777,17 @@ impl Printer<'_> {
                     // `if (a || b) X;`.
                     let mut joined = Joined::one(*block, *cond, then_, else_);
                     index = self.absorb_following(&mut joined, nodes, index);
+                    // Behind an arm that leaves, the rest of the list is the
+                    // other arm: `if_chain` has the shorter one first.
+                    let rest = &nodes[index..];
+                    if self.shown(joined.else_).is_empty()
+                        && self.leaves(joined.then_)
+                        && self.leaves(rest)
+                        && super::early_outs::shorter(rest, joined.then_, &self.tree.label_used)
+                    {
+                        joined.else_ = rest;
+                        index = nodes.len();
+                    }
                     self.if_chain(indent, joined);
                 }
                 Node::While {
