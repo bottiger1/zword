@@ -26,6 +26,13 @@ pub(super) fn itanium(name: &str) -> bool {
     reader.take(b"_Z") && reader.function_name() && reader.types_to_the_end()
 }
 
+/// Whether `name`, which starts with `_ZN`, is that of a variable in scopes,
+/// made of listed parts alone.
+pub(super) fn itanium_variable(name: &str) -> bool {
+    let mut reader = Reader::new(name);
+    reader.take(b"_ZN") && reader.nested_name() && reader.rest.is_empty()
+}
+
 /// Whether `name`, which starts with `?`, is made of listed parts alone.
 pub(super) fn msvc(name: &str) -> bool {
     let mut reader = Reader::new(name);

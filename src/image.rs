@@ -642,6 +642,9 @@ struct ElfMetadataRegion {
     endian: u8,
 }
 
+/// The name of each export that has one, and its address.
+pub(crate) type NamedExports = Vec<(Option<String>, u64)>;
+
 impl Image {
     /// A PE image with no executable section, entry point or CLI header but
     /// with resources (such as a `.mui` file): there is no code to analyse.
@@ -3786,19 +3789,31 @@ impl Image {
     /// The address of each export of a PE image that is not forwarded, code
     /// or data, and whether `limit` cut the list.
     pub(crate) fn pe_export_addresses(&self, limit: usize) -> Result<(Vec<u64>, bool)> {
+        let (exports, cut) = self.pe_named_exports(limit)?;
+        Ok((
+            exports.into_iter().map(|(_, address)| address).collect(),
+            cut,
+        ))
+    }
+
+    /// [`Self::pe_export_addresses`] with the name of each that has one.
+    pub(crate) fn pe_named_exports(&self, limit: usize) -> Result<(NamedExports, bool)> {
         let file = self
             .file
             .lock()
             .map_err(|_| anyhow!("image file lock poisoned"))?;
         let (image_base, page) =
             crate::pe_metadata::read_exports_for_discovery(file.try_clone()?, limit)?;
-        let addresses = page
-            .records
-            .iter()
+        let cut = page.next_offset.is_some();
+        let exports = page.records.into_iter();
+        let exports = exports
             .filter(|export| export.forwarder.is_none())
-            .filter_map(|export| image_base.checked_add(u64::from(export.target_rva)))
+            .filter_map(|export| {
+                let address = image_base.checked_add(u64::from(export.target_rva))?;
+                Some((export.name.map(|name| name.text), address))
+            })
             .collect();
-        Ok((addresses, page.next_offset.is_some()))
+        Ok((exports, cut))
     }
 
     /// Function entries of a PE32+ image's control-flow guard function table,

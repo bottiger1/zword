@@ -30,16 +30,27 @@ const MAX_TEXT_BYTES: usize = 64 * 1024 * 1024;
 
 /// The address of each name that other modules or files refer to a function
 /// by; None where the file gives the name to several, or to a local one too.
-pub(super) type Globals = HashMap<String, Option<u64>>;
+type Addresses = HashMap<String, Option<u64>>;
+
+/// The names an image gives to the outside.
+#[derive(Default)]
+pub(super) struct Globals {
+    addresses: Addresses,
+    /// The names of objects by address, each with the object's size where the
+    /// file has it. A name without a type, as the linker's `__bss_start` and
+    /// `_end`, is of no object, though the first or the last one lies there.
+    objects: HashMap<u64, Vec<(String, Option<u64>)>>,
+}
 
 /// The names an image gives to the outside. Empty where its tables are not
 /// read in full, so that no name is taken for the only one of its kind.
 pub(super) fn globals(session: &Session<'_>) -> Result<Globals> {
-    let mut globals = Globals::new();
+    let mut globals = Globals::default();
     let Ok((snapshot, image)) = session.image()? else {
         return Ok(globals);
     };
-    let mut add = |name: &str, address: Option<u64>| match globals.entry(name.to_owned()) {
+    let Globals { addresses, objects } = &mut globals;
+    let mut add = |name: &str, address: Option<u64>| match addresses.entry(name.to_owned()) {
         Entry::Vacant(entry) => {
             entry.insert(address);
         }
@@ -49,16 +60,23 @@ pub(super) fn globals(session: &Session<'_>) -> Result<Globals> {
             }
         }
     };
+    let mut object = |name: &str, address: u64, size: Option<u64>| {
+        let names = objects.entry(address).or_default();
+        if !names.iter().any(|known| known.0 == name) {
+            names.push((name.to_owned(), size));
+        }
+    };
     if image.info.format == "pe" {
-        let Ok((base, page)) = image.pe_discovery_exports(MAX_ROWS) else {
+        let Ok((exports, false)) = image.pe_named_exports(MAX_ROWS) else {
             return Ok(globals);
         };
-        if page.next_offset.is_some() {
-            return Ok(globals);
-        }
-        for export in &page.records {
-            if let Some(name) = &export.name {
-                add(&name.text, base.checked_add(u64::from(export.target_rva)));
+        for (name, address) in &exports {
+            let Some(name) = name else {
+                continue;
+            };
+            add(name, Some(*address));
+            if !image.is_executable_address(*address) {
+                object(name, *address, None);
             }
         }
     } else if image.info.format == "elf" {
@@ -74,7 +92,11 @@ pub(super) fn globals(session: &Session<'_>) -> Result<Globals> {
                 && !matches!(row.kind, "section" | "file")
             {
                 let global = matches!(row.binding, "global" | "weak");
-                add(unversioned(&row.name), global.then_some(address));
+                let name = unversioned(&row.name);
+                add(name, global.then_some(address));
+                if row.kind == "object" {
+                    object(name, address, row.size.filter(|size| *size != 0));
+                }
             }
         }
     }
@@ -126,10 +148,40 @@ pub(super) fn proven(prepared: &Prepared, globals: [&Globals; 2]) -> Vec<bool> {
         };
         (0..2).all(|side| {
             let address = indexes[side].function(ends[side]).address;
-            globals[side].get(name) == Some(&Some(address))
+            globals[side].addresses.get(name) == Some(&Some(address))
         }) && identifies(name)
     };
     prepared.diff.pairs.iter().map(proven).collect()
+}
+
+/// Where the names of its own that the object at `address` of the old build
+/// has are in the new one, each with whether the object has the same size, as
+/// far as the files say it.
+pub(super) fn objects(globals: [&Globals; 2], address: u64) -> Vec<(u64, bool)> {
+    let of = |side: usize, name: &str| globals[side].addresses.get(name).copied().flatten();
+    let names = globals[0].objects.get(&address).into_iter().flatten();
+    names
+        .filter(|(name, _)| of(0, name) == Some(address) && is_variable(name))
+        .filter_map(|(name, size)| {
+            let new = of(1, name)?;
+            let there = globals[1].objects.get(&new)?;
+            let (_, other) = there.iter().find(|other| other.0 == *name)?;
+            Some((new, size == other))
+        })
+        .collect()
+}
+
+/// [`identifies`] for the name of a variable, which has its scopes in a
+/// mangled name, but no types.
+fn is_variable(name: &str) -> bool {
+    let known = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    if name.starts_with("_ZN") {
+        return name.bytes().all(known)
+            && !name.contains("_GLOBAL__")
+            && listed_name::itanium_variable(name)
+            && demangle(name).is_some();
+    }
+    !name.starts_with("_Z") && !name.starts_with('?') && identifies(name)
 }
 
 /// Whether a global name says which function it is, and not only in which
@@ -166,7 +218,7 @@ fn identifies(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::identifies;
+    use super::{identifies, is_variable};
 
     #[test]
     fn a_name_the_compiler_numbers_or_a_file_keeps_is_no_proof() {
@@ -224,6 +276,31 @@ mod tests {
             "_D4main4areaFZv",
         ] {
             assert!(!identifies(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_variable_has_a_name_of_its_own_as_a_function_does() {
+        for name in [
+            "volume",
+            "_ZN4Util5limitE",
+            "_ZN4ListI4ItemE5emptyE",
+            "_ZN12_Allocations5countE",
+        ] {
+            assert!(is_variable(name), "{name}");
+        }
+        for name in [
+            "volume.0",
+            "state.lto_priv.1",
+            "_ZTV4Util",
+            "_ZGVN4Util5limitE",
+            "_ZZ4initvE5count",
+            "_ZN12_GLOBAL__N_15countE",
+            "_ZN4ListILi3EE5emptyE",
+            "_ZN4Util4areaEv",
+            "?volume@@3HA",
+        ] {
+            assert!(!is_variable(name), "{name}");
         }
     }
 }

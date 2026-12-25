@@ -111,7 +111,10 @@ enum Name {
 
 /// The table of a class by the content of the name its type information
 /// gives it, and how far into an object the pointer to it lies.
-type ClassTable = (u64, i64);
+pub(super) type ClassTable = (u64, i64);
+
+/// The virtual tables of a build by address: whose each is, and its slots.
+pub(super) type ClassTables = HashMap<u64, (ClassTable, Vec<u64>)>;
 
 /// What the functions of one build are and refer to.
 struct Side<'a> {
@@ -125,8 +128,7 @@ struct Side<'a> {
     /// Its instructions, padding aside.
     length: Vec<u32>,
     names: Vec<Vec<Name>>,
-    /// The virtual tables, by address: whose it is, and its slots.
-    tables: HashMap<u64, (ClassTable, Vec<u64>)>,
+    tables: ClassTables,
     /// What [`Self::alike`] found of two functions.
     compared: RefCell<HashMap<(u32, u32), bool>>,
     /// The functions that refer to a text.
@@ -489,9 +491,9 @@ impl<'a> Side<'a> {
 type Tables = HashMap<ClassTable, Vec<Option<u32>>>;
 
 /// The virtual tables the code refers to whose type information is there.
-fn class_tables(image: &Image, features: &Features) -> HashMap<u64, (ClassTable, Vec<u64>)> {
+pub(super) fn class_tables(image: &Image, features: &Features) -> ClassTables {
     const MAX_SLOTS: u64 = 4096;
-    let mut tables: HashMap<u64, (ClassTable, Vec<u64>)> = features
+    let mut tables: ClassTables = features
         .vtables
         .iter()
         .map(|table| {

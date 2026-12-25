@@ -15,7 +15,10 @@
 //! - [`Trust::None`] where address order, a caller or likeness alone made the
 //!   pair, or nothing did.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    cell::OnceCell,
+    collections::{HashMap, HashSet},
+};
 
 use anyhow::Result;
 use iced_x86::{Instruction, Mnemonic};
@@ -24,6 +27,7 @@ use serde_json::{Value, json};
 use super::{
     Prepared,
     features::{Features, Isa},
+    globals::{Globals, Place},
     matcher::{Pair, basis, source},
     own_name, prepare,
     proof::{self, Proof, Proved, by_name},
@@ -35,6 +39,8 @@ use crate::{
     onecall::Session,
 };
 
+pub(crate) use super::globals::{CLASS_PROVES_IT, NAME_WITHOUT_USE, USES_PROVE_IT};
+
 /// Candidates named for a function without a counterpart.
 const MAX_CANDIDATES: usize = 8;
 /// The reason of a pair that what the function refers to, its callers or its
@@ -43,6 +49,16 @@ pub(crate) const STRUCTURE_PROVES_IT: &str = "proven_by_structure";
 /// The reason of a pair with the same name in both builds, where that is a
 /// name another function may have.
 pub(crate) const ONLY_NAMES_AGREE: &str = "name_is_no_proof";
+/// What a function or a place of the data is carried for with nothing in doubt
+/// but that no name of its own proves it.
+pub(crate) const LIKELY_REASONS: [&str; 6] = [
+    STRUCTURE_PROVES_IT,
+    MARKED_PROVE_IT,
+    ONLY_NAMES_AGREE,
+    USES_PROVE_IT,
+    NAME_WITHOUT_USE,
+    CLASS_PROVES_IT,
+];
 /// The reason of one where pairs that are marked themselves are part of it.
 pub(crate) const MARKED_PROVE_IT: &str = "marked_functions_prove_it";
 
@@ -111,8 +127,15 @@ pub(crate) struct Carrier {
     prepared: Prepared,
     /// By pair.
     counterparts: Vec<(Trust, &'static str)>,
+    /// Whether the code of a pair is the same and it is proven that the one
+    /// function is the other, whatever became of the data it uses.
+    proven: Vec<bool>,
     /// The new functions of the ambiguous group an old function is in.
     groups: HashMap<u32, usize>,
+    /// The names of either build that other files refer to.
+    names: [own_name::Globals; 2],
+    /// What the functions say of the data, made when it is first asked for.
+    globals: OnceCell<Globals>,
 }
 
 impl Carrier {
@@ -139,11 +162,13 @@ impl Carrier {
                 return Ok(Err(json!({ "status": "unsupported", "message": message })));
             }
         };
-        let counterparts = {
-            let globals = [own_name::globals(old)?, own_name::globals(new)?];
-            let own = own_name::proven(&prepared, [&globals[0], &globals[1]]);
-            judge(&prepared, &weak, &own, images)
+        let names = if use_names {
+            [own_name::globals(old)?, own_name::globals(new)?]
+        } else {
+            Default::default()
         };
+        let own = own_name::proven(&prepared, [&names[0], &names[1]]);
+        let (counterparts, proven) = judge(&prepared, &weak, &own, images);
         let groups = prepared
             .diff
             .groups
@@ -154,7 +179,10 @@ impl Carrier {
         Ok(Ok(Self {
             prepared,
             counterparts,
+            proven,
             groups,
+            names,
+            globals: OnceCell::new(),
         }))
     }
 
@@ -221,6 +249,59 @@ impl Carrier {
             },
             similarity: Some(pair.similarity),
         }
+    }
+
+    fn globals(&self, images: [&Image; 2]) -> &Globals {
+        self.globals.get_or_init(|| {
+            let judged = self.counterparts.iter().zip(&self.proven);
+            let judged: Vec<Option<bool>> = judged
+                .map(|((trust, reason), proven)| {
+                    (*trust != Trust::None)
+                        .then(|| *proven || reason.is_empty() || LIKELY_REASONS.contains(reason))
+                })
+                .collect();
+            Globals::new(&self.prepared, &judged, images)
+        })
+    }
+
+    fn relied(&self, pair: usize) -> bool {
+        self.counterparts[pair].0 != Trust::None
+    }
+
+    /// Where the place of the old build's data at `address` is in the new one.
+    pub fn place(&self, address: u64, images: [&Image; 2]) -> Place {
+        let names = [&self.names[0], &self.names[1]];
+        let relied = |pair: usize| self.relied(pair);
+        (self.globals(images)).place(&self.prepared, names, address, &relied, images)
+    }
+
+    /// Where the group of virtual tables of `size` bytes at `start` is.
+    pub fn table_group(&self, start: u64, size: u64, images: [&Image; 2]) -> Place {
+        let relied = |pair: usize| self.relied(pair);
+        (self.globals(images)).table_group(&self.prepared, (start, size), &relied, images[1])
+    }
+
+    /// The members of the object of `size` bytes at `old` that code uses at
+    /// another offset in the one at `new`.
+    pub fn moved_in_place(
+        &self,
+        old: u64,
+        size: u64,
+        new: u64,
+        images: [&Image; 2],
+    ) -> Vec<MovedMember> {
+        self.globals(images).moved_members(old, size, new)
+    }
+
+    /// Whether the new function stands in the slots of virtual tables that the
+    /// old one stood in.
+    pub fn same_slots(&self, old: u64, new: u64, images: [&Image; 2]) -> bool {
+        self.globals(images).same_slots(old, new)
+    }
+
+    /// Whether a function of the old build starts at `address`.
+    pub fn is_function(&self, address: u64) -> bool {
+        self.prepared.old_index.at_entry(address).is_some()
     }
 
     fn instructions(&self, old: u64, images: [&Image; 2]) -> Option<[Vec<Instruction>; 2]> {
@@ -303,19 +384,25 @@ fn supported(pair: &Pair) -> bool {
             >= 2
 }
 
+fn same_instructions(prepared: &Prepared, pair: &Pair) -> bool {
+    let (old, new) = (&prepared.old_features, &prepared.new_features);
+    old.strict_of(&old.functions[pair.old as usize])
+        == new.strict_of(&new.functions[pair.new as usize])
+}
+
 fn judge(
     prepared: &Prepared,
     weak: &HashSet<u32>,
     own: &[bool],
     images: [&Image; 2],
-) -> Vec<(Trust, &'static str)> {
+) -> (Vec<(Trust, &'static str)>, Vec<bool>) {
     let Proved {
         proofs,
         by_marked,
         unique,
     } = proof::prove(prepared, weak, own, images);
     let pairs = prepared.diff.pairs.iter().enumerate();
-    pairs
+    let counterparts = pairs
         .map(|(at, pair)| {
             let same = pair.identical || pair.same_code;
             let guessed = !same && pair.basis == basis::STRUCTURE && !supported(pair);
@@ -352,5 +439,19 @@ fn judge(
                 (Trust::Sure, "")
             }
         })
-        .collect()
+        .collect();
+    let pairs = prepared.diff.pairs.iter().enumerate();
+    let proven = pairs.map(|(at, pair)| {
+        let same = pair.identical || pair.same_code;
+        !(pair.part || pair.enters_changed || weak.contains(&(at as u32)))
+            && match proofs[at] {
+                Proof::Proven => same,
+                // That the variable of a function is not beside a named one as
+                // before makes the pair a changed one.
+                Proof::Named => same || same_instructions(prepared, pair),
+                _ => false,
+            }
+    });
+    let proven = proven.collect();
+    (counterparts, proven)
 }

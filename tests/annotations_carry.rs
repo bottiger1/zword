@@ -529,7 +529,7 @@ fn what_is_not_carried_has_a_review_entry() {
             .unwrap();
         assert_eq!(removed["old_address"], pair.old.at("removed"));
         assert!(removed["new_function"].is_null() && removed["new_key"].is_null());
-        let globals = review(&["--reason", "global"]);
+        let globals = review(&["--reason", "no_use"]);
         assert_eq!(globals["total"], 1, "{globals}");
         assert_eq!(globals["rows"][0]["value"], "g_total");
         let kinds = review(&["--kind", "address_comment"]);
@@ -1272,4 +1272,246 @@ fn a_name_another_function_can_get_carries_none_unmarked() {
             }
         }
     }
+}
+
+/// Where the variables and virtual tables of `globals.cpp` are in a build, by
+/// the names of the source: the files do not say it.
+fn variables(build: &str) -> BTreeMap<String, String> {
+    let list = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/carry/globals.txt");
+    let list = std::fs::read_to_string(list).unwrap();
+    let rows = list.lines().map(|line| line.split_whitespace());
+    rows.filter_map(|mut row| {
+        let (file, name, address) = (row.next()?, row.next()?, row.next()?);
+        (file == build).then(|| (name.to_owned(), address.to_owned()))
+    })
+    .collect()
+}
+
+/// Name the variables of the old release, and carry them: each with how sure
+/// it must be, and why.
+fn variables_become(library: &str, extension: &str, expected: &[(&str, &str, &str)]) {
+    let [old, new] = ["old", "new"].map(|release| format!("{library}_{release}.{extension}"));
+    let pair = Pair {
+        scratch: Scratch::new(&format!("carry-{library}-{extension}")),
+        old: Build::new(&old),
+        new: Build::new(&new),
+        named: true,
+    };
+    let (olds, news) = (variables(&old), variables(&new));
+    let edits: Vec<Value> = expected
+        .iter()
+        .map(|(name, ..)| {
+            json!({"kind": "global_name", "address": olds[*name], "value": format!("was_{name}")})
+        })
+        .collect();
+    pair.annotate(&pair.old, &json!(edits));
+    let mut found = BTreeMap::new();
+    for outcome in ["carried", "check", "not_carried"] {
+        for (name, row) in pair.rows(outcome) {
+            let level = row["level"].as_str().unwrap_or(outcome).to_owned();
+            let reason = row["reason"].as_str().unwrap_or("").to_owned();
+            found.insert(name, (level, reason, row));
+        }
+    }
+    for (name, level, reason) in expected {
+        let (is, why, row) = &found[&format!("was_{name}")];
+        assert_eq!(
+            (is.as_str(), why.as_str()),
+            (*level, *reason),
+            "{name}: {row}"
+        );
+        // Where nothing speaks against the place, it is the right one.
+        if !["uses_disagree", "order_changed", "no_use"].contains(reason) {
+            assert_eq!(row["new_key"], news[*name], "{extension} {name}: {row}");
+        }
+    }
+    // What is written holds together: no two of them come to one place.
+    assert_eq!(pair.carry(&[])["status"], "applied");
+}
+
+#[test]
+fn a_variable_is_where_the_code_that_uses_it_says() {
+    for extension in PAIRS {
+        variables_become(
+            "globals",
+            extension,
+            &[
+                ("plain_level", "likely", "proven_by_uses"),
+                ("split_limit", "not_carried", "uses_disagree"),
+                ("join_left", "not_carried", "uses_disagree"),
+                ("join_right", "not_carried", "uses_disagree"),
+                ("swap_first", "check", "order_changed"),
+                ("swap_second", "check", "order_changed"),
+                ("index_table", "check", "only_address_taken"),
+                ("grown_panel", "likely", "proven_by_uses"),
+                ("gone_count", "not_carried", "no_use"),
+                ("moved_mark", "not_carried", "no_use"),
+                // The code of the library goes to its tables through the global
+                // offset table; that of the DLL never does.
+                if extension == "so" {
+                    ("Lamp", "likely", "proven_by_class")
+                } else {
+                    ("Lamp", "not_carried", "no_use")
+                },
+                if extension == "so" {
+                    ("Horn", "likely", "proven_by_uses")
+                } else {
+                    ("Horn", "not_carried", "no_use")
+                },
+            ],
+        );
+    }
+}
+
+#[test]
+fn a_variable_with_a_name_of_its_own_needs_a_use_that_agrees() {
+    for extension in PAIRS {
+        variables_become(
+            "globals_named",
+            extension,
+            &[
+                ("own_speed", "carried", ""),
+                ("own_here", "check", "uses_disagree"),
+                ("own_there", "check", "uses_disagree"),
+                ("own_idle", "likely", "name_without_use"),
+                // Only a symbol has a size.
+                if extension == "so" {
+                    ("own_grown", "check", "global_changed")
+                } else {
+                    ("own_grown", "carried", "")
+                },
+            ],
+        );
+    }
+}
+
+#[test]
+fn a_type_of_a_variable_whose_members_moved_needs_a_look() {
+    let pair = Pair {
+        scratch: Scratch::new("carry-global-type"),
+        old: Build::new("globals_old.so"),
+        new: Build::new("globals_new.so"),
+        named: true,
+    };
+    let (olds, news) = (variables("globals_old.so"), variables("globals_new.so"));
+    let text = "struct Panel { int wide; int high; int tone; int tint; };";
+    let reply = pair.run(&["types-define", &pair.old.path, "--c", text]);
+    assert_eq!(reply["status"], "applied", "{reply}");
+    let set = |name: &str, ty: &str| {
+        let mut args = vec!["types-apply", &pair.old.path, "--address"];
+        args.extend([olds[name].as_str(), "--global", "--type", ty]);
+        let reply = pair.run(&args);
+        assert_eq!(reply["status"], "applied", "{reply}");
+    };
+    set("grown_panel", "struct Panel");
+    set("plain_level", "int");
+    let reply = pair.carry(&["--list", "check"]);
+    let row = |name: &str| {
+        let rows = reply["rows"].as_array().unwrap();
+        let mut rows = rows.iter().filter(|row| row["key"] == olds[name]);
+        rows.next()
+            .unwrap_or_else(|| panic!("{name}: {reply}"))
+            .clone()
+    };
+    let grown = row("grown_panel");
+    assert_eq!(grown["new_key"], news["grown_panel"], "{grown}");
+    assert_eq!(grown["level"], "check", "{grown}");
+    assert_eq!(grown["also"], "shifted_members", "{grown}");
+    // The third member is the fourth in the new release.
+    assert_eq!(grown["shifts"][0]["offset"], "0x8", "{grown}");
+    assert_eq!(grown["shifts"][0]["new_offset"], "0xc", "{grown}");
+    let plain = row("plain_level");
+    assert_eq!(plain["new_key"], news["plain_level"], "{plain}");
+    assert_eq!(plain["level"], "likely", "{plain}");
+}
+
+#[test]
+fn a_stated_call_goes_as_far_as_the_weaker_of_call_and_function() {
+    let pair = Pair {
+        scratch: Scratch::new("carry-call-target"),
+        old: Build::new("globals_old.so"),
+        new: Build::new("globals_new.so"),
+        named: true,
+    };
+    // The only call of each function goes through a virtual table.
+    let call = |build: &Build, name: &str| {
+        let file = object::File::parse(&*build.bytes).unwrap();
+        let start = build.functions[name];
+        let code = file
+            .sections()
+            .find_map(|section| section.data_range(start, 64).ok().flatten())
+            .unwrap();
+        let mut code = Decoder::with_ip(64, code, start, DecoderOptions::NONE).into_iter();
+        let call = code.find(|code| code.mnemonic() == iced_x86::Mnemonic::Call);
+        format!("0x{:x}", call.unwrap().ip())
+    };
+    let stated = [
+        ("use_lamp", "_ZN4Lamp4fadeEi"),
+        ("use_horn", "_ZN4Horn4restEi"),
+        // This one calls what took the slot.
+        ("ask_horn", "_ZN4Horn4blowEi"),
+        ("dim_lamp", "retired"),
+    ];
+    let edits: Vec<Value> = stated
+        .iter()
+        .map(|(caller, target)| {
+            json!({"kind": "call_target", "address": call(&pair.old, caller),
+                   "value": pair.old.at(target)})
+        })
+        .collect();
+    pair.annotate(&pair.old, &json!(edits));
+    let rows = |outcome: &str| {
+        let reply = pair.carry(&["--dry-run", "--list", outcome]);
+        let rows = reply["rows"].as_array().unwrap().clone();
+        rows.into_iter()
+            .map(|row| (row["key"].as_str().unwrap().to_owned(), row))
+            .collect::<BTreeMap<String, Value>>()
+    };
+    let (carried, check, left) = (rows("carried"), rows("check"), rows("not_carried"));
+    let of = |rows: &BTreeMap<String, Value>, caller: &str| {
+        let row = rows.get(&call(&pair.old, caller));
+        row.unwrap_or_else(|| panic!("{caller}: {rows:?}")).clone()
+    };
+    let lamp = of(&carried, "use_lamp");
+    assert_eq!(lamp["new_key"], call(&pair.new, "use_lamp"), "{lamp}");
+    assert_eq!(lamp["new_value"], pair.new.at("_ZN4Lamp4fadeEi"), "{lamp}");
+    // Another slot is another instruction.
+    let horn = of(&left, "use_horn");
+    assert_eq!(horn["reason"], "function_changed", "{horn}");
+    let asked = of(&check, "ask_horn");
+    assert_eq!(asked["reason"], "call_target_moved_in_table", "{asked}");
+    let gone = of(&left, "dim_lamp");
+    assert_eq!(gone["reason"], "call_target_not_carried", "{gone}");
+
+    // What is saved is the function of the new release, in its own words.
+    pair.carry(&[]);
+    let entries = pair.entries(&pair.new);
+    let key = ("call_target".to_owned(), call(&pair.new, "use_lamp"));
+    assert_eq!(entries[&key]["value"], pair.new.at("_ZN4Lamp4fadeEi"));
+}
+
+#[test]
+fn the_size_of_a_table_is_carried_where_the_table_is_the_same() {
+    let pair = Pair {
+        scratch: Scratch::new("carry-table-size"),
+        old: Build::new("globals_old.so"),
+        new: Build::new("globals_new.so"),
+        named: true,
+    };
+    let (olds, news) = (variables("globals_old.so"), variables("globals_new.so"));
+    // The offset to the top, the type information and two functions.
+    let edits = json!([
+        {"kind": "vtable_size", "address": olds["Lamp"], "value": {"name": "_ZTV4Lamp", "size": 32}},
+        {"kind": "vtable_size", "address": olds["Horn"], "value": {"name": "_ZTV4Horn", "size": 32}},
+    ]);
+    pair.annotate(&pair.old, &edits);
+    let reply = pair.carry(&["--list", "check"]);
+    let row = &reply["rows"][0];
+    assert_eq!(reply["counts"]["check"], 1, "{reply}");
+    assert_eq!(row["key"], olds["Lamp"], "{row}");
+    assert_eq!(row["new_key"], news["Lamp"], "{row}");
+    assert_eq!(row["reason"], "proven_by_class", "{row}");
+    let reply = pair.carry(&["--list", "not_carried"]);
+    assert_eq!(reply["rows"][0]["key"], olds["Horn"], "{reply}");
+    assert_eq!(reply["rows"][0]["reason"], "class_table_changed", "{reply}");
 }

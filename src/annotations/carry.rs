@@ -20,13 +20,14 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    ADDRESS_COMMENT, AnnotationSet, Applied, Edit, Entry, FUNCTION_COMMENT, FUNCTION_NAME,
-    GLOBAL_NAME, NOTE, Source, TAG, VARIABLE_NAME, VTABLE_SIZE, WriteOptions, address_key, load,
-    parse_address_key, tools,
+    ADDRESS_COMMENT, AnnotationSet, Applied, CALL_TARGET, Edit, Entry, FUNCTION_COMMENT,
+    FUNCTION_NAME, GLOBAL_NAME, NOTE, Source, TAG, VARIABLE_NAME, VTABLE_SIZE, WriteOptions,
+    address_key, load, parse_address_key, tools,
 };
 use crate::{
     bindiff::carry::{
-        Carrier, Counterpart, MARKED_PROVE_IT, MovedMember, ONLY_NAMES_AGREE, STRUCTURE_PROVES_IT,
+        CLASS_PROVES_IT, Carrier, Counterpart, LIKELY_REASONS, MARKED_PROVE_IT, MovedMember,
+        NAME_WITHOUT_USE, ONLY_NAMES_AGREE, STRUCTURE_PROVES_IT, USES_PROVE_IT,
     },
     image::Image,
     interop,
@@ -168,6 +169,10 @@ struct Item<'a> {
     candidates: Vec<u64>,
     /// What the match rests on, as the diff names it.
     matched: Option<Counterpart>,
+    /// Of a place of the data: how many functions say where it is.
+    uses: Option<Value>,
+    /// Of a call: the function it goes to.
+    target: Option<Value>,
     /// The value the new build has instead (a conflict).
     kept: Option<Value>,
     /// Whether an earlier carry left a [`REVIEW`] entry of it.
@@ -198,6 +203,8 @@ impl<'a> Item<'a> {
             new_value: None,
             candidates: Vec::new(),
             matched: None,
+            uses: None,
+            target: None,
             kept: None,
             reviewed: false,
             unchecked: None,
@@ -224,10 +231,7 @@ impl<'a> Item<'a> {
         } else {
             Outcome::Check
         };
-        self.likely = matches!(
-            reason,
-            STRUCTURE_PROVES_IT | MARKED_PROVE_IT | ONLY_NAMES_AGREE
-        );
+        self.likely = LIKELY_REASONS.contains(&reason);
         self.reason = reason.to_owned();
     }
 
@@ -286,6 +290,13 @@ impl<'a> Item<'a> {
         if let Some(key) = &self.new_key {
             row["new_key"] = json!(key);
         }
+        // A pin is no part of what is said, and no name for a reader.
+        if self.kind == CALL_TARGET
+            && self.new_key.is_some()
+            && let Some(value) = &self.new_value
+        {
+            row["new_value"] = value.clone();
+        }
         if let Some(address) = self.matched.as_ref().and_then(|matched| matched.address) {
             row["new_function"] = json!(hex(address));
         }
@@ -304,6 +315,12 @@ impl<'a> Item<'a> {
             if !matched.evidence.is_empty() {
                 row["match"]["evidence"] = json!(matched.evidence);
             }
+        }
+        if let Some(uses) = &self.uses {
+            row["uses"] = uses.clone();
+        }
+        if let Some(target) = &self.target {
+            row["target"] = target.clone();
         }
         if let Some(kept) = &self.kept {
             row["kept_value"] = kept.clone();
@@ -478,7 +495,7 @@ fn types_of(item: &Item<'_>) -> Vec<(DefKind, String)> {
                 named_types(&Ty::Function(Box::new(signature)), true, &mut out);
             }
         }
-        types::VARIABLE => {
+        types::VARIABLE | types::GLOBAL => {
             if let Ok(ty) = types::ty_from_json(&types::unpack(value)["type"]) {
                 named_types(&ty, true, &mut out);
             }
@@ -501,6 +518,20 @@ fn types_of(item: &Item<'_>) -> Vec<(DefKind, String)> {
 
 fn definition(item: &Item<'_>) -> Option<TypeDef> {
     types::def_from_json(def_kind(item.kind)?, item.key, &item.entry.value).ok()
+}
+
+/// The members that moved, each with where it is seen.
+fn shift_rows<'a>(moved: impl Iterator<Item = (&'a MovedMember, &'a Vec<u64>)>) -> Value {
+    let rows = moved.take(MAX_SHIFTS).map(|(member, places)| {
+        let places = places.iter().take(MAX_EXAMPLES).copied();
+        let (offset, new_offset) = member.offsets();
+        let mut row = json!({ "offset": offset, "new_offset": new_offset });
+        if places.len() != 0 {
+            row["seen_in"] = json!(places.map(hex).collect::<Vec<_>>());
+        }
+        row
+    });
+    json!(rows.collect::<Vec<_>>())
 }
 
 /// Mark what rests on a type whose members moved, and on one the new build
@@ -531,16 +562,29 @@ fn mark_types(builds: &Builds<'_, '_>, items: &mut [Item<'_>]) {
     // The members that moved in the functions that use a type.
     let mut moved: HashMap<(DefKind, String), BTreeMap<MovedMember, Vec<u64>>> = HashMap::new();
     let mut known: HashMap<u64, Vec<MovedMember>> = HashMap::new();
-    for (item, uses) in items.iter().zip(&uses) {
-        if !matches!(item.kind, types::SIGNATURE | types::VARIABLE) || uses.is_empty() {
-            continue;
-        }
+    let mut in_place: Vec<(usize, Vec<MovedMember>)> = Vec::new();
+    for (at, (item, uses)) in items.iter().zip(&uses).enumerate() {
         let Some(address) = item.address() else {
             continue;
         };
-        let members = known
-            .entry(address)
-            .or_insert_with(|| builds.carrier.moved_members(address, builds.images));
+        let members = match item.kind {
+            types::SIGNATURE | types::VARIABLE if !uses.is_empty() => known
+                .entry(address)
+                .or_insert_with(|| builds.carrier.moved_members(address, builds.images)),
+            types::GLOBAL => {
+                let size = types::unpack(&item.entry.value)["size"].as_u64();
+                let new = item.new_key.as_deref().and_then(parse_address_key);
+                let Some((size, new)) = size.zip(new) else {
+                    continue;
+                };
+                let moved = builds
+                    .carrier
+                    .moved_in_place(address, size, new, builds.images);
+                in_place.push((at, moved));
+                &in_place[in_place.len() - 1].1
+            }
+            _ => continue,
+        };
         for one in reached(uses) {
             let functions = moved.entry(one).or_default();
             for member in members.iter() {
@@ -549,6 +593,14 @@ fn mark_types(builds: &Builds<'_, '_>, items: &mut [Item<'_>]) {
                     list.push(address);
                 }
             }
+        }
+    }
+    for (at, moved) in &in_place {
+        if !moved.is_empty() && items[*at].undoubted() {
+            items[*at].doubt("shifted_members");
+            let function = Vec::new();
+            let moved = moved.iter().map(|member| (member, &function));
+            items[*at].shifts = Some(shift_rows(moved));
         }
     }
     let mut marked: HashMap<(DefKind, String), &'static str> = HashMap::new();
@@ -576,20 +628,7 @@ fn mark_types(builds: &Builds<'_, '_>, items: &mut [Item<'_>]) {
         marked.insert(one, "uses_shifted_type");
         if item.undoubted() {
             item.doubt("shifted_members");
-            let rows: Vec<Value> = inside
-                .iter()
-                .take(MAX_SHIFTS)
-                .map(|(member, functions)| {
-                    let functions = functions.iter().take(MAX_EXAMPLES).copied();
-                    let (offset, new_offset) = member.offsets();
-                    json!({
-                        "offset": offset,
-                        "new_offset": new_offset,
-                        "seen_in": functions.map(hex).collect::<Vec<_>>(),
-                    })
-                })
-                .collect();
-            item.shifts = Some(json!(rows));
+            item.shifts = Some(shift_rows(inside.into_iter()));
         }
     }
     for (item, uses) in items.iter_mut().zip(&uses) {
@@ -657,6 +696,64 @@ impl Builds<'_, '_> {
             item.leave("instruction_not_found");
         }
         item.matched = Some(matched);
+    }
+
+    /// Place what is stated of the call at `address`: the instruction and the
+    /// function it goes to must both have their place, and the doubt about
+    /// the weaker of the two is that of the entry.
+    fn place_call(&mut self, item: &mut Item<'_>, address: u64) {
+        let Some(old) = item.entry.value.as_str().and_then(parse_address_key) else {
+            return item.leave("unknown_key");
+        };
+        self.place_instruction(item, address);
+        let matched = self.counterpart(old);
+        let mut target = json!({ "old_function": hex(old) });
+        if !matched.reason.is_empty() {
+            target["reason"] = json!(matched.reason);
+        }
+        if let Some(new) = matched.address {
+            target["new_function"] = json!(hex(new));
+        }
+        if !matched.candidates.is_empty() {
+            let candidates: Vec<String> = matched.candidates.iter().copied().map(hex).collect();
+            target["candidates"] = json!(candidates);
+        }
+        item.target = Some(target);
+        let Some(key) = item.new_key.clone() else {
+            return;
+        };
+        let Some(new) = matched.address else {
+            item.new_key = None;
+            return item.leave("call_target_not_carried");
+        };
+        item.new_value = Some(json!(address_key(new)));
+        let weaker = item.outcome == Outcome::Carried
+            || item.likely && !LIKELY_REASONS.contains(&matched.reason);
+        if weaker && !matched.reason.is_empty() {
+            item.carry(key, matched.reason);
+        }
+        if item.undoubted() && !self.carrier.same_slots(old, new, self.images) {
+            item.doubt("call_target_moved_in_table");
+        }
+    }
+
+    /// Place an entry about the data at `address`.
+    fn place_data(&mut self, item: &mut Item<'_>, address: u64) {
+        if self.carrier.is_function(address) {
+            return self.place_function(item, address);
+        }
+        let place = if item.kind == VTABLE_SIZE {
+            let size = item.entry.value["size"].as_u64().unwrap_or_default();
+            self.carrier.table_group(address, size, self.images)
+        } else {
+            self.carrier.place(address, self.images)
+        };
+        match place.address {
+            Some(new) => item.carry(address_key(new), place.reason),
+            None => item.leave(place.reason),
+        }
+        item.candidates = place.candidates;
+        item.uses = place.uses;
     }
 
     /// Place a name or type of a variable: only in a function that is the
@@ -729,10 +826,16 @@ impl Builds<'_, '_> {
     }
 
     /// Where the new build uses `name` for something other than the function
-    /// at `address`: by an annotation, or by its own symbols.
-    fn used_elsewhere(&self, set: &AnnotationSet, name: &str, address: u64) -> Option<u64> {
+    /// (or data) at `address`: by an annotation, or by its own symbols.
+    fn used_elsewhere(
+        &self,
+        set: &AnnotationSet,
+        name: &str,
+        address: u64,
+        of_function: bool,
+    ) -> Option<u64> {
         if let Some((other, function)) = set.named(name)
-            && (other != address || !function)
+            && (other != address || function != of_function)
         {
             return Some(other);
         }
@@ -749,6 +852,14 @@ impl Builds<'_, '_> {
             _ => None,
         }
     }
+}
+
+/// Whether entries of `kind` are about an address of the data.
+fn is_of_data(kind: Option<&str>) -> bool {
+    matches!(
+        kind,
+        Some(GLOBAL_NAME | VTABLE_SIZE | types::GLOBAL | interop::DATA_TYPE)
+    )
 }
 
 /// Whether two entries of `kind` say the same: what a variable's name is
@@ -806,8 +917,9 @@ fn place<'a>(
                     return Ok(Err(reply));
                 }
             }
-            (GLOBAL_NAME | VTABLE_SIZE | types::GLOBAL | interop::DATA_TYPE, _) => {
-                item.leave("global");
+            (CALL_TARGET, Some(address)) => builds.place_call(&mut item, address),
+            (GLOBAL_NAME | VTABLE_SIZE | types::GLOBAL | interop::DATA_TYPE, Some(address)) => {
+                builds.place_data(&mut item, address);
             }
             (
                 types::STRUCT
@@ -839,6 +951,33 @@ fn place<'a>(
         items.push(item);
     }
     Ok(Ok(items))
+}
+
+/// The kind and new place of an entry about data that has one.
+fn placed<'a>(item: &Item<'a>) -> Option<(&'a str, String)> {
+    let carried = item.outcome != Outcome::NotCarried && is_of_data(Some(item.kind));
+    Some((item.kind, item.new_key.clone().filter(|_| carried)?))
+}
+
+/// Leave what is said of several places of the old build's data that would
+/// come to one of the new build: at most one of them is right.
+fn leave_joined<'a>(items: &mut [Item<'a>]) {
+    let mut places: HashMap<(&'a str, String), usize> = HashMap::new();
+    for item in items.iter() {
+        if let Some(place) = placed(item) {
+            *places.entry(place).or_default() += 1;
+        }
+    }
+    let joined: Vec<bool> = items
+        .iter()
+        .map(|item| placed(item).is_some_and(|place| places[&place] > 1))
+        .collect();
+    for (item, joined) in items.iter_mut().zip(joined) {
+        if joined && let Some(key) = item.new_key.take() {
+            item.candidates = parse_address_key(&key).into_iter().collect();
+            item.leave("uses_disagree");
+        }
+    }
 }
 
 /// Compare what is to be carried with what the new build has: that is kept.
@@ -930,9 +1069,10 @@ fn settle(builds: &Builds<'_, '_>, items: &mut [Item<'_>], new_set: &AnnotationS
                 item.kept = Some(known.value.clone());
                 item.leave("conflict");
             }
-        } else if item.kind == FUNCTION_NAME
+        } else if matches!(item.kind, FUNCTION_NAME | GLOBAL_NAME)
             && let (Some(name), Some(address)) = (value.as_str(), parse_address_key(&key))
-            && let Some(other) = builds.used_elsewhere(new_set, name, address)
+            && let Some(other) =
+                builds.used_elsewhere(new_set, name, address, item.kind == FUNCTION_NAME)
         {
             item.candidates = vec![other];
             item.leave("name_used_elsewhere");
@@ -976,6 +1116,7 @@ pub fn carry(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<
         Ok(items) => items,
         Err(reply) => return Ok(reply),
     };
+    leave_joined(&mut items);
     settle(&builds, &mut items, &new_set);
     mark_types(&builds, &mut items);
     let forwarded = forwarded(&mut builds, &old_set, &new_set);
@@ -1108,8 +1249,16 @@ fn forwarded(
                 Value::Array(places) => places,
                 one => vec![one],
             };
+            let data = name == "candidates" && is_of_data(entry.value["kind"].as_str());
             for place in places.iter().filter_map(Value::as_str) {
-                if let Some(address) = parse_address_key(place) {
+                let Some(address) = parse_address_key(place) else {
+                    continue;
+                };
+                if data && !builds.carrier.is_function(address) {
+                    let found = builds.carrier.place(address, builds.images);
+                    candidates.extend(found.address);
+                    candidates.extend(&found.candidates);
+                } else {
                     let found = builds.counterpart(address);
                     candidates.extend(found.address);
                     candidates.extend(&found.candidates);
@@ -1117,8 +1266,10 @@ fn forwarded(
             }
         }
         if let Some(value) = value.as_object_mut() {
-            // It is a key of the build between.
-            value.remove("new_key");
+            // These are addresses of the build between.
+            for name in ["new_key", "new_value", "target", "uses"] {
+                value.remove(name);
+            }
             value.insert("carried".to_owned(), json!(false));
             value.insert("level".to_owned(), json!(CHECK));
         }
@@ -1481,7 +1632,56 @@ pub(super) const REASONS: &[(&str, &str)] = &[
         "uses_conflicting_type",
         "it uses a type the new build defines another way (types)",
     ),
-    ("global", "data addresses are not matched between builds"),
+    (
+        USES_PROVE_IT,
+        "the functions matched in both builds that read or write the address, or go through it, all say that it is there, but it has no name of its own in both builds",
+    ),
+    (
+        NAME_WITHOUT_USE,
+        "both builds give the object there the same name of its own, but no function that is matched reads or writes it there",
+    ),
+    (
+        CLASS_PROVES_IT,
+        "it is the virtual table of the class of the same name, with as many slots, and each slot holds the function it held",
+    ),
+    (
+        "uses_disagree",
+        "the functions matched in both builds do not agree where it is, or use one place for this one and another (candidates): it may have been split, joined or exchanged",
+    ),
+    (
+        "order_changed",
+        "the functions that use it agree, but it changed places with the one beside it: two functions may have exchanged their variables",
+    ),
+    (
+        "used_by_marked_functions",
+        "only functions that need a look themselves (changed or not proven) read or write it there",
+    ),
+    (
+        "only_address_taken",
+        "the matched functions take the address or add an index to it, and none reads or writes there: it may be the end of the object before it",
+    ),
+    (
+        "global_changed",
+        "the object there has another size, was constant and is not or the other way round, or is another text",
+    ),
+    (
+        "class_table_changed",
+        "the virtual tables of the class differ in their slots, or the class has several or none in one build",
+    ),
+    (
+        "no_use",
+        "no function that is matched in both builds with the same instructions uses the address",
+    ),
+    (
+        "call_target_not_carried",
+        "the call has its place, but the function it goes to has none in the new build (target)",
+    ),
+    (
+        "call_target_moved_in_table",
+        "the function the call goes to stands in other slots of the virtual tables in the new build, and the call may go through its slot",
+    ),
+    // Written by an earlier version.
+    ("global", "data addresses were not matched between builds"),
     (
         "from_debug_file",
         "read from the old build's debug file: load the new build's own",

@@ -40,3 +40,10 @@ done
 #   cl /nologo /c /O2 /MD /GS- /std:c++20 /Zc:__cplusplus [/DNEXT] /DPART=1 /Fonames_1.obj names.cpp (to 6)
 #   link /nologo /DLL /NOENTRY /OPT:REF /OPT:NOICF /OUT:names_{old,new}.dll names_1.obj .. names_6.obj msvcrt.lib ucrt.lib vcruntime.lib kernel32.lib (in the order above)
 # names.txt says where names_old.dll has its static functions, from the map file.
+# globals.cpp; globals.txt has its variables and tables, from the symbols before
+# strip and from the map files:
+for file in "globals_old" "globals_new -DNEXT" "globals_named_old -DNAMED" "globals_named_new -DNAMED -DNEXT"; do
+    g++-14 -std=c++17 -O2 -fPIC -fno-devirtualize -shared -nostartfiles -o ${file%% *}.so ${file#"${file%% *}"} globals.cpp
+    strip -s ${file%% *}.so
+done
+#   cl /nologo /O2 /GS- /LD /std:c++17 [/DNAMED] [/DNEXT] /Fe:globals_{,named_}{old,new}.dll globals.cpp /link /NOENTRY /OPT:REF /OPT:NOICF /MAP msvcrt.lib ucrt.lib vcruntime.lib kernel32.lib

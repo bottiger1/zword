@@ -268,7 +268,7 @@ pub(super) fn unpadded(code: Vec<Instruction>) -> Vec<Instruction> {
 }
 
 /// What becomes of the address that the instruction at `at` takes.
-fn followed(
+pub(super) fn followed(
     code: &[Instruction],
     at: usize,
     inside: &dyn Fn(u64) -> bool,

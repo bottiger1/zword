@@ -21,6 +21,7 @@ mod edits;
 mod exceptions;
 mod facts;
 mod features;
+mod globals;
 mod index_bounds;
 mod listed_name;
 mod matcher;

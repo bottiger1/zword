@@ -283,7 +283,10 @@ zword annotations-carry <old-path-or-id> <new-path-or-id> [--dry-run] [--no-name
 | Names, comments, signatures and prototypes of a function | identical code, and a name of the function's own in both builds (below) | the function changed, or its code is the same and only its structure says that it is the one | no match, or one that only the order in the image, a caller or likeness suggests |
 | Comments on an instruction, names and types of variables | as above, at the same instruction or variable | same code, something not proven | the function changed, or the variable is not in the same places of the new pseudocode |
 | Types you declared, notes, tags | always | a note that names an address of the old image | the new build has another value |
-| Globals, vtable sizes, patches, what a debug file gave | | | always |
+| Names and types of globals and other data | a name of its own in both builds, of the same size where the file has one, and a matched function that reads or writes it there | the matched functions that use it, or the class of a virtual table, say where it is | no matched function uses it, or they do not agree |
+| Vtable sizes | | the table of the class has as many slots in both builds | the table changed, or is not found |
+| The function a call goes to | the call and the function each have their place without a mark | the weaker of the two has one | either has no place |
+| Patches, what a debug file gave | | | always |
 
 Code proves no function, even if no other one has it. One member or enumeration value inserted gives a function the code its neighbour had, and a size or a count decides which functions it calls and how often. A name in both builds does not prove it either: the compiler numbers lambdas and the copies it makes in the order they come, and a static function of one file can have the name of one in another. A function is carried unmarked only if its code is the same and one name of all these kinds is on it in both builds:
 
@@ -304,6 +307,10 @@ So most names of a stripped build come with a mark. `reason` says what is missin
 - its virtual table slot or its place in the image, between likely functions.
 
 The reason is `proven_by_structure`, `name_is_no_proof` where both builds show the same name but not one of those above (then nothing else need prove it), or `marked_functions_prove_it` where functions that are marked for something else are part of the proof. A `likely` name can be wrong: functions that differ only by numbers can be mistaken for each other when a size or a count changes between the builds. In an independent test on 8 pairs of real builds none of 7,915 such or unmarked names was wrong; in generated programs about 1 in 60,000 was. Programs written to mislead it do mislead it.
+
+Data has no code of its own. It is where the functions that use it say: the operand of a matched function names the same thing in both builds. If the functions that read or write an address (or call through it) are proven, and every use in every matched function agrees, the entry is `likely` (`proven_by_uses`), as is the virtual table of a class of one name whose slots hold the functions they held (`proven_by_class`), and a name of its own that nothing uses (`name_without_use`). It is `check` where the uses do not agree, or lead to a place that another address of the old build has (`uses_disagree`: split, joined or exchanged, with the other places in `candidates`); where it changed places with the one beside it (`order_changed`); where only its address is taken or indexed (`only_address_taken`: it can be the end of the object before it); where only marked functions use it (`used_by_marked_functions`); and where its size changed, or whether it is constant, or its text (`global_changed`). `uses` counts the functions. A type whose members are used at other offsets gets `shifted_members`, as for functions. If a new version uses a new variable everywhere in place of the old one, nothing in the code says so.
+
+For the function of a call, `target` has the old and new function and what is missing. It is marked (`call_target_moved_in_table`) if the function is in another slot of a virtual table now.
 
 `check`: everything else. That includes a function where a matched one takes the address of, or calls, only the old or only the new one, and a `likely` entry with a second reason to look (`also`), such as a text that names an old address.
 
