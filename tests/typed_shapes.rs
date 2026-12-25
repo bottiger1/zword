@@ -87,20 +87,22 @@ fn the_cases_of_a_switch_are_the_enumerators() {
     assert!(!text.contains("- 0xc"), "{text}");
 }
 
-/// A `char *` parameter takes a string, of one character and none too, from a
-/// direct call and one through a member.
+/// A PDB says that a literal of one character is at the address passed to a
+/// `char *` parameter, from a direct call and one through a member. The end
+/// of an array before it is the same address: the literal is a comment.
 #[test]
-fn a_parameter_of_characters_takes_the_string() {
+fn a_parameter_of_characters_keeps_the_address() {
     let library = library("strings", true);
     for readable in [false, true] {
         let text = library.text("short_strings", readable);
-        for part in [
-            "put(\"0\", 1",
-            "put(\"\", 1",
-            "put(\"%d\"",
-            "item->print(\"1\", 2",
-        ] {
-            assert!(text.contains(part), "{part}:\n{text}");
+        assert!(text.contains("put(\"%d\""), "{text}");
+        for (call, literal) in [("put(", "0"), ("put(", ""), ("item->print(", "1")] {
+            assert!(!text.contains(&format!("{call}\"{literal}\"")), "{text}");
+            let said = text.lines().any(|line| {
+                line.contains(&format!("{call}&g_"))
+                    && line.contains(&format!("/* \"{literal}\" */"))
+            });
+            assert_eq!(said, readable, "{literal}:\n{text}");
         }
         // Its bytes are a number's, `0x32`, and it has a name.
         let text = library.text("no_strings", readable);
@@ -165,7 +167,7 @@ fn a_string_that_goes_on_is_no_literal() {
                 assert!(!code.contains(&format!("\"{cut}\"")), "{cut}:\n{text}");
             }
             assert!(code.contains("\"size\""), "{text}");
-            assert!(!typed || code.contains("\"F\""), "{text}");
+            assert!(!code.contains("\"F\""), "{text}");
         }
     }
 }
@@ -189,8 +191,14 @@ fn a_char_pointer_alone_is_no_literal() {
             assert!(ends.contains("between(\"hello\""), "{ends}");
             let passed = |name: &str| ends.matches(name).count();
             assert!(passed("between(") == 3 && passed("&g_") == 4, "{ends}");
-            // The PDB has the symbol of a literal of two bytes there.
-            assert_eq!(uncounted.contains("hash_of(\"G\","), typed, "{uncounted}");
+            // The PDB has the symbol of a literal of two bytes there, which
+            // does not say that it is meant.
+            assert!(!uncounted.contains("hash_of(\"G\","), "{uncounted}");
+            assert_eq!(
+                uncounted.contains("/* \"G\" */"),
+                typed && readable,
+                "{uncounted}"
+            );
         }
     }
 }

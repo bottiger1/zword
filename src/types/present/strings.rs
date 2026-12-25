@@ -1,16 +1,18 @@
 //! Strings the set's types say are strings, where the text has an address.
 //!
-//! * [`Context::string_arguments`]: a constant passed to a `char *` parameter
-//!   is the string the image holds there, `f("0")`. The text alone leaves
-//!   out what so few bytes do not show to be text.
+//! * [`Context::string_arguments`]: what stands for a null pointer passed to a
+//!   `char *` parameter, `f(p != 0 ? p : (uint64_t)"")`, and what a format
+//!   reads with `%s`, is the string the image holds there. Any other constant
+//!   passed there stays an address, `f(&g_5000 /* "0" */)`.
 //! * [`Context::default_strings`]: `v1 != 0 ? v1 : (uint64_t)&g_5000` is `v1 !=
 //!   0 ? v1 : (uint64_t)""` where `v1` is a `char *`.
 //!
 //! The type of the place says that it takes characters of one byte: the bytes
 //! `A\0\0\0` are `"A"` or `L"A"`. It says neither that a literal starts there,
 //! `f(p, p + 5)`, nor that it ends at the first NUL, `f("a\0b", n)`. So an
-//! address is a literal only where a PDB has the symbol of one of that size
-//! there, or where a format reads it with `%s`, up to its NUL.
+//! address is a literal only where a format reads it with `%s`, up to its NUL,
+//! or where it is no end of anything, a null's default or a result, and a PDB
+//! has the symbol of a literal of that size there.
 
 use super::*;
 use crate::decompile::guesses::{code_ranges, in_code};
@@ -188,7 +190,9 @@ impl Context<'_> {
 
     /// The edits that show the constants `span` of `text` is, or chooses, as
     /// strings: a `char *` stands there, which is read up to its NUL where
-    /// `ends`. An address whose comment has the string stays: something
+    /// `ends`. Else only a null's default is a literal: what starts at an
+    /// argument's address may follow the array whose end is meant. Its text
+    /// is a comment then, in the readable view. An address whose comment has the string stays: something
     /// compares it, or may read on behind the NUL.
     fn strings_of(&self, text: &str, span: (usize, usize), ends: bool, out: &mut Vec<LineEdit>) {
         let mut values = Vec::new();
@@ -205,7 +209,19 @@ impl Context<'_> {
             // The arms of a choice stay the numbers they are.
             let literal = match placeholder(value) {
                 Some(address) if ends => self.text_there(address),
-                Some(address) => self.short_literal(address),
+                Some(address) => {
+                    let literal = self.short_literal(address);
+                    let place = value_place(text, start, end, "", [""; 2]);
+                    let default = matches!(place, Some(ValuePlace::NullsDefault { .. }));
+                    if !default && self.neighbours.is_some_and(|world| world.readable()) {
+                        if let Some(literal) = literal {
+                            let shown = format!("{value} /* {literal} */");
+                            own::replace(out, text, start, end, shown, "string");
+                        }
+                        continue;
+                    }
+                    literal.filter(|_| default)
+                }
                 None if whole => cast_literal(value).map(str::to_owned),
                 None => None,
             };
