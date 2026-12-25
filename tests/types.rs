@@ -5723,3 +5723,46 @@ fn a_table_without_the_member_a_call_reads_names_none() {
         }
     }
 }
+
+/// `rcx * 2 + 1` in 64 bits: `int count` would be another number, so the
+/// declaration stays, and the reply of `types-apply` says that and why.
+#[test]
+fn applying_a_type_the_text_does_not_show_says_so() {
+    let scratch = fixtures::Scratch::new("types-apply-shown");
+    let image = fixture("../scalar_floats/msvc_o2.dll", &scratch.0.join("in"));
+    let store = scratch.0.join("store");
+    let path = image.to_str().unwrap();
+    let apply = |ty: &str| {
+        run(
+            &store,
+            &[
+                "types-apply",
+                path,
+                "--address",
+                "0x180001060",
+                "--variable",
+                "rcx",
+                "--type",
+                ty,
+                "--name",
+                "count",
+            ],
+        )
+    };
+    for ty in ["int", "double"] {
+        let answer = apply(ty);
+        assert_eq!(answer["status"], "applied", "{answer}");
+        let shown = &answer["shown"];
+        assert_eq!(shown["in_text"], false, "{answer}");
+        assert_eq!(shown["declaration"], "uint64_t count", "{answer}");
+        assert!(shown["instead"].as_str().unwrap().contains("signature"));
+        assert!(text(&store, path, "0x180001060", &[]).contains("(uint64_t count)"));
+        if ty == "int" {
+            let reason = shown["reason"].as_str().unwrap();
+            assert!(reason.contains("8 bytes of rcx, and int has 4"), "{reason}");
+        }
+    }
+    let answer = apply("struct Node *");
+    assert_eq!(answer["shown"]["in_text"], true, "{answer}");
+    assert!(text(&store, path, "0x180001060", &[]).contains("(struct Node *count)"));
+}

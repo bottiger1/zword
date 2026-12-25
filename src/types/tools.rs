@@ -843,6 +843,8 @@ pub fn apply(session: &Session<'_>, request: &Apply, writer: &Writer) -> Result<
     };
     // The function a signature or variable belongs to.
     let mut function = None;
+    // The register or value given a type, where it is no stack slot.
+    let mut typed = None;
     let (kind, key, value, shown) = if let Some(text) = &request.signature {
         let (name, signature) = match c::parse_prototype(text, &target.abi, &resolvers) {
             Ok(parsed) => parsed,
@@ -914,6 +916,7 @@ pub fn apply(session: &Session<'_>, request: &Apply, writer: &Writer) -> Result<
         });
         if let Some(pin) = &pin {
             value["pin"] = json!(pin);
+            typed = Some((variable.clone(), ty.clone()));
         }
         if let Some(name) = &request.name {
             value["name"] = json!(name);
@@ -977,6 +980,18 @@ pub fn apply(session: &Session<'_>, request: &Apply, writer: &Writer) -> Result<
     if status == "rejected" || status == "conflict" {
         answer["errors"] = applied_errors(&applied);
     } else {
+        if let (Some(entry), Some((variable, ty))) = (function, &typed)
+            && let Some(shown) = declaration_shown(
+                session,
+                entry,
+                variable,
+                request.name.as_deref(),
+                ty,
+                layout::size_align(ty, &target.abi, &resolvers).map(|size| size.0),
+            )
+        {
+            answer["shown"] = shown;
+        }
         answer["next"] = json!(
             "decompile now shows the applied type where it matches exactly (types applied, marked with their source); pass types false for the text without types."
         );
@@ -994,6 +1009,131 @@ pub fn apply(session: &Session<'_>, request: &Apply, writer: &Writer) -> Result<
         }
     }
     Ok(answer)
+}
+
+/// Whether the text now declares `variable` with the type `ty` applied to it,
+/// and where it does not, how it declares it and why. `None` where the whole
+/// text or the declaration cannot be read.
+fn declaration_shown(
+    session: &Session<'_>,
+    entry: u64,
+    variable: &str,
+    name: Option<&str>,
+    ty: &Ty,
+    size: Option<u64>,
+) -> Option<Value> {
+    let answer = onecall::decompile(
+        session,
+        &Subject::Address(entry),
+        DecompileOptions {
+            tables_first: true,
+            ..Default::default()
+        },
+    )
+    .ok()?;
+    let view = annotations::present::View {
+        annotations: true,
+        types: true,
+        quiet: false,
+        names: false,
+        readable: false,
+        partial_line: false,
+        rows: false,
+        readable_rows: false,
+    };
+    let answer = annotations::present::finish_view(session, answer, None, view, |answer| answer);
+    if answer["complete_text"] != true || answer.get("renumbered").is_some() {
+        return None;
+    }
+    let text = answer["pseudocode"].as_str()?;
+    let set = load(session.root, session.binary_id).ok()?;
+    let annotated = set
+        .get(
+            annotations::VARIABLE_NAME,
+            &annotations::variable_key(entry, variable),
+        )
+        .and_then(|entry| entry.value["name"].as_str());
+    let (shown, declared, parameter) = [annotated, name, Some(variable)]
+        .into_iter()
+        .flatten()
+        .map(|name| crate::ident::display(name).into_owned())
+        .find_map(|name| Some((declared_in(text, &name)?, name)))
+        .map(|((declared, parameter), name)| (c::render(ty, &name), declared, parameter))?;
+    if declared == shown {
+        return Some(json!({"in_text": true, "declaration": declared}));
+    }
+    // `uint64_t rcx`: the bytes the text uses of it.
+    let used = declared
+        .strip_prefix("uint")
+        .or_else(|| declared.strip_prefix("int"))
+        .and_then(|rest| rest.split_once("_t "))
+        .filter(|_| !declared.contains('*'))
+        .and_then(|(bits, _)| bits.parse::<u64>().ok())
+        .map(|bits| bits / 8);
+    let spelled = c::render(ty, "");
+    let reason = match (ty, used, size) {
+        (Ty::Pointer { .. }, ..) => format!(
+            "the text does not use {variable} as one value of the type {spelled} everywhere"
+        ),
+        (_, Some(used), Some(size)) if used != size => format!(
+            "the text computes with {used} bytes of {variable}, and {spelled} has {size}: declared so, \
+             the text would compute something else"
+        ),
+        _ if declared.contains('*') => format!("the text uses {variable} as a pointer"),
+        _ => "the text declares a number by the bytes the code uses: the type of a variable \
+              changes that only where it is a pointer"
+            .to_owned(),
+    };
+    let mut row = json!({
+        "in_text": false,
+        "declaration": declared,
+        "reason": reason,
+        "note": "The type is stored, but the text does not show it.",
+    });
+    if parameter {
+        row["instead"] = json!(
+            "To declare a parameter with it, apply a signature of the whole function: the body \
+             then converts it where the code uses another width."
+        );
+    }
+    Some(row)
+}
+
+/// How `text` declares `name`: `uint64_t rcx` of a parameter in the header,
+/// `struct T *v1` of a variable. `None` where it is declared in a list with
+/// others or not at all. With it, whether it is a parameter.
+fn declared_in(text: &str, name: &str) -> Option<(String, bool)> {
+    let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    for line in text.lines() {
+        let code = line.trim();
+        if code.starts_with("//") {
+            continue;
+        }
+        let header = !line.starts_with([' ', '}']) && line.ends_with('{') && line.contains('(');
+        let parts: Vec<&str> = if header {
+            let (open, close) = (line.find('(')?, line.rfind(')')?);
+            line.get(open + 1..close)?.split(',').collect()
+        } else if line.starts_with(' ') {
+            vec![code.split([';', '=']).next().unwrap_or(code)]
+        } else {
+            continue;
+        };
+        for part in parts {
+            let part = part.split("/*").next().unwrap_or(part).trim();
+            let Some(before) = part.strip_suffix(name) else {
+                continue;
+            };
+            let kind = before.trim_end_matches(['*', ' ']);
+            if before.ends_with([' ', '*'])
+                && !kind.is_empty()
+                && kind.bytes().all(|byte| word(byte) || byte == b' ')
+                && !matches!(kind, "return" | "goto" | "else")
+            {
+                return Some((part.to_owned(), header));
+            }
+        }
+    }
+    None
 }
 
 fn used_types(signature: &Signature) -> Vec<(DefKind, String)> {
