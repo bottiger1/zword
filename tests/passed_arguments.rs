@@ -205,15 +205,18 @@ fn a_number_read_in_memory_is_an_argument() {
     let shown = "(uint32_t)(v2 + 1), rdx, /*?*/ r8, /*?*/ r9, /*?*/ __double_bits(2.0 ";
     let sixth = [shown, "v1 = stack_28;", ", v1)"];
     msvc.check("passes_sixth", &sixth, &sixth);
-    let shown = shown.replace("v2", "v1");
+    // The 2.0 and the 31.0, which one 16-byte load reads: their bits.
     let text = msvc.text("passes_constants", &[]);
     let list = text
-        .split_once(&shown)
+        .split_once("(uint32_t)(v1 + 1), rdx, /*?*/ r8, /*?*/ r9, /*?*/ ")
         .and_then(|(_, rest)| rest.split_once(')'))
         .unwrap_or_else(|| panic!("{text}"))
         .0;
-    // The 2.0 and the 31.0, by their addresses.
-    assert!(list.contains(", g_"), "{text}");
+    let bits = [2.0f64, 31.0].map(|number| format!("{:#x} /*", number.to_bits()));
+    assert!(
+        list.starts_with(&bits[0]) && list.contains(&format!(", {}", bits[1])),
+        "{text}"
+    );
     // System V: the ninth number, `movsd [rsp], xmm1` before the call.
     let gcc = Fixture::of("passed_arguments", "stacked_gcc.so").text("passes_ninth", &[]);
     assert!(
