@@ -5790,10 +5790,104 @@ fn applying_a_type_the_text_does_not_show_says_so() {
         assert!(text(&store, path, "0x180001060", &[]).contains("(uint64_t count)"));
         if ty == "int" {
             let reason = shown["reason"].as_str().unwrap();
-            assert!(reason.contains("8 bytes of rcx, and int has 4"), "{reason}");
+            assert!(
+                reason.contains("8 bytes for rcx, and int has 4"),
+                "{reason}"
+            );
+            assert!(!reason.contains("something else"), "{reason}");
         }
     }
     let answer = apply("struct Node *");
     assert_eq!(answer["shown"]["in_text"], true, "{answer}");
     assert!(text(&store, path, "0x180001060", &[]).contains("(struct Node *count)"));
+}
+
+/// The steps of docs/stating-classes.md. `walk` goes through the shapes from
+/// `last` on, calls `area` of each and adds `k` where `rank` is not 0.
+#[test]
+fn a_class_is_stated_step_by_step() {
+    for (file, last, walk, low_half, low) in [
+        (
+            "calls.dll",
+            "0x180003088",
+            "0x180001380",
+            "0x1800011d0",
+            "rcx",
+        ),
+        ("calls.so", "0x4000", "0x1150", "0x12f0", "rdi"),
+    ] {
+        let scratch = fixtures::Scratch::new(&format!("types-steps-{file}"));
+        let image = fixture(&format!("../stated_calls/{file}"), &scratch.0.join("in"));
+        let store = scratch.0.join("store");
+        let path = image.to_str().unwrap();
+        run(
+            &store,
+            &[
+                "types-define",
+                path,
+                "--c",
+                "struct Shape;
+                 struct ShapeTable {
+                     int (*area)(struct Shape *s, int n);
+                     int (*rim)(struct Shape *s, int n);
+                     int (*rank)(struct Shape *s, int n);
+                 };
+                 struct Shape { struct ShapeTable *table; int k; struct Shape *next; };",
+            ],
+        );
+        let typed = |flags: &[&str]| {
+            let mut arguments = vec!["types-apply", path, "--address"];
+            arguments.extend(flags);
+            run(&store, &arguments)
+        };
+        let check = |name: &str| {
+            let text = text(&store, path, walk, &[]);
+            for part in [
+                format!("struct Shape *{name} = "),
+                format!("{name}->table->area({name}, {low})"),
+                format!("{name}->table->rank({name}, 1)"),
+                format!("{name}->k"),
+                format!("{name} = {name}->next;"),
+            ] {
+                assert!(text.contains(&part), "{file}: no {part} in {text}");
+            }
+            text
+        };
+        // Named, the variable keeps its type and has one name throughout.
+        let answer = typed(&[
+            walk,
+            "--variable",
+            "v1",
+            "--type",
+            "struct Shape *",
+            "--name",
+            "s",
+        ]);
+        assert_eq!(answer["shown"]["in_text"], true, "{file}: {answer}");
+        assert_eq!(answer["shown"]["declaration"], "struct Shape *s", "{file}");
+        assert!(!check("s").contains("v1"), "{file}");
+        typed(&[
+            last,
+            "--global",
+            "--type",
+            "struct Shape *",
+            "--name",
+            "first_shape",
+        ]);
+        let text = check("s");
+        // The library reads its own global through the GOT.
+        assert_eq!(
+            text.contains("struct Shape *s = first_shape;"),
+            file == "calls.dll"
+        );
+
+        // The code uses the low half of the register, and the text all of it.
+        for (ty, shown) in [("int", false), ("unsigned long long", true)] {
+            let answer = typed(&[low_half, "--variable", low, "--type", ty]);
+            assert_eq!(answer["shown"]["in_text"], shown, "{file}: {answer}");
+            let reason = answer["shown"]["reason"].as_str().unwrap_or_default();
+            assert!(!reason.contains("something else"), "{file}: {reason}");
+            assert!(!reason.contains("computes"), "{file}: {reason}");
+        }
+    }
 }

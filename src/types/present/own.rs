@@ -478,7 +478,7 @@ impl Context<'_> {
             let param = self.carried_param(name);
             if held == Some(name)
                 || uses.declared != usize::from(!param)
-                || !param && self.display(name) != *name
+                || !param && self.display(name) != *name && !self.vars.contains_key(name)
             {
                 continue;
             }
@@ -1375,7 +1375,7 @@ impl Context<'_> {
                 return;
             };
             let ty = retyped.ty.clone();
-            let shown = c::render(&ty, name);
+            let shown = c::render(&ty, &self.display(name));
             self.note_type(&ty);
             replace(edits, text, lead, step.place.1, shown, "variable");
             return;

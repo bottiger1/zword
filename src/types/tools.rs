@@ -1062,27 +1062,38 @@ fn declaration_shown(
     if declared == shown {
         return Some(json!({"in_text": true, "declaration": declared}));
     }
-    // `uint64_t rcx`: the bytes the text uses of it.
-    let used = declared
+    // `uint64_t rcx`: whether it is signed, and its bytes.
+    let number = declared
         .strip_prefix("uint")
-        .or_else(|| declared.strip_prefix("int"))
-        .and_then(|rest| rest.split_once("_t "))
-        .filter(|_| !declared.contains('*'))
-        .and_then(|(bits, _)| bits.parse::<u64>().ok())
-        .map(|bits| bits / 8);
+        .map(|rest| (false, rest))
+        .or_else(|| declared.strip_prefix("int").map(|rest| (true, rest)))
+        .and_then(|(signed, rest)| Some((signed, rest.split_once("_t ")?)))
+        .filter(|(_, (_, name))| !name.starts_with('*'))
+        .and_then(|(signed, (bits, _))| Some((signed, bits.parse::<u64>().ok()? / 8)));
+    // `unsigned int` is the `uint32_t` of the text.
+    if let (Ty::Base { size, encoding, .. }, Some((signed, bytes))) = (ty, number)
+        && u64::from(*size) == bytes
+        && matches!(
+            (encoding, signed),
+            (super::model::Encoding::Signed, true) | (super::model::Encoding::Unsigned, false)
+        )
+    {
+        return Some(json!({"in_text": true, "declaration": declared}));
+    }
     let spelled = c::render(ty, "");
-    let reason = match (ty, used, size) {
+    const POINTERS: &str = "a type stated for a variable changes its declaration only where it is \
+                            a pointer";
+    let reason = match (ty, number, size) {
         (Ty::Pointer { .. }, ..) => format!(
-            "the text does not use {variable} as one value of the type {spelled} everywhere"
+            "zword did not find that every use of {variable} in the text fits one value of the \
+             type {spelled}, and a pointer is declared only then"
         ),
-        (_, Some(used), Some(size)) if used != size => format!(
-            "the text computes with {used} bytes of {variable}, and {spelled} has {size}: declared so, \
-             the text would compute something else"
+        (_, Some((_, bytes)), Some(size)) if bytes != size => format!(
+            "the text declares {bytes} bytes for {variable}, and {spelled} has {size}; whether \
+             the code uses only those was not checked: {POINTERS}"
         ),
-        _ if declared.contains('*') => format!("the text uses {variable} as a pointer"),
-        _ => "the text declares a number by the bytes the code uses: the type of a variable \
-              changes that only where it is a pointer"
-            .to_owned(),
+        _ if declared.contains('*') => format!("the text declares {variable} as a pointer"),
+        _ => format!("the text declares {variable} by how the code uses it: {POINTERS}"),
     };
     let mut row = json!({
         "in_text": false,

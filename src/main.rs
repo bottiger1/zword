@@ -2210,7 +2210,10 @@ enum Command {
         args: zword::interop::cli::ExportArgs,
     },
     /// Define C types (struct, union, enum, typedef) for a binary; reports
-    /// each field's offset under the binary's ABI.
+    /// each field's offset under the binary's ABI. To state a class without
+    /// symbols, define a struct whose first member points to a struct of
+    /// function pointers, one for each slot, then apply `struct NAME *` with
+    /// types-apply: docs/stating-classes.md goes through it.
     TypesDefine {
         #[command(flatten)]
         target: OneCallTarget,
@@ -2225,7 +2228,11 @@ enum Command {
         #[command(flatten)]
         args: zword::types::cli::ListArgs,
     },
-    /// Apply a function signature, a variable type or a global type.
+    /// Apply a function signature, a variable type or a global type. For a
+    /// class without symbols, type the global variable that points to an
+    /// object first (--global --type 'struct NAME *' --name), then parameters
+    /// (--signature) and what is left (--variable): see
+    /// docs/stating-classes.md.
     TypesApply {
         #[command(flatten)]
         target: OneCallTarget,

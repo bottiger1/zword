@@ -337,7 +337,7 @@ Tool calls that may parse an input run in analysis worker processes, so a stack 
 
 A worker's death returns `status: failed`, `error: worker_exited` and `reason` (`stack_overflow`, `out_of_memory`, `deadline`, `cpu_limit`, `malformed_reply`, `containment_unavailable` on macOS when a worker's memory cannot be sampled, `signal N`, `exit code N`) with the tool and the input digest. The server process keeps `debug_*`, `list_store` and `discover_tools`. HTTP sessions are scheduled fairly: a free worker goes to the waiting call of the session with the fewest calls on workers.
 
-See [the agent workflow](agent-workflow.md) for tool ordering, pagination, and status rules.
+See [the agent workflow](agent-workflow.md) for tool ordering, pagination, and status rules, and [stating a class without symbols](stating-classes.md) for readable virtual calls in a stripped image.
 
 The sweep-worker setting changes how much analysis can run concurrently and can change CPU, memory, and interactive latency. For a measured comparison, use a fresh store per configuration, hold the input and HTTP client count fixed, and compare wall time, process-tree CPU, peak memory, interactive latency, final sweep rows, and saved-result correctness. [Evidence status](../benchmarks/evidence-status.md)
 
