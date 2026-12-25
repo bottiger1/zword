@@ -222,3 +222,61 @@ fn a_number_below_an_integer_argument_is_named_beside_a_leftover() {
     // `integers(o, i, i + 1, 2)`: R8 was written for the call.
     shown("stored_beside", "(rcx, rdx, (uint32_t)(rdx + 1), 2)");
 }
+
+/// `f` came in XMM2 and is passed on as it came. MSVC loads the table into
+/// R8 because the call does not pass that register: the function reads `f`
+/// itself, so the third argument is that number, not the table.
+#[test]
+fn a_received_number_is_passed_and_not_the_table_beside_it() {
+    const TABLE: &str = "float_results/table_calls.dll";
+    let store = fixtures::Scratch::new("float_results_handed_table");
+    let shown = |function: &str| exports::body(&exports::decompile(&store.0, TABLE, function, &[]));
+    for (function, call) in [
+        // The store keeps the parameter a register of 128 bits.
+        (
+            "stored_received",
+            "(rcx, rdx, /*float*/ _mm_cvtss_f32((__m128)xmm2), 2, ",
+        ),
+        ("widened", "(rcx, rdx, /*float*/ xmm2, 2, "),
+    ] {
+        let text = shown(function);
+        assert!(text.contains(call), "{text}");
+        // What it rests on is said once, and names the call.
+        assert_eq!(
+            text.matches("takes the floating-point argument this function received")
+                .count(),
+            1,
+            "{text}"
+        );
+    }
+    // Nothing here says that XMM2 holds a number: the table stays, and the
+    // text says what it may be instead.
+    let text = shown("table_in_r8");
+    assert!(text.contains("(rcx, rdx, v1, 2, "), "{text}");
+    assert_eq!(
+        text.matches("instead of the address of the call's table shown (at 0x")
+            .count(),
+        1,
+        "{text}"
+    );
+    // R8 was written for the call, or XMM2 by the function itself.
+    for function in ["stored_beside", "stored_number"] {
+        let text = shown(function);
+        assert!(!text.contains("of the call's table"), "{text}");
+    }
+}
+
+/// `scaled(o, f, g, k)`: EDX still holds `k * 3`, which the function
+/// computed for itself, and XMM1 holds `f`, which it compares.
+#[test]
+fn a_received_number_is_named_beside_a_leftover() {
+    let store = fixtures::Scratch::new("float_results_leftover");
+    let output = exports::decompile(
+        &store.0,
+        "float_results/table_calls.dll",
+        "computed_before",
+        &[],
+    );
+    let text = exports::body(&output);
+    assert!(text.contains("(rcx, /*?*/ v1 /* or xmm1 */, "), "{text}");
+}

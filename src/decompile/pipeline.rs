@@ -2204,10 +2204,25 @@ fn unknown_float_passthroughs(
         }
         seen
     };
+    // What the function received in each XMM argument register, where its
+    // own code reads it, and the lane it reads.
+    let numbers: Vec<Option<(hir::VarId, hir::ValueId, calls::FloatLane)>> = (0..4)
+        .map(|index| {
+            let var = var_of(&format!("xmm{index}"))?;
+            let value = (function.values.iter())
+                .position(|value| matches!(value.op, Op::LiveIn(held) if held == var))?
+                as hir::ValueId;
+            Some((var, value, lane_read(function, value)?))
+        })
+        .collect();
     let mut flagged = Vec::new();
     let mut unshown = Vec::new();
     let mut integers_unshown = Vec::new();
     let mut undecided: Vec<(super::origin::InsnIx, u8)> = Vec::new();
+    // Numbers received and handed on beside a leftover, by position.
+    let mut received: Vec<(super::origin::InsnIx, usize, calls::ReceivedNumber)> = Vec::new();
+    // The same beside an integer that may be the argument as well.
+    let mut beside: Vec<(super::origin::InsnIx, usize)> = Vec::new();
     for (block, position, site, call) in &sites {
         let Some(convention) = call.convention else {
             continue;
@@ -2393,6 +2408,39 @@ fn unknown_float_passthroughs(
                     if found && handed_entry_value(function, site, value, int) {
                         undecided.push((call.instruction, 1 << index));
                     }
+                    // The table the call finds its target in, `call [r8 +
+                    // 0x80]`, was loaded for that, and a compiler puts it
+                    // in a register that passes nothing. A certain argument
+                    // past it says that the position passes something: the
+                    // number, unless the source passes the table itself.
+                    // In RCX the table is an object that holds its
+                    // functions.
+                    if !found
+                        && index > 0
+                        && float_kept
+                        && let Some(arg) = call.args.get(index)
+                        && arg.place == calls::ArgPlace::Register(int)
+                    {
+                        let table = calls::target_table(function, site, value)
+                            && (call.args.iter().skip(index + 1))
+                                .any(|shown| calls::written_for_call(function, site, shown));
+                        if table && numbers[index].is_some() {
+                            received.push((call.instruction, index, calls::ReceivedNumber::Shown));
+                        } else if numbers[index].is_some()
+                            && arg.confidence == Confidence::Low
+                            && !handed_entry_value(function, site, value, int)
+                        {
+                            // Set for something else in this function, and
+                            // marked as an argument the callee may not take.
+                            beside.push((call.instruction, index));
+                        } else if table && numbers[index].is_none() && own_unused() {
+                            received.push((
+                                call.instruction,
+                                index,
+                                calls::ReceivedNumber::Possible,
+                            ));
+                        }
+                    }
                     found
                 })
                 .fold(false, |any, found| any | found),
@@ -2447,7 +2495,63 @@ fn unknown_float_passthroughs(
             .iter()
             .filter(|(instruction, _)| *instruction == call.instruction)
             .fold(0, |mask, (_, bit)| mask | bit);
+        for &(instruction, index, number) in &received {
+            if instruction != call.instruction {
+                continue;
+            }
+            if number == calls::ReceivedNumber::Shown {
+                let Some((place, value, lane)) = numbers[index] else {
+                    continue;
+                };
+                let arg = &mut call.args[index];
+                arg.place = calls::ArgPlace::Register(place);
+                arg.value = value;
+                arg.float = Some(lane);
+            }
+            call.received.push(number);
+        }
+        for &(instruction, index) in &beside {
+            if instruction == call.instruction
+                && let Some((place, ..)) = numbers[index]
+                && !(call.rivals.iter())
+                    .any(|rival| rival.place == calls::ArgPlace::Register(place))
+            {
+                call.rivals.push(calls::RecoveredArg {
+                    place: calls::ArgPlace::Register(place),
+                    value: call.args[index].value,
+                    confidence: Confidence::Low,
+                    float: None,
+                });
+            }
+        }
     }
+}
+
+/// The lane the function's own code reads of `value`, what it received in an
+/// XMM register: `None` when only calls and joins take it.
+fn lane_read(function: &hir::Function, value: hir::ValueId) -> Option<calls::FloatLane> {
+    use crate::decompile::hir::Op;
+    let mut lane = None;
+    let mut add = |read: calls::FloatLane| {
+        lane = Some(match lane {
+            Some(known) if known != read => calls::FloatLane::Register,
+            _ => read,
+        });
+    };
+    for other in &function.values {
+        match other.op {
+            Op::Call(_) | Op::Phi { .. } => {}
+            Op::Extract { v, lo: 0 } if v == value => {
+                add(calls::FloatLane::of_bits(other.bits).unwrap_or(calls::FloatLane::Register));
+            }
+            _ => other.op.for_each_operand(|operand| {
+                if operand == value {
+                    add(calls::FloatLane::Register);
+                }
+            }),
+        }
+    }
+    lane
 }
 
 /// Whether `value`, what integer register `int` holds at the call `site`,
