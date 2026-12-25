@@ -94,6 +94,11 @@ pub trait LiteralSource {
     fn loaded_pointer(&self, _slot: u64) -> Option<(u64, bool)> {
         None
     }
+    /// Whether the loader changes an address the file has at `slot`
+    /// (observed).
+    fn relocated(&self, _slot: u64) -> bool {
+        false
+    }
     /// Exactly `len` bytes at `address` of a section that is neither
     /// writable nor executable (observed); `None` elsewhere.
     fn read_only_bytes(&self, _address: u64, _len: usize) -> Option<Vec<u8>> {
@@ -468,6 +473,9 @@ impl Constants {
                     .checked_add(8 * word)
                     .and_then(|slot| source.loaded_pointer(slot))
                     .and_then(|(target, writable)| {
+                        if source.relocated(target) {
+                            return None;
+                        }
                         let window = source.layer_string_window(target, FIRST_READ_BYTES)?;
                         let literal = string_literal(&window, target)?;
                         literal.truncated.is_none().then_some((literal, writable))
@@ -644,7 +652,10 @@ pub(crate) fn resolve_hooked(
         }
         out.stats.examined += 1;
         let bits = function.value(id).bits;
-        let string = (!uses.address && !uses.offset)
+        // The bytes of an address the loader places there, the first of a
+        // table of functions say, are no text: `3c 27 00 80 01`.
+        let pointer = source.relocated(address);
+        let string = (!uses.address && !uses.offset && !pointer)
             .then(|| {
                 // A short read first: most strings end within it.
                 let mut read = |max: usize| {

@@ -2529,9 +2529,7 @@ impl CalleeSource for CalleeNames {
     }
 
     fn address_field(&self, field: u64) -> bool {
-        self.loader_writes
-            .as_ref()
-            .is_some_and(|writes| writes.relocations.loaded(field, 0).relocation.is_some())
+        super::literals::LiteralSource::relocated(self, field)
     }
 
     fn resource_note(&self, query: u64) -> Option<String> {
@@ -2697,6 +2695,12 @@ impl super::literals::LiteralSource for CalleeNames {
 
     fn loaded_pointer(&self, slot: u64) -> Option<(u64, bool)> {
         self.loader_writes.as_ref()?.pointer(slot)
+    }
+
+    fn relocated(&self, slot: u64) -> bool {
+        self.loader_writes
+            .as_ref()
+            .is_some_and(|writes| writes.relocations.loaded(slot, 0).relocation.is_some())
     }
 
     fn data_symbol(&self, address: u64) -> Option<(u64, String)> {
