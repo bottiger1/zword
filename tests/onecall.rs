@@ -13357,12 +13357,12 @@ fn a_negated_load_is_a_number_only_if_every_caller_takes_it_for_one() {
     assert!(text.contains("return -rcx[3];"), "{text}");
 }
 
-/// `tests/fixtures/xmm_upper/declared.cpp`: the exported names say whether
-/// the result is a number or a vector, which the code leaves open. The callers
-/// of the numbers hand them on, and nothing calls the functions that return
-/// vectors.
+/// `tests/fixtures/xmm_upper/declared.cpp`: an exported name that says
+/// `__m128` shows the register, though no caller is there to read it. One that
+/// says a number leaves it to the callers: those of the changed signs hand the
+/// result on, to code that may read every lane.
 #[test]
-fn a_decorated_name_says_whether_a_result_is_a_number_or_a_vector() {
+fn a_decorated_name_says_that_a_result_is_a_vector() {
     let bytes = fs::read(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/xmm_upper/declared_cl.dll"),
     )
@@ -13374,8 +13374,17 @@ fn a_decorated_name_says_whether_a_result_is_a_number_or_a_vector() {
             "0x180001000",
             ["float converted(", "return (float)(int32_t)rcx["],
         ),
-        ("0x180001020", ["float minus(", "return -*rcx;"]),
-        ("0x180001040", ["double minus_double(", "return -rcx[1];"]),
+        (
+            "0x180001020",
+            ["uint128_t minus(", "*rcx ^ (uint128_t)_mm_set1_ps(-0.0f)"],
+        ),
+        (
+            "0x180001040",
+            [
+                "uint128_t minus_double(",
+                "rcx[1] ^ (uint128_t)_mm_set1_pd(-0.0)",
+            ],
+        ),
         (
             "0x180001010",
             [
@@ -13398,10 +13407,12 @@ fn a_decorated_name_says_whether_a_result_is_a_number_or_a_vector() {
 
 /// `tests/fixtures/xmm_upper/folded.cpp`: the linker keeps one body for equal
 /// functions, and the image names it after the one that returns a number.
-/// Its callers read every lane, so the text shows the register. A name of the
-/// `__vectorcall` convention says what it returns as others do.
+/// Its callers read every lane, at once or only after another call, as the
+/// result's own number or behind a function that hands the vector on, so the
+/// text shows the register. A name of the `__vectorcall` convention says what
+/// it returns as others do.
 #[test]
-fn a_decorated_name_yields_to_a_caller_that_reads_an_upper_lane() {
+fn a_name_that_says_a_number_yields_to_the_callers() {
     let bytes = fs::read(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/xmm_upper/folded_cl.dll"),
     )
@@ -13410,24 +13421,44 @@ fn a_decorated_name_yields_to_a_caller_that_reads_an_upper_lane() {
     let store = cold.store("store");
     for (address, shown) in [
         (
-            "0x180001000",
+            "0x180001050",
             ["uint128_t minus(", "*rcx ^ (uint128_t)_mm_set1_ps(-0.0f)"],
         ),
         (
-            "0x180001010",
+            "0x180001060",
             [
                 "uint128_t minus_double(",
                 "rcx[3] ^ (uint128_t)_mm_set1_pd(-0.0)",
             ],
         ),
         (
-            "0x180001020",
+            "0x180001070",
             [
                 "uint128_t minus_fast(",
                 "rcx[4] ^ (uint128_t)_mm_set1_ps(-0.0f)",
             ],
         ),
-        ("0x180001030", ["float minus_second(", "return -rcx[1];"]),
+        (
+            "0x180001030",
+            [
+                "uint128_t minus_held(",
+                "rcx[8] ^ (uint128_t)_mm_set1_ps(-0.0f)",
+            ],
+        ),
+        (
+            "0x180001040",
+            [
+                "uint128_t minus_moved(",
+                "rcx[9] ^ (uint128_t)_mm_set1_ps(-0.0f)",
+            ],
+        ),
+        (
+            "0x180001020",
+            [
+                "uint128_t minus_handed(",
+                "rcx[0xa] ^ (uint128_t)_mm_set1_ps(-0.0f)",
+            ],
+        ),
     ] {
         let decompiled = ok(&store, &["decompile", cold.path.as_str(), address]);
         let text = decompiled["pseudocode"].as_str().unwrap();

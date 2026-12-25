@@ -51,12 +51,11 @@ pub(super) fn constructor(name: &str) -> Option<Signature> {
     with_deep_stack(|| prototype(name, &|_| false)).flatten()
 }
 
-/// What the decorated `name` of an x64 function says of its result in XMM0:
-/// `Some(false)` for a `float` or a `double`, `Some(true)` for a vector of 16
-/// bytes, `None` where it returns anything else or the name does not say.
-pub(crate) fn vector_result(name: &str) -> Option<bool> {
+/// Whether the decorated `name` of an x64 function says that it returns a
+/// vector of 16 bytes in XMM0.
+pub(crate) fn returns_vector(name: &str) -> bool {
     if !name.starts_with('?') || name.len() > MAX_NAME_BYTES || !name.is_ascii() {
-        return None;
+        return false;
     }
     with_deep_stack(|| {
         let spelled = of_vectorcall(name);
@@ -70,11 +69,10 @@ pub(crate) fn vector_result(name: &str) -> Option<bool> {
             _ => return None,
         };
         match &**result {
-            Type::Float(_) | Type::Double(_) | Type::Ldouble(_) => Some(false),
             Type::Union(symbol, _) | Type::Struct(symbol, _) => {
                 match named(DefKind::Struct, symbol)? {
                     Ty::Named { name, .. } => {
-                        matches!(&*name, "__m128" | "__m128d" | "__m128i").then_some(true)
+                        matches!(&*name, "__m128" | "__m128d" | "__m128i").then_some(())
                     }
                     _ => None,
                 }
@@ -83,6 +81,7 @@ pub(crate) fn vector_result(name: &str) -> Option<bool> {
         }
     })
     .flatten()
+    .is_some()
 }
 
 /// The name the `__vectorcall` function `name` would have as a `__cdecl` one,
@@ -298,30 +297,30 @@ mod tests {
     #[test]
     fn a_decorated_name_says_whether_its_result_is_a_vector() {
         for (name, vector) in [
-            ("?a@@YAMPEBM@Z", Some(false)),
-            ("?b@@YANPEBN@Z", Some(false)),
-            ("?c@C@@QEBAMXZ", Some(false)),
-            ("?d@@YA?AT__m128@@PEBM@Z", Some(true)),
-            ("?e@@YA?AU__m128d@@PEBN@Z", Some(true)),
-            ("?f@@YA?AT__m128i@@PEBH@Z", Some(true)),
-            ("?g@C@@QEBA?AT__m128@@XZ", Some(true)),
+            ("?a@@YAMPEBM@Z", false),
+            ("?b@@YANPEBN@Z", false),
+            ("?c@C@@QEBAMXZ", false),
+            ("?d@@YA?AT__m128@@PEBM@Z", true),
+            ("?e@@YA?AU__m128d@@PEBN@Z", true),
+            ("?f@@YA?AT__m128i@@PEBH@Z", true),
+            ("?g@C@@QEBA?AT__m128@@XZ", true),
             // `__vectorcall`, of a member, a static one and a template too.
-            ("?m@@YQ?AT__m128@@PEBM@Z", Some(true)),
-            ("?n@C@@QEBQ?AT__m128@@XZ", Some(true)),
-            ("?o@C@@SQ?AU__m128d@@PEBN@Z", Some(true)),
-            ("??$p@M@@YQMPEBM@Z", Some(false)),
-            ("?q@@YQ?AUPair@@XZ", None),
+            ("?m@@YQ?AT__m128@@PEBM@Z", true),
+            ("?n@C@@QEBQ?AT__m128@@XZ", true),
+            ("?o@C@@SQ?AU__m128d@@PEBN@Z", true),
+            ("??$p@M@@YQMPEBM@Z", false),
+            ("?q@@YQ?AUPair@@XZ", false),
             // `__m128` of a namespace, a structure, a pointer, an integer.
-            ("?h@@YA?AT__m128@n@@PEBM@Z", None),
-            ("?i@@YA?AUPair@@XZ", None),
-            ("?j@@YAPEAMPEBM@Z", None),
-            ("?k@@YAHM@Z", None),
+            ("?h@@YA?AT__m128@n@@PEBM@Z", false),
+            ("?i@@YA?AUPair@@XZ", false),
+            ("?j@@YAPEAMPEBM@Z", false),
+            ("?k@@YAHM@Z", false),
             // Data, and names that are no decorated ones.
-            ("?l@@3MA", None),
-            ("l", None),
-            ("?", None),
+            ("?l@@3MA", false),
+            ("l", false),
+            ("?", false),
         ] {
-            assert_eq!(vector_result(name), vector, "{name}");
+            assert_eq!(returns_vector(name), vector, "{name}");
         }
     }
 

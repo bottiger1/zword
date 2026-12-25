@@ -22,5 +22,5 @@ ever run. SHA-256:
 | `objects_o2.so` | `c5fe1eb7d04cbe5e15d4eaf0e392b7495c5ff440fcedb020717e66d50a1f5d44` |
 | `objects_od.dll` | `31638c9fe7ba4b2108c44cc6a9b813af0d17ddb911a77832e8edcef3ada2e8fa` |
 | `objects_od.pdb` | `a7bc87143d3eb19f40c7406141e9a04b2d1bbb19b741f5fc7c4b4cef99b84de7` |
-| `waits_o2.dll` | `f53e94eed53ea05304f9fa1d552d4b6b33e2c9968ad6c7192422abc719844eaa` |
-| `waits_o2.pdb` | `d583a3c6e451e61c8dcf6e25395ef4ba36de66ea5a174b6a44e0955bff56e8b5` |
+| `waits_o2.dll` | `b67922f6c6f308057abffc4e4c0552b00df68e5b4b7016daff00a595d12f9bb6` |
+| `waits_o2.pdb` | `0780f8b5f29ec42bceb359d15e4a3bf0d33c1aa57fd5f50e36d5cba34978c6e0` |

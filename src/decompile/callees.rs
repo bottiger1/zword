@@ -1553,21 +1553,15 @@ impl CalleeNames {
         }
     }
 
-    /// Whether the function at `address` returns a vector in XMM0 (`true`)
-    /// or a number (`false`), by the one decorated name the image gives it.
-    /// A linker that keeps one body for equal functions leaves the name of
-    /// one: a number is not all it returns where a caller certainly reads
-    /// a lane above that of `lane_bits`.
-    fn decorated_vector_result(&self, address: u64, lane_bits: u16) -> Option<bool> {
-        let entry = self.functions.get(&address)?;
-        (entry.source.defines()
-            && entry.raw.starts_with('?')
-            && !self.decorated_twice.contains(&address))
-        .then(|| crate::types::vector_result(&entry.raw))?
-        .map(|vector| {
-            vector
-                || (self.reads.as_ref())
-                    .is_some_and(|reads| reads.xmm0_upper_lane_used(address, lane_bits))
+    /// Whether the function at `address` returns a vector in XMM0 by the one
+    /// decorated name the image gives it. A name that says a number decides
+    /// nothing: a linker that keeps one body for equal functions leaves the
+    /// name of one, and the callers of the others may read every lane.
+    fn named_vector_result(&self, address: u64) -> bool {
+        self.functions.get(&address).is_some_and(|entry| {
+            entry.source.defines()
+                && !self.decorated_twice.contains(&address)
+                && crate::types::returns_vector(&entry.raw)
         })
     }
 
@@ -2518,21 +2512,14 @@ impl CalleeSource for CalleeNames {
     }
 
     fn xmm0_vector_read(&self, address: u64, lane_bits: u16) -> bool {
-        self.decorated_vector_result(address, lane_bits)
-            .unwrap_or_else(|| {
-                self.reads
-                    .as_ref()
-                    .is_some_and(|reads| reads.xmm0_vector_read(address, lane_bits))
-            })
+        self.named_vector_result(address)
+            || (self.reads.as_ref()).is_some_and(|reads| reads.xmm0_vector_read(address, lane_bits))
     }
 
     fn xmm0_vector_possible(&self, address: u64, lane_bits: u16) -> bool {
-        self.decorated_vector_result(address, lane_bits)
-            .unwrap_or_else(|| {
-                self.reads
-                    .as_ref()
-                    .is_some_and(|reads| reads.xmm0_vector_possible(address, lane_bits))
-            })
+        self.named_vector_result(address)
+            || (self.reads.as_ref())
+                .is_some_and(|reads| reads.xmm0_vector_possible(address, lane_bits))
     }
 
     fn clears_call_used(&self) -> bool {

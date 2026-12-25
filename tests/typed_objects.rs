@@ -340,7 +340,13 @@ fn a_member_read_more_often_than_the_code_does_is_said() {
 /// stays: `share` with one of these.
 #[test]
 fn a_member_other_threads_change_is_read_as_often_as_the_code_does() {
-    for function in ["wait_for", "behind_fence", "while_used"] {
+    for function in [
+        "wait_for",
+        "behind_fence",
+        "behind_loads",
+        "behind_stores",
+        "while_used",
+    ] {
         let text = Fixture::typed("waits_o2.dll").text(function, &["--no-pdb", "--readable"]);
         assert!(text.contains("return 0x3e8 / v1;"), "{function}:\n{text}");
         assert_eq!(

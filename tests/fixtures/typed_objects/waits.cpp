@@ -61,3 +61,26 @@ EXPORT int while_used(int more) {
     if (count == 0) return -1;
     return 1000 / count;
 }
+// The fences that order loads or stores alone.
+EXPORT int behind_loads(int more) {
+    int count = load(queue.count);
+    if (count == 0) {
+        rest(more);
+        _mm_lfence();
+        count = load(queue.count);
+    }
+    queue.seen = more;
+    if (count == 0) return -1;
+    return 1000 / count;
+}
+EXPORT int behind_stores(int more) {
+    int count = load(queue.count);
+    if (count == 0) {
+        rest(more);
+        _mm_sfence();
+        count = load(queue.count);
+    }
+    queue.seen = more;
+    if (count == 0) return -1;
+    return 1000 / count;
+}

@@ -463,7 +463,7 @@ pub(super) fn read_in_place(
     }
     // Other threads store what this function works on.
     if codes.iter().any(|code| {
-        ["_Interlocked", "__atomic_", "_mm_mfence(", "_mm_pause("]
+        ["_Interlocked", "__atomic_", "__sync_", "fence("]
             .iter()
             .any(|word| code.contains(word))
     }) {

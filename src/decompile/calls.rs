@@ -602,17 +602,18 @@ pub trait CalleeSource {
 
     /// Whether some direct caller of the function at `address` reads more
     /// of what it leaves in XMM0 than the low lane of `lane_bits`
-    /// (`CallerIndex::xmm0_vector_read`); where a decorated name of the
-    /// function gives the type of its result, what that says. A function of
-    /// the image, the address and the width alone.
+    /// (`CallerIndex::xmm0_vector_read`), or a decorated name says that the
+    /// function returns a vector. A function of the image, the address and
+    /// the width alone.
     fn xmm0_vector_read(&self, _address: u64, _lane_bits: u16) -> bool {
         false
     }
 
     /// Whether some caller of the function at `address` the image shows is
     /// not proven to use only the low lane of `lane_bits` of XMM0
-    /// (`CallerIndex::xmm0_vector_possible`), or what a decorated name says.
-    /// A function of the image, the address and the width alone.
+    /// (`CallerIndex::xmm0_vector_possible`), or a decorated name says that
+    /// it returns a vector. A function of the image, the address and the
+    /// width alone.
     fn xmm0_vector_possible(&self, _address: u64, _lane_bits: u16) -> bool {
         false
     }
