@@ -584,6 +584,19 @@ impl ObjectType {
         {
             return name;
         }
+        // An address kept as an integer and stored whole to a pointer: the
+        // same bits. Only as a statement, whose value nothing takes, and not
+        // in a chain, which would give it the value of an integer place.
+        if after
+            .strip_prefix("= ")
+            .is_some_and(|value| !value.contains(" = "))
+            && before.trim().is_empty()
+            && bytes == Some(8)
+            && super::stack_locals::integral(spelling)
+            && scalar.spelled.ends_with('*')
+        {
+            return name;
+        }
         storage.access(&name, at, spelling, stored)
     }
 
