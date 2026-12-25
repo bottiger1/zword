@@ -2252,6 +2252,51 @@ fn a_pointer_given_to_a_reference_is_its_object() {
     assert!(again.contains("return chosen(a, *a.next, "), "{again}");
 }
 
+/// `typed_made`: a free list has its links in the memory a constructor then
+/// makes an object of. What is read there before is no member of that object;
+/// what is stored before its table may be, and what a function takes that
+/// makes none was there before.
+#[test]
+fn what_is_read_before_an_object_is_made_is_not_of_it() {
+    let scratch = fixtures::Scratch::new("types-made");
+    let [msvc, gcc] = both_images_as(&scratch.0, "made", true);
+    let line = |text: &str, holds: &str| -> String {
+        let found = text.lines().find(|line| line.contains(holds));
+        found
+            .unwrap_or_else(|| panic!("no `{holds}` in\n{text}"))
+            .to_owned()
+    };
+    for text in [&msvc, &gcc] {
+        for name in [
+            "reuse_plain",
+            "reuse_and_grow",
+            "reuse_shape",
+            "reuse_counted",
+        ] {
+            let text = text(name);
+            let link = line(&text, "    spare = ");
+            for member in ["->first", "vftable", "_vptr"] {
+                assert!(!link.contains(member), "{name}:\n{text}");
+            }
+        }
+        let shape = text("reuse_shape");
+        assert!(!shape.contains("->area"), "{shape}");
+        assert!(shape.contains("length = v"), "{shape}");
+        // The memory's own bytes, then the member of the new object.
+        let counted = text("reuse_counted");
+        assert!(counted.contains("->field_c;"), "{counted}");
+        assert!(counted.contains("->limit = 9;"), "{counted}");
+        assert!(counted.contains("->count = n;"), "{counted}");
+        let counted = text("make_counted");
+        assert!(
+            counted.contains("struct Counted *v1 = fresh(n);"),
+            "{counted}"
+        );
+        let grown = text("read_and_grow");
+        assert!(line(&grown, "seen = ").contains("->third;"), "{grown}");
+    }
+}
+
 /// `typed_results`: a callee that returns `T &` gives an address, which C
 /// steps by the size of a `T`. The text counts in bytes, so it computes with
 /// the number, through any element or cast the source reads it by; the whole

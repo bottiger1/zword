@@ -1305,6 +1305,107 @@ fn a_variable_every_run_passes_on_has_the_type_before_the_call() {
     }
 }
 
+/// `p = free_list; free_list = *(void **)p; new (p) Dog;`: a constructor or
+/// a table stored makes the object there, so what was read of the memory
+/// before is of another one. What is only stored before it may be of it.
+#[test]
+fn what_is_read_before_an_object_is_made_is_not_of_it() {
+    let found = |lines: [&str; 3]| {
+        let mut body = vec![
+            "void sub_1000(uint64_t rdi) {",
+            "    uint64_t v1 = sub_900(0x20);",
+        ];
+        body.extend(lines);
+        body.push("}");
+        let mut types = takers().sign(0x600, None, &[named("Dog")]);
+        let (mut lines, mut whole) = placed(&mut types, &body);
+        lines.retain(|(name, ..)| name == "v1");
+        whole.retain(|(name, _)| name == "v1");
+        (lines, whole)
+    };
+    const TABLE: &str = "    *(uint64_t*)v1 = (uint64_t)&g_7000;";
+    const MAKE: &str = "    sub_600(v1);";
+    const STORE: &str = "    *(uint32_t*)(v1 + 0xc) = 4;";
+    for make in [TABLE, MAKE] {
+        assert_eq!(found([STORE, make, STORE]).1, one("v1", named("Dog")));
+        // A constructor makes a part of it, bytes are filled, and what is
+        // done with a copy only stores or makes one.
+        for lines in [
+            ["    sub_600(v1 + 8);", make, STORE],
+            ["    memset(v1 + 8, 0, 8);", make, STORE],
+            ["    uint64_t v2 = v1;", make, STORE],
+            [
+                "    uint64_t v2 = v1 + 8;",
+                "    *(uint32_t*)(v2 + 4) = 0;",
+                make,
+            ],
+            ["    uint64_t v2 = v1 + 8;", "    sub_600(v2);", make],
+        ] {
+            assert_eq!(found(lines).1, one("v1", named("Dog")), "{lines:?}");
+        }
+        // The copy is read once the object is there.
+        assert_eq!(
+            found(["    uint64_t v2 = v1 + 8;", make, "    sub_900(v2);"]).1,
+            one("v1", named("Dog"))
+        );
+        for lines in [
+            [
+                "    uint64_t v2 = v1 + 8;",
+                "    uint64_t v3 = *(uint64_t*)v2;",
+                make,
+            ],
+            [
+                "    uint64_t v2 = *(uint64_t*)(v1 + rdi * 8);",
+                "    *(uint32_t*)(v2 + 4) = 0;",
+                make,
+            ],
+            [
+                "    uint64_t v2 = v1 + 8;",
+                "    if (rdi != 0) sub_900(v2);",
+                make,
+            ],
+            ["    uint64_t v2 = v1 + 8;", "    sub_900(v2);", make],
+            ["    uint64_t v2 = v1 + 8;", "    sub_900(&v2);", make],
+            [
+                "    uint64_t v2 = v1;",
+                "    *(uint64_t*)(rdi + 8) = v2;",
+                make,
+            ],
+        ] {
+            assert_eq!(found(lines).1, [], "{lines:?}");
+        }
+        for read in [
+            "    uint64_t v2 = *(uint64_t*)(v1 + 8);",
+            "    *(uint64_t*)(rdi + 8) = *(uint64_t*)(v1 + 8);",
+            "    *(uint32_t*)(v1 + 0xc) += 4;",
+            "    sub_900(v1 + 8);",
+            "    *(uint64_t*)(rdi + 8) = v1 + 8;",
+        ] {
+            // One it is given to later has the made one.
+            for after in [STORE, "    sub_100(v1);"] {
+                let (lines, whole) = found([read, make, after]);
+                assert_eq!(whole, [], "{read} {make}");
+                assert!(
+                    lines
+                        .iter()
+                        .all(|(name, line, _)| name != "v1" || *line > 2),
+                    "{read} {make}: {lines:?}"
+                );
+                assert!(
+                    lines.contains(&("v1".to_owned(), 4, named("Dog"))),
+                    "{read} {make}: {lines:?}"
+                );
+            }
+            // It was one before.
+            assert_eq!(
+                found([read, "    sub_100(v1);", make]).1,
+                one("v1", named("Dog")),
+                "{read}"
+            );
+        }
+    }
+}
+
 /// `p = q ? new (q) Dog : 0;`: Microsoft's constructors return the object.
 #[test]
 fn a_constructor_returns_its_object_under_microsoft_x64() {

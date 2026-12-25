@@ -43,7 +43,20 @@ pub(crate) struct Place {
     pub sure: bool,
     /// A write inside an expression, which other uses on the line may follow.
     pub nested: bool,
+    pub reads: Reads,
     pub event: Event,
+}
+
+/// Whether a place reads what the memory held that the variable points to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Reads {
+    /// It does not, or takes the variable as it is.
+    Nothing,
+    /// The address, or one of a part, goes on to where it may be read: to
+    /// the call of this number as the address of an object, or elsewhere.
+    Address(Option<usize>),
+    /// Bytes are loaded.
+    Bytes,
 }
 
 /// The lines of a body that run after one another.
@@ -84,6 +97,13 @@ impl Lines {
     /// For each line of the body, those that may run next.
     pub(crate) fn next(&self) -> &[Vec<usize>] {
         &self.next
+    }
+
+    /// The line of the text each run of `line` comes to next, where that is
+    /// the one after it.
+    pub(crate) fn straight_on(&self, line: usize) -> Option<usize> {
+        let at = line.checked_sub(self.first)?;
+        (self.next.get(at)?[..] == [at + 1]).then_some(line + 1)
     }
 
     /// Whether a run may end at each line of the body.
@@ -329,8 +349,13 @@ impl Ways {
 
     /// Whether every run comes from each line to a place that takes the
     /// variable as the type, before it is written again: before the line,
-    /// and after it. A run on which it is null need not.
-    pub(crate) fn comes(&self, takes: &dyn Fn(usize) -> bool) -> Vec<(bool, bool)> {
+    /// and after it. A run on which it is null need not. One that comes to a
+    /// place `made` says the object is made at has not come to another.
+    pub(crate) fn comes(
+        &self,
+        takes: &dyn Fn(usize) -> bool,
+        made: &dyn Fn(usize) -> bool,
+    ) -> Vec<(bool, bool)> {
         let mut found = vec![(false, false); self.lines.len()];
         loop {
             let mut changed = false;
@@ -344,7 +369,10 @@ impl Ways {
                 let written = self.lines[at]
                     .iter()
                     .any(|place| matches!(place.event, Event::Write(_)));
-                let now = (here || !written && after, after);
+                let made = self.lines[at]
+                    .iter()
+                    .any(|place| matches!(place.event, Event::Sink(sink) if made(sink)));
+                let now = (!made && (here || !written && after), after);
                 changed |= now != found[at];
                 found[at] = now;
             }

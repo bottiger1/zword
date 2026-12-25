@@ -39,6 +39,14 @@
 //! That is so for the lines before the place too where every run comes to
 //! one that takes the variable as the type (`d = malloc(sizeof *d);
 //! d->legs = 4; feed(d);`), unless the object becomes one of another class.
+//! A constructor, or a class's table stored, makes the object there: what was
+//! read of the memory before it is not of that object (`p = free_list;
+//! free_list = *(void **)p; new (p) Dog;`), so such a place gives the type
+//! only to the lines before it that read nothing of the memory: what they
+//! store, a constructor compiled into the function may have. The type is
+//! the one the place takes; where the source had one that only begins alike
+//! (a buffer filled as another structure and converted for the call), the
+//! text does not show it.
 //!
 //! [`Propagator`] joins functions: a callee's parameter and result types
 //! come from what the set states for the callee or, a level down, from the
@@ -67,7 +75,7 @@ use super::{
     linear,
     model::Ty,
     operand,
-    places::{self, Event, Place, Ways},
+    places::{self, Event, Place, Reads, Ways},
     ranges::{Bounds, Ranges},
 };
 pub(crate) use crate::decompile::call_agreement::{Placed, Read, ResultUse};
@@ -758,6 +766,9 @@ impl Body {
         // What each variable of the line is there for.
         let mut events: BTreeMap<usize, Event> = BTreeMap::new();
         let mut passed: Vec<(usize, usize, usize)> = Vec::new();
+        // The first argument of each call; without a number, one that fills
+        // the bytes there.
+        let mut objects: Vec<(Range<usize>, Option<usize>)> = Vec::new();
         let mut found: Vec<(Range<usize>, Callee)> = Vec::new();
         for index in 0..line.tokens.len() {
             let token = line.tokens[index];
@@ -785,6 +796,9 @@ impl Body {
             let mut args = Vec::new();
             let mut globals = Vec::new();
             for (at, part) in parts.iter().enumerate().filter(|_| !empty) {
+                if at == 0 {
+                    objects.push((part.clone(), Some(self.calls.len())));
+                }
                 let (range, unsure) = bare(text, part.clone());
                 if !unsure && at > 0 && at + 1 == parts.len() && &text[range.clone()] == "?" {
                     open = true;
@@ -830,6 +844,16 @@ impl Body {
                 },
             });
         }
+        for (at, name) in text.match_indices("memset(") {
+            let open = at + name.len() - 1;
+            if !text[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                && let Some((_, parts)) = group(text, open, b',')
+                && let Some(filled) = parts.first()
+            {
+                objects.retain(|(argument, _)| argument != filled);
+                objects.push((filled.clone(), None));
+            }
+        }
         let direct: Vec<u64> = source
             .call_sites
             .iter()
@@ -849,6 +873,7 @@ impl Body {
             var.sinks.push(Sink::Argument { call, index });
         }
         // Writes.
+        let mut reads: BTreeMap<usize, Reads> = BTreeMap::new();
         let mut nested = std::collections::BTreeSet::new();
         for index in 0..line.tokens.len() {
             if !line.variable(index) {
@@ -896,6 +921,27 @@ impl Body {
         if let Some((token, event)) = self.store(&line, indent, pointer_bytes) {
             events.insert(token, event);
         }
+        // Where the address the variable at `at` is in goes on to.
+        let goes_on = |at: usize| {
+            let given = objects
+                .iter()
+                .filter(|(argument, _)| argument.contains(&at))
+                .min_by_key(|(argument, _)| argument.len());
+            let address = |argument: &str| {
+                argument.starts_with('&')
+                    || !["->", "[", "*("].iter().any(|load| argument.contains(load))
+            };
+            match given {
+                Some((argument, call)) if address(text[argument.clone()].trim()) => match call {
+                    Some(call) => Reads::Address(Some(*call)),
+                    None => Reads::Nothing,
+                },
+                None if address(text.split_once(" = ").map_or(text, |(_, value)| value)) => {
+                    Reads::Address(None)
+                }
+                _ => Reads::Bytes,
+            }
+        };
         // What is accessed through each variable.
         for index in 0..line.tokens.len() {
             if !line.variable(index) || declared.contains(&index) {
@@ -932,6 +978,17 @@ impl Body {
                     Event::Use(end)
                 };
                 events.entry(index).or_insert(event);
+                let read = if matches!(&found.shown, Use::Access { address: true, .. })
+                    || !matches!(&found.shown, Use::Access { .. })
+                    || text[..found.start].trim_end().ends_with('&')
+                {
+                    goes_on(range.start)
+                } else if text[found.end..].trim_start().starts_with("= ") {
+                    Reads::Nothing
+                } else {
+                    Reads::Bytes
+                };
+                reads.insert(index, read);
             }
             let (offset, bytes) = match &found.shown {
                 Use::Access {
@@ -1017,6 +1074,12 @@ impl Body {
                 line: self.line,
                 sure,
                 nested: nested.contains(&index),
+                reads: match event {
+                    Event::Use(_) | Event::Started => {
+                        reads.remove(&index).unwrap_or_else(|| goes_on(range.start))
+                    }
+                    _ => Reads::Nothing,
+                },
                 event,
             };
             self.var(&text[range]).places.push(place);
@@ -1564,6 +1627,9 @@ pub struct Solved {
     /// The type every value of a variable is shown to be of: what is written
     /// says it, or each run takes it as one afterwards.
     pub always: BTreeMap<String, Fact>,
+    /// The same, or an object of the type is made there on each run: what a
+    /// constructor gives its parameter.
+    pub made: BTreeMap<String, Fact>,
     /// Variables with no type in `facts` that hold a pointer to a number, to
     /// a pointer or to nothing known (`char *`, `int *`, `void *`), by what
     /// is written to them alone: every write loads one of that type, copies
@@ -1611,6 +1677,7 @@ struct Pass {
     found: Found,
     conflicts: BTreeMap<String, Vec<Ty>>,
     always: BTreeMap<String, Fact>,
+    made: BTreeMap<String, Fact>,
 }
 
 /// Where a type is shown to hold of a variable.
@@ -1620,6 +1687,8 @@ struct Held {
     used: bool,
     /// Of each value written to it.
     always: bool,
+    /// The same, or an object of the type is made there on each run.
+    made: bool,
     /// On each line of its [`Ways`].
     lines: Vec<bool>,
 }
@@ -2244,6 +2313,7 @@ impl Solver<'_, '_> {
                 ty: ty.clone(),
                 used: one && written,
                 always: one && written,
+                made: one && written,
                 lines: Vec::new(),
             };
         };
@@ -2271,29 +2341,28 @@ impl Solver<'_, '_> {
                     })
             },
         );
+        // Where an object is made: the memory was not one before.
+        let made = |at: usize| match known.var.sinks.get(at) {
+            Some(Sink::Begins(_)) => true,
+            Some(Sink::Argument { call, index: 0 }) => self.life(*call) == Some(Life::Begins),
+            _ => false,
+        };
         let of = |event: &Event| -> Option<bool> {
             match event {
                 Event::Write(at) => Some(write(*at)),
                 Event::Sink(at) => {
                     let fact = known.sinks.get(*at).and_then(Option::as_ref);
                     let ended = match known.var.sinks.get(*at) {
-                        Some(Sink::Argument { call, index: 0 }) => {
-                            let call = &self.body.calls[*call];
-                            let callee = call.callee.address();
-                            let life = call
-                                .life
-                                .or_else(|| callee.and_then(|callee| self.facts.life(callee)));
-                            match life {
-                                _ if matches!(call.callee, Callee::Slot { offset, .. }
+                        Some(Sink::Argument { call, index: 0 }) => match self.life(*call) {
+                            _ if matches!(self.body.calls[*call].callee, Callee::Slot { offset, .. }
                                     if self.facts.virtual_ends(ty, offset)) =>
-                                {
-                                    true
-                                }
-                                Some(Life::Ends) => true,
-                                Some(Life::Begins) => !takes(*at),
-                                None => false,
+                            {
+                                true
                             }
-                        }
+                            Some(Life::Ends) => true,
+                            Some(Life::Begins) => !takes(*at),
+                            None => false,
+                        },
                         // It is of that class from there on.
                         Some(Sink::Begins(_)) => !takes(*at) || ended.contains(at),
                         _ => false,
@@ -2303,7 +2372,7 @@ impl Solver<'_, '_> {
                 _ => Some(false),
             }
         };
-        let mut holds = ways.holds(start, starts, &of);
+        let holds = ways.holds(start, starts, &of);
         let becomes = ways.becomes(&takes, &|event| match event {
             Event::Sink(at) => {
                 matches!(known.var.sinks.get(*at), Some(Sink::Begins(_)))
@@ -2312,27 +2381,47 @@ impl Solver<'_, '_> {
             Event::Started => starts,
             _ => false,
         });
-        let comes = ways.comes(&takes);
         // Each value written to it is of the type, or each run takes it as
         // one before it is written again or the run ends.
-        let always = one
-            && (start || ways.entered(&comes))
-            && ways.lines().iter().zip(&comes).all(|(line, comes)| {
-                line.iter().all(|place| {
-                    !matches!(place.event, Event::Write(_))
-                        || of(&place.event) == Some(true)
-                        || comes.1
+        let every = |comes: &[(bool, bool)]| {
+            one && (start || ways.entered(comes))
+                && ways.lines().iter().zip(comes).all(|(line, comes)| {
+                    line.iter().all(|place| {
+                        !matches!(place.event, Event::Write(_))
+                            || of(&place.event) == Some(true)
+                            || comes.1
+                    })
                 })
-            });
+        };
+        // As one that was there before, not one made there.
+        let told = ways.comes(&takes, &made);
+        let always = every(&told);
         // `d = malloc(sizeof *d); d->legs = 4; feed(d);`: it is one from
-        // where it is written on, not only from the call on.
-        if always {
+        // where it is written on, not only from the call on. Before a place
+        // that makes it, only where it is stored to.
+        let or_made = every(&ways.comes(&takes, &|_| false));
+        let holds = if or_made {
             let of = |event: &Event| match event {
                 Event::Write(_) => Some(true),
                 _ => of(event),
             };
-            holds = ways.holds(true, starts, &of);
-        }
+            let from_start = ways.holds(true, starts, &of);
+            let makers: Vec<usize> = (ways.lines().iter().flatten())
+                .filter(|place| {
+                    place.sure && matches!(place.event, Event::Sink(at) if made(at) && takes(at))
+                })
+                .map(|place| place.line)
+                .collect();
+            (from_start.iter().zip(holds).enumerate())
+                .map(|(at, (&from_start, holds))| {
+                    let reads =
+                        |place: &Place| self.reads(place, self.made_after(place.line, &makers), 0);
+                    holds || from_start && (told[at].0 || !ways.lines()[at].iter().any(reads))
+                })
+                .collect()
+        } else {
+            holds
+        };
         let mut lines = Vec::new();
         let mut used = one;
         for (at, line) in ways.lines().iter().enumerate() {
@@ -2357,8 +2446,70 @@ impl Solver<'_, '_> {
             ty: ty.clone(),
             used: used || one && written,
             always: always || one && written,
+            made: or_made || one && written,
             lines,
         }
+    }
+
+    /// What the call `call` does to the object of its first argument.
+    fn life(&self, call: usize) -> Option<Life> {
+        let call = &self.body.calls[call];
+        let callee = call.callee.address();
+        call.life
+            .or_else(|| callee.and_then(|callee| self.facts.life(callee)))
+    }
+
+    /// The first of the lines `makers` that each run of `line` comes to
+    /// without a branch before it.
+    fn made_after(&self, line: usize, makers: &[usize]) -> Option<usize> {
+        let order = self.body.order.as_ref()?;
+        let on = std::iter::successors(Some(line), |&line| order.straight_on(line));
+        on.skip(1).find(|line| makers.contains(line))
+    }
+
+    /// Whether what the memory held before line `made` may be read at `place`,
+    /// or where the address goes on to from there. A constructor makes an
+    /// object at the address, and `w = v + 8;` reads nothing where all that
+    /// is done with `w` by then is storing through it.
+    fn reads(&self, place: &Place, made: Option<usize>, depth: usize) -> bool {
+        let call = match place.reads {
+            Reads::Nothing => return false,
+            Reads::Bytes => return true,
+            Reads::Address(call) => call,
+        };
+        if let Some(call) = call {
+            return self.life(call) != Some(Life::Begins);
+        }
+        let written = |var: &&Evidence| {
+            let here =
+                |other: &Place| other.line == place.line && matches!(other.event, Event::Write(_));
+            var.places.iter().any(here)
+        };
+        let mut copies = self.body.vars.values().filter(written).peekable();
+        if depth > 3 || copies.peek().is_none() {
+            return true;
+        }
+        let before =
+            |other: &&Place| made.is_none_or(|made| (place.line..=made).contains(&other.line));
+        copies.any(|copy| {
+            copy.mixed
+                || copy
+                    .places
+                    .iter()
+                    .filter(before)
+                    .any(|place| match place.event {
+                        // `f(&w)` may read it.
+                        Event::Write(at) => copy.writes.get(at) == Some(&Write::Modified),
+                        Event::Null { .. } => false,
+                        Event::Sink(at) => !matches!(
+                            copy.sinks.get(at),
+                            Some(Sink::Argument { call, index: 0 })
+                                if self.life(*call) == Some(Life::Begins)
+                        ),
+                        Event::Passed => true,
+                        Event::Use(_) | Event::Started => self.reads(place, made, depth + 1),
+                    })
+        })
     }
 
     /// The strongest type that holds on each line the variable is read on,
@@ -2569,16 +2720,22 @@ impl Solver<'_, '_> {
                             .is_none_or(|size| u64::try_from(high).is_ok_and(|high| high <= size))
                 })
             };
-            let certain: Vec<&Held> = held.iter().filter(|held| held.always).collect();
-            if let Some(best) = certain
-                .iter()
-                .find(|best| certain.iter().all(|other| self.is_a(&best.ty, &other.ty)))
-                && whole(self.facts, &best.ty)
-                && let Some(fact) = everything
+            let certain = |of: &dyn Fn(&Held) -> bool| {
+                let certain: Vec<&Held> = held.iter().filter(|held| of(held)).collect();
+                let best = certain
                     .iter()
+                    .find(|best| certain.iter().all(|other| self.is_a(&best.ty, &other.ty)))
+                    .filter(|best| whole(self.facts, &best.ty))?;
+                let mut facts = everything.iter();
+                facts
                     .find(|fact| self.facts.same(&fact.ty, &best.ty))
-            {
-                next.always.insert(name.clone(), fact.clone());
+                    .cloned()
+            };
+            if let Some(fact) = certain(&|held| held.always) {
+                next.always.insert(name.clone(), fact);
+            }
+            if let Some(fact) = certain(&|held| held.made) {
+                next.made.insert(name.clone(), fact);
             }
             // The types that hold wherever the variable is used.
             let holding = |facts: &dyn Facts, ty: &Ty| {
@@ -2772,10 +2929,12 @@ pub(crate) fn solve(body: &Body, facts: &mut dyn Facts, pointer_bytes: u64) -> S
     }
     let mut conflicts;
     let mut always;
+    let mut made;
     loop {
         let mut next = solver.pass(&found, true);
         conflicts = next.conflicts;
         always = next.always;
+        made = next.made;
         next.found.vars.retain(|name, fact| {
             found
                 .vars
@@ -2826,6 +2985,7 @@ pub(crate) fn solve(body: &Body, facts: &mut dyn Facts, pointer_bytes: u64) -> S
         conflicts,
         returned: returned.filter(|_| every),
         always,
+        made,
     }
 }
 
@@ -3286,9 +3446,11 @@ impl Facts for Function<'_, '_> {
         let param = text.body.params.get(index)?.clone();
         let solved = self.propagator.solve(callee, Mode::Body, self.depth - 1)?;
         // What the code takes it as on some ways only says nothing of what
-        // every caller passes.
-        solved
-            .always
+        // every caller passes, nor does an object made there: only of a
+        // constructor the caller knows that it makes one.
+        let makes = index == 0 && self.propagator.stated.life(callee) == Some(Life::Begins);
+        let facts = if makes { &solved.made } else { &solved.always };
+        facts
             .get(&param)
             .map(|fact| fact.then(format!("parameter {} of 0x{callee:x}", index + 1)))
     }
