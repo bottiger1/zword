@@ -298,6 +298,8 @@ A name with any other part is no proof: a value, number or expression as a templ
 
 Names that a macro (`__COUNTER__`) or a code generator numbers cannot be recognised: they look like any other, are carried unmarked, and can be on another function when one was added. Look at the names of generated code yourself.
 
+A name proves the signature, not what a `typedef` in it stood for: if the overloads of a function take typedefs of builtin types that all widen in one release (`short` to `int`, `int` to `long`), one of them gets the name another one had, and that name is carried unmarked if the code is the same.
+
 So most names of a stripped build come with a mark. `reason` says what is missing, and `reason_texts` what it means. Of what is carried with a mark, `check_levels` counts two levels.
 
 `likely`: the code is the same, nothing else asks for a look, and one of these tells the function from every function of similar shape:
