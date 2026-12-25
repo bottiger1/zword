@@ -234,6 +234,13 @@ impl Context<'_> {
                     .is_some_and(|own| self.canonical(&own, 0) == self.canonical(&ty, 0))
             {
                 objects.push((from, to));
+            } else if let Some(within) =
+                self.call_object(&calls, line, &shown, &code, (from, to), &ty)
+            {
+                objects.push((from, to));
+                if !within.is_empty() {
+                    changes.push((to, to, within));
+                }
             } else {
                 changes.extend(self.object(&code, from, to, &ty));
             }
@@ -268,6 +275,10 @@ impl Context<'_> {
                     continue;
                 };
                 let end = close + 1;
+                // Passed on as the object it is.
+                if objects.contains(&(call_start(&code, at), end)) {
+                    continue;
+                }
                 // `f(x)->m = 1;` begins with the call and is not only one.
                 if code[end..].starts_with("->") {
                     taken.push((end, end + 2, ".".to_owned()));
@@ -457,20 +468,35 @@ impl Context<'_> {
             return Vec::new();
         }
         let single = operand::operators(code, from, to).is_empty();
-        let same = |found: Option<Ty>| {
-            found.is_some_and(|found| self.canonical(&found, 0) == self.canonical(ty, 0))
-        };
         if single
             && let Some(place) = value.strip_prefix('&')
-            && same(self.place(place))
+            && let Some(object) = self.object_from(place, ty)
         {
-            return vec![(from, from + 1, String::new())];
+            let (first, kept) = match object.strip_prefix('*') {
+                Some(pointer) => ("*", pointer),
+                None => ("", object.as_str()),
+            };
+            let mut changes = vec![(from, from + 1, first.to_owned())];
+            match kept.strip_prefix(place) {
+                Some("") => {}
+                Some(within) => changes.push((to, to, within.to_owned())),
+                // Each on its own: the parts of a place come from several
+                // edits.
+                None => changes
+                    .extend((from + 1 + kept.len()..to).map(|at| (at, at + 1, String::new()))),
+            }
+            return changes;
         }
         if single
-            && let Some(Ty::Pointer { to, .. }) = self.place(value).map(|ty| self.strip(&ty))
-            && same(Some(*to))
+            && let Some(Ty::Pointer { to: object, .. }) =
+                self.place(value).map(|ty| self.strip(&ty))
+            && let Some(within) = self.at_start(&object, ty, 0)
         {
-            return vec![(from, from, "*".to_owned())];
+            // `*p`, or the member `p->m` that is at its start.
+            return match within.strip_prefix('.') {
+                Some(member) => vec![(to, to, format!("->{member}"))],
+                None => vec![(from, from, "*".to_owned())],
+            };
         }
         let pointer = Ty::Pointer {
             to: Box::new(ty.clone()),
@@ -483,6 +509,108 @@ impl Context<'_> {
         } else {
             vec![(from, from, cast + "("), (to, to, ")".to_owned())]
         }
+    }
+
+    /// How the object of type `ty` that begins where the place `place` does
+    /// is spelled: `a.b`, the member `a.b.c` at its start, or `a` where `b`
+    /// is at the start of `a`.
+    fn object_from(&self, place: &str, ty: &Ty) -> Option<String> {
+        let mut place = place;
+        loop {
+            let found = self.place(place)?;
+            if let Some(within) = self.at_start(&found, ty, 0) {
+                return Some(format!("{place}{within}"));
+            }
+            if let Some(array) = place.strip_suffix("[0]") {
+                let array_type = self.place(array).map(|ty| self.strip(&ty));
+                if !matches!(array_type, Some(Ty::Array { .. })) {
+                    return None;
+                }
+                place = array;
+                continue;
+            }
+            let dot = place.rfind(|c: char| !word(c))? + 1;
+            let member = &place[dot..];
+            let before = &place[..dot];
+            if let Some(pointer) = before.strip_suffix("->") {
+                let Some(Ty::Pointer { to, .. }) = self.place(pointer).map(|ty| self.strip(&ty))
+                else {
+                    return None;
+                };
+                let first = self.first_member(&self.aggregate(&to)?, member, 0)?;
+                return (first && self.at_start(&to, ty, 0).as_deref() == Some(""))
+                    .then(|| format!("*{pointer}"));
+            }
+            place = before.strip_suffix('.')?;
+            let whole = self.aggregate(&self.place(place)?)?;
+            if !self.first_member(&whole, member, 0)? {
+                return None;
+            }
+        }
+    }
+
+    /// Whether the member `name` that [`Self::member_named`] finds in `def`
+    /// begins where the object does.
+    fn first_member(&self, def: &TypeDef, name: &str, depth: usize) -> Option<bool> {
+        if let Some(field) = def.fields.iter().find(|field| field.name == name) {
+            return Some(field.offset == 0 && field.bits.is_none());
+        }
+        if depth > 16 {
+            return None;
+        }
+        (def.fields.iter())
+            .filter(|field| field.name.starts_with("__base_"))
+            .find_map(|field| {
+                let base = self.aggregate(&field.ty)?;
+                Some(self.first_member(&base, name, depth + 1)? && field.offset == 0)
+            })
+    }
+
+    /// What of an object of type `found` a reference to `ty` takes that has
+    /// the object's address: nothing to add where it is one or `ty` is its
+    /// base, `.m` where the member `m` is one.
+    fn at_start(&self, found: &Ty, ty: &Ty, depth: usize) -> Option<String> {
+        if self.canonical(found, 0) == self.canonical(ty, 0) {
+            return Some(String::new());
+        }
+        if depth > 16 || self.aggregate(ty).is_none() {
+            return None;
+        }
+        let def = self.aggregate(found)?;
+        (def.fields.iter())
+            .filter(|field| field.offset == 0 && field.bits.is_none())
+            .find_map(|field| {
+                let within = self.at_start(&field.ty, ty, depth + 1)?;
+                if field.name.starts_with("__base_") {
+                    return Some(within);
+                }
+                (!field.name.is_empty() && field.name.bytes().all(|b| word(b.into())))
+                    .then(|| format!(".{}{within}", field.name))
+            })
+    }
+
+    /// Where the argument `from..to` of the text shown is one of `calls`
+    /// that returns a reference: what of its object a reference to `ty`
+    /// takes ([`Self::at_start`]).
+    fn call_object(
+        &self,
+        calls: &[Referring],
+        line: &SourceLine,
+        shown: &Shown,
+        code: &str,
+        (from, to): (usize, usize),
+        ty: &Ty,
+    ) -> Option<String> {
+        calls.iter().find_map(|call| {
+            let at = shown.place(call.at, line)?;
+            let open = shown.place(call.after, line)?;
+            let returned = self.referred(call.signature.ret.as_ref()?)?;
+            if call_start(code, at) != from || !code[open..].starts_with('(') {
+                return None;
+            }
+            let (_, close) = operand::enclosing(code, open + 1, open + 1).ok()??;
+            (close + 1 == to).then(|| self.at_start(&returned, ty, 0))?
+        })
     }
 
     /// The declared type of the variable or member `text` names in the text
