@@ -382,6 +382,11 @@ fn an_inferred_return_type_keeps_the_whole_name() {
         ("uint64_t ", "Grid::operator unsigned int"),
         ("uint64_t ", "Grid::operator char const *"),
         ("struct Pool<Node<char,void *> > *", "Grid::get"),
+        ("long ", "f"),
+        ("long ", "Pool<Node<int> >::operator bool"),
+        ("unsigned long long ", "Grid::operator long"),
+        ("const char *", "Grid::get"),
+        ("bool ", "Grid::get"),
         ("/*double*/ uint64_t ", "Pool<Map<int,int> >::get"),
     ] {
         for (said, new) in [

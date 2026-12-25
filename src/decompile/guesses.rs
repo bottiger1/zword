@@ -2272,10 +2272,6 @@ fn declared_name(line: &str) -> Option<usize> {
             "enum ",
             "const ",
             "volatile ",
-            "unsigned ",
-            "signed ",
-            "long ",
-            "short ",
         ]
         .iter()
         .find(|word| rest.starts_with(**word))
@@ -2285,7 +2281,26 @@ fn declared_name(line: &str) -> Option<usize> {
             break;
         }
     }
-    // That word, with its template arguments.
+    // The words of a basic type: `long` alone is one, `unsigned long long`
+    // too, and what follows it otherwise is the name.
+    const BASIC: [&str; 11] = [
+        "unsigned", "signed", "long", "short", "int", "char", "double", "float", "__int64", "bool",
+        "void",
+    ];
+    let basic = |at: usize| {
+        let rest = &line[at..];
+        let word = rest.split([' ', '*', '&']).next().unwrap_or_default();
+        BASIC.contains(&word).then_some(at + word.len())
+    };
+    if let Some(mut end) = basic(at) {
+        while line[end..].starts_with(' ')
+            && let Some(next) = basic(end + 1)
+        {
+            end = next;
+        }
+        return after_type(line, end);
+    }
+    // One other word, with its template arguments.
     let mut depth = 0_usize;
     let mut end = None;
     for (offset, byte) in line[at..].bytes().enumerate() {
@@ -2299,7 +2314,11 @@ fn declared_name(line: &str) -> Option<usize> {
             _ => {}
         }
     }
-    let mut at = end?;
+    after_type(line, end?)
+}
+
+/// Where the name starts after the type that ends at `at`.
+fn after_type(line: &str, mut at: usize) -> Option<usize> {
     loop {
         let rest = &line[at..];
         if rest.starts_with("/*") {
