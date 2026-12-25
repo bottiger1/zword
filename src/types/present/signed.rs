@@ -91,7 +91,16 @@ impl Said<'_, '_> {
             };
             return self.context.place_from(ty, after);
         }
-        self.context.place_from(self.roots.get(name)?.clone(), rest)
+        let ty = match self.roots.get(name)? {
+            // `value.count` of a `const struct rec &value`.
+            Ty::Pointer {
+                to,
+                reference: true,
+                ..
+            } if rest.starts_with('.') => (**to).clone(),
+            ty => ty.clone(),
+        };
+        self.context.place_from(ty, rest)
     }
 }
 
@@ -241,6 +250,12 @@ impl Context<'_> {
                 .map(|parameter| (parameter.name.clone(), parameter.ty.clone()))
                 .collect(),
             stated,
+            wrapping: parameters
+                .iter()
+                .filter(|_| texts[header].text != lines[header].text)
+                .filter(|parameter| self.integer(&parameter.ty).is_some_and(|ty| ty.signed))
+                .map(|parameter| parameter.name.clone())
+                .collect(),
         };
         let (written, restated) = signs::settle(&text, &said);
         for (index, new) in written {

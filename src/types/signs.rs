@@ -741,6 +741,8 @@ struct Writer<'l> {
     now: &'l HashMap<String, Int>,
     /// Those of them a prototype gives the type of.
     stated: &'l HashSet<String>,
+    /// Parameters that are `int` to the header and unsigned in the code.
+    wrapping: &'l HashSet<String>,
     places: &'l dyn Places,
     returns: Type,
     known: HashMap<(usize, Need), Option<Out>>,
@@ -1108,6 +1110,17 @@ impl Writer<'_> {
             return Some(self.with(node, &[(one, &a), (two, &b)], ty, false));
         };
         let mut found = Vec::new();
+        let result = if operator == "<<" {
+            a.promoted()
+        } else {
+            a.common(b)
+        };
+        let wraps = result.signed && self.wraps(node, operator, one);
+        if wraps && need.low().is_none_or(|low| low > result.bits) {
+            // The number it wraps to, in the type it had.
+            let whole = self.write(node, Need::Low(result.bits))?;
+            return Some(self.cast(result, &whole, (false, true)));
+        }
         if matches!(operator, "<<" | ">>") {
             let of = a.promoted();
             let left = operator == "<<";
@@ -1124,7 +1137,7 @@ impl Writer<'_> {
                 };
                 if now.bits != of.bits
                     || (!left || low.is_none()) && now != of
-                    || left && now.signed && !(now == of && (bits == of.bits || a.same))
+                    || left && now.signed && (wraps || !(now == of && (bits == of.bits || a.same)))
                 {
                     continue;
                 }
@@ -1177,8 +1190,10 @@ impl Writer<'_> {
                 } else {
                     now.bits >= bits
                 };
-                let overflows =
-                    arithmetic && now.signed && !equal && !(stored && self.declared(node));
+                let overflows = arithmetic
+                    && now.signed
+                    && (!equal || wraps)
+                    && !(stored && self.declared(node));
                 // `(uint32_t)n < m`: that it is no comparison of `int` is said.
                 let ordered = matches!(operator, "<" | ">" | "<=" | ">=" | "/" | "%");
                 let unsaid = |side: usize, out: &Out| {
@@ -1203,6 +1218,17 @@ impl Writer<'_> {
             }
         }
         Self::best(found)
+    }
+
+    /// Whether `operator` at `node`, of which `one` is the left side, computes
+    /// with a parameter that is signed only since the header says so.
+    fn wraps(&self, node: usize, operator: &str, one: usize) -> bool {
+        let of = match operator {
+            "+" | "-" | "*" => node,
+            "<<" => one,
+            _ => return false,
+        };
+        !self.wrapping.is_empty() && words(self.text(of)).any(|name| self.wrapping.contains(name))
     }
 
     /// Whether every variable in `node` has the type a prototype gives it.
@@ -1390,6 +1416,10 @@ pub(crate) struct Text<'t> {
     pub parameters: Vec<(String, String)>,
     /// What the prototype declares a parameter as, where the header does not.
     pub stated: HashMap<String, Int>,
+    /// The parameters the header has the prototype's signed type for already,
+    /// where the stored text computes with an unsigned register: a sum, a
+    /// product or a shift to the left with one wraps.
+    pub wrapping: HashSet<String>,
 }
 
 /// The lines of `text` written anew, by their place, and the parameters
@@ -1452,6 +1482,7 @@ pub(crate) fn settle(
             index,
             now,
             stated,
+            wrapping: &text.wrapping,
             places,
             returns: text.returns,
             known: HashMap::new(),
@@ -1544,7 +1575,9 @@ pub(crate) fn settle(
         if let Some(Some(new)) = write(index, &now, &stated)
             && new.text != *was
             && (new.casts <= conversions_of(&lines[index]) && new.changes > 0
-                || having_changed(&codes[index], &now))
+                || having_changed(&codes[index], &now)
+                || (codes[index].iter().flat_map(|code| words(code)))
+                    .any(|name| text.wrapping.contains(name)))
         {
             out.insert(index, new.text);
         }
@@ -1601,6 +1634,7 @@ mod tests {
             returns: spelled(returns),
             parameters: vec![("s".to_owned(), "struct rec *".to_owned())],
             stated: HashMap::new(),
+            wrapping: HashSet::new(),
         };
         let (written, _) = settle(&text, &Set);
         (lines.iter().enumerate())
@@ -1772,6 +1806,7 @@ mod tests {
                 returns: Type::Int(INT),
                 parameters: vec![("n".to_owned(), "uint64_t".to_owned())],
                 stated: HashMap::from([("n".to_owned(), INT)]),
+                wrapping: HashSet::new(),
             };
             let (mut written, stated) = settle(&text, &Set);
             (
@@ -1787,6 +1822,40 @@ mod tests {
             settled("    s->w = n;"),
             ("    s->w = n;".to_owned(), false)
         );
+    }
+
+    /// The header has `int n` and the code computes with an unsigned register:
+    /// 0x7fffffff + 1 is 0x80000000 there, and not defined for an `int`. What
+    /// reads the sum as signed still does.
+    #[test]
+    fn a_sum_with_a_parameter_the_header_makes_signed_wraps() {
+        for (line, expected) in [
+            (
+                "    uint32_t v1 = (n * 8) | 2;",
+                "    uint32_t v1 = (n * 8u) | 2;",
+            ),
+            ("    int32_t v1 = n - 1;", "    int32_t v1 = n - 1u;"),
+            (
+                "    if (n + 1 < 3) return 1;",
+                "    if ((int32_t)(n + 1u) < 3) return 1;",
+            ),
+            ("    s->w = n + 1;", "    s->w = (int32_t)(n + 1u);"),
+            // Into a member declared signed, as the source has it.
+            ("    s->n = n + 1;", "    s->n = n + 1;"),
+            // No sum of the parameter.
+            ("    if (n < 3) return n;", "    if (n < 3) return n;"),
+            ("    s->n = n / 2;", "    s->n = n / 2;"),
+        ] {
+            let text = Text {
+                lines: vec![line],
+                returns: Type::Int(INT),
+                parameters: vec![("n".to_owned(), "int".to_owned())],
+                stated: HashMap::new(),
+                wrapping: HashSet::from(["n".to_owned()]),
+            };
+            let (mut written, _) = settle(&text, &Set);
+            assert_eq!(written.remove(&0).as_deref().unwrap_or(line), expected);
+        }
     }
 
     /// An argument that is a register with its low byte written has the
@@ -1841,6 +1910,7 @@ mod tests {
                         ("n".to_owned(), "uint64_t".to_owned()),
                     ],
                     stated: HashMap::new(),
+                    wrapping: HashSet::new(),
                 };
                 let (written, restated) = settle(&text, &Set);
                 assert!(
@@ -2118,7 +2188,9 @@ mod tests {
         let mut compared = 0;
         let mut rewritten = 0;
         let mut parameters = 0;
-        for _ in 0..12_000 {
+        for round in 0..18_000 {
+            // The header has the type of the prototype already.
+            let headed = round >= 12_000;
             let mut lines: Vec<String> = [
                 "    uint32_t v1 = s->u;",
                 "    uint32_t v2 = s->u;",
@@ -2145,19 +2217,28 @@ mod tests {
                 });
             }
             let old: Vec<&str> = lines.iter().map(String::as_str).collect();
-            let whole = int("uint64_t").unwrap();
+            let whole = if headed {
+                INT
+            } else {
+                int("uint64_t").unwrap()
+            };
             let text = Text {
                 lines: old,
                 returns: Type::Int(INT),
-                parameters: vec![("n".to_owned(), "uint64_t".to_owned())],
-                stated: HashMap::from([("n".to_owned(), INT)]),
+                parameters: vec![("n".to_owned(), whole.spelled())],
+                stated: if headed {
+                    HashMap::new()
+                } else {
+                    HashMap::from([("n".to_owned(), INT)])
+                },
+                wrapping: headed.then(|| "n".to_owned()).into_iter().collect(),
             };
             let (mut written, stated) = settle(&text, &Set);
             let new: Vec<String> = (lines.iter().enumerate())
                 .map(|(index, line)| written.remove(&index).unwrap_or(line.clone()))
                 .collect();
             let n = if stated.contains("n") { INT } else { whole };
-            parameters += usize::from(n == INT);
+            parameters += usize::from(n != whole);
             let (before, after) = (read_back(&lines, whole), read_back(&new, n));
             for index in 5..lines.len() {
                 if new[index] == lines[index] && new[..5] == lines[..5] && n == whole {
