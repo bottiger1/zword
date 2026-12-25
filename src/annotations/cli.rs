@@ -512,8 +512,9 @@ pub fn carry(old: &Session<'_>, new: &Session<'_>, args: &CarryArgs) -> Result<V
 pub struct ReviewArgs {
     /// Only the entries of this level. likely: carried, the code is the same,
     /// and what the function refers to, its callers or its place tell it from
-    /// all others, but no name does; functions that differ only by numbers can
-    /// be mistaken. check: all others.
+    /// all others, or it has the same name in both builds, but one another
+    /// function can have; so functions that differ only by numbers, lambdas
+    /// and static functions can be mistaken. check: all others.
     #[arg(long, value_parser = ["likely", "check"])]
     pub level: Option<String>,
     /// Only the entries with this reason.

@@ -5,7 +5,11 @@
 
 mod common;
 
-use std::{collections::BTreeMap, path::Path, process::Command};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    process::Command,
+};
 
 use common::Scratch;
 use iced_x86::{Decoder, DecoderOptions};
@@ -1145,6 +1149,123 @@ fn code_callees_and_callers_never_carry_a_name_unmarked() {
         for name in against {
             if let Some(row) = checked.get(&format!("was_{name}")) {
                 assert_eq!(row["level"], "check", "{extension} {row}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_name_another_function_can_get_carries_none_unmarked() {
+    // What the source gives to other files, each once.
+    let global = [
+        "sort_items",
+        "sort_stock",
+        "sort_menu",
+        "add_option",
+        "add_hook",
+        "register_options",
+        "install_hooks",
+        "area",
+        "keep",
+        "run_kept",
+        "start_4",
+        "start_5",
+        "start_6",
+        "get_4",
+        "get_5",
+        "get_6",
+    ];
+    let unnamed = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/carry/names.txt");
+    let unnamed = std::fs::read_to_string(unnamed).unwrap();
+    for extension in PAIRS {
+        let pair = Pair {
+            scratch: Scratch::new(&format!("carry-names-{extension}")),
+            old: Build::new(&format!("names_old.{extension}")),
+            new: Build::new(&format!("names_new.{extension}")),
+            named: true,
+        };
+        let identifier = |name: &str| {
+            let name = name.trim_start_matches("_Z").trim_start_matches('?');
+            let name = name.trim_start_matches(|c: char| c.is_ascii_digit());
+            let known = global.iter().filter(|known| {
+                name.strip_prefix(**known).is_some_and(|rest| {
+                    !rest.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '_' | '.'))
+                })
+            });
+            known.max_by_key(|known| known.len()).copied()
+        };
+        // Every function of the source, whether or not the file names it.
+        let mut addresses: BTreeSet<String> = pair
+            .old
+            .functions
+            .keys()
+            .map(|name| pair.old.at(name))
+            .collect();
+        for line in unnamed.lines() {
+            let (file, address) = line.split_once(' ').unwrap();
+            if file == format!("names_old.{extension}") {
+                assert!(addresses.insert(address.to_owned()), "{line}");
+            }
+        }
+        assert!(addresses.len() > 18, "{addresses:?}");
+        let edits: Vec<Value> = addresses
+            .iter()
+            .map(|address| {
+                json!({"kind": "function_name", "address": address,
+                       "value": format!("was_{address}")})
+            })
+            .collect();
+        pair.annotate(&pair.old, &json!(edits));
+
+        let sure = pair.rows("carried");
+        let mut found = Vec::new();
+        for (value, row) in &sure {
+            let old = value.strip_prefix("was_").unwrap();
+            let new = row["new_key"].as_str().unwrap();
+            // An import's stub has the import's name.
+            if !pair
+                .old
+                .functions
+                .keys()
+                .any(|name| pair.old.at(name) == old)
+            {
+                assert_eq!(extension, "so", "{row}");
+                continue;
+            }
+            // The library's own, of one name in every program.
+            if pair.old.name_at(old).starts_with("_ZNSt14_Function_baseD") {
+                continue;
+            }
+            let name = identifier(pair.old.name_at(old));
+            assert!(name.is_some(), "{extension} {row}");
+            assert_eq!(name, identifier(pair.new.name_at(new)), "{row}");
+            found.extend(name);
+        }
+        for name in ["area", "add_option", "keep", "sort_items"] {
+            assert!(found.contains(&name), "{extension} {name}: {found:?}");
+        }
+        if extension != "so" {
+            continue;
+        }
+        // The names the compiler makes and those of static functions are
+        // the same in both, and carry with a mark.
+        let checked = pair.rows("check");
+        let marked = |part: &str| {
+            let named = pair.old.functions.iter();
+            let marked = named.filter(|(name, _)| name.contains(part) && !name.contains("cold"));
+            let marked = marked.map(|(_, address)| &checked[&format!("was_0x{address:x}")]);
+            marked.cloned().collect::<Vec<Value>>()
+        };
+        for (part, count) in [
+            ("resetv.lto_priv.", 3),
+            ("compare", 1),
+            ("register_optionsvENUl", 2),
+            ("_M_invoke", 2),
+        ] {
+            let rows = marked(part);
+            assert!(rows.len() >= count, "{part}: {rows:?}");
+            for row in rows {
+                assert_eq!(row["match"]["class"], "identical", "{part} {row}");
             }
         }
     }

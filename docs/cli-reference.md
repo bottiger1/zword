@@ -280,12 +280,18 @@ zword annotations-carry <old-path-or-id> <new-path-or-id> [--dry-run] [--no-name
 
 | Entry | Carried | Carried, needs a check | Not carried |
 | --- | --- | --- | --- |
-| Names, comments, signatures and prototypes of a function | identical code, and the function's own name in both builds | the function changed, or its code is the same and only its structure says that it is the one | no match, or one that only the order in the image, a caller or likeness suggests |
+| Names, comments, signatures and prototypes of a function | identical code, and a name of the function's own in both builds (below) | the function changed, or its code is the same and only its structure says that it is the one | no match, or one that only the order in the image, a caller or likeness suggests |
 | Comments on an instruction, names and types of variables | as above, at the same instruction or variable | same code, something not proven | the function changed, or the variable is not in the same places of the new pseudocode |
 | Types you declared, notes, tags | always | a note that names an address of the old image | the new build has another value |
 | Globals, vtable sizes, patches, what a debug file gave | | | always |
 
-Code proves no function, even if no other one has it. One member or enumeration value inserted gives a function the code its neighbour had, and a size or a count decides which functions it calls and how often. A function is carried unmarked only if its code is the same and it has its own name in both builds: a symbol, an export or an import. So most names of a stripped build come with a mark. `reason` says what is missing, and `reason_texts` what it means. Of what is carried with a mark, `check_levels` counts two levels.
+Code proves no function, even if no other one has it. One member or enumeration value inserted gives a function the code its neighbour had, and a size or a count decides which functions it calls and how often. A name in both builds does not prove it either: the compiler numbers lambdas and the copies it makes in the order they come, and a static function of one file can have the name of one in another. A function is carried unmarked only if its code is the same and one name of all these kinds is on it in both builds:
+
+- an export, or a symbol of global or weak binding, or the import a stub jumps to. A symbol of hidden visibility becomes a local one when a library is linked, and does not count;
+- no other address in either file has it;
+- a plain identifier, or a mangled C++ name that is read in full, in which nothing is numbered or local to a function or file: no `.` or `$` and what follows it, no lambda or type without a name, no class of a function, no namespace without a name. An MSVC name of a template has a `$` and does not count.
+
+So most names of a stripped build come with a mark. `reason` says what is missing, and `reason_texts` what it means. Of what is carried with a mark, `check_levels` counts two levels.
 
 `likely`: the code is the same, nothing else asks for a look, and one of these tells the function from every function of similar shape:
 
@@ -293,7 +299,7 @@ Code proves no function, even if no other one has it. One member or enumeration 
 - a likely caller that refers to matched functions in all the same places;
 - its virtual table slot or its place in the image, between likely functions.
 
-The reason is `proven_by_structure`, or `marked_functions_prove_it` where functions that are marked for something else are part of the proof. A `likely` name can be wrong: functions that differ only by numbers can be mistaken for each other when a size or a count changes between the builds. In an independent test on 8 pairs of real builds none of 7,915 such or unmarked names was wrong; in generated programs about 1 in 60,000 was. Programs written to mislead it do mislead it.
+The reason is `proven_by_structure`, `name_is_no_proof` where both builds show the same name but not one of those above (then nothing else need prove it), or `marked_functions_prove_it` where functions that are marked for something else are part of the proof. A `likely` name can be wrong: functions that differ only by numbers can be mistaken for each other when a size or a count changes between the builds. In an independent test on 8 pairs of real builds none of 7,915 such or unmarked names was wrong; in generated programs about 1 in 60,000 was. Programs written to mislead it do mislead it.
 
 `check`: everything else. That includes a function where a matched one takes the address of, or calls, only the old or only the new one, and a `likely` entry with a second reason to look (`also`), such as a text that names an old address.
 

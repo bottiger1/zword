@@ -7,8 +7,8 @@
 //! two functions with the same code only their order in the image tells
 //! which is which, and one may be gone. So a pair counts as
 //!
-//! - [`Trust::Sure`] where its code is identical and it has its own name in
-//!   both builds. What the code refers to and its callers prove as much as
+//! - [`Trust::Sure`] where its code is identical and it has a name of its
+//!   own in both builds (see [`super::own_name`]). What the code refers to and its callers prove as much as
 //!   can be, but never that (see [`super::proof`]).
 //! - [`Trust::Check`] where the function is very likely the one, and its code
 //!   differs or is not proven the same.
@@ -25,8 +25,8 @@ use super::{
     Prepared,
     features::{Features, Isa},
     matcher::{Pair, basis, source},
-    prepare,
-    proof::{self, Proof, Proved},
+    own_name, prepare,
+    proof::{self, Proof, Proved, by_name},
     shifts, weak_pairs,
 };
 use crate::{
@@ -40,6 +40,9 @@ const MAX_CANDIDATES: usize = 8;
 /// The reason of a pair that what the function refers to, its callers or its
 /// place prove, but no name.
 pub(crate) const STRUCTURE_PROVES_IT: &str = "proven_by_structure";
+/// The reason of a pair with the same name in both builds, where that is a
+/// name another function may have.
+pub(crate) const ONLY_NAMES_AGREE: &str = "name_is_no_proof";
 /// The reason of one where pairs that are marked themselves are part of it.
 pub(crate) const MARKED_PROVE_IT: &str = "marked_functions_prove_it";
 
@@ -136,7 +139,11 @@ impl Carrier {
                 return Ok(Err(json!({ "status": "unsupported", "message": message })));
             }
         };
-        let counterparts = judge(&prepared, &weak, images);
+        let counterparts = {
+            let globals = [own_name::globals(old)?, own_name::globals(new)?];
+            let own = own_name::proven(&prepared, [&globals[0], &globals[1]]);
+            judge(&prepared, &weak, &own, images)
+        };
         let groups = prepared
             .diff
             .groups
@@ -299,13 +306,14 @@ fn supported(pair: &Pair) -> bool {
 fn judge(
     prepared: &Prepared,
     weak: &HashSet<u32>,
+    own: &[bool],
     images: [&Image; 2],
 ) -> Vec<(Trust, &'static str)> {
     let Proved {
         proofs,
         by_marked,
         unique,
-    } = proof::prove(prepared, weak, images);
+    } = proof::prove(prepared, weak, own, images);
     let pairs = prepared.diff.pairs.iter().enumerate();
     pairs
         .map(|(at, pair)| {
@@ -318,7 +326,8 @@ fn judge(
             } else if by_marked[at] {
                 (Trust::Check, MARKED_PROVE_IT)
             } else if proofs[at] == Proof::OtherCallers
-                || proofs[at] == Proof::Contradicted && (unique[at] || supported(pair))
+                || proofs[at] == Proof::Contradicted
+                    && (unique[at] || supported(pair) || by_name(pair))
             {
                 (Trust::Check, "other_callers")
             } else if matches!(proofs[at], Proof::None | Proof::Contradicted) {
@@ -335,6 +344,8 @@ fn judge(
                 (Trust::Check, "part_of_function")
             } else if pair.enters_changed {
                 (Trust::Check, "enters_changed_code")
+            } else if proofs[at] == Proof::SameName {
+                (Trust::Check, ONLY_NAMES_AGREE)
             } else if proofs[at] == Proof::Proven {
                 (Trust::Check, STRUCTURE_PROVES_IT)
             } else {

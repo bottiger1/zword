@@ -3,7 +3,8 @@
 #ifdef _MSC_VER
 #define KEEP __declspec(noinline) __declspec(dllexport)
 #else
-#define KEEP __attribute__((noipa, visibility("hidden")))
+/* Global in the file, and called without the PLT. */
+#define KEEP __attribute__((noipa, visibility("protected")))
 #endif
 
 struct box {

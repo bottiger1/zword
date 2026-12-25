@@ -24,8 +24,9 @@
 //!
 //! None of this is more than likely. A size or a count decides which functions
 //! the code calls, how often, and how its control flow looks, so code alone
-//! never proves a function. Only a name of its own in both builds does, and
-//! only that is carried without a mark ([`Proof::Named`]).
+//! never proves a function. A name both builds show can be another function's
+//! too, and is as good as the rest as a place to start from. Only a name of its own in both builds does (see
+//! [`super::own_name`]), and only that is carried without a mark ([`Proof::Named`]).
 //!
 //! All of it is done a second time, where every proven pair proves others. What
 //! only that proves is kept apart ([`Proved::by_marked`]).
@@ -77,7 +78,10 @@ pub(super) enum Proof {
     Contradicted,
     /// By its content, its callers or its place.
     Proven,
-    /// By a name both builds show.
+    /// Both builds show the same name, but one that another function may have
+    /// (see [`super::own_name`]).
+    SameName,
+    /// By a name of its own both builds show.
     Named,
 }
 
@@ -775,8 +779,20 @@ impl Proofs<'_> {
     }
 }
 
+/// Whether a name both builds show made the pair.
+pub(super) fn by_name(pair: &Pair) -> bool {
+    matches!(pair.basis, basis::NAME | basis::IMPORT_THUNK)
+}
+
 /// Per pair, whether it is proven to be the same function.
-pub(super) fn prove(prepared: &Prepared, weak: &HashSet<u32>, images: [&Image; 2]) -> Proved {
+///
+/// `own` says of each whether it has a name of its own in both builds.
+pub(super) fn prove(
+    prepared: &Prepared,
+    weak: &HashSet<u32>,
+    own: &[bool],
+    images: [&Image; 2],
+) -> Proved {
     let pairs = &prepared.diff.pairs[..];
     let sides = [
         Side::new(prepared, Which::Old, images[0]),
@@ -795,10 +811,7 @@ pub(super) fn prove(prepared: &Prepared, weak: &HashSet<u32>, images: [&Image; 2
             numbered().map(|(at, pair)| (pair.new, at)).collect(),
         ],
         proven: numbered()
-            .map(|(at, pair)| {
-                matches!(pair.basis, basis::NAME | basis::IMPORT_THUNK)
-                    && !weak.contains(&(at as u32))
-            })
+            .map(|(at, pair)| by_name(pair) && !weak.contains(&(at as u32)))
             .collect(),
         proves: Vec::new(),
     };
@@ -898,7 +911,7 @@ pub(super) fn prove(prepared: &Prepared, weak: &HashSet<u32>, images: [&Image; 2
         callees
     });
     let against: HashSet<usize> = (0..pairs.len())
-        .filter(|at| !all.proven[*at] && all.same(*at) && all.spoken_against(*at, &callees))
+        .filter(|at| !own[*at] && all.same(*at) && all.spoken_against(*at, &callees))
         .collect();
     let anchors = all.proven.clone();
     let mut run = |wide: bool| {
@@ -949,9 +962,10 @@ pub(super) fn prove(prepared: &Prepared, weak: &HashSet<u32>, images: [&Image; 2
         .collect();
     let proofs = (0..pairs.len())
         .map(|at| match (proven[at], told[at]) {
-            _ if anchors[at] => Proof::Named,
-            (true, _) => Proof::Proven,
+            _ if own[at] => Proof::Named,
             _ if refuted.contains(&at) => Proof::Contradicted,
+            _ if by_name(&pairs[at]) => Proof::SameName,
+            (true, _) => Proof::Proven,
             (false, true) => Proof::OtherCallers,
             _ => Proof::None,
         })

@@ -25,7 +25,9 @@ use super::{
     parse_address_key, tools,
 };
 use crate::{
-    bindiff::carry::{Carrier, Counterpart, MARKED_PROVE_IT, MovedMember, STRUCTURE_PROVES_IT},
+    bindiff::carry::{
+        Carrier, Counterpart, MARKED_PROVE_IT, MovedMember, ONLY_NAMES_AGREE, STRUCTURE_PROVES_IT,
+    },
     image::Image,
     interop,
     onecall::{Session, hex},
@@ -57,7 +59,7 @@ pub const CHECK: &str = "check";
 pub(super) const LEVELS: [(&str, &str); 2] = [
     (
         LIKELY,
-        "carried, and the code is the same; what the function refers to, its callers or its place tell it from all others, but no name of its own does, so it can be wrong: functions that differ only by numbers can be mistaken when a size or a count changes. Measured: none of 7,915 names wrong in 8 pairs of real builds, about 1 in 60,000 in generated programs. All of one carry can be closed in one call",
+        "carried, and the code is the same; what the function refers to, its callers or its place tell it from all others, or both builds give it the same name but one another function can have, so it can be wrong: functions that differ only by numbers can be mistaken when a size or a count changes, and lambdas and static functions of one name when one is added or goes. Measured: none of 7,915 names wrong in 8 pairs of real builds, about 1 in 60,000 in generated programs. All of one carry can be closed in one call",
     ),
     (
         CHECK,
@@ -222,7 +224,10 @@ impl<'a> Item<'a> {
         } else {
             Outcome::Check
         };
-        self.likely = matches!(reason, STRUCTURE_PROVES_IT | MARKED_PROVE_IT);
+        self.likely = matches!(
+            reason,
+            STRUCTURE_PROVES_IT | MARKED_PROVE_IT | ONLY_NAMES_AGREE
+        );
         self.reason = reason.to_owned();
     }
 
@@ -1398,6 +1403,10 @@ pub(super) const REASONS: &[(&str, &str)] = &[
     (
         STRUCTURE_PROVES_IT,
         "the function's code is the same, and what it refers to, its callers or its place tell it from every other function, but it has no name of its own in both builds",
+    ),
+    (
+        ONLY_NAMES_AGREE,
+        "the function's code is the same and both builds give it the same name, but one that another function can get: that of a static function, or one the compiler numbers (a lambda, a type without a name, a copy) or that is not read in full",
     ),
     (
         MARKED_PROVE_IT,

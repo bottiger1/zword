@@ -24,6 +24,7 @@ mod features;
 mod index_bounds;
 mod matcher;
 mod operands;
+mod own_name;
 mod places;
 mod proof;
 mod result;
