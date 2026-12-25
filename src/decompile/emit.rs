@@ -548,7 +548,7 @@ pub fn printed_operands(
             }
             if let Some(call) = call {
                 out.extend(call.args.iter().map(|arg| arg.value));
-                out.extend(call.carried.map(|arg| arg.value));
+                out.extend(call.beside().map(|arg| arg.value));
             }
         }
         Op::CallResult { .. }
@@ -653,7 +653,12 @@ pub fn terminator_operands(
                 out.push(value);
             }
             if let Some(call) = call {
-                out.extend(call.args.iter().map(|arg| arg.value));
+                out.extend(
+                    call.args
+                        .iter()
+                        .chain(call.rival_values())
+                        .map(|arg| arg.value),
+                );
             }
         }
         Terminator::IndirectJump { target, .. } => out.push(*target),
@@ -1352,6 +1357,19 @@ fn float_sources(function: &Function, value: ValueId) -> Option<Vec<ValueId>> {
     Some(sources)
 }
 
+/// Whether `value` is on every path one this function wrote: neither what a
+/// register held at the entry, nor what a call left, nor unknown.
+pub(super) fn computed_on_every_path(function: &Function, value: ValueId) -> bool {
+    float_sources(function, value).is_some_and(|sources| {
+        !sources.iter().any(|&id| {
+            matches!(
+                function.value(id).op,
+                Op::LiveIn(_) | Op::Unknown { .. } | Op::CallResult { .. }
+            )
+        })
+    })
+}
+
 /// Whether XMM0 holds, on every path to a return of a function whose result
 /// is settled to be there ([`float_result`]), a value the text can name:
 /// not one an unmodeled instruction left. The value the function was
@@ -1578,6 +1596,16 @@ pub(crate) fn from_a_load(function: &Function, value: ValueId) -> bool {
         }
     }
     false
+}
+
+/// Whether `value` is a constant or a load, whole or as a register's lane.
+pub(super) fn loaded_or_constant(function: &Function, value: ValueId) -> bool {
+    let op = &function.value(value).op;
+    let lane = match op {
+        Op::Ext { v, .. } | Op::Insert { lo: 0, v, .. } => &function.value(*v).op,
+        _ => op,
+    };
+    matches!(lane, Op::Const(_)) || loaded(function, op)
 }
 
 /// Whether `op` is a load, or the register value a load's lane makes.

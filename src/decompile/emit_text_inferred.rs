@@ -1230,8 +1230,7 @@ impl Printer<'_> {
         }
         // A call argument or a register set for a call is read whole.
         let passed = self.calls.calls.iter().any(|call| {
-            call.args.iter().any(|arg| arg.value == id)
-                || call.carried.is_some_and(|arg| arg.value == id)
+            call.args.iter().any(|arg| arg.value == id) || call.beside().any(|arg| arg.value == id)
         });
         read && !passed
     }

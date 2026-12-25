@@ -71,3 +71,38 @@ fn a_number_handed_to_a_callee_is_no_result() {
         );
     }
 }
+
+/// Two arguments with one value are loaded once and copied: XMM1 passes
+/// the first of them, not the leftover the switch read in RDX.
+#[test]
+fn a_number_copied_to_the_next_register_is_an_argument_too() {
+    let store = fixtures::Scratch::new("float_results_copied");
+    let text = text(&store.0, "make_shape");
+    let one = "/*float*/ 1.0f /* 0x180003158 */";
+    assert_eq!(
+        text.matches(&format!("(rcx, {one}, {one}")).count(),
+        2,
+        "{text}"
+    );
+    // The calls whose second parameter is an integer keep it.
+    assert!(text.contains("(rcx, v1, /*float*/ rdx->field_10"), "{text}");
+    assert!(
+        text.contains("(rcx, rdx->field_c, /*float*/ rdx->field_14"),
+        "{text}"
+    );
+}
+
+/// A number a compare reads as well, beside an integer register the
+/// function received: the text says that either may be the argument.
+#[test]
+fn a_number_that_may_be_the_argument_is_named() {
+    let store = fixtures::Scratch::new("float_results_rival");
+    for function in ["tested_first", "tested_and_kept"] {
+        let text = text(&store.0, function);
+        assert!(
+            text.contains("(rcx, /*?*/ rdx /* or xmm1=v1 */, /*float*/ rdx[5]"),
+            "{text}"
+        );
+        assert!(text.contains("float v1 = rdx[4]"), "{text}");
+    }
+}

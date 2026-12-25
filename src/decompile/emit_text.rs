@@ -4342,6 +4342,44 @@ impl Printer<'_> {
         line.text.push_str("? */");
     }
 
+    /// The note `/* or xmm1=v4 */` after the argument at `index`, where the
+    /// XMM register of its position may be the argument instead
+    /// ([`RecoveredCall::rivals`]).
+    fn rival_number(&mut self, line: &mut Line, call: &RecoveredCall, index: usize) {
+        let Some((name, rival, lane)) = call.rivals.iter().find_map(|rival| {
+            let ArgPlace::Register(var) = rival.place else {
+                return None;
+            };
+            let name = self.function.var_name(var);
+            let number = super::xmm_results::argument_register(&name)?;
+            (usize::from(number) == index).then_some((name, rival.value, rival.float))
+        }) else {
+            return;
+        };
+        line.text.push_str(" /* or ");
+        line.text.push_str(&name);
+        let Some(lane) = lane else {
+            line.text.push_str(" */");
+            return;
+        };
+        let end = line.text.len();
+        line.text.push('=');
+        let start = line.text.len();
+        self.number_operand(line, rival, lane, TERNARY + 1);
+        // No comment stands in a comment: a constant's address goes, and
+        // where more than that would, the register is named alone.
+        if let Some(at) = line.text[start..].find("/*") {
+            let whole = line.text.ends_with("*/") && line.text[start..].matches("/*").count() == 1;
+            let keep = if whole { start + at } else { end };
+            line.text.truncate(keep);
+            line.text.truncate(line.text.trim_end().len());
+            let length = line.text.len();
+            line.tokens
+                .retain(|token| token.start as usize + usize::from(token.len) <= length);
+        }
+        line.text.push_str(" */");
+    }
+
     /// A call with `further` results, each written as `&register=var`
     /// after the arguments.
     fn call_with(
@@ -4607,6 +4645,7 @@ impl Printer<'_> {
                 self.operand(line, arg.value, TERNARY + 1);
             }
             self.pointer_ok = None;
+            self.rival_number(line, call, index);
             if index == 0 && call.show_objc_receiver {
                 line.text.push_str(" /* inferred receiver */");
             }

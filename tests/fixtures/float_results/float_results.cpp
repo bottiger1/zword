@@ -144,3 +144,17 @@ API void hand_over_last(float x, int c) {
         errors += c;
     }
 }
+
+// XMM1 is compared before the call and RDX still holds `shape`: nothing in
+// the code says which of the two the callee takes.
+API void *tested_first(Maker *maker, const Shape *shape) {
+    float radius = shape->a;
+    if (radius > 2.0f) errors++;
+    return maker->round(radius, shape->b);
+}
+
+API void *tested_and_kept(Maker *maker, const Shape *shape) {
+    float radius = shape->a + shape->b;
+    if (radius > 2.0f) errors++;
+    return (char *)maker->round(radius, shape->b) + 1;
+}

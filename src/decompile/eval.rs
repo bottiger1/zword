@@ -5418,6 +5418,9 @@ impl TreeRun<'_> {
             }
         };
         let mut args = self.arguments(call)?;
+        for rival in call.rival_values() {
+            self.operand(rival.value, 0)?;
+        }
         if let Some(carried) = call.carried {
             self.operand(carried.value, 0)?;
             if let ArgPlace::Register(var) = carried.place {

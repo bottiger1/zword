@@ -379,6 +379,9 @@ pub(crate) fn sites_for(ir: &FunctionIr, abi: Abi) -> Sites {
         }
     }
     sites.arguments.retain(|_, mask| *mask != 0);
+    if abi == Abi::Microsoft {
+        list_below_numbers(ir, &mut sites);
+    }
     let mut results = handed_results(ir, abi);
     for (address, mask) in &mut results {
         *mask &= !sites.shown(*address);
@@ -386,6 +389,88 @@ pub(crate) fn sites_for(ir: &FunctionIr, abi: Abi) -> Sites {
     results.retain(|_, mask| *mask != 0);
     sites.results = results;
     sites
+}
+
+/// Microsoft x64: list the XMM registers below a number written for a call
+/// (`Sites::arguments`) as ones that may pass their position's argument
+/// (`Sites::spare`), where every path to the call wrote them since the last
+/// call and the integer register of the position holds nothing written for
+/// this call alone. That something the text shows also read the number, a
+/// compare say, tells no more than that it had another use: one of the two
+/// registers passes the argument.
+fn list_below_numbers(ir: &FunctionIr, sites: &mut Sites) {
+    if sites.arguments.values().all(|&mask| mask <= 1) {
+        return;
+    }
+    let written = written_numbers(ir);
+    let read = read_integers(ir, Abi::Microsoft);
+    for (address, &numbers) in &sites.arguments {
+        let below = (1_u8 << (7 - numbers.leading_zeros())) - 1;
+        let more = below
+            & written.get(address).copied().unwrap_or(0)
+            & read.get(address).copied().unwrap_or(0)
+            & !numbers;
+        if more != 0 {
+            *sites.spare.entry(*address).or_default() |= more;
+        }
+    }
+}
+
+/// At each call and each jump out of the blocks, the XMM argument registers
+/// of Microsoft x64 that every path to it wrote since the entry or the last
+/// call. Empty when the analysis does not settle.
+fn written_numbers(ir: &FunctionIr) -> BTreeMap<u64, u8> {
+    const ALL: u16 = (1 << ARGUMENTS) - 1;
+    let index: BTreeMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    let entry = entry_block(ir);
+    // What every path wrote: shrinks to the fixed point.
+    let mut written_in: Vec<Option<u16>> = vec![None; ir.blocks.len()];
+    if let Some(first) = written_in.get_mut(entry) {
+        *first = Some(0);
+    }
+    let mut found = BTreeMap::new();
+    for _ in 0..MAX_PASSES {
+        let mut changed = false;
+        found.clear();
+        for (position, block) in ir.blocks.iter().enumerate() {
+            let Some(mut written) = written_in[position] else {
+                continue;
+            };
+            for instruction in &block.instructions {
+                match step(instruction, ir.schema_version, &Sites::NONE) {
+                    Step::Plain { writes, .. } => written |= writes & ALL,
+                    Step::Call { .. } => {
+                        found.insert(instruction.address, written as u8);
+                        written = 0;
+                    }
+                    Step::Unknown => written = 0,
+                }
+            }
+            if let Some(last) = block.instructions.last() {
+                found.entry(last.address).or_insert(written as u8);
+            }
+            for next in block
+                .successors
+                .iter()
+                .filter_map(|start| index.get(start).copied())
+            {
+                let met = written_in[next].map_or(written, |before| before & written);
+                if written_in[next] != Some(met) {
+                    written_in[next] = Some(met);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return found;
+        }
+    }
+    BTreeMap::new()
 }
 
 /// [`Sites::read_integers`]: at each call and each jump out of the blocks,

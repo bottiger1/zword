@@ -1819,6 +1819,121 @@ pub(super) fn ambiguous_floats(
     mask
 }
 
+/// [`RecoveredCall::rivals`]: the numbers of the positions `withheld`
+/// names ([`ambiguous_floats`]), and those of the positions both of whose
+/// registers the function wrote for the call alone. A call of a variadic
+/// function passes one number in both: there is no doubt then.
+fn rival_floats(
+    function: &Function,
+    site: &CallSite,
+    args: &[RecoveredArg],
+    reads: u32,
+    withheld: u8,
+) -> Vec<RecoveredArg> {
+    if site.convention != Some(CallConvention::MicrosoftX64) {
+        return Vec::new();
+    }
+    let integers = argument_registers(CallConvention::MicrosoftX64);
+    let mut rivals = Vec::new();
+    for (index, (root, integer)) in super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS
+        .iter()
+        .zip(integers)
+        .enumerate()
+    {
+        let Some(shown) = args.get(index).filter(|shown| {
+            shown.float.is_none()
+                && matches!(shown.place, ArgPlace::Register(var)
+                    if function.var_name(var) == *integer)
+        }) else {
+            continue;
+        };
+        let Some(var) = register(function, root) else {
+            continue;
+        };
+        let Some(arg) = site
+            .args
+            .iter()
+            .find(|arg| arg.loc == ArgLoc::Register(var))
+        else {
+            continue;
+        };
+        // The object a virtual call finds its target through.
+        if index == 0 && target_through(function, site, shown.value) {
+            continue;
+        }
+        let taken = (reads | reads >> super::callee_reads::FLOAT_READS_SHIFT) & (1 << index) != 0;
+        let both = !taken
+            && !arg.spare
+            && float_held(function, arg) == Held::Set
+            && !made_from(function, shown.value, arg.value);
+        if withheld & (1 << index) == 0 && !both {
+            continue;
+        }
+        // What the register held at the entry or an earlier call left there
+        // on some path is no value this function wrote: the text names the
+        // register alone.
+        let (value, float) = float_lane(function, arg.value)
+            .filter(|_| super::emit::computed_on_every_path(function, arg.value))
+            .map_or((shown.value, None), |(value, lane)| (value, Some(lane)));
+        rivals.push(RecoveredArg {
+            place: ArgPlace::Register(var),
+            value,
+            confidence: Confidence::Low,
+            float,
+        });
+    }
+    rivals
+}
+
+/// Whether the call's target is loaded from the table `object` points to:
+/// `object->f(...)`.
+fn target_through(function: &Function, site: &CallSite, object: ValueId) -> bool {
+    let base = |id: ValueId| match function.value(id).op {
+        Op::Bin(BinaryOp::Add, left, right) if matches!(function.value(right).op, Op::Const(_)) => {
+            left
+        }
+        _ => id,
+    };
+    let loaded = |id: ValueId| match function.value(id).op {
+        Op::Load { addr, .. } => Some(addr),
+        _ => None,
+    };
+    let Target::Indirect { value } = site.target else {
+        return false;
+    };
+    loaded(value)
+        .and_then(|slot| loaded(base(slot)))
+        .is_some_and(|table| table == object || base(table) == base(object))
+}
+
+/// Whether the text of `value` is `source` or its bits.
+fn made_from(function: &Function, value: ValueId, source: ValueId) -> bool {
+    let bits = |mut id: ValueId| {
+        for _ in 0..8 {
+            match function.value(id).op {
+                Op::Ext { v, .. } | Op::Extract { v, .. } | Op::Insert { lo: 0, v, .. } => id = v,
+                _ => break,
+            }
+        }
+        id
+    };
+    bits(value) == bits(source)
+}
+
+/// Whether the XMM register of `rival` and the integer register of `arg`
+/// are those of one position.
+fn positions_match(function: &Function, rival: &RecoveredArg, arg: &RecoveredArg) -> bool {
+    let place = |arg: &RecoveredArg, names: &[&str]| match arg.place {
+        ArgPlace::Register(var) => {
+            let name = function.var_name(var);
+            names.iter().position(|root| *root == name)
+        }
+        ArgPlace::Stack { .. } => None,
+    };
+    let number = place(rival, &super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS);
+    number.is_some() && number == place(arg, argument_registers(CallConvention::MicrosoftX64))
+}
+
 /// The XMM registers (bit N for XMM N) that a direct callee, read whole with
 /// everything it calls, neither reads nor writes. What the function has
 /// there it may keep for itself over the call. XMM0 only where the callee
@@ -2460,6 +2575,26 @@ fn last_set(state: &[Option<(&Arg, Held)>]) -> usize {
         .map_or(0, |last| last + 1)
 }
 
+/// Whether the instructions that read the XMM argument register `arg`
+/// since it was written only copied it to other XMM argument registers of
+/// the same call: `f(p, 1.0f, 1.0f)` loads one register and copies it to
+/// the next. A compiler that wanted the value only there would have loaded
+/// it there. A computed value says less: it stands where its operands were,
+/// a parameter's register say, and is then moved to its place.
+fn copied_on(function: &Function, site: &CallSite, arg: &Arg) -> bool {
+    let argument = |other: &Arg| match other.loc {
+        ArgLoc::Register(var) => super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS
+            .contains(&function.var_name(var).as_str()),
+        _ => false,
+    };
+    super::emit::loaded_or_constant(function, arg.value)
+        && !read_by_an_instruction(function, arg.value)
+        && site
+            .args
+            .iter()
+            .any(|other| other.loc != arg.loc && other.value == arg.value && argument(other))
+}
+
 /// The floating-point arguments of a Microsoft x64 call, by position: the
 /// XMM register of a position when the call lists it (the builder does so
 /// only where it holds a value nothing else shows, `xmm_results`) and the
@@ -2538,6 +2673,7 @@ fn float_arguments<'a>(
                 (takes || moved_unknown(function, arg)).then_some((arg.value, FloatLane::Register))
             })?;
             let (value, lane) = against_read(arg, value, lane, reads, index);
+            let spare = arg.spare && !copied_on(function, site, arg);
             if reads >> super::callee_reads::FLOAT_READS_SHIFT & (1 << index) != 0
                 && reads & (1 << index) == 0
             {
@@ -2552,7 +2688,7 @@ fn float_arguments<'a>(
             // instruction reads.
             let contended = match state.get(index).copied().flatten() {
                 Some((integer, Held::Set)) => {
-                    arg.spare
+                    spare
                         || !(integer.spare
                             || leftover(function, integer.value, false)
                             || (matches!(function.value(integer.value).op, Op::CallResult { .. })
@@ -2560,10 +2696,10 @@ fn float_arguments<'a>(
                 }
                 // Past the integers the function set, one that holds what
                 // it received is no evidence of an argument.
-                Some(_) => arg.spare && !(unfollowed && index >= set),
+                Some(_) => spare && !(unfollowed && index >= set),
                 None => false,
             };
-            (!contended).then_some((arg, value, lane, arg.spare))
+            (!contended).then_some((arg, value, lane, spare))
         })
         .collect()
 }
@@ -2617,6 +2753,14 @@ pub struct RecoveredCall {
     /// function keeps its floating-point issue (`xmm_results::discharge`).
     #[serde(skip)]
     pub(super) float_withheld: u8,
+    /// Microsoft x64: at a position whose integer register the list shows,
+    /// the XMM register the function wrote instead or as well, with nothing
+    /// to say which of the two the callee takes ([`rival_floats`]). The
+    /// text names it beside the integer one, which it marks as uncertain.
+    /// Without a `float` lane its `value` is that of the integer register,
+    /// and the text gives no value.
+    #[serde(skip)]
+    pub(crate) rivals: Vec<RecoveredArg>,
     /// XMM registers (bit N for XMM N) the callee is proven neither to read
     /// nor to write ([`untouched_floats`]): the call needs no value there.
     #[serde(skip)]
@@ -2777,6 +2921,17 @@ pub struct RecoveredCall {
 }
 
 impl RecoveredCall {
+    /// The values the text shows with the call that are not in its
+    /// argument list.
+    pub(crate) fn beside(&self) -> impl Iterator<Item = &RecoveredArg> {
+        self.carried.iter().chain(self.rival_values())
+    }
+
+    /// The [`RecoveredCall::rivals`] the text shows with their value.
+    pub(crate) fn rival_values(&self) -> impl Iterator<Item = &RecoveredArg> {
+        self.rivals.iter().filter(|rival| rival.float.is_some())
+    }
+
     /// How many arguments hold what this function keeps over the call.
     pub(crate) fn kept(&self) -> usize {
         self.kept.iter().map(|&count| usize::from(count)).sum()
@@ -7910,14 +8065,24 @@ fn describe(
     args.splice(integers..integers, kept.integers);
     args.extend(kept.numbers);
     let (arg_strings, arg_symbols) = constant_arguments(&args, function, callees, &selector);
-    let float_withheld = ambiguous_floats(
-        function,
-        site,
-        &args,
-        positional_reads(function, site, callees),
-    );
+    let positional = positional_reads(function, site, callees);
+    let float_withheld = ambiguous_floats(function, site, &args, positional);
+    // A prototype says which registers pass the arguments.
+    let rivals = if prototype.is_some() {
+        Vec::new()
+    } else {
+        rival_floats(function, site, &args, positional, float_withheld)
+    };
+    for rival in &rivals {
+        for arg in &mut args {
+            if positions_match(function, rival, arg) {
+                arg.confidence = Confidence::Low;
+            }
+        }
+    }
     RecoveredCall {
         float_withheld,
+        rivals,
         float_untouched: untouched_floats(function, site, callees) as u8 | kept.floats,
         float_past: told_arguments(function, site, prototype, callees)
             .floats_most

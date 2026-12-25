@@ -616,7 +616,7 @@ impl Pass<'_> {
         // A call whose arguments are hidden still passes them whole; a
         // register set for a call is no argument.
         for call in &calls.calls {
-            for arg in &call.args {
+            for arg in call.args.iter().chain(call.rival_values()) {
                 push(&mut self.users, arg.value, User::Argument);
                 push(&mut self.printed, arg.value, User::Argument);
             }
