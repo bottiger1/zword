@@ -75,6 +75,7 @@ fn of_the_printer(word: &str) -> bool {
         || super::literals::slot_name(word)
         || word.starts_with("_mm_")
         || word.ends_with("_t")
+        || super::fold_loads::BIT_HELPERS.contains(&word)
 }
 
 /// Marks the `objects` in `lines`, where there are any.
@@ -1058,7 +1059,6 @@ pub(super) fn loads(value: &str, own: &[String]) -> bool {
             word.ends_with(OF_PROGRAM)
                 || !(of_the_printer(word) && word != "frame"
                     || own.contains(word)
-                    || super::fold_loads::BIT_HELPERS.contains(&word.as_str())
                     || matches!(
                         word.as_str(),
                         "float" | "double" | "__m128" | "__m128d" | "__m128i"
