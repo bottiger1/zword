@@ -80,6 +80,16 @@ impl Lines {
             .collect();
         Some(Lines { next, ends, first })
     }
+
+    /// For each line of the body, those that may run next.
+    pub(crate) fn next(&self) -> &[Vec<usize>] {
+        &self.next
+    }
+
+    /// Whether a run may end at each line of the body.
+    pub(crate) fn ends(&self) -> &[bool] {
+        &self.ends
+    }
 }
 
 /// Whether a statement of `line` may end the run.

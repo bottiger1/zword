@@ -96,9 +96,11 @@ mod bases;
 mod bytes;
 mod calls;
 pub(crate) use calls::BEYOND;
+pub(crate) use mirrors::READ_IN_PLACE;
 pub(crate) use own::{STATED_VOID, caller_reads};
 mod globals;
 mod members;
+mod mirrors;
 mod own;
 mod parked;
 mod references;
@@ -2163,6 +2165,10 @@ fn apply_under(
             naming.signs = context.settle_signs(lines, &mut edits, signature, prototype.1);
         } else {
             context.write_signs(&naming.signs, lines, &mut edits);
+        }
+        // After the signs: a variable now has its member's type.
+        if function.len() == lines.len() {
+            mirrors::read_in_place(&context, lines, &mut edits, &names);
         }
     }
     let mut substitutions = Vec::new();
