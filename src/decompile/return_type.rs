@@ -928,6 +928,19 @@ pub(crate) fn classify(
             && !(answer.float_handed_on && super::return_uses::writes_float_result(ir))
     });
     let reads = answer.and_then(|answer| answer.reads.as_ref());
+    // A caller that reads XMM0 first and RAX after it. Where the function
+    // leaves XMM0 as it was, a compiler that sees that (`-fipa-ra`) reads the
+    // caller's own value there; where it changes XMM0, the read is of the
+    // result.
+    let own_xmm0 = shown
+        && reads.is_some_and(|reads| {
+            use super::return_uses::ResultPair::{RaxRdx, RaxXmm0};
+            reads.integer.is_empty() && reads.registers & RaxRdx.bits() & RaxXmm0.bits() != 0
+        })
+        && xmm0.is_some_and(|xmm0| keeps(function, xmm0));
+    if own_xmm0 {
+        double = Double::No;
+    }
     // `void` is inferred only where nothing says RAX holds a result: no
     // caller reads RAX after the call, and no instruction writes RAX for a
     // return alone (`return_uses::writes_dedicated_result`), which a
@@ -972,6 +985,11 @@ pub(crate) fn classify(
                 ReturnTypeStatus::Inferred,
                 Some("integer"),
                 sites(reads.integer.len(), "RAX"),
+            ),
+            (false, true) if own_xmm0 => (
+                ReturnTypeStatus::Inferred,
+                Some("integer"),
+                "a call site reads RAX, and the function leaves XMM0 as it was".to_owned(),
             ),
             (false, true) if double != Double::No => (
                 ReturnTypeStatus::Inferred,
@@ -1208,6 +1226,24 @@ fn received(function: &Function, var: VarId, value: ValueId) -> bool {
         }
     }
     false
+}
+
+/// Whether register `var` (XMM0) holds at every return what it held at the
+/// entry.
+fn keeps(function: &Function, var: VarId) -> bool {
+    function.blocks.iter().all(|block| match &block.term {
+        Terminator::Return {
+            values,
+            target: None,
+            ..
+        } => (values.iter())
+            .find(|&&(loc, _)| loc == RetLoc::Vector(var))
+            .is_none_or(
+                |&(_, value)| matches!(function.value(value).op, Op::LiveIn(same) if same == var),
+            ),
+        Terminator::TailCall { .. } => false,
+        _ => true,
+    })
 }
 
 /// System V: whether XMM0 may reach a return as it was at the entry, in a
