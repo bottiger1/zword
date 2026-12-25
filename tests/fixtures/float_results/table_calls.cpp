@@ -10,6 +10,7 @@ struct Table {
     int pad[40];
     int (*long_mixed)(Object *, int, float, int, int, int, int);
     int (*widened)(Object *, int, float, int, double, int);
+    int (*scaled)(Object *, float, float, int);
 };
 struct Object {
     const Table *table;
@@ -18,6 +19,7 @@ struct Object {
 };
 
 #define API extern "C" __declspec(dllexport)
+int sum;
 
 // xmm2 holds a number made here, which is stored too; r8 is untouched.
 API int stored_number(Object *o, int i) {
@@ -43,6 +45,16 @@ API int stored_received(Object *o, int i, float f) {
     o->weight = f;
     return o->table->long_mixed(o, i, f, 2, 3, 4, i + 5) + 1;
 }
+
+// The number is received in xmm1 and compared; edx keeps what was computed
+// before the call (/O1 uses fewer registers).
+#pragma optimize("s", on)
+API int computed_before(Object *o, float f, float g, int k) {
+    int r = k * 3 + o->count;
+    if (r > 77) sum = r;
+    return k + o->table->scaled(o, f, g, k) + (f > 0.5f);
+}
+#pragma optimize("", on)
 
 // It passes the number received in xmm2 and, as a double, on the stack.
 API int widened(Object *o, int i, float f) {

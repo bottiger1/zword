@@ -1372,6 +1372,17 @@ pub struct RecoveredArg {
     pub float: Option<FloatLane>,
 }
 
+/// [`RecoveredCall::received`]: beside the table the call finds its target in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ReceivedNumber {
+    /// The function's own code reads the register as a number it received:
+    /// the call is shown with it.
+    Shown,
+    /// Nothing says that the function received a number there: the call is
+    /// shown with the integer register.
+    Possible,
+}
+
 /// What a floating-point argument or return register holds, by the width
 /// of the instruction that wrote it. The convention passes a `float` or a
 /// `double` in the low lane of an XMM register; which of the two is not
@@ -1902,9 +1913,25 @@ fn rival_floats(
     rivals
 }
 
+/// Whether the argument `shown` was given to this call for certain: a stack
+/// slot, or a register written for the call alone.
+pub(super) fn written_for_call(function: &Function, site: &CallSite, shown: &RecoveredArg) -> bool {
+    let ArgPlace::Register(var) = shown.place else {
+        return true;
+    };
+    (site.args.iter())
+        .find(|arg| arg.loc == ArgLoc::Register(var))
+        .is_some_and(|arg| {
+            !arg.spare
+                && shown.confidence > Confidence::Low
+                && (shown.float.is_some() || held(function, arg) == Held::Set)
+                && !target_table(function, site, arg.value)
+        })
+}
+
 /// Whether `value` is the table the call's target is loaded from:
 /// `table[2](...)`.
-fn target_table(function: &Function, site: &CallSite, value: ValueId) -> bool {
+pub(super) fn target_table(function: &Function, site: &CallSite, value: ValueId) -> bool {
     let Target::Indirect { value: target } = site.target else {
         return false;
     };
@@ -2869,6 +2896,11 @@ pub struct RecoveredCall {
     /// (`pipeline::unknown_float_passthroughs`). The text shows `?` there.
     #[serde(skip)]
     pub(crate) undecided_positions: u8,
+    /// What the text says of a number this function received that an XMM
+    /// argument register still holds at the call, beside an integer register
+    /// that holds a leftover (`pipeline::unknown_float_passthroughs`).
+    #[serde(skip)]
+    pub(crate) received: Vec<ReceivedNumber>,
     /// A stack argument slot the caller wrote less than the whole of (a
     /// 32-bit store into a 64-bit slot) whose callee may read more than
     /// was written: the bytes above the store are whatever the slot held
@@ -8219,6 +8251,7 @@ fn describe(
         float_unshown: false,
         integer_unshown: false,
         undecided_positions: 0,
+        received: Vec::new(),
         narrow_stack,
         stale_stack,
         unread,
