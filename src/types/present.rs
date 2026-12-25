@@ -2098,7 +2098,7 @@ fn apply_under(
     }
     let prototype_line = header_line;
     let header_line = header_line.or_else(|| lines.iter().position(|line| own_header(line, entry)));
-    for clause in clauses {
+    let mut assume = |edits: &mut [Vec<LineEdit>], clause: String| {
         let assumes = lines
             .iter()
             .position(|line| line.text.starts_with("// assumes: "));
@@ -2109,7 +2109,7 @@ fn apply_under(
             })
         {
             emptied.text = format!("// assumes: {clause}");
-            continue;
+            return;
         }
         let place = assumes
             .map(|index| (index, format!("; {clause}")))
@@ -2134,6 +2134,9 @@ fn apply_under(
                 was: String::new(),
             });
         }
+    };
+    for clause in clauses {
+        assume(&mut edits, clause);
     }
     // What the header shown declares as references, by the whole function
     // where the lines are a page of it.
@@ -2168,7 +2171,10 @@ fn apply_under(
         }
         // After the signs: a variable now has its member's type.
         if function.len() == lines.len() {
-            mirrors::read_in_place(&context, lines, &mut edits, &names);
+            let twice = mirrors::read_in_place(&context, lines, &mut edits, &names);
+            if let Some(clause) = mirrors::unchanged_between(&twice) {
+                assume(&mut edits, clause);
+            }
         }
     }
     let mut substitutions = Vec::new();

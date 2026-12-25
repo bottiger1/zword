@@ -13,6 +13,10 @@
 //! between that and a use can change the member, the uses name the member.
 //! Loaded again or cleared with it, `v3` was no variable of the source: one
 //! would have kept its value. A copy made once may have been, and stays.
+//!
+//! The text may then read the member twice where the code reads it once,
+//! which another thread's store tells apart. The header says that there is
+//! none; where the code shows that there may be one, the variable stays.
 
 use super::*;
 use crate::decompile::guesses;
@@ -419,25 +423,27 @@ fn after(before: &Known, step: &Step, name: &str, value: &str, member: &Member) 
 /// Lets the uses of variables that mirror a member of a structure the debug
 /// information describes name the member, in the text the edits make.
 /// `references` are the parameters whose types are references, however the
-/// declaration spells them: objects of the caller's.
+/// declaration spells them: objects of the caller's. Returns the members the
+/// text now reads more often than the code.
 pub(super) fn read_in_place(
     context: &Context,
     lines: &[SourceLine],
     edits: &mut [Vec<LineEdit>],
     references: &[String],
-) {
+) -> Vec<String> {
+    let mut twice = Vec::new();
     let mut shown = calls::shown_texts(lines, edits);
     let Some(header) = guesses::declaration(&shown) else {
-        return;
+        return twice;
     };
     let Some(end) = (shown[header + 1..].iter().position(|line| line == "}")) else {
-        return;
+        return twice;
     };
     let Some(order) = places::Lines::read(
         &shown.iter().map(String::as_str).collect::<Vec<_>>(),
         header,
     ) else {
-        return;
+        return twice;
     };
     let order = (order.next(), order.ends());
     let first = header + 1;
@@ -445,7 +451,7 @@ pub(super) fn read_in_place(
         .map(|line| operand::code(line))
         .collect::<Option<Vec<String>>>()
     else {
-        return;
+        return twice;
     };
     // Something the text says in words has effects of its own.
     if codes.iter().any(|code| {
@@ -453,7 +459,15 @@ pub(super) fn read_in_place(
             .iter()
             .any(|word| !mentions(code, word).is_empty())
     }) {
-        return;
+        return twice;
+    }
+    // Other threads store what this function works on.
+    if codes.iter().any(|code| {
+        ["_Interlocked", "__atomic_", "_mm_mfence(", "_mm_pause("]
+            .iter()
+            .any(|word| code.contains(word))
+    }) {
+        return twice;
     }
     let mut body = Body {
         context,
@@ -463,7 +477,7 @@ pub(super) fn read_in_place(
     };
     body.declare(&shown[header], &codes, lines, first);
     if body.roots.is_empty() {
-        return;
+        return twice;
     }
     let mut steps: Vec<Step> = codes.iter().map(|code| body.step(code)).collect();
     for (step, line) in steps.iter_mut().zip(&shown[first..]) {
@@ -480,10 +494,15 @@ pub(super) fn read_in_place(
     }
     let mut changed = BTreeSet::new();
     for (name, path) in names {
-        let Some(lines) = mirrored(&body, &shown, first, &codes, &steps, order, &name, &path)
+        let Some((lines, more)) =
+            mirrored(&body, &shown, first, &codes, &steps, order, &name, &path)
         else {
             continue;
         };
+        let path = cast(&path).map_or(&*path, |(_, path)| path);
+        if more && !twice.iter().any(|known| known == path) {
+            twice.push(path.to_owned());
+        }
         for (at, text) in lines {
             shown[first + at] = text;
             changed.insert(first + at);
@@ -507,6 +526,19 @@ pub(super) fn read_in_place(
             was: lines[at].text.clone(),
         }];
     }
+    twice
+}
+
+/// The `// assumes:` clause of a text that reads `members` more often than
+/// the code.
+pub(super) fn unchanged_between(members: &[String]) -> Option<String> {
+    let named = match members {
+        [] => return None,
+        [one] => one.clone(),
+        [one, two] => format!("{one} or {two}"),
+        [one, two, ..] => format!("{one}, {two} and others"),
+    };
+    Some(format!("no other thread changes {named} between two reads"))
 }
 
 impl Body<'_> {
@@ -610,7 +642,8 @@ fn root(spelling: &str) -> Option<Root> {
 }
 
 /// The lines of the body that change where the uses of the variable `name`
-/// name the member `path`, `None` where they may not.
+/// name the member `path`, `None` where they may not, and whether some way
+/// through them then reads the member more often than the code.
 #[allow(clippy::too_many_arguments)]
 fn mirrored(
     body: &Body,
@@ -621,7 +654,7 @@ fn mirrored(
     (next, ends): (&[Vec<usize>], &[bool]),
     name: &str,
     value: &str,
-) -> Option<Vec<(usize, String)>> {
+) -> Option<(Vec<(usize, String)>, bool)> {
     let number = name.strip_prefix('v')?;
     if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -665,7 +698,12 @@ fn mirrored(
             given.push(at);
         }
     }
-    if given.len() < 2 {
+    if given.len() < 2
+        || (given.iter()).any(|&at| {
+            (steps[at].whole.as_ref()).is_some_and(|(_, new)| new == value)
+                && waits(body, codes, steps, next, at, name)
+        })
+    {
         return None;
     }
     // What holds before each line, by every way to it.
@@ -748,7 +786,96 @@ fn mirrored(
     {
         return None;
     }
-    whole_blocks(codes, &out, shown, first).then_some(out)
+    let more = read_more(codes, steps, next, name, value);
+    whole_blocks(codes, &out, shown, first).then_some((out, more))
+}
+
+/// Whether some way through the lines uses the variable `name` twice after
+/// it got `value`, or once after it got a constant: read from the member,
+/// the text then loads it where the code does not.
+fn read_more(
+    codes: &[String],
+    steps: &[Step],
+    next: &[Vec<usize>],
+    name: &str,
+    value: &str,
+) -> bool {
+    // The loads that may still be used, before each line.
+    let mut left: Vec<Option<bool>> = vec![None; codes.len()];
+    let mut work = vec![(0, false)];
+    while let Some((at, one)) = work.pop() {
+        // Fewer loads left are the worse case.
+        if left[at].is_some_and(|known| known <= one) {
+            continue;
+        }
+        left[at] = Some(one);
+        let given = steps[at].whole.as_ref().filter(|(to, _)| to == name);
+        let after = match given {
+            Some((_, new)) => new == value,
+            None => {
+                let declaration = (codes[at].trim().strip_suffix(';').and_then(declared))
+                    .is_some_and(|(_, declared)| declared == name);
+                let uses = match declaration {
+                    true => 0,
+                    false => mentions(&codes[at], name).len(),
+                };
+                if uses > usize::from(one) {
+                    return true;
+                }
+                one && uses == 0
+            }
+        };
+        work.extend(next[at].iter().map(|&to| (to, after)));
+    }
+    false
+}
+
+/// Whether the load at line `at` is that of a loop that waits for another
+/// thread's store: one that only tests the variable `name`, and stores
+/// nothing itself.
+fn waits(
+    body: &Body,
+    codes: &[String],
+    steps: &[Step],
+    next: &[Vec<usize>],
+    at: usize,
+    name: &str,
+) -> bool {
+    let from = |start: usize| {
+        let mut seen = vec![false; codes.len()];
+        let mut work = next[start].clone();
+        while let Some(line) = work.pop() {
+            if !std::mem::replace(&mut seen[line], true) {
+                work.extend(&next[line]);
+            }
+        }
+        seen
+    };
+    let ahead = from(at);
+    if !ahead[at] {
+        return false;
+    }
+    let mut tested = false;
+    for line in (0..codes.len()).filter(|&line| ahead[line] && from(line)[at]) {
+        let code = codes[line].trim().trim_start_matches("} ");
+        let test = ["if ", "else if ", "while ", "for "]
+            .iter()
+            .any(|word| code.starts_with(word));
+        let given = steps[line].assigned.iter().any(|to| to == name);
+        let used = !mentions(code, name).is_empty();
+        if used && !test && !given {
+            return false;
+        }
+        tested |= used && test;
+        if (assignments(code).iter()).any(|&to| {
+            let left = code[..to].trim_end_matches(['+', '-', '*', '/', '&', '|', '^', ' ']);
+            let left = declared(left).map_or(left, |(_, name)| name);
+            !test && !body.locals.contains_key(left)
+        }) {
+            return false;
+        }
+    }
+    tested
 }
 
 /// Whether each of the uses at `places` of line `at` reads what the member

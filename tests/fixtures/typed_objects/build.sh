@@ -6,7 +6,7 @@
 # the path).
 # notes_o{d,2}.dll and .pdb: notes.cpp with debug information and notes_lib.cpp
 # without, by the same compiler.
-# mirrors_o2.dll and .pdb: mirrors.cpp by the same compiler.
+# mirrors_o2.dll and .pdb: mirrors.cpp by the same compiler; waits_o2: waits.cpp.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here"
@@ -18,6 +18,10 @@ cl /nologo /c /O2 /GS- /Z7 /Brepro /TP mirrors.cpp
 link /nologo /DLL /NOENTRY /NODEFAULTLIB /DEBUG:FULL /INCREMENTAL:NO /OPT:NOICF /OPT:REF \
     /Brepro /PDB:mirrors_o2.pdb /PDBALTPATH:mirrors_o2.pdb /OUT:mirrors_o2.dll mirrors.obj
 rm -f mirrors.obj mirrors_o2.lib mirrors_o2.exp
+cl /nologo /c /O2 /GS- /Z7 /Brepro /TP waits.cpp
+link /nologo /DLL /NOENTRY /NODEFAULTLIB /DEBUG:FULL /INCREMENTAL:NO /OPT:NOICF /OPT:REF \
+    /Brepro /PDB:waits_o2.pdb /PDBALTPATH:waits_o2.pdb /OUT:waits_o2.dll waits.obj
+rm -f waits.obj waits_o2.lib waits_o2.exp
 for level in d 2; do
     name=objects_o$level
     cl /nologo /c /O$level /GS- /GR /Z7 /Brepro /TP objects.cpp

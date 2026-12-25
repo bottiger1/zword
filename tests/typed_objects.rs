@@ -295,3 +295,59 @@ fn a_copy_older_than_its_member_stays_a_variable() {
         assert!(first.contains(member), "{function}:\n{body}");
     }
 }
+
+/// `share` reads `queue.count` once where the text without the variable reads
+/// it twice, and another thread's store between the two would show: the header
+/// says that there is none. A text that reads it as often as the code says
+/// nothing.
+#[test]
+fn a_member_read_more_often_than_the_code_does_is_said() {
+    let shown = |file: &str, function: &str| {
+        Fixture::typed(file).text(function, &["--no-pdb", "--readable"])
+    };
+    for (file, function, clause) in [
+        (
+            "waits_o2.dll",
+            "share",
+            "no other thread changes queue.count between two reads",
+        ),
+        (
+            "mirrors_o2.dll",
+            "kept",
+            "no other thread changes gauge.level between two reads",
+        ),
+        (
+            "mirrors_o2.dll",
+            "clear_names",
+            "no other thread changes names.memory.grow or names.memory.data between two reads",
+        ),
+    ] {
+        let text = shown(file, function);
+        let assumes = (text.lines())
+            .find(|line| line.starts_with("// assumes: "))
+            .unwrap_or_else(|| panic!("{function}:\n{text}"));
+        assert!(assumes.contains(clause), "{function}:\n{text}");
+        assert!(!text.contains("v1"), "{function}:\n{text}");
+    }
+    for function in ["over_call", "step_on"] {
+        let text = shown("mirrors_o2.dll", function);
+        assert!(!text.contains("other thread"), "{function}:\n{text}");
+    }
+}
+
+/// Where the code shows that other threads store what the function reads (it
+/// waits for one, has a fence, or changes a member in one step) the variable
+/// stays: `share` with one of these.
+#[test]
+fn a_member_other_threads_change_is_read_as_often_as_the_code_does() {
+    for function in ["wait_for", "behind_fence", "while_used"] {
+        let text = Fixture::typed("waits_o2.dll").text(function, &["--no-pdb", "--readable"]);
+        assert!(text.contains("return 0x3e8 / v1;"), "{function}:\n{text}");
+        assert_eq!(
+            text.matches("v1 = queue.count;").count(),
+            2,
+            "{function}:\n{text}"
+        );
+        assert!(!text.contains("other thread"), "{function}:\n{text}");
+    }
+}
