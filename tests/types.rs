@@ -2533,6 +2533,30 @@ fn a_computed_index_names_the_element() {
     assert!(walk.contains("extern struct List *g_list;"), "{walk}");
 }
 
+/// `typed_widths`, the readable view: a conversion stays where the reader
+/// takes more bits than are right without it.
+#[test]
+fn a_width_that_decides_a_value_stays() {
+    let scratch = fixtures::Scratch::new("types-widths");
+    let [msvc, gcc] = both_images_as(&scratch.0, "widths", true);
+    // `switch ((unsigned char)v)` takes `case 0` for 0x100.
+    let narrow = msvc("narrow_switch");
+    assert!(narrow.contains("switch ((uint8_t)v"), "{narrow}");
+    for (image, text) in [("msvc", &msvc), ("gcc", &gcc)] {
+        // `p + (n - m)` is before `p` where `n < m`: the index is an `int`.
+        for name in ["address_back", "member_back", "name_back"] {
+            let text = text(name);
+            assert!(text.contains("(int32_t)("), "{image} {name}:\n{text}");
+        }
+        // The low 32 bits are all an `int` has.
+        let number = text("number_back");
+        assert!(
+            number.contains("return n - (uint32_t)m;"),
+            "{image}:\n{number}"
+        );
+    }
+}
+
 /// `typed_loads`: a value loaded from a member is of the type the member is
 /// declared with, the member of a union the one the bytes are read as, and a
 /// computed address in a global array the element. Where the code reads

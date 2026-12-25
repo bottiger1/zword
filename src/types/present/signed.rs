@@ -323,14 +323,23 @@ fn header_parts(head: &str) -> Option<(String, Vec<Parameter>)> {
             })
         })
         .collect();
-    let ret = code[..open].trim_start();
-    // `struct s *f(`, `int f(`: up to the name, which may hold spaces.
-    let ret = ret
+    Some((returned(&code[..open]).to_owned(), parameters))
+}
+
+/// The integer type the function named at the end of `lead` returns, or
+/// nothing: `int f` returns an `int`, `int *f`, `int &f` and `int const *f`
+/// an address, whose upper half is read too.
+fn returned(lead: &str) -> &str {
+    lead.trim_start()
         .split_once(' ')
-        .map(|(first, _)| first)
-        .filter(|first| signs::int(first).is_some())
-        .unwrap_or_default();
-    Some((ret.to_owned(), parameters))
+        .filter(|(first, _)| signs::int(first).is_some())
+        .filter(|(_, rest)| {
+            // The name may hold spaces (`list<int, 3>::operator int`).
+            let rest = rest.trim_start();
+            let more = ["const ", "volatile ", "long ", "int "];
+            !rest.starts_with(['*', '&', '(']) && !more.iter().any(|word| rest.starts_with(word))
+        })
+        .map_or("", |(first, _)| first)
 }
 
 /// The words, numbers and signs of `text`.
@@ -399,4 +408,36 @@ fn changes(was: &str, new: &str) -> Vec<(usize, usize, String)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A returned address is read whole: `return p + (n - m);` of an `int`
+    /// function reads the low half of it alone, one of an `int *` does not.
+    #[test]
+    fn the_result_is_an_integer_where_the_function_returns_one() {
+        for (head, returns) in [
+            ("int f(int n) {", "int"),
+            ("uint64_t sub_1000(uint64_t rcx) {", "uint64_t"),
+            ("int __cdecl f(int n) {", "int"),
+            ("int list<int, 3>::at(int n) {", "int"),
+            ("int counted::operator*(int n) {", "int"),
+            ("int <lambda_1>::operator()(int n) {", "int"),
+            ("int *f(int *p, int n, int m) {", ""),
+            ("int **f(int n) {", ""),
+            ("int &f(int n) {", ""),
+            ("int * __cdecl f(int n) {", ""),
+            ("int &__cdecl f(int n) {", ""),
+            ("int const *f(int n) {", ""),
+            ("int (*f(int n))(int) {", ""),
+            ("char *f(char *p, int n) {", ""),
+            ("struct s *f(int n) {", ""),
+            ("float f(int n) {", ""),
+        ] {
+            let (ret, _) = header_parts(head).unwrap();
+            assert_eq!(ret, returns, "{head}");
+        }
+    }
 }

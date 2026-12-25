@@ -215,6 +215,8 @@ struct Line {
 }
 
 const MAX_DEPTH: usize = 48;
+/// What is left of a register whose low byte is written.
+const BYTE_KEEPS: &str = "& 0xffffffffffffff00)";
 /// Longer lines stay as they are.
 const MAX_LINE: usize = 4000;
 
@@ -1224,6 +1226,18 @@ impl Writer<'_> {
         }
     }
 
+    /// `node` for a reader that compares all of the `bits` bits of its
+    /// promoted type: with as many bits that are right, or its number.
+    fn whole_number(&mut self, node: usize, bits: u32) -> Option<Out> {
+        let of = self.node(node).ty.int()?;
+        if of.bits < bits {
+            return self.write(node, Need::Typed);
+        }
+        self.write(node, Need::Low(bits))
+            .filter(|out| out.ty.int().is_some_and(|now| now.bits == bits))
+            .or_else(|| self.write(node, Need::Typed))
+    }
+
     fn truth(&mut self, node: usize) -> Option<Out> {
         let Type::Int(of) = self.node(node).ty else {
             return self.write(node, Need::Typed);
@@ -1245,6 +1259,14 @@ impl Writer<'_> {
         {
             let ty = self.node(node).ty;
             return Some(self.with(node, &[], ty, true));
+        }
+        // `(uint32_t)(((uint64_t)v1 & 0xffffffffffffff00) | 1)`: without the
+        // conversion the readable view would take the byte alone for the
+        // argument, which is a guess (`guesses::byte_merge`).
+        if self.text(node).contains(BYTE_KEEPS) {
+            let Node { from, to, ty, .. } = *self.node(node);
+            let known = words(&self.line.text[from..to]).any(|name| self.now.contains_key(name));
+            return (!known).then(|| self.with(node, &[], ty, false));
         }
         let need = match self.places.argument(self.index, at, index, count) {
             Some(Type::Int(to)) => Need::Low(to.bits),
@@ -1312,15 +1334,10 @@ impl Writer<'_> {
                 Role::Truth => self.truth(root)?,
                 Role::Whole => self.write(root, Need::Low(8))?,
                 Role::Switched => match self.node(root).ty {
-                    // The labels are converted to its type.
-                    Type::Int(of) => self
-                        .write(root, Need::Low(of.bits))
-                        .filter(|out| {
-                            out.ty
-                                .int()
-                                .is_some_and(|now| now.bits == of.promoted().bits)
-                        })
-                        .or_else(|| self.write(root, Need::Typed))?,
+                    // The labels are converted to its promoted type, which
+                    // compares all of its bits: those above a narrow value
+                    // are read too.
+                    Type::Int(of) => self.whole_number(root, of.promoted().bits)?,
                     _ => self.write(root, Need::Typed)?,
                 },
                 Role::Returned => self.given(root, self.returns, false)?,
@@ -1770,6 +1787,374 @@ mod tests {
         assert_eq!(
             settled("    s->w = n;"),
             ("    s->w = n;".to_owned(), false)
+        );
+    }
+
+    /// An argument that is a register with its low byte written has the
+    /// upper bits too, which no conversion left out may hide.
+    #[test]
+    fn a_register_with_its_low_byte_written_stays_whole() {
+        for lines in [
+            &["    unknown((uint32_t)(((uint64_t)s->u & 0xffffffffffffff00) | (uint8_t)s->n));"][..],
+            &[
+                "    uint32_t v1 = s->u;",
+                "    if ((int32_t)v1 < 3) return 1;",
+                "    f(1, (uint32_t)(((uint64_t)v1 & 0xffffffffffffff00) | 1), 2);",
+            ],
+        ] {
+            assert_eq!(settled("int", lines), lines);
+        }
+    }
+
+    /// `switch ((unsigned char)v)` takes `case 0` for 256: what stands above
+    /// a narrow value is no part of it, and a `switch` reads all of what it
+    /// is given. One on 32 bits compares the same bits as an `int`.
+    #[test]
+    fn a_switch_reads_the_whole_of_its_value() {
+        let head = ["    uint32_t v1 = s->u;", "    uint64_t v2 = s->w;"];
+        for line in [
+            "    switch ((uint8_t)v1) {",
+            "    switch ((int8_t)v1) {",
+            "    switch ((uint16_t)v2) {",
+            "    switch ((uint8_t)(v1 + 1)) {",
+            "    switch ((uint8_t)s->n) {",
+            "    switch ((uint8_t)s->c) {",
+            "    switch ((uint32_t)v2) {",
+        ] {
+            let lines = [&head[..], &[line]].concat();
+            assert_eq!(settled("int", &lines), lines);
+        }
+        assert_eq!(
+            settled("int", &["    switch ((uint32_t)s->n) {"]),
+            ["    switch (s->n) {"]
+        );
+    }
+
+    /// What C gives for a node: its number, or None where it has none (a
+    /// division by zero, a shift by the width), and whether an `int` of it
+    /// overflowed on the way.
+    struct Value<'l> {
+        line: &'l Line,
+        bits: &'l HashMap<&'static str, u64>,
+        overflows: bool,
+    }
+
+    fn converted(value: i128, to: Int) -> i128 {
+        let low = value & ((1i128 << to.bits) - 1);
+        match to.signed && low >> (to.bits - 1) != 0 {
+            true => low - (1i128 << to.bits),
+            false => low,
+        }
+    }
+
+    impl Value<'_> {
+        fn of(&mut self, node: usize) -> Option<i128> {
+            let Node { from, to, kind, ty } = self.line.nodes[node].clone();
+            // An address is a number of 64 bits here.
+            let whole = Int {
+                bits: 64,
+                signed: false,
+            };
+            let own = ty.int().unwrap_or(whole);
+            Some(match kind {
+                Kind::Name | Kind::Path(_) => {
+                    converted(self.bits[&self.line.text[from..to]].into(), own)
+                }
+                Kind::Number(value) => value.into(),
+                Kind::Group(inner) => self.of(inner)?,
+                Kind::Cast(_, inner) => converted(self.of(inner)?, own),
+                Kind::Unary(b'!', inner) => i128::from(self.of(inner)? == 0),
+                Kind::Unary(operator, inner) => {
+                    let value = converted(self.of(inner)?, own);
+                    let value = if operator == b'-' { -value } else { !value };
+                    self.kept(value, own)
+                }
+                Kind::Choice(test, one, two) => {
+                    let arm = if self.of(test)? != 0 { one } else { two };
+                    converted(self.of(arm)?, own)
+                }
+                Kind::Binary(operator @ ("&&" | "||"), one, two) => {
+                    let one = self.of(one)? != 0;
+                    let decided = one == (operator == "||");
+                    i128::from(if decided { one } else { self.of(two)? != 0 })
+                }
+                Kind::Binary(operator @ ("<<" | ">>"), one, two) => {
+                    let (one, two) = (converted(self.of(one)?, own), self.of(two)?);
+                    if !(0..own.bits.into()).contains(&two) {
+                        return None;
+                    }
+                    match operator {
+                        "<<" => converted(one << two, own),
+                        _ => one >> two,
+                    }
+                }
+                Kind::Binary(operator, one, two) => {
+                    let ty = |node: usize| self.line.nodes[node].ty.int().unwrap_or(whole);
+                    let of = ty(one).common(ty(two));
+                    let one = converted(self.of(one)?, of);
+                    let two = converted(self.of(two)?, of);
+                    let value = match operator {
+                        "+" => one + two,
+                        "-" => one - two,
+                        "*" => one.wrapping_mul(two),
+                        "/" => one.checked_div(two)?,
+                        "%" => one.checked_rem(two)?,
+                        "&" => one & two,
+                        "|" => one | two,
+                        "^" => one ^ two,
+                        "<" => i128::from(one < two),
+                        ">" => i128::from(one > two),
+                        "<=" => i128::from(one <= two),
+                        ">=" => i128::from(one >= two),
+                        "==" => i128::from(one == two),
+                        "!=" => i128::from(one != two),
+                        _ => unreachable!("{operator}"),
+                    };
+                    self.kept(value, of)
+                }
+                Kind::Opaque | Kind::Assign(..) => unreachable!("{}", self.line.text),
+            })
+        }
+
+        fn kept(&mut self, value: i128, ty: Int) -> i128 {
+            let kept = converted(value, ty);
+            self.overflows |= ty.signed && kept != value;
+            kept
+        }
+
+        /// What the reader of each expression of the line gets, and whether
+        /// an `int` overflowed that no member took.
+        fn read(&mut self) -> Option<Vec<(i128, Option<Int>)>> {
+            let int = Type::int;
+            let mut out = Vec::new();
+            for (root, role) in self.line.roots.clone() {
+                let ty = int(self.line.nodes[root].ty);
+                match role {
+                    Role::Truth => out.push((i128::from(self.of(root)? != 0), None)),
+                    Role::Switched => {
+                        // Labels are converted to the type: the same bits
+                        // of as wide a type take the same one.
+                        let of = ty?.promoted();
+                        let bits = Int {
+                            signed: false,
+                            ..of
+                        };
+                        out.push((converted(self.of(root)?, bits), Some(bits)));
+                    }
+                    Role::Returned => {
+                        out.push((converted(self.of(root)?, INT), None));
+                    }
+                    Role::Given(..) => out.push((self.of(root)?, None)),
+                    Role::Whole => match self.line.nodes[root].kind.clone() {
+                        Kind::Assign(place, value) => {
+                            let to = int(self.line.nodes[place].ty)?;
+                            let value = converted(self.of(value)?, to);
+                            // As `s->n = s->n + 1;` is shown.
+                            self.overflows &= to != INT;
+                            out.push((value, None));
+                        }
+                        Kind::Path(parts) => {
+                            let known = self.line.text.trim().starts_with("f(");
+                            for (index, (part, _)) in parts.iter().enumerate() {
+                                let own = int(self.line.nodes[*part].ty);
+                                let value = self.of(*part)?;
+                                let to = Set.argument(0, 0, index, 3).and_then(Type::int);
+                                out.push(match to.filter(|_| known) {
+                                    Some(to) => (converted(value, to), None),
+                                    None => (value, own.map(Int::promoted)),
+                                });
+                            }
+                        }
+                        _ => unreachable!(),
+                    },
+                }
+            }
+            Some(out)
+        }
+    }
+
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, count: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005) + 1_442_695_040_888_963_407;
+            ((self.0 >> 33) as usize) % count
+        }
+
+        fn one<'s>(&mut self, of: &[&'s str]) -> &'s str {
+            of[self.below(of.len())]
+        }
+
+        fn expression(&mut self, depth: usize) -> String {
+            let casts = [
+                "uint8_t", "int8_t", "uint16_t", "int16_t", "uint32_t", "int32_t", "uint32_t",
+                "int32_t", "uint64_t", "int64_t",
+            ];
+            let kind = if depth == 0 { 0 } else { self.below(12) };
+            match kind {
+                0 | 1 => self.one(&LEAVES).to_owned(),
+                2 => {
+                    let numbers = ["0", "1", "2", "3", "7", "31", "0xff", "0xffffffff"];
+                    self.one(&numbers).to_owned()
+                }
+                3..=6 => {
+                    let ty = self.one(&casts);
+                    format!("({ty})({})", self.expression(depth - 1))
+                        .replace("((uint32_t)(v1))", "((uint32_t)v1)")
+                }
+                7 => format!(
+                    "{}({})",
+                    self.one(&["-", "~", "!"]),
+                    self.expression(depth - 1)
+                ),
+                8 => format!(
+                    "(({}) ? ({}) : ({}))",
+                    self.expression(depth - 1),
+                    self.expression(depth - 1),
+                    self.expression(depth - 1)
+                ),
+                _ => {
+                    let operators = [
+                        "+", "-", "*", "+", "-", "/", "%", "&", "|", "^", "<<", ">>", ">>", "<",
+                        ">", "<=", ">=", "==", "!=", "&&", "||",
+                    ];
+                    format!(
+                        "(({}) {} ({}))",
+                        self.expression(depth - 1),
+                        self.one(&operators),
+                        self.expression(depth - 1)
+                    )
+                }
+            }
+        }
+    }
+
+    const LEAVES: [&str; 12] = [
+        "v1", "v2", "v3", "v4", "v5", "n", "s->n", "s->m", "g_n", "s->u", "s->w", "s->c",
+    ];
+
+    /// The lines as C reads them, with the parameter `n` declared as `n`.
+    fn read_back(lines: &[String], n: Int) -> Vec<Line> {
+        let mut names = Names::default();
+        names.types.insert("n".to_owned(), Some(Type::Int(n)));
+        for text in lines {
+            if let Some((_, ty, declared)) = declaration(&operand::code(text).unwrap(), 4) {
+                for name in declared {
+                    names.types.insert(name, Some(ty));
+                }
+            }
+        }
+        (lines.iter())
+            .map(|text| line(text, &names, &Set).unwrap())
+            .collect()
+    }
+
+    /// Whatever a line computes, its reader gets the same as before, for
+    /// every kind of reader and values at the ends of the types; and no
+    /// `int` overflows that did not.
+    #[test]
+    fn every_reader_gets_what_it_got() {
+        let mut random = Random(7);
+        let ends = [
+            0,
+            1,
+            2,
+            0x7f,
+            0x80,
+            0xff,
+            0x100,
+            0x7fff_ffff,
+            0x8000_0000,
+            0xffff_ffff,
+            0x1_0000_0000,
+            u64::MAX,
+            1 << 63,
+        ];
+        let mut compared = 0;
+        let mut rewritten = 0;
+        let mut parameters = 0;
+        for _ in 0..12_000 {
+            let mut lines: Vec<String> = [
+                "    uint32_t v1 = s->u;",
+                "    uint32_t v2 = s->u;",
+                "    uint64_t v3 = s->w;",
+                "    uint8_t v4 = s->c;",
+                "    int64_t v5 = s->w;",
+            ]
+            .map(str::to_owned)
+            .to_vec();
+            for _ in 0..3 {
+                let value = random.expression(4);
+                lines.push(match random.below(8) {
+                    0 => format!("    if ({value}) {{"),
+                    1 => format!("    switch ({value}) {{"),
+                    2 => format!("    return {value};"),
+                    3 => format!("    s->n = {value};"),
+                    4 => format!("    s->w = {value};"),
+                    5 => format!("    s->c = {value};"),
+                    6 => format!("    unknown({value});"),
+                    _ => {
+                        let (two, three) = (random.expression(2), random.expression(2));
+                        format!("    f({value}, {two}, {three});")
+                    }
+                });
+            }
+            let old: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let whole = int("uint64_t").unwrap();
+            let text = Text {
+                lines: old,
+                returns: "int",
+                parameters: vec![("n".to_owned(), "uint64_t".to_owned())],
+                stated: HashMap::from([("n".to_owned(), INT)]),
+            };
+            let (mut written, stated) = settle(&text, &Set);
+            let new: Vec<String> = (lines.iter().enumerate())
+                .map(|(index, line)| written.remove(&index).unwrap_or(line.clone()))
+                .collect();
+            let n = if stated.contains("n") { INT } else { whole };
+            parameters += usize::from(n == INT);
+            let (before, after) = (read_back(&lines, whole), read_back(&new, n));
+            for index in 5..lines.len() {
+                if new[index] == lines[index] && new[..5] == lines[..5] && n == whole {
+                    continue;
+                }
+                rewritten += 1;
+                for _ in 0..12 {
+                    let bits: HashMap<&'static str, u64> = LEAVES
+                        .iter()
+                        .map(|name| {
+                            let value = ends[random.below(ends.len())];
+                            (*name, value ^ random.below(3) as u64)
+                        })
+                        .collect();
+                    let read = |line| {
+                        let mut value = Value {
+                            line,
+                            bits: &bits,
+                            overflows: false,
+                        };
+                        let read = value.read();
+                        (read, value.overflows)
+                    };
+                    let (was, overflowed) = read(&before[index]);
+                    if was.is_none() || overflowed {
+                        continue;
+                    }
+                    compared += 1;
+                    assert_eq!(
+                        (was, false),
+                        read(&after[index]),
+                        "{}\n{}\n{:#?}\n{bits:?}",
+                        lines[index],
+                        new[index],
+                        &new[..5]
+                    );
+                }
+            }
+        }
+        assert!(
+            rewritten > 5_000 && compared > 20_000 && parameters > 500,
+            "{rewritten} {compared} {parameters}"
         );
     }
 }
