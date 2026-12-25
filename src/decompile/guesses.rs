@@ -1022,30 +1022,46 @@ fn leftover_arguments(
     changed
 }
 
-/// The tables the function loads from an object, `uint64_t *T =
-/// *(uint64_t **)E;` or, of an object with a type, `= E->__vftable;`, each declared once and never assigned again, with the
-/// lines `E` still names that object on: all of them where it is not
-/// assigned again either, or else those after the load that run right after
-/// it, one by one, as far as nothing assigns it.
-fn loaded_tables(lines: &[String]) -> Vec<Table> {
-    const LOAD: &str = " = *(uint64_t **)";
-    let mut out: Vec<Table> = Vec::new();
-    for (at, line) in lines.iter().enumerate() {
-        if line.starts_with("//") {
-            continue;
-        }
-        let Some(rest) = line.trim_start().strip_prefix("uint64_t *") else {
-            continue;
-        };
-        let loaded = match rest.split_once(LOAD) {
-            Some((table, object)) => object.strip_suffix(';').map(|object| (table, object)),
-            None => rest
-                .strip_suffix("->__vftable;")
-                .and_then(|rest| rest.split_once(" = ")),
-        };
-        let Some((table, object)) = loaded else {
-            continue;
-        };
+/// Whether `text` is a name.
+fn plain_name(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(ident_byte) && !text.as_bytes()[0].is_ascii_digit()
+}
+
+/// What a call passes for the object `place` of the text is, where the place
+/// is one the function's own values fix: a variable, with or without a
+/// conversion to a structure (`((struct S *)v2)`, passed as `v2`).
+fn converted_object(place: &str) -> Option<&str> {
+    let inner = place
+        .strip_prefix("((struct ")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .and_then(|rest| rest.split_once(" *)"))
+        .filter(|(name, _)| !name.contains(['(', ')', '"']))
+        .map(|(_, object)| object);
+    inner.or(Some(place)).filter(|object| plain_name(object))
+}
+
+/// Whether `text` is a member at a fixed offset from one variable,
+/// `p->a.b`: no load but the member's own.
+fn member_place(text: &str) -> bool {
+    let Some((base, path)) = text.split_once("->") else {
+        return false;
+    };
+    plain_name(base) && path.split('.').all(plain_name)
+}
+
+/// The table a line loads from an object's first field, and the object as a
+/// call passes it: `uint64_t *T = *(uint64_t **)E;` or, of an object with a
+/// type, `= E->__vftable;`, and of an object in another, `= p->m.__vftable;`
+/// or `= p->m;`, passed as `&p->m`. The table may be declared before
+/// (`T = E->__vftable;`).
+fn table_load(line: &str) -> Option<(&str, String)> {
+    let line = line.trim_start().strip_suffix(';')?;
+    let line = line.strip_prefix("uint64_t *").unwrap_or(line);
+    let (table, value) = line.split_once(" = ")?;
+    if !plain_name(table) {
+        return None;
+    }
+    if let Some(object) = value.strip_prefix("*(uint64_t **)") {
         let object = match object
             .strip_prefix('(')
             .and_then(|inner| inner.strip_suffix(')'))
@@ -1054,24 +1070,41 @@ fn loaded_tables(lines: &[String]) -> Vec<Table> {
                 inner
             }
             _ => object,
-        };
+        }
+        .trim();
         // The object is a plain register or variable: one read from
         // memory (`h->o`, `r8[0x21]`) may be read again after a store or
         // call that changes it, so the same text need not be the same
-        // object.
-        let object = object.trim();
-        let plain = |name: &str| {
-            !name.is_empty() && name.bytes().all(ident_byte) && !name.as_bytes()[0].is_ascii_digit()
-        };
-        if !plain(table) || !plain(object) {
-            continue;
-        }
-        out.push(Table {
-            name: table.to_owned(),
-            object: object.trim().to_owned(),
-            lines: at..lines.len(),
-        });
+        // object. The address of a member is no such read.
+        return (plain_name(object) || object.strip_prefix('&').is_some_and(member_place))
+            .then(|| (table, object.to_owned()));
     }
+    if let Some(place) = value.strip_suffix("->__vftable") {
+        return converted_object(place).map(|object| (table, object.to_owned()));
+    }
+    let place = value.strip_suffix(".__vftable").unwrap_or(value);
+    member_place(place).then(|| (table, format!("&{place}")))
+}
+
+/// The tables the function loads from an object ([`table_load`]), with the
+/// lines on which both the table and `E` still are what they were at the
+/// load: all of them where neither is assigned again, or else those after the
+/// load that run right after it, one by one, as far as nothing assigns
+/// them.
+fn loaded_tables(lines: &[String]) -> Vec<Table> {
+    let mut out: Vec<Table> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| !line.starts_with("//"))
+        .filter_map(|(at, line)| {
+            let (name, object) = table_load(line)?;
+            Some(Table {
+                name: name.to_owned(),
+                object,
+                lines: at..lines.len(),
+            })
+        })
+        .collect();
     // Neither the table nor what the object text names is assigned again
     // (a loop could load the table from one object and pass another).
     let assigned = |name: &str| {
@@ -1084,14 +1117,25 @@ fn loaded_tables(lines: &[String]) -> Vec<Table> {
         })
     };
     out.retain_mut(|loaded| {
-        let (table, object) = (&loaded.name, &loaded.object);
+        let load = loaded.lines.start;
+        let table = &loaded.name;
+        // Of a member's address, the pointer it is made from.
+        let object = loaded.object.trim_start_matches('&');
+        let object = object.split("->").next().unwrap_or(object);
         let declared = lines
             .iter()
             .filter(|line| line.contains(&format!("*{table} = ")))
             .count();
-        if declared != 1 || assigned(table) {
+        let single = declared == 1 && !assigned(table);
+        // One name for several tables holds this one until the next.
+        let held = if single {
+            Some(0..lines.len())
+        } else {
+            lines_after(lines, load, table)
+        };
+        let Some(held) = held else {
             return false;
-        }
+        };
         let stored = format!("{object} = ");
         // `uint64_t *v1 = g;`, the one definition of a pointer variable, is
         // no second assignment; `*v1 = x;` is a store through it.
@@ -1118,17 +1162,16 @@ fn loaded_tables(lines: &[String]) -> Vec<Table> {
                         && !defines(&line[..at])
                 })
             });
-        if once {
-            loaded.lines = 0..lines.len();
-            return true;
-        }
-        match lines_after(lines, loaded.lines.start, object) {
-            Some(after) => {
-                loaded.lines = after;
-                true
-            }
-            None => false,
-        }
+        let kept = if once {
+            Some(0..lines.len())
+        } else {
+            lines_after(lines, load, object)
+        };
+        let Some(kept) = kept else {
+            return false;
+        };
+        loaded.lines = held.start.max(kept.start)..held.end.min(kept.end);
+        !loaded.lines.is_empty()
     });
     out
 }
@@ -1307,28 +1350,56 @@ fn table_call(
     registers: &[&str],
     from: &mut usize,
 ) -> Option<String> {
-    const NAMED: &str = "->__vftable->";
+    // `o->__vftable->name(`, `((struct S *)o)->__vftable->name(` and, for
+    // an object in another, `p->m.__vftable->name(`.
+    const NAMED: &str = "__vftable->";
+    let receives = |at: usize| {
+        let before = &line[..at];
+        if let Some(member) = object.strip_prefix('&') {
+            return before
+                .strip_suffix('.')
+                .and_then(|before| before.strip_suffix(member))
+                .is_some_and(|before| {
+                    !before.ends_with(|c: char| {
+                        c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '>')
+                    })
+                });
+        }
+        let Some(before) = before.strip_suffix("->") else {
+            return false;
+        };
+        let place = match before.strip_suffix(')') {
+            Some(inner) => inner.rfind("((struct ").map_or("", |open| &before[open..]),
+            None => {
+                let from = before
+                    .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .map_or(0, |at| at + 1);
+                // A member of something else is another object.
+                if before[..from].ends_with(['.', '>']) {
+                    ""
+                } else {
+                    &before[from..]
+                }
+            }
+        };
+        converted_object(place) == Some(object)
+    };
     loop {
         let ranges = code_ranges(line);
         let (at, named) = identifier_places(line, table, &ranges)
             .into_iter()
+            .filter(|&at| line[..at].ends_with("(*") || line[..at].ends_with("(**"))
             .map(|at| (at, false))
             .chain(
-                identifier_places(line, object, &ranges)
-                    .into_iter()
+                line.match_indices(NAMED)
+                    .map(|(at, _)| at)
+                    .filter(|&at| in_code(&ranges, at) && receives(at))
                     .map(|at| (at, true)),
             )
-            .filter(|&(at, named)| {
-                at >= *from
-                    && if named {
-                        line[at + object.len()..].starts_with(NAMED)
-                    } else {
-                        line[..at].ends_with("(*") || line[..at].ends_with("(**")
-                    }
-            })
+            .filter(|&(at, _)| at >= *from)
             .min()?;
         let open = if named {
-            let name = at + object.len() + NAMED.len();
+            let name = at + NAMED.len();
             *from = name;
             let length = line[name..].bytes().take_while(|b| ident_byte(*b)).count();
             (length > 0).then_some(name + length)
@@ -1371,9 +1442,17 @@ fn table_call(
             continue;
         }
         let kept = shown[..position].join(", ");
+        // The registers that may pass more (`v1 /* r8=1? */`) stay named.
+        let noted = shown
+            .last()
+            .and_then(|last| last.rsplit_once("/* "))
+            .and_then(|(_, note)| note.strip_suffix("? */"))
+            .map(|note| format!("{note}?"));
         let past = plain[position + 1..]
             .iter()
-            .map(|argument| format!(", {}", argument.trim()))
+            .map(|argument| argument.trim().to_owned())
+            .chain(noted)
+            .map(|argument| format!(", {argument}"))
             .collect::<String>();
         return Some(format!(
             "{}({kept} /*~ not passed: table pointer {table}{past} */{}",
