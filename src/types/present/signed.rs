@@ -156,6 +156,15 @@ impl Context<'_> {
         }
     }
 
+    /// Whether [`settle_signs`](Self::settle_signs) writes this function's
+    /// lines once the types are in them.
+    pub(super) fn settles_signs(&self) -> bool {
+        self.neighbours
+            .is_some_and(|neighbours| neighbours.readable())
+            && self.function.len() <= MAX_LINES
+            && matches!(self.abi.name, "sysv-x86_64" | "win64")
+    }
+
     /// Writes the lines of the whole function with the conversions its
     /// integers need, and gives what each line changed reads as. The header
     /// has the result of `signature` where `result_shown`.
