@@ -56,6 +56,27 @@ fn a_parked_number_is_the_number() {
     }
 }
 
+/// Whether the function returns the slot as it is after the last line with one
+/// of `last_write`; `None` without such a line.
+fn read_again(body: &[&str], last_write: &[&str]) -> Option<bool> {
+    let at = body.iter().rposition(|line| {
+        last_write.iter().any(|write| line.contains(write)) && !line.contains("return")
+    })?;
+    Some(
+        body[at + 1..]
+            .iter()
+            .any(|line| line.contains("return") && (names_stack(line) || line.contains("frame."))),
+    )
+}
+
+/// `body` without what its last line that `reads` does.
+fn without<'t>(body: &[&'t str], reads: impl Fn(&str) -> bool) -> Vec<&'t str> {
+    let at = body.iter().rposition(|line| reads(line)).unwrap();
+    let mut body = body.to_vec();
+    body[at] = "    return 0;";
+    body
+}
+
 /// What a callee, an indexed store, another path or a store of a part wrote
 /// into the slot is what the function returns, so its text reads the slot
 /// after that.
@@ -64,23 +85,23 @@ fn a_slot_something_else_may_write_is_read_again() {
     let store = fixtures::Scratch::new("parked_misses");
     for image in IMAGES {
         for (function, last_write) in [
-            ("changed_by_callee", "(*"),
-            ("changed_below", "(*"),
-            ("changed_by_index", " & 3) * 4"),
-            ("changed_on_a_path", " > 3) "),
-            ("changed_in_part", " + 1) = "),
+            ("changed_by_callee", &["(*"][..]),
+            ("changed_below", &["(*"]),
+            // An address, or an element of the array.
+            ("changed_by_index", &[" & 3) * 4", " & 3] = "]),
+            ("changed_on_a_path", &[" > 3) "]),
+            ("changed_in_part", &[" + 1) = "]),
         ] {
             let text = text(&store.0, image, function, &["--readable"]);
             let body = statements(&text);
-            let at = body
-                .iter()
-                .rposition(|line| line.contains(last_write) && !line.contains("return"))
-                .unwrap_or_else(|| panic!("{image} {function}: no {last_write}\n{text}"));
+            let again = read_again(&body, last_write)
+                .unwrap_or_else(|| panic!("{image} {function}: no {last_write:?}\n{text}"));
             assert!(
-                body[at + 1..].iter().any(|line| line.contains("return")
-                    && (names_stack(line) || line.contains("frame."))),
+                again,
                 "{image} {function}: the slot is not read again\n{text}"
             );
+            let known = without(&body, |line| line.contains("return"));
+            assert_ne!(read_again(&known, last_write), Some(true), "{known:?}");
         }
     }
 }
@@ -93,31 +114,51 @@ fn a_slot_something_else_may_write_is_read_again() {
 fn an_object_in_the_home_space_is_reached_by_an_index() {
     let store = fixtures::Scratch::new("parked_home_objects");
     let slot = |line: &str| names_stack(line) || line.contains("frame");
+    let stores = |line: &str| line.split_once(" = ").is_some_and(|(to, _)| slot(to));
+    // The indexed access, as an address or an element, and whether the object
+    // is read after it, or stored before it.
+    let around = |body: &[&str], index: &[&str], written: bool| {
+        let through = |line: &str| index.iter().any(|index| line.contains(index));
+        let at = body.iter().position(|line| through(line) && slot(line))?;
+        let whole = |line: &&str| slot(line) && !through(line);
+        Some(if written {
+            body[at + 1..].iter().any(whole)
+        } else {
+            body[..at].iter().any(|line| whole(line) && stores(line))
+        })
+    };
     for image in ["msvc_o2.dll", "msvc_od.dll"] {
         for more in [&[][..], &["--readable"][..]] {
             for (function, index) in [
-                ("pair_written_by_index", " & 1)"),
-                ("pair_read_by_index", " & 7)"),
+                ("pair_written_by_index", [" & 1)", " & 1]"]),
+                ("pair_read_by_index", [" & 7)", " & 7]"]),
             ] {
                 let text = text(&store.0, image, function, more);
                 let body = statements(&text);
-                let indexed = body
-                    .iter()
-                    .position(|line| line.contains(index) && slot(line))
+                let written = function == "pair_written_by_index";
+                let kept = around(&body, &index, written)
                     .unwrap_or_else(|| panic!("{image} {function}: no indexed access\n{text}"));
-                let whole = |line: &&&str| slot(line) && !line.contains(index);
-                if function == "pair_written_by_index" {
-                    assert!(
-                        body[indexed + 1..].iter().any(|line| whole(&line)),
-                        "{image}: the object is not read after the store\n{text}"
-                    );
+                assert!(
+                    kept,
+                    "{image} {function}: not read after the store, or not stored before the load\n{text}"
+                );
+                // Without the read, or the stores, it fails.
+                let through = |line: &str| index.iter().any(|index| line.contains(index));
+                let at = body
+                    .iter()
+                    .position(|line| through(line) && slot(line))
+                    .unwrap();
+                let mut lost = body.clone();
+                for line in if written {
+                    &mut lost[at + 1..]
                 } else {
-                    assert!(
-                        body[..indexed].iter().any(|line| whole(&line)
-                            && line.split_once(" = ").is_some_and(|(to, _)| slot(to))),
-                        "{image}: nothing is stored before the load\n{text}"
-                    );
+                    &mut lost[..at]
+                } {
+                    if written && slot(line) || stores(line) {
+                        *line = "    return 0;";
+                    }
                 }
+                assert_ne!(around(&lost, &index, written), Some(true), "{lost:?}");
             }
         }
     }
