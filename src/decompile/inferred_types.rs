@@ -317,6 +317,11 @@ struct Evidence {
     /// Casts that count only where the group is no array of lanes: steps by
     /// rows, integer arithmetic then, and reads the text does not print.
     lane_free: usize,
+    /// An assignment gives it 0.
+    zero: bool,
+    /// It holds something else than 0 and steps from it: a parameter, or an
+    /// assignment of any other value.
+    given: bool,
 }
 
 /// Infer the declarations of `tree`. `typed(var)` says whether a library
@@ -877,6 +882,12 @@ impl Pass<'_> {
     fn constant(&self, id: ValueId) -> Option<i64> {
         let constant = super::address_constants::number(self.function, id)?;
         (self.tree.var(id).is_none()).then_some(constant as u64 as i64)
+    }
+
+    /// Whether `id` is a constant known to be an address of the image.
+    fn address(&self, id: ValueId) -> bool {
+        let value = self.function.value(id);
+        matches!(value.op, Op::Const(_)) && value.address & 1 == 1
     }
 
     /// How `reader` steps from `pointer`: a constant number of bytes, or
@@ -1758,7 +1769,8 @@ impl Pass<'_> {
     /// with 0, joins and steps cost nothing. A group is typed only when the
     /// saving is positive and every assignment of its variables is a load
     /// of the pointer (printed `*(uintN_t **)address`), a step or join of
-    /// the group, or 0.
+    /// the group, or 0; not where one is stepped by an address of the image,
+    /// nor where nothing but 0 and its steps is given to any.
     fn pointers(
         &self,
         calls: &CallTable,
@@ -1782,7 +1794,10 @@ impl Pass<'_> {
         let mut rows: Vec<(ValueId, ValueId, usize, Stepped, Vec<u16>)> = Vec::new();
         let mut loads: Vec<(ValueId, usize)> = Vec::new();
         for (index, (owner, values)) in nodes.iter().enumerate() {
-            let mut ev = Evidence::default();
+            let mut ev = Evidence {
+                given: matches!(owner, Owner::Param(_)),
+                ..Evidence::default()
+            };
             for &member in values {
                 // Assignments.
                 if let Owner::Var(_) = owner {
@@ -1793,22 +1808,29 @@ impl Pass<'_> {
                                     Some(&other) => {
                                         links.push((other, index, Stepped::Bytes(0)));
                                     }
-                                    None if self.constant(input) == Some(0) => {}
+                                    None if self.constant(input) == Some(0) => ev.zero = true,
                                     // Any other value is given to the
                                     // variable under a cast to its type.
-                                    None if self.integer(input) => ev.casts += 1,
+                                    None if self.integer(input) => {
+                                        ev.casts += 1;
+                                        ev.given = true;
+                                    }
                                     None => ev.refused = true,
                                 }
                             }
                         }
                         Op::Load { .. } if function.value(member).bits == 64 => {
                             loads.push((member, index));
+                            ev.given = true;
                         }
                         // The first result of a call, under a cast.
                         Op::CallResult {
                             loc: super::hir::RetLoc::Integer(_),
                             ..
-                        } => ev.casts += 1,
+                        } => {
+                            ev.casts += 1;
+                            ev.given = true;
+                        }
                         // A step of another node, linked from its side; any
                         // other operation under a cast.
                         Op::Bin(_, a, b)
@@ -1816,7 +1838,14 @@ impl Pass<'_> {
                                 node_of.contains_key(&operand)
                                     && self.step_of(member, operand, &node_of).is_some()
                             }) => {}
-                        _ if self.integer(member) => ev.casts += 1,
+                        Op::Const(_) if self.constant(member) == Some(0) => {
+                            ev.casts += 1;
+                            ev.zero = true;
+                        }
+                        _ if self.integer(member) => {
+                            ev.casts += 1;
+                            ev.given = true;
+                        }
                         _ => ev.refused = true,
                     }
                 }
@@ -1861,6 +1890,12 @@ impl Pass<'_> {
                             None if self.exact && self.tree.var(reader).is_none() => {}
                             None => ev.refused = true,
                         },
+                        // `index + table`: the address is the pointer.
+                        Op::Bin(BinaryOp::Add, a, b)
+                            if self.address(if *a == member { *b } else { *a }) =>
+                        {
+                            ev.refused = true;
+                        }
                         Op::Bin(..) => {
                             let Some(stepped) = self.step_of(reader, member, &node_of) else {
                                 ev.casts += 1;
@@ -1929,6 +1964,8 @@ impl Pass<'_> {
             group.refused |= ev.refused;
             group.lane |= ev.lane;
             group.lane_free += ev.lane_free;
+            group.zero |= ev.zero;
+            group.given |= ev.given;
         }
         // Arrays of lanes: every access of a group moves one width, and some
         // of them a number.
@@ -1995,7 +2032,10 @@ impl Pass<'_> {
         };
         let mut width_of: HashMap<usize, u16> = HashMap::new();
         for (&root, group) in &groups {
-            if group.refused {
+            // What starts at 0 and only steps from there is an offset, added
+            // to an address each time it is used: as a pointer it would be
+            // null, and C gives a step from null no value.
+            if group.refused || group.zero && !group.given {
                 continue;
             }
             let lane = lanes.get(&root).copied();
