@@ -415,3 +415,78 @@ fn a_type_that_differs_is_kept() {
     assert!(has("type.struct", "lid".to_owned()));
     assert!(has("type.function_signature", pair.new.at("box_area")));
 }
+
+/// The part of a function's name the source gives, whichever compiler
+/// wrote it.
+fn plain_name(name: &str) -> String {
+    let at = name.find("may_").or_else(|| {
+        ["pays", "waits", "walks"]
+            .iter()
+            .find_map(|part| name.find(part))
+    });
+    match at {
+        Some(at) if name.starts_with(['_', '?']) => name[at..]
+            .chars()
+            .take_while(|letter| letter.is_ascii_lowercase() || *letter == '_')
+            .collect(),
+        _ => name.to_owned(),
+    }
+}
+
+#[test]
+fn a_function_a_number_tells_from_its_siblings_is_never_carried_unmarked() {
+    for extension in PAIRS {
+        let pair = Pair {
+            scratch: Scratch::new(&format!("carry-siblings-{extension}")),
+            old: Build::new(&format!("siblings_old.{extension}")),
+            new: Build::new(&format!("siblings_new.{extension}")),
+        };
+        // The compilers' own functions aside.
+        let own = [
+            "trim_", "mix_", "call_", "sum_", "shift_", "may_", "pays", "waits", "walks", "note",
+            "measure", "deliver", "entry",
+        ];
+        let edits: Vec<Value> = pair
+            .old
+            .functions
+            .iter()
+            .filter(|(name, _)| {
+                own.iter().any(|part| plain_name(name).starts_with(part))
+                    && !name.starts_with("??")
+                    && !name.contains("regular")
+            })
+            .map(|(name, _)| {
+                json!({"kind": "function_name", "address": pair.old.at(name),
+                       "value": format!("was_{}", plain_name(name))})
+            })
+            .collect();
+        assert!(edits.len() > 26, "{}", edits.len());
+        pair.annotate(&pair.old, &json!(edits));
+        let reply = pair.carry(&["--list", "carried", "--limit", "256"]);
+        assert!(reply["next_offset"].is_null(), "{reply}");
+        let mut sure = Vec::new();
+        for row in reply["rows"].as_array().unwrap() {
+            let was = row["value"].as_str().unwrap().strip_prefix("was_").unwrap();
+            let is = plain_name(pair.new.name_at(row["new_key"].as_str().unwrap()));
+            assert_eq!(was, is, "{extension}: {row}");
+            sure.push(was.to_owned());
+        }
+        // A number alone tells these from the others, or nothing does.
+        for group in ["trim_", "mix_", "call_", "sum_", "shift_"] {
+            let found = sure.iter().find(|name| name.starts_with(group));
+            assert_eq!(found, None, "{extension}");
+        }
+        for name in ["may_sit", "may_eat", "may_leave", "may_smoke"] {
+            assert!(!sure.iter().any(|sure| sure == name), "{extension} {name}");
+        }
+        // Their own code tells these from the others.
+        for name in ["measure", "pays", "waits"] {
+            assert!(
+                sure.iter().any(|sure| sure == name),
+                "{extension} {name}: {sure:?}"
+            );
+        }
+        // One slot between two such functions is no other's.
+        assert!(sure.iter().any(|name| name == "may_ask"), "{extension}");
+    }
+}

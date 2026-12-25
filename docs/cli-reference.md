@@ -280,12 +280,12 @@ zword annotations-carry <old-path-or-id> <new-path-or-id> [--dry-run] [--no-name
 
 | Entry | Carried | Carried, needs a check | Not carried |
 | --- | --- | --- | --- |
-| Names, comments, signatures and prototypes of a function | identical code and a match that tells the function from all others | the function changed, or its code is the same and something is not proven | no match, or one that only the order in the image, a caller or likeness suggests |
+| Names, comments, signatures and prototypes of a function | identical code, and something other than a number in it tells the function from all others | the function changed, or its code is the same and something is not proven | no match, or one that only the order in the image, a caller or likeness suggests |
 | Comments on an instruction, names and types of variables | as above, at the same instruction or variable | same code, something not proven | the function changed, or the variable is not in the same places of the new pseudocode |
 | Types you declared, notes, tags | always | a note that names an address of the old image | the new build has another value |
 | Globals, vtable sizes, patches, what a debug file gave | | | always |
 
-A function's name is a guess where several functions have the same code, or differ in a member's offset alone, so those need a check or are not carried: `reason` says which, and `reason_texts` what it means. What needs a check has an entry of kind `carry.review` in the new build (`zword annotations <new> --kind carry.review`), with the reason, the old address and value, and the match it rests on. `counts` sums to the number of the old build's entries. `rows` pages the entries that need a check or were not carried, or those of `--list`.
+A function's name is a guess where several functions have the same code, or the same but for numbers: one member or enumeration value inserted before them makes the code of each that of its neighbour. Such a function is carried unmarked only where something else tells it: its name in both builds, an import, a text or a function it refers to that no other of them does, a caller that is told apart itself and refers to matched functions in all the same places, or a virtual table slot between two functions told apart. `reason` says what is missing, and `reason_texts` what it means. What needs a check has an entry of kind `carry.review` in the new build (`zword annotations <new> --kind carry.review`), with the reason, the old address and value, and the match it rests on. `counts` sums to the number of the old build's entries. `rows` pages the entries that need a check or were not carried, or those of `--list`.
 
 ## Build
 

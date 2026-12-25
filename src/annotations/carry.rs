@@ -848,8 +848,8 @@ const REASONS: &[(&str, &str)] = &[
         "the code is the same, but no caller of the old function is matched with a caller of the new one",
     ),
     (
-        "short_code",
-        "a few instructions that another function differs from by a number alone (a member's offset, a slot)",
+        "only_numbers_differ",
+        "another function may be the same code but for its numbers (a member's offset, a size, a constant), and an inserted member makes one the other",
     ),
     (
         "enters_changed_code",
