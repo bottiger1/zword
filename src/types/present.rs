@@ -4869,7 +4869,13 @@ impl Context<'_> {
         // The one value of a variable is a call's result: the enum the
         // callee's prototype returns, where the text declares the
         // variable no wider (every use reads within the result).
-        let called = *self.result_vars.get(ident)?;
+        let values = self.result_enum(*self.result_vars.get(ident)?)?;
+        let width = *self.integer_widths.get(ident)?;
+        (width <= values.size).then_some((values, Some(width)))
+    }
+
+    /// The enum the prototype of the function called at `called` returns.
+    fn result_enum(&self, called: u64) -> Option<EnumValues> {
         let callee = if flow::Stated::signature(self, called).is_some() {
             called
         } else {
@@ -4883,18 +4889,74 @@ impl Context<'_> {
         if folded || self.hidden_return(&signature) != Ok(None) {
             return None;
         }
-        let values = self.enum_of_type(signature.ret.as_ref()?)?;
-        let width = *self.integer_widths.get(ident)?;
-        if width > values.size {
+        Some(EnumValues {
+            from: Some(callee),
+            ..self.enum_of_type(signature.ret.as_ref()?)?
+        })
+    }
+
+    /// The enum of the value `x` a switch selects on by `selector`,
+    /// `start..end` of line `index`, as `x - 2` or as a variable whose one
+    /// value that is, with what added to a label is the constant: a compiler
+    /// counts the rows of its table from the lowest case. The readable view
+    /// shows the switch on `x` (`crate::decompile::switch_text`).
+    fn moved_enum(
+        &self,
+        lines: &[SourceLine],
+        places: &[Vec<own::Place>],
+        index: usize,
+        (start, end): (usize, usize),
+    ) -> Option<(EnumValues, u64)> {
+        if !self.neighbours.is_some_and(|world| world.readable()) {
             return None;
         }
-        Some((
-            EnumValues {
-                from: Some(callee),
-                ..values
-            },
-            Some(width),
-        ))
+        let selector = lines[index].text.get(start..end)?;
+        let (index, start, end) = if is_identifier(selector) {
+            // At most as wide as the enum.
+            if self.integer_widths.get(selector) != Some(&4) {
+                return None;
+            }
+            let given = format!("{selector} = ");
+            let mut found = lines.iter().enumerate().filter_map(|(index, line)| {
+                let at = line.text.find(&given)?;
+                let whole = at == 0 || line.text[..at].ends_with(' ');
+                whole.then_some((index, at + given.len(), line.text.rfind(';')?))
+            });
+            let one = found.next()?;
+            if found.next().is_some() || one.2 < one.1 {
+                return None;
+            }
+            one
+        } else {
+            (index, start, end)
+        };
+        let line = &lines[index];
+        let (length, operator, constant) =
+            crate::decompile::switch_text::split_sum(&line.text[start..end])?;
+        if operator != b'-' {
+            return None;
+        }
+        let end = start + length;
+        if let Some((values, width, at)) = self.enum_operand(line, &places[index], end)
+            && at == start
+            && values.size == 4
+            && width.is_none_or(|width| width == 4)
+        {
+            return Some((values, constant));
+        }
+        // The result of a call.
+        let token = line.tokens.iter().find(|token| {
+            let at = token.start as usize;
+            matches!(token.entity, Some(EntityRef::Address { .. }))
+                && (at == start || cast_before(&line.text, at) == Some((4, start)))
+                && argument_list(&line.text, at + usize::from(token.len))
+                    .is_some_and(|(_, close)| close + 1 == end)
+        })?;
+        let Some(EntityRef::Address { address }) = token.entity else {
+            return None;
+        };
+        let values = self.result_enum(address)?;
+        (values.size == 4).then_some((values, constant))
     }
 
     /// The enum of the operand that ends at `end` of `text` (`dir`,
@@ -4947,6 +5009,8 @@ impl Context<'_> {
         // Open switches on an enum: the selector and the brace depth of
         // their case labels.
         let mut switches: Vec<(Option<Selector>, usize)> = Vec::new();
+        // The enum of a switch the readable view shows on another value.
+        let mut moved: Vec<Option<(EnumValues, u64)>> = Vec::new();
         let mut depth = 0usize;
         let taken = self.taken_names(lines);
         for (index, line) in lines.iter().enumerate() {
@@ -4954,6 +5018,7 @@ impl Context<'_> {
             let code = text.find("//").map_or(text, |at| &text[..at]);
             let trimmed = code.trim();
             let mut found: Vec<(usize, usize, String)> = Vec::new();
+            let mut notes: Vec<(usize, String)> = Vec::new();
             // The integer literals of the line's code: digits that start a
             // word, outside its strings.
             let strings: Vec<(usize, usize)> = line
@@ -5007,6 +5072,23 @@ impl Context<'_> {
                             if label && ends && *at_depth == depth =>
                         {
                             values.name(value, *width).map(|name| (name, values.from))
+                        }
+                        Some((None, at_depth)) if label && ends && *at_depth == depth => {
+                            if let Some(Some((values, by))) = moved.last()
+                                && let Some(value) = value.checked_add(*by)
+                                && let Some(name) = values
+                                    .name(value, Some(4))
+                                    .filter(|name| !name.starts_with('('))
+                                && !taken.contains(&name)
+                            {
+                                if let Some(callee) = values.from {
+                                    self.result_enums.borrow_mut().insert(callee);
+                                    self.note_unseen_fold(callee);
+                                }
+                                let note = crate::decompile::switch_text::label_note(&name, value);
+                                notes.push((end, note));
+                            }
+                            None
                         }
                         _ => None,
                     }
@@ -5077,6 +5159,16 @@ impl Context<'_> {
                 });
                 line_edits.sort_by_key(|edit| (edit.start, edit.end));
             }
+            for (at, text) in notes {
+                edits[index].push(LineEdit {
+                    start: at,
+                    end: at,
+                    was: String::new(),
+                    text,
+                    kind: "enumerator",
+                });
+                edits[index].sort_by_key(|edit| (edit.start, edit.end));
+            }
             // A switch opens here: its labels are one level in.
             let opens = code.matches('{').count();
             let closes = code.matches('}').count();
@@ -5090,6 +5182,10 @@ impl Context<'_> {
                     .enum_operand(line, &places[index], end)
                     .filter(|(_, _, operand_start)| *operand_start == start)
                     .map(|(values, width, _)| (values, width));
+                moved.push(match operand {
+                    None => self.moved_enum(lines, places, index, (start, end)),
+                    Some(_) => None,
+                });
                 switches.push((operand, depth + 1));
             }
             depth = (depth + opens).saturating_sub(closes);
@@ -5098,6 +5194,7 @@ impl Context<'_> {
                 .is_some_and(|(_, at_depth)| *at_depth > depth)
             {
                 switches.pop();
+                moved.pop();
             }
         }
     }
