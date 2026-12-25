@@ -847,6 +847,41 @@ def callee_shim(proto, address, target, cname, typed=False):
     return f"static uint64_t t1c_{cname}({formals}) {{\n    " + "\n    ".join(body) + "\n}\n"
 
 
+def prototype_results(body, protos):
+    """In a typed unit, a call inside an expression has the type its
+    prototype says, as it does for a reader with the debug information:
+    `(int64_t)k_d(d, 1)` converts the `double` of XMM0. A call that is the
+    whole of what a statement assigns, returns or runs stays the register
+    the text's own declaration says it is, so that a text that takes RAX for
+    a `double` still differs. Returns the body and the names so called."""
+    out, at, named = [], 0, set()
+    masked = zt.mask_strings(body)
+    for m in re.finditer(r"\bt1c_(\w+)\(", masked):
+        proto = protos.get(m.group(1))
+        if proto is None or not (proto.ret.floating or proto.ret.kind == "i"):
+            continue
+        before, after = masked[:m.start()].rstrip(), masked[zt.matching(masked, m.end() - 1) + 1:].lstrip()
+        assigned = before.endswith("=") and before[-2:-1] not in ("=", "!", "<", ">")
+        whole = after.startswith(";") and (assigned or before.endswith((";", "{", "}"))
+                                           or re.search(r"\breturn$", before))
+        if whole:
+            continue
+        out.append(body[at:m.start()] + f"t1p_{m.group(1)}(")
+        at = m.end()
+        named.add(m.group(1))
+    return "".join(out) + body[at:], named
+
+
+def prototype_shim(proto, cname):
+    """t1p_<cname>: t1c_<cname> with the result its prototype states."""
+    formals = ", ".join(f"uint128_t b{i}" for i in range(len(proto.params))) or "void"
+    call = f"t1c_{cname}({', '.join(f'b{i}' for i in range(len(proto.params)))})"
+    value = f"({proto.ret.c()}){call}"
+    if proto.ret.floating:
+        value = f"({call}, t1_as_{'float' if proto.ret.kind == 'f' else 'double'}(t1_last_xmm0))"
+    return f"static {proto.ret.c()} t1p_{cname}({formals}) {{ return {value}; }}\n"
+
+
 def unused_unknown(proto, target, args, notes):
     """`args` with each `?` the callee takes no parameter for replaced by 0:
     the text claims nothing for it, and the callee never reads it. A `?` at
@@ -1180,6 +1215,9 @@ def translate(text, proto, target, index, protos, syms, renames=None, types=None
                 return f"return ({call}, (uint128_t)t1_last_xmm0);"
             return f"return T1_LANE({value});"
         body = zt.sub_code(r"\breturn\b([^;]*[^;\s][^;]*);", lane, body)
+    typed_calls = set()
+    if types is not None:
+        body, typed_calls = prototype_results(body, protos)
     returns = re.findall(r"\breturn\b([^;]*);", zt.mask_strings(body))
     forwards = bool(returns) and all(re.match(r"\s*(t1c_\w+|\(zr_stop)\(", r) and
                                      zt.matching(r.strip(), r.strip().index("(")) == len(r.strip()) - 1
@@ -1190,6 +1228,8 @@ def translate(text, proto, target, index, protos, syms, renames=None, types=None
     for target_name in sorted(called):
         p = protos.get(target_name) or rt_proto(target_name)
         shims.append(callee_shim(p, syms[target_name][0], target, target_name, types is not None))
+        if target_name in typed_calls:
+            shims.append(prototype_shim(p, target_name))
     head = f"static {rtype} t1b_{index}({plist}) {{"
     pairs = [PAIR_STRUCTS[n][2] for n in sorted(PAIR_STRUCTS)]
     src = ["#include \"zr_runtime.h\"", "#include \"zword.h\"", "#include \"t1dec.h\"", types or "", *pairs, before,

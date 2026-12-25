@@ -219,7 +219,7 @@ impl Reader<'_> {
                 .map(|member| member.ty);
         };
         let context = self.body.context;
-        if context.result_differs(callee) {
+        if context.result_differs(callee) || !context.result_stated(callee) {
             return None;
         }
         let rest = value[close(value, open)? + 1..].trim_end();

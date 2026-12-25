@@ -42,6 +42,19 @@ impl Context<'_> {
             .is_some_and(|entry| store::unpack(&entry.value)["folded_return_differs"] == true)
     }
 
+    /// Whether the debug information or a user states what the function at
+    /// `callee` returns, so that whoever has them can read the type of a
+    /// call that no declaration names. What another tool's export says, and
+    /// debug information forced on another build, is no such statement.
+    pub(super) fn result_stated(&self, callee: u64) -> bool {
+        let callee = self.bound_callees.get(&callee).copied().unwrap_or(callee);
+        match (self.set).get(store::SIGNATURE, &annotations::address_key(callee)) {
+            Some(entry) => stated_type(self.set, &store::unpack(&entry.value)),
+            // The name the debug information decorates.
+            None => (self.public_prototype(callee)).is_some_and(|stated| stated.ret.is_some()),
+        }
+    }
+
     fn result_place(
         &mut self,
         (text, code): (&str, &str),
@@ -159,10 +172,36 @@ impl Context<'_> {
     }
 }
 
+/// Whether the prototype `value` is one the debug information of this build
+/// or a user states.
+fn stated_type(set: &AnnotationSet, value: &Value) -> bool {
+    matches!(
+        store::provenance(set, value),
+        store::DECLARED | store::DEBUG_INFO
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::{entry, flagged_texts, set, shown_lines};
     use super::*;
+
+    /// The type of `(int64_t)scale(d)` is in a user's prototype, and not in
+    /// one of another tool's, nor of a debug file the set has no record of.
+    #[test]
+    fn a_result_is_stated_by_a_user_and_not_by_a_guess() {
+        let set = set();
+        let (name, sig) = c::parse_prototype(
+            "double scale(double d)",
+            &Abi::SYSV_X86_64,
+            &store::SetResolver::new(&set),
+        )
+        .unwrap();
+        let from = |source| stated_type(&set, &store::signature_to_json(Some(&name), &sig, source));
+        assert!(from(store::DECLARED));
+        assert!(!from(store::IMPORTED));
+        assert!(!from(store::DEBUG_INFO));
+    }
 
     /// `f(x)->state = 5;` is `mov dword [rax+4], 5` after `call f`: a load
     /// or store of the bytes of one member through what `f` returns is that
