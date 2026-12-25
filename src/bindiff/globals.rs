@@ -15,21 +15,28 @@
 //! [`super::places`]). That alone is no proof. What code reads or writes at
 //! the very address is.
 //!
+//! A function that changed is not compared operand by operand, but asked all the
+//! same: it may still use the variable that the others left.
+//!
 //! The virtual table of a class is where the type information of the class
-//! says, too. Only a name of its own in both builds (see
+//! says, too, if the name of the class is of listed parts, the class has as many
+//! tables as before and their functions are matched. Only a name of its own in both builds (see
 //! [`super::own_name`]) carries without a mark, and only where the code agrees.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::{Value, json};
 
 use super::{
     Prepared,
     carry::MovedMember,
-    features::{Features, Function, Isa, RefKind, Reference, is_thread_local},
-    own_name,
+    features::{
+        Features, Function, Isa, RefKind, Reference, is_thread_local, locator_material,
+        mapped_bytes, type_name,
+    },
+    listed_name, own_name,
     places::{self, Taken},
-    proof::{ClassTables, class_tables},
+    proof::{ClassTable, ClassTables, class_tables},
     shifts,
 };
 use crate::image::Image;
@@ -38,6 +45,8 @@ use crate::image::Image;
 pub(crate) const USES_PROVE_IT: &str = "proven_by_uses";
 /// The reason of one with a name of its own in both builds that no use shows.
 pub(crate) const NAME_WITHOUT_USE: &str = "name_without_use";
+/// The reason of a type of one with a name of its own whose size no file says.
+pub(crate) const SIZE_NOT_SHOWN: &str = "size_not_shown";
 /// The reason of a virtual table that the name of its class proves.
 pub(crate) const CLASS_PROVES_IT: &str = "proven_by_class";
 
@@ -45,8 +54,12 @@ pub(crate) const CLASS_PROVES_IT: &str = "proven_by_class";
 const MAX_READ: usize = 16;
 /// Addresses named where the uses do not agree.
 const MAX_CANDIDATES: usize = 8;
-/// Places before and behind one that are looked at for its order.
-const MAX_BESIDE: usize = 8;
+/// Runs of places before and behind one that are looked at for its order.
+const MAX_BESIDE: usize = 16;
+/// Relative relocations read for the names of the classes.
+const MAX_RELOCATIONS: usize = 1 << 24;
+/// Bytes of a class name.
+const MAX_NAME: u64 = 4096;
 /// What stands before the first slot of a virtual table: the offset to the
 /// top and the type information.
 const HEADER: u64 = 16;
@@ -81,6 +94,8 @@ pub(crate) struct Place {
     pub candidates: Vec<u64>,
     /// How many functions say what.
     pub uses: Option<Value>,
+    /// Whether both files show the same size of the object.
+    pub sized: bool,
 }
 
 impl Place {
@@ -108,12 +123,21 @@ pub(super) struct Globals {
     uses: HashMap<u64, Vec<Seen>>,
     /// The old place whose uses lead to a new one, `None` for several.
     came: HashMap<u64, Option<u64>>,
-    /// Where the places are that all pairs which read or write them put at one
-    /// address of the new build.
-    order: BTreeMap<u64, u64>,
+    /// Where each place is that any pair uses, however it does.
+    order: BTreeMap<u64, Vec<u64>>,
+    /// The same in runs of places that moved alike, as the members of an object
+    /// do: the first and the last old one, and the first and the last new one.
+    runs: Vec<[u64; 4]>,
+    /// The places that the pairs which are not compared use, in either build.
+    apart: Vec<[Vec<u64>; 2]>,
+    /// Those pairs, by the old place and by the new one.
+    apart_at: [HashMap<u64, Vec<u32>>; 2],
     /// Whether nothing but a proof is asked of a pair, by pair.
     clean: Vec<bool>,
     tables: [ClassTables; 2],
+    /// The classes of the old tables that a name of listed parts, as many
+    /// tables and the same bases in both builds tell.
+    classes: HashSet<ClassTable>,
     /// The slots of virtual tables each function is in.
     slots: [HashMap<u64, BTreeSet<usize>>; 2],
 }
@@ -153,6 +177,114 @@ fn use_of(old: &Reference, new: &Reference) -> Option<Use> {
     })
 }
 
+/// The data a function names, in order.
+fn data_of(features: &Features, function: &Function) -> Vec<u64> {
+    let references = features.references_of(function).iter();
+    let mut data: Vec<u64> = references
+        .filter(|one| !matches!(one.kind, RefKind::Call | RefKind::Jump))
+        .map(|one| one.target)
+        .filter(|target| !is_thread_local(*target))
+        .collect();
+    data.sort_unstable();
+    data.dedup();
+    data
+}
+
+/// Where in their object the tables of each class lie, all that the file holds
+/// and not only those the code names: by the address of the class's type
+/// information, in order.
+fn all_tables(image: &Image, base: u64, pointers: &HashMap<u64, u64>) -> HashMap<u64, Vec<i64>> {
+    let mut tables: HashMap<u64, Vec<i64>> = HashMap::new();
+    if image.info.format == "elf" {
+        // A table is the offset to the top, the type information and slots.
+        for (at, info) in pointers {
+            let Some(top) = at.checked_sub(8).filter(|top| !pointers.contains_key(top)) else {
+                continue;
+            };
+            let Ok(top) = <[u8; 8]>::try_from(mapped_bytes(image, top, *at)) else {
+                continue;
+            };
+            let top = i64::from_le_bytes(top);
+            if (-(1 << 24)..=0).contains(&top) {
+                tables.entry(*info).or_default().push(top);
+            }
+        }
+    } else {
+        // Each has a locator, which says where itself is.
+        for (start, end) in image.section_ranges() {
+            if image.is_executable_address(start) {
+                continue;
+            }
+            let bytes = mapped_bytes(image, start, end);
+            for at in (0..bytes.len().saturating_sub(23)).step_by(4) {
+                let word = |field: usize| {
+                    let bytes = &bytes[at + field * 4..][..4];
+                    u32::from_le_bytes(bytes.try_into().expect("four bytes"))
+                };
+                let here = start + at as u64;
+                if word(0) == 1 && here.checked_sub(base) == Some(u64::from(word(5))) {
+                    let info = base.wrapping_add(u64::from(word(3)));
+                    tables.entry(info).or_default().push(i64::from(word(1)));
+                }
+            }
+        }
+    }
+    for offsets in tables.values_mut() {
+        offsets.sort_unstable();
+    }
+    tables
+}
+
+/// The classes whose tables a build has at each offset in the object, with what
+/// says that it is the same class: the name, where it is of listed parts, its
+/// tables, and where the file has them, its bases.
+fn classes(image: &Image, tables: &ClassTables) -> HashMap<ClassTable, (Vec<u8>, Vec<i64>)> {
+    let elf = image.info.format == "elf";
+    let mut pointers = HashMap::new();
+    if elf {
+        let Ok((relative, false)) = image.elf_relative_relocations(MAX_RELOCATIONS) else {
+            return HashMap::new();
+        };
+        pointers.extend(relative);
+        pointers.extend(image.elf_defined_symbol_slots(MAX_RELOCATIONS));
+    }
+    let base = image.base_and_tls().0;
+    let all = all_tables(image, base, &pointers);
+    let word = |at: u64| -> Option<u64> {
+        if let Some(target) = pointers.get(&at) {
+            return Some(*target);
+        }
+        let bytes = mapped_bytes(image, at, at.checked_add(8)?);
+        Some(u64::from_le_bytes(bytes.try_into().ok()?))
+    };
+    let class = |table: u64| -> Option<(Vec<u8>, Vec<i64>)> {
+        let info = word(table.checked_sub(8)?)?;
+        if !elf {
+            let descriptor = mapped_bytes(image, info.checked_add(12)?, info.checked_add(16)?);
+            let descriptor = u32::from_le_bytes(descriptor.try_into().ok()?);
+            let descriptor = base.checked_add(u64::from(descriptor))?;
+            let mut name = type_name(image, descriptor)?;
+            name.pop();
+            if !listed_name::msvc_class(std::str::from_utf8(&name).ok()?) {
+                return None;
+            }
+            return Some((
+                locator_material(image, base, info)?,
+                all.get(&descriptor)?.clone(),
+            ));
+        }
+        let name = word(info.checked_add(8)?)?;
+        let mut name = mapped_bytes(image, name, name.checked_add(MAX_NAME)?);
+        name.truncate(name.iter().position(|byte| *byte == 0)?);
+        listed_name::itanium_class(std::str::from_utf8(&name).ok()?)
+            .then(|| Some((name, all.get(&info)?.clone())))?
+    };
+    tables
+        .iter()
+        .filter_map(|(at, (key, _))| Some((*key, class(*at)?)))
+        .collect()
+}
+
 impl Globals {
     /// `judged` says of each pair whether it was relied on (`None` where
     /// not), and whether nothing but a proof is asked of it.
@@ -160,16 +292,25 @@ impl Globals {
         let features = [&prepared.old_features, &prepared.new_features];
         let mut uses: HashMap<u64, Vec<Seen>> = HashMap::new();
         let mut came: HashMap<u64, Option<u64>> = HashMap::new();
+        let mut apart: Vec<[Vec<u64>; 2]> = Vec::new();
+        let mut apart_at = [HashMap::new(), HashMap::new()];
         for (at, pair) in prepared.diff.pairs.iter().enumerate() {
-            if judged[at].is_none() {
-                continue;
-            }
             let functions = [
                 &features[0].functions[pair.old as usize],
                 &features[1].functions[pair.new as usize],
             ];
             // The same instructions, their numbers aside.
-            if features[0].loose_of(functions[0]) != features[1].loose_of(functions[1]) {
+            if judged[at].is_none()
+                || features[0].loose_of(functions[0]) != features[1].loose_of(functions[1])
+            {
+                let data = [0, 1].map(|side| data_of(features[side], functions[side]));
+                for (at, data) in apart_at.iter_mut().zip(&data) {
+                    for place in data {
+                        let pairs: &mut Vec<u32> = at.entry(*place).or_default();
+                        pairs.push(apart.len() as u32);
+                    }
+                }
+                apart.push(data);
                 continue;
             }
             let olds = by_instruction(features[0], functions[0]);
@@ -199,16 +340,31 @@ impl Globals {
             }
         }
         let clean: Vec<bool> = judged.iter().map(|judged| *judged == Some(true)).collect();
-        let order = uses.iter().filter_map(|(old, seen)| {
-            let mut exact = seen
-                .iter()
-                .filter(|seen| seen.kind == Use::Exact)
-                .map(|seen| seen.new);
-            let new = exact.next()?;
-            exact.all(|other| other == new).then_some((*old, new))
+        let order = uses.iter().map(|(old, seen)| {
+            let mut news: Vec<u64> = seen.iter().map(|seen| seen.new).collect();
+            news.sort_unstable();
+            news.dedup();
+            (*old, news)
         });
-        let order = order.collect();
+        let order: BTreeMap<u64, Vec<u64>> = order.collect();
+        let mut runs: Vec<[u64; 4]> = Vec::new();
+        for (old, news) in &order {
+            let (first, last) = (news[0], news[news.len() - 1]);
+            match runs.last_mut() {
+                Some(run)
+                    if first == last
+                        && run[1] - run[0] == run[3].wrapping_sub(run[2])
+                        && first.wrapping_sub(*old) == run[2].wrapping_sub(run[0]) =>
+                {
+                    (run[1], run[3]) = (*old, first);
+                }
+                _ => runs.push([*old, *old, first, last]),
+            }
+        }
         let tables = [0, 1].map(|side| class_tables(images[side], features[side]));
+        let named = [0, 1].map(|side| classes(images[side], &tables[side]));
+        let same = (named[0].iter()).filter(|(class, says)| named[1].get(class) == Some(says));
+        let classes = same.map(|(class, _)| *class).collect();
         let slots = [0, 1].map(|side: usize| {
             let mut slots: HashMap<u64, BTreeSet<usize>> = HashMap::new();
             for (_, functions) in tables[side].values() {
@@ -222,8 +378,12 @@ impl Globals {
             uses,
             came,
             order,
+            runs,
+            apart,
+            apart_at,
             clean,
             tables,
+            classes,
             slots,
         }
     }
@@ -277,13 +437,13 @@ impl Globals {
     }
 
     /// Whether every slot of two tables holds the two functions of one pair
-    /// that was relied on.
+    /// that needs no look of its own.
     fn same_functions(
         &self,
         prepared: &Prepared,
         old: u64,
         new: u64,
-        relied: &dyn Fn(usize) -> bool,
+        settled: &dyn Fn(usize) -> bool,
     ) -> bool {
         let ordinal = |side: usize, address: u64| {
             let index = [&prepared.old_index, &prepared.new_index][side];
@@ -302,25 +462,21 @@ impl Globals {
                 .is_some_and(|(old, new)| {
                     pairs
                         .binary_search_by_key(&old, |pair| pair.old)
-                        .is_ok_and(|at| pairs[at].new == new && relied(at))
+                        .is_ok_and(|at| pairs[at].new == new && settled(at))
                 })
         })
     }
 
-    /// [`Self::same_functions`] for what [`Self::by_class`] found.
-    fn is_same_table(
+    /// Whether the class proves that a table is that of the other build: by a
+    /// name that tells it, its tables, and the functions in this one.
+    fn is_proven(
         &self,
         prepared: &Prepared,
-        old: u64,
-        new: u64,
-        relied: &dyn Fn(usize) -> bool,
+        [old, new]: [u64; 2],
+        settled: &dyn Fn(usize) -> bool,
     ) -> bool {
-        let before = if self.tables[0].contains_key(&old) {
-            0
-        } else {
-            HEADER
-        };
-        self.same_functions(prepared, old + before, new + before, relied)
+        self.classes.contains(&self.tables[0][&old].0)
+            && self.same_functions(prepared, old, new, settled)
     }
 
     /// The group of virtual tables that starts at `start` and is `size` bytes
@@ -329,7 +485,7 @@ impl Globals {
         &self,
         prepared: &Prepared,
         (start, size): (u64, u64),
-        relied: &dyn Fn(usize) -> bool,
+        settled: &dyn Fn(usize) -> bool,
         image: &Image,
     ) -> Place {
         let changed = Place::none("class_table_changed");
@@ -367,7 +523,7 @@ impl Globals {
         let same = olds.iter().zip(&news);
         let same = same
             .into_iter()
-            .all(|(old, new)| self.same_functions(prepared, *old, *new, relied));
+            .all(|(old, new)| self.is_proven(prepared, [*old, *new], settled));
         Place {
             reason: if same {
                 CLASS_PROVES_IT
@@ -380,12 +536,69 @@ impl Globals {
     }
 
     /// Whether a place beside it is on the other side of `new`: two functions
-    /// that exchanged their variables use one each, as before.
+    /// that exchanged their variables use one each, as before. One whose uses
+    /// do not agree speaks against it only if they all are on the other side.
     fn is_exchanged(&self, old: u64, new: u64) -> bool {
-        let before = self.order.range(..old).rev().take(MAX_BESIDE);
-        let after = self.order.range(old..).filter(|(at, _)| **at != old);
-        before.into_iter().any(|(_, other)| *other >= new)
-            || after.take(MAX_BESIDE).any(|(_, other)| *other <= new)
+        let before = self.runs.partition_point(|run| run[1] < old);
+        let after = self.runs.partition_point(|run| run[0] <= old);
+        let beside = self.runs[..before].iter().rev().take(MAX_BESIDE);
+        beside.into_iter().any(|run| run[2] > new)
+            || (self.runs[after..].iter().take(MAX_BESIDE)).any(|run| run[3] < new)
+    }
+
+    /// What the functions that changed say of `old` being at `new`: how many
+    /// use it there, how many use another place in its stead, and how many do
+    /// not show which.
+    fn asked(&self, prepared: &Prepared, old: u64, new: u64) -> [usize; 3] {
+        let kind = |side: usize, address: u64| {
+            let features = [&prepared.old_features, &prepared.new_features][side];
+            let place = features.place_any(address);
+            place.map(|place| (place.writable, place.text))
+        };
+        let alike = |left: Option<(bool, bool)>, right: Option<(bool, bool)>| {
+            left.zip(right).is_none_or(|(left, right)| left == right)
+        };
+        let goes = |old: &u64, news: &[u64]| {
+            let there = self.order.get(old);
+            there.is_some_and(|there| there.iter().any(|at| news.binary_search(at).is_ok()))
+        };
+        let this = kind(0, old);
+        let [mut here, mut elsewhere, mut unknown] = [0; 3];
+        for pair in self.apart_at[0].get(&old).into_iter().flatten() {
+            let [olds, news] = &self.apart[*pair as usize];
+            if news.binary_search(&new).is_ok() {
+                here += 1;
+                continue;
+            }
+            // A place that no other one it used accounts for.
+            let instead = news.iter().any(|place| {
+                alike(this, kind(1, *place))
+                    && !olds.iter().any(|other| {
+                        *other != old
+                            && self
+                                .order
+                                .get(other)
+                                .is_some_and(|there| there.contains(place))
+                    })
+            });
+            *if instead {
+                &mut elsewhere
+            } else {
+                &mut unknown
+            } += 1;
+        }
+        // Those that use the new place and had another one for it.
+        for pair in self.apart_at[1].get(&new).into_iter().flatten() {
+            let [olds, news] = &self.apart[*pair as usize];
+            if olds.binary_search(&old).is_err()
+                && olds
+                    .iter()
+                    .any(|other| alike(this, kind(0, *other)) && !goes(other, news))
+            {
+                elsewhere += 1;
+            }
+        }
+        [here, elsewhere, unknown]
     }
 
     /// Where the place at `address` of the old build is.
@@ -394,7 +607,7 @@ impl Globals {
         prepared: &Prepared,
         names: [&own_name::Globals; 2],
         address: u64,
-        relied: &dyn Fn(usize) -> bool,
+        settled: &dyn Fn(usize) -> bool,
         images: [&Image; 2],
     ) -> Place {
         let seen = self.uses.get(&address).map_or(&[][..], Vec::as_slice);
@@ -424,7 +637,16 @@ impl Globals {
             } += 1;
         }
         let elf = images[0].info.format == "elf";
-        let class = self.by_class(address, elf);
+        // The table of the class, and whether that proves it.
+        let by_class = self.by_class(address, elf);
+        let class = by_class.filter(|new| {
+            let start = [address, address.wrapping_add(HEADER)];
+            let start = start.into_iter().find(|at| self.tables[0].contains_key(at));
+            start.is_some_and(|start| {
+                let new = new.wrapping_add(start - address);
+                self.is_proven(prepared, [start, new], settled)
+            })
+        });
         let named = own_name::objects(names, address);
         let mut places: BTreeSet<u64> = votes.keys().copied().collect();
         places.extend(class);
@@ -436,8 +658,13 @@ impl Globals {
             .next()
             .map(|(new, _)| *new)
             .filter(|_| best.next().is_none());
-        let found = named.first().map(|(new, _)| *new).or(class).or(by_votes);
-        let uses = (!votes.is_empty()).then(|| {
+        let by_name = named.first().map(|(new, _)| *new);
+        let mut found = by_name.or(class).or(by_votes);
+        if votes.is_empty() {
+            found = found.or(by_class);
+        }
+        let asked = found.map_or([0; 3], |new| self.asked(prepared, address, new));
+        let uses = (!votes.is_empty() || asked != [0; 3]).then(|| {
             let of = |new: Option<u64>| {
                 new.and_then(|new| votes.get(&new))
                     .copied()
@@ -449,6 +676,11 @@ impl Globals {
                 "functions": all.map(sum).sum::<usize>(),
                 "here": sum(&here),
                 "reads_or_writes": here.proven + here.marked,
+                "changed_functions": {
+                    "here": asked[0],
+                    "elsewhere": asked[1],
+                    "not_readable": asked[2],
+                },
             })
         });
         // The new place is that of another old one by name, or of several by
@@ -472,28 +704,30 @@ impl Globals {
             };
         };
         let votes = votes.get(&found).copied().unwrap_or_default();
+        let other_size = named.iter().any(|(_, same)| *same == Some(false));
         let reason = if places.len() > 1
+            || asked[1] > 0
             || (self.came.get(&found)).is_some_and(|from| *from != Some(address))
         {
             "uses_disagree"
-        } else if named.iter().any(|(_, same)| !same) || is_other(prepared, address, found) {
+        } else if other_size || is_other(prepared, address, found) {
             "global_changed"
         } else if !named.is_empty() && votes.proven + votes.marked > 0 {
             ""
         } else if !named.is_empty() {
             NAME_WITHOUT_USE
-        } else if class.is_some_and(|new| self.is_same_table(prepared, address, new, relied)) {
-            CLASS_PROVES_IT
-        } else if class.is_none() && votes.proven > 0 && self.is_exchanged(address, found) {
+        } else if self.is_exchanged(address, found) {
             "order_changed"
+        } else if class.is_some() {
+            CLASS_PROVES_IT
         } else if votes.proven > 0 {
             USES_PROVE_IT
-        } else if class.is_some() {
-            "class_table_changed"
         } else if votes.marked > 0 {
             "used_by_marked_functions"
-        } else {
+        } else if votes.taken > 0 {
             "only_address_taken"
+        } else {
+            "class_table_changed"
         };
         places.remove(&found);
         Place {
@@ -501,6 +735,7 @@ impl Globals {
             address: Some(found),
             candidates: places.into_iter().take(MAX_CANDIDATES).collect(),
             uses,
+            sized: named.iter().any(|(_, same)| *same == Some(true)),
         }
     }
 

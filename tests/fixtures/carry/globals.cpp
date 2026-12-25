@@ -2,6 +2,7 @@
 // them shows. Where each is comes from the symbols before strip, and from the
 // map file of the DLL (globals.txt). In the order of the cases; the last one
 // (-DNAMED) is a library of its own.
+#include <new>
 #ifdef _MSC_VER
 #define NI __declspec(noinline)
 #define EX extern "C" __declspec(dllexport)
@@ -114,6 +115,49 @@ EX int dim_lamp(Lamp *lamp, int by) { return lamp->fade(by + 4) + 0x888; }
 #ifndef NEXT
 EX int retired(int by) { return (by << 3) % 1021 + (by | 0x3003); }
 #endif
+
+// 12. Two functions exchange the arrays that they go through in a loop.
+static volatile int ring_first[36];
+static volatile int ring_second[36];
+EX void ring_fill(int to) { volatile int *at = V(ring_first, ring_second); for (int i = 0; i < 36; i++) at[i] = at[i] * 3 + to; }
+EX void ring_flip(int to) { volatile int *at = V(ring_second, ring_first); for (int i = 0; i < 36; i++) at[i] = at[i] * 5 ^ to; }
+
+// 13. One function has a new variable; two that changed keep the old one.
+static volatile int kept_shots = 61;
+#ifdef NEXT
+static volatile int round_shots = 62;
+#endif
+EX int shots_of(int by) { return V(kept_shots, round_shots) * by + 0x4a4; }
+EX int shots_seen(int by) { int all = kept_shots + by * 0x5b5; if (all > V(100, 200)) all -= V(0, by >> 1); return all; }
+EX void shots_in(int to) { kept_shots = to; V(, if (to > 7) kept_shots = to * 3;) }
+
+// 14. The functions of a class change places in its table.
+struct Twin { V(virtual int left(int); virtual int right(int);, virtual int right(int); virtual int left(int);) int heat; };
+int Twin::left(int by) { return heat * 5 + by; }
+int Twin::right(int by) { return heat * 5 + by * 2; }
+EX void twin_make(void *at) { Twin *twin = new (at) Twin; twin->heat = 6; }
+
+// 15. Another class of the name in a namespace without one.
+namespace {
+#ifndef NEXT
+struct Hidden { virtual int run(int by) { return count * by + 0x3331; } virtual int stop(int by) { return count - by * 7; } virtual int state() { return count; } int count; };
+#else
+struct Hidden { virtual int feed(int by) { return (count ^ by) % 1013; } virtual int drain(int by) { for (int i = 0; i < count; i++) by += i * by; return by; } virtual int level() { return count; } int count; };
+#endif
+}
+EX void hidden_make(void *at) { Hidden *made = new (at) Hidden; made->count = V(3, 4); }
+
+// 16. A class gets a second base, and with it a second table.
+struct Named { virtual int name(int) = 0; int tag; };
+struct Drawn { virtual int draw(int); int ink; };
+int Drawn::draw(int by) { return ink % (by | 9); }
+#ifdef NEXT
+struct Tree : Named, Drawn { int name(int) override; };
+#else
+struct Tree : Named { int name(int) override; };
+#endif
+int Tree::name(int by) { return (tag ^ by) * 0x1d1d + 0x2e2e; }
+EX void tree_make(void *at) { Tree *tree = new (at) Tree; tree->tag = 8; }
 #else
 // 11. With a name in both files: used alike, of another size, and exchanged.
 VAR own_speed = 41;

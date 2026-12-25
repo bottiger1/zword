@@ -1332,6 +1332,11 @@ fn variables_become(library: &str, extension: &str, expected: &[(&str, &str, &st
 #[test]
 fn a_variable_is_where_the_code_that_uses_it_says() {
     for extension in PAIRS {
+        let taken = if extension == "so" {
+            "class_table_changed"
+        } else {
+            "only_address_taken"
+        };
         variables_become(
             "globals",
             extension,
@@ -1346,6 +1351,21 @@ fn a_variable_is_where_the_code_that_uses_it_says() {
                 ("grown_panel", "likely", "proven_by_uses"),
                 ("gone_count", "not_carried", "no_use"),
                 ("moved_mark", "not_carried", "no_use"),
+                ("ring_first", "check", "order_changed"),
+                ("ring_second", "check", "order_changed"),
+                // Two changed functions still use the old one.
+                ("kept_shots", "check", "uses_disagree"),
+                // The code takes the address of the slots, where the table of
+                // the DLL starts. That of the library goes to the table of a
+                // class with a name through the global offset table, and only
+                // the class says where that of the other one is.
+                if extension == "so" {
+                    ("Twin", "likely", "proven_by_uses")
+                } else {
+                    ("Twin", "check", taken)
+                },
+                ("Hidden", "check", taken),
+                ("Tree", "check", "class_table_changed"),
                 // The code of the library goes to its tables through the global
                 // offset table; that of the DLL never does.
                 if extension == "so" {
@@ -1382,6 +1402,43 @@ fn a_variable_with_a_name_of_its_own_needs_a_use_that_agrees() {
                 },
             ],
         );
+    }
+}
+
+#[test]
+fn a_type_of_a_variable_needs_a_size_that_the_files_show() {
+    for (extension, speed, grown) in [
+        ("so", (None, None), (Some("check"), Some("global_changed"))),
+        // An export of a DLL has no size.
+        (
+            "dll",
+            (Some("likely"), Some("size_not_shown")),
+            (Some("likely"), Some("size_not_shown")),
+        ),
+    ] {
+        let [old, new] = ["old", "new"].map(|at| format!("globals_named_{at}.{extension}"));
+        let pair = Pair {
+            scratch: Scratch::new(&format!("carry-global-size-{extension}")),
+            old: Build::new(&old),
+            new: Build::new(&new),
+            named: true,
+        };
+        let (olds, news) = (variables(&old), variables(&new));
+        for (name, ty) in [("own_speed", "int"), ("own_grown", "int[2]")] {
+            let args = ["types-apply", &pair.old.path, "--address", &olds[name]];
+            let reply = pair.run(&[&args[..], &["--global", "--type", ty]].concat());
+            assert_eq!(reply["status"], "applied", "{reply}");
+        }
+        let mut rows = pair.carry(&["--dry-run", "--list", "carried"])["rows"].clone();
+        let rows = rows.as_array_mut().unwrap();
+        let check = pair.carry(&["--dry-run", "--list", "check"]);
+        rows.extend(check["rows"].as_array().unwrap().iter().cloned());
+        for (name, (level, reason)) in [("own_speed", speed), ("own_grown", grown)] {
+            let row = rows.iter().find(|row| row["key"] == olds[name]).unwrap();
+            assert_eq!(row["new_key"], news[name], "{row}");
+            assert_eq!(row["level"].as_str(), level, "{row}");
+            assert_eq!(row["reason"].as_str(), reason, "{row}");
+        }
     }
 }
 

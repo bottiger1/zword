@@ -39,7 +39,7 @@ use crate::{
     onecall::Session,
 };
 
-pub(crate) use super::globals::{CLASS_PROVES_IT, NAME_WITHOUT_USE, USES_PROVE_IT};
+pub(crate) use super::globals::{CLASS_PROVES_IT, NAME_WITHOUT_USE, SIZE_NOT_SHOWN, USES_PROVE_IT};
 
 /// Candidates named for a function without a counterpart.
 const MAX_CANDIDATES: usize = 8;
@@ -51,12 +51,13 @@ pub(crate) const STRUCTURE_PROVES_IT: &str = "proven_by_structure";
 pub(crate) const ONLY_NAMES_AGREE: &str = "name_is_no_proof";
 /// What a function or a place of the data is carried for with nothing in doubt
 /// but that no name of its own proves it.
-pub(crate) const LIKELY_REASONS: [&str; 6] = [
+pub(crate) const LIKELY_REASONS: [&str; 7] = [
     STRUCTURE_PROVES_IT,
     MARKED_PROVE_IT,
     ONLY_NAMES_AGREE,
     USES_PROVE_IT,
     NAME_WITHOUT_USE,
+    SIZE_NOT_SHOWN,
     CLASS_PROVES_IT,
 ];
 /// The reason of one where pairs that are marked themselves are part of it.
@@ -253,32 +254,33 @@ impl Carrier {
 
     fn globals(&self, images: [&Image; 2]) -> &Globals {
         self.globals.get_or_init(|| {
-            let judged = self.counterparts.iter().zip(&self.proven);
-            let judged: Vec<Option<bool>> = judged
-                .map(|((trust, reason), proven)| {
-                    (*trust != Trust::None)
-                        .then(|| *proven || reason.is_empty() || LIKELY_REASONS.contains(reason))
-                })
+            let judged: Vec<Option<bool>> = (0..self.counterparts.len())
+                .map(|pair| (self.counterparts[pair].0 != Trust::None).then(|| self.settled(pair)))
                 .collect();
             Globals::new(&self.prepared, &judged, images)
         })
     }
 
-    fn relied(&self, pair: usize) -> bool {
-        self.counterparts[pair].0 != Trust::None
+    /// Whether a pair is proven, or carried without a look of its own: unmarked
+    /// or likely.
+    fn settled(&self, pair: usize) -> bool {
+        let (trust, reason) = self.counterparts[pair];
+        self.proven[pair]
+            || trust == Trust::Sure
+            || trust == Trust::Check && LIKELY_REASONS.contains(&reason)
     }
 
     /// Where the place of the old build's data at `address` is in the new one.
     pub fn place(&self, address: u64, images: [&Image; 2]) -> Place {
         let names = [&self.names[0], &self.names[1]];
-        let relied = |pair: usize| self.relied(pair);
-        (self.globals(images)).place(&self.prepared, names, address, &relied, images)
+        let settled = |pair: usize| self.settled(pair);
+        (self.globals(images)).place(&self.prepared, names, address, &settled, images)
     }
 
     /// Where the group of virtual tables of `size` bytes at `start` is.
     pub fn table_group(&self, start: u64, size: u64, images: [&Image; 2]) -> Place {
-        let relied = |pair: usize| self.relied(pair);
-        (self.globals(images)).table_group(&self.prepared, (start, size), &relied, images[1])
+        let settled = |pair: usize| self.settled(pair);
+        (self.globals(images)).table_group(&self.prepared, (start, size), &settled, images[1])
     }
 
     /// The members of the object of `size` bytes at `old` that code uses at

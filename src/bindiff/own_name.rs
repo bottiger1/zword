@@ -155,9 +155,9 @@ pub(super) fn proven(prepared: &Prepared, globals: [&Globals; 2]) -> Vec<bool> {
 }
 
 /// Where the names of its own that the object at `address` of the old build
-/// has are in the new one, each with whether the object has the same size, as
-/// far as the files say it.
-pub(super) fn objects(globals: [&Globals; 2], address: u64) -> Vec<(u64, bool)> {
+/// has are in the new one, each with whether the object has the same size, where
+/// both files say it.
+pub(super) fn objects(globals: [&Globals; 2], address: u64) -> Vec<(u64, Option<bool>)> {
     let of = |side: usize, name: &str| globals[side].addresses.get(name).copied().flatten();
     let names = globals[0].objects.get(&address).into_iter().flatten();
     names
@@ -166,7 +166,7 @@ pub(super) fn objects(globals: [&Globals; 2], address: u64) -> Vec<(u64, bool)> 
             let new = of(1, name)?;
             let there = globals[1].objects.get(&new)?;
             let (_, other) = there.iter().find(|other| other.0 == *name)?;
-            Some((new, size == other))
+            Some((new, size.zip(*other).map(|(old, new)| old == new)))
         })
         .collect()
 }

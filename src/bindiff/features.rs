@@ -4228,7 +4228,7 @@ pub(super) fn type_name(image: &Image, descriptor: u64) -> Option<Vec<u8>> {
 /// class's name, contained bases, displacements and attributes). Its own
 /// fields are addresses relative to the image base, which move with the
 /// data; what they lead to does not.
-fn locator_material(image: &Image, base: u64, target: u64) -> Option<Vec<u8>> {
+pub(super) fn locator_material(image: &Image, base: u64, target: u64) -> Option<Vec<u8>> {
     locator_end(image, base, target)?;
     let locator = pe_words(image, target, 6)?;
     let mut material = Vec::new();

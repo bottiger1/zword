@@ -33,6 +33,24 @@ pub(super) fn itanium_variable(name: &str) -> bool {
     reader.take(b"_ZN") && reader.nested_name() && reader.rest.is_empty()
 }
 
+/// Whether `name` is that of a class in its type information, as GCC writes it
+/// (`4Lamp`, `N4Util4LampE`), made of listed parts alone. A namespace without a
+/// name has one of its own there, which every file uses.
+pub(super) fn itanium_class(name: &str) -> bool {
+    let mut reader = Reader::new(name);
+    !name.contains("_GLOBAL__") && reader.function_name() && reader.rest.is_empty()
+}
+
+/// [`itanium_class`] for the name MSVC writes, `.?AVLamp@@`.
+pub(super) fn msvc_class(name: &str) -> bool {
+    let mut reader = Reader::new(name);
+    reader.take(b".?A")
+        && reader.take_one(b"UV")
+        && reader.ms_identifier()
+        && reader.ms_scopes()
+        && reader.rest.is_empty()
+}
+
 /// Whether `name`, which starts with `?`, is made of listed parts alone.
 pub(super) fn msvc(name: &str) -> bool {
     let mut reader = Reader::new(name);
@@ -387,7 +405,7 @@ fn is_identifier(name: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{itanium, msvc};
+    use super::{itanium, itanium_class, msvc, msvc_class};
     use crate::demangle_display::demangle;
 
     #[test]
@@ -455,6 +473,34 @@ mod tests {
         ] {
             assert!(msvc(name), "{name}");
             assert!(demangle(name).is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_class_in_no_file_of_its_own_has_a_listed_name() {
+        for name in ["4Lamp", "N4Util4LampE", "4ListI4LampE", "St9exception"] {
+            assert!(itanium_class(name), "{name}");
+        }
+        for name in [
+            "N12_GLOBAL__N_14LampE",
+            "Z4initvE4Lamp",
+            "4ListILi3EE",
+            "Z4initvEUlvE_",
+            "4LampX",
+        ] {
+            assert!(!itanium_class(name), "{name}");
+        }
+        for name in [".?AVLamp@@", ".?AULamp@Util@@"] {
+            assert!(msvc_class(name), "{name}");
+        }
+        for name in [
+            ".?AVLamp@?A0x1234abcd@@",
+            ".?AVLamp@?1??init@@YAXXZ@",
+            ".?AV?$List@H@@",
+            ".?AV<lambda_1>@@",
+            ".?AW4Color@@",
+        ] {
+            assert!(!msvc_class(name), "{name}");
         }
     }
 

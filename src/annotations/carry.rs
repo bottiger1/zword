@@ -27,7 +27,7 @@ use super::{
 use crate::{
     bindiff::carry::{
         CLASS_PROVES_IT, Carrier, Counterpart, LIKELY_REASONS, MARKED_PROVE_IT, MovedMember,
-        NAME_WITHOUT_USE, ONLY_NAMES_AGREE, STRUCTURE_PROVES_IT, USES_PROVE_IT,
+        NAME_WITHOUT_USE, ONLY_NAMES_AGREE, SIZE_NOT_SHOWN, STRUCTURE_PROVES_IT, USES_PROVE_IT,
     },
     image::Image,
     interop,
@@ -748,8 +748,15 @@ impl Builds<'_, '_> {
         } else {
             self.carrier.place(address, self.images)
         };
+        // A type says how large the object is, and only the files can tell
+        // whether it still is.
+        let typed = matches!(item.kind, types::GLOBAL | interop::DATA_TYPE);
+        let reason = match place.reason {
+            "" if typed && !place.sized => SIZE_NOT_SHOWN,
+            reason => reason,
+        };
         match place.address {
-            Some(new) => item.carry(address_key(new), place.reason),
+            Some(new) => item.carry(address_key(new), reason),
             None => item.leave(place.reason),
         }
         item.candidates = place.candidates;
@@ -1634,19 +1641,23 @@ pub(super) const REASONS: &[(&str, &str)] = &[
     ),
     (
         USES_PROVE_IT,
-        "the functions matched in both builds that read or write the address, or go through it, all say that it is there, but it has no name of its own in both builds",
+        "the functions with the same instructions in both builds that read or write the address, or go through it, all say that it is there, and no matched function that changed uses another place instead (uses.changed_functions; not_readable counts those that do not show it); but it has no name of its own in both builds",
     ),
     (
         NAME_WITHOUT_USE,
         "both builds give the object there the same name of its own, but no function that is matched reads or writes it there",
     ),
     (
+        SIZE_NOT_SHOWN,
+        "both builds give the object there the same name of its own, but the files do not say how large it is, so the type may be of another size now",
+    ),
+    (
         CLASS_PROVES_IT,
-        "it is the virtual table of the class of the same name, with as many slots, and each slot holds the function it held",
+        "it is the virtual table of the class of the same name, which has as many tables, with as many slots, and each slot holds the function it held (none of them needs more than a likely mark)",
     ),
     (
         "uses_disagree",
-        "the functions matched in both builds do not agree where it is, or use one place for this one and another (candidates): it may have been split, joined or exchanged",
+        "the functions matched in both builds do not agree where it is, or use one place for this one and another (candidates), or one that changed uses another place (uses.changed_functions.elsewhere): it may have been split, joined or exchanged",
     ),
     (
         "order_changed",
@@ -1666,7 +1677,7 @@ pub(super) const REASONS: &[(&str, &str)] = &[
     ),
     (
         "class_table_changed",
-        "the virtual tables of the class differ in their slots, or the class has several or none in one build",
+        "the virtual tables of the class differ in number, bases or slots, a function in them needs a look, or the name of the class does not tell it from others",
     ),
     (
         "no_use",
