@@ -511,8 +511,9 @@ pub fn carry(old: &Session<'_>, new: &Session<'_>, args: &CarryArgs) -> Result<V
 #[derive(clap::Args, Debug, Clone)]
 pub struct ReviewArgs {
     /// Only the entries of this level. likely: carried, the code is the same,
-    /// and only functions that are marked themselves prove the match; a few
-    /// of such names can be wrong. check: all others.
+    /// and what the function refers to, its callers or its place tell it from
+    /// all others, but no name does; functions that differ only by numbers can
+    /// be mistaken. check: all others.
     #[arg(long, value_parser = ["likely", "check"])]
     pub level: Option<String>,
     /// Only the entries with this reason.

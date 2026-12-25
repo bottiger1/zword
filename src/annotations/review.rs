@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 
 use super::{
     AnnotationSet, Applied, Edit, Entry, WriteOptions,
-    carry::{CHECK, DEFAULT_LIMIT, LEVELS, LIKELY, MAX_LIMIT, REASONS, REVIEW, level},
+    carry::{
+        CHECK, DEFAULT_LIMIT, LEVELS, LIKELY, MAX_LIMIT, REASONS, REVIEW, THROUGH, TOGETHER, level,
+    },
     load, parse_address_key,
     tools::Writer,
 };
@@ -200,6 +202,10 @@ pub fn set_state(session: &Session<'_>, key: &str, open: bool, writer: &Writer) 
     value["state"] = json!(state);
     if let Some(value) = value.as_object_mut() {
         value.remove(TOGETHER);
+        if !open {
+            // It is closed here, whatever the old build says since.
+            value.remove(THROUGH);
+        }
     }
     let options = WriteOptions {
         by: writer.by,
@@ -233,9 +239,6 @@ fn write(
         },
     )
 }
-
-/// The field of an entry that [`close_likely`] closed.
-const TOGETHER: &str = "closed_as_likely";
 
 /// Set the state of the entries `of` picks, as one revision.
 fn set_states(

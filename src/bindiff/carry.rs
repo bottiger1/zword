@@ -7,8 +7,9 @@
 //! two functions with the same code only their order in the image tells
 //! which is which, and one may be gone. So a pair counts as
 //!
-//! - [`Trust::Sure`] where its code is identical and it is proven to be the
-//!   same function (see [`super::proof`]).
+//! - [`Trust::Sure`] where its code is identical and it has its own name in
+//!   both builds. What the code refers to and its callers prove as much as
+//!   can be, but never that (see [`super::proof`]).
 //! - [`Trust::Check`] where the function is very likely the one, and its code
 //!   differs or is not proven the same.
 //! - [`Trust::None`] where address order, a caller or likeness alone made the
@@ -36,7 +37,10 @@ use crate::{
 
 /// Candidates named for a function without a counterpart.
 const MAX_CANDIDATES: usize = 8;
-/// The reason of a pair that only pairs with a reason prove.
+/// The reason of a pair that what the function refers to, its callers or its
+/// place prove, but no name.
+pub(crate) const STRUCTURE_PROVES_IT: &str = "proven_by_structure";
+/// The reason of one where pairs that are marked themselves are part of it.
 pub(crate) const MARKED_PROVE_IT: &str = "marked_functions_prove_it";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,7 +303,7 @@ fn judge(
 ) -> Vec<(Trust, &'static str)> {
     let Proved {
         proofs,
-        likely,
+        by_marked,
         unique,
     } = proof::prove(prepared, weak, images);
     let pairs = prepared.diff.pairs.iter().enumerate();
@@ -311,11 +315,13 @@ fn judge(
                 (Trust::None, "weak_match")
             } else if !same {
                 (Trust::Check, "function_changed")
-            } else if likely[at] {
+            } else if by_marked[at] {
                 (Trust::Check, MARKED_PROVE_IT)
-            } else if proofs[at] == Proof::OtherCallers {
+            } else if proofs[at] == Proof::OtherCallers
+                || proofs[at] == Proof::Contradicted && (unique[at] || supported(pair))
+            {
                 (Trust::Check, "other_callers")
-            } else if proofs[at] == Proof::None {
+            } else if matches!(proofs[at], Proof::None | Proof::Contradicted) {
                 if unique[at] {
                     (Trust::Check, "only_numbers_differ")
                 } else if supported(pair) {
@@ -329,6 +335,8 @@ fn judge(
                 (Trust::Check, "part_of_function")
             } else if pair.enters_changed {
                 (Trust::Check, "enters_changed_code")
+            } else if proofs[at] == Proof::Proven {
+                (Trust::Check, STRUCTURE_PROVES_IT)
             } else {
                 (Trust::Sure, "")
             }

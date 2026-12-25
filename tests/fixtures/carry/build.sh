@@ -22,3 +22,7 @@ g++-14 -O2 -fPIC -shared -nostartfiles -DNEXT -o likely_new.so likely.cpp
 #   cl /nologo /O2 /GS- /MT /LD /DNEXT /Fe:swaps_new.dll swaps.cpp /link /NOENTRY /OPT:REF /OPT:NOICF libucrt.lib libvcruntime.lib kernel32.lib
 #   cl /nologo /O2 /GS- /LD /Fe:likely_old.dll likely.cpp /link /NOENTRY /NODEFAULTLIB /OPT:NOICF
 #   cl /nologo /O2 /GS- /LD /DNEXT /Fe:likely_new.dll likely.cpp /link /NOENTRY /NODEFAULTLIB /OPT:NOICF
+# numbers.cpp, whose functions have no name in the files; numbers.txt says where
+# they are, from the symbols before strip and from the map file:
+#   g++-14 -std=c++17 -O2 [-DNEXT] -fPIC -fvisibility=hidden -shared -nostartfiles -o numbers_{old,new}.so numbers.cpp; strip -s
+#   cl /nologo /O2 /MD /GS- /LD /std:c++17 [/DNEXT] /Fe:numbers_{old,new}.dll numbers.cpp /link /NOENTRY /OPT:REF /OPT:ICF /MAP msvcrt.lib ucrt.lib vcruntime.lib kernel32.lib

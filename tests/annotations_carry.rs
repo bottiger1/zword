@@ -99,6 +99,8 @@ struct Pair {
     scratch: Scratch,
     old: Build,
     new: Build,
+    /// Whether the diff may match by the names both releases show.
+    named: bool,
 }
 
 impl Pair {
@@ -107,6 +109,14 @@ impl Pair {
             scratch: Scratch::new(name),
             old: Build::new(&format!("carry_old.{extension}")),
             new: Build::new(&format!("carry_new.{extension}")),
+            named: false,
+        }
+    }
+
+    fn named(name: &str, extension: &str) -> Self {
+        Self {
+            named: true,
+            ..Self::new(name, extension)
         }
     }
 
@@ -129,12 +139,10 @@ impl Pair {
     }
 
     fn carry(&self, more: &[&str]) -> Value {
-        let mut args = vec![
-            "annotations-carry",
-            &self.old.path,
-            &self.new.path,
-            "--no-names",
-        ];
+        let mut args = vec!["annotations-carry", &self.old.path, &self.new.path];
+        if !self.named {
+            args.push("--no-names");
+        }
         args.extend(more);
         let reply = self.run(&args);
         let counts = &reply["counts"];
@@ -213,10 +221,11 @@ fn names_go_to_the_functions_they_belong_to() {
             row.map(|row| row["reason"].as_str().unwrap().to_owned())
         };
         // Not touched by the release: one tells itself from the rest by its
-        // code, the others by the text each names.
+        // code, the others by the text each names. That is no proof.
+        assert_eq!(reply["counts"]["carried"], 0, "{reply}");
         for name in ["was_box_area", "was_text_first", "was_text_second"] {
             assert!(carried.contains(&name.to_owned()), "{name}: {carried:?}");
-            assert_eq!(reason(name), None, "{extension}");
+            assert_eq!(checked[name]["level"], "likely", "{extension}");
         }
         assert!(carried.contains(&"was_moved".to_owned()), "{carried:?}");
         // The code differs, and is marked so where the name is carried.
@@ -252,7 +261,7 @@ fn names_go_to_the_functions_they_belong_to() {
 #[test]
 fn a_second_carry_changes_nothing() {
     for extension in PAIRS {
-        let pair = Pair::new(&format!("carry-again-{extension}"), extension);
+        let pair = Pair::named(&format!("carry-again-{extension}"), extension);
         pair.name_all();
         let dry = pair.carry(&["--dry-run"]);
         assert_eq!(dry["status"], "dry_run");
@@ -264,6 +273,7 @@ fn a_second_carry_changes_nothing() {
         let second = pair.carry(&[]);
         assert_eq!(second["status"], "unchanged", "{second}");
         assert_eq!(second["revision"], 1);
+        assert!(first["counts"]["carried"].as_u64() > Some(1), "{first}");
         assert_eq!(
             second["counts"]["already_there"],
             first["counts"]["carried"]
@@ -289,7 +299,7 @@ fn a_second_carry_changes_nothing() {
 #[test]
 fn what_the_new_release_has_is_kept() {
     for extension in PAIRS {
-        let pair = Pair::new(&format!("carry-kept-{extension}"), extension);
+        let pair = Pair::named(&format!("carry-kept-{extension}"), extension);
         pair.name_all();
         pair.annotate(
             &pair.new,
@@ -384,7 +394,7 @@ fn comments_and_variables_need_the_same_code() {
 
 #[test]
 fn a_type_that_differs_is_kept() {
-    let pair = Pair::new("carry-types", "so");
+    let pair = Pair::named("carry-types", "so");
     let define = |build: &Build, text: &str| {
         let reply = pair.run(&["types-define", &build.path, "--c", text]);
         assert_eq!(reply["status"], "applied", "{reply}");
@@ -487,7 +497,7 @@ fn nothing_is_lost(pair: &Pair, reply: &Value) {
 #[test]
 fn what_is_not_carried_has_a_review_entry() {
     for extension in PAIRS {
-        let pair = Pair::new(&format!("carry-review-{extension}"), extension);
+        let pair = Pair::named(&format!("carry-review-{extension}"), extension);
         pair.name_all();
         let (line, _) = pair.old.instruction("changed", 3);
         pair.annotate(
@@ -567,7 +577,7 @@ fn what_is_not_carried_has_a_review_entry() {
 #[test]
 fn a_moved_member_is_said_of_the_type_and_of_what_uses_it() {
     for extension in PAIRS {
-        let pair = Pair::new(&format!("carry-shift-{extension}"), extension);
+        let pair = Pair::named(&format!("carry-shift-{extension}"), extension);
         let text = "struct box { int width; int height; int weight; int limit; }; \
                     struct lid { int hinge; };";
         let reply = pair.run(&["types-define", &pair.old.path, "--c", text]);
@@ -634,6 +644,7 @@ fn what_was_open_in_the_old_release_stays_open() {
         scratch: Scratch::new("carry-chain-next"),
         old: Build::new("carry_new.so"),
         new: Build::new("carry_old.so"),
+        named: false,
     };
     next.run(&["annotations-import", &next.old.path, document]);
     next.carry(&[]);
@@ -647,8 +658,10 @@ fn what_was_open_in_the_old_release_stays_open() {
     assert!(reason("was_removed").is_some(), "{list}");
     assert_eq!(reason("was_twin_first"), Some("ambiguous_match"));
     assert!(reason("was_box_weight").is_some());
-    // Carried twice without a doubt.
-    assert_eq!(reason("was_box_area"), None);
+    // Likely in the release between, and not looked at there.
+    let area = rows.iter().find(|row| row["value"] == "was_box_area");
+    assert_eq!(area.unwrap()["level"], "check", "{list}");
+    assert_eq!(area.unwrap()["also"], "not_checked_in_the_old_build");
     let again = next.carry(&[]);
     assert_eq!(again["status"], "unchanged", "{again}");
 
@@ -682,6 +695,7 @@ fn a_debug_file_has_one_review_entry() {
         scratch: Scratch::new("carry-debug"),
         old: Build::new("carry_debug.so"),
         new: Build::new("carry_new.so"),
+        named: false,
     };
     let reply = pair.run(&["types-load", &pair.old.path]);
     assert_eq!(reply["status"], "applied", "{reply}");
@@ -729,12 +743,13 @@ fn plain_name(name: &str) -> String {
 }
 
 #[test]
-fn a_function_a_number_tells_from_its_siblings_is_never_carried_unmarked() {
+fn a_function_a_number_tells_from_its_siblings_is_not_likely() {
     for extension in PAIRS {
         let pair = Pair {
             scratch: Scratch::new(&format!("carry-siblings-{extension}")),
             old: Build::new(&format!("siblings_old.{extension}")),
             new: Build::new(&format!("siblings_new.{extension}")),
+            named: false,
         };
         // The compilers' own functions aside.
         let own = [
@@ -757,10 +772,12 @@ fn a_function_a_number_tells_from_its_siblings_is_never_carried_unmarked() {
             .collect();
         assert!(edits.len() > 26, "{}", edits.len());
         pair.annotate(&pair.old, &json!(edits));
-        let reply = pair.carry(&["--list", "carried", "--limit", "256"]);
+        let reply = pair.carry(&["--list", "check", "--limit", "256"]);
         assert!(reply["next_offset"].is_null(), "{reply}");
+        assert_eq!(reply["counts"]["carried"], 0, "{reply}");
         let mut sure = Vec::new();
-        for row in reply["rows"].as_array().unwrap() {
+        let rows = reply["rows"].as_array().unwrap().iter();
+        for row in rows.filter(|row| row["level"] == "likely") {
             let was = row["value"].as_str().unwrap().strip_prefix("was_").unwrap();
             let is = plain_name(pair.new.name_at(row["new_key"].as_str().unwrap()));
             assert_eq!(was, is, "{extension}: {row}");
@@ -787,12 +804,14 @@ fn a_function_a_number_tells_from_its_siblings_is_never_carried_unmarked() {
 }
 
 /// Each of the functions `own` names gets a name in the old release; the names
-/// that a carry puts on the new one without a mark, all of which are right.
-fn carried_unmarked(source: &str, extension: &str, own: &[&str]) -> Vec<String> {
+/// that a carry calls likely on the new one, all of which are right. None is
+/// carried without a mark.
+fn likely(source: &str, extension: &str, own: &[&str]) -> Vec<String> {
     let pair = Pair {
         scratch: Scratch::new(&format!("carry-{source}-{extension}")),
         old: Build::new(&format!("{source}_old.{extension}")),
         new: Build::new(&format!("{source}_new.{extension}")),
+        named: false,
     };
     let edits: Vec<Value> = pair
         .old
@@ -806,25 +825,27 @@ fn carried_unmarked(source: &str, extension: &str, own: &[&str]) -> Vec<String> 
         .collect();
     assert!(edits.len() >= own.len(), "{edits:?}");
     pair.annotate(&pair.old, &json!(edits));
-    let reply = pair.carry(&["--list", "carried", "--limit", "256"]);
+    let reply = pair.carry(&["--list", "check", "--limit", "256"]);
     assert!(reply["next_offset"].is_null(), "{reply}");
+    assert_eq!(reply["counts"]["carried"], 0, "{reply}");
     let rows = reply["rows"].as_array().unwrap().iter();
-    rows.map(|row| {
-        let was = row["value"].as_str().unwrap().strip_prefix("was_").unwrap();
-        let is = pair.new.name_at(row["new_key"].as_str().unwrap());
-        assert_eq!(was, is, "{extension}: {row}");
-        was.to_owned()
-    })
-    .collect()
+    rows.filter(|row| row["level"] == "likely")
+        .map(|row| {
+            let was = row["value"].as_str().unwrap().strip_prefix("was_").unwrap();
+            let is = pair.new.name_at(row["new_key"].as_str().unwrap());
+            assert_eq!(was, is, "{extension}: {row}");
+            was.to_owned()
+        })
+        .collect()
 }
 
 #[test]
-fn a_function_with_the_code_another_one_had_is_never_carried_unmarked() {
+fn a_function_with_the_code_another_one_had_is_not_likely() {
     let own = [
         "room_", "left_", "ring_", "read_", "crumb_", "greet", "leave", "fetch",
     ];
     for extension in PAIRS {
-        let sure = carried_unmarked("swaps", extension, &own);
+        let sure = likely("swaps", extension, &own);
         // Whatever instructions the compiler chose, a number tells these.
         for group in ["room_", "left_", "ring_", "read_", "crumb_"] {
             let found = sure.iter().find(|name| name.starts_with(group));
@@ -844,6 +865,7 @@ fn what_marked_functions_prove_is_likely_and_can_be_closed_together() {
             scratch: Scratch::new(&format!("carry-likely-{extension}")),
             old: Build::new(&format!("likely_old.{extension}")),
             new: Build::new(&format!("likely_new.{extension}")),
+            named: false,
         };
         pair.name_all();
         let elsewhere = format!("as {} does", pair.old.at("sweep"));
@@ -954,7 +976,7 @@ fn what_marked_functions_prove_is_likely_and_can_be_closed_together() {
 
 #[test]
 fn what_is_answered_in_the_release_between_is_answered_in_the_next() {
-    let pair = Pair::new("carry-three", "so");
+    let pair = Pair::named("carry-three", "so");
     let last = Build::new("carry_debug.so");
     let name = |build: &Build, function: &str, value: &str| {
         pair.annotate(
@@ -963,12 +985,7 @@ fn what_is_answered_in_the_release_between_is_answered_in_the_next() {
         );
     };
     let onward = || {
-        let args = [
-            "annotations-carry",
-            &pair.new.path,
-            &last.path,
-            "--no-names",
-        ];
+        let args = ["annotations-carry", &pair.new.path, &last.path];
         pair.run(&args)
     };
     // The state of the entries of the last release about each of the names.
@@ -1008,8 +1025,127 @@ fn what_is_answered_in_the_release_between_is_answered_in_the_next() {
     assert_eq!(state("taken"), None);
     assert_eq!(state("was_removed"), Some(json!("closed")));
     assert_eq!(onward()["status"], "unchanged");
+    // Opened again in the release between, it is open in both.
+    close(&pair.new, "--reopen");
+    assert_eq!(onward()["status"], "applied");
+    assert_eq!(state("was_removed"), Some(json!("open")));
+    close(&pair.new, "--close");
+    onward();
+    assert_eq!(state("was_removed"), Some(json!("closed")));
     // Opened again there, it stays open.
     close(&last, "--reopen");
     assert_eq!(onward()["status"], "unchanged");
     assert_eq!(state("was_removed"), Some(json!("open")));
+}
+
+#[test]
+fn what_is_opened_again_in_the_release_between_is_marked_in_the_next() {
+    let mut pair = Pair::new("carry-reopened", "so");
+    let last = Build::new("carry_debug.so");
+    pair.annotate(
+        &pair.old,
+        &json!([{"kind": "function_name", "address": pair.old.at("box_area"),
+                 "value": "was_box_area"}]),
+    );
+    // Without names the first step is likely, and with them the second is sure.
+    let old = pair.carry(&[])["old"]["binary_id"].clone();
+    pair.named = true;
+    let onward = || pair.run(&["annotations-carry", &pair.new.path, &last.path]);
+    let review = |build: &Build, more: &[&str]| {
+        pair.run(&[&["annotations-review", &build.path], more].concat())
+    };
+    let between = |close: bool, revision: &str| {
+        let reply = match close {
+            true => review(&pair.new, &["--close-likely", old.as_str().unwrap()]),
+            false => review(&pair.new, &["--reopen-likely", revision]),
+        };
+        assert_eq!(reply["status"], "applied", "{reply}");
+        reply["revision"].to_string()
+    };
+    let revision = between(true, "");
+    assert_eq!(onward()["counts"]["carried"], 1);
+    assert_eq!(review(&last, &[])["open"], 0);
+
+    between(false, &revision);
+    let reply = onward();
+    assert_eq!(reply["status"], "applied", "{reply}");
+    assert_eq!(reply["check_levels"], json!({"likely": 0, "check": 1}));
+    let list = review(&last, &[]);
+    assert_eq!(list["rows"][0]["reason"], "not_checked_in_the_old_build");
+    assert_eq!(list["rows"][0]["new_key"], last.at("box_area"));
+    assert_eq!(onward()["status"], "unchanged");
+
+    // Closed in the last one, it stays closed until it is opened once more.
+    let key = list["rows"][0]["key"].as_str().unwrap();
+    review(&last, &["--close", key]);
+    assert_eq!(onward()["status"], "unchanged");
+    assert_eq!(review(&last, &[])["open"], 0);
+    let revision = between(true, "");
+    onward();
+    assert_eq!(review(&last, &[])["open"], 0);
+    between(false, &revision);
+    onward();
+    assert_eq!(review(&last, &[])["open"], 1);
+    assert_eq!(onward()["status"], "unchanged");
+}
+
+#[test]
+fn code_callees_and_callers_never_carry_a_name_unmarked() {
+    let places = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/carry/numbers.txt");
+    let places = std::fs::read_to_string(places).unwrap();
+    for extension in PAIRS {
+        let mut pair = Pair {
+            scratch: Scratch::new(&format!("carry-numbers-{extension}")),
+            old: Build::new(&format!("numbers_old.{extension}")),
+            new: Build::new(&format!("numbers_new.{extension}")),
+            named: true,
+        };
+        // What the files name, and what they do not.
+        let exported: Vec<String> = pair.old.functions.keys().cloned().collect();
+        assert_eq!(exported.len(), 9, "{exported:?}");
+        let mut hidden = Vec::new();
+        for line in places.lines() {
+            let [file, name, address] = line.split(' ').collect::<Vec<_>>()[..] else {
+                panic!("{line}");
+            };
+            let address = u64::from_str_radix(&address[2..], 16).unwrap();
+            for (which, build) in [("old", &mut pair.old), ("new", &mut pair.new)] {
+                if file == format!("numbers_{which}.{extension}") {
+                    build.functions.insert(name.to_owned(), address);
+                    if which == "old" && name != "block_depth" {
+                        hidden.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        assert_eq!(hidden.len(), 7, "{hidden:?}");
+        let edits: Vec<Value> = exported
+            .iter()
+            .chain(&hidden)
+            .map(|name| {
+                json!({"kind": "function_name", "address": pair.old.at(name),
+                       "value": format!("was_{name}")})
+            })
+            .collect();
+        pair.annotate(&pair.old, &json!(edits));
+        let sure = pair.rows("carried");
+        assert!(sure.contains_key("was_use_block"), "{sure:?}");
+        for (name, row) in &sure {
+            let name = name.strip_prefix("was_").unwrap();
+            assert!(exported.iter().any(|known| known == name), "{row}");
+            assert_eq!(row["new_key"], pair.new.at(name));
+        }
+        let checked = pair.rows("check");
+        // The one that takes the address of the callback, and those that
+        // called the score, refer to something else now.
+        let against: &[&str] = match extension {
+            "so" => &["audio_release"],
+            _ => &["audio_release", "actor_score"],
+        };
+        for name in against {
+            if let Some(row) = checked.get(&format!("was_{name}")) {
+                assert_eq!(row["level"], "check", "{extension} {row}");
+            }
+        }
+    }
 }

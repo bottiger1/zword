@@ -22,9 +22,13 @@
 //! proven one that is marked for something else, such as changed code. A pair
 //! that proven callers contradict is not proven, whatever else speaks for it.
 //!
+//! None of this is more than likely. A size or a count decides which functions
+//! the code calls, how often, and how its control flow looks, so code alone
+//! never proves a function. Only a name of its own in both builds does, and
+//! only that is carried without a mark ([`Proof::Named`]).
+//!
 //! All of it is done a second time, where every proven pair proves others. What
-//! only that proves is kept apart ([`Proved::likely`]) and never leads to a
-//! proof of the first kind.
+//! only that proves is kept apart ([`Proved::by_marked`]).
 
 use std::{
     cell::RefCell,
@@ -69,7 +73,12 @@ pub(super) enum Proof {
     /// By its content, but no caller of the old function is known to call the
     /// new one.
     OtherCallers,
+    /// Functions matched in both builds refer to one of the two alone.
+    Contradicted,
+    /// By its content, its callers or its place.
     Proven,
+    /// By a name both builds show.
+    Named,
 }
 
 /// What [`prove`] found, per pair.
@@ -77,7 +86,7 @@ pub(super) struct Proved {
     pub proofs: Vec<Proof>,
     /// Whether the pair, not proven, would be and would need no mark if marked
     /// pairs proved others too.
-    pub likely: Vec<bool>,
+    pub by_marked: Vec<bool>,
     /// Whether no other function of its build has the code of either one.
     pub unique: Vec<bool>,
 }
@@ -120,6 +129,8 @@ struct Side<'a> {
     readers: HashMap<u64, u32>,
     /// The functions that call or jump to a function, by its ordinal.
     callers: HashMap<u32, Vec<u32>>,
+    /// The functions that take a function's address, by its ordinal.
+    takers: HashMap<u32, Vec<u32>>,
 }
 
 /// Whether a number of code is neither a size, an offset, a set of flags nor
@@ -282,6 +293,7 @@ impl<'a> Side<'a> {
             compared: RefCell::default(),
             readers: HashMap::new(),
             callers: HashMap::new(),
+            takers: HashMap::new(),
         };
         for (ordinal, function) in features.functions.iter().enumerate() {
             let code = sequence_hash(features.strict_of(function).iter().copied());
@@ -303,12 +315,15 @@ impl<'a> Side<'a> {
             }
             side.names.push(names);
             for reference in features.references_of(function) {
-                if matches!(reference.kind, RefKind::Call | RefKind::Jump)
-                    && let Identity::Function(callee) =
-                        resolver.identity(reference.kind, reference.target, reference.width)
+                let users = match reference.kind {
+                    RefKind::Call | RefKind::Jump => &mut side.callers,
+                    _ => &mut side.takers,
+                };
+                if let Identity::Function(callee) =
+                    resolver.identity(reference.kind, reference.target, reference.width)
                     && callee != ordinal as u32
                 {
-                    side.callers.entry(callee).or_default().push(ordinal as u32);
+                    users.entry(callee).or_default().push(ordinal as u32);
                 }
             }
         }
@@ -599,8 +614,8 @@ struct Proofs<'a> {
     pair_of: [HashMap<u32, usize>; 2],
     proven: Vec<bool>,
     /// Of the proven pairs, those that prove others: with a name of their
-    /// own, or carried without a mark. What is marked is to be looked at
-    /// first; it proves others in the second run alone.
+    /// own, or [whole](Self::whole). The rest prove others in the second run
+    /// alone.
     proves: Vec<bool>,
 }
 
@@ -610,8 +625,8 @@ impl Proofs<'_> {
         (pair.identical || pair.same_code) && !self.weak.contains(&(at as u32))
     }
 
-    /// Whether a proven pair is carried without a mark.
-    fn unmarked(&self, at: usize) -> bool {
+    /// Whether nothing but the proof of a pair is in question.
+    fn whole(&self, at: usize) -> bool {
         let pair = &self.pairs[at];
         pair.identical && !pair.part && !pair.enters_changed
     }
@@ -684,6 +699,53 @@ impl Proofs<'_> {
             }
         }
         others[0].min(others[1]) * 4 > stayed || (0..2).any(|side| self.left_over(side, ends[side]))
+    }
+
+    /// Whether a function matched in both builds speaks against the pair,
+    /// proven or not: it takes the address of one of the two alone, or it
+    /// called one and calls a function in its place now that it did not call.
+    fn spoken_against(&self, at: usize, callees: &[HashMap<u32, Vec<u32>>; 2]) -> bool {
+        let ends = self.ends(at);
+        (0..2).any(|side| {
+            let across = 1 - side;
+            let has = |users: &HashMap<u32, Vec<u32>>, user: u32| {
+                users
+                    .get(&ends[across])
+                    .is_some_and(|users| users.contains(&user))
+            };
+            // The match in the other build of a function that refers to one
+            // of the two here, where it does not refer to the other one.
+            let parted = |users: &HashMap<u32, Vec<u32>>| -> Vec<(u32, u32)> {
+                let users = users.get(&ends[side]).into_iter().flatten();
+                users
+                    .filter_map(|user| {
+                        let at = *self.pair_of[side].get(user)?;
+                        let other = self.ends(at)[across];
+                        let parted = !self.weak.contains(&(at as u32))
+                            && other != ends[across]
+                            && !has(&self.sides[across].callers, other)
+                            && !has(&self.sides[across].takers, other);
+                        parted.then_some((*user, other))
+                    })
+                    .collect()
+            };
+            let called = |side: usize, function: u32| {
+                callees[side].get(&function).map_or(&[][..], Vec::as_slice)
+            };
+            !parted(&self.sides[side].takers).is_empty()
+                || parted(&self.sides[side].callers)
+                    .into_iter()
+                    .any(|(here, there)| {
+                        called(across, there).iter().any(|callee| {
+                            // What the function itself calls comes with its
+                            // code, where that is written into the caller.
+                            !called(across, ends[across]).contains(callee)
+                                && !self.pair_of[across].get(callee).is_some_and(|at| {
+                                    called(side, here).contains(&self.ends(*at)[side])
+                                })
+                        })
+                    })
+        })
     }
 
     /// What the function refers to that is proven to mean the same in both
@@ -826,11 +888,23 @@ pub(super) fn prove(prepared: &Prepared, weak: &HashSet<u32>, images: [&Image; 2
         })
         .collect();
 
+    let callees = [0, 1].map(|side: usize| {
+        let mut callees: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (callee, callers) in &all.sides[side].callers {
+            for caller in callers {
+                callees.entry(*caller).or_default().push(*callee);
+            }
+        }
+        callees
+    });
+    let against: HashSet<usize> = (0..pairs.len())
+        .filter(|at| !all.proven[*at] && all.same(*at) && all.spoken_against(*at, &callees))
+        .collect();
     let anchors = all.proven.clone();
     let mut run = |wide: bool| {
         // A pair that a proven one contradicts proves nothing either, so all
         // is built again without it.
-        let mut refuted: HashSet<usize> = HashSet::new();
+        let mut refuted = against.clone();
         loop {
             all.proven.clone_from(&anchors);
             all.proves.clone_from(&anchors);
@@ -856,26 +930,28 @@ pub(super) fn prove(prepared: &Prepared, weak: &HashSet<u32>, images: [&Image; 2
                 }
                 for at in found {
                     all.proven[at] = true;
-                    all.proves[at] = wide || all.unmarked(at);
+                    all.proves[at] = wide || all.whole(at);
                 }
             }
             let wrong: Vec<usize> = (0..pairs.len())
                 .filter(|at| all.proven[*at] && !anchors[*at] && all.contradicted(*at))
                 .collect();
             if wrong.is_empty() {
-                return (all.proven.clone(), told_now);
+                return (all.proven.clone(), told_now, refuted);
             }
             refuted.extend(wrong);
         }
     };
-    let (proven, told) = run(false);
-    let (wide, _) = run(true);
-    let likely = (0..pairs.len())
-        .map(|at| wide[at] && !proven[at] && all.unmarked(at))
+    let (proven, told, refuted) = run(false);
+    let (wide, _, _) = run(true);
+    let by_marked = (0..pairs.len())
+        .map(|at| wide[at] && !proven[at] && all.whole(at))
         .collect();
     let proofs = (0..pairs.len())
         .map(|at| match (proven[at], told[at]) {
+            _ if anchors[at] => Proof::Named,
             (true, _) => Proof::Proven,
+            _ if refuted.contains(&at) => Proof::Contradicted,
             (false, true) => Proof::OtherCallers,
             _ => Proof::None,
         })
@@ -886,7 +962,7 @@ pub(super) fn prove(prepared: &Prepared, weak: &HashSet<u32>, images: [&Image; 2
         .collect();
     Proved {
         proofs,
-        likely,
+        by_marked,
         unique,
     }
 }

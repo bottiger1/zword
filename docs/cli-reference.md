@@ -280,23 +280,24 @@ zword annotations-carry <old-path-or-id> <new-path-or-id> [--dry-run] [--no-name
 
 | Entry | Carried | Carried, needs a check | Not carried |
 | --- | --- | --- | --- |
-| Names, comments, signatures and prototypes of a function | identical code, and something other than the code proves it to be the same function | the function changed, or its code is the same and something is not proven | no match, or one that only the order in the image, a caller or likeness suggests |
+| Names, comments, signatures and prototypes of a function | identical code, and the function's own name in both builds | the function changed, or its code is the same and only its structure says that it is the one | no match, or one that only the order in the image, a caller or likeness suggests |
 | Comments on an instruction, names and types of variables | as above, at the same instruction or variable | same code, something not proven | the function changed, or the variable is not in the same places of the new pseudocode |
 | Types you declared, notes, tags | always | a note that names an address of the old image | the new build has another value |
 | Globals, vtable sizes, patches, what a debug file gave | | | always |
 
-Equal code alone proves nothing, even if no other function has it: one member or enumeration value inserted gives a function the code its neighbour had. A function is carried unmarked only if it has its name in both builds, or if one of these tells it from every function of similar shape:
+Code proves no function, even if no other one has it. One member or enumeration value inserted gives a function the code its neighbour had, and a size or a count decides which functions it calls and how often. A function is carried unmarked only if its code is the same and it has its own name in both builds: a symbol, an export or an import. So most names of a stripped build come with a mark. `reason` says what is missing, and `reason_texts` what it means. Of what is carried with a mark, `check_levels` counts two levels.
 
-- the texts, imports, class tables, unmarked functions and rare constants (hashes, fractions) it refers to, or a large control flow unlike any other. Nothing may call it in either build, or an unmarked function must call it in both;
-- an unmarked caller that refers to matched functions in all the same places;
-- its virtual table slot or its place in the image, between unmarked functions.
+`likely`: the code is the same, nothing else asks for a look, and one of these tells the function from every function of similar shape:
 
-A marked function never proves another one to be carried unmarked, so most names of a stripped build come with a mark. `reason` says what is missing, and `reason_texts` what it means. Of what is carried with a mark, `check_levels` counts two levels:
+- the texts, imports, class tables, likely functions and rare constants (hashes, fractions) it refers to, or a large control flow unlike any other. Nothing may call it in either build, or a likely function must call it in both;
+- a likely caller that refers to matched functions in all the same places;
+- its virtual table slot or its place in the image, between likely functions.
 
-- `likely`: the code is the same, and the rules above tell the function from every other one, but only if functions that are marked themselves count as proof (reason `marked_functions_prove_it`), and nothing else asks for a look. Such a name can be wrong. Measured on function names whose symbols were withheld: of 60,174 `likely` names in 800 generated programs, each built twice by GCC and MSVC, 1 was on the wrong function (a virtual function was gone, and a new one with the same code had its slot); of 35,255 in 22 pairs of real builds none was found wrong, though 130 functions had a new name or signature in the later build, which was read as a rename, and 8 of these are lambdas that the compiler numbers, where a name cannot settle it. Unmarked names had no wrong one in either set. These rates are of those programs, not a promise for yours.
-- `check`: everything else, also a `likely` entry with a second reason to look (`also`), such as a text that names an old address.
+The reason is `proven_by_structure`, or `marked_functions_prove_it` where functions that are marked for something else are part of the proof. A `likely` name can be wrong: functions that differ only by numbers can be mistaken for each other when a size or a count changes between the builds. In an independent test on 8 pairs of real builds none of 7,915 such or unmarked names was wrong; in generated programs about 1 in 60,000 was. Programs written to mislead it do mislead it.
 
- `counts` sums to the number of the old build's entries. `rows` pages the entries that need a check or were not carried, or those of `--list`.
+`check`: everything else. That includes a function where a matched one takes the address of, or calls, only the old or only the new one, and a `likely` entry with a second reason to look (`also`), such as a text that names an old address.
+
+`counts` sums to the number of the old build's entries. `rows` pages the entries that need a check or were not carried, or those of `--list`.
 
 What needs a check or was not carried also gets an entry of kind `carry.review` in the new build, which stays until somebody looks at it (what a debug file gave has one for the file). It holds the reason, the kind, old address and value, the author, and the new function or the candidates where known. A type gets one where functions that use it read its members at other offsets (`shifted_members`), and so does what uses the type.
 
@@ -306,7 +307,7 @@ zword annotations-review <path-or-id> --close <key> | --reopen <key>
 zword annotations-review <path-or-id> --close-likely <old-id> | --reopen-likely <revision>
 ```
 
-`--address` takes an address of either build. A closed entry stays closed when the carry is repeated, unless the old build's value changed. `decompile` of a function with open entries says so in `review` and in one comment line. The next carry, from this build to a later one, takes the open entries along (`open_entries_taken_along`), and replaces those whose value changed since. One that is closed in this build later, or whose annotation gets its place, is closed or removed in the later build when the carry is repeated (`entries_answered_in_the_old_build`).
+`--address` takes an address of either build. A closed entry stays closed when the carry is repeated, unless the old build's value changed. `decompile` of a function with open entries says so in `review` and in one comment line. The next carry, from this build to a later one, takes the open entries along (`open_entries_taken_along`), and replaces those whose value changed since. One that is closed in this build later, or whose annotation gets its place, is closed or removed in the later build when the carry is repeated (`entries_answered_in_the_old_build`). One that is opened again in this build is open again there too (`not_checked_in_the_old_build`).
 
 The list says the `level` of each entry (one of an earlier version without a level is `check`) and counts the open ones per level (`open_levels`) and per old build (`open_by_old_binary`). `--close-likely` with the ID of an old build closes all open `likely` entries carried from it without a look at each: use it only if you accept that a few of the names can be wrong. It writes one revision, never closes a `check` entry, and `--reopen-likely` with that revision opens the same entries again. Close them before you carry on to the next build: what is still open there is `check` in the next one, and a closed entry is carried like any other.
 

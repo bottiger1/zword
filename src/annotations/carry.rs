@@ -25,7 +25,7 @@ use super::{
     parse_address_key, tools,
 };
 use crate::{
-    bindiff::carry::{Carrier, Counterpart, MARKED_PROVE_IT, MovedMember},
+    bindiff::carry::{Carrier, Counterpart, MARKED_PROVE_IT, MovedMember, STRUCTURE_PROVES_IT},
     image::Image,
     interop,
     onecall::{Session, hex},
@@ -48,8 +48,8 @@ pub const REVIEW: &str = "carry.review";
 pub const ORIGIN: &str = "carry.origin";
 
 /// The level of a [`REVIEW`] entry that was carried and needs a check for
-/// nothing but that marked functions prove its match. A second reason to look
-/// makes it a [`CHECK`].
+/// nothing but that its match is proven by structure, not by a name. A second
+/// reason to look makes it a [`CHECK`].
 pub const LIKELY: &str = "likely";
 /// The level of every other one, and of those that state none.
 pub const CHECK: &str = "check";
@@ -57,7 +57,7 @@ pub const CHECK: &str = "check";
 pub(super) const LEVELS: [(&str, &str); 2] = [
     (
         LIKELY,
-        "carried, and the code is the same; what proves the function rests on functions that are marked themselves, so the name can be wrong. Measured on function names: 1 of about 60,000 was wrong in generated programs, none was found wrong in 35,000 of real builds. All of one carry can be closed in one call",
+        "carried, and the code is the same; what the function refers to, its callers or its place tell it from all others, but no name of its own does, so it can be wrong: functions that differ only by numbers can be mistaken when a size or a count changes. Measured: none of 7,915 names wrong in 8 pairs of real builds, about 1 in 60,000 in generated programs. All of one carry can be closed in one call",
     ),
     (
         CHECK,
@@ -73,6 +73,11 @@ const MAX_REVIEWED_VALUE: usize = 48 * 1024;
 /// Rows of moved members a review entry holds, and functions of each.
 const MAX_SHIFTS: usize = 32;
 const MAX_EXAMPLES: usize = 4;
+const NOT_CHECKED: &str = "not_checked_in_the_old_build";
+/// The field of an entry that was closed with all others of level likely.
+pub(super) const TOGETHER: &str = "closed_as_likely";
+/// The field of an entry that a carry closed because the old build's was.
+pub(super) const THROUGH: &str = "closed_through";
 const FROM_DEBUG_FILE: &str = "from_debug_file";
 /// Numbers below this are not read as addresses in a text.
 const MIN_TEXT_ADDRESS: u64 = 0x1000;
@@ -165,6 +170,10 @@ struct Item<'a> {
     kept: Option<Value>,
     /// Whether an earlier carry left a [`REVIEW`] entry of it.
     reviewed: bool,
+    /// The revision of the old build's open [`REVIEW`] entry about it.
+    unchecked: Option<u64>,
+    /// The review entry of an earlier carry as it is to be now.
+    rewritten: Option<Value>,
     /// Of one to check: whether its level is [`LIKELY`].
     likely: bool,
     /// What else makes it need a check.
@@ -189,6 +198,8 @@ impl<'a> Item<'a> {
             matched: None,
             kept: None,
             reviewed: false,
+            unchecked: None,
+            rewritten: None,
             likely: false,
             also: None,
             types: Vec::new(),
@@ -211,7 +222,7 @@ impl<'a> Item<'a> {
         } else {
             Outcome::Check
         };
-        self.likely = reason == MARKED_PROVE_IT;
+        self.likely = matches!(reason, STRUCTURE_PROVES_IT | MARKED_PROVE_IT);
         self.reason = reason.to_owned();
     }
 
@@ -325,6 +336,16 @@ fn is_review_of(review: &Value, value: &Value) -> bool {
     }
 }
 
+/// Whether a review entry says that the old build's own of `revision` was
+/// open.
+fn says_unchecked(review: &Value, revision: u64) -> bool {
+    match review["unchecked_revision"].as_u64() {
+        Some(known) => known == revision,
+        // Written by a version that did not note it.
+        None => review["reason"] == NOT_CHECKED || review["also"] == NOT_CHECKED,
+    }
+}
+
 /// The level of a review entry.
 pub(super) fn level(review: &Value) -> &'static str {
     match review["level"].as_str() {
@@ -354,6 +375,9 @@ fn review_value(old: &str, item: &Item<'_>) -> Value {
     });
     if let Some(author) = &item.entry.author {
         out["author"] = json!(author);
+    }
+    if let Some(revision) = item.unchecked {
+        out["unchecked_revision"] = json!(revision);
     }
     item.describe(&mut out);
     let long = |value: &Value| {
@@ -746,14 +770,17 @@ fn place<'a>(
 ) -> Result<std::result::Result<Vec<Item<'a>>, Value>> {
     let mut items = Vec::with_capacity(old_set.len());
     // What an earlier carry into the old build left to check there.
-    let unchecked: std::collections::HashSet<(&str, &str)> = old_set
-        .kind(REVIEW)
-        .filter(|(_, entry)| entry.value["state"] == "open" && entry.value["carried"] == true)
-        .filter_map(|(_, entry)| {
-            let text = |name: &str| entry.value.get(name).and_then(Value::as_str);
-            Some((text("kind")?, text("new_key")?))
-        })
-        .collect();
+    let mut unchecked: HashMap<(&str, &str), u64> = HashMap::new();
+    for (_, entry) in old_set.kind(REVIEW) {
+        let text = |name: &str| entry.value.get(name).and_then(Value::as_str);
+        if entry.value["state"] == "open"
+            && entry.value["carried"] == true
+            && let Some(about) = text("kind").zip(text("new_key"))
+        {
+            let revision = unchecked.entry(about).or_default();
+            *revision = entry.revision.max(*revision);
+        }
+    }
     for (kind, key, entry) in old_set.iter() {
         if matches!(kind, REVIEW | ORIGIN) {
             continue;
@@ -794,15 +821,15 @@ fn place<'a>(
             (patch::KIND, _) => item.leave("patch"),
             _ => item.leave("unknown_kind"),
         }
-        if item.undoubted() {
-            if unchecked.contains(&(kind, key)) {
-                item.doubt("not_checked_in_the_old_build");
-            } else if matches!(kind, FUNCTION_COMMENT | ADDRESS_COMMENT | NOTE)
-                && let Some(text) = entry.value.as_str()
-                && names_address(text, builds.images[0])
-            {
-                item.doubt("text_names_an_old_address");
-            }
+        item.unchecked = unchecked.get(&(kind, key)).copied();
+        if item.unchecked.is_some() && matches!(item.outcome, Outcome::Carried | Outcome::Check) {
+            item.doubt(NOT_CHECKED);
+        } else if item.undoubted()
+            && matches!(kind, FUNCTION_COMMENT | ADDRESS_COMMENT | NOTE)
+            && let Some(text) = entry.value.as_str()
+            && names_address(text, builds.images[0])
+        {
+            item.doubt("text_names_an_old_address");
         }
         items.push(item);
     }
@@ -824,13 +851,31 @@ fn settle(builds: &Builds<'_, '_>, items: &mut [Item<'_>], new_set: &AnnotationS
             && is_review_of(&review.value, &item.entry.value)
         {
             // An earlier carry settled it, and what was done about it since
-            // stays.
+            // stays, unless the old build's entry is to be looked at again.
             item.reviewed = true;
             item.likely = level(&review.value) == LIKELY;
             item.also = review.value["also"]
                 .as_str()
                 .and_then(|also| REASONS.iter().find(|(reason, _)| *reason == also))
                 .map(|(reason, _)| *reason);
+            if let Some(revision) = item.unchecked
+                && review.value["carried"] == true
+                && !says_unchecked(&review.value, revision)
+            {
+                let mut value = review.value.clone();
+                value["state"] = json!("open");
+                value["level"] = json!(CHECK);
+                value["unchecked_revision"] = json!(revision);
+                if value["reason"] != NOT_CHECKED {
+                    value["also"] = json!(NOT_CHECKED);
+                    item.also = Some(NOT_CHECKED);
+                }
+                if let Some(value) = value.as_object_mut() {
+                    value.remove(TOGETHER);
+                }
+                item.likely = false;
+                item.rewritten = Some(value);
+            }
             item.outcome = if review.value["carried"] == true {
                 Outcome::Check
             } else {
@@ -859,7 +904,19 @@ fn settle(builds: &Builds<'_, '_>, items: &mut [Item<'_>], new_set: &AnnotationS
             item.kept = Some(other.value.clone());
             item.leave("conflict");
         } else if let Some(known) = new_set.get(item.kind, &key) {
-            if same_value(item.kind, &known.value, value) {
+            let (left, right) = (known, item.entry);
+            if item.unchecked.is_some()
+                && same_value(item.kind, &known.value, value)
+                && (left.by, &left.author, left.time_ms) == (right.by, &right.author, right.time_ms)
+            {
+                // An earlier carry brought it, and it is to be looked at
+                // again since. An entry the new build got otherwise is none
+                // of the old one's.
+                NOT_CHECKED.clone_into(&mut item.reason);
+                item.outcome = Outcome::Check;
+                item.likely = false;
+                item.also = None;
+            } else if same_value(item.kind, &known.value, value) {
                 item.outcome = Outcome::AlreadyThere;
                 item.reason.clear();
                 item.likely = false;
@@ -988,7 +1045,7 @@ fn answered(
     for (key, entry) in new_set.kind(REVIEW) {
         let value = &entry.value;
         // One that was closed this way and opened again stays open.
-        if value["state"] != "open" || value["through"] != old || value["closed_through"] == true {
+        if value["state"] != "open" || value["through"] != old || value[THROUGH] == true {
             continue;
         }
         let there = old_set.get(REVIEW, key).map(|there| &there.value);
@@ -997,7 +1054,7 @@ fn answered(
             Some(there) if there["state"] == "closed" && same_review(there, value) => {
                 let mut value = value.clone();
                 value["state"] = json!("closed");
-                value["closed_through"] = json!(true);
+                value[THROUGH] = json!(true);
                 out.push((key.to_owned(), Some(value)));
             }
             _ => out.push((key.to_owned(), None)),
@@ -1028,9 +1085,11 @@ fn forwarded(
     for (key, entry) in old_set.kind(REVIEW) {
         if entry.value["state"] != "open"
             || goes_along(old_set, &entry.value)
-            || new_set
-                .get(REVIEW, key)
-                .is_some_and(|known| same_review(&known.value, &entry.value))
+            || new_set.get(REVIEW, key).is_some_and(|known| {
+                // One this way closed is open again there.
+                let again = known.value["state"] == "closed" && known.value[THROUGH] == true;
+                same_review(&known.value, &entry.value) && !again
+            })
         {
             continue;
         }
@@ -1119,6 +1178,12 @@ fn edits(
         {
             // It was of another value, and this one has its place.
             edits.push(Edit::remove(REVIEW, key));
+        }
+    }
+    for item in items {
+        if let Some(value) = &item.rewritten {
+            let key = review_key(old, item.kind, item.key);
+            edits.push(own(REVIEW, &key, value.clone()));
         }
     }
     let counts = debug_files(old, items);
@@ -1331,6 +1396,10 @@ pub(super) const REASONS: &[(&str, &str)] = &[
         "the function's instructions are the same; some of what they refer to is not proven the same",
     ),
     (
+        STRUCTURE_PROVES_IT,
+        "the function's code is the same, and what it refers to, its callers or its place tell it from every other function, but it has no name of its own in both builds",
+    ),
+    (
         MARKED_PROVE_IT,
         "the function's code and what it refers to are the same and tell it from every other function, but some of what proves this are functions that are marked themselves",
     ),
@@ -1340,7 +1409,7 @@ pub(super) const REASONS: &[(&str, &str)] = &[
     ),
     (
         "other_callers",
-        "the code is the same, but the callers do not show it to be the same function: none that is carried without a mark calls both, or some call one of them alone",
+        "the code is the same, but the callers do not show it to be the same function: none that is told from all others calls both, or some call or take the address of one of them alone",
     ),
     (
         "only_numbers_differ",
@@ -1430,7 +1499,7 @@ pub(super) const REASONS: &[(&str, &str)] = &[
         "the new build has this name at another address",
     ),
     (
-        "not_checked_in_the_old_build",
+        NOT_CHECKED,
         "an earlier carry left the entry for a check in the old build, and that check is still open",
     ),
     (
