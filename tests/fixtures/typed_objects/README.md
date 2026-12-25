@@ -4,11 +4,14 @@
 (cl.exe, x64, `/Od /GR` and `/O2 /GR`) under Wine with msvc-wine, without the C runtime, and
 `objects_o0.so` and `objects_o2.so` by g++ 13 (`-O0 -g`, `-O2 -g`). `notes_od` and
 `notes_o2` (`.dll` with `.pdb`) are `notes.cpp` with debug information and `notes_lib.cpp` without
-(no `/Z7`), by the same MSVC with `/Od` and `/O2`. Synthetic names only; none is
+(no `/Z7`), by the same MSVC with `/Od` and `/O2`. `mirrors_o2.dll` (with
+`.pdb`) is `mirrors.cpp` by the same MSVC with `/O2`. Synthetic names only; none is
 ever run. SHA-256:
 
 | File | SHA-256 |
 |---|---|
+| `mirrors_o2.dll` | `c008a77356003ff7602fad0b18320a878971d0d49592629ce0f6a43ce664cff3` |
+| `mirrors_o2.pdb` | `46da4968409faac2730850f93a27346bde669e37f3b3a74125b2ade47e8f2d34` |
 | `notes_o2.dll` | `760ee6d64afead7540aecd9d1e4479bcbb56e6a846230d21811909e8fe078896` |
 | `notes_o2.pdb` | `69a2023a402224e23f2daf5143a7721dd7822738cf350c3f894c1ed6cd7f3ede` |
 | `notes_od.dll` | `2a69629c729aa63f8e35d4a0b335ca13ec9270535482e59427757953547aac27` |

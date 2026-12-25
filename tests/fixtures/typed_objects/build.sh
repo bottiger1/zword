@@ -6,6 +6,7 @@
 # the path).
 # notes_o{d,2}.dll and .pdb: notes.cpp with debug information and notes_lib.cpp
 # without, by the same compiler.
+# mirrors_o2.dll and .pdb: mirrors.cpp by the same compiler.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here"
@@ -13,6 +14,10 @@ for level in 0 2; do
     g++-13 -O$level -g -fPIC -fvisibility=hidden -shared -nostdlib -fno-exceptions -fno-stack-protector \
         -o objects_o$level.so objects.cpp
 done
+cl /nologo /c /O2 /GS- /Z7 /Brepro /TP mirrors.cpp
+link /nologo /DLL /NOENTRY /NODEFAULTLIB /DEBUG:FULL /INCREMENTAL:NO /OPT:NOICF /OPT:REF \
+    /Brepro /PDB:mirrors_o2.pdb /PDBALTPATH:mirrors_o2.pdb /OUT:mirrors_o2.dll mirrors.obj
+rm -f mirrors.obj mirrors_o2.lib mirrors_o2.exp
 for level in d 2; do
     name=objects_o$level
     cl /nologo /c /O$level /GS- /GR /Z7 /Brepro /TP objects.cpp

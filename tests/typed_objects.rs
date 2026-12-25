@@ -242,3 +242,56 @@ fn a_store_to_a_union_is_not_split_over_its_members() {
         }
     }
 }
+
+/// The body of `function` in `mirrors_o2.dll` as the readable view shows it.
+fn mirrors(function: &str) -> String {
+    let text = Fixture::typed("mirrors_o2.dll").text(function, &["--no-pdb", "--readable"]);
+    let (_, body) = text.split_once(") {\n").expect("a function");
+    body.to_owned()
+}
+
+/// `clear_names` has no variable: the compiler keeps `grow` and `data` in
+/// registers, and loads or clears them again with the members.
+#[test]
+fn a_copy_kept_in_step_with_its_member_reads_as_the_member() {
+    let body = mirrors("clear_names");
+    for line in [
+        "    if (names.memory.grow >= 0) {\n",
+        "        if (names.memory.data != 0) {\n",
+        "            release(names.memory.data);\n",
+        "            names.memory.data = 0;\n",
+        "    names.elements = names.memory.data;\n",
+    ] {
+        assert!(body.contains(line), "{line}:\n{body}");
+    }
+    assert!(!body.contains("v1"), "{body}");
+
+    let body = mirrors("kept");
+    assert!(body.contains("return gauge.level > 7;"), "{body}");
+    assert!(!body.contains("v1"), "{body}");
+}
+
+/// The same shape as `kept`, but the member may hold another value than the
+/// variable where that is read: after a call, a store through a pointer, one
+/// to the other member of a union or to another object, where the variable
+/// alone was cleared, and always where it is `volatile`.
+#[test]
+fn a_copy_older_than_its_member_stays_a_variable() {
+    for (function, member) in [
+        ("over_call", "gauge.level"),
+        ("over_store", "gauge.level"),
+        ("over_sibling", "gauge.whole"),
+        ("read_live", "gauge.live"),
+        ("step_on", "of->level"),
+        ("cleared_alone", "gauge.level"),
+    ] {
+        let body = mirrors(function);
+        let last = body
+            .lines()
+            .find(|line| line.trim_start().starts_with("return "))
+            .unwrap();
+        assert!(last.contains("return v1 > "), "{function}:\n{body}");
+        let first = body.lines().find(|line| line.contains(" v1 = ")).unwrap();
+        assert!(first.contains(member), "{function}:\n{body}");
+    }
+}

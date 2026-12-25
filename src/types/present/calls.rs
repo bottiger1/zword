@@ -174,7 +174,7 @@ pub(super) fn plain_labels(lines: &[SourceLine], edits: &[Vec<LineEdit>]) -> boo
 /// The text the edits make of `lines`, a header without the assumptions one
 /// with no `// assumes:` line has after it
 /// (`uint64_t f(uint64_t a) { // assumes: ...`).
-fn shown_texts(lines: &[SourceLine], edits: &[Vec<LineEdit>]) -> Vec<String> {
+pub(super) fn shown_texts(lines: &[SourceLine], edits: &[Vec<LineEdit>]) -> Vec<String> {
     lines
         .iter()
         .zip(edits)

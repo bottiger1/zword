@@ -400,6 +400,8 @@ pub fn apply_framed_with(
         true => write_references(lines, &prior.references),
         false => Vec::new(),
     };
+    // No line of the function: a member read where its copy was used.
+    lines.retain(|line| line.trim_start() != crate::types::present::READ_IN_PLACE);
     if whole {
         crate::types::present::wide::own_lines(lines);
         tidy_declarations(lines);
@@ -1765,7 +1767,7 @@ pub(crate) fn before_mark(before: &str) -> &str {
 /// definition of a structure looks like) at the left margin, perhaps claiming no
 /// return type ([`UNCLAIMED`]) and noting the bits of a floating-point
 /// result (`/*double*/ uint64_t`).
-pub(super) fn declaration(lines: &[String]) -> Option<usize> {
+pub(crate) fn declaration(lines: &[String]) -> Option<usize> {
     lines.iter().position(|line| {
         let line = line.strip_prefix(UNCLAIMED).unwrap_or(line);
         let line = ["/*double*/ ", "/*float*/ "]
