@@ -2591,6 +2591,54 @@ fn a_width_that_decides_a_value_stays() {
     assert!(!store.contains(counter), "{down}");
 }
 
+/// `typed_ends`: a pointer that a condition compares with null behind `&&`,
+/// or loads, is one of its class everywhere.
+#[test]
+fn a_pointer_a_condition_asks_for_keeps_its_class() {
+    let scratch = fixtures::Scratch::new("types-ends");
+    for text in both_images(&scratch.0, "ends") {
+        let compared = text("compared");
+        for call in ["->__vftable->area(", "->__vftable->sides("] {
+            assert!(compared.contains(call), "{compared}");
+        }
+        assert!(compared.contains("    struct Shape *v"), "{compared}");
+        let loaded = text("loaded");
+        assert!(loaded.contains(" = s->inner"), "{loaded}");
+        assert!(loaded.contains("->size"), "{loaded}");
+        // No other type is made up for it, and nothing converts it.
+        for other in ["s_1", "(struct Shape *)", "*(uint"] {
+            assert!(!loaded.contains(other), "{loaded}");
+        }
+    }
+}
+
+/// `typed_ends`: what several branches go on to prints once, with what they
+/// left in a variable, not once for each constant one of them left there.
+#[test]
+fn what_branches_with_constants_go_on_to_prints_once() {
+    let scratch = fixtures::Scratch::new("types-ends-once");
+    let [msvc, gcc] = both_images(&scratch.0, "ends");
+    // cl unrolls the loop and tests the third step once: `release` runs at
+    // the first two and at the end.
+    let steps = msvc("far_off");
+    assert_eq!(steps.matches("release(s, 0)").count(), 3, "{steps}");
+    // g++ has one call of it, behind three steps.
+    let each = gcc("far_each");
+    assert!(each.matches("release(s, 0)").count() <= 2, "{each}");
+    for text in [&steps, &each] {
+        assert_eq!(text.matches("to[1]").count(), 1, "{text}");
+        assert!(!text.contains("goto "), "{text}");
+    }
+    // The jump out of the loop stands behind the last test before it.
+    let marked = gcc("marked");
+    assert_eq!(
+        marked.matches("            break;\n").count(),
+        1,
+        "{marked}"
+    );
+    assert_eq!(marked.matches("break;").count(), 1, "{marked}");
+}
+
 /// `typed_wide`, the readable view: one store of a constant over two members
 /// is what each of them is given. With a byte no member has, a bit-field or a
 /// union among its bytes it stays one store.

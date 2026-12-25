@@ -119,6 +119,7 @@ fn a_variable_holds_what_it_was_computed_from() {
         // Made after the call.
         "v1 = *(uint64_t **)a;\nb = g(use(v1));",
         "v1 = *(uint64_t **)a;\nif (use(v1) != 0 && g(b)) return 1;",
+        "v1 = *(uint64_t **)a;\nif (use(v1) != 1) g(b);",
         "v1 = *(uint64_t **)a;\n*(uint64_t*)(rsp + 8) = rbx;\nb = rsp + 8;\nuse(v1);",
     ] {
         assert!(holds(body), "{body}");
@@ -148,6 +149,8 @@ fn a_variable_holds_what_it_was_computed_from() {
         "v1 = *(uint64_t **)a;\nb = use(v1, g(b));",
         "v1 = *(uint64_t **)a;\nb = use(v1, b != 0 && g(b));",
         "v1 = *(uint64_t **)a;\nif (g(b) != 0 && use(v1)) return 1;",
+        "v1 = *(uint64_t **)a;\nif (g(b) != 1) use(v1);",
+        "v1 = *(uint64_t **)a;\nif (b != 1) b = g(b) + use(v1);",
     ] {
         assert!(!holds(body), "{body}");
     }

@@ -801,6 +801,10 @@ impl Body {
             }
             let statement = text[close + 1..].trim_start().starts_with(';')
                 && statement_start(text[..range.start].trim_end());
+            // `f(v) /* arguments inferred */;` keeps no result either.
+            let rest = code.as_deref().unwrap_or(text).get(close + 1..);
+            let alone = rest.is_some_and(|rest| rest.trim_start().starts_with(';'))
+                && statement_start(text[..range.start].trim_end());
             calls.push((range.start, close, self.calls.len()));
             self.calls.push(Call {
                 callee,
@@ -813,7 +817,7 @@ impl Body {
                 life: life(&text[range.clone()]),
                 decides: self
                     .flows
-                    .decides(self.line, &text[range.end + 1..close], statement),
+                    .decides(self.line, &text[range.end + 1..close], alone),
                 sites: Vec::new(),
                 kept: if statement {
                     Kept::Discarded
@@ -998,6 +1002,13 @@ impl Body {
                     Event::Use(i64::MAX)
                 }
             });
+            // `if (v != 0) f(v);`: as in a block behind that test.
+            let sure = sure
+                || matches!(event, Event::Sink(_))
+                    && places::runs_unless_null(
+                        code.as_deref().unwrap_or(text),
+                        &text[range.clone()],
+                    );
             let place = Place {
                 line: self.line,
                 sure,

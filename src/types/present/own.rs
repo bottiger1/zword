@@ -209,6 +209,34 @@ pub(super) fn moves(code: &str) -> Vec<Move> {
     out
 }
 
+/// The assignments in a condition of the line `code` whose value is only
+/// compared with null: `if (a && (v = p->next) != 0)`.
+fn null_moves(code: &str) -> Vec<Move> {
+    stores(code)
+        .into_iter()
+        .filter(|store| {
+            let before = &code[..store.place.0];
+            let after = &code[store.value.1..];
+            store.operator == "="
+                && ["((", "&& (", "|| ("]
+                    .iter()
+                    .any(|open| before.ends_with(open))
+                && [") != 0", ") == 0"].iter().any(|test| {
+                    after.strip_prefix(test).is_some_and(|rest| {
+                        [")", " && ", " || "]
+                            .iter()
+                            .any(|then| rest.starts_with(then))
+                    })
+                })
+        })
+        .map(|store| Move {
+            place: store.place,
+            value: store.value,
+            declares: false,
+        })
+        .collect()
+}
+
 /// The integer literals the value `at..end` of `code` may be: the whole
 /// value, or the arms of one conditional (`c ? 3 : 4`), under integer
 /// casts and parentheses, with the bytes the narrowest cast keeps; and
@@ -548,7 +576,13 @@ impl Context<'_> {
                         .others
                         .iter()
                         .filter(|(line, ..)| !param || Some(*line) != entry)
-                        .all(|&(line, start, end)| pointer_reads(&codes[line], start, end))
+                        .all(|&(line, start, end)| {
+                            pointer_reads(&codes[line], start, end)
+                                || !param
+                                    && null_moves(&codes[line])
+                                        .iter()
+                                        .any(|step| step.place == (start, end))
+                        })
                 {
                     plan.insert(
                         name.clone(),
@@ -915,8 +949,15 @@ impl Context<'_> {
                 replace(edits, text, start, end, shown, "variable");
             }
         }
+        // What a pointer is given in a condition.
+        let mut given = steps.clone();
+        given.extend(null_moves(&code).into_iter().filter(|step| {
+            self.retyped
+                .get(&code[step.place.0..step.place.1])
+                .is_some_and(|retyped| retyped.own == Own::Pointer)
+        }));
         // An enum loaded into a variable of it needs no conversion.
-        for step in &steps {
+        for step in &given {
             if let Some(Retyped {
                 own: own @ (Own::Enum(_) | Own::Pointer),
                 ty,
@@ -939,7 +980,7 @@ impl Context<'_> {
                 self.plain_pointer(line, &code, step.value, &places, &place.ty, edits);
             }
         }
-        self.assigned_pointer(line, &code, &steps, &places, edits);
+        self.assigned_pointer(line, &code, &given, &places, edits);
         self.declare(text, &code, &steps, edits);
     }
 

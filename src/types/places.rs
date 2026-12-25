@@ -133,6 +133,21 @@ pub(crate) fn null_branch(code: &str, name: &str) -> Option<Event> {
     })
 }
 
+/// Whether `code` is one statement that every run comes to but those `name`
+/// is null on: `if (v != 0) f(v);`.
+pub(crate) fn runs_unless_null(code: &str, name: &str) -> bool {
+    let code = code.trim();
+    let guarded = Event::Null {
+        taken: false,
+        block: false,
+    };
+    code.starts_with("if (")
+        && null_branch(code, name) == Some(guarded)
+        && code
+            .split_once(") ")
+            .is_some_and(|(_, statement)| runs_whole(statement) && !statement.contains(" else "))
+}
+
 /// Whether every run of the code `line` runs all of it, once.
 pub(crate) fn runs_whole(code: &str) -> bool {
     let code = code.trim();

@@ -1399,8 +1399,14 @@ impl Ranges {
 }
 
 /// Whether what is at `at` is done before what is at `then`: to the left of
-/// the `&&`, `||` or `?` between them.
+/// the `&&`, `||` or `?` between them, or in the condition of the `if` whose
+/// statement the other is in.
 fn later(code: &str, at: usize, then: usize) -> bool {
+    if code.trim_start().starts_with("if (")
+        && condition(code, "if").is_some_and(|(from, to)| (from..to).contains(&at) && then >= to)
+    {
+        return true;
+    }
     let (mut start, mut end) = (at, at);
     loop {
         let (from, to) = match operand::enclosing(code, start, end) {

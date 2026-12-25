@@ -471,8 +471,10 @@ pub(crate) fn written(text: &str, start: usize, end: usize, declared: bool) -> b
     if trimmed.ends_with("++") || trimmed.ends_with("--") {
         return true;
     }
-    if let Some(rest) = trimmed.strip_suffix('&') {
-        // Unary: not after an operand.
+    if let Some(rest) = trimmed.strip_suffix('&')
+        && !rest.ends_with('&')
+    {
+        // Unary: not after an operand, and not the end of `&&`.
         let last = rest.trim_end().bytes().last();
         if !last.is_some_and(|b| ident_byte(b) || b == b')' || b == b']') {
             return true;

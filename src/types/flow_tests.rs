@@ -1244,6 +1244,58 @@ fn a_call_on_one_way_or_in_a_condition_types_nothing_after_it() {
     }
 }
 
+/// The statement of `if (v != 0) f(v);` types `v` as the block does.
+#[test]
+fn a_call_behind_the_null_test_of_its_argument_types_it() {
+    let found = |lines: &[&str]| {
+        let mut body = vec![
+            "void sub_1000(uint64_t rdi, uint64_t rsi) {",
+            "    uint64_t v1 = sub_900(1);",
+        ];
+        body.extend(lines);
+        body.extend(["    *(uint32_t*)(v1 + 0xc) = 4;", "}"]);
+        placed(&mut takers(), &body).1
+    };
+    for lines in [
+        &["    if (v1 == 0) return;", "    sub_100(v1);"][..],
+        &["    if (v1 != 0) {", "        sub_100(v1);", "    }"],
+        &["    if (v1 != 0) sub_100(v1);"],
+        &["    if (v1 != 0) sub_100(v1) /* arguments inferred */;"],
+    ] {
+        assert_eq!(found(lines), one("v1", named("Dog")), "{lines:?}");
+    }
+    // A run on which it is not null may pass these.
+    for lines in [
+        "    if (rsi != 0) sub_100(v1);",
+        "    if (v1 == 0) sub_100(v1);",
+        "    if (v1 != 0 && rsi != 0) sub_100(v1);",
+        "    if (v1 != 0) rsi = rsi != 0 && sub_100(v1) != 0;",
+        "    if (v1 != 0) rsi = rsi != 0 ? sub_100(v1) : 0;",
+    ] {
+        assert_eq!(found(&[lines]), vec![], "{lines}");
+    }
+}
+
+/// A pointer compared with null behind `&&` is not written there.
+#[test]
+fn a_null_test_behind_an_and_leaves_the_type() {
+    for test in ["rsi != 0 && v1 != 0", "v1 != 0 && rsi != 0"] {
+        let (_, whole) = placed(
+            &mut takers(),
+            &[
+                "void sub_1000(uint64_t rdi, uint64_t rsi) {",
+                "    uint64_t v1 = sub_900(1);",
+                "    sub_100(v1);",
+                &format!("    if ({test}) {{"),
+                "        *(uint32_t*)(v1 + 0xc) = 1;",
+                "    }",
+                "}",
+            ],
+        );
+        assert_eq!(whole, one("v1", named("Dog")), "{test}");
+    }
+}
+
 /// A stronger class shows on the lines after the call that asks for it; the
 /// variable is what it is at every use.
 #[test]

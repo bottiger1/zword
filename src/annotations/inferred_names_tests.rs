@@ -1,6 +1,6 @@
 //! Variable names inferred at read time (`inferred_names`).
 
-use super::{Inferred, Source, identifiers, infer, register_name, rename_page};
+use super::{Inferred, Source, identifiers, infer, register_name, rename_page, written};
 use crate::decompile::{
     SourceLine,
     library_types::{LibraryTypes, TypedName},
@@ -411,4 +411,31 @@ fn every_page_shows_the_same_names_and_other_layers_win() {
     let shown: Vec<&str> = lines[2..].iter().map(|line| line.text.as_str()).collect();
     let (texts, _) = rename_page(&lines[2..], &shown, &names);
     assert_eq!(texts[0], "    close(fd);");
+}
+
+/// `a && v1 != 0` reads `v1`; `a && &v1` and `a & &v1` hand out its address.
+#[test]
+fn a_name_behind_a_logical_and_is_read() {
+    let written = |text: &str| {
+        let start = text.find("v1").expect("the name");
+        written(text, start, start + 2, false)
+    };
+    for text in [
+        "if (v2 != 0 && v1 != 0) {",
+        "if (v2 != 0 &&v1 == 0) return;",
+        "v3 = v2 & v1;",
+        "v3 = f(v2) & v1;",
+    ] {
+        assert!(!written(text), "{text}");
+    }
+    for text in [
+        "f(&v1);",
+        "v3 = &v1;",
+        "if (v2 != 0 && &v1 != v3) {",
+        "if (v2 != 0 && (v1 = f()) != 0) {",
+        "v1 = 0;",
+        "v1++;",
+    ] {
+        assert!(written(text), "{text}");
+    }
 }
