@@ -305,7 +305,7 @@ fn the_entry_of_a_jump_table_is_read_for_the_jump() {
         .to_vec()
     };
     let lines = |next: &str| {
-        unread_assignments(&text(next))
+        unread_assignments(&text(next), &[])
             .into_iter()
             .collect::<Vec<_>>()
     };
@@ -332,7 +332,9 @@ fn a_parameter_a_prototype_names_is_no_load() {
             "}",
         ]
         .map(str::to_owned);
-        unread_assignments(&text).into_iter().collect::<Vec<_>>()
+        unread_assignments(&text, &[])
+            .into_iter()
+            .collect::<Vec<_>>()
     };
     assert_eq!(lines("void f(struct s *p, uint64_t kind) {"), [3, 5]);
     assert_eq!(lines("void f(struct s *p, long long &kind) {"), [0; 0]);
@@ -353,7 +355,9 @@ fn a_jump_table_in_code_is_read_to_jump() {
             "}",
         ]
         .map(str::to_owned);
-        unread_assignments(&text).into_iter().collect::<Vec<_>>()
+        unread_assignments(&text, &[])
+            .into_iter()
+            .collect::<Vec<_>>()
     };
     let entry = "    v1 = (uint64_t)*(uint32_t*)(v2 * 4 + ((uint64_t)&__ImageBase + 0x1160) \
                  /* 0x180001160 */) + (uint64_t)&__ImageBase /* 0x180000000 */;";

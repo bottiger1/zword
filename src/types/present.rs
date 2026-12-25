@@ -1340,7 +1340,7 @@ pub(crate) fn apply_read(
             .is_some()
     {
         let unread = if neighbours.is_some_and(|neighbours| neighbours.readable()) {
-            calls::unread_lines(lines, &whole.edits)
+            calls::unread_lines(lines, &whole.edits, &whole.summary)
         } else {
             BTreeSet::new()
         };
@@ -2137,12 +2137,12 @@ fn apply_under(
     // where the lines are a page of it.
     let prototype = prototype.unwrap_or((header_done, header_done || return_shown));
     let mut referred = true;
+    let sig = signature.as_ref().map(|(_, sig, _)| sig);
+    let names = match sig {
+        Some(sig) if prototype.0 => context.reference_names(sig),
+        _ => Vec::new(),
+    };
     {
-        let sig = signature.as_ref().map(|(_, sig, _)| sig);
-        let names = match sig {
-            Some(sig) if prototype.0 => context.reference_names(sig),
-            _ => Vec::new(),
-        };
         let result = sig.and_then(|sig| sig.ret.as_ref()).filter(|_| prototype.1);
         for (index, line) in lines.iter().enumerate() {
             if Some(index) != header_line {
@@ -2213,6 +2213,9 @@ fn apply_under(
         .any(|source| source == store::IMPORTED);
     if !context.shown_slots.is_empty() {
         summary["frame_variables"] = json!(context.shown_slots);
+    }
+    if !names.is_empty() {
+        summary[crate::decompile::guesses::REFERENCES] = json!(names);
     }
     if !context.used_types.is_empty() {
         summary["types_used"] = json!(

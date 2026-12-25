@@ -192,9 +192,17 @@ fn shown_texts(lines: &[SourceLine], edits: &[Vec<LineEdit>]) -> Vec<String> {
 }
 
 /// The variables of the text `lines` shows that nothing in it reads, with
-/// the lines that only give them a value.
-pub(super) fn unread_lines(lines: &[SourceLine], edits: &[Vec<LineEdit>]) -> BTreeSet<usize> {
-    crate::decompile::unread_text::unread_assignments(&shown_texts(lines, edits))
+/// the lines that only give them a value. `types` is what the layer says of
+/// the text.
+pub(super) fn unread_lines(
+    lines: &[SourceLine],
+    edits: &[Vec<LineEdit>],
+    types: &Value,
+) -> BTreeSet<usize> {
+    crate::decompile::unread_text::unread_assignments(
+        &shown_texts(lines, edits),
+        &guesses::references(types),
+    )
 }
 
 /// Takes the bits above a byte written into a register,

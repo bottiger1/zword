@@ -213,7 +213,8 @@ impl<'a> Presenter<'a> {
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
-            guesses: Guesses::from_json(&shown["classes"]["readable"]),
+            guesses: Guesses::from_json(&shown["classes"]["readable"])
+                .with_references(&shown["types"]),
             partial,
         }
     }

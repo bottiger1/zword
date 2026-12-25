@@ -106,6 +106,10 @@ pub const RESEMBLES: &str = "whose code resembles library code without an exact 
 /// named as vtables because they have the form of one.
 pub const ASSUMED_VTABLES: &str = "assumed_vtables";
 
+/// The key of the type layer's object that lists the parameters it shows as
+/// the objects they refer to.
+pub const REFERENCES: &str = "references";
+
 /// The `// assumes:` clause those names rest on, before their list.
 const VTABLES_BY_FORM: &str = "tables of the form {offset, typeinfo of a class, code...} are the \
      classes' vtables";
@@ -289,6 +293,9 @@ pub struct Guesses {
     /// parameters, which the text leaves out. The `// assumes:` line lists
     /// them.
     bounded_callees: Vec<String>,
+    /// The parameters that are references by their type
+    /// ([`Self::with_references`]).
+    references: Vec<String>,
 }
 
 impl Guesses {
@@ -324,6 +331,14 @@ impl Guesses {
             }
         }
         guesses
+    }
+
+    /// These with the parameters the loaded types say are references: the
+    /// `references` of a decompile answer's `types`.
+    #[must_use]
+    pub fn with_references(mut self, types: &Value) -> Self {
+        self.references = references(types);
+        self
     }
 
     /// `{"likely_void": 1, ...}`.
@@ -381,6 +396,10 @@ pub fn apply_framed_with(
     private_slots: &[i64],
 ) -> Guesses {
     let mut guesses = prior.clone();
+    let written = match whole {
+        true => write_references(lines, &prior.references),
+        false => Vec::new(),
+    };
     if whole {
         crate::types::present::wide::own_lines(lines);
         tidy_declarations(lines);
@@ -456,6 +475,14 @@ pub fn apply_framed_with(
             frame,
         );
     }
+    for name in written {
+        if let Some(at) = declaration(lines)
+            && let Some(place) = parameter_place(&lines[at], &name)
+            && lines[at][..place].ends_with('&')
+        {
+            lines[at].remove(place - 1);
+        }
+    }
     if let Some(line) = guesses.count_line() {
         let at = declaration(lines).unwrap_or(0);
         lines.insert(at, line);
@@ -463,6 +490,44 @@ pub fn apply_framed_with(
     assume(lines, VTABLES_BY_FORM, &guesses.assumed_vtables);
     assume(lines, PAST_PROTOTYPE, &guesses.bounded_callees);
     guesses
+}
+
+/// The parameters the type layer's object `types` lists as references.
+pub(crate) fn references(types: &Value) -> Vec<String> {
+    (types[REFERENCES].as_array().into_iter().flatten())
+        .filter_map(|name| Some(name.as_str()?.to_owned()))
+        .collect()
+}
+
+/// Writes `T &name` in the declaration for each of `references` whose type
+/// has another spelling, `Box<int>::reference name`: every pass over the text
+/// reads there which names are objects of the caller's and not values of the
+/// function's own. The names it did so for; [`apply_framed_with`] takes the
+/// `&` out again.
+pub(super) fn write_references(lines: &mut [String], references: &[String]) -> Vec<String> {
+    let Some(at) = declaration(lines) else {
+        return Vec::new();
+    };
+    let mut written = Vec::new();
+    for name in references {
+        if let Some(place) = parameter_place(&lines[at], name)
+            && !lines[at][..place].ends_with('&')
+        {
+            lines[at].insert(place, '&');
+            written.push(name.clone());
+        }
+    }
+    written
+}
+
+/// Where the declaration `header` names the parameter `name`: a word before
+/// what ends a parameter.
+fn parameter_place(header: &str, name: &str) -> Option<usize> {
+    let ranges = code_ranges(header);
+    let open = header.find('(')?;
+    identifier_places(header, name, &ranges)
+        .into_iter()
+        .rfind(|&at| at > open && header[at + name.len()..].starts_with([',', ')']))
 }
 
 /// Takes the notes on registers a call hands on past its callee's prototype
@@ -541,7 +606,8 @@ pub fn apply_answer_framed(
         return;
     };
     let whole = is_whole(answer);
-    let prior = Guesses::from_json(&answer["classes"]["readable"]);
+    let prior =
+        Guesses::from_json(&answer["classes"]["readable"]).with_references(&answer["types"]);
     let mut lines: Vec<String> = text.split_terminator('\n').map(str::to_owned).collect();
     let guesses = apply_framed_with(&mut lines, whole, &prior, stack, convention, private_slots);
     if !lines

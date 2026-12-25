@@ -684,9 +684,15 @@ pub(super) fn drop_last_return(lines: &mut Vec<String>) {
 
 /// The lines of the function `lines` that [`drop_unread_values`] leaves out
 /// whole: assignments of a value that does nothing else to a variable
-/// nothing reads, or only such lines do.
-pub(crate) fn unread_assignments(lines: &[String]) -> std::collections::BTreeSet<usize> {
-    let lines = &*marked(lines);
+/// nothing reads, or only such lines do. `references` are the parameters
+/// whose types are references, however the declaration spells them.
+pub(crate) fn unread_assignments(
+    lines: &[String],
+    references: &[String],
+) -> std::collections::BTreeSet<usize> {
+    let mut lines = lines.to_vec();
+    super::guesses::write_references(&mut lines, references);
+    let lines = &*marked(&lines);
     let mut out = std::collections::BTreeSet::new();
     let Some(at) = super::guesses::declaration(lines) else {
         return out;
