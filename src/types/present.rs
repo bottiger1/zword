@@ -7665,7 +7665,11 @@ impl Context<'_> {
                 // C computes with a narrower type in fewer bits
                 // (`c << 32`, `c * d`): only those of the type are right.
                 let bytes = self.size_of(ty).map_or(read, |size| size.min(read));
-                self.truncated(text, start, end, bytes)
+                // A line of its own alone: `T v = s->a * s->b;` keeps the
+                // conversion, without which the product is one of `int`s.
+                let anywhere =
+                    self.settles_signs() && self.typed_params.contains(&&text[start..end]);
+                self.cut_off(text, start, end, bytes, anywhere)
             })
         {
             return Some(member);
@@ -7751,7 +7755,18 @@ impl Context<'_> {
     /// conversion or call. A value that goes into an address, an index or a
     /// shift count on the way is used whole ([`operand::used_whole`]).
     fn truncated(&self, text: &str, start: usize, end: usize, bytes: u64) -> bool {
-        let first = unconditional(text);
+        // Only the readable view settles the sums of an `int` parameter
+        // afterwards ([`Self::settle_signs`]).
+        self.cut_off(text, start, end, bytes, self.settles_signs())
+    }
+
+    /// [`truncated`](Self::truncated); only where `anywhere` also in a
+    /// variable's declaration, in a plain variable and behind a condition.
+    fn cut_off(&self, text: &str, start: usize, end: usize, bytes: u64, anywhere: bool) -> bool {
+        let first = match anywhere {
+            true => unconditional(text),
+            false => text.len() - text.trim_start().len(),
+        };
         let (at, from) = if let Some(value) = text[first..].strip_prefix("return ") {
             let value = value.strip_prefix("/*?*/ ").unwrap_or(value);
             (first, text.len() - value.len())
@@ -7790,7 +7805,7 @@ impl Context<'_> {
         } else if place == text[start..end].trim() {
             Some(bytes)
         } else if let Some((spelling, _)) =
-            (place.split_once(' ')).filter(|(_, name)| is_identifier(name))
+            (place.split_once(' ')).filter(|(_, name)| anywhere && is_identifier(name))
         {
             // Declared where it is given its first value.
             operand::integer(spelling)
@@ -7808,7 +7823,7 @@ impl Context<'_> {
                 .filter(|(_, read)| matches!(read, Read::Integer { .. }))
                 .map(|(size, _)| *size)
                 .or_else(|| {
-                    let spelling = self.spellings.get(place)?;
+                    let spelling = self.spellings.get(place).filter(|_| anywhere)?;
                     operand::integer(spelling)
                 })
         };
@@ -7868,12 +7883,14 @@ impl Context<'_> {
             }
             let Some(open) = open else {
                 return self.truncated(text, start, end, bytes)
-                    || statement(text).is_some_and(|(returned, expression)| {
-                        low_bits_only(&expression)
-                            && (masked(&expression, limit)
-                                || (returned
-                                    && self.integer_result.is_some_and(|width| width <= bytes)))
-                    });
+                    || statement(text, self.settles_signs()).is_some_and(
+                        |(returned, expression)| {
+                            low_bits_only(&expression)
+                                && (masked(&expression, limit)
+                                    || (returned
+                                        && self.integer_result.is_some_and(|width| width <= bytes)))
+                        },
+                    );
             };
             depth = 0;
             let mut close = None;
@@ -11580,8 +11597,9 @@ fn returned(text: &str) -> Option<usize> {
 /// The expression of `text` when it is a statement `return expression;`
 /// (with `true`) or `place = expression;` (with `false`), without the
 /// printer's notes.
-fn statement(text: &str) -> Option<(bool, String)> {
-    let text = without_comments(&text[unconditional(text)..])?;
+fn statement(text: &str, anywhere: bool) -> Option<(bool, String)> {
+    let from = if anywhere { unconditional(text) } else { 0 };
+    let text = without_comments(&text[from..])?;
     let body = text.trim().strip_suffix(';')?;
     if let Some(value) = body.strip_prefix("return ") {
         return Some((true, value.trim().to_owned()));
@@ -15005,25 +15023,46 @@ mod tests {
         }
     }
 
+    /// Nothing but the readable view.
+    struct Readable;
+    impl flow::World for Readable {
+        fn text(&self, _entry: u64) -> Option<flow::Text> {
+            None
+        }
+
+        fn callers(&self, _entry: u64) -> Option<Vec<(u64, u64)>> {
+            None
+        }
+
+        fn readable(&self) -> bool {
+            true
+        }
+    }
+
     /// A parameter whose upper bytes the statement cuts off is the one the
     /// prototype declares, wherever the cut is: a variable declared with its
     /// first value or above, a condition in front, a `return`. One that
     /// another statement uses whole keeps its register.
     #[test]
     fn an_int_whose_upper_half_is_cut_off_is_declared_as_one() {
-        let shown = |body: &[&str]| {
+        let shown_in = |body: &[&str], world: Option<&dyn flow::World>| {
             let mut texts = vec!["uint64_t sub_2000(uint64_t rcx, uint64_t rdx) {"];
             texts.extend(body);
             texts.push("}");
-            folded_texts(
+            flagged_texts(
                 Abi::WIN64,
                 &[("0x2000", "int f(int *p, int n)")],
                 &[],
                 0x2000,
                 &[],
                 &texts,
+                world,
             )
         };
+        let shown = |body: &[&str]| shown_in(body, Some(&Readable));
+        // Nothing keeps the sums unsigned in the other view.
+        let sum = ["    int32_t v1 = *(int32_t*)rcx + rdx;", "    return v1;"];
+        assert!(shown_in(&sum, None)[0].contains("uint64_t n"));
         for body in [
             &["    int32_t v1 = *(int32_t*)rcx + rdx;", "    return v1;"][..],
             &["    int32_t v1;", "    v1 = rdx;", "    return v1;"],
@@ -17141,20 +17180,6 @@ mod tests {
     /// `k`, which the header makes an `int`, still wraps in a product.
     #[test]
     fn the_readable_view_converts_the_members_of_a_reference_as_those_of_a_pointer() {
-        struct Readable;
-        impl flow::World for Readable {
-            fn text(&self, _entry: u64) -> Option<flow::Text> {
-                None
-            }
-
-            fn callers(&self, _entry: u64) -> Option<Vec<(u64, u64)>> {
-                None
-            }
-
-            fn readable(&self) -> bool {
-                true
-            }
-        }
         for (prototype, member) in [
             ("unsigned long own(struct rec *s, int k)", "s->idx"),
             ("unsigned long own(struct rec &s, int k)", "s.idx"),
@@ -17163,7 +17188,8 @@ mod tests {
                 "uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {",
                 "    if ((int32_t)*(uint32_t*)(rdi + 0x2c) > 0) return 1;",
                 "    uint32_t v1 = rsi * 8;",
-                "    return v1;",
+                "    uint32_t v2 = *(uint32_t*)(rdi + 0x2c) * 3;",
+                "    return v1 + v2;",
                 "}",
             ];
             let lines: Vec<SourceLine> = texts
@@ -17175,6 +17201,7 @@ mod tests {
             let shown = edited(&texts, &applied);
             assert_eq!(shown[0], format!("    if ({member} > 0) return 1;"));
             assert_eq!(shown[1], "    uint32_t v1 = k * 8u;");
+            assert_eq!(shown[2], format!("    uint32_t v2 = {member} * 3u;"));
         }
     }
 
