@@ -93,13 +93,20 @@ impl Context<'_> {
     /// Whether `value` is one byte by what the text says: a comparison, or a
     /// variable it declares `bool` or `uint8_t`.
     pub(super) fn is_byte(&self, value: &str) -> bool {
-        truth(value)
-            || self.byte_vars.contains(value)
-                && !self.retyped.contains_key(value)
-                && self
-                    .vars
-                    .keys()
-                    .all(|ident| (ident == value) == (self.display(ident) == value))
+        if truth(value) {
+            return true;
+        }
+        // The variable shown by that name, where only one is.
+        let mut shown = self
+            .vars
+            .keys()
+            .filter(|ident| self.display(ident) == value);
+        let ident = match (shown.next(), shown.next()) {
+            (Some(ident), None) => ident.as_str(),
+            (None, _) if !self.vars.contains_key(value) => value,
+            _ => return false,
+        };
+        self.byte_vars.contains(ident) && !self.retyped.contains_key(ident)
     }
 
     /// `return /*?*/ v1;` says that zword does not know whether the function

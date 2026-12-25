@@ -3696,9 +3696,8 @@ impl Context<'_> {
         let value = ident
             .strip_prefix('v')
             .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()));
-        let slot = named.is_some()
-            || shown == ident
-                && (ident.starts_with("local_") || ident.starts_with("home_") || value);
+        let slot =
+            named.is_some() || ident.starts_with("local_") || ident.starts_with("home_") || value;
         // A value counts only as the text declares it: an integer, or a
         // pointer to another element or to an inferred structure.
         let declared = self
@@ -3708,7 +3707,7 @@ impl Context<'_> {
         match ty.map(|ty| self.strip(ty)) {
             Some(Ty::Pointer { to, size, .. })
                 if slot && (declared || !value)
-                    || declared && shown == ident && self.untyped_param(ident)
+                    || declared && self.untyped_param(ident)
                     || self.header == Header::Stored && self.typed_params.contains(&ident) =>
             {
                 let pointer = Ty::Pointer {

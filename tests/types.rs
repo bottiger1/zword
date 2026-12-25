@@ -5891,3 +5891,85 @@ fn a_class_is_stated_step_by_step() {
         }
     }
 }
+
+/// A variable's name is no reason for another text: whichever pointer is
+/// stated for a value, whether it fits every use or not, the text with
+/// `--name` is the one without it but for the name. In `fill`, `int *` fits
+/// the stores at 8 and 12 and not the eight bytes at 0.
+#[test]
+fn a_name_changes_nothing_else_in_the_text() {
+    let mut converted = 0;
+    for (file, functions) in [
+        ("stated_calls/names.dll", &["fill"][..]),
+        ("stated_calls/names.so", &["fill"]),
+        ("stated_calls/calls.dll", &["walk", "spread"]),
+        ("stated_calls/calls.so", &["walk", "rarely"]),
+        ("stated_tables/tables.dll", &["call_move"]),
+        ("stated_tables/tables.so", &["call_move"]),
+    ] {
+        let scratch = fixtures::Scratch::new(&format!("types-named-{}", file.replace('/', "-")));
+        let image = fixture(&format!("../{file}"), &scratch.0.join("in"));
+        let store = scratch.0.join("store");
+        let path = image.to_str().unwrap();
+        let cell = "struct Cell { long long whole; int low; int high; struct Cell *next; };";
+        run(&store, &["types-define", path, "--c", cell]);
+        for function in functions {
+            let shown = run(&store, &["decompile", path, function]);
+            let address = shown["address"].as_str().unwrap();
+            let plain = shown["pseudocode"].as_str().unwrap();
+            let variables: std::collections::BTreeSet<&str> = plain
+                .lines()
+                .filter(|line| !line.starts_with("//"))
+                .flat_map(|line| line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
+                .filter(|word| {
+                    word.starts_with("local_")
+                        || word.strip_prefix('v').is_some_and(|digits| {
+                            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                        })
+                })
+                .collect();
+            assert!(!variables.is_empty(), "{file} {function}: {plain}");
+            for variable in variables {
+                for ty in [
+                    "struct Cell *",
+                    "unsigned char *",
+                    "int *",
+                    "long long *",
+                    "struct Cell **",
+                ] {
+                    let state = |name: &[&str]| {
+                        let mut arguments = vec!["types-apply", path, "--address", address];
+                        arguments.extend(["--variable", variable, "--type", ty]);
+                        arguments.extend(name);
+                        let answer = run(&store, &arguments);
+                        assert_eq!(answer["status"], "applied", "{answer}");
+                        text(&store, path, address, &[])
+                    };
+                    let unnamed = state(&[]);
+                    let named = state(&["--name", "zz_named"]);
+                    assert_eq!(
+                        named.replace("zz_named", variable),
+                        unnamed,
+                        "{file} {function} {variable} {ty}"
+                    );
+                    converted += usize::from(unnamed.contains(&format!("(({ty}){variable})")));
+                }
+                run(
+                    &store,
+                    &[
+                        "types-remove",
+                        path,
+                        "--kind",
+                        "variable",
+                        "--address",
+                        address,
+                        "--variable",
+                        variable,
+                    ],
+                );
+            }
+        }
+    }
+    // Where the declaration stays, the casts are what makes it right.
+    assert!(converted > 0);
+}
