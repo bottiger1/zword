@@ -51,7 +51,7 @@ const MAX_CF_STRINGS: usize = 1 << 18;
 /// Characters of a `CFString` read.
 const MAX_CF_CHARACTERS: u64 = 4096;
 /// Bytes read for a string a prototype takes.
-const GIVEN_STRING_BYTES: usize = super::literals::MAX_SHOWN_CHARS + 1;
+const GIVEN_STRING_BYTES: usize = super::literals::BESIDE_BYTES;
 /// Values a short string is followed through.
 const MAX_GIVEN: usize = 32;
 
@@ -275,6 +275,11 @@ pub(crate) fn resolve(
     // Data the text only reads or writes through: named where it does so
     // (`Constants::place`), and left a constant for every other rule.
     let places = std::cell::RefCell::new(HashMap::new());
+    let beside = std::cell::OnceCell::new();
+    let counts = |id: ValueId| {
+        let beside = beside.get_or_init(|| Beside::of(function, table));
+        beside.counts(function, callees, table, id)
+    };
     let hook = |id: ValueId, address: u64, bits: u16, uses: Uses, reserved: &HashSet<String>| {
         let proven = function.value(id).address & 1 == 1 || computed(function, ir, id, address);
         // No reader may take the number of an address the loader moves.
@@ -306,6 +311,7 @@ pub(crate) fn resolve(
             callees,
             table,
             callee_types,
+            &counts,
             id,
             address,
             bits,
@@ -313,10 +319,14 @@ pub(crate) fn resolve(
             reserved,
         )
     };
-    let mut constants =
-        super::literals::resolve_hooked(function, callees, function_starts, Some(&hook), &|id| {
-            passed_as_string(function, callees, table, callee_types, id) == Some(true)
-        });
+    let mut constants = super::literals::resolve_hooked(
+        function,
+        callees,
+        function_starts,
+        Some(&hook),
+        &|id| passed_as_string(function, callees, table, callee_types, id) == Some(true),
+        &counts,
+    );
     constants.set_places(places.take());
     constants.add_moved(function, callees);
     constants.add_pointed(callees);
@@ -381,6 +391,7 @@ fn shown(
     callees: &dyn CalleeSource,
     table: &CallTable,
     callee_types: Option<&'static super::profile::SemanticProfile>,
+    counts: &dyn Fn(ValueId) -> Vec<u64>,
     id: ValueId,
     address: u64,
     bits: u16,
@@ -396,7 +407,7 @@ fn shown(
         }
     };
     let short = (!uses.offset && !uses.address)
-        .then(|| given_string(function, callees, table, callee_types, id, address))
+        .then(|| given_string(function, callees, table, callee_types, counts, id, address))
         .flatten();
     if !uses.identity
         && let Some(text) = &short
@@ -497,6 +508,75 @@ fn passed_as_string(
     passed
 }
 
+/// What the calls of a function take beside a value.
+struct Beside {
+    users: HashMap<ValueId, Vec<super::literals::User>>,
+    calls: HashMap<ValueId, Vec<usize>>,
+}
+
+impl Beside {
+    fn of(function: &Function, table: &CallTable) -> Self {
+        let mut calls: HashMap<ValueId, Vec<usize>> = HashMap::new();
+        for (at, call) in table.calls.iter().enumerate() {
+            for arg in &call.args {
+                calls.entry(arg.value).or_default().push(at);
+            }
+        }
+        Self {
+            users: super::literals::users(function),
+            calls,
+        }
+    }
+
+    /// The numbers the calls that take the constant, straight or as what a
+    /// choice gives, take with it.
+    fn counts(
+        &self,
+        function: &Function,
+        callees: &dyn CalleeSource,
+        table: &CallTable,
+        id: ValueId,
+    ) -> Vec<u64> {
+        let mut counts = Vec::new();
+        let mut reached = vec![id];
+        let mut next = 0;
+        while let Some(&value) = reached.get(next) {
+            next += 1;
+            for &call in self.calls.get(&value).map_or(&[][..], Vec::as_slice) {
+                let call = &table.calls[call];
+                let mut places = (0..call.args.len()).filter(|&at| call.args[at].value == value);
+                if places.all(|at| format_parameter(function, callees, call, at)) {
+                    continue;
+                }
+                for arg in &call.args {
+                    if let Op::Const(count) = function.value(arg.value).op
+                        && function.value(arg.value).class == Class::Int
+                        // The address of something is no number of bytes.
+                        && !super::address_constants::moves(function, arg.value)
+                        && let Ok(count) = u64::try_from(count.get())
+                        && !counts.contains(&count)
+                    {
+                        counts.push(count);
+                    }
+                }
+            }
+            for user in self.users.get(&value).map_or(&[][..], Vec::as_slice) {
+                if let super::literals::User::Value(reader) = *user
+                    && matches!(
+                        function.value(reader).op,
+                        Op::Phi { .. } | Op::Select { .. }
+                    )
+                    && reached.len() < MAX_GIVEN
+                    && !reached.contains(&reader)
+                {
+                    reached.push(reader);
+                }
+            }
+        }
+        counts
+    }
+}
+
 /// Whether the constant reaches calls only, each of which takes it as a
 /// `char *`, straight or as what a choice gives (`s != 0 ? s : ""`), beside
 /// comparisons of it and reads of its first character.
@@ -565,6 +645,7 @@ fn given_string(
     callees: &dyn CalleeSource,
     table: &CallTable,
     callee_types: Option<&'static super::profile::SemanticProfile>,
+    counts: &dyn Fn(ValueId) -> Vec<u64>,
     id: ValueId,
     address: u64,
 ) -> Option<String> {
@@ -592,6 +673,9 @@ fn given_string(
     if !shown {
         return None;
     }
+    if super::literals::window_goes_on(&window, address, &counts(id), &|| false) {
+        return None;
+    }
     let mut bytes = text;
     bytes.push(0);
     super::literals::string_literal(
@@ -611,6 +695,43 @@ fn text_byte(byte: u8) -> bool {
     byte == 0 || (0x20..0x7f).contains(&byte) || matches!(byte, 9 | 10 | 13)
 }
 
+/// The prototype of the callee of a call whose arguments it gave.
+fn prototype_row(
+    function: &Function,
+    callees: &dyn CalleeSource,
+    call: &super::calls::RecoveredCall,
+) -> Option<protos::Prototype> {
+    let callee = if let Some(import) = call.import {
+        let transfer = function.imports.get(import as usize)?;
+        Callee::Import {
+            library: &transfer.target.library.text,
+            name: transfer.target.name.as_ref().map(|name| name.text.as_str()),
+            ordinal: transfer.target.ordinal,
+        }
+    } else if let Some(slot) = call.slot {
+        Callee::Slot(slot)
+    } else {
+        Callee::Address(call.target?)
+    };
+    let prototype = (callees.prototype(&callee)).and_then(super::calls::Prototype::of_integers)?;
+    protos::by_row_id(protos::RowId(prototype.row))
+}
+
+/// Whether the parameter `index` of the callee is the format of a variadic
+/// function, which ends at its NUL whatever is passed with it.
+fn format_parameter(
+    function: &Function,
+    callees: &dyn CalleeSource,
+    call: &super::calls::RecoveredCall,
+    index: usize,
+) -> bool {
+    prototype_row(function, callees, call).is_some_and(|row| {
+        row.is_variadic()
+            && index + 1 == row.params().count()
+            && (row.params().nth(index)).is_some_and(|param| char_pointer(param.ty))
+    })
+}
+
 fn char_pointer_parameter(
     function: &Function,
     callees: &dyn CalleeSource,
@@ -620,29 +741,7 @@ fn char_pointer_parameter(
     place: ArgPlace,
 ) -> bool {
     if call.arity == Source::Prototype {
-        let callee = if let Some(import) = call.import {
-            let Some(transfer) = function.imports.get(import as usize) else {
-                return false;
-            };
-            Callee::Import {
-                library: &transfer.target.library.text,
-                name: transfer.target.name.as_ref().map(|name| name.text.as_str()),
-                ordinal: transfer.target.ordinal,
-            }
-        } else if let Some(slot) = call.slot {
-            Callee::Slot(slot)
-        } else if let Some(target) = call.target {
-            Callee::Address(target)
-        } else {
-            return false;
-        };
-        let Some(prototype) = callees
-            .prototype(&callee)
-            .and_then(super::calls::Prototype::of_integers)
-        else {
-            return false;
-        };
-        let Some(row) = protos::by_row_id(protos::RowId(prototype.row)) else {
+        let Some(row) = prototype_row(function, callees, call) else {
             return false;
         };
         return row

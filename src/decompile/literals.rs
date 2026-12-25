@@ -604,18 +604,121 @@ pub fn resolve_with(
     callees: &dyn CalleeSource,
     function_starts: bool,
 ) -> Constants {
-    resolve_hooked(function, callees, function_starts, None, &|_| false)
+    resolve_hooked(
+        function,
+        callees,
+        function_starts,
+        None,
+        &|_| false,
+        &|_| Vec::new(),
+    )
+}
+
+/// The bytes looked at for text behind the first NUL of a string.
+pub(crate) const BESIDE_BYTES: usize = 256;
+/// The largest count that text ending where it does is taken for one's.
+const MAX_COUNTED: u64 = 200;
+
+/// Whether the object whose first bytes are `bytes`, a string of `length`
+/// characters with its NUL, may go on behind it: a call that takes it takes
+/// one of `counts` too, `hash("ab\0cd", 5)`, which a literal up to the NUL has
+/// not the bytes for. `whole`: no more memory is behind `bytes`.
+///
+/// A number beside a string is far more often none of its length, `f("size",
+/// 0x40)`. One larger than the memory from there on is none; any other is
+/// where the string has one character or none, which so few bytes do not show
+/// to be one, and else
+///
+/// * where the first byte behind the NULs stands at an address no literal of
+///   MSVC starts at (`apart`: the image has such literals only);
+/// * where nothing but NULs is in the counted bytes; and
+/// * where the counted bytes, or those with the next, end in a NUL, as those
+///   of `sizeof` do, up to [`MAX_COUNTED`].
+pub(crate) fn goes_on(
+    bytes: &[u8],
+    (length, unit): (usize, usize),
+    address: u64,
+    (whole, apart): (bool, bool),
+    counts: &[u64],
+) -> bool {
+    counts.iter().any(|&count| {
+        let Some(counted) = usize::try_from(count)
+            .ok()
+            .and_then(|count| count.checked_mul(unit))
+            .filter(|&counted| counted > length * unit)
+        else {
+            return false;
+        };
+        if counted > bytes.len() && whole {
+            return false;
+        }
+        if length <= 2 {
+            return true;
+        }
+        let shown = &bytes[..counted.min(bytes.len())];
+        let behind = shown.iter().skip(length * unit).position(|&byte| byte != 0);
+        let Some(behind) = behind else {
+            return true;
+        };
+        let behind = length * unit + behind / unit * unit;
+        let nul = |at: usize| bytes[at * unit..].iter().take(unit).all(|&byte| byte == 0);
+        apart && !(address + behind as u64).is_multiple_of(4)
+            || count <= MAX_COUNTED
+                && counted <= bytes.len()
+                && (nul(count as usize - 1) || nul(count as usize))
+    })
+}
+
+/// Whether more of the constant at `address` follows its first `length` bytes,
+/// a string with its NUL, in an image of literals of MSVC's: it starts the
+/// next at a multiple of 4.
+pub(crate) fn followed_on(bytes: &[u8], length: usize, address: u64) -> bool {
+    let next = (address + length as u64).next_multiple_of(4) - address;
+    (bytes.iter().take(next as usize).skip(length)).any(|&byte| byte != 0)
+}
+
+/// [`goes_on`] for the string `window` starts with. `named`: whether a symbol
+/// gives the object a name, which may then be larger than its text whatever
+/// the count is.
+pub(crate) fn window_goes_on(
+    window: &StringWindow,
+    address: u64,
+    counts: &[u64],
+    named: &dyn Fn() -> bool,
+) -> bool {
+    let bytes = &window.bytes;
+    // A section of strings only ends each at its NUL.
+    if counts.is_empty() || window.pure {
+        return false;
+    }
+    let wide = window.wide && address.is_multiple_of(2) && bytes.get(1) == Some(&0);
+    let unit = if wide { 2 } else { 1 };
+    let end = bytes
+        .chunks_exact(unit)
+        .position(|unit| unit.iter().all(|&byte| byte == 0));
+    end.is_some_and(|end| {
+        let whole = bytes.len() < BESIDE_BYTES;
+        let length = (end + 1, unit);
+        let past = |&count: &u64| {
+            count > end as u64 + 1
+                && !(whole && count.saturating_mul(unit as u64) > bytes.len() as u64)
+        };
+        goes_on(bytes, length, address, (whole, window.wide), counts)
+            || counts.iter().any(past) && named()
+    })
 }
 
 /// As `resolve_with`; a constant of an address no data object starts at
 /// or contains, and that no function start names, is then offered to
-/// `hook`. `typed` says whether a prototype takes a constant as a pointer.
+/// `hook`. `typed` says whether a prototype takes a constant as a pointer,
+/// `counts` the numbers the calls a constant is passed to take with it.
 pub(crate) fn resolve_hooked(
     function: &Function,
     callees: &dyn CalleeSource,
     function_starts: bool,
     hook: Option<Hook<'_>>,
     typed: &dyn Fn(ValueId) -> bool,
+    counts: &dyn Fn(ValueId) -> Vec<u64>,
 ) -> Constants {
     let mut out = Constants::default();
     let Some(source) = callees.constant_literals() else {
@@ -714,9 +817,21 @@ pub(crate) fn resolve_hooked(
                 string_literal(&read(MAX_STRING_BYTES.saturating_add(2))?, address)
             })
             .flatten();
-        // A literal is an object of its own: where a use reads the address,
-        // the address stays, with the string in its comment.
-        let (string, held) = if uses.identity {
+        // A literal is an object of its own, and ends at its NUL: where a use
+        // reads the address, or may read on, the address stays, with the
+        // string in its comment.
+        let goes_on = || {
+            let counts = counts(id);
+            let window = (!counts.is_empty())
+                .then(|| source.string_window(address, BESIDE_BYTES))
+                .flatten();
+            window.is_some_and(|window| {
+                // An object with a name is as large as it is, not as its text.
+                let named = || source.data_symbol(address).is_some();
+                window_goes_on(&window, address, &counts, &named)
+            })
+        };
+        let (string, held) = if uses.identity || string.is_some() && goes_on() {
             (None, string)
         } else {
             (string, None)
@@ -909,7 +1024,13 @@ fn sole(source: &dyn LiteralSource, address: u64, layer: bool) -> bool {
         .bytes
         .chunks_exact(unit)
         .position(|character| character.iter().all(|&byte| byte == 0))
-        .is_some_and(|characters| source.only_string(address, characters * unit, unit))
+        .is_some_and(|characters| {
+            // Of `"ab\0c"` the literal `"ab"` is another object too.
+            let more = window.wide
+                && !window.pure
+                && followed_on(&window.bytes, (characters + 1) * unit, address);
+            !more && source.only_string(address, characters * unit, unit)
+        })
 }
 
 /// How the uses of the constant `id`, followed through phis, selects and

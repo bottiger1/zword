@@ -97,6 +97,52 @@ __declspec(dllexport) bool starts(Item *item, Item *other) {
     return false;
 }
 
+__declspec(noinline) __declspec(dllexport) int wide_length(const wchar_t *text) {
+    int length = 0;
+    while (text[length])
+        ++length;
+    g_sink = length;
+    return length;
+}
+
+__declspec(noinline) __declspec(dllexport) int report(const char *format, ...) {
+    return g_sink = format[0];
+}
+
+__declspec(noinline) __declspec(dllexport) int hash_of(const char *bytes, int size) {
+    int hash = 7;
+    for (int i = 0; i < size; ++i)
+        hash = hash * 31 + bytes[i];
+    return g_sink = hash;
+}
+
+// Characters of two bytes: `A\0` alone looks like "A".
+__declspec(dllexport) int wide_strings(const wchar_t *text) {
+    return wide_length(text ? text : L"A") + report("%d %ls", 1, L"B");
+}
+
+__declspec(dllexport) const wchar_t *wide_result(const wchar_t *text) {
+    return text ? text : L"C";
+}
+
+__declspec(dllexport) int formats(const Item *item) {
+    return report("%5.*d%% %s", 3, item->id, "D") + report("%c%p", 'x', "E");
+}
+
+// The address of an array is compared, and its characters.
+extern const char none[] = "none";
+
+__declspec(dllexport) int is_none(const char *text) {
+    return text == none || hash_of(none, 4) == hash_of(text, 4) || report("none") == 0;
+}
+
+// Constants that go on behind a NUL.
+__declspec(dllexport) int counted(const char *text) {
+    int sum = hash_of("a\0\0b", 4) + hash_of("\0\0\0", 3) + hash_of("ab\0cd", 5);
+    sum += hash_of("abc\0def", 8) + hash_of(text ? text : "K\0\0L", 4);
+    return sum + hash_of("size", 5) + hash_of("F", 2);
+}
+
 __declspec(dllexport) void default_string(const Item *item) {
     const char *name = name_of(item);
     put(name ? name : "", 1);
@@ -117,9 +163,9 @@ __declspec(dllexport) int by_number(int number) {
 
 __declspec(dllexport) void short_strings(const Item *item) {
     put("0", 1);
-    put("", 2);
+    put("", 1);
     put("%d", 3);
-    item->print("1", 4);
+    item->print("1", 2);
 }
 
 // No string: the bytes of a number that look like one.
