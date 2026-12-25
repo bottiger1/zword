@@ -57,6 +57,9 @@ fn data_name(text: &str) -> Option<&str> {
 const MAX_POINTED: u64 = 4;
 /// Uses followed from one constant through phis, selects and extensions.
 const MAX_FLOW_STEPS: usize = 256;
+/// Strings compared by address looked for in the image's others, for one
+/// function.
+const MAX_SOLE_STRINGS: usize = 32;
 /// Longest data name printed.
 const MAX_NAME_BYTES: usize = 160;
 /// Constants below this are not taken for addresses.
@@ -93,6 +96,12 @@ pub trait LiteralSource {
     /// (observed), and whether code may write another one there.
     fn loaded_pointer(&self, _slot: u64) -> Option<(u64, bool)> {
         None
+    }
+    /// Whether the string of `len` bytes at `address`, of characters `unit`
+    /// bytes wide, starts nowhere else in the image's read-only strings.
+    /// `false` where that is not known.
+    fn only_string(&self, _address: u64, _len: usize, _unit: usize) -> bool {
+        false
     }
     /// Exactly `len` bytes at `address` of a section that is neither
     /// writable nor executable (observed); `None` elsewhere.
@@ -230,6 +239,8 @@ pub struct Constants {
     /// after the number: nothing shows that it is the address
     /// (`address_constants::needs_use`).
     notes: HashMap<ValueId, String>,
+    /// Some string printed as its literal is compared by address.
+    compared: bool,
     /// The constants the function only reads or writes through.
     accessed: HashSet<ValueId>,
     /// The strings behind the pointers of the data the function names, by
@@ -504,6 +515,11 @@ impl Constants {
         &self.pointed
     }
 
+    /// Whether the text compares the address of a literal it prints.
+    pub(crate) fn compares_a_literal(&self) -> bool {
+        self.compared
+    }
+
     pub fn len(&self) -> usize {
         self.shown.len()
     }
@@ -543,8 +559,12 @@ pub(crate) struct Uses {
     pub indexed: bool,
     /// An operand of `==` or `!=`.
     pub compare: bool,
-    /// Some use reads the address itself, not what is there: a comparison
-    /// with anything but null, arithmetic, a switch. No literal stands for it.
+    /// Some use compares the address, or one stored where it is, with
+    /// anything but null for `==` or `!=`. A literal stands for it where no
+    /// other object of the image has the characters ([`sole`]).
+    pub met: bool,
+    /// Some use reads the address itself, not what is there: arithmetic, an
+    /// order, a switch. No literal stands for it.
     pub identity: bool,
     /// Any other use: the constant is not read as a pointer.
     pub other: bool,
@@ -621,12 +641,26 @@ pub(crate) fn resolve_hooked(
         .filter(|(_, _, uses)| uses.identity)
         .map(|&(_, address, _)| address)
         .collect();
+    let met: HashSet<u64> = (candidates.iter())
+        .filter(|(_, _, uses)| uses.met)
+        .map(|&(_, address, _)| address)
+        .collect();
+    let mut soles: HashMap<u64, bool> = HashMap::new();
     for (_, address, uses) in &mut candidates {
         uses.identity |= identities.contains(address);
+        uses.met |= met.contains(address);
     }
-    for (id, address, uses) in candidates {
+    for (id, address, mut uses) in candidates {
         if uses.other {
             continue;
+        }
+        if uses.met && !uses.identity {
+            // Few enough: each looks through the image's strings.
+            let room = soles.len() < MAX_SOLE_STRINGS;
+            let sole = *(soles.entry(address)).or_insert_with(|| {
+                room && !(uses.address || uses.offset) && sole(source, address, function_starts)
+            });
+            uses.identity = !sole;
         }
         if uses.address || uses.indexed {
             reached.insert(id);
@@ -687,6 +721,7 @@ pub(crate) fn resolve_hooked(
                 None => format!(" /* {address:#x} */"),
             };
             out.stats.strings += 1;
+            out.compared |= uses.met;
             out.shown.insert(
                 id,
                 Shown {
@@ -838,6 +873,34 @@ pub(super) fn users(function: &Function) -> HashMap<ValueId, Vec<User>> {
     users
 }
 
+/// Whether the string at `address` is the only one of the image with its
+/// characters: a literal of them is this object. Compilers keep identical
+/// literals once in an image (MSVC's `/GF`, part of `/O1` and `/O2`, and the
+/// sections GCC has the linker merge), and an array with the same characters
+/// is another object, which this finds.
+fn sole(source: &dyn LiteralSource, address: u64, layer: bool) -> bool {
+    let window = if layer {
+        source.layer_string_window(address, MAX_STRING_BYTES)
+    } else {
+        source.string_window(address, MAX_STRING_BYTES)
+    };
+    let Some(window) = window else {
+        return false;
+    };
+    let Some(literal) = string_literal(&window, address) else {
+        return false;
+    };
+    if literal.truncated.is_some() {
+        return false;
+    }
+    let unit = if literal.text.starts_with('L') { 2 } else { 1 };
+    window
+        .bytes
+        .chunks_exact(unit)
+        .position(|character| character.iter().all(|&byte| byte == 0))
+        .is_some_and(|characters| source.only_string(address, characters * unit, unit))
+}
+
 /// How the uses of the constant `id`, followed through phis, selects and
 /// zero extensions, read it.
 fn classify(function: &Function, users: &HashMap<ValueId, Vec<User>>, id: ValueId) -> Uses {
@@ -910,7 +973,7 @@ fn classify(function: &Function, users: &HashMap<ValueId, Vec<User>>, id: ValueI
                             }
                             if *v == current {
                                 uses.value = true;
-                                uses.identity |= loaded_and_compared(function, users, *addr);
+                                uses.met |= loaded_and_compared(function, users, *addr);
                             }
                         }
                         Op::Load { addr, .. } if *addr == current => {
@@ -923,7 +986,7 @@ fn classify(function: &Function, users: &HashMap<ValueId, Vec<User>>, id: ValueI
                         } => {
                             uses.compare = true;
                             let other = if *a == current { *b } else { *a };
-                            uses.identity |= !null(function, other);
+                            uses.met |= !null(function, other);
                         }
                         Op::Bin(BinaryOp::Add, ..) => {
                             uses.offset = true;

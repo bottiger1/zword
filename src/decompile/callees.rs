@@ -790,6 +790,44 @@ enum Sections {
     Constants,
 }
 
+/// Bytes of string sections looked through for a second copy of a string.
+const MAX_SEARCHED_BYTES: usize = 256 << 20;
+
+/// Where `wanted`, a string of characters `unit` bytes wide with its
+/// terminator, starts in `bytes`, which are at `address`: not where text
+/// stands before it, whose end it is.
+fn starts_of<'b>(
+    bytes: &'b [u8],
+    wanted: &'b [u8],
+    unit: usize,
+    address: u64,
+) -> impl Iterator<Item = usize> + 'b {
+    let first = wanted.first().copied();
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        while let Some(found) = (bytes.get(from..)?.iter()).position(|&byte| Some(byte) == first) {
+            let at = from + found;
+            from = at + 1;
+            if bytes[at..].starts_with(wanted)
+                && (address + at as u64).is_multiple_of(unit as u64)
+                && (unit > 1 || !ends_text(&bytes[..at]))
+            {
+                return Some(at);
+            }
+        }
+        None
+    })
+}
+
+/// Whether `before` ends with text that starts after a NUL and goes on: one
+/// that could be the last bytes of a number there (`0x3f`) is not taken for it.
+fn ends_text(before: &[u8]) -> bool {
+    let text = (before.iter().rev())
+        .take_while(|&&byte| matches!(byte, 0x20..=0x7e | b'\t' | b'\n' | b'\r'))
+        .count();
+    text >= 4 && matches!(before[..before.len() - text].last(), None | Some(0))
+}
+
 /// Bytes of a section that deciding on the string at one address can read:
 /// two before it and the longest wide literal with its last unit after.
 const STRING_WINDOW_BYTES: usize = 2 * MAX_LITERAL_CHARS + 4;
@@ -878,6 +916,37 @@ impl StringSections {
             bytes: window,
             pure,
             wide: self.wide,
+        })
+    }
+
+    /// Whether the string of `len` bytes at `address`, of characters `unit`
+    /// bytes wide, starts nowhere else in these sections. The end of a
+    /// longer string is no start. `false` where a section is not read, or
+    /// they are too large to look through.
+    pub(crate) fn only_string(&self, address: u64, len: usize, unit: usize) -> bool {
+        let captured: usize = self.captured.iter().map(|&(_, _, len)| len).sum();
+        if captured > MAX_SEARCHED_BYTES || len == 0 {
+            return false;
+        }
+        let Some(window) = self.window(address, len + unit) else {
+            return false;
+        };
+        let wanted = window.bytes;
+        if wanted.len() != len + unit {
+            return false;
+        }
+        let once = |start: u64, bytes: &[u8]| {
+            starts_of(bytes, &wanted, unit, start).all(|at| start + at as u64 == address)
+        };
+        if !(self.blocks.iter()).all(|(start, bytes)| once(*start, bytes)) {
+            return false;
+        }
+        self.captured.iter().all(|&(start, offset, len)| {
+            let mut bytes = vec![0_u8; len];
+            self.capture
+                .as_ref()
+                .is_some_and(|capture| capture.read_exact_at(offset, &mut bytes).is_ok())
+                && once(start, &bytes)
         })
     }
 
@@ -2678,6 +2747,10 @@ impl super::literals::LiteralSource for CalleeNames {
             }
         }
         Some(window)
+    }
+
+    fn only_string(&self, address: u64, len: usize, unit: usize) -> bool {
+        self.strings.only_string(address, len, unit)
     }
 
     fn read_only_bytes(&self, address: u64, len: usize) -> Option<Vec<u8>> {

@@ -363,6 +363,10 @@ pub(crate) const DIRECTION_CLEAR: &str = "df is clear at entry, as the conventio
 /// `Tree::constant_loads`).
 pub(crate) const READ_ONLY_DATA: &str = "read-only image data is not modified at run time";
 
+/// The clause of the `// assumes:` line of a text that compares the address
+/// of a string it prints as a literal (`literals::sole`).
+pub(crate) const ONE_LITERAL: &str = "identical string literals are one object";
+
 /// The names of the stack pointer, which a text reads for addresses in the
 /// frame of the function it shows (`settle_assumptions`).
 const STACK_POINTERS: [&str; 3] = ["rsp", "esp", "sp"];
@@ -9275,6 +9279,9 @@ impl Printer<'_> {
             || !self.tree.constant_loads.is_empty()
         {
             clauses.push(READ_ONLY_DATA.to_owned());
+        }
+        if self.calls.constants.compares_a_literal() {
+            clauses.push(ONE_LITERAL.to_owned());
         }
         let read = (!clauses.is_empty()).then(|| clauses.join("; "));
         let Some((at, parts)) = self.assumes.take() else {
