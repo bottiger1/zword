@@ -1049,6 +1049,16 @@ fn member_place(text: &str) -> bool {
     plain_name(base) && path.split('.').all(plain_name)
 }
 
+/// Whether `text` is an address at a fixed offset from one variable,
+/// `rdi + 0x248`.
+fn offset_address(text: &str) -> bool {
+    text.split_once(" + 0x").is_some_and(|(base, offset)| {
+        plain_name(base)
+            && !offset.is_empty()
+            && offset.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
 /// The table a line loads from an object's first field, and the object as a
 /// call passes it: `uint64_t *T = *(uint64_t **)E;` or, of an object with a
 /// type, `= E->__vftable;`, and of an object in another, `= p->m.__vftable;`
@@ -1076,8 +1086,15 @@ fn table_load(line: &str) -> Option<(&str, String)> {
         // memory (`h->o`, `r8[0x21]`) may be read again after a store or
         // call that changes it, so the same text need not be the same
         // object. The address of a member is no such read.
-        return (plain_name(object) || object.strip_prefix('&').is_some_and(member_place))
-            .then(|| (table, object.to_owned()));
+        // `vftable` is what the text calls the first field of a class.
+        let object = object
+            .strip_prefix('&')
+            .and_then(|field| field.strip_suffix("->vftable"))
+            .unwrap_or(object);
+        return (plain_name(object)
+            || object.strip_prefix('&').is_some_and(member_place)
+            || offset_address(object))
+        .then(|| (table, object.to_owned()));
     }
     if let Some(place) = value.strip_suffix("->__vftable") {
         return converted_object(place).map(|object| (table, object.to_owned()));
@@ -1122,6 +1139,7 @@ fn loaded_tables(lines: &[String]) -> Vec<Table> {
         // Of a member's address, the pointer it is made from.
         let object = loaded.object.trim_start_matches('&');
         let object = object.split("->").next().unwrap_or(object);
+        let object = object.split(" + ").next().unwrap_or(object);
         let declared = lines
             .iter()
             .filter(|line| line.contains(&format!("*{table} = ")))
@@ -1230,7 +1248,11 @@ fn lines_after(lines: &[String], load: usize, name: &str) -> Option<Range<usize>
                 let rest = line[at + name.len()..].trim_start();
                 rest.starts_with('=') && !rest.starts_with("==")
             });
-        if assigns || !text.ends_with(';') {
+        // Inside an `if` the lines run after what stands before it. What a
+        // comment behind a statement says ends no line.
+        let text = ranges.last().map_or("", |last| line[..last.end].trim());
+        let goes_on = text.ends_with(';') || text.starts_with("if (") && text.ends_with('{');
+        if assigns || !goes_on {
             break;
         }
     }

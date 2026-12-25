@@ -671,9 +671,14 @@ fn a_table_pointer_is_no_argument_however_the_object_is_spelled() {
          \x20   (*v9[2])(s, v9) /* arguments inferred */;\n\
          \x20   v9 = this->path.__vftable;\n\
          \x20   (*v9[2])(s, v9) /* arguments inferred */;\n\
+         \x20   uint64_t *v5 = *(uint64_t **)&this->vftable;\n\
+         \x20   (*v5[2])(this, v5) /* arguments inferred */;\n\
+         \x20   uint64_t *v6 = *(uint64_t **)(v2 + 0x248);\n\
+         \x20   (*v6[2])(v2 + 0x248, v6) /* arguments inferred */;\n\
+         \x20   (*v6[2])(v2 + 0x24, v6) /* arguments inferred */;\n\
          }",
     );
-    assert_eq!(guesses.count(Candidate::TablePointer), 5, "{text}");
+    assert_eq!(guesses.count(Candidate::TablePointer), 7, "{text}");
     let calls: Vec<&str> = text
         .lines()
         .filter_map(|line| line.trim().strip_suffix(" /* arguments inferred */;"))
@@ -696,6 +701,9 @@ fn a_table_pointer_is_no_argument_however_the_object_is_spelled() {
             "(*v9[2])(s /*~ not passed: table pointer v9 */)",
             // By then the variable holds another object's table.
             "(*v9[2])(s, v9)",
+            "(*v5[2])(this /*~ not passed: table pointer v5 */)",
+            "(*v6[2])(v2 + 0x248 /*~ not passed: table pointer v6 */)",
+            "(*v6[2])(v2 + 0x24, v6)",
         ],
         "{text}"
     );
@@ -1069,6 +1077,14 @@ fn an_object_replaced_after_the_table_load_has_a_table_pointer_until_then() {
     let (shown, guesses) = text("");
     assert_eq!(guesses.count(Candidate::TablePointer), 1, "{shown}");
     let (shown, guesses) = text("    v2 = sub_3000(rcx);\n");
+    assert_eq!(guesses.count(Candidate::TablePointer), 0, "{shown}");
+    // Nor does a test between them, whichever way it goes on; behind the
+    // block another object may have come in.
+    let (shown, guesses) = text("    if (rcx[1] == 0) sub_3000(rcx);  // checked\n");
+    assert_eq!(guesses.count(Candidate::TablePointer), 1, "{shown}");
+    let (shown, guesses) = text("    if (rcx[1] == 0) {\n        v2 = sub_3000(rcx);\n    }\n");
+    assert_eq!(guesses.count(Candidate::TablePointer), 0, "{shown}");
+    let (shown, guesses) = text("L_1010:\n");
     assert_eq!(guesses.count(Candidate::TablePointer), 0, "{shown}");
 }
 
