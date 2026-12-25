@@ -111,6 +111,7 @@ fn verify_annotation_directory(path: &Path, held: &File) -> Result<()> {
     Ok(())
 }
 
+mod call_targets;
 pub mod cli;
 pub mod inferred_names;
 pub mod present;
@@ -128,6 +129,9 @@ pub const GLOBAL_NAME: &str = "global_name";
 /// A name for a parameter or local variable. Key `0x<entry>/<identifier>`,
 /// value `{"name": ..., "pin": <decompilation artifact ID or null>}`.
 pub const VARIABLE_NAME: &str = "variable_name";
+/// The function an indirect call goes to, as a user states it: the key is
+/// the address of the call instruction, the value the function's, `0x...`.
+pub const CALL_TARGET: &str = "call_target";
 /// Free-form text about the binary. The key is an identifier of the note.
 pub const NOTE: &str = "note";
 /// A label on the binary. The key is the label, the value is `true`.
@@ -759,7 +763,8 @@ fn validate_key(kind: &str, key: &str) -> std::result::Result<(), String> {
         ));
     }
     match kind {
-        FUNCTION_NAME | FUNCTION_COMMENT | ADDRESS_COMMENT | GLOBAL_NAME | VTABLE_SIZE => {
+        FUNCTION_NAME | FUNCTION_COMMENT | ADDRESS_COMMENT | GLOBAL_NAME | CALL_TARGET
+        | VTABLE_SIZE => {
             if parse_address_key(key).is_none() {
                 return Err(format!(
                     "the key of {kind} is an address: 0x and lowercase hexadecimal digits without leading zeros"
@@ -817,6 +822,13 @@ fn validate_value(kind: &str, value: &Value) -> std::result::Result<(), String> 
         FUNCTION_NAME | GLOBAL_NAME => validate_symbol_name(text("a name")?),
         FUNCTION_COMMENT | ADDRESS_COMMENT => {
             validate_text(text("a comment")?, MAX_COMMENT_BYTES, "a comment")
+        }
+        CALL_TARGET => {
+            if parse_address_key(text("the address of a function")?).is_some() {
+                Ok(())
+            } else {
+                Err("the value of call_target is an address: 0x and lowercase hexadecimal digits without leading zeros".to_owned())
+            }
         }
         NOTE => validate_text(text("text")?, MAX_NOTE_BYTES, "a note"),
         TAG => {
@@ -1806,7 +1818,7 @@ pub fn is_plain_key(key: &str) -> bool {
 fn validate_written_key(kind: &str, key: &str) -> std::result::Result<(), String> {
     match kind {
         FUNCTION_NAME | FUNCTION_COMMENT | ADDRESS_COMMENT | GLOBAL_NAME | VARIABLE_NAME | NOTE
-        | TAG | VTABLE_SIZE => Ok(()),
+        | TAG | CALL_TARGET | VTABLE_SIZE => Ok(()),
         kind if kind.starts_with("type.") => Ok(()),
         _ if is_plain_key(key) => Ok(()),
         _ => Err(format!(

@@ -115,7 +115,7 @@ fn imports_of(set: &AnnotationSet) -> Option<Value> {
     }))
 }
 
-fn hex(address: u64) -> String {
+pub(super) fn hex(address: u64) -> String {
     onecall::hex(address)
 }
 
@@ -170,6 +170,8 @@ pub(super) struct Summary {
     library_seen: Vec<Value>,
     /// The `types` object of the answer (types track).
     types: Option<Value>,
+    /// The calls whose function was stated ([`super::call_targets`]).
+    call_targets: Option<Value>,
 }
 
 impl Summary {
@@ -741,9 +743,19 @@ fn finish_inner(
         .iter()
         .filter_map(|key| Some((*key, answer.get(*key)?.clone())))
         .collect();
+    let relations = ["callees", "callers"].into_iter().find_map(|direction| {
+        answer.get(direction)?.as_array()?;
+        let subject = parse_hex(&answer["subject"]["function"]["address"])?;
+        let stated =
+            super::call_targets::of_relations(session?, &set, subject, direction == "callees")?;
+        Some((format!("stated_{direction}"), stated))
+    });
     let mut shaped = shape(answer);
     if !shaped.is_object() {
         return shaped;
+    }
+    if let Some((key, stated)) = relations {
+        shaped[key] = stated;
     }
     for (key, value) in carried {
         if shaped.get(key).is_none() {
@@ -812,6 +824,9 @@ fn finish_inner(
     }
     if summary.comments_shown > 0 {
         out["comments_shown"] = json!(summary.comments_shown);
+    }
+    if let Some(targets) = summary.call_targets {
+        out["call_targets"] = targets;
     }
     if summary.stale_count > 0 {
         out["stale_variables"] = json!({
@@ -1025,7 +1040,8 @@ pub(super) fn rewrite_decompilation(
     let variables = set.prefixed(VARIABLE_NAME, &prefix).next().is_some();
     let comments = set.kind(ADDRESS_COMMENT).next().is_some();
     let typed = types && crate::types::present::has_types(set);
-    if !(names || variables || comments || typed) {
+    let targets = set.kind(super::CALL_TARGET).next().is_some();
+    if !(names || variables || comments || typed || targets) {
         return Ok(());
     }
     // No variable of this function is named: local tokens need no lookup.
@@ -1128,6 +1144,15 @@ pub(super) fn rewrite_decompilation(
     } else {
         None
     };
+    let (stated, targets) = super::call_targets::of_page(
+        session,
+        set,
+        entry,
+        (answer["graph"]["artifact_id"].as_str(), &artifact),
+        lines,
+        (offset, line_count),
+    );
+    summary.call_targets = targets;
     let mut commented = BTreeSet::new();
     let rewritten: Vec<String> = lines
         .iter()
@@ -1138,7 +1163,7 @@ pub(super) fn rewrite_decompilation(
                 .and_then(|applied| applied.edits.get(index))
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            rewrite_line(
+            let mut text = rewrite_line(
                 set,
                 library,
                 entry,
@@ -1147,7 +1172,12 @@ pub(super) fn rewrite_decompilation(
                 edits,
                 &mut commented,
                 summary,
-            )
+            );
+            if let Some(stated) = stated.get(&index) {
+                text.push_str("  // call target stated: ");
+                text.push_str(&stated.join(", "));
+            }
+            text
         })
         .collect();
     // The types make a value the text shows another one than the code's.

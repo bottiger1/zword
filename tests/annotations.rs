@@ -429,3 +429,116 @@ fn statements(document: &Value) -> Vec<Value> {
         })
         .collect()
 }
+
+/// `call_move` of `tests/fixtures/stated_tables` calls through a pointer,
+/// which nothing in the image resolves. The function a user states for it is
+/// shown beside the call, never in place of it, and listed as stated.
+#[test]
+fn a_stated_call_target_is_shown_as_stated() {
+    for (file, site, caller, target) in [
+        ("tables.dll", "0x18000118a", "0x180001170", "0x180001200"),
+        ("tables.so", "0x10e8", "0x10d0", "0x1380"),
+    ] {
+        let scratch = fixtures::Scratch::new(&format!("annotations-target-{file}"));
+        let store = scratch.0.join("store");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/stated_tables")
+            .join(file);
+        let path = path.to_str().unwrap();
+        let text = |flags: &[&str]| {
+            let mut arguments = vec!["decompile", path, "call_move"];
+            arguments.extend(flags);
+            zword(&store, &arguments)["pseudocode"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let before = text(&[]);
+        let state = |address: &str, value: &str| {
+            zword(
+                &store,
+                &[
+                    "annotate",
+                    path,
+                    "--kind",
+                    "call_target",
+                    "--address",
+                    address,
+                    "--value",
+                    value,
+                ],
+            )
+        };
+        state(site, target);
+        let comment = format!("  // call target stated: codec_close at {site}");
+        let expected: String = before
+            .lines()
+            .map(|line| {
+                let called = line.trim_start().starts_with("(**(");
+                format!("{line}{}\n", if called { comment.as_str() } else { "" })
+            })
+            .collect();
+        assert!(expected.contains(&comment), "{file}: {before}");
+        assert_eq!(text(&[]).trim_end(), expected.trim_end(), "{file}");
+        assert!(text(&["--readable"]).contains(&comment), "{file}");
+        assert_eq!(text(&["--no-annotations"]), before, "{file}");
+
+        let callees = zword(&store, &["callees", path, "call_move"]);
+        let row = &callees["stated_callees"]["calls"][0];
+        assert_eq!(row["site"], site, "{file}: {callees}");
+        assert_eq!(row["target"], target, "{file}: {callees}");
+        assert_eq!(row["source"], "annotation", "{file}: {callees}");
+        let callers = zword(&store, &["callers", path, "codec_close"]);
+        let row = &callers["stated_callers"]["calls"][0];
+        assert_eq!(row["function"]["address"], caller, "{file}: {callers}");
+        // Another function has nothing to do with it.
+        let other = zword(&store, &["callees", path, "call_area"]);
+        assert!(other.get("stated_callees").is_none(), "{file}: {other}");
+
+        // The lines a sweep stores do not say which calls they print.
+        let prepared = zword(&store, &["sweep-prepare", path]);
+        let sweep = prepared["sweep_id"].as_str().unwrap();
+        zword(&store, &["sweep-run", path, sweep, "--all"]);
+        assert!(text(&[]).contains(&comment), "{file}");
+
+        // Where no function starts, the text says so.
+        state(site, &format!("{target}1"));
+        assert!(
+            text(&[]).contains("(no function starts there)"),
+            "{file}: {}",
+            text(&[])
+        );
+    }
+}
+
+/// The code says what a direct call calls: a statement about one is not
+/// shown in the text, and the answer says why.
+#[test]
+fn a_target_stated_for_a_direct_call_is_not_shown() {
+    let scratch = fixtures::Scratch::new("annotations-target-direct");
+    let store = scratch.0.join("store");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/this_classes/shapes.dll");
+    let path = path.to_str().unwrap();
+    let before = zword(&store, &["decompile", path, "0x1800010c0"]);
+    zword(
+        &store,
+        &[
+            "annotate",
+            path,
+            "--kind",
+            "call_target",
+            "--address",
+            "0x1800010cd",
+            "--value",
+            "0x1800011e0",
+        ],
+    );
+    let after = zword(&store, &["decompile", path, "0x1800010c0"]);
+    assert_eq!(before["pseudocode"], after["pseudocode"]);
+    let row = &after["annotations"]["call_targets"]["calls"][0];
+    assert_eq!(row["shown"], false, "{after}");
+    assert!(
+        row["reason"].as_str().unwrap().contains("direct call"),
+        "{after}"
+    );
+}

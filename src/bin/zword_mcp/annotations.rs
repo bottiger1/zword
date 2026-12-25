@@ -20,7 +20,9 @@ pub(crate) struct AnnotateRequest {
     /// end of the pseudocode line of that instruction); global_name
     /// {address, value: name}; variable_name {address: the function,
     /// variable: the identifier the pseudocode prints such as v3 or
-    /// stack_28, value: new name}; note {key, value: text}; tag {key}.
+    /// stack_28, value: new name}; call_target {address: an indirect call
+    /// instruction, value: the address of the function it calls} (shown as
+    /// stated, beside the call the code makes); note {key, value: text}; tag {key}.
     /// Add `op: "remove"` (and no value) to delete an entry. Example:
     /// [{"kind":"function_name","address":"0x401000","value":"parse_header"},
     /// {"kind":"variable_name","address":"0x401000","variable":"v3","value":"length"}].

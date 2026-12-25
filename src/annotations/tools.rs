@@ -9,9 +9,9 @@ use anyhow::{Result, bail, ensure};
 use serde_json::{Map, Value, json};
 
 use super::{
-    ADDRESS_COMMENT, Applied, Edit, Entry, FORMAT_VERSION, FUNCTION_COMMENT, FUNCTION_NAME,
-    GLOBAL_NAME, Outcome, Source, TAG, VARIABLE_NAME, WriteOptions, address_key, entry_json, load,
-    parse_address_key, parse_variable_key, read_revision, variable_key,
+    ADDRESS_COMMENT, Applied, CALL_TARGET, Edit, Entry, FORMAT_VERSION, FUNCTION_COMMENT,
+    FUNCTION_NAME, GLOBAL_NAME, Outcome, Source, TAG, VARIABLE_NAME, WriteOptions, address_key,
+    entry_json, load, parse_address_key, parse_variable_key, read_revision, variable_key,
 };
 use crate::{
     decomp_store,
@@ -36,11 +36,12 @@ pub const EXPORT_FORMAT: &str = "zword-annotations";
 /// Pseudocode lines read to check a variable identifier.
 const MAX_CHECKED_LINES: usize = 1 << 20;
 
-const ADDRESS_KINDS: [&str; 4] = [
+const ADDRESS_KINDS: [&str; 5] = [
     FUNCTION_NAME,
     FUNCTION_COMMENT,
     ADDRESS_COMMENT,
     GLOBAL_NAME,
+    CALL_TARGET,
 ];
 
 fn parse_address(text: &str) -> Result<u64> {
@@ -126,7 +127,7 @@ fn parse_item(item: &Value) -> Result<Requested> {
     let given_key = text_field(item, "key")?;
     let mut variable = None;
     let key = match kind.as_str() {
-        FUNCTION_NAME | FUNCTION_COMMENT | ADDRESS_COMMENT | GLOBAL_NAME => {
+        FUNCTION_NAME | FUNCTION_COMMENT | ADDRESS_COMMENT | GLOBAL_NAME | CALL_TARGET => {
             match (address, given_key) {
                 (Some(address), None) => address_key(address),
                 (None, Some(key)) => key.to_owned(),
@@ -155,6 +156,12 @@ fn parse_item(item: &Value) -> Result<Requested> {
             _ => bail!("{kind} needs key"),
         },
     };
+    // Written as an address argument may be.
+    if kind == CALL_TARGET
+        && let Some(text) = value.as_ref().and_then(Value::as_str)
+    {
+        value = Some(json!(address_key(parse_address(text)?)));
+    }
     if kind == TAG && value.is_none() && !remove {
         value = Some(Value::Bool(true));
     }
