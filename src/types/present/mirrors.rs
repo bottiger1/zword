@@ -436,7 +436,7 @@ pub(super) fn read_in_place(
     let Some(header) = guesses::declaration(&shown) else {
         return twice;
     };
-    let Some(end) = (shown[header + 1..].iter().position(|line| line == "}")) else {
+    let Some(end) = shown[header + 1..].iter().position(|line| line == "}") else {
         return twice;
     };
     let Some(order) = places::Lines::read(
