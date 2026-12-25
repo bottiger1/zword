@@ -693,18 +693,14 @@ impl Context<'_> {
             let returned = |used: ResultUse| used.returned(own);
             if let Some(unproven) = unproven {
                 if matches!(result, Taken::Returned) {
-                    let certain = placeable
-                        && self.register_result.is_some()
-                        && used.is_some_and(|used| used.first == Some(Read::Returned));
+                    // Such a call may not come back, and the return behind
+                    // it be another function's.
                     if used.is_some_and(|used| returned(used) > 0) {
-                        let what = if certain {
-                            "this function returns it"
-                        } else {
-                            "whether this function returns it could not be checked"
-                        };
                         self.note_after(
                             close + 1,
-                            format!(" /* the prototype returns nothing in RAX; {what} */"),
+                            " /* the prototype returns nothing in RAX; whether this function \
+                             returns it could not be checked */"
+                                .to_owned(),
                             edits,
                         );
                     }
@@ -1064,7 +1060,11 @@ impl Context<'_> {
             Some(Read::Bytes(_)) => {
                 return Some("the prototype returns no float; the code reads XMM0".to_owned());
             }
-            Some(Read::Returned) if self.float_result.is_some() => {
+            // One that returns nothing may not come back, as above.
+            Some(Read::Returned)
+                if self.float_result.is_some()
+                    && !matches!(signature.ret, None | Some(Ty::Void)) =>
+            {
                 return Some(
                     "the prototype returns no float; this function returns XMM0".to_owned(),
                 );

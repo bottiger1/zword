@@ -811,24 +811,56 @@ impl Code {
     ) -> Option<ResultUse> {
         self.calls_of(sites, callee)
             .into_iter()
-            .map(|(start, index)| self.use_after(start, index, win64))
+            .map(|(start, index)| self.use_after(start, index, sites, win64))
             .reduce(|one, other| Some(one?.and(other?)))?
     }
 
-    fn use_after(&self, start: u64, index: usize, win64: bool) -> Option<ResultUse> {
+    /// The code after the call in its block that runs after it for certain,
+    /// and whether a return there is this function's own. A call that does
+    /// not come back has what follows it in the image read on for its
+    /// block: another function, or what only a jump without a known target
+    /// reaches.
+    fn follows(&self, start: u64, index: usize, sites: &[u64]) -> (&[Instruction], bool) {
+        let block = self.blocks.get(&start).map_or(&[][..], Vec::as_slice);
+        let known = block
+            .get(index)
+            .and_then(|call| self.part(call.ip()))
+            .filter(|_| self.open.iter().all(|address| sites.contains(address)));
+        let Some((first, end)) = known else {
+            return (&[], false);
+        };
+        let rest = &block[index + 1..];
+        let inside = rest.partition_point(|instruction| instruction.ip() < end);
+        (&rest[..inside], (first..end).contains(&self.entry))
+    }
+
+    /// Whether the jump at `index` of the block at `start` is certainly this
+    /// function's own.
+    fn own_jump(&self, start: u64, index: usize) -> bool {
+        let block = self.blocks.get(&start).map_or(&[][..], Vec::as_slice);
+        // Straight from the entry nothing but a call leads out.
+        start == self.entry && !block.iter().take(index).any(calls)
+            || block
+                .get(index)
+                .and_then(|jump| self.part(jump.ip()))
+                .is_some_and(|(first, end)| (first..end).contains(&self.entry))
+    }
+
+    fn use_after(&self, start: u64, index: usize, sites: &[u64], win64: bool) -> Option<ResultUse> {
         let (lost, passed) = convention(win64);
         let mut out = ResultUse::default();
         if !calls(self.blocks.get(&start)?.get(index)?) {
             // A jump: the caller gets all of it.
             out.returned = Bytes::RESULT;
             out.number_returned = true;
-            out.first = Some(Read::Returned);
-            out.first_number = Some(Read::Returned);
+            out.first = self.own_jump(start, index).then_some(Read::Returned);
+            out.first_number = out.first;
             return Some(out);
         }
-        let rest = self.blocks.get(&start)?.get(index + 1..)?;
-        out.first = first_read(rest, Register::RAX, width_read);
-        out.first_number = first_read(rest, Register::ZMM0, number_taken);
+        let (rest, own) = self.follows(start, index, sites);
+        let certain = |read: &Read| own || *read != Read::Returned;
+        out.first = first_read(rest, Register::RAX, width_read).filter(certain);
+        out.first_number = first_read(rest, Register::ZMM0, number_taken).filter(certain);
         let mut registers = [Bytes::NONE; 16];
         registers[0] = Bytes::RESULT;
         let held = Held {

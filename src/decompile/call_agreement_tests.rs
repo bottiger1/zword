@@ -95,6 +95,43 @@ fn only_the_first_read_is_certain() {
     assert_eq!(certain(&[0x66, 0x0f, 0xd6, 0x07, 0xc3]).1, None);
 }
 
+/// `call [rax+8]; nop; ret` in a function whose part of the image is
+/// `parts`, with `open` jumps nothing says where they go.
+fn returned_there(parts: &[(u64, u64)], open: &[u64]) -> Option<super::Read> {
+    let mut code = code(&[(0x1000, &[&CALL[..], &[0x90, 0xc3]].concat(), &[])]);
+    code.parts = parts.iter().copied().collect();
+    code.open = open.to_vec();
+    code.result_use(&[0x1000], Called::Entry(8), true)
+        .unwrap()
+        .first
+}
+
+#[test]
+fn a_return_behind_the_end_is_another_functions() {
+    use super::Read::Returned;
+    assert_eq!(returned_there(&[(0x1000, 0x1005)], &[]), Some(Returned));
+    // The function ends with the call, or nothing says where it does.
+    assert_eq!(returned_there(&[(0x1000, 0x1003)], &[]), None);
+    assert_eq!(
+        returned_there(&[(0x1000, 0x1003), (0x1003, 0x1005)], &[]),
+        None
+    );
+    assert_eq!(returned_there(&[], &[]), None);
+    // The jump may go to what follows the call.
+    assert_eq!(returned_there(&[(0x1000, 0x1010)], &[0x1008]), None);
+    // A tail call behind the end is of the next function too.
+    let jump = [&CALL[..], &[0xff, 0x60, 0x08]].concat();
+    let mut next = code(&[(0x1000, &jump, &[])]);
+    let first = |code: &super::Code| {
+        code.result_use(&[0x1003], Called::Entry(8), true)
+            .unwrap()
+            .first
+    };
+    assert_eq!(first(&next), Some(Returned));
+    next.parts = [(0x1000, 0x1003), (0x1003, 0x1006)].into();
+    assert_eq!(first(&next), None);
+}
+
 /// The arguments before `call [rax+8]` against the registers `taken`.
 fn placed(bytes: &[u8], taken: &[(usize, &str, Option<u8>)], win64: bool) -> Placed {
     let at = 0x1000 + bytes.len() as u64;

@@ -5367,10 +5367,12 @@ struct Table {
     struct Pair (*two)(struct Meter *m, int i);
     float (*half)(struct Meter *m, float x);
     int (*many)(struct Meter *m, int a, int b, int c, int d, int e);
+    void (*fail)(struct Meter *m, int why);
+    int (*stop)(struct Meter *m, int why);
 };
 struct Meter { const struct Table *table; int id; float f; double d; short last; };";
 
-const CHECKED: [&str; 21] = [
+const CHECKED: [&str; 27] = [
     "int total(struct Meter *m, int n)",
     "float pick_one(struct Meter *m, int k)",
     "int place(struct Meter *m)",
@@ -5392,6 +5394,12 @@ const CHECKED: [&str; 21] = [
     "float halves(struct Meter *m)",
     "int pass_many(struct Meter *m, int a, int b, int c)",
     "int get_twice(struct Meter *m, int i)",
+    "float pick_or_fail(struct Meter *m, int k)",
+    "void mark_one(struct Meter *m)",
+    "float pick_or_stop(struct Meter *m, int k)",
+    "void mark_two(struct Meter *m)",
+    "struct Meter *next_or_stop(struct Meter *m, struct Meter *next)",
+    "void mark_three(struct Meter *m)",
 ];
 
 /// Whether `text` says that the code and a stated prototype do not agree, or
@@ -5470,6 +5478,29 @@ fn exported(
 /// more parameters than there are registers, a note says at most that it
 /// could not be checked.
 #[test]
+fn a_call_that_does_not_come_back_has_its_result_returned_by_no_one() {
+    for extension in ["dll", "so"] {
+        let scratch = fixtures::Scratch::new(&format!("types-no-return-{extension}"));
+        let file = format!("checked.{extension}");
+        let text = stated(&scratch.0, &file, CHECKED_TABLE, &CHECKED);
+        for (name, member) in [
+            ("pick_or_fail", "->fail(m, 3"),
+            ("pick_or_stop", "->stop(m, 3"),
+            ("next_or_stop", "->stop(m, 3"),
+        ] {
+            let text = text(name, &[]);
+            assert!(text.contains(member), "{extension} {name}: {text}");
+            for line in text.lines().filter(|line| line.contains("the prototype")) {
+                assert!(
+                    line.contains("could not be checked"),
+                    "{extension} {name}: {text}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn objects_by_value_are_never_said_not_to_fit() {
     for extension in ["dll", "so"] {
         let scratch = fixtures::Scratch::new(&format!("types-objects-{extension}"));
@@ -5540,7 +5571,7 @@ fn a_sweep_says_of_a_stated_table_what_decompile_says() {
             let row = &rows[one["address"].as_str().unwrap()];
             assert_eq!(notes(row), notes(one_text), "{extension} {name}: {row}");
             if name == "get_twice" {
-                let note = "the prototype returns nothing in RAX; this function returns it";
+                let note = "the prototype returns nothing in RAX; whether this function returns it could not";
                 assert!(row.contains(note), "{extension}: {row}");
             }
         }
@@ -5641,7 +5672,7 @@ fn a_prototype_the_code_contradicts_is_said_at_each_call() {
             &[
                 (
                     "tail_get",
-                    "the prototype returns nothing in RAX; this function returns it",
+                    "the prototype returns nothing in RAX; whether this function returns it could not",
                 ),
                 ("get_more", maybe_void),
                 ("put_twice", registers),

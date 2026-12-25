@@ -5173,6 +5173,19 @@ impl Image {
         crate::unwind_fragments::UnwindOrder::read(bytes, address(frame))
     }
 
+    /// The x86-64 code around `address` that one row of the unwind tables
+    /// covers: a function, or a part of one that stands apart. None where no
+    /// row does or the tables are not read.
+    pub(crate) fn x64_unwind_row(&self, address: u64) -> Option<Range<u64>> {
+        let rows = match self.info.format.as_str() {
+            "elf" => &self.unwind_facts().ranges,
+            "pe" => self.pe_x64_unwind_owners()?,
+            _ => return None,
+        };
+        let (&start, &end) = rows.range(..=address).next_back()?;
+        (address < end).then_some(start..end)
+    }
+
     /// The ranges of an ELF image's import table proper, its `.got` and
     /// `.got.plt`: a slot there stands for the import it is bound to. None
     /// when the image is no ELF image or gives no such section, so every

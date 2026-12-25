@@ -3534,6 +3534,7 @@ impl Stored<'_> {
                 crate::analysis::analyze_function(image, entry, callee_reads::SIGNATURE_LIMITS)
                     .ok()
                     .and_then(|graph| Code::of(&graph))
+                    .map(|code| code.with_parts(|address| image.x64_unwind_row(address)))
                     .map(Arc::new);
             if image.capture_failure().is_none() {
                 *last.lock().unwrap_or_else(|error| error.into_inner()) =

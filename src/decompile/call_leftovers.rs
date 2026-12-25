@@ -37,6 +37,10 @@ pub(crate) struct Code {
     pub(super) before: BTreeMap<u64, Vec<u64>>,
     /// Jumps nothing says where they go.
     pub(super) open: Vec<u64>,
+    /// The parts of the function its image tells apart from the code around
+    /// them: where each starts and ends. Code read on behind a call that
+    /// does not return is in none, or in another function's.
+    pub(super) parts: BTreeMap<u64, u64>,
 }
 
 /// The register an x86-64 argument named `name` arrives in, as
@@ -206,6 +210,7 @@ impl Code {
             successors: BTreeMap::new(),
             before: BTreeMap::new(),
             open,
+            parts: BTreeMap::new(),
         };
         for block in &graph.blocks {
             let mut instructions = Vec::with_capacity(block.instructions.len());
@@ -226,6 +231,27 @@ impl Code {
             }
         }
         Some(code)
+    }
+
+    /// Has `row` say which code around an address is of one function.
+    pub(crate) fn with_parts(mut self, row: impl Fn(u64) -> Option<std::ops::Range<u64>>) -> Self {
+        for instruction in self.blocks.values().flatten() {
+            let address = instruction.ip();
+            let known = self.parts.range(..=address).next_back();
+            if known.is_none_or(|(_, &end)| end <= address)
+                && let Some(row) = row(address)
+            {
+                self.parts.insert(row.start, row.end);
+            }
+        }
+        self
+    }
+
+    /// Where the part of the function with the code at `address` starts and
+    /// ends.
+    pub(super) fn part(&self, address: u64) -> Option<(u64, u64)> {
+        let (&start, &end) = self.parts.range(..=address).next_back()?;
+        (address < end).then_some((start, end))
     }
 
     /// Whether every call and jump to `callee` at the addresses `sites`, or

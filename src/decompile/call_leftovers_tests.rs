@@ -9,6 +9,7 @@ pub(crate) fn code(blocks: &[(u64, &[u8], &[u64])]) -> Code {
         successors: BTreeMap::new(),
         before: BTreeMap::new(),
         open: Vec::new(),
+        parts: BTreeMap::from([(0x1000, 0x2000)]),
     };
     for &(start, bytes, next) in blocks {
         let decoder = Decoder::with_ip(64, bytes, start, DecoderOptions::NONE);

@@ -88,7 +88,7 @@ fn import_origin(set: &AnnotationSet, kind: &str, address: u64) -> Option<Value>
 pub(crate) fn function_shown(set: &AnnotationSet, address: u64) -> Option<String> {
     let name = set.function_name(address)?;
     Some(if import_origin(set, FUNCTION_NAME, address).is_some() {
-        crate::decompile::callees::display_name(name, "elf").into()
+        crate::decompile::callees::display_name(name, "elf")
     } else {
         crate::ident::display(name).into()
     })

@@ -2,8 +2,10 @@
 // speak for or against: results of several widths, numbers of both.
 #ifdef _MSC_VER
 #define API extern "C" __declspec(dllexport)
+#define NO_RETURN
 extern "C" int _fltused = 0;
 #else
+#define NO_RETURN __attribute__((noreturn))
 #define API extern "C" __attribute__((visibility("default")))
 #endif
 
@@ -49,6 +51,8 @@ struct Table {
     Pair (*two)(Meter *m, int i);
     float (*half)(Meter *m, float x);
     int (*many)(Meter *m, int a, int b, int c, int d, int e);
+    NO_RETURN void (*fail)(Meter *m, int why);
+    NO_RETURN int (*stop)(Meter *m, int why);
 };
 struct Meter {
     const Table *table;
@@ -111,6 +115,29 @@ API float halves(Meter *m) {
     return m->table->half(m, p.x) + m->table->half(m, p.y);
 }
 API int pass_many(Meter *m, int a, int b, int c) { return m->table->many(m, 7, 8, c, m->id, 9) + 1; }
+// A call that does not come back, for g++: no return of the function follows,
+// and that of the next one is not its own.
+API float pick_or_fail(Meter *m, int k) {
+    if (k < 4)
+        return m->f;
+    m->table->fail(m, 3);
+    return 0.0f;
+}
+API void mark_one(Meter *m) { m->id = 1; }
+API float pick_or_stop(Meter *m, int k) {
+    if (k < 4)
+        return m->f;
+    m->table->stop(m, 3);
+    return 0.0f;
+}
+API void mark_two(Meter *m) { m->id = 2; }
+API Meter *next_or_stop(Meter *m, Meter *next) {
+    if (next)
+        return next;
+    m->table->stop(m, 3);
+    return 0;
+}
+API void mark_three(Meter *m) { m->id = 3; }
 // Two calls of one member: only the second result is returned.
 API int get_twice(Meter *m, int i) {
     m->table->get(m, 1);
