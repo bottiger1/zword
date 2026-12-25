@@ -46,7 +46,9 @@
 //! store, a constructor compiled into the function may have. The type is
 //! the one the place takes; where the source had one that only begins alike
 //! (a buffer filled as another structure and converted for the call), the
-//! text does not show it.
+//! text does not show it. Nor does it show a constructor that left no call
+//! and no table store: with a `return` or a typed parameter after it, what
+//! was read before it has the type.
 //!
 //! [`Propagator`] joins functions: a callee's parameter and result types
 //! come from what the set states for the callee or, a level down, from the
