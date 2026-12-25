@@ -647,6 +647,60 @@ fn a_named_virtual_call_s_table_pointer_is_no_argument_as_a_guess() {
     );
 }
 
+/// The same guess however loaded types spell the object: converted to the
+/// structure that names the call, a member of another object, whose address
+/// is passed, and a table variable declared before its load.
+#[test]
+fn a_table_pointer_is_no_argument_however_the_object_is_spelled() {
+    let (text, guesses) = readable(
+        "// assumes: microsoft_x64 at 12 calls with inferred arguments\n\
+         void f(struct T *this, struct S *s, uint64_t *v2) {\n\
+         \x20   uint64_t *v9;\n\
+         \x20   uint64_t *v1 = ((struct S *)v2)->__vftable;\n\
+         \x20   ((struct S *)v2)->__vftable->get(v2, v1) /* arguments inferred */;\n\
+         \x20   ((struct R *)v2)->__vftable->step(v2, v1 /* r8=1? */) /* arguments inferred */;\n\
+         \x20   uint64_t *v3 = this->path.__vftable;\n\
+         \x20   (*v3[2])(&this->path, 3, v3) /* arguments inferred */;\n\
+         \x20   this->path.__vftable->go(&this->path, v3) /* arguments inferred */;\n\
+         \x20   (*v3[2])(this, v3) /* arguments inferred */;\n\
+         \x20   this->path.__vftable->go(&this->path, v3, 5) /* arguments inferred */;\n\
+         \x20   other->path.__vftable->go(&this->path, v3) /* arguments inferred */;\n\
+         \x20   uint64_t *v4 = this->ops;\n\
+         \x20   (*v4[2])(this, v4) /* arguments inferred */;\n\
+         \x20   v9 = s->__vftable;\n\
+         \x20   (*v9[2])(s, v9) /* arguments inferred */;\n\
+         \x20   v9 = this->path.__vftable;\n\
+         \x20   (*v9[2])(s, v9) /* arguments inferred */;\n\
+         }",
+    );
+    assert_eq!(guesses.count(Candidate::TablePointer), 5, "{text}");
+    let calls: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.trim().strip_suffix(" /* arguments inferred */;"))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            "((struct S *)v2)->__vftable->get(v2 /*~ not passed: table pointer v1 */)",
+            "((struct R *)v2)->__vftable->step(v2 /*~ not passed: table pointer v1, r8=1? */)",
+            "(*v3[2])(&this->path, 3 /*~ not passed: table pointer v3 */)",
+            "this->path.__vftable->go(&this->path /*~ not passed: table pointer v3 */)",
+            // The object the table is from is not passed: an ops table may be.
+            "(*v3[2])(this, v3)",
+            // A value set after it.
+            "this->path.__vftable->go(&this->path, v3, 5)",
+            // Another object's function.
+            "other->path.__vftable->go(&this->path, v3)",
+            // `t->ops->run(t, t->ops)`.
+            "(*v4[2])(this, v4)",
+            "(*v9[2])(s /*~ not passed: table pointer v9 */)",
+            // By then the variable holds another object's table.
+            "(*v9[2])(s, v9)",
+        ],
+        "{text}"
+    );
+}
+
 #[test]
 fn a_table_pointer_guess_reads_positions_by_the_function_s_convention() {
     // System V: RDX is the third position's own register, RSI the second's.
