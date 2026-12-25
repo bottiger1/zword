@@ -51,6 +51,38 @@ pub(super) fn constructor(name: &str) -> Option<Signature> {
     with_deep_stack(|| prototype(name, &|_| false)).flatten()
 }
 
+/// What the decorated `name` of an x64 function says of its result in XMM0:
+/// `Some(false)` for a `float` or a `double`, `Some(true)` for a vector of 16
+/// bytes, `None` where it returns anything else or the name does not say.
+pub(crate) fn vector_result(name: &str) -> Option<bool> {
+    if !name.starts_with('?') || name.len() > MAX_NAME_BYTES || !name.is_ascii() {
+        return None;
+    }
+    with_deep_stack(|| {
+        let parsed = msvc_demangler::parse(name).ok()?;
+        let result = match &parsed.symbol_type {
+            Type::NonMemberFunction(_, _, _, result) => result,
+            Type::MemberFunction(class, _, _, _, result) if !class.contains(FuncClass::THUNK) => {
+                result
+            }
+            _ => return None,
+        };
+        match &**result {
+            Type::Float(_) | Type::Double(_) | Type::Ldouble(_) => Some(false),
+            Type::Union(symbol, _) | Type::Struct(symbol, _) => {
+                match named(DefKind::Struct, symbol)? {
+                    Ty::Named { name, .. } => {
+                        matches!(&*name, "__m128" | "__m128d" | "__m128i").then_some(true)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    })
+    .flatten()
+}
+
 fn prototype(name: &str, one_table: &dyn Fn(&str) -> bool) -> Option<Signature> {
     // The decoder reads no further than it needs to: its last byte is the
     // name's where it cannot do without it.
@@ -234,6 +266,32 @@ fn named(kind: DefKind, symbol: &Symbol<'_>) -> Option<Ty> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The names cl gives `float`, `double`, `__m128`, `__m128d` and
+    /// `__m128i` functions and members, and results that are no such value.
+    #[test]
+    fn a_decorated_name_says_whether_its_result_is_a_vector() {
+        for (name, vector) in [
+            ("?a@@YAMPEBM@Z", Some(false)),
+            ("?b@@YANPEBN@Z", Some(false)),
+            ("?c@C@@QEBAMXZ", Some(false)),
+            ("?d@@YA?AT__m128@@PEBM@Z", Some(true)),
+            ("?e@@YA?AU__m128d@@PEBN@Z", Some(true)),
+            ("?f@@YA?AT__m128i@@PEBH@Z", Some(true)),
+            ("?g@C@@QEBA?AT__m128@@XZ", Some(true)),
+            // `__m128` of a namespace, a structure, a pointer, an integer.
+            ("?h@@YA?AT__m128@n@@PEBM@Z", None),
+            ("?i@@YA?AUPair@@XZ", None),
+            ("?j@@YAPEAMPEBM@Z", None),
+            ("?k@@YAHM@Z", None),
+            // Data, and names that are no decorated ones.
+            ("?l@@3MA", None),
+            ("l", None),
+            ("?", None),
+        ] {
+            assert_eq!(vector_result(name), vector, "{name}");
+        }
+    }
 
     /// The names cl gives the functions of `tests/fixtures/typed_public`
     /// (`lib.h`) and a few more, against their declarations.

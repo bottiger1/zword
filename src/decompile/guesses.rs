@@ -405,6 +405,7 @@ pub fn apply_framed_with(
     if whole {
         crate::types::present::wide::own_lines(lines);
         tidy_declarations(lines);
+        super::low_lane::numbers(lines);
         // The stack's arrays read what a loop counts.
         guesses.add(Candidate::CountedLoop, counted_loops(lines));
         guesses.add(Candidate::InferredReturn, inferred_return(lines));

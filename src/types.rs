@@ -41,3 +41,5 @@ pub mod store;
 pub mod symbols;
 pub mod tools;
 mod value;
+
+pub(crate) use decorated::vector_result;
