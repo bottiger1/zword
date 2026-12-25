@@ -1679,6 +1679,7 @@ fn handed_and_kept_returns(
         if !call
             .target
             .is_some_and(|target| xmm0_kept.contains(&target))
+            || call.possible_result(function)
             || !call.args.iter().enumerate().any(|(position, arg)| {
                 // Microsoft x64 shows a double in the first position under
                 // the integer register of that position.
@@ -1797,6 +1798,9 @@ fn handed_and_kept_tail_calls(
             convention,
             CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
         ) {
+            continue;
+        }
+        if call.possible_result(function) {
             continue;
         }
         let shown = call.args.iter().enumerate().any(|(position, arg)| {
@@ -2009,9 +2013,9 @@ fn tail_call_float_returns(
             && (read
                 || register_var(function, "xmm0").is_some_and(|xmm0| {
                     table.calls.iter().any(|call| {
-                        call.args
-                            .iter()
-                            .any(|arg| arg.place == calls::ArgPlace::Register(xmm0))
+                        !call.possible_result(function)
+                            && (call.args.iter())
+                                .any(|arg| arg.place == calls::ArgPlace::Register(xmm0))
                     })
                 }))
     };

@@ -1589,7 +1589,7 @@ impl Context<'_> {
     }
 
     /// Whether the header shown declares the parameter in `register`.
-    fn declares(&self, register: &str) -> bool {
+    pub(super) fn declares(&self, register: &str) -> bool {
         if self.stored_params.is_empty() {
             self.header_params.iter().any(|name| name == register)
         } else {
@@ -1684,7 +1684,7 @@ impl Context<'_> {
 
     /// Whether `value`, which the text gives an XMM register, is a number of
     /// `size` bytes: not the register's bits.
-    fn holds_number(&self, value: &str, size: u64) -> bool {
+    pub(super) fn holds_number(&self, value: &str, size: u64) -> bool {
         let bits = if size == 4 {
             "__float_from_bits("
         } else {

@@ -140,5 +140,23 @@ fn what_a_virtual_method_declares_is_no_doubtful_argument() {
         "{}",
         text("place", &["--readable"])
     );
+    // A prototype with a number in the second place says that it is XMM1's,
+    // and one with a pointer in the first place that it is RCX's.
+    for view in [&["--readable"][..], &[]] {
+        let turned = text("turned_from", view);
+        assert!(
+            turned.contains("->turn(d, v1, /*float*/ from[1])"),
+            "{turned}"
+        );
+        let told = text("told", view);
+        assert!(told.contains("all(v"), "{told}");
+        assert!(!told.contains("/*?*/"), "{told}");
+        assert!(!told.contains("or xmm"), "{told}");
+    }
+    let untyped = |function: &str| zword(&["decompile", image, function, "--no-pdb", "--text"]);
+    let turned = untyped("turned_from");
+    assert!(turned.contains("/*?*/ rdx /* or xmm1=v1 */"), "{turned}");
+    let told = untyped("told");
+    assert!(told.contains(" /* or xmm0 */)"), "{told}");
     std::fs::remove_dir_all(store).unwrap();
 }

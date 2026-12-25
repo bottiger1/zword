@@ -4114,6 +4114,8 @@ impl Context<'_> {
         let mut removed: Vec<(usize, usize)> = Vec::new();
         // The parts of arguments a parameter's type leaves out or respells.
         let mut cut: Vec<LineEdit> = Vec::new();
+        // Direct calls that may name two registers for one argument.
+        let mut doubtful = Vec::new();
         // The callee stands before its arguments, a member of any kind.
         let members = self.member_calls(line);
         for call in &members {
@@ -4376,6 +4378,12 @@ impl Context<'_> {
                         }
                         if let Some(callee) = callee {
                             let routine = self.assembly_prototype(callee);
+                            if text[start..].contains(members::OTHER_REGISTER)
+                                && !self.folded(callee)
+                                && self.fits_prototype(callee, &signature)
+                            {
+                                doubtful.push((start + original.len(), signature.clone()));
+                            }
                             self.call_prototype(
                                 text,
                                 start + original.len(),
@@ -4478,6 +4486,11 @@ impl Context<'_> {
                 change.text,
                 change.kind,
             );
+        }
+        if !self.planning {
+            for (after, signature) in &doubtful {
+                self.declared_arguments(text, *after, signature, edits);
+            }
         }
         self.settle_sums(text, edits);
     }
@@ -5723,6 +5736,16 @@ impl Context<'_> {
                         && !text[..argument.start].trim_end().ends_with("*/")
             });
         }
+    }
+
+    /// Whether the code of `callee` reads no more argument registers than
+    /// its prototype has parameters, as far as it was read.
+    fn fits_prototype(&self, callee: u64, signature: &Signature) -> bool {
+        let parameters = signature.params.len();
+        signature.calling_convention.as_deref() != Some("vectorcall")
+            && self
+                .callee_reads(callee, parameters..parameters, false)
+                .is_none_or(|reads| reads.count <= parameters)
     }
 
     /// The `float` and `double` parameters a Microsoft x64 call passes in

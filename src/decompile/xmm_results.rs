@@ -2790,6 +2790,9 @@ pub(crate) fn rendered(function: &Function, calls: &CallTable, abi: Abi) -> Site
         let Some(insn) = function.insns.get(call.instruction as usize) else {
             continue;
         };
+        if call.possible_result(function) {
+            continue;
+        }
         for arg in call.displayed_arguments() {
             if let ArgPlace::Register(var) = arg.place
                 && arg.float.is_some()
