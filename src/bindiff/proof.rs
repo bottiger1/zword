@@ -21,6 +21,10 @@
 //! A pair that is not proven proves nothing about another, and neither does a
 //! proven one that is marked for something else, such as changed code. A pair
 //! that proven callers contradict is not proven, whatever else speaks for it.
+//!
+//! All of it is done a second time, where every proven pair proves others. What
+//! only that proves is kept apart ([`Proved::likely`]) and never leads to a
+//! proof of the first kind.
 
 use std::{
     cell::RefCell,
@@ -66,6 +70,16 @@ pub(super) enum Proof {
     /// new one.
     OtherCallers,
     Proven,
+}
+
+/// What [`prove`] found, per pair.
+pub(super) struct Proved {
+    pub proofs: Vec<Proof>,
+    /// Whether the pair, not proven, would be and would need no mark if marked
+    /// pairs proved others too.
+    pub likely: Vec<bool>,
+    /// Whether no other function of its build has the code of either one.
+    pub unique: Vec<bool>,
 }
 
 /// What the references of a function are, in order (see [`Side::content`]).
@@ -310,12 +324,14 @@ impl<'a> Side<'a> {
         let mut names: Vec<Name> = references
             .filter_map(|reference| {
                 let (kind, target) = (reference.kind, reference.target);
-                match resolver.identity(kind, target, reference.width) {
+                let identity = resolver.identity(kind, target, reference.width);
+                match identity {
                     Identity::Function(callee) => Some(Name::Function(callee)),
                     Identity::Import(name) => Some(Name::Import(name)),
                     // The features take a text for one where nothing else
                     // lies in its place, and leave out what else may be
-                    // meant; to tell a function by it, it is read here.
+                    // meant; to tell a function by it, it is read here, so
+                    // that both builds give it the same hash.
                     Identity::String(_) | Identity::Other if !reference.indexed => {
                         if let Some((class, _)) = self.tables.get(&target) {
                             return Some(Name::Table(*class));
@@ -323,7 +339,15 @@ impl<'a> Side<'a> {
                         if let Some(name) = resolver.data_name_key(target) {
                             return Some(Name::Place(name));
                         }
-                        let place = self.features.place_any(target)?;
+                        // What the features take for a text has no place.
+                        let Some(place) = self.features.place_any(target) else {
+                            let text =
+                                matches!(identity, Identity::String(_)) && reference.width == 0;
+                            return text
+                                .then(|| string_at(image, target))
+                                .flatten()
+                                .map(|text| Name::Text(string_hash(&text)));
+                        };
                         let width = u64::from(reference.width);
                         if place.writable || place.jump_table {
                             return None;
@@ -575,7 +599,8 @@ struct Proofs<'a> {
     pair_of: [HashMap<u32, usize>; 2],
     proven: Vec<bool>,
     /// Of the proven pairs, those that prove others: with a name of their
-    /// own, or carried without a mark. What is marked is to be looked at first.
+    /// own, or carried without a mark. What is marked is to be looked at
+    /// first; it proves others in the second run alone.
     proves: Vec<bool>,
 }
 
@@ -689,11 +714,7 @@ impl Proofs<'_> {
 }
 
 /// Per pair, whether it is proven to be the same function.
-pub(super) fn prove(
-    prepared: &Prepared,
-    weak: &HashSet<u32>,
-    images: [&Image; 2],
-) -> (Vec<Proof>, Vec<bool>) {
+pub(super) fn prove(prepared: &Prepared, weak: &HashSet<u32>, images: [&Image; 2]) -> Proved {
     let pairs = &prepared.diff.pairs[..];
     let sides = [
         Side::new(prepared, Which::Old, images[0]),
@@ -805,50 +826,55 @@ pub(super) fn prove(
         })
         .collect();
 
-    // A pair that a proven one contradicts proves nothing either, so all is
-    // built again without it.
     let anchors = all.proven.clone();
-    all.proves.clone_from(&anchors);
-    let mut refuted: HashSet<usize> = HashSet::new();
-    loop {
-        let mut told_now = told.clone();
-        for at in &refuted {
-            told_now[*at] = false;
-        }
-        for _ in 0..MAX_ROUNDS {
-            let mut found: HashSet<usize> = HashSet::new();
-            by_content(&all, &mut told_now);
-            found.extend((0..pairs.len()).filter(|at| told_now[*at] && all.called_alike(*at)));
-            // A caller in the same place.
-            for (at, reached) in reached.iter().enumerate() {
-                if all.proves[at] {
-                    found.extend(reached.iter().filter(|one| all.same(**one)));
+    let mut run = |wide: bool| {
+        // A pair that a proven one contradicts proves nothing either, so all
+        // is built again without it.
+        let mut refuted: HashSet<usize> = HashSet::new();
+        loop {
+            all.proven.clone_from(&anchors);
+            all.proves.clone_from(&anchors);
+            let mut told_now = told.clone();
+            for at in &refuted {
+                told_now[*at] = false;
+            }
+            for _ in 0..MAX_ROUNDS {
+                let mut found: HashSet<usize> = HashSet::new();
+                by_content(&all, &mut told_now);
+                found.extend((0..pairs.len()).filter(|at| told_now[*at] && all.called_alike(*at)));
+                // A caller in the same place.
+                for (at, reached) in reached.iter().enumerate() {
+                    if all.proves[at] {
+                        found.extend(reached.iter().filter(|one| all.same(**one)));
+                    }
+                }
+                by_slot(&all, &rows, &slots, &alone, &mut found);
+                by_place(&all, &mut found);
+                found.retain(|at| !all.proven[*at] && !refuted.contains(at));
+                if found.is_empty() {
+                    break;
+                }
+                for at in found {
+                    all.proven[at] = true;
+                    all.proves[at] = wide || all.unmarked(at);
                 }
             }
-            by_slot(&all, &rows, &slots, &alone, &mut found);
-            by_place(&all, &mut found);
-            found.retain(|at| !all.proven[*at] && !refuted.contains(at));
-            if found.is_empty() {
-                break;
+            let wrong: Vec<usize> = (0..pairs.len())
+                .filter(|at| all.proven[*at] && !anchors[*at] && all.contradicted(*at))
+                .collect();
+            if wrong.is_empty() {
+                return (all.proven.clone(), told_now);
             }
-            for at in found {
-                all.proven[at] = true;
-                all.proves[at] = all.unmarked(at);
-            }
+            refuted.extend(wrong);
         }
-        let wrong: Vec<usize> = (0..pairs.len())
-            .filter(|at| all.proven[*at] && !anchors[*at] && all.contradicted(*at))
-            .collect();
-        if wrong.is_empty() {
-            told = told_now;
-            break;
-        }
-        refuted.extend(wrong);
-        all.proven.clone_from(&anchors);
-        all.proves.clone_from(&anchors);
-    }
+    };
+    let (proven, told) = run(false);
+    let (wide, _) = run(true);
+    let likely = (0..pairs.len())
+        .map(|at| wide[at] && !proven[at] && all.unmarked(at))
+        .collect();
     let proofs = (0..pairs.len())
-        .map(|at| match (all.proven[at], told[at]) {
+        .map(|at| match (proven[at], told[at]) {
             (true, _) => Proof::Proven,
             (false, true) => Proof::OtherCallers,
             _ => Proof::None,
@@ -858,7 +884,11 @@ pub(super) fn prove(
         .iter()
         .map(|pair| all.sides[0].unique(pair.old) && all.sides[1].unique(pair.new))
         .collect();
-    (proofs, unique)
+    Proved {
+        proofs,
+        likely,
+        unique,
+    }
 }
 
 /// Pairs told by what they refer to: no other function of like shape refers

@@ -2162,8 +2162,8 @@ enum Command {
         #[command(flatten)]
         args: zword::annotations::cli::CarryArgs,
     },
-    /// List what annotations-carry left to look at in a binary, or close
-    /// one entry.
+    /// List what annotations-carry left to look at in a binary, by level, or
+    /// close one entry, or all of one carry that are likely right.
     AnnotationsReview {
         #[command(flatten)]
         target: OneCallTarget,

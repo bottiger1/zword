@@ -25,7 +25,7 @@ use super::{
     parse_address_key, tools,
 };
 use crate::{
-    bindiff::carry::{Carrier, Counterpart, MovedMember},
+    bindiff::carry::{Carrier, Counterpart, MARKED_PROVE_IT, MovedMember},
     image::Image,
     interop,
     onecall::{Session, hex},
@@ -46,6 +46,24 @@ use crate::{
 pub const REVIEW: &str = "carry.review";
 /// The build a carry read, keyed by its binary ID.
 pub const ORIGIN: &str = "carry.origin";
+
+/// The level of a [`REVIEW`] entry that was carried and needs a check for
+/// nothing but that marked functions prove its match. A second reason to look
+/// makes it a [`CHECK`].
+pub const LIKELY: &str = "likely";
+/// The level of every other one, and of those that state none.
+pub const CHECK: &str = "check";
+/// What each level says.
+pub(super) const LEVELS: [(&str, &str); 2] = [
+    (
+        LIKELY,
+        "carried, and the code is the same; what proves the function rests on functions that are marked themselves, so the name can be wrong. Measured on function names: 1 of about 60,000 was wrong in generated programs, none was found wrong in 35,000 of real builds. All of one carry can be closed in one call",
+    ),
+    (
+        CHECK,
+        "something is known to be missing, changed or not proven: to be looked at one by one",
+    ),
+];
 
 pub const DEFAULT_LIMIT: usize = 64;
 pub const MAX_LIMIT: usize = 256;
@@ -147,6 +165,10 @@ struct Item<'a> {
     kept: Option<Value>,
     /// Whether an earlier carry left a [`REVIEW`] entry of it.
     reviewed: bool,
+    /// Of one to check: whether its level is [`LIKELY`].
+    likely: bool,
+    /// What else makes it need a check.
+    also: Option<&'static str>,
     /// The types it uses that make it need a check.
     types: Vec<String>,
     /// The members of a type that moved.
@@ -167,6 +189,8 @@ impl<'a> Item<'a> {
             matched: None,
             kept: None,
             reviewed: false,
+            likely: false,
+            also: None,
             types: Vec::new(),
             shifts: None,
         }
@@ -174,6 +198,8 @@ impl<'a> Item<'a> {
 
     fn leave(&mut self, reason: &str) {
         self.outcome = Outcome::NotCarried;
+        self.likely = false;
+        self.also = None;
         self.reason = reason.to_owned();
     }
 
@@ -185,7 +211,30 @@ impl<'a> Item<'a> {
         } else {
             Outcome::Check
         };
+        self.likely = reason == MARKED_PROVE_IT;
         self.reason = reason.to_owned();
+    }
+
+    /// Whether nothing asks for a look but, at most, that the match is only
+    /// likely, and this carry says so.
+    fn undoubted(&self) -> bool {
+        self.outcome == Outcome::Carried
+            || self.outcome == Outcome::Check && self.likely && !self.reviewed
+    }
+
+    /// Have an [undoubted](Self::undoubted) entry looked at for `reason`.
+    fn doubt(&mut self, reason: &'static str) {
+        if self.outcome == Outcome::Carried {
+            self.outcome = Outcome::Check;
+            reason.clone_into(&mut self.reason);
+        } else {
+            self.likely = false;
+            self.also = Some(reason);
+        }
+    }
+
+    fn level(&self) -> &'static str {
+        if self.likely { LIKELY } else { CHECK }
     }
 
     /// The old address the entry is about.
@@ -204,11 +253,17 @@ impl<'a> Item<'a> {
         if !self.reason.is_empty() {
             row["reason"] = json!(self.reason);
         }
+        if self.outcome == Outcome::Check {
+            row["level"] = json!(self.level());
+        }
         self.describe(&mut row);
         row
     }
 
     fn describe(&self, row: &mut Value) {
+        if let Some(also) = self.also {
+            row["also"] = json!(also);
+        }
         if let Some(address) = self.address() {
             row["old_address"] = json!(hex(address));
         }
@@ -270,6 +325,14 @@ fn is_review_of(review: &Value, value: &Value) -> bool {
     }
 }
 
+/// The level of a review entry.
+pub(super) fn level(review: &Value) -> &'static str {
+    match review["level"].as_str() {
+        Some(LIKELY) => LIKELY,
+        _ => CHECK,
+    }
+}
+
 /// Whether two reviews are of the same value.
 fn same_review(left: &Value, right: &Value) -> bool {
     ["value", "value_sha256", "entries"]
@@ -281,6 +344,7 @@ fn review_value(old: &str, item: &Item<'_>) -> Value {
     let mut out = json!({
         "state": "open",
         "reason": item.reason,
+        "level": item.level(),
         "carried": item.outcome == Outcome::Check,
         "old_binary": old,
         "kind": item.kind,
@@ -481,9 +545,8 @@ fn mark_types(builds: &Builds<'_, '_>, items: &mut [Item<'_>]) {
             continue;
         }
         marked.insert(one, "uses_shifted_type");
-        if item.outcome == Outcome::Carried {
-            item.outcome = Outcome::Check;
-            "shifted_members".clone_into(&mut item.reason);
+        if item.undoubted() {
+            item.doubt("shifted_members");
             let rows: Vec<Value> = inside
                 .iter()
                 .take(MAX_SHIFTS)
@@ -501,7 +564,7 @@ fn mark_types(builds: &Builds<'_, '_>, items: &mut [Item<'_>]) {
         }
     }
     for (item, uses) in items.iter_mut().zip(&uses) {
-        if item.outcome != Outcome::Carried {
+        if !item.undoubted() {
             continue;
         }
         let found: Vec<(&'static str, String)> = reached(uses)
@@ -509,8 +572,7 @@ fn mark_types(builds: &Builds<'_, '_>, items: &mut [Item<'_>]) {
             .filter_map(|one| Some((*marked.get(&one)?, one.1)))
             .collect();
         if let Some((reason, _)) = found.first() {
-            item.outcome = Outcome::Check;
-            (*reason).clone_into(&mut item.reason);
+            item.doubt(reason);
             item.types = found.into_iter().map(|(_, name)| name).collect();
         }
     }
@@ -732,16 +794,14 @@ fn place<'a>(
             (patch::KIND, _) => item.leave("patch"),
             _ => item.leave("unknown_kind"),
         }
-        if item.outcome == Outcome::Carried {
+        if item.undoubted() {
             if unchecked.contains(&(kind, key)) {
-                item.outcome = Outcome::Check;
-                "not_checked_in_the_old_build".clone_into(&mut item.reason);
+                item.doubt("not_checked_in_the_old_build");
             } else if matches!(kind, FUNCTION_COMMENT | ADDRESS_COMMENT | NOTE)
                 && let Some(text) = entry.value.as_str()
                 && names_address(text, builds.images[0])
             {
-                item.outcome = Outcome::Check;
-                "text_names_an_old_address".clone_into(&mut item.reason);
+                item.doubt("text_names_an_old_address");
             }
         }
         items.push(item);
@@ -766,6 +826,11 @@ fn settle(builds: &Builds<'_, '_>, items: &mut [Item<'_>], new_set: &AnnotationS
             // An earlier carry settled it, and what was done about it since
             // stays.
             item.reviewed = true;
+            item.likely = level(&review.value) == LIKELY;
+            item.also = review.value["also"]
+                .as_str()
+                .and_then(|also| REASONS.iter().find(|(reason, _)| *reason == also))
+                .map(|(reason, _)| *reason);
             item.outcome = if review.value["carried"] == true {
                 Outcome::Check
             } else {
@@ -797,6 +862,8 @@ fn settle(builds: &Builds<'_, '_>, items: &mut [Item<'_>], new_set: &AnnotationS
             if same_value(item.kind, &known.value, value) {
                 item.outcome = Outcome::AlreadyThere;
                 item.reason.clear();
+                item.likely = false;
+                item.also = None;
             } else {
                 item.kept = Some(known.value.clone());
                 item.leave("conflict");
@@ -850,7 +917,15 @@ pub fn carry(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<
     settle(&builds, &mut items, &new_set);
     mark_types(&builds, &mut items);
     let forwarded = forwarded(&mut builds, &old_set, &new_set);
-    let edits = edits(old.binary_id, &old_set, &new_set, &items, &forwarded);
+    let answered = answered(old.binary_id, &old_set, &new_set);
+    let edits = edits(
+        old.binary_id,
+        &old_set,
+        &new_set,
+        &items,
+        &forwarded,
+        &answered,
+    );
     let mut reply = if request.dry_run {
         json!({ "status": "dry_run", "revision": new_set.revision() })
     } else {
@@ -895,7 +970,50 @@ pub fn carry(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<
     if !forwarded.is_empty() {
         reply["open_entries_taken_along"] = json!(forwarded.len());
     }
+    if !answered.is_empty() {
+        reply["entries_answered_in_the_old_build"] = json!(answered.len());
+    }
     Ok(reply)
+}
+
+/// The open reviews an earlier carry took along from the build `old` which
+/// are answered there since: closed, or their entry has its place. Each with
+/// the value it gets, `None` where it goes.
+fn answered(
+    old: &str,
+    old_set: &AnnotationSet,
+    new_set: &AnnotationSet,
+) -> Vec<(String, Option<Value>)> {
+    let mut out = Vec::new();
+    for (key, entry) in new_set.kind(REVIEW) {
+        let value = &entry.value;
+        // One that was closed this way and opened again stays open.
+        if value["state"] != "open" || value["through"] != old || value["closed_through"] == true {
+            continue;
+        }
+        let there = old_set.get(REVIEW, key).map(|there| &there.value);
+        match there {
+            Some(there) if there["state"] == "open" && !goes_along(old_set, there) => {}
+            Some(there) if there["state"] == "closed" && same_review(there, value) => {
+                let mut value = value.clone();
+                value["state"] = json!("closed");
+                value["closed_through"] = json!(true);
+                out.push((key.to_owned(), Some(value)));
+            }
+            _ => out.push((key.to_owned(), None)),
+        }
+    }
+    out
+}
+
+/// Whether a review of the build with `set` is of an entry that was carried
+/// into it and is there: the two are carried together.
+fn goes_along(set: &AnnotationSet, review: &Value) -> bool {
+    let text = |name: &str| review.get(name).and_then(Value::as_str);
+    review["carried"] == true
+        && text("kind")
+            .zip(text("new_key"))
+            .is_some_and(|(kind, key)| set.get(kind, key).is_some())
 }
 
 /// The open reviews of the old build whose entries it does not have either,
@@ -908,15 +1026,8 @@ fn forwarded(
 ) -> Vec<(String, Value)> {
     let mut out = Vec::new();
     for (key, entry) in old_set.kind(REVIEW) {
-        let text = |name: &str| entry.value.get(name).and_then(Value::as_str);
-        // One that was carried goes with the entry it is about, unless
-        // that was removed since.
-        let goes_along = entry.value["carried"] == true
-            && text("kind")
-                .zip(text("new_key"))
-                .is_some_and(|(kind, key)| old_set.get(kind, key).is_some());
         if entry.value["state"] != "open"
-            || goes_along
+            || goes_along(old_set, &entry.value)
             || new_set
                 .get(REVIEW, key)
                 .is_some_and(|known| same_review(&known.value, &entry.value))
@@ -945,6 +1056,7 @@ fn forwarded(
             // It is a key of the build between.
             value.remove("new_key");
             value.insert("carried".to_owned(), json!(false));
+            value.insert("level".to_owned(), json!(CHECK));
         }
         candidates.sort_unstable();
         candidates.dedup();
@@ -964,6 +1076,7 @@ fn edits(
     new_set: &AnnotationSet,
     items: &[Item<'_>],
     forwarded: &[(String, Value)],
+    answered: &[(String, Option<Value>)],
 ) -> Vec<Edit> {
     let author = format!("carry:{}", &old[..16]);
     // What the carry itself writes.
@@ -1013,6 +1126,7 @@ fn edits(
         let value = json!({
             "state": "open",
             "reason": FROM_DEBUG_FILE,
+            "level": CHECK,
             "carried": false,
             "old_binary": old,
             "kind": FROM_DEBUG_FILE,
@@ -1023,6 +1137,12 @@ fn edits(
     }
     for (key, value) in forwarded {
         edits.push(own(REVIEW, key, value.clone()));
+    }
+    for (key, value) in answered {
+        edits.push(match value {
+            Some(value) => own(REVIEW, key, value.clone()),
+            None => Edit::remove(REVIEW, key.clone()),
+        });
     }
     if !edits.is_empty() {
         edits.push(own(
@@ -1098,7 +1218,11 @@ fn report(
         .map(|outcome| (outcome.as_str(), 0))
         .collect();
     let mut reasons: BTreeMap<&str, BTreeMap<&str, usize>> = BTreeMap::new();
+    let mut levels = BTreeMap::from([(LIKELY, 0), (CHECK, 0)]);
     for item in items {
+        if item.outcome == Outcome::Check {
+            *levels.entry(item.level()).or_default() += 1;
+        }
         let outcome = item.outcome.as_str();
         *total.entry(outcome).or_default() += 1;
         *kinds
@@ -1134,6 +1258,10 @@ fn report(
         counts["records_of_earlier_carries"] = json!(records);
     }
     reply["counts"] = counts;
+    reply["check_levels"] = json!(levels);
+    if levels[LIKELY] != 0 {
+        reply["level_texts"] = json!(BTreeMap::from(LEVELS));
+    }
     reply["by_kind"] = json!(kinds);
     reply["reasons"] = json!(reasons);
     if !builds.carrier.causes().is_empty() {
@@ -1180,7 +1308,10 @@ fn report(
     };
     let present: Map<String, Value> = REASONS
         .iter()
-        .filter(|(reason, _)| items.iter().any(|item| item.reason == *reason))
+        .filter(|(reason, _)| {
+            let is = |item: &Item<'_>| item.reason == *reason || item.also == Some(*reason);
+            items.iter().any(is)
+        })
         .map(|(reason, text)| ((*reason).to_owned(), json!(text)))
         .collect();
     if !present.is_empty() {
@@ -1198,6 +1329,10 @@ pub(super) const REASONS: &[(&str, &str)] = &[
     (
         "same_code_unproven",
         "the function's instructions are the same; some of what they refer to is not proven the same",
+    ),
+    (
+        MARKED_PROVE_IT,
+        "the function's code and what it refers to are the same and tell it from every other function, but some of what proves this are functions that are marked themselves",
     ),
     (
         "code_not_unique",

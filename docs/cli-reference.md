@@ -291,16 +291,24 @@ Equal code alone proves nothing, even if no other function has it: one member or
 - an unmarked caller that refers to matched functions in all the same places;
 - its virtual table slot or its place in the image, between unmarked functions.
 
-A marked function proves nothing about another, so most names of a stripped build come with a mark. `reason` says what is missing, and `reason_texts` what it means. `counts` sums to the number of the old build's entries. `rows` pages the entries that need a check or were not carried, or those of `--list`.
+A marked function never proves another one to be carried unmarked, so most names of a stripped build come with a mark. `reason` says what is missing, and `reason_texts` what it means. Of what is carried with a mark, `check_levels` counts two levels:
+
+- `likely`: the code is the same, and the rules above tell the function from every other one, but only if functions that are marked themselves count as proof (reason `marked_functions_prove_it`), and nothing else asks for a look. Such a name can be wrong. Measured on function names whose symbols were withheld: of 60,174 `likely` names in 800 generated programs, each built twice by GCC and MSVC, 1 was on the wrong function (a virtual function was gone, and a new one with the same code had its slot); of 35,255 in 22 pairs of real builds none was found wrong, though 130 functions had a new name or signature in the later build, which was read as a rename, and 8 of these are lambdas that the compiler numbers, where a name cannot settle it. Unmarked names had no wrong one in either set. These rates are of those programs, not a promise for yours.
+- `check`: everything else, also a `likely` entry with a second reason to look (`also`), such as a text that names an old address.
+
+ `counts` sums to the number of the old build's entries. `rows` pages the entries that need a check or were not carried, or those of `--list`.
 
 What needs a check or was not carried also gets an entry of kind `carry.review` in the new build, which stays until somebody looks at it (what a debug file gave has one for the file). It holds the reason, the kind, old address and value, the author, and the new function or the candidates where known. A type gets one where functions that use it read its members at other offsets (`shifted_members`), and so does what uses the type.
 
 ```text
-zword annotations-review <path-or-id> [--reason R] [--kind K] [--address A] [--state open|closed|all] [--offset N] [--limit N]
+zword annotations-review <path-or-id> [--level likely|check] [--reason R] [--kind K] [--address A] [--state open|closed|all] [--offset N] [--limit N]
 zword annotations-review <path-or-id> --close <key> | --reopen <key>
+zword annotations-review <path-or-id> --close-likely <old-id> | --reopen-likely <revision>
 ```
 
-`--address` takes an address of either build. A closed entry stays closed when the carry is repeated, unless the old build's value changed. `decompile` of a function with open entries says so in `review` and in one comment line. The next carry, from this build to a later one, takes the open entries along (`open_entries_taken_along`), and replaces those whose value changed since.
+`--address` takes an address of either build. A closed entry stays closed when the carry is repeated, unless the old build's value changed. `decompile` of a function with open entries says so in `review` and in one comment line. The next carry, from this build to a later one, takes the open entries along (`open_entries_taken_along`), and replaces those whose value changed since. One that is closed in this build later, or whose annotation gets its place, is closed or removed in the later build when the carry is repeated (`entries_answered_in_the_old_build`).
+
+The list says the `level` of each entry (one of an earlier version without a level is `check`) and counts the open ones per level (`open_levels`) and per old build (`open_by_old_binary`). `--close-likely` with the ID of an old build closes all open `likely` entries carried from it without a look at each: use it only if you accept that a few of the names can be wrong. It writes one revision, never closes a `check` entry, and `--reopen-likely` with that revision opens the same entries again. Close them before you carry on to the next build: what is still open there is `check` in the next one, and a closed entry is carried like any other.
 
 ## Build
 

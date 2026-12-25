@@ -836,3 +836,180 @@ fn a_function_with_the_code_another_one_had_is_never_carried_unmarked() {
         }
     }
 }
+
+#[test]
+fn what_marked_functions_prove_is_likely_and_can_be_closed_together() {
+    for extension in PAIRS {
+        let pair = Pair {
+            scratch: Scratch::new(&format!("carry-likely-{extension}")),
+            old: Build::new(&format!("likely_old.{extension}")),
+            new: Build::new(&format!("likely_new.{extension}")),
+        };
+        pair.name_all();
+        let elsewhere = format!("as {} does", pair.old.at("sweep"));
+        pair.annotate(
+            &pair.old,
+            &json!([
+                {"kind": "function_comment", "address": pair.old.at("count_torn"), "value": elsewhere},
+                {"kind": "function_comment", "address": pair.old.at("count_lost"), "value": "slow"},
+            ]),
+        );
+        let reply = pair.carry(&["--limit", "256"]);
+        // The code of the caller is the same, but the diff does not prove that
+        // all it refers to is: it is marked, and so is all that only it proves.
+        assert_eq!(reply["counts"]["carried"], 0, "{reply}");
+        assert_eq!(reply["check_levels"], json!({"likely": 3, "check": 3}));
+        let row = |value: &str| {
+            let mut rows = reply["rows"].as_array().unwrap().iter();
+            rows.find(|row| row["value"] == value).unwrap().clone()
+        };
+        for name in ["count_torn", "count_lost"] {
+            let row = row(&format!("was_{name}"));
+            assert_eq!(row["new_key"], pair.new.at(name), "{row}");
+            assert_eq!(row["level"], "likely", "{row}");
+        }
+        assert_eq!(row("slow")["level"], "likely");
+        assert_eq!(row("was_sweep")["level"], "check");
+        assert_eq!(row("was_mend")["level"], "check");
+        // A second reason to look at it.
+        assert_eq!(row(&elsewhere)["level"], "check");
+        assert_eq!(row(&elsewhere)["also"], "text_names_an_old_address");
+
+        let review = |more: &[&str]| {
+            let mut args = vec!["annotations-review", &pair.new.path];
+            args.extend(more);
+            pair.run(&args)
+        };
+        let values = |more: &[&str]| {
+            let reply = review(more);
+            let rows = reply["rows"].as_array().unwrap().iter();
+            let mut values: Vec<String> = rows
+                .map(|row| row["value"].as_str().unwrap().to_owned())
+                .collect();
+            values.sort();
+            values
+        };
+        let list = review(&["--reason", "function_changed"]);
+        assert_eq!(list["open_levels"], json!({"likely": 3, "check": 3}));
+        assert_eq!(list["levels"], json!({"likely": 0, "check": 1}));
+        let likely = ["slow", "was_count_lost", "was_count_torn"];
+        assert_eq!(values(&["--level", "likely"]), likely);
+        let check = [elsewhere.as_str(), "was_mend", "was_sweep"];
+        assert_eq!(values(&["--level", "check"]), check);
+        let shown = pair.run(&["decompile", &pair.new.path, &pair.new.at("count_torn")]);
+        assert_eq!(shown["review"]["levels"], json!({"likely": 1, "check": 1}));
+        let text = shown["pseudocode"].as_str().unwrap();
+        assert!(text.contains("(1 likely, 1 check)"), "{text}");
+
+        // One was looked at. The others go together, and come back together.
+        let list = review(&[
+            "--address",
+            &pair.new.at("count_lost"),
+            "--kind",
+            "function_name",
+        ]);
+        review(&["--close", list["rows"][0]["key"].as_str().unwrap()]);
+        let old = reply["old"]["binary_id"].as_str().unwrap();
+        let none = review(&["--close-likely", &"0".repeat(64)]);
+        assert_eq!(none["status"], "not_found", "{none}");
+        let closed = review(&["--close-likely", old]);
+        assert_eq!(closed["status"], "applied", "{closed}");
+        assert_eq!(
+            (&closed["closed"], &closed["still_open"]),
+            (&json!(2), &json!(3))
+        );
+        assert_eq!(closed["revision"], list["revision"].as_u64().unwrap() + 2);
+        assert_eq!(values(&[]), check);
+        assert_eq!(review(&["--close-likely", old])["status"], "unchanged");
+        assert_eq!(pair.carry(&[])["status"], "unchanged");
+        let revision = closed["revision"].to_string();
+        let opened = review(&["--reopen-likely", &revision]);
+        assert_eq!(opened["reopened"], 2, "{opened}");
+        assert_eq!(values(&["--level", "likely"]), ["slow", "was_count_torn"]);
+        assert_eq!(values(&["--state", "closed"]), ["was_count_lost"]);
+        assert_eq!(
+            review(&["--reopen-likely", &revision])["status"],
+            "unchanged"
+        );
+
+        // An entry that does not say its level is to be looked at.
+        let path = pair.scratch.0.join("new.json");
+        let path = path.to_str().unwrap();
+        pair.run(&["annotations-export", &pair.new.path, "--out", path]);
+        let mut document: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        for entry in document["entries"].as_array_mut().unwrap() {
+            if entry["kind"] == "carry.review" {
+                entry["value"].as_object_mut().unwrap().remove("level");
+            }
+        }
+        std::fs::write(path, document.to_string()).unwrap();
+        let store = pair.scratch.0.join("earlier");
+        zword(&store, &["annotations-import", &pair.new.path, path]);
+        let list = zword(&store, &["annotations-review", &pair.new.path]);
+        assert_eq!(list["open_levels"], json!({"likely": 0, "check": 5}));
+        let args = ["annotations-review", &pair.new.path, "--close-likely", old];
+        assert_eq!(zword(&store, &args)["status"], "unchanged");
+    }
+}
+
+#[test]
+fn what_is_answered_in_the_release_between_is_answered_in_the_next() {
+    let pair = Pair::new("carry-three", "so");
+    let last = Build::new("carry_debug.so");
+    let name = |build: &Build, function: &str, value: &str| {
+        pair.annotate(
+            build,
+            &json!([{"kind": "function_name", "address": build.at(function), "value": value}]),
+        );
+    };
+    let onward = || {
+        let args = [
+            "annotations-carry",
+            &pair.new.path,
+            &last.path,
+            "--no-names",
+        ];
+        pair.run(&args)
+    };
+    // The state of the entries of the last release about each of the names.
+    let review = |build: &Build, value: &str| -> Option<Value> {
+        let list = pair.run(&["annotations-review", &build.path, "--state", "all"]);
+        let mut rows = list["rows"].as_array().unwrap().iter();
+        rows.find(|row| row["value"] == value).cloned()
+    };
+    // Of an entry of the first release, which came by the one between.
+    let state = |value: &str| {
+        let row = review(&last, value).filter(|row| row["through"].is_string());
+        row.map(|row| row["state"].clone())
+    };
+    // One name is of another function in the release between, and one is of a
+    // function that is gone.
+    name(&pair.new, "moved", "taken");
+    name(&pair.old, "box_area", "taken");
+    name(&pair.old, "removed", "was_removed");
+    pair.carry(&[]);
+    onward();
+    assert_eq!(state("taken"), Some(json!("open")));
+    assert_eq!(state("was_removed"), Some(json!("open")));
+
+    // The first gets a name that is free and has its place, the second is
+    // looked at.
+    name(&pair.old, "box_area", "was_box_area");
+    let reply = pair.carry(&["--list", "carried"]);
+    assert_eq!(reply["rows"][0]["value"], "was_box_area", "{reply}");
+    let removed = review(&pair.new, "was_removed").unwrap();
+    let close = |build: &Build, action: &str| {
+        let key = removed["key"].as_str().unwrap();
+        pair.run(&["annotations-review", &build.path, action, key]);
+    };
+    close(&pair.new, "--close");
+    let reply = onward();
+    assert_eq!(reply["entries_answered_in_the_old_build"], 2, "{reply}");
+    assert_eq!(state("taken"), None);
+    assert_eq!(state("was_removed"), Some(json!("closed")));
+    assert_eq!(onward()["status"], "unchanged");
+    // Opened again there, it stays open.
+    close(&last, "--reopen");
+    assert_eq!(onward()["status"], "unchanged");
+    assert_eq!(state("was_removed"), Some(json!("open")));
+}

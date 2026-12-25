@@ -25,7 +25,7 @@ use super::{
     features::{Features, Isa},
     matcher::{Pair, basis, source},
     prepare,
-    proof::{self, Proof},
+    proof::{self, Proof, Proved},
     shifts, weak_pairs,
 };
 use crate::{
@@ -36,6 +36,8 @@ use crate::{
 
 /// Candidates named for a function without a counterpart.
 const MAX_CANDIDATES: usize = 8;
+/// The reason of a pair that only pairs with a reason prove.
+pub(crate) const MARKED_PROVE_IT: &str = "marked_functions_prove_it";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Trust {
@@ -295,7 +297,11 @@ fn judge(
     weak: &HashSet<u32>,
     images: [&Image; 2],
 ) -> Vec<(Trust, &'static str)> {
-    let (proofs, unique) = proof::prove(prepared, weak, images);
+    let Proved {
+        proofs,
+        likely,
+        unique,
+    } = proof::prove(prepared, weak, images);
     let pairs = prepared.diff.pairs.iter().enumerate();
     pairs
         .map(|(at, pair)| {
@@ -305,6 +311,8 @@ fn judge(
                 (Trust::None, "weak_match")
             } else if !same {
                 (Trust::Check, "function_changed")
+            } else if likely[at] {
+                (Trust::Check, MARKED_PROVE_IT)
             } else if proofs[at] == Proof::OtherCallers {
                 (Trust::Check, "other_callers")
             } else if proofs[at] == Proof::None {

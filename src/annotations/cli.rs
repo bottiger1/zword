@@ -510,6 +510,11 @@ pub fn carry(old: &Session<'_>, new: &Session<'_>, args: &CarryArgs) -> Result<V
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct ReviewArgs {
+    /// Only the entries of this level. likely: carried, the code is the same,
+    /// and only functions that are marked themselves prove the match; a few
+    /// of such names can be wrong. check: all others.
+    #[arg(long, value_parser = ["likely", "check"])]
+    pub level: Option<String>,
     /// Only the entries with this reason.
     #[arg(long)]
     pub reason: Option<String>,
@@ -533,6 +538,14 @@ pub struct ReviewArgs {
     /// Open the entry with this key again.
     #[arg(long)]
     pub reopen: Option<String>,
+    /// Close, as one revision and without a look at each, all open entries of
+    /// level likely carried from this old build (its binary ID or the first
+    /// 16 digits). Entries of level check stay open.
+    #[arg(long, value_name = "OLD_ID", conflicts_with_all = ["close", "reopen", "level", "reason", "kind", "address"])]
+    pub close_likely: Option<String>,
+    /// Open the entries again that --close-likely closed as this revision.
+    #[arg(long, value_name = "REVISION", conflicts_with_all = ["close", "reopen", "close_likely", "level", "reason", "kind", "address"])]
+    pub reopen_likely: Option<u64>,
     #[command(flatten)]
     pub writer: WriterArgs,
 }
@@ -541,9 +554,16 @@ pub fn review(session: &Session<'_>, args: &ReviewArgs) -> Result<Value> {
     if let Some(key) = args.close.as_ref().or(args.reopen.as_ref()) {
         return review::set_state(session, key, args.reopen.is_some(), &args.writer.writer()?);
     }
+    if let Some(old) = &args.close_likely {
+        return review::close_likely(session, old, &args.writer.writer()?);
+    }
+    if let Some(revision) = args.reopen_likely {
+        return review::reopen_likely(session, revision, &args.writer.writer()?);
+    }
     review::list(
         session,
         &review::Request {
+            level: args.level.clone(),
             reason: args.reason.clone(),
             kind: args.kind.clone(),
             address: args.address.clone(),

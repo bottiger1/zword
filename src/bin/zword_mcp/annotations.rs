@@ -206,6 +206,8 @@ impl CarryAnnotationsRequest {
 pub(crate) struct ReviewAnnotationsRequest {
     #[serde(flatten)]
     pub binary: BinaryRef,
+    /// Only the entries of this level: likely or check.
+    pub level: Option<String>,
     /// Only the entries with this reason.
     pub reason: Option<String>,
     /// Only those of annotations of this kind (function_name, ...).
@@ -222,10 +224,25 @@ pub(crate) struct ReviewAnnotationsRequest {
     pub close: Option<String>,
     /// Open the entry with this key again, instead of a list.
     pub reopen: Option<String>,
+    /// Close, as one revision and without a look at each, all open entries of level likely carried from this old build (its binary ID or the first 16 digits). Only when the user accepts that a few of the names can be wrong.
+    pub close_likely: Option<String>,
+    /// Open the entries again that close_likely closed as this revision.
+    pub reopen_likely: Option<u64>,
     /// agent (default) or user: who closes it.
     pub by: Option<String>,
     /// Optional writer label.
     pub author: Option<String>,
+}
+
+/// A change of the state of review entries.
+pub(crate) enum ReviewChange {
+    /// Of one entry, by its key.
+    Close(String),
+    Reopen(String),
+    /// Of the likely ones carried from this build.
+    CloseLikely(String),
+    /// Of those closed as this revision.
+    ReopenLikely(u64),
 }
 
 impl ReviewAnnotationsRequest {
@@ -233,19 +250,36 @@ impl ReviewAnnotationsRequest {
         writer(self.by.as_deref(), &self.author, None)
     }
 
-    /// The key to close or, with true, to open again.
-    pub fn change(&self) -> anyhow::Result<Option<(String, bool)>> {
-        match (&self.close, &self.reopen) {
-            (Some(_), Some(_)) => anyhow::bail!("give close or reopen, not both"),
-            (Some(key), None) => Ok(Some((key.clone(), false))),
-            (None, Some(key)) => Ok(Some((key.clone(), true))),
-            (None, None) => Ok(None),
-        }
+    /// What to change instead of a list.
+    pub fn change(&self) -> anyhow::Result<Option<ReviewChange>> {
+        let mut changes = [
+            self.close.clone().map(ReviewChange::Close),
+            self.reopen.clone().map(ReviewChange::Reopen),
+            self.close_likely.clone().map(ReviewChange::CloseLikely),
+            self.reopen_likely.map(ReviewChange::ReopenLikely),
+        ]
+        .into_iter()
+        .flatten();
+        let change = changes.next();
+        anyhow::ensure!(
+            changes.next().is_none(),
+            "give one of close, reopen, close_likely and reopen_likely"
+        );
+        let filtered = [&self.level, &self.reason, &self.kind, &self.address];
+        anyhow::ensure!(
+            !matches!(
+                change,
+                Some(ReviewChange::CloseLikely(_) | ReviewChange::ReopenLikely(_))
+            ) || filtered.iter().all(|filter| filter.is_none()),
+            "close_likely and reopen_likely take no filter"
+        );
+        Ok(change)
     }
 
     pub fn request(&self) -> review::Request {
         let default = review::Request::default();
         review::Request {
+            level: self.level.clone(),
             reason: self.reason.clone(),
             kind: self.kind.clone(),
             address: self.address.clone(),
