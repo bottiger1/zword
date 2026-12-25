@@ -1,0 +1,55 @@
+// Calls through a member that points to a member function, and calls through
+// a table beside registers that hold what another way of the function needs.
+struct Job;
+struct Table {
+    int (*ready)(Job *);
+    int (*limit)(Job *, int);
+};
+struct Job {
+    const Table *table;
+    int used, size, total;
+    int (Job::*overflow)(int extra);
+    Job *next;
+    volatile int ticks;
+    int grow(int extra);
+};
+
+#define API extern "C" __declspec(dllexport)
+
+int Job::grow(int extra) { return size += extra; }
+
+// One argument beside the object; `scale` and `most` are used up before.
+API int need(Job *j, int extra, int scale, int most) {
+    j->total = scale * j->size + most;
+    return (j->*j->overflow)(extra + j->used) + 1;
+}
+
+API void prepare(Job *j) { j->overflow = &Job::grow; }
+
+// What the clock said is wanted only where the table is not called; a
+// volatile read stays where the source has it.
+API int left(Job *j) {
+    int now = j->ticks;
+    if (j->size) {
+        j->next->used = now;
+        j->next->size = now * j->used;
+        return 7;
+    }
+    return j->table->ready(j) + 1;
+}
+
+API int since(Job *j, int mode) {
+    int before = j->ticks, now = j->ticks;
+    if (mode) {
+        j->used = now - before;
+        return before;
+    }
+    return j->table->ready(j) + 1;
+}
+
+// The difference is made for the call alone.
+API int room(Job *j) {
+    if (j->size > j->total)
+        return 7;
+    return j->table->limit(j, j->size - j->used) + 1;
+}
