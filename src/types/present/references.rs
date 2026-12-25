@@ -263,17 +263,18 @@ impl Context<'_> {
             });
             if returned {
                 objects.push(returned_value(&code).unwrap_or((at, at)));
-            } else if !whole_statement(&code[..at]) {
+            } else {
                 let Ok(Some((_, close))) = operand::enclosing(&code, open + 1, open + 1) else {
                     continue;
                 };
                 let end = close + 1;
+                // `f(x)->m = 1;` begins with the call and is not only one.
                 if code[end..].starts_with("->") {
                     taken.push((end, end + 2, ".".to_owned()));
                 } else if code[end..].starts_with('[') {
                     taken.push((at, at, "(&".to_owned()));
                     taken.push((end, end, ")".to_owned()));
-                } else {
+                } else if !whole_statement(&code[..at]) {
                     let start = call_start(&code, at);
                     let address = if value::reaches_arithmetic(&code, start, end) {
                         format!("{INTEGER_CAST}&")

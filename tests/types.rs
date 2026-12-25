@@ -2534,7 +2534,8 @@ fn a_computed_index_names_the_element() {
 }
 
 /// `typed_widths`, the readable view: a conversion stays where the reader
-/// takes more bits than are right without it.
+/// takes more bits than are right without it, and a member of a returned
+/// reference is one of an object.
 #[test]
 fn a_width_that_decides_a_value_stays() {
     let scratch = fixtures::Scratch::new("types-widths");
@@ -2554,6 +2555,12 @@ fn a_width_that_decides_a_value_stays() {
             number.contains("return n - (uint32_t)m;"),
             "{image}:\n{number}"
         );
+        let member = text("by_reference");
+        assert!(
+            member.contains("    cell(r, i).mark = v;"),
+            "{image}:\n{member}"
+        );
+        assert!(!member.contains(")->"), "{image}:\n{member}");
     }
 }
 
