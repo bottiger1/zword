@@ -35,6 +35,35 @@ pub(crate) struct Code {
     blocks: BTreeMap<u64, Vec<Instruction>>,
     successors: BTreeMap<u64, Vec<u64>>,
     before: BTreeMap<u64, Vec<u64>>,
+    /// Jumps nothing says where they go.
+    open: Vec<u64>,
+}
+
+/// The register an x86-64 argument named `name` arrives in, as
+/// `Register::full_register` names it.
+fn argument(name: &str) -> Option<Register> {
+    Some(match name {
+        "rdi" => Register::RDI,
+        "rsi" => Register::RSI,
+        "rdx" => Register::RDX,
+        "rcx" => Register::RCX,
+        "r8" => Register::R8,
+        "r9" => Register::R9,
+        _ => {
+            let number: usize = name.strip_prefix("xmm")?.parse().ok()?;
+            *[
+                Register::ZMM0,
+                Register::ZMM1,
+                Register::ZMM2,
+                Register::ZMM3,
+                Register::ZMM4,
+                Register::ZMM5,
+                Register::ZMM6,
+                Register::ZMM7,
+            ]
+            .get(number)?
+        }
+    })
 }
 
 /// Whom a call of the text calls.
@@ -148,31 +177,35 @@ impl Code {
     /// way into a block may then be missing. What a debugger goes on with
     /// after `int3` is no such way: the program stops there.
     pub(crate) fn of(graph: &FunctionGraph) -> Option<Self> {
+        if graph.architecture != "x86_64" || !super::callee_reads::holds_all_code_but_traps(graph) {
+            return None;
+        }
         // Nothing says where a jump without a known target goes, but for one
         // that leaves the function.
-        let known = super::callee_reads::holds_all_code_but_traps(graph)
-            && graph
-                .warnings
+        let mut open = Vec::new();
+        for address in graph
+            .warnings
+            .iter()
+            .filter_map(|warning| warning.strip_prefix("unresolved indirect branch at 0x"))
+        {
+            let address = u64::from_str_radix(address, 16).ok()?;
+            let leaves = graph
+                .blocks
                 .iter()
-                .filter_map(|warning| warning.strip_prefix("unresolved indirect branch at 0x"))
-                .all(|address| {
-                    let address = u64::from_str_radix(address, 16).ok();
-                    graph
-                        .blocks
-                        .iter()
-                        .flat_map(|block| &block.instructions)
-                        .find(|instruction| Some(instruction.address) == address)
-                        .and_then(|instruction| crate::ir::decode_hex(&instruction.bytes))
-                        .is_some_and(|bytes| leaves(&bytes))
-                });
-        if graph.architecture != "x86_64" || !known {
-            return None;
+                .flat_map(|block| &block.instructions)
+                .find(|instruction| instruction.address == address)
+                .and_then(|instruction| crate::ir::decode_hex(&instruction.bytes))
+                .is_some_and(|bytes| leaves(&bytes));
+            if !leaves {
+                open.push(address);
+            }
         }
         let mut code = Code {
             entry: graph.entry,
             blocks: BTreeMap::new(),
             successors: BTreeMap::new(),
             before: BTreeMap::new(),
+            open,
         };
         for block in &graph.blocks {
             let mut instructions = Vec::with_capacity(block.instructions.len());
@@ -210,6 +243,9 @@ impl Code {
         let Some(registers) = REGISTERS.get(positions.clone()) else {
             return false;
         };
+        if !self.open.is_empty() {
+            return false;
+        }
         let mut registers = registers.to_vec();
         registers.extend(
             positions
@@ -235,17 +271,25 @@ impl Code {
         found
     }
 
-    /// Whether every call of `callee` the function has finds in the first
-    /// `count` argument registers what the function was called with. False
-    /// where there is no such call.
-    pub(crate) fn handed_on(&self, callee: Called, count: usize) -> bool {
-        let Some(registers) = REGISTERS.get(..count) else {
+    /// Whether every call of `callee` the function makes at the addresses
+    /// `sites` (every call of it, where none is given) finds in the argument
+    /// `registers` what the function was called with. False where there is
+    /// no such call. The text shows the jumps at `sites` as calls: they
+    /// leave the function.
+    pub(crate) fn handed_on(&self, sites: &[u64], callee: Called, registers: &[&str]) -> bool {
+        let registers: Option<Vec<Register>> =
+            registers.iter().map(|name| argument(name)).collect();
+        let Some(registers) = registers else {
             return false;
         };
+        if !self.open.iter().all(|address| sites.contains(address)) {
+            return false;
+        }
         let mut found = false;
         for (&start, block) in &self.blocks {
             for (index, instruction) in block.iter().enumerate() {
-                if !callee.called_by(instruction) {
+                let here = sites.is_empty() || sites.contains(&instruction.ip());
+                if !here || !callee.called_by(instruction) {
                     continue;
                 }
                 found = true;

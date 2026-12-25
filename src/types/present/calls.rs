@@ -1872,7 +1872,7 @@ impl Context<'_> {
 
     /// The range of `v = ` before the call that is the whole value of line
     /// `index`, where nothing reads that value of `v`.
-    fn unread_result(
+    pub(super) fn unread_result(
         &self,
         function: &[SourceLine],
         codes: &[Option<String>],

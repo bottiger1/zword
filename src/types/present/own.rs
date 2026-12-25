@@ -40,7 +40,8 @@ pub(super) struct EnumArgument {
     pub start: usize,
     pub end: usize,
     pub ty: Ty,
-    pub callee: u64,
+    /// The function called; None through a pointer.
+    pub callee: Option<u64>,
 }
 
 /// What a variable is declared as in place of the stored declaration.
@@ -1662,7 +1663,9 @@ impl Context<'_> {
                             "enumerator",
                         )
                     {
-                        self.note_unseen_fold(argument.callee);
+                        if let Some(callee) = argument.callee {
+                            self.note_unseen_fold(callee);
+                        }
                     }
                 }
             }
@@ -1784,7 +1787,7 @@ impl Context<'_> {
                 {
                     Some(argument) => {
                         flow.takes.push(argument.ty.clone());
-                        flow.callees.insert(argument.callee);
+                        flow.callees.extend(argument.callee);
                     }
                     None => flow.plain = false,
                 }

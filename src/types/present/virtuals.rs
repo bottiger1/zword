@@ -6,10 +6,9 @@
 //! function that has the entry in the class `v5` points to.
 
 use super::bases::is_base;
-use super::{
-    Context, LineEdit, PathStep, call_arguments, fields, integer_class, own, pure_argument,
-};
+use super::{Context, LineEdit, PathStep, fields, members, own};
 use crate::annotations::inferred_names::{group, identifiers};
+use crate::decompile::SourceLine;
 use crate::types::flow;
 use crate::types::layout;
 use crate::types::model::{DefKind, Ty, TypeDef, Virtual};
@@ -25,11 +24,6 @@ pub(super) const TABLE: &str = "__vftable";
 struct Entry {
     offset: i64,
     function: Virtual,
-}
-
-/// How many arguments the convention of `abi` passes in registers.
-fn registers_passed(abi: &crate::types::model::Abi) -> usize {
-    crate::types::store::argument_registers(abi).len()
 }
 
 impl Context<'_> {
@@ -181,16 +175,23 @@ impl Context<'_> {
     }
 
     /// Names the virtual functions `text` calls.
-    pub(super) fn virtual_calls(&mut self, text: &str, edits: &mut Vec<LineEdit>) {
+    pub(super) fn virtual_calls(&mut self, line: &SourceLine, edits: &mut Vec<LineEdit>) {
         if self.planning {
             return;
         }
+        let text = line.text.as_str();
+        let sites = members::sites(line);
         for (open, _) in text.match_indices("(*") {
             if let Some((end, shown, function)) = self.virtual_call(text, open)
                 && self.whole(open, end, edits)
                 && own::replace(edits, text, open, end, shown, "field")
                 && let Some(function) = function
-                && let Some((start, stop, list)) = self.virtual_arguments(text, end, function)
+                && {
+                    self.computed_pointer(text, (open, end), &function.function.signature, edits);
+                    true
+                }
+                && let Some((start, stop, list)) =
+                    self.virtual_arguments(text, end, &sites, function)
                 && self.whole(start, stop, edits)
             {
                 own::replace(edits, text, start, stop, list, "argument");
@@ -208,79 +209,24 @@ impl Context<'_> {
         &self,
         text: &str,
         after: usize,
+        sites: &[u64],
         function: Entry,
     ) -> Option<(usize, usize, String)> {
         let Entry { offset, function } = function;
-        let signature = &function.signature;
-        let count = signature.params.len();
-        // An object returned in memory has an argument the prototype does
-        // not list.
-        if count == 0
-            || function.name.starts_with('~')
-            || signature.variadic
-            || self.hidden_return(signature) != Ok(None)
-        {
+        if function.name.starts_with('~') {
             return None;
         }
-        let callee = flow::Called::Entry(offset);
-        let note = self.past(text, &[], (callee, &function.name), after, signature);
-        let spans = call_arguments(text, after)?;
-        let close = super::argument_list(text, after)?.1;
-        if let [(from, to)] = spans[..]
-            && text[from..to].trim() == "?"
-        {
-            // `?` for a parameter on the stack too.
-            let registers = crate::types::store::argument_registers(&self.abi).get(..count)?;
-            let given = signature.params.iter().zip(registers);
-            let mut list = Vec::new();
-            for ((_, ty), &register) in given {
-                let own = self.vars.get(register).filter(|_| {
-                    !self.written.contains(register)
-                        && integer_class(ty, &self.abi, &self.resolvers, 0)
-                })?;
-                // A narrower type of its own says nothing of the bytes the
-                // callee may read above it.
-                if !integer_class(&own.ty, &self.abi, &self.resolvers, 0)
-                    || self.size_of(&own.ty)? < self.size_of(ty)?
-                {
-                    return None;
-                }
-                list.push(self.display(register));
-            }
-            if !self.neighbours?.handed_on(self.entry, callee, count) {
-                return None;
-            }
-            let rest = match note {
-                Some(note) => note,
-                None if count == registers_passed(&self.abi) => String::new(),
-                None => ", ?".to_owned(),
-            };
-            return Some((from, close, format!("{}{rest}", list.join(", "))));
-        }
-        let note = note?;
-        let &(_, end) = spans.get(count - 1)?;
-        let listed = |&(from, to): &(usize, usize)| {
-            let argument = text[from..to].trim();
-            !argument.is_empty() && argument != "?"
-        };
-        let extra = spans[count..].iter().filter(|span| listed(span));
-        (spans[..count].iter().all(listed)
-            && extra
-                .clone()
-                .all(|&(from, to)| pure_argument(&text[from..to])))
-        .then_some((end, close, note))
+        let callee = (flow::Called::Entry(offset), function.name.as_str(), sites);
+        self.pointed_arguments(text, after, callee, &function.signature)
     }
 
-    /// Where the callee that opens at `open` ends, and how it reads.
-    fn virtual_call(&mut self, text: &str, open: usize) -> Option<(usize, String, Option<Entry>)> {
-        let (close, parts) = group(text, open, b',')?;
-        let [whole] = &parts[..] else {
-            return None;
-        };
-        if !text[close + 1..].starts_with('(') {
-            return None;
-        }
-        let loaded = whole.start + 1..whole.end;
+    /// The variable `loaded` of `text` begins with, and the offsets of the
+    /// pointer-wide loads through it, the last of which gives the whole.
+    pub(super) fn loads(
+        &self,
+        text: &str,
+        loaded: std::ops::Range<usize>,
+    ) -> Option<(String, Vec<i64>)> {
         let mut variables = identifiers(text)
             .into_iter()
             .filter(|name| loaded.contains(&name.start))
@@ -313,9 +259,23 @@ impl Context<'_> {
         let mut offsets =
             flow::loaded_through(text, &loaded, found.start..found.end, pointer_bytes)?;
         offsets.insert(0, access.offset);
+        Some((name.to_owned(), offsets))
+    }
+
+    /// Where the callee that opens at `open` ends, and how it reads.
+    fn virtual_call(&mut self, text: &str, open: usize) -> Option<(usize, String, Option<Entry>)> {
+        let (close, parts) = group(text, open, b',')?;
+        let [whole] = &parts[..] else {
+            return None;
+        };
+        if !text[close + 1..].starts_with('(') {
+            return None;
+        }
+        let pointer_bytes = u64::from(self.abi.pointer_size);
+        let (name, mut offsets) = self.loads(text, whole.start + 1..whole.end)?;
         let offset = offsets.pop()?;
         // Through a variable that holds the table, the object that is passed.
-        let mut name = name;
+        let mut name = name.as_str();
         // Where the object of the table is in what is pointed to.
         let mut within = 0;
         let held = match offsets.pop() {

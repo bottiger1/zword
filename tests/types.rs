@@ -5115,3 +5115,213 @@ fn a_stack_argument_is_what_its_parameter_is_declared_as() {
         }
     }
 }
+
+const STATED_TABLES: &str = "
+struct Shape_vtbl {
+    int (*area)(struct Shape *self, int unit);
+    void (*move)(struct Shape *self, struct Spot *by, int steps);
+    struct Shape *(*next)(struct Shape *self);
+    short (*height)(struct Shape *self);
+    long long (*wide)(struct Shape *self, long long by, int unit);
+    float (*scale)(struct Shape *self, float by);
+    bool (*hit)(struct Shape *self, int x);
+    int (*many)(struct Shape *self, int a, int b, int c, int d, int e, int f);
+};
+struct Spot { int x; int y; };
+struct Shape { const struct Shape_vtbl *vt; int id; struct Spot at; };
+struct Holder { long long pad; struct Shape *shape; struct Spot spot; };
+struct Codec {
+    int version;
+    int (*open)(struct Stream *s, int mode);
+    void (*close)(struct Stream *s);
+    long long (*seek)(struct Stream *s, long long to, int from);
+    int (*spare[2])(struct Stream *s);
+};
+struct Stream {
+    long long tag;
+    const struct Codec *codec;
+    int state;
+    int (*notify)(struct Stream *s, int what);
+};";
+
+/// `tests/fixtures/stated_tables/tables.EXTENSION` with `types` stated and
+/// the prototypes the source gives its functions: the texts of a function,
+/// by its name and further arguments of `decompile`.
+fn stated_tables(
+    scratch: &Path,
+    extension: &str,
+    types: &str,
+) -> impl Fn(&str, &[&str]) -> String + use<> {
+    let image = fixture(
+        &format!("../stated_tables/tables.{extension}"),
+        &scratch.join("in"),
+    );
+    let store = scratch.join("store");
+    let path = image.to_str().unwrap().to_owned();
+    let defined = run(&store, &["types-define", &path, "--c", types]);
+    assert_eq!(defined["status"], "applied", "{defined}");
+    for signature in [
+        "int call_area(struct Shape *s, int unit)",
+        "int call_move(struct Holder *h)",
+        "int call_next(struct Shape *s)",
+        "int call_height(struct Shape *s)",
+        "long long call_wide(struct Shape *s, long long by)",
+        "float call_scale(struct Shape *s, float by)",
+        "int call_hit(struct Shape *s, int x)",
+        "int call_many(struct Shape *s)",
+        "int tail_area(struct Shape *s, int unit)",
+        "void tail_move(struct Holder *h)",
+        "int stream_open(struct Stream *s, int mode)",
+        "int stream_close(struct Stream *s)",
+        "int stream_spare(struct Stream *s)",
+        "int stream_notify(struct Stream *s)",
+        "int other_object(struct Shape *s, struct Shape *t)",
+    ] {
+        let name = signature.split('(').next().unwrap();
+        let name = name.rsplit([' ', '*']).next().unwrap();
+        let found = run(&store, &["decompile", &path, name]);
+        let address = found["address"].as_str().unwrap();
+        let applied = run(
+            &store,
+            &[
+                "types-apply",
+                &path,
+                "--address",
+                address,
+                "--signature",
+                signature,
+            ],
+        );
+        assert_eq!(applied["status"], "applied", "{name}: {applied}");
+    }
+    move |name, flags| text(&store, &path, name, flags)
+}
+
+/// `tests/fixtures/stated_tables` (see its README): images that say nothing
+/// of their classes. A call through a member of a stated table reads as the
+/// source writes it, with what the member's prototype takes and gives.
+#[test]
+fn a_call_through_a_stated_table_names_its_member() {
+    for extension in ["dll", "so"] {
+        let scratch = fixtures::Scratch::new(&format!("types-stated-tables-{extension}"));
+        let text = stated_tables(&scratch.0, extension, STATED_TABLES);
+        for (name, holds) in [
+            // `unit` is handed on, which only the prototype says.
+            ("call_area", "s->vt->area(s, unit"),
+            ("call_move", "v1->vt->move(v1, &h->spot, 3)"),
+            // `next()->at.y`, 16 bytes in: C would count in shapes.
+            ("call_next", "(uint64_t)s->vt->next(s"),
+            ("call_height", "s->vt->height(s"),
+            ("call_wide", "s->vt->wide(s, (uint64_t)by, 2)"),
+            ("call_scale", "s->vt->scale(s, by"),
+            ("call_hit", "s->vt->hit(s, x"),
+            ("call_many", "s->vt->many(s, 1, 2, 3, 4, 5, 6)"),
+            ("tail_area", "return s->vt->area(s, unit"),
+            // No class's table, with its functions 8 bytes in.
+            ("stream_open", "s->codec->open(s, (uint32_t)mode | 1)"),
+            ("stream_close", "s->codec->close(s"),
+            ("stream_spare", "s->codec->spare[1](s"),
+            // A function in the object itself.
+            ("stream_notify", "s->notify(s, 4)"),
+            // The table is of the one, the object passed the other.
+            ("other_object", "s->vt->area(t, 2"),
+        ] {
+            for flags in [&[][..], &["--readable"]] {
+                let text = text(name, flags);
+                assert!(
+                    text.contains(holds),
+                    "{extension} {name}: no `{holds}` in\n{text}"
+                );
+                assert!(!text.contains("(**("), "{extension} {name}: {text}");
+                assert!(!text.contains("the prototype has"), "{extension}: {text}");
+                assert!(!text.contains("// partial"), "{extension}: {text}");
+            }
+        }
+        // Loaded first, called after.
+        let tail = text("tail_move", &[]);
+        assert!(tail.contains("->move"), "{extension}: {tail}");
+        assert!(tail.contains("(v1, &h->spot, 9"), "{extension}: {tail}");
+        assert!(!tail.contains("    return "), "{extension}: {tail}");
+    }
+}
+
+/// What a user states of a table can be wrong. The text says where the code
+/// does not agree, and a member that does not start where the call reads
+/// is not named.
+#[test]
+fn a_wrongly_stated_table_is_said_or_not_used() {
+    let wrong = [
+        (
+            "int (*area)(struct Shape *self, int unit)",
+            "short (*area)(struct Shape *self)",
+        ),
+        (
+            "struct Spot *by, int steps)",
+            "struct Spot *by, int steps, int more)",
+        ),
+        ("struct Shape *(*next)", "void (*next)"),
+        ("float (*scale)", "int (*scale)"),
+        ("bool (*hit)", "float (*hit)"),
+        (
+            "long long (*wide)(struct Shape *self, long long by, int unit)",
+            "int (*wide)(struct Shape *self, long long by, float unit)",
+        ),
+    ]
+    .iter()
+    .fold(STATED_TABLES.to_owned(), |types, (is, was)| {
+        assert!(types.contains(is), "{is}");
+        types.replace(is, was)
+    });
+    // Each function 4 bytes from where the code reads it.
+    let moved = STATED_TABLES.replace(
+        "struct Shape_vtbl {",
+        "#pragma pack(4)\nstruct Shape_vtbl { int before;",
+    );
+    for extension in ["dll", "so"] {
+        let scratch = fixtures::Scratch::new(&format!("types-wrong-tables-{extension}"));
+        let text = stated_tables(&scratch.0, extension, &wrong);
+        for (name, holds) in [
+            (
+                "call_area",
+                "the prototype returns 2 bytes; the code reads 4",
+            ),
+            (
+                "call_move",
+                "the prototype has 4 parameters; the code sets 3",
+            ),
+            (
+                "call_next",
+                "// partial: a value is taken from a call through a member whose prototype returns none",
+            ),
+            (
+                "call_scale",
+                "the prototype returns no float; the code reads XMM0",
+            ),
+            (
+                "call_hit",
+                "// partial: an integer is taken from a call through a member whose prototype returns a float",
+            ),
+            (
+                "call_wide",
+                "the code does not set the registers the prototype's parameters take",
+            ),
+            (
+                "call_wide",
+                "the prototype returns 4 bytes; the code reads 8",
+            ),
+        ] {
+            let text = text(name, &[]);
+            assert!(
+                text.contains(holds),
+                "{extension} {name}: no `{holds}` in\n{text}"
+            );
+        }
+        let scratch = fixtures::Scratch::new(&format!("types-moved-tables-{extension}"));
+        let text = stated_tables(&scratch.0, extension, &moved);
+        for name in ["call_area", "call_height", "call_many", "other_object"] {
+            let text = text(name, &[]);
+            assert!(!text.contains("->vt->"), "{extension} {name}: {text}");
+            assert!(text.contains("s->vt"), "{extension} {name}: {text}");
+        }
+    }
+}

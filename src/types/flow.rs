@@ -1026,6 +1026,41 @@ impl Body {
         }
     }
 
+    /// The variable that what `table` holds is loaded through.
+    fn root<'b>(&'b self, table: &'b Write) -> Option<&'b str> {
+        let base = |write: &'b Write| match write {
+            Write::Copy(name) => Some(name.as_str()),
+            Write::Load { base, .. } | Write::Through { base, .. } => Some(base.as_str()),
+            _ => None,
+        };
+        let Write::Copy(name) = table else {
+            return base(table);
+        };
+        match self.vars.get(name).map(|var| (var.param, &var.writes[..])) {
+            Some((None, [write @ (Write::Load { .. } | Write::Through { .. })])) => base(write),
+            _ => Some(name),
+        }
+    }
+
+    /// The variables written once, with a pointer loaded through others.
+    pub(super) fn loads(&self) -> HashMap<String, (String, Vec<i64>)> {
+        self.vars
+            .iter()
+            .filter(|(_, var)| {
+                !var.mixed && var.param.is_none() && var.kind == Some(TokenKind::Local)
+            })
+            .filter_map(|(name, var)| match &var.writes[..] {
+                [Write::Load { base, offset }] => {
+                    Some((name.clone(), (base.clone(), vec![*offset])))
+                }
+                [Write::Through { base, offsets }] => {
+                    Some((name.clone(), (base.clone(), offsets.clone())))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The variables that hold the table pointer of an object, with it.
     pub(super) fn tables(&self) -> HashMap<String, Write> {
         self.vars
@@ -1483,6 +1518,20 @@ pub(crate) trait Facts {
     fn virtual_return(&self, _pointer: &Ty, _offset: i64) -> Option<Ty> {
         None
     }
+    /// Parameter `index` of the function the pointer `ty` is of, where a
+    /// call passes `count` arguments.
+    fn pointed_param(&self, _ty: &Ty, _index: usize, _count: Option<usize>) -> Option<Ty> {
+        None
+    }
+    /// Whether the member `name` of type `ty` is a pointer to a function of a
+    /// known prototype.
+    fn function_pointer(&self, _ty: &Ty, _name: &str) -> bool {
+        false
+    }
+    /// The result of the function the pointer `ty` is of.
+    fn pointed_return(&self, _ty: &Ty) -> Option<Ty> {
+        None
+    }
 }
 
 /// What [`solve`] finds for one function.
@@ -1612,6 +1661,18 @@ impl Solver<'_, '_> {
             Callee::At(address) => *address,
             // By what the object is found to be so far.
             Callee::Slot { table, offset } => {
+                if let Some((member, of)) = self.member_function(table, *offset, found, line) {
+                    let ty = self
+                        .facts
+                        .pointed_param(&member, index, count)
+                        .filter(|ty| self.facts.travels(ty))?;
+                    return Some(Fact {
+                        ty,
+                        chain: of
+                            .then(format!("passed as argument {} of it", index + 1))
+                            .chain,
+                    });
+                }
                 let object = self.body.object(table)?;
                 let Evaluated::Typed(object) = self.evaluate(&object, found, line) else {
                     return None;
@@ -1647,6 +1708,24 @@ impl Solver<'_, '_> {
         found
     }
 
+    /// The type of the pointer to a function that is the member at `offset`
+    /// of what `table` points to, and where it comes from.
+    fn member_function(
+        &mut self,
+        table: &Write,
+        offset: i64,
+        found: &Found,
+        line: usize,
+    ) -> Option<(Ty, Fact)> {
+        let Evaluated::Typed(table) = self.evaluate(table, found, line) else {
+            return None;
+        };
+        let (ty, name) = self.facts.member(&table.ty, offset, self.pointer_bytes)?;
+        self.facts
+            .function_pointer(&ty, &name)
+            .then(|| (ty, table.then(format!("calls member {name}"))))
+    }
+
     fn result(&mut self, call: usize, found: &Found, line: usize) -> Option<Fact> {
         if let Some(known) = self.callee_returns.get(&call) {
             return known.clone();
@@ -1654,6 +1733,16 @@ impl Solver<'_, '_> {
         let callee = match &self.body.calls[call].callee {
             Callee::At(address) => *address,
             slot @ Callee::Slot { table, offset } => {
+                if let Some((member, of)) = self.member_function(table, *offset, found, line) {
+                    let ty = self
+                        .facts
+                        .pointed_return(&member)
+                        .filter(|ty| self.facts.travels(ty))?;
+                    return Some(Fact {
+                        ty,
+                        chain: of.then("holds its result".to_owned()).chain,
+                    });
+                }
                 let object = self.body.object(table)?;
                 let Evaluated::Typed(object) = self.evaluate(&object, found, line) else {
                     return None;
@@ -1948,7 +2037,7 @@ impl Solver<'_, '_> {
                 // A virtual function takes the object as what the variable
                 // was found to be: that shows nothing of it.
                 if let Callee::Slot { table, .. } = &self.body.calls[*call].callee
-                    && self.body.object(table) == Some(Write::Copy(name.to_owned()))
+                    && self.body.root(table) == Some(name)
                 {
                     return None;
                 }
@@ -2781,10 +2870,10 @@ pub(crate) trait World {
     ) -> bool {
         false
     }
-    /// Whether every call of `callee` the function at `entry` makes finds in
-    /// the first `count` argument registers what that function was called
-    /// with (Microsoft x64).
-    fn handed_on(&self, _entry: u64, _callee: Called, _count: usize) -> bool {
+    /// Whether every call of `callee` the function at `entry` makes at the
+    /// addresses `sites` (every call of it, where none is given) finds in
+    /// `registers` what that function was called with.
+    fn handed_on(&self, _entry: u64, _sites: &[u64], _callee: Called, _registers: &[&str]) -> bool {
         false
     }
 }
@@ -2877,6 +2966,11 @@ pub(crate) trait Stated {
     /// The prototype of the virtual function whose entry is at `offset` of
     /// the table an object of `pointer` begins with.
     fn virtual_function(&self, _pointer: &Ty, _offset: i64) -> Option<super::model::Signature> {
+        None
+    }
+    /// The prototype of the function the member `name` of type `ty` points
+    /// to.
+    fn pointed_function(&self, _ty: &Ty, _name: &str) -> Option<super::model::Signature> {
         None
     }
 }
@@ -3198,6 +3292,21 @@ impl Facts for Function<'_, '_> {
         stated.result(&stated.virtual_function(pointer, offset)?)
     }
 
+    fn function_pointer(&self, ty: &Ty, name: &str) -> bool {
+        self.propagator.stated.pointed_function(ty, name).is_some()
+    }
+
+    fn pointed_param(&self, ty: &Ty, index: usize, count: Option<usize>) -> Option<Ty> {
+        let signature = self.propagator.stated.pointed_function(ty, "")?;
+        let count = count.unwrap_or(signature.params.len());
+        self.propagator.stated.param(&signature, index, count)
+    }
+
+    fn pointed_return(&self, ty: &Ty) -> Option<Ty> {
+        let stated = &self.propagator.stated;
+        stated.result(&stated.pointed_function(ty, "")?)
+    }
+
     fn inside_global(&self, address: u64, bytes: Option<u64>) -> Option<Ty> {
         self.propagator.stated.inside_global(address, bytes)
     }
@@ -3460,9 +3569,9 @@ impl World for Stored<'_> {
             .is_some_and(|code| code.left_over(sites, callee, positions, floats))
     }
 
-    fn handed_on(&self, entry: u64, callee: Called, count: usize) -> bool {
+    fn handed_on(&self, entry: u64, sites: &[u64], callee: Called, registers: &[&str]) -> bool {
         self.code(entry)
-            .is_some_and(|code| code.handed_on(callee, count))
+            .is_some_and(|code| code.handed_on(sites, callee, registers))
     }
 
     /// From the image alone: the answer is the same whichever functions

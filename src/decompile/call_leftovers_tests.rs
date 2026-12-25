@@ -8,6 +8,7 @@ fn code(blocks: &[(u64, &[u8], &[u64])]) -> Code {
         blocks: BTreeMap::new(),
         successors: BTreeMap::new(),
         before: BTreeMap::new(),
+        open: Vec::new(),
     };
     for &(start, bytes, next) in blocks {
         let decoder = Decoder::with_ip(64, bytes, start, DecoderOptions::NONE);
@@ -158,23 +159,23 @@ fn a_call_through_a_table_is_known_by_its_entry() {
     let load = [0x48, 0x8b, 0x01]; // mov rax, [rcx]
     let third = [0xff, 0x50, 0x10]; // call [rax+0x10]
     let one = at(&[&load[..], &third].concat());
-    assert!(one.handed_on(Called::Entry(0x10), 4));
+    assert!(one.handed_on(&[], Called::Entry(0x10), &["rcx", "rdx", "r8", "r9"][..4]));
     assert!(one.left_over(&[], Called::Entry(0x10), 1..4, 0));
-    assert!(!one.handed_on(Called::Entry(0x18), 1));
+    assert!(!one.handed_on(&[], Called::Entry(0x18), &["rcx", "rdx", "r8", "r9"][..1]));
     // The second finds what the first left.
     let twice = at(&[&load[..], &third, &load, &third].concat());
-    assert!(!twice.handed_on(Called::Entry(0x10), 1));
+    assert!(!twice.handed_on(&[], Called::Entry(0x10), &["rcx", "rdx", "r8", "r9"][..1]));
     // A call of another entry is no matter, one through a register is.
     let other = [0xff, 0x50, 0x18]; // call [rax+0x18]
     let both = at(&[&load[..], &third, &other].concat());
-    assert!(both.handed_on(Called::Entry(0x10), 1));
+    assert!(both.handed_on(&[], Called::Entry(0x10), &["rcx", "rdx", "r8", "r9"][..1]));
     let register = [0xff, 0xd0]; // call rax
     let both = at(&[&load[..], &third, &register].concat());
-    assert!(!both.handed_on(Called::Entry(0x10), 1));
+    assert!(!both.handed_on(&[], Called::Entry(0x10), &["rcx", "rdx", "r8", "r9"][..1]));
     // mov edx, 5: written for the call.
     let set = at(&[&load[..], &[0xba, 5, 0, 0, 0], &third].concat());
-    assert!(set.handed_on(Called::Entry(0x10), 1));
-    assert!(!set.handed_on(Called::Entry(0x10), 2));
+    assert!(set.handed_on(&[], Called::Entry(0x10), &["rcx", "rdx", "r8", "r9"][..1]));
+    assert!(!set.handed_on(&[], Called::Entry(0x10), &["rcx", "rdx", "r8", "r9"][..2]));
     assert!(!set.left_over(&[], Called::Entry(0x10), 1..4, 0));
     assert!(set.left_over(&[], Called::Entry(0x10), 2..4, 0));
 }

@@ -98,6 +98,7 @@ mod calls;
 pub(crate) use calls::BEYOND;
 pub(crate) use own::{STATED_VOID, caller_reads};
 mod globals;
+mod members;
 mod own;
 mod parked;
 mod references;
@@ -540,6 +541,10 @@ struct Context<'a> {
     /// The objects whose table pointer a variable holds
     /// ([`flow::Body::tables`]).
     tables: HashMap<String, flow::Write>,
+    /// The variables that hold a pointer loaded through others ([`flow::Body::loads`]).
+    pointer_loads: HashMap<String, (String, Vec<i64>)>,
+    /// The calls through members of the line shown last.
+    member_calls: Vec<members::MemberCall>,
     /// What the text says of its variables at each line.
     ranges: ranges::Ranges,
     /// The address of the line at hand.
@@ -1462,6 +1467,8 @@ fn apply_under(
         aliased_slots: HashSet::new(),
         shown_slots: BTreeMap::new(),
         tables: HashMap::new(),
+        pointer_loads: HashMap::new(),
+        member_calls: Vec::new(),
         ranges: Default::default(),
         source: None,
         one_member: Default::default(),
@@ -1579,6 +1586,7 @@ fn apply_under(
     context.plan_global_names(if function.is_empty() { lines } else { function }, naming);
     context.structs = body.structs.clone();
     context.tables = body.tables();
+    context.pointer_loads = body.loads();
     let whole = if function.is_empty() { lines } else { function };
     context.ranges = ranges::Ranges::read(whole, &body.params);
     context.written = body
@@ -1736,11 +1744,11 @@ fn apply_under(
             context.vars.remove(name);
         }
     }
+    let void = kept == Header::Prototype
+        && signature
+            .as_ref()
+            .is_some_and(|(_, sig, _)| context.gives_nothing(sig));
     if function.len() == lines.len() {
-        let void = kept == Header::Prototype
-            && signature
-                .as_ref()
-                .is_some_and(|(_, sig, _)| context.gives_nothing(sig));
         context.plan_void_results(function, void);
         context.plan_float_results(function, void);
         if let Some(neighbours) = neighbours.filter(|neighbours| neighbours.readable()) {
@@ -1832,6 +1840,14 @@ fn apply_under(
                     (function.len() == lines.len()).then_some((lines, index)),
                 );
             }
+            let members = std::mem::take(&mut context.member_calls);
+            context.member_results(
+                line,
+                &members,
+                (function.len() == lines.len()).then_some((lines, index)),
+                void,
+                &mut line_edits,
+            );
             context.bool_return(&line.text, &mut line_edits);
             if (header_done || return_shown)
                 && let Some((_, sig, _)) = &signature
@@ -1851,6 +1867,7 @@ fn apply_under(
                 let known = !contradicted && context.gives_nothing(sig);
                 context.no_result(line, last, known, &mut line_edits);
             }
+            context.returned_members(&line.text, &members, &mut line_edits);
         }
         places.push(context.places.take());
         arguments.push(context.enum_arguments.take());
@@ -4049,6 +4066,22 @@ impl Context<'_> {
         let mut removed: Vec<(usize, usize)> = Vec::new();
         // The parts of arguments a parameter's type leaves out or respells.
         let mut cut: Vec<LineEdit> = Vec::new();
+        // The callee stands before its arguments, a member of any kind.
+        let members = self.member_calls(line);
+        for call in &members {
+            self.bool_arguments(text, call.end, &call.signature, &mut arguments, &mut cut);
+            self.float_arguments(text, call.end, &call.signature, &mut forwarded);
+            // An argument no parameter takes stays: what is called is not
+            // known.
+            self.prototyped_call(
+                text,
+                call.end,
+                None,
+                &call.signature,
+                &mut prototyped,
+                &mut Vec::new(),
+            );
+        }
         for (index, token) in tokens.iter().enumerate() {
             let start = token.start as usize;
             if start < covered {
@@ -4376,7 +4409,9 @@ impl Context<'_> {
         }
         self.result_places(line, edits);
         self.computed_places(text, edits);
-        self.virtual_calls(text, edits);
+        self.virtual_calls(line, edits);
+        self.show_members(text, &members, edits);
+        self.member_calls = members;
         for change in cut {
             own::replace(
                 edits,
@@ -5448,7 +5483,7 @@ impl Context<'_> {
         let (kept, kept_removed) = (out.len(), removed.len());
         let kept_enums = self.enum_arguments.borrow().len();
         let folds = self.unseen_folds.borrow().clone();
-        self.prototyped_call(text, after, callee, signature, out, removed);
+        self.prototyped_call(text, after, Some(callee), signature, out, removed);
         // A note after as many arguments as the prototype has parameters
         // goes, where the callee's own code, all of it, reads none of the
         // registers it names, or, in the readable view, as the guess that
@@ -5599,17 +5634,19 @@ impl Context<'_> {
     }
 
     /// The changes of [`Self::call_prototype`], but for what the callee's
-    /// code says.
+    /// code says. `callee` is None for a call through a pointer.
     fn prototyped_call(
         &self,
         text: &str,
         after: usize,
-        callee: u64,
+        callee: Option<u64>,
         signature: &Signature,
         out: &mut Vec<LineEdit>,
         removed: &mut Vec<(usize, usize)>,
     ) {
-        if !matches!(self.abi.name, "sysv-x86_64" | "win64") || self.folded(callee) {
+        if !matches!(self.abi.name, "sysv-x86_64" | "win64")
+            || callee.is_some_and(|callee| self.folded(callee))
+        {
             return;
         }
         let Ok(hidden) = self.hidden_return(signature) else {
@@ -5693,6 +5730,8 @@ impl Context<'_> {
         for argument in passed {
             out.extend(argument.edits);
         }
+        // `f(s, ?)` through a pointer: how many the code sets is not said.
+        let open = callee.is_none() && listed_arguments(text, after).is_some_and(|(_, open)| open);
         if self.abi.name == "win64" {
             if spans[..listed].iter().zip(&params).enumerate().any(
                 |(index, (span, (_, float, _, _)))| {
@@ -5759,7 +5798,7 @@ impl Context<'_> {
                 kept => spans[kept - 1].1,
             };
             removed.push((from, close));
-        } else if count < params.len() {
+        } else if count < params.len() && !open {
             // The code passes fewer values than the prototype lists: which
             // parameter each one is cannot be told by position, so none
             // takes the prototype's type or an enumerator name.
@@ -5790,6 +5829,18 @@ impl Context<'_> {
             }
             if *float || *pointer {
                 continue;
+            }
+            // A stack slot the prototype has a parameter for.
+            const LIKELY: &str = "/*?*/ ";
+            if callee.is_none() && text[at..end].starts_with(LIKELY) {
+                out.push(LineEdit {
+                    start: at,
+                    end: at + LIKELY.len(),
+                    text: String::new(),
+                    kind: "argument",
+                    was: LIKELY.to_owned(),
+                });
+                at += LIKELY.len();
             }
             // `/*low 32*/ `: the bits the caller wrote.
             let mut written = None;
@@ -5827,7 +5878,9 @@ impl Context<'_> {
                 if let Some(values) = values {
                     let width = written.map_or(values.size, |bytes| bytes.min(values.size));
                     if let Some(name) = self.enumerator(&values, value, width, text) {
-                        self.note_unseen_fold(callee);
+                        if let Some(callee) = callee {
+                            self.note_unseen_fold(callee);
+                        }
                         out.push(LineEdit {
                             start: at,
                             end,
@@ -11004,6 +11057,10 @@ impl flow::Stated for Context<'_> {
     fn virtual_function(&self, pointer: &Ty, offset: i64) -> Option<Signature> {
         self.virtual_at(pointer, offset)
             .map(|function| function.signature)
+    }
+
+    fn pointed_function(&self, ty: &Ty, name: &str) -> Option<Signature> {
+        self.function_pointed(ty, name)
     }
 
     fn begins(&self, outer: &Ty, inner: &Ty) -> bool {
