@@ -901,6 +901,28 @@ pub fn pack(value: Value) -> Value {
     Value::Object(outer)
 }
 
+/// Short literals a debug file's record keeps: linkers place one of each.
+const MAX_SHORT_LITERALS: usize = 512;
+
+/// The record of the string literals of one character or none, as [address,
+/// bytes with the NUL].
+pub fn short_literals_value(literals: &[(u64, u8)]) -> Value {
+    let kept = literals.iter().take(MAX_SHORT_LITERALS);
+    json!(
+        kept.map(|(address, size)| json!([address, size]))
+            .collect::<Vec<_>>()
+    )
+}
+
+/// See [`short_literals_value`]: those of the set's debug files.
+pub fn short_literals(set: &AnnotationSet) -> HashMap<u64, u64> {
+    set.kind(DEBUG_FILE)
+        .filter_map(|(_, entry)| entry.value["short_literals"].as_array())
+        .flatten()
+        .filter_map(|literal| Some((literal[0].as_u64()?, literal[1].as_u64()?)))
+        .collect()
+}
+
 /// The whole value of an entry, packed or not.
 pub fn unpack(value: &Value) -> std::borrow::Cow<'_, Value> {
     let Some(text) = value.get("packed").and_then(Value::as_str) else {

@@ -1935,7 +1935,6 @@ fn apply_under(
         .filter(|_| header_done || return_shown)
         .and_then(|(_, sig, _)| sig.ret.as_ref())
         .and_then(|ret| context.enum_of_type(ret));
-    context.compared_literals(lines, &mut edits);
     let own = signature.as_ref().map(|(_, signature, _)| signature);
     context.default_strings(lines, own, &mut edits);
     context.enumerators(lines, &places, &mut edits, returned.as_ref());

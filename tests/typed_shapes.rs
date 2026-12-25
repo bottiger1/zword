@@ -170,6 +170,31 @@ fn a_string_that_goes_on_is_no_literal() {
     }
 }
 
+/// The NUL of `"hello"` is the end of that string for `between(p, p + 5)`, and
+/// an empty literal is another object. Of `"a\0b"` a callee that takes its size
+/// from a variable, or that ends at two NULs, reads more than `"a"`.
+#[test]
+fn a_char_pointer_alone_is_no_literal() {
+    for (test, typed) in [("ends", true), ("ends-untyped", false)] {
+        let library = library(test, typed);
+        for readable in [false, true] {
+            let ends = library.text("ends", readable);
+            let uncounted = library.text("uncounted", readable);
+            for text in [&ends, &uncounted] {
+                for cut in ["", "a"] {
+                    assert!(!text.contains(&format!("(\"{cut}\"")), "{text}");
+                    assert!(!text.contains(&format!(" \"{cut}\"")), "{text}");
+                }
+            }
+            assert!(ends.contains("between(\"hello\""), "{ends}");
+            let passed = |name: &str| ends.matches(name).count();
+            assert!(passed("between(") == 3 && passed("&g_") == 4, "{ends}");
+            // The PDB has the symbol of a literal of two bytes there.
+            assert_eq!(uncounted.contains("hash_of(\"G\","), typed, "{uncounted}");
+        }
+    }
+}
+
 /// What stands for a null string is one where a `char *` takes it, not where a
 /// `void *` does. The same bytes without a PDB may be anything's.
 #[test]

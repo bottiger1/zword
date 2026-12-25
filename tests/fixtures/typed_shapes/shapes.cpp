@@ -143,6 +143,34 @@ __declspec(dllexport) int counted(const char *text) {
     return sum + hash_of("size", 5) + hash_of("F", 2);
 }
 
+__declspec(noinline) __declspec(dllexport) int between(const char *at, const char *end) {
+    int sum = 0;
+    for (; at != end; ++at)
+        sum += *at;
+    return g_sink = sum;
+}
+
+__declspec(noinline) __declspec(dllexport) int listed(const char *names) {
+    int count = 0;
+    for (; *names; ++names, ++count)
+        while (*names)
+            ++names;
+    return g_sink = count;
+}
+
+// Its last byte, and what is behind an array, start no string.
+static const char digits[4] = {'0', '1', '2', '3'};
+__declspec(dllexport) int ends(void) {
+    const char *text = "hello";
+    return between(text, text + 5) + between(digits, digits + 4) + between(text + 3, text + 5);
+}
+
+// Constants that go on behind a NUL, where no number says so.
+__declspec(dllexport) int uncounted(const Item *item) {
+    int sum = hash_of("a\0b", item->id) + hash_of("\0xyz", item->id ? 3 : 1);
+    return sum + listed("a\0b\0") + hash_of("G", item->id);
+}
+
 __declspec(dllexport) void default_string(const Item *item) {
     const char *name = name_of(item);
     put(name ? name : "", 1);

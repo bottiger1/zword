@@ -159,6 +159,8 @@ pub(super) struct Names {
     /// Debug information that lists every variable of the program gave them:
     /// see [`names_every`].
     every: bool,
+    /// See [`short_literal`].
+    literals: HashMap<u64, u64>,
 }
 
 /// Whether a public symbol's `name` is one the source gives a variable or
@@ -237,6 +239,7 @@ fn names(set: &AnnotationSet) -> Arc<Names> {
             && debug(store::STRUCT);
         Names {
             every,
+            literals: store::short_literals(set),
             globals,
             functions,
             shared,
@@ -248,6 +251,12 @@ fn names(set: &AnnotationSet) -> Arc<Names> {
 /// What a text says that has `&name` of data only a public symbol names.
 pub(super) const UNSIZED_DATA: &str = "sizes of data are not known (public symbols only): \
      &name may also be the end of the object before it";
+
+/// The bytes, its NUL with them, of the literal of one character of `char` or
+/// none that starts at `address`, where a PDB has its symbol.
+pub(super) fn short_literal(set: &AnnotationSet, address: u64) -> Option<u64> {
+    names(set).literals.get(&address).copied()
+}
 
 /// Whether the set names every variable of the program, those of a file or a
 /// function too, so that data it does not name is a literal's: a PDB gave its
