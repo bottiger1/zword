@@ -4132,6 +4132,13 @@ impl StoredReads {
             .is_some_and(|index| index.xmm0_vector_possible(entry, lane_bits))
     }
 
+    /// Whether some direct caller of `entry` certainly uses a lane of XMM0
+    /// above the low one of `lane_bits` (`CallerIndex::xmm0_upper_lane_used`).
+    pub fn xmm0_upper_lane_used(&self, entry: u64, lane_bits: u16) -> bool {
+        self.caller_index()
+            .is_some_and(|index| index.xmm0_upper_lane_used(entry, lane_bits))
+    }
+
     /// Whether the image's code clears call-used registers before its
     /// returns (`CallerIndex::clears_call_used`).
     pub fn clears_call_used(&self) -> bool {

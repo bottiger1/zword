@@ -192,3 +192,18 @@ The exported names carry the type of the result: `converted` (0x180001000) and
 `double`, `converted_lanes` (0x180001010) and `minus_lanes` (0x180001060) a
 `__m128`. The callers of the first three hand the result to a function through
 a pointer, which may read every lane; nothing calls the last two.
+
+## folded.cpp
+
+Built with cl 19.50 by build.sh.
+
+| file | sha256 |
+|---|---|
+| folded_cl.dll | 8f5bad571d5bbc9f1a864fc1722692ec9e79b9893a7e8009a5d3ac7eadc3da18 |
+
+`minus` (0x180001000) and `minus_double` (0x180001010) return a number by their
+exported names. The linker keeps their bodies for `minus_lanes` and
+`minus_lanes_double` too, which are not exported and return the vector: `signs`
+takes the sign of every lane, and `store_lanes` stores both. `minus_fast`
+(0x180001020) is a `__vectorcall` function that returns a `__m128`, and
+`minus_second` (0x180001030) a `float` whose caller adds to it.

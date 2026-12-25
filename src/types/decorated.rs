@@ -59,6 +59,8 @@ pub(crate) fn vector_result(name: &str) -> Option<bool> {
         return None;
     }
     with_deep_stack(|| {
+        let spelled = of_vectorcall(name);
+        let name = spelled.as_deref().unwrap_or(name);
         let parsed = msvc_demangler::parse(name).ok()?;
         let result = match &parsed.symbol_type {
             Type::NonMemberFunction(_, _, _, result) => result,
@@ -81,6 +83,30 @@ pub(crate) fn vector_result(name: &str) -> Option<bool> {
         }
     })
     .flatten()
+}
+
+/// The name the `__vectorcall` function `name` would have as a `__cdecl` one,
+/// `None` where it is none: the decoder does not know the letter `Q` for the
+/// convention, which stands behind `Y` or a member's access and qualifiers.
+fn of_vectorcall(name: &str) -> Option<String> {
+    name.match_indices("@@").find_map(|(at, _)| {
+        let from = at + 2;
+        let kind = name[from..].bytes().next()?;
+        let qualifiers = match kind {
+            // Not a member, or a static one.
+            b'Y' | b'C' | b'D' | b'K' | b'L' | b'S' | b'T' => 0,
+            b'A' | b'B' | b'E' | b'F' | b'I' | b'J' | b'M' | b'N' | b'Q' | b'R' | b'U' | b'V' => {
+                let rest = name[from + 1..].trim_start_matches(['E', 'F', 'G', 'H', 'I']);
+                name.len() - (from + 1) - rest.len() + 1
+            }
+            _ => return None,
+        };
+        let convention = from + 1 + qualifiers;
+        name.get(convention..)?.strip_prefix('Q')?;
+        let mut spelled = name.to_owned();
+        spelled.replace_range(convention..=convention, "A");
+        msvc_demangler::parse(&spelled).is_ok().then_some(spelled)
+    })
 }
 
 fn prototype(name: &str, one_table: &dyn Fn(&str) -> bool) -> Option<Signature> {
@@ -279,6 +305,12 @@ mod tests {
             ("?e@@YA?AU__m128d@@PEBN@Z", Some(true)),
             ("?f@@YA?AT__m128i@@PEBH@Z", Some(true)),
             ("?g@C@@QEBA?AT__m128@@XZ", Some(true)),
+            // `__vectorcall`, of a member, a static one and a template too.
+            ("?m@@YQ?AT__m128@@PEBM@Z", Some(true)),
+            ("?n@C@@QEBQ?AT__m128@@XZ", Some(true)),
+            ("?o@C@@SQ?AU__m128d@@PEBN@Z", Some(true)),
+            ("??$p@M@@YQMPEBM@Z", Some(false)),
+            ("?q@@YQ?AUPair@@XZ", None),
             // `__m128` of a namespace, a structure, a pointer, an integer.
             ("?h@@YA?AT__m128@n@@PEBM@Z", None),
             ("?i@@YA?AUPair@@XZ", None),

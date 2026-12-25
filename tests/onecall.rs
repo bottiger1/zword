@@ -13396,6 +13396,47 @@ fn a_decorated_name_says_whether_a_result_is_a_number_or_a_vector() {
     }
 }
 
+/// `tests/fixtures/xmm_upper/folded.cpp`: the linker keeps one body for equal
+/// functions, and the image names it after the one that returns a number.
+/// Its callers read every lane, so the text shows the register. A name of the
+/// `__vectorcall` convention says what it returns as others do.
+#[test]
+fn a_decorated_name_yields_to_a_caller_that_reads_an_upper_lane() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/xmm_upper/folded_cl.dll"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-xmm-folded", &bytes);
+    let store = cold.store("store");
+    for (address, shown) in [
+        (
+            "0x180001000",
+            ["uint128_t minus(", "*rcx ^ (uint128_t)_mm_set1_ps(-0.0f)"],
+        ),
+        (
+            "0x180001010",
+            [
+                "uint128_t minus_double(",
+                "rcx[3] ^ (uint128_t)_mm_set1_pd(-0.0)",
+            ],
+        ),
+        (
+            "0x180001020",
+            [
+                "uint128_t minus_fast(",
+                "rcx[4] ^ (uint128_t)_mm_set1_ps(-0.0f)",
+            ],
+        ),
+        ("0x180001030", ["float minus_second(", "return -rcx[1];"]),
+    ] {
+        let decompiled = ok(&store, &["decompile", cold.path.as_str(), address]);
+        let text = decompiled["pseudocode"].as_str().unwrap();
+        for part in shown {
+            assert!(text.contains(part), "{address}: {text}");
+        }
+    }
+}
+
 /// A wide load under a returned low lane reads a vector unless its
 /// address is a constant: a packed value reloaded from the stack slot it
 /// was kept in across a call, and vector data loaded through a pointer,

@@ -60,3 +60,8 @@ rm -f callers.obj callers_cl.lib callers_cl.exp
 "$cl/link" /nologo /DLL /NOENTRY /NODEFAULTLIB /INCREMENTAL:NO /Brepro \
     /MAP:declared.map /OUT:declared_cl.dll declared.obj
 rm -f declared.obj declared_cl.lib declared_cl.exp
+# folded.cpp, equal functions the linker keeps one body for (cl 19.50).
+"$cl/cl" /nologo /O2 /Oi /GS- /Brepro /c "$here/folded.cpp" /Fofolded.obj
+"$cl/link" /nologo /DLL /NOENTRY /NODEFAULTLIB /INCREMENTAL:NO /Brepro \
+    /MAP:folded.map /OUT:folded_cl.dll folded.obj
+rm -f folded.obj folded_cl.lib folded_cl.exp

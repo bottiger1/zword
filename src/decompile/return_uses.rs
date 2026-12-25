@@ -1780,7 +1780,19 @@ impl CallerIndex {
         targeted(&self.calls, entry)
             .iter()
             .take(MAX_CALL_SITES)
-            .any(|&(_, next)| self.vector_read_after(next, lane_bits, false, &mut factory))
+            .any(|&(_, next)| self.vector_read_after(next, lane_bits, Asked::Read, &mut factory))
+    }
+
+    /// Whether some direct caller of `entry` certainly uses an upper lane of
+    /// what the function leaves in XMM0: [`Self::xmm0_vector_read`] without
+    /// the paths and instructions the walk does not understand
+    /// ([`uses_upper_lane`]).
+    pub fn xmm0_upper_lane_used(&self, entry: u64, lane_bits: u16) -> bool {
+        let mut factory = InstructionInfoFactory::new();
+        targeted(&self.calls, entry)
+            .iter()
+            .take(MAX_CALL_SITES)
+            .any(|&(_, next)| self.vector_read_after(next, lane_bits, Asked::Certain, &mut factory))
     }
 
     /// Whether some caller of `entry` the scan found is not proven to use
@@ -1799,18 +1811,18 @@ impl CallerIndex {
             || targeted(&self.jumps, entry)
                 .iter()
                 .any(|&(_, site)| self.owner(site) != Some(entry))
-            || calls
-                .iter()
-                .any(|&(_, next)| self.vector_read_after(next, lane_bits, true, &mut factory))
+            || calls.iter().any(|&(_, next)| {
+                self.vector_read_after(next, lane_bits, Asked::Possible, &mut factory)
+            })
     }
 
     /// Whether the code at `next` reads an upper lane of the vector in XMM0,
-    /// or (`handed`) may hand one to other code.
+    /// or, by `asked`, may hand one to other code, or certainly reads one.
     fn vector_read_after(
         &self,
         next: u64,
         lane_bits: u16,
-        handed: bool,
+        asked: Asked,
         factory: &mut InstructionInfoFactory,
     ) -> bool {
         // System V passes vectors in XMM0 to XMM7, Microsoft x64 in fewer
@@ -1821,6 +1833,8 @@ impl CallerIndex {
         };
         // XMM0 and XMM1.
         const RETURNED: UpperLanes = 0xff;
+        // What the walk cannot follow counts as a read, but proves none.
+        let unclear = asked != Asked::Certain;
         let mut seen: HashSet<(u64, UpperLanes)> = HashSet::new();
         let upper = if lane_bits == 32 { 0b1110 } else { 0b1100 };
         let mut work: Vec<(u64, UpperLanes, Recent)> = vec![(next, upper, Recent::default())];
@@ -1829,58 +1843,74 @@ impl CallerIndex {
             while tracked != 0 && seen.insert((address, tracked)) {
                 steps += 1;
                 if steps > MAX_STEPS {
-                    return true;
+                    return unclear;
                 }
                 let Some(bytes) = self.code_at(address) else {
-                    return true;
+                    if unclear {
+                        return true;
+                    }
+                    break;
                 };
                 let window = &bytes[..bytes.len().min(16)];
                 let mut decoder = Decoder::with_ip(64, window, address, DecoderOptions::NONE);
                 let instruction = decoder.decode();
                 if instruction.code() == Code::INVALID {
-                    return true;
+                    if unclear {
+                        return true;
+                    }
+                    break;
                 }
                 match vector_step(factory, &instruction, tracked) {
                     Some(after) => tracked = after,
-                    None => return true,
+                    None if unclear || uses_upper_lane(&instruction, tracked) => return true,
+                    None => break,
                 }
                 recent.push(instruction);
                 match instruction.flow_control() {
                     FlowControl::Next => address = instruction.next_ip(),
                     FlowControl::ConditionalBranch => {
                         let Some(target) = near_target(&instruction) else {
-                            return true;
+                            if unclear {
+                                return true;
+                            }
+                            break;
                         };
                         work.push((target, tracked, Recent::default()));
                         address = instruction.next_ip();
                     }
                     FlowControl::UnconditionalBranch => match near_target(&instruction) {
                         Some(target) => address = target,
-                        None => return true,
+                        None if unclear => return true,
+                        None => break,
                     },
                     // Microsoft x64 and System V let a callee overwrite
                     // XMM0 to XMM5.
                     FlowControl::Call | FlowControl::IndirectCall => {
-                        if handed && tracked & passed != 0 {
+                        if asked == Asked::Possible && tracked & passed != 0 {
                             return true;
                         }
                         tracked &= !0xff_ffff;
                         address = instruction.next_ip();
                     }
-                    FlowControl::Return if handed && tracked & RETURNED != 0 => return true,
+                    FlowControl::Return if asked == Asked::Possible && tracked & RETURNED != 0 => {
+                        return true;
+                    }
                     // A return hands the value on; a trap ends the path.
                     FlowControl::Return | FlowControl::Exception | FlowControl::Interrupt => {
                         break;
                     }
                     FlowControl::IndirectBranch if tail_jump(window) => {
-                        if handed && tracked & passed != 0 {
+                        if asked == Asked::Possible && tracked & passed != 0 {
                             return true;
                         }
                         break;
                     }
                     FlowControl::IndirectBranch => {
                         let Some(targets) = self.table_targets(&recent, factory) else {
-                            return true;
+                            if unclear {
+                                return true;
+                            }
+                            break;
                         };
                         work.extend(
                             targets
@@ -1889,7 +1919,8 @@ impl CallerIndex {
                         );
                         break;
                     }
-                    _ => return true,
+                    _ if unclear => return true,
+                    _ => break,
                 }
             }
         }
@@ -2342,6 +2373,71 @@ fn general_register(instruction: &Instruction, operand: u32) -> Option<Register>
 /// where it is in a variable.
 fn tail_jump(bytes: &[u8]) -> bool {
     matches!(bytes, [0x48..=0x4f, 0xff, ..])
+}
+
+/// What is asked about the upper lanes of a vector after a call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    /// Whether the code reads one, for all the walk can tell.
+    Read,
+    /// The same, or may hand one to other code.
+    Possible,
+    /// Whether the code certainly reads one.
+    Certain,
+}
+
+/// Whether `instruction`, for which [`vector_step`] has no step from `state`,
+/// is one a compiler does not make of the number in the low lane alone: it
+/// stores the lanes above, or takes them out. One that computes the low lane
+/// and leaves the rest (`roundss`), or that is not known here, may be.
+fn uses_upper_lane(instruction: &Instruction, state: UpperLanes) -> bool {
+    use Mnemonic as M;
+    let lanes = |operand: u32| {
+        (instruction.op_count() > operand && instruction.op_kind(operand) == OpKind::Register)
+            .then(|| xmm_number(instruction.op_register(operand)))
+            .flatten()
+            .map_or(0, |number| lanes_of(state, number))
+    };
+    match instruction.mnemonic() {
+        M::Movaps | M::Movups | M::Movapd | M::Movupd | M::Movdqa | M::Movdqu | M::Movntps => {
+            instruction.op0_kind() == OpKind::Memory && lanes(1) != 0
+        }
+        M::Movmskps | M::Movmskpd | M::Pmovmskb => lanes(1) != 0,
+        M::Movhps | M::Movhpd => instruction.op0_kind() == OpKind::Memory && lanes(1) & 0xc != 0,
+        M::Movhlps => lanes(1) & 0xc != 0,
+        M::Haddps | M::Haddpd => lanes(0) | lanes(1) != 0,
+        // The low lanes of a register that hold what was above.
+        M::Movss
+        | M::Addss
+        | M::Subss
+        | M::Mulss
+        | M::Divss
+        | M::Minss
+        | M::Maxss
+        | M::Comiss
+        | M::Ucomiss
+        | M::Sqrtss
+        | M::Cvtss2sd
+        | M::Cvttss2si
+        | M::Cvtss2si => (lanes(0) | lanes(1)) & 1 != 0,
+        M::Movsd
+        | M::Movq
+        | M::Movlps
+        | M::Movlpd
+        | M::Addsd
+        | M::Subsd
+        | M::Mulsd
+        | M::Divsd
+        | M::Minsd
+        | M::Maxsd
+        | M::Comisd
+        | M::Ucomisd
+        | M::Sqrtsd
+        | M::Cvtsd2ss
+        | M::Cvttsd2si
+        | M::Cvtsd2si => (lanes(0) | lanes(1)) & 3 != 0,
+        _ => false,
+    }
 }
 
 /// Which 32-bit lanes of XMM0 to XMM15 come from the upper lanes of a
