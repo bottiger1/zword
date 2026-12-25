@@ -156,6 +156,9 @@ pub(super) struct Names {
     /// The names that end in a number, in lower case: the lookup of a name
     /// may ignore its case.
     numbered: HashSet<String>,
+    /// Debug information that lists every variable of the program gave them:
+    /// see [`names_every`].
+    every: bool,
 }
 
 /// Whether a public symbol's `name` is one the source gives a variable or
@@ -223,7 +226,17 @@ fn names(set: &AnnotationSet) -> Arc<Names> {
             .filter(|(name, _)| numbered(name))
             .map(|(name, _)| name.to_lowercase())
             .collect();
+        let debug = |kind| {
+            set.kind(kind)
+                .any(|(_, entry)| store::unpack(&entry.value)["source"] == store::DEBUG_INFO)
+        };
+        let every = set
+            .kind(store::DEBUG_FILE)
+            .any(|(_, entry)| store::unpack(&entry.value)["format"] == "pdb")
+            && debug(store::GLOBAL)
+            && debug(store::STRUCT);
         Names {
+            every,
             globals,
             functions,
             shared,
@@ -235,6 +248,14 @@ fn names(set: &AnnotationSet) -> Arc<Names> {
 /// What a text says that has `&name` of data only a public symbol names.
 pub(super) const UNSIZED_DATA: &str = "sizes of data are not known (public symbols only): \
      &name may also be the end of the object before it";
+
+/// Whether the set names every variable of the program, those of a file or a
+/// function too, so that data it does not name is a literal's: a PDB gave its
+/// globals, and its structures. Those are stored last, so no bound left out
+/// a global.
+pub(super) fn names_every(set: &AnnotationSet) -> bool {
+    names(set).every
+}
 
 /// Whether the image has something called `name`, which ends in a number.
 pub(super) fn has_numbered(set: &AnnotationSet, name: &str) -> bool {

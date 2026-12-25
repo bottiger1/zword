@@ -16,9 +16,10 @@
 //! - a Mach-O constant `CFString` (`__cfstring`: a class reference bound to
 //!   `___CFConstantStringClassReference`, the 8-bit flags `0x7c8`, a
 //!   pointer to its characters and their count) prints as `CFSTR("...")`;
-//! - a string a prototype's `char *` parameter takes (one character, or
-//!   none), which the constant-literal rules leave as an address because so
-//!   short a run of `.rodata` bytes may be anything, prints as its literal;
+//! - a string a prototype's `char *` parameter takes, which the
+//!   constant-literal rules leave as an address because so short a run of
+//!   `.rodata` bytes (one character, or none), or one no other string ends
+//!   before, may be anything, prints as its literal;
 //! - any other address of a mapped section that is not executable prints as
 //!   `&g_<address>`: the object there, whose type the text does not know;
 //!   one the text only reads or writes through does so there,
@@ -49,8 +50,8 @@ const MAX_LANDING_SCAN_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CF_STRINGS: usize = 1 << 18;
 /// Characters of a `CFString` read.
 const MAX_CF_CHARACTERS: u64 = 4096;
-/// Bytes read for a short string a prototype takes.
-const SHORT_STRING_BYTES: usize = 2;
+/// Bytes read for a string a prototype takes.
+const GIVEN_STRING_BYTES: usize = super::literals::MAX_SHOWN_CHARS + 1;
 /// Values a short string is followed through.
 const MAX_GIVEN: usize = 32;
 
@@ -395,7 +396,7 @@ fn shown(
         }
     };
     let short = (!uses.offset && !uses.address)
-        .then(|| short_string(function, callees, table, callee_types, id, address))
+        .then(|| given_string(function, callees, table, callee_types, id, address))
         .flatten();
     if !uses.identity
         && let Some(text) = &short
@@ -555,10 +556,11 @@ fn given_as_string(
     passed
 }
 
-/// The literal of a string of fewer than two characters at `address` that
-/// every call the constant is passed to takes as a `char *` its prototype
-/// (or its own text, the callee-types layer) declares.
-fn short_string(
+/// The literal of the string at `address` that every call the constant is
+/// passed to takes as a `char *` its prototype (or its own text, the
+/// callee-types layer) declares: one of fewer than two characters, or one no
+/// other string ends before, such as the first after a jump table.
+fn given_string(
     function: &Function,
     callees: &dyn CalleeSource,
     table: &CallTable,
@@ -570,20 +572,26 @@ fn short_string(
         return None;
     }
     let source = callees.constant_literals()?;
-    let window = source.string_window(address, SHORT_STRING_BYTES)?;
-    if window.pure || !window.previous.is_none_or(text_byte) {
+    let window = source.string_window(address, GIVEN_STRING_BYTES)?;
+    if window.pure {
         // A string section of strings only is the constant-literal rules'
         // own. A section that may hold UTF-16 text too holds the bytes of a
-        // `char *` here, as the callee reads them. After a NUL or text (the tail a
-        // linker shares of a longer string, `"..."` then `"."`), the
-        // bytes are a string's.
+        // `char *` here, as the callee reads them.
         return None;
     }
-    let text = match window.bytes.as_slice() {
-        [0, ..] => Vec::new(),
-        [c, 0] if (0x20..0x7f).contains(c) => vec![*c],
-        _ => return None,
+    let end = window.bytes.iter().position(|&byte| byte == 0)?;
+    let text = window.bytes[..end].to_vec();
+    // One character or none after a NUL or text (the tail a linker shares of
+    // a longer string, `"..."` then `"."`) is a string's; after anything
+    // else it may be a number's.
+    let shown = match text.as_slice() {
+        [] => window.previous.is_none_or(text_byte),
+        [c] => (0x20..0x7f).contains(c) && window.previous.is_none_or(text_byte),
+        _ => text.iter().all(|&byte| byte != 0 && text_byte(byte)),
     };
+    if !shown {
+        return None;
+    }
     let mut bytes = text;
     bytes.push(0);
     super::literals::string_literal(
