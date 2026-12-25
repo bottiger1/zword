@@ -1699,8 +1699,8 @@ fn a_name_given_to_a_slot_function_names_the_virtual_call() {
 }
 
 /// The slots of `Shape::area` and `Shape::rim` hold the routine a runtime
-/// has for pure functions: no call through them is meant for it, whatever a
-/// user calls it. `Shape::rank` has a function of its own.
+/// has for pure functions: no call through them is meant for it, once its
+/// name says what it is. `Shape::rank` has a function of its own.
 #[test]
 fn the_routine_in_pure_slots_names_no_virtual_call() {
     for (file, drive, routine, rank, [area, rim]) in [
@@ -1755,7 +1755,7 @@ fn the_routine_in_pure_slots_names_no_virtual_call() {
             )
         };
         name(rank, "shape_rank");
-        for stub in ["stub_for_pure", "cxa_pure_virtual", "_purecall"] {
+        for stub in ["_purecall"] {
             name(routine, stub);
             for flags in [&[][..], &["--readable"]] {
                 let mut arguments = vec!["decompile", path, drive];
@@ -1794,5 +1794,70 @@ fn the_routine_in_pure_slots_names_no_virtual_call() {
             assert_eq!(row[7], name, "{file}: {listing}");
             assert_eq!(row[8], "annotation", "{file}: {listing}");
         }
+    }
+}
+
+/// Whatever a user calls it, the routine of pure functions is known by its
+/// code where the runtime of the compiler is linked into the image (`pure`),
+/// and by its places where classes without a common base hold it (`names`).
+/// Not by that it does not return: `Job::fatal` does not either, and its name
+/// stands at the calls of it.
+#[test]
+fn a_function_that_does_not_return_keeps_the_name_a_user_gave_it() {
+    let decompile = |file: &str, class: &str, caller: &str, routine: &str| {
+        let scratch = fixtures::Scratch::new(&format!("classes-{class}-{file}"));
+        let store = scratch.0.join("store");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/stated_calls")
+            .join(file);
+        let path = path.to_str().unwrap();
+        let define = format!("struct {class} {{ void *table; }};");
+        zword(&store, &["types-define", path, "--c", &define]);
+        let address = zword(&store, &["decompile", path, caller])["address"].clone();
+        let address = address.as_str().unwrap();
+        let signature = format!("int {caller}(struct {class} *object, int n)");
+        zword(
+            &store,
+            &[
+                "types-apply",
+                path,
+                "--address",
+                address,
+                "--signature",
+                &signature,
+            ],
+        );
+        zword(
+            &store,
+            &[
+                "annotate",
+                path,
+                "--kind",
+                "function_name",
+                "--address",
+                routine,
+                "--value",
+                "named_by_hand",
+            ],
+        );
+        zword(&store, &["decompile", path, caller])["pseudocode"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    for (file, routine) in [("names.dll", "0x180001120"), ("names.so", "0x1030")] {
+        let text = decompile(file, "Job", "fail", routine);
+        assert!(text.contains("// virtual: named_by_hand"), "{file}: {text}");
+    }
+    for (file, class, caller, routine) in [
+        ("names.dll", "Door", "enter", "0x1800011a0"),
+        ("names.so", "Door", "enter", "0x1050"),
+        ("pure.dll", "Shape", "drive", "0x1800010b0"),
+        ("pure.so", "Shape", "drive", "0x1030"),
+    ] {
+        let text = decompile(file, class, caller, routine);
+        let slot = format!("// virtual: {class}::slot_0");
+        assert!(text.contains(&slot), "{file}: {text}");
+        assert!(!text.contains("named_by_hand"), "{file}: {text}");
     }
 }

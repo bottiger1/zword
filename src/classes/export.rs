@@ -250,7 +250,7 @@ fn members(model: &ClassModel) -> HashMap<u64, Option<usize>> {
 }
 
 /// `class` and its bases, directly or not.
-fn with_bases(model: &ClassModel, class: usize) -> BTreeSet<usize> {
+pub(super) fn with_bases(model: &ClassModel, class: usize) -> BTreeSet<usize> {
     let mut seen = BTreeSet::from([class]);
     let mut work = vec![class];
     while let Some(next) = work.pop() {
@@ -627,7 +627,7 @@ fn write_tables(
     model: &ClassModel,
     tables: &Tables,
     args: &VtablesArgs,
-    stated: &super::present::StatedNames,
+    stated: &super::present::StatedNames<'_, '_>,
 ) -> io::Result<Counts> {
     let macho = model.format == "macho";
     let needle = args.query.as_deref().map(str::to_lowercase);

@@ -41,7 +41,7 @@
 //! byte for byte.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{Value, json};
@@ -276,27 +276,22 @@ fn call_name(model: &ClassModel, index: &FunctionIndex, call: &VirtualCall) -> (
     }
 }
 
-/// Whether the x86-64 function at `entry` has no way back to its caller: a
-/// row of the unwind tables covers all of it, with neither a return nor a
-/// jump that leaves it.
-fn never_returns(image: &crate::image::Image, entry: u64) -> bool {
+/// The code of the x86-64 function at `entry`, where a row of the unwind
+/// tables covers all of it and it has no way back to its caller: neither a
+/// return nor a jump that leaves it.
+fn endless(image: &crate::image::Image, entry: u64) -> Option<Vec<u8>> {
     use iced_x86::{Decoder, DecoderOptions, FlowControl};
     const MAX_BYTES: u64 = 4096;
     if image.info.architecture != "x86_64" {
-        return false;
+        return None;
     }
-    let Some(row) = image
+    let row = image
         .x64_unwind_row(entry)
-        .filter(|row| row.start == entry && row.end - row.start <= MAX_BYTES)
-    else {
-        return false;
-    };
+        .filter(|row| row.start == entry && row.end - row.start <= MAX_BYTES)?;
     let size = (row.end - row.start) as usize;
-    let Ok(code) = image.read_mapped_prefix(entry, size) else {
-        return false;
-    };
-    code.bytes.len() == size
-        && Decoder::with_ip(64, &code.bytes, entry, DecoderOptions::NONE)
+    let code = image.read_mapped_prefix(entry, size).ok()?.bytes;
+    let endless = code.len() == size
+        && Decoder::with_ip(64, &code, entry, DecoderOptions::NONE)
             .into_iter()
             .all(|instruction| {
                 !instruction.is_invalid()
@@ -307,55 +302,131 @@ fn never_returns(image: &crate::image::Image, entry: u64) -> bool {
                         }
                         _ => true,
                     }
+            });
+    endless.then_some(code)
+}
+
+/// Whether `code`, which does not return, is the `_purecall` of Microsoft's
+/// runtime (it calls the handler set for it, if any, and ends the process)
+/// or one of the routines of libstdc++, by the message they write.
+fn runtime_stub(image: &crate::image::Image, entry: u64, code: &[u8]) -> bool {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic};
+    const MESSAGES: [&[u8]; 2] = [
+        b"pure virtual method called\n",
+        b"deleted virtual method called\n",
+    ];
+    // sub rsp, 28h; call handler; test rax, rax; je over; call rax (or
+    // through Control Flow Guard); over: call abort; int3
+    let handler = || {
+        let rest = code.strip_prefix(&[0x48, 0x83, 0xec, 0x28, 0xe8])?;
+        let rest = rest.get(4..)?.strip_prefix(&[0x48, 0x85, 0xc0, 0x74])?;
+        let rest = match rest.strip_prefix(&[2, 0xff, 0xd0]) {
+            Some(rest) => rest,
+            None => rest.strip_prefix(&[6, 0xff, 0x15])?.get(4..)?,
+        };
+        let rest = rest.strip_prefix(&[0xe8])?.get(4..)?;
+        rest.iter().all(|&byte| byte == 0xcc).then_some(())
+    };
+    handler().is_some()
+        || Decoder::with_ip(64, code, entry, DecoderOptions::NONE)
+            .into_iter()
+            .filter(|instruction| {
+                instruction.mnemonic() == Mnemonic::Lea && instruction.is_ip_rel_memory_operand()
+            })
+            .any(|instruction| {
+                let address = instruction.ip_rel_memory_address();
+                MESSAGES.iter().any(|message| {
+                    image
+                        .read_mapped_prefix(address, message.len())
+                        .is_ok_and(|read| read.bytes == *message)
+                })
             })
 }
 
-/// The names annotated for functions.
-pub(super) struct StatedNames {
-    set: Option<Arc<crate::annotations::AnnotationSet>>,
-    image: Option<Arc<crate::image::Image>>,
+/// Whether tables of classes that have no base in common hold `function`:
+/// no function of a class stands in both.
+fn of_unrelated_classes(model: &ClassModel, function: u64) -> bool {
+    /// Classes compared with each other.
+    const MAX_CLASSES: usize = 64;
+    let lines: Vec<BTreeSet<usize>> = model
+        .slot_functions
+        .get(&function)
+        .into_iter()
+        .flatten()
+        .filter_map(|&(table, _)| model.vtables[table].class)
+        .collect::<BTreeSet<usize>>()
+        .into_iter()
+        .take(MAX_CLASSES)
+        .map(|class| super::export::with_bases(model, class))
+        .collect();
+    lines
+        .iter()
+        .enumerate()
+        .any(|(position, one)| lines[..position].iter().any(|other| one.is_disjoint(other)))
 }
 
-impl StatedNames {
+/// The names annotated for functions.
+pub(super) struct StatedNames<'a, 's> {
+    session: &'a Session<'s>,
+    set: Option<Arc<crate::annotations::AnnotationSet>>,
+    /// Whether a function is the routine of pure slots, as found.
+    stubs: std::cell::RefCell<HashMap<u64, bool>>,
+}
+
+impl<'a, 's> StatedNames<'a, 's> {
     /// Those an answer of `session` shows.
-    fn of(session: &Session<'_>) -> Self {
-        if session.annotations_shown.get() {
-            Self::all(session)
-        } else {
-            Self {
-                set: None,
-                image: None,
-            }
-        }
+    fn of(session: &'a Session<'s>) -> Self {
+        let mut names = Self::all(session);
+        names.set = names.set.filter(|_| session.annotations_shown.get());
+        names
     }
 
-    pub(super) fn all(session: &Session<'_>) -> Self {
+    pub(super) fn all(session: &'a Session<'s>) -> Self {
         let set = crate::annotations::load(session.root, session.binary_id)
             .ok()
             .filter(|set| set.kind(crate::annotations::FUNCTION_NAME).next().is_some());
-        let image = set.as_ref().and_then(|_| match session.image() {
-            Ok(Ok((_, image))) => Some(image.clone()),
-            _ => None,
-        });
-        Self { set, image }
+        Self {
+            session,
+            set,
+            stubs: std::cell::RefCell::default(),
+        }
     }
 
     pub(super) fn name(&self, function: u64) -> Option<String> {
         crate::annotations::present::function_shown(self.set.as_deref()?, function)
     }
 
+    /// Whether `function` is the routine that stands in the slots of pure
+    /// virtual functions, as far as its code and its places tell. One that
+    /// only does not return may be a function of the class (`fatal`).
+    fn stub(&self, function: u64) -> bool {
+        if let Some(&known) = self.stubs.borrow().get(&function) {
+            return known;
+        }
+        let stub = || {
+            let Ok(Ok((_, image))) = self.session.image() else {
+                return false;
+            };
+            let Some(code) = endless(image, function) else {
+                return false;
+            };
+            runtime_stub(image, function, &code)
+                || super::tools::prepared(self.session, false)
+                    .ok()
+                    .and_then(std::result::Result::ok)
+                    .is_some_and(|(_, model)| of_unrelated_classes(&model, function))
+        };
+        let stub = stub();
+        self.stubs.borrow_mut().insert(function, stub);
+        stub
+    }
+
     /// The name that says which function a call through a slot with
-    /// `function` in it is meant for. The routine that stands in the slots of
-    /// pure virtual functions says it of none, nor does one that cannot
-    /// return, as that routine does not, whatever its name.
+    /// `function` in it is meant for. The routine that stands in the slots
+    /// of pure virtual functions says it of none.
     fn slot(&self, function: u64) -> Option<String> {
-        self.name(function).filter(|name| {
-            !super::itanium::pure_routine(name)
-                && !self
-                    .image
-                    .as_deref()
-                    .is_some_and(|image| never_returns(image, function))
-        })
+        self.name(function)
+            .filter(|name| !super::itanium::pure_routine(name) && !self.stub(function))
     }
 
     /// [`Self::slot`] for `call`, whose symbol may tell the same.

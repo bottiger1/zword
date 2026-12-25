@@ -37,7 +37,7 @@ A stripped image without run-time type information says nothing of its classes: 
    zword annotate FILE --kind function_name --address 0x180001110 --value shape_rank
    ```
 
-   Where the image does have type information, the name also stands at the virtual calls that are resolved to the slot. The routine that fills the slots of pure functions (`_purecall`, `__cxa_pure_virtual`) names none of them.
+   Where the image does have type information, the name also stands at the virtual calls that are resolved to the slot. Only the routine that fills the slots of pure functions (`_purecall`, `__cxa_pure_virtual`) names none of them; it is known by its name, by the code of the runtime, or by tables of unrelated classes that share it.
 
 5. **State the function of one call** that goes through a pointer nothing else explains. The address is that of the call instruction: `zword decompile FILE FUNCTION --evidence` lists it under `call_sites`.
 
