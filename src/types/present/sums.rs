@@ -213,7 +213,8 @@ fn never_given(codes: &[String], name: &str) -> bool {
 /// `held` is declared with it, and at each use of `held`, also in a loop.
 /// Every way from there to a use stays in the block `held` is declared in,
 /// as long as nothing jumps into it, and passes only the lines up to the
-/// last use, or to the end of a block opened before it.
+/// last use, or to the end of a block opened before it. What is computed
+/// from `held` may be used later: that variable is asked for `term` too.
 fn stands_to_the_last_use(
     codes: &[String],
     uses: &BTreeMap<String, own::Uses>,
@@ -268,9 +269,12 @@ fn stands_to_the_last_use(
                 return true;
             }
             named += 1;
+            // A variable the text declares, whose address nothing has: all
+            // else is memory, which a call or a store may change.
             own::is_value(name)
                 && uses.get(name).is_some_and(|uses| {
-                    settled(codes, &uses.others)
+                    uses.declared > 0
+                        && settled(codes, &uses.others)
                         && (uses.moves.iter()).all(|(at, _)| *at < line || *at > end)
                 })
         });
@@ -928,6 +932,9 @@ impl Context<'_> {
             .map(|(_, name, _)| ((*name).clone(), self.touched_through(name, &codes)))
             .collect();
         let mut kept: HashMap<String, bool> = HashMap::new();
+        // What a sum held is read with in place of the variable: a sum of
+        // that variable is read with the same.
+        let mut read_with: HashMap<String, Vec<String>> = HashMap::new();
         for (line, name, step) in given {
             let code = codes[line].as_str();
             let (mut from, mut to) = step.value;
@@ -949,6 +956,7 @@ impl Context<'_> {
             let Some(sum) = linear::sum(code, from, to, self) else {
                 continue;
             };
+            let mut with: Vec<String> = Vec::new();
             // Names alone: what is loaded may change.
             let stands = sum.terms.iter().all(|term| {
                 let (from, to) = bare(
@@ -958,10 +966,22 @@ impl Context<'_> {
                     &["(uint64_t)", "(int64_t)", "(uint32_t)", "(int32_t)"],
                 );
                 let term = &code[from..to];
-                if uses
-                    .get(name)
-                    .is_some_and(|held| stands_to_the_last_use(&codes, &uses, (line, held), term))
-                {
+                let to_the_last_use = |term: &str| {
+                    uses.get(name).is_some_and(|held| {
+                        stands_to_the_last_use(&codes, &uses, (line, held), term)
+                    })
+                };
+                let through: Vec<&String> = term
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .filter_map(|name| read_with.get(name))
+                    .flatten()
+                    .collect();
+                if !through.iter().all(|term| to_the_last_use(term)) {
+                    return false;
+                }
+                with.extend(through.into_iter().cloned());
+                if to_the_last_use(term) {
+                    with.push(term.to_owned());
                     return true;
                 }
                 if own::is_value(term) {
@@ -997,6 +1017,7 @@ impl Context<'_> {
             });
             if let Some(held) = held {
                 self.held.insert(name.clone(), held);
+                read_with.insert(name.clone(), with);
             }
         }
     }
@@ -1442,6 +1463,64 @@ mod tests {
                     shown.iter().any(|line| line.contains("+ v2 + 4) = 0;")),
                     "{shown:#?}"
                 ),
+            }
+        }
+    }
+
+    /// `p = &c[i]` made of the scaled counter, which is not used again: a
+    /// store through `p` names the counter where that is what it was, and
+    /// stays one through `p` after the counter went on, in a loop or not.
+    #[test]
+    fn a_pointer_made_of_a_scaled_counter_outlives_the_counter() {
+        let held = "        uint64_t v2 = (uint64_t)v1 * 0x28;";
+        let made = "        uint32_t *v4 = (uint32_t *)(rdi + v2);";
+        let store = "        v4[1] = 0;";
+        let next = "        v1 = v1 + 1;";
+        for (ends, repeats) in [("    } while (v1 < 8);", true), ("    }", false)] {
+            for (body, named) in [
+                (&[held, made, store, next][..], true),
+                (&[held, made, next, store], false),
+                (&[held, made, "        f(v2);", next, store], false),
+                (
+                    &[
+                        held,
+                        "        uint64_t v5 = rdi + v2;",
+                        "        uint32_t *v4 = (uint32_t *)(v5 + 0x28);",
+                        next,
+                        store,
+                    ],
+                    false,
+                ),
+            ] {
+                let mut texts = vec![
+                    "uint64_t sub_2000(uint64_t rdi, uint64_t rsi) {",
+                    "    uint32_t v1 = 0;",
+                    if repeats {
+                        "    do {"
+                    } else {
+                        "    if (rsi != 0) {"
+                    },
+                ];
+                texts.extend(body);
+                texts.extend([ends, "    return v1;", "}"]);
+                let shown = flagged_texts(
+                    Abi::SYSV_X86_64,
+                    &[("0x2000", "long run(struct conn *c, unsigned long k)")],
+                    &[],
+                    0x2000,
+                    &[],
+                    &texts,
+                    None,
+                );
+                let expected = if named {
+                    "c[v1].state = 0;"
+                } else {
+                    "v4[1] = 0;"
+                };
+                assert!(
+                    shown.iter().any(|line| line.trim() == expected),
+                    "{expected} in {shown:#?}"
+                );
             }
         }
     }

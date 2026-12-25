@@ -2534,8 +2534,9 @@ fn a_computed_index_names_the_element() {
 }
 
 /// `typed_widths`, the readable view: a conversion stays where the reader
-/// takes more bits than are right without it, and a member of a returned
-/// reference is one of an object.
+/// takes more bits than are right without it, an element keeps the counter
+/// it was reached with, and a member of a returned reference is one of an
+/// object.
 #[test]
 fn a_width_that_decides_a_value_stays() {
     let scratch = fixtures::Scratch::new("types-widths");
@@ -2562,6 +2563,19 @@ fn a_width_that_decides_a_value_stays() {
         );
         assert!(!member.contains(")->"), "{image}:\n{member}");
     }
+    // `cl /O1` takes 1 from the counter before the store to the element.
+    let down = msvc("count_down");
+    let lines: Vec<&str> = down.lines().map(str::trim).collect();
+    let (at, counter) = (lines.iter().enumerate())
+        .filter_map(|(at, line)| Some((at, line.strip_suffix(" - 1;")?)))
+        .find_map(|(at, line)| {
+            let (counter, from) = line.split_once(" = ")?;
+            (counter == from).then_some((at, counter))
+        })
+        .unwrap_or_else(|| panic!("{down}"));
+    let store = lines[at + 1];
+    assert!(store.contains("] = v"), "{down}");
+    assert!(!store.contains(counter), "{down}");
 }
 
 /// `typed_loads`: a value loaded from a member is of the type the member is
