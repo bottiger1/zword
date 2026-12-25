@@ -1,8 +1,16 @@
 // Values a statement reads once, right after they were made: written in it
 // where C computes the same there, and left where it may not.
 // Built like mirrors.cpp (build.sh).
+#ifdef _MSC_VER
 #define ALONE __declspec(noinline)
 #define API extern "C" __declspec(dllexport)
+typedef unsigned long long size;
+extern "C" int _fltused = 1;
+#else
+#define ALONE __attribute__((noipa))
+#define API extern "C" __attribute__((visibility("default")))
+typedef unsigned long size;
+#endif
 
 struct Entry { int key; int count; short part; Entry *next; };
 struct Table {
@@ -81,7 +89,8 @@ public:
     virtual ~type_info();
 };
 type_info::~type_info() {}
-ALONE void operator delete(void *, unsigned long long bytes) { total = (int)bytes; }
+ALONE void operator delete(void *, size bytes) { total = (int)bytes; }
+ALONE void operator delete(void *) { total = 1; }
 struct Level {
     int height;
     Level(int of) : height(of) {}
@@ -95,7 +104,7 @@ struct Stair : Level {
 ALONE int Level::rise(int by) { return spins + by; }
 ALONE int Stair::rise(int by) { return spins * by; }
 Level *levels[2];
-ALONE void *operator new(unsigned long long bytes) { return (char *)slots + bytes; }
+ALONE void *operator new(size bytes) { return (char *)slots + bytes; }
 API void build() {
     levels[0] = new Level(1);
     levels[1] = new Stair(2);
@@ -116,4 +125,23 @@ API void counted(int count) {
         keep(the_table.find(slots[at].name), count);
         total = total + at;
     }
+}
+// The condition is evaluated after the call, and the argument behind it in any
+// order: `total` is read once `compare` has changed it.
+API void chosen_first(const char *one, const char *two) {
+    int found = compare(one, two);
+    put(found > 3 ? 100 : 7, total);
+    spins = 1;
+}
+// Nothing but the condition reads anything.
+API void chosen_alone(const char *one, const char *two, int way) {
+    int found = compare(one, two);
+    put(found > 3 ? way : 7, 5);
+    spins = 1;
+}
+API double weight(int of) { return of * 0.5 + spins; }
+// The register `weight` returns in is in its prototype.
+API long long weighed(int of) {
+    double all = weight(of);
+    return (long long)all;
 }

@@ -6,7 +6,7 @@
 `notes_o2` (`.dll` with `.pdb`) are `notes.cpp` with debug information and `notes_lib.cpp` without
 (no `/Z7`), by the same MSVC with `/Od` and `/O2`. `mirrors_o2.dll` (with
 `.pdb`) is `mirrors.cpp` and `waits_o2.dll` `waits.cpp`, by the same MSVC with `/O2`; `once_od.dll` and
-`once_o2.dll` are `once.cpp`, with `/Od` and `/O2`. Synthetic names only; none is
+`once_o2.dll` are `once.cpp`, with `/Od` and `/O2`, and `once_o2.so` by g++ 13 with `-O2 -g`. Synthetic names only; none is
 ever run. SHA-256:
 
 | File | SHA-256 |
@@ -23,9 +23,10 @@ ever run. SHA-256:
 | `objects_o2.so` | `c5fe1eb7d04cbe5e15d4eaf0e392b7495c5ff440fcedb020717e66d50a1f5d44` |
 | `objects_od.dll` | `31638c9fe7ba4b2108c44cc6a9b813af0d17ddb911a77832e8edcef3ada2e8fa` |
 | `objects_od.pdb` | `a7bc87143d3eb19f40c7406141e9a04b2d1bbb19b741f5fc7c4b4cef99b84de7` |
-| `once_o2.dll` | `3b59871e9cfd7515b29ff441793edd4fb3fbd28fdb6c05d182852af1674399d9` |
-| `once_o2.pdb` | `27694a7a3ecbfc678a67554687a5a166ffe8404a3fcd63bd081c63627a56a615` |
-| `once_od.dll` | `fc11ba52bd74735c71a2bd093f007fee5c09fcb4d268aa6a6067ece9ba99d4f9` |
-| `once_od.pdb` | `aaf1b37e139afb4b47cfc2ae905e18c48544bf503a551de9a992372f66065912` |
+| `once_o2.dll` | `fe9b34f1e4ad0e6452863cf324b89919a5e114896073361fef56eb4550954249` |
+| `once_o2.pdb` | `5cafe994d72fae8db02c69c098352cecd5f83e78315641f11d522663a8af6209` |
+| `once_od.dll` | `1aef8b37017785b5b8b9c3670addba97534c50591e603fc0b90de5d959f94e9c` |
+| `once_od.pdb` | `85df1807e2e5d7125788341da256abf8bc4aff53e5ae288440210e3ccf54ca5c` |
+| `once_o2.so` | `a46b1ed8b7b49d9d41e49c28d772c0bb29175796778a71567747a365a6b56dbd` |
 | `waits_o2.dll` | `b67922f6c6f308057abffc4e4c0552b00df68e5b4b7016daff00a595d12f9bb6` |
 | `waits_o2.pdb` | `0780f8b5f29ec42bceb359d15e4a3bf0d33c1aa57fd5f50e36d5cba34978c6e0` |

@@ -396,7 +396,11 @@ impl Reader<'_> {
                     later = Some((at, end));
                     level = depth;
                 }
-                Some((from, whole)) if depth < level && whole == end => {
+                // The brackets close, or the argument ends: C orders one
+                // argument before no other.
+                Some((from, whole))
+                    if whole == end && (depth < level || depth == level && byte == b',') =>
+                {
                     later = Some((from, at));
                     break;
                 }

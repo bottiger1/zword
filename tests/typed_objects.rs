@@ -403,6 +403,28 @@ fn a_value_read_beside_what_its_call_changes_stays_a_variable() {
     assert!(text.contains("v1 = compare(one, two)"), "{text}");
 }
 
+/// `put(found > 3 ? 100 : 7, total)`: the condition comes before what it
+/// chooses, but not before the next argument, and `compare` changes `total`.
+/// With nothing to read there the call stands in the condition.
+#[test]
+fn a_conditional_argument_orders_nothing_behind_its_comma() {
+    for image in ["once_o2.dll", "once_o2.so"] {
+        let typed = Fixture::typed(image);
+        let text = typed.text("chosen_first", &["--no-pdb", "--readable"]);
+        for line in [
+            "    int32_t v1 = compare(one, two);\n",
+            "    put(v1 > 3 ? 0x64 : 7, total);\n",
+        ] {
+            assert!(text.contains(line), "{image}: {line}:\n{text}");
+        }
+        let text = typed.text("chosen_alone", &["--no-pdb", "--readable"]);
+        assert!(
+            text.contains("    put(compare(one, two) "),
+            "{image}:\n{text}"
+        );
+    }
+}
+
 /// Without optimisation the source's `key` is in a register for as long as
 /// its slot has it. It keeps its name in a line that takes in another value,
 /// where `compare(one + key, two) > 0` reads as written.
