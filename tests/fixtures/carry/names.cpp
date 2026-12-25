@@ -81,6 +81,35 @@ template API void set_field<Field::brightness>(Values &, int);
 template API void set_field<Field::volume>(Values &, int);
 template API void set_field<Field::speed>(Values &, int);
 
+// Functions that only the length of an array in their names tells apart.
+#ifdef NEXT
+enum { WEAPONS = 5, AMMO = 6 };
+#else
+enum { WEAPONS = 4, AMMO = 5 };
+#endif
+API void clear(int (&weapons)[WEAPONS]) {
+    for (int i = 0; i < WEAPONS; i++) weapons[i] = (weapons[i] ^ 77) * 3;
+}
+API void clear(int (&ammo)[AMMO]) {
+    for (int i = 0; i < AMMO; i++) ammo[i] = (ammo[i] ^ 77) * 3;
+}
+
+#if __cplusplus >= 202002L
+// By a value of class type, whose zeroes the name leaves out.
+struct Key {
+    int id;
+};
+template <Key K> API void set_key(Values &values, int value) {
+    values.fields[K.id] = value * 5 + 1;
+    values.changed = 2;
+}
+#ifdef NEXT
+template API void set_key<Key{(int)Field::brightness - 1}>(Values &, int);
+#endif
+template API void set_key<Key{(int)Field::volume - 1}>(Values &, int);
+template API void set_key<Key{(int)Field::speed - 1}>(Values &, int);
+#endif
+
 // Functions without a name, which the compiler numbers as they come.
 static int clamp(int value) { return value < 0 ? 0 : value > 100 ? 100 : value; }
 

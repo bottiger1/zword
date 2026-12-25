@@ -22,6 +22,7 @@ mod exceptions;
 mod facts;
 mod features;
 mod index_bounds;
+mod listed_name;
 mod matcher;
 mod operands;
 mod own_name;

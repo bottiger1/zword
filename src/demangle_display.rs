@@ -69,25 +69,6 @@ fn itanium(name: &str) -> Option<String> {
     Some(out.0)
 }
 
-/// A mangled name taken apart: the parts of an Itanium name by their kind, as
-/// the parser calls them, and the text of an MSVC one. None when it is not
-/// read in full.
-pub(crate) fn parts_of_name(name: &str) -> Option<String> {
-    demangle(name)?;
-    if name.starts_with('?') {
-        return demangle(name);
-    }
-    let mangled = if name.starts_with("__Z") {
-        &name[1..]
-    } else {
-        name
-    };
-    let parse = cpp_demangle::ParseOptions::default().recursion_limit(RECURSION_LIMIT);
-    let read = || cpp_demangle::Symbol::new_with_options(mangled.as_bytes(), &parse).ok();
-    let symbol = std::panic::catch_unwind(read).ok()??;
-    Some(format!("{symbol:?}"))
-}
-
 /// Stack for the MSVC demangler, which recurses as deep as a name nests
 /// and has no depth limit of its own: enough for any name of at most
 /// [`MAX_INPUT_BYTES`].

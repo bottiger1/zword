@@ -1406,7 +1406,7 @@ pub(super) const REASONS: &[(&str, &str)] = &[
     ),
     (
         ONLY_NAMES_AGREE,
-        "the function's code is the same and both builds give it the same name, but one that another function can get: that of a static function, or one the compiler numbers (a lambda, a type without a name, a copy), or a template's by a value (an enumerator is written as its number), or one that is not read in full",
+        "the function's code is the same and both builds give it the same name, but one that another function can get: that of a static function, or one the compiler numbers (a lambda, a type without a name, a copy), or one that holds more than names and types, such as a value or a length (an enumerator is written as its number)",
     ),
     (
         MARKED_PROVE_IT,

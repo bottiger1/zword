@@ -7,10 +7,10 @@
 //!
 //! - it is an export, or a symbol of global or weak binding, of the function;
 //! - no other address has it, in either build;
-//! - it is a plain identifier, or a mangled C++ name that is read in full and
-//!   in which nothing is numbered, a value, local to a function or to a file. The
-//!   name of a template has an enumerator by its number, and an array by its
-//!   length, which another one gets when the source changes.
+//! - it is a plain identifier, or a mangled C++ name of which every part is on
+//!   the list of [`listed_name`]: names, and types made of names. A value is
+//!   none of them, as a template has an enumerator by its number, and an array
+//!   its length, which another function gets when the source changes.
 //!
 //! What is not known to be such a name is none. One that a macro
 //! (`__COUNTER__`) or a code generator numbers cannot be told from others.
@@ -20,12 +20,10 @@ use std::collections::{HashMap, hash_map::Entry};
 use anyhow::Result;
 
 use super::{
-    Prepared,
+    Prepared, listed_name,
     matcher::{basis, observed_name, thunk_import},
 };
-use crate::{
-    demangle_display::parts_of_name, function_index::FunctionIndex, onecall::Session, symbols,
-};
+use crate::{demangle_display::demangle, function_index::FunctionIndex, onecall::Session, symbols};
 
 const MAX_ROWS: usize = 1_000_000;
 const MAX_TEXT_BYTES: usize = 64 * 1024 * 1024;
@@ -147,37 +145,15 @@ fn identifies(name: &str) -> bool {
     {
         return false;
     }
+    // Every part is on a list, and the demangler agrees that it is a name.
     if name.starts_with('?') {
-        // Local scopes, unnamed namespaces and helpers are in backquotes.
-        return parts_of_name(name).is_some_and(|text| {
-            !["`", "<lambda", "<unnamed"]
-                .iter()
-                .any(|made| text.contains(made))
-        });
+        return listed_name::msvc(name) && demangle(name).is_some();
     }
     if name.contains(['?', '@']) || name.as_bytes()[0].is_ascii_digit() {
         return false;
     }
-    if name.starts_with("_Z") || name.starts_with("__Z") {
-        return parts_of_name(name).is_some_and(|parts| {
-            ![
-                "Local(",
-                "LocalSourceName(",
-                "UnnamedType(",
-                "ClosureType(",
-                "CloneSuffix(",
-                "BlockInvoke(",
-                "GlobalCtorDtor(",
-                "GuardTemporary(",
-                // The number of an enumerator or a size, as an argument.
-                "SimpleExpression(",
-                "Primary(",
-                "Literal(",
-                "DimensionNumber(",
-            ]
-            .iter()
-            .any(|made| parts.contains(made))
-        });
+    if name.starts_with("_Z") {
+        return listed_name::itanium(name) && demangle(name).is_some();
     }
     // The mangling of other languages, which is not read here.
     let other = |prefix: &str| {
@@ -185,7 +161,7 @@ fn identifies(name: &str) -> bool {
             .and_then(|rest| rest.bytes().next())
             .is_some_and(|byte| byte.is_ascii_digit() || byte.is_ascii_uppercase())
     };
-    !other("_R") && !other("_D")
+    !other("_R") && !other("_D") && !name.starts_with("__Z")
 }
 
 #[cfg(test)]
@@ -202,7 +178,6 @@ mod tests {
             "_ZN4Util5applyERK4Item",
             "_ZN3UltC1Ev",
             "_ZNSt6vectorIiSaIiEE9push_backERKi",
-            "_ZThn16_N4Tree4walkEv",
             "_Z3putI4ItemEvRT_i",
             "_ZN4ListI5FieldE3L5EEv",
             "?area@@YAHPEAUItem@@@Z",
@@ -236,16 +211,11 @@ mod tests {
             "?run@<lambda_1>@@QEAAXXZ",
             "?run@<unnamed-type-one>@@QEAAXXZ",
             "?dtor$0@?0??init@@YAXXZ@4HA",
-            // Of a template by a value: an enumerator, a number, a function, an
-            // array's length, and in the type of a parameter.
+            // By a value or a length.
             "_Z9set_fieldIL5Field1EEvR8Settingsi",
-            "_Z3getILi3EEii",
-            "_Z4callIXadL_Z4areavEEEvv",
-            "_Z4callIL_Z4areavEEvv",
-            "_ZN4ListIiLm4EE4pushEi",
-            "_Z4showIA6_cEvRKT_",
-            "_Z4sizeRK4ListIiLj8EE",
-            "??$set_field@$00@@YAXAEAUSettings@@H@Z",
+            "_Z7set_keyIXtl3KeyEEEvR8Settingsi",
+            "?clear@@YAXAEAY04H@Z",
+            "_ZThn16_N4Tree4walkEv",
             // Not read in full.
             "_ZN4area",
             "_ZQ",

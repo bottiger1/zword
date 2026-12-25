@@ -32,11 +32,11 @@ for build in old new; do
     [ $build = new ] && next=-DNEXT && order="6 4 5"
     for part in 1 2 3 4 5 6; do
         lto=; [ $part -gt 3 ] && lto=-flto
-        g++-14 -std=c++17 -O2 $lto $next -DPART=$part -fPIC -c -o names_$part.o names.cpp
+        g++-14 -std=c++20 -O2 $lto $next -DPART=$part -fPIC -c -o names_$part.o names.cpp
     done
     g++-14 -O2 -flto -fPIC -shared -nostartfiles -o names_$build.so names_{1,2,3}.o $(printf 'names_%s.o ' $order)
     rm names_{1,2,3,4,5,6}.o
 done
-#   cl /nologo /c /O2 /MD /GS- /std:c++17 [/DNEXT] /DPART=1 /Fonames_1.obj names.cpp (to 6)
+#   cl /nologo /c /O2 /MD /GS- /std:c++20 /Zc:__cplusplus [/DNEXT] /DPART=1 /Fonames_1.obj names.cpp (to 6)
 #   link /nologo /DLL /NOENTRY /OPT:REF /OPT:NOICF /OUT:names_{old,new}.dll names_1.obj .. names_6.obj msvcrt.lib ucrt.lib vcruntime.lib kernel32.lib (in the order above)
 # names.txt says where names_old.dll has its static functions, from the map file.

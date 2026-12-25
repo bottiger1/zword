@@ -289,7 +289,9 @@ Code proves no function, even if no other one has it. One member or enumeration 
 
 - an export, or a symbol of global or weak binding, or the import a stub jumps to. A symbol of hidden visibility becomes a local one when a library is linked, and does not count;
 - no other address in either file has it;
-- a plain identifier, or a mangled C++ name that is read in full, in which nothing is a number, or local to a function or file: no `.` or `$` and what follows it, no lambda or type without a name, no class of a function, no namespace without a name, no template argument that is a value (an enumerator is written as its number there) and no array length. An MSVC name of a template has a `$` and does not count.
+- a plain identifier, or a mangled C++ name (GCC's or MSVC's) made of nothing but these parts: names of namespaces, classes, enums and functions, constructors, destructors and operators; builtin types, and pointers, references, const and volatile, function and member pointers of listed types; template arguments that are types (GCC); references back to a part of the same name; the short names of the standard library and its tag `cxx11`.
+
+A name with any other part is no proof: a value, number or expression as a template argument (an enumerator is written as its number there), an array with its length, a lambda or type without a name, a class of a function, a namespace without a name, `decltype`, `auto`, an expanded pack, a thunk, `noexcept` in a type, or a form that is not known here. Neither is one with a `.` or `$`, so no MSVC template.
 
 Names that a macro (`__COUNTER__`) or a code generator numbers cannot be recognised: they look like any other, are carried unmarked, and can be on another function when one was added. Look at the names of generated code yourself.
 
