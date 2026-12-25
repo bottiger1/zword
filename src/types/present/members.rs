@@ -1,4 +1,5 @@
-//! Calls through members that are pointers to functions.
+//! Calls through members, variables and globals that are pointers to
+//! functions.
 //!
 //! `(**(uint64_t*)(*v5 + 8))(v5, 3)` calls what the second member of the
 //! structure `*v5` points to. Where the types say that this member points to
@@ -6,12 +7,18 @@
 //! prototype says of the arguments and the result what that of a direct call
 //! does. The code is not asked for it: what it shows otherwise stays in the
 //! text, with a note.
+//!
+//! `(*rcx)(rdx, 3)` calls what the parameter in RCX points to: `visit(item,
+//! 3)` where the prototype has it as `int (*visit)(struct item *, int)`. The
+//! same holds of a variable that is found to have such a type and of a
+//! global.
 
 use super::{
     Context, LineEdit, integer_class, is_identifier, listed_arguments, operand, own, virtuals,
 };
 use crate::annotations::inferred_names::group;
 use crate::decompile::SourceLine;
+use crate::decompile::tokens::{EntityRef, TokenKind};
 use crate::types::flow::{self, Read, ResultUse};
 use crate::types::model::{DefKind, Encoding, Signature, Ty};
 
@@ -39,7 +46,18 @@ const MAYBE_FLOAT_MEMBER: &str = "whether an integer is taken from a call throug
 /// passes what the prototype takes.
 pub(super) const UNCHECKED: &str = "the arguments shown could not be checked against the prototype";
 
-/// A call through a member that points to a function.
+/// The same of a call through a variable or a global.
+const VOID_POINTER: &str = "a value is taken from a call through a pointer whose prototype \
+     returns none";
+const FLOAT_POINTER: &str = "an integer is taken from a call through a pointer whose \
+     prototype returns a float";
+const MAYBE_VOID_POINTER: &str = "whether a value is taken from a call through a pointer whose \
+     prototype returns none could not be checked";
+const MAYBE_FLOAT_POINTER: &str = "whether an integer is taken from a call through a pointer \
+     whose prototype returns a float could not be checked";
+
+/// A call through a member, a variable or a global that points to a
+/// function.
 #[derive(Debug, Clone)]
 pub(super) struct MemberCall {
     /// The callee in the text, with its parentheses.
@@ -48,10 +66,10 @@ pub(super) struct MemberCall {
     /// How the callee reads; None where it stays, a variable that holds the
     /// member's value.
     shown: Option<String>,
-    /// The member's name.
+    /// The name of the member, the variable or the global.
     name: String,
-    /// The bytes from the start of the table to it.
-    offset: i64,
+    /// A member by the bytes from the start of the table to it.
+    callee: flow::Called,
     pub signature: Signature,
     /// The call instructions, where the line says which.
     sites: Vec<u64>,
@@ -157,6 +175,36 @@ fn taken(before: &str) -> Taken<'_> {
     Taken::Bytes(8)
 }
 
+/// Whether `value` only reads: it can be left out, or stand in a note.
+fn read_only(value: &str) -> bool {
+    let value = ["__float_bits(", "__double_bits("]
+        .iter()
+        .fold(value.to_owned(), |value, bits| value.replace(bits, "("));
+    let global = value
+        .strip_prefix("g_")
+        .is_some_and(|address| address.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+    global || super::pure_argument(&value)
+}
+
+/// What `edits` make of `from..to` of `text`; None where one of them is only
+/// partly in it.
+fn edited(text: &str, (from, to): (usize, usize), edits: &[LineEdit]) -> Option<String> {
+    let mut out = String::new();
+    let mut at = from;
+    // What is inserted at either end belongs to it.
+    let inside = |edit: &&LineEdit| match edit.start == edit.end {
+        true => from <= edit.start && edit.end <= to,
+        false => edit.start < to && from < edit.end,
+    };
+    for edit in edits.iter().filter(inside) {
+        out.push_str(text.get(at..edit.start)?);
+        out.push_str(&edit.text);
+        at = edit.end;
+    }
+    out.push_str(text.get(at..to)?);
+    Some(out)
+}
+
 impl Context<'_> {
     /// The prototype of the function a pointer of type `ty` is of. An
     /// element without a name of its own (`name` is `[2]`) whose prototype
@@ -178,9 +226,14 @@ impl Context<'_> {
     /// The members loaded through `name` at `offsets`, each a pointer in what
     /// the one before points to, where the last points to a function.
     fn member_chain(&mut self, name: &str, offsets: &[i64]) -> Option<Chain> {
+        let ty = self.vars.get(name)?.ty.clone();
+        let shown = self.typed_base(name, Some(&ty));
+        self.chain_from(shown, ty, offsets)
+    }
+
+    /// The same through what reads `shown` and is of type `ty`.
+    fn chain_from(&mut self, mut shown: String, mut ty: Ty, offsets: &[i64]) -> Option<Chain> {
         let bytes = u64::from(self.abi.pointer_size);
-        let mut ty = self.vars.get(name)?.ty.clone();
-        let mut shown = self.typed_base(name, Some(&ty));
         let mut last = String::new();
         for &offset in offsets {
             let Ty::Pointer {
@@ -304,20 +357,134 @@ impl Context<'_> {
                         .and_then(|(base, offsets)| self.member_chain(&base, &offsets)),
                 ),
             };
-            let Some(chain) = chain else {
+            let (shown, name, callee, signature) = if let Some(chain) = chain {
+                let callee = flow::Called::Entry(chain.offset);
+                let held = &text[whole.start + 1..whole.end];
+                // `(*v1)(x)` is `v1(x)` where `v1` is declared as what it is.
+                let shown = match stays {
+                    true => self.retyped.contains_key(held).then(|| self.display(held)),
+                    false => Some(chain.shown),
+                };
+                (shown, chain.name, callee, chain.signature)
+            } else if let Some((shown, signature)) =
+                self.called_pointer(line, whole.start + 1..whole.end)
+            {
+                let callee = flow::Called::Pointer;
+                (Some(shown.clone()), shown, callee, signature)
+            } else if let Some(chain) = self.global_chain(line, whole.start + 1..whole.end) {
+                let callee = flow::Called::Entry(chain.offset);
+                (Some(chain.shown), chain.name, callee, chain.signature)
+            } else {
                 continue;
             };
             out.push(MemberCall {
                 start: open,
                 end: close + 1,
-                shown: (!stays).then_some(chain.shown),
-                name: chain.name,
-                offset: chain.offset,
-                signature: chain.signature,
+                shown,
+                name,
+                callee,
+                signature,
                 sites: self.printed_sites(line),
             });
         }
         out
+    }
+
+    /// How the variable or the global at `called` of `line` reads, whose
+    /// value is what a call goes to, and the prototype of what it points to.
+    fn called_pointer(
+        &mut self,
+        line: &SourceLine,
+        called: std::ops::Range<usize>,
+    ) -> Option<(String, Signature)> {
+        let name = &line.text[called.clone()];
+        if let Some((shown, ty, place)) = self.loaded_global(line, called.clone()) {
+            let signature = self.function_pointed(&ty, "").filter(|_| place == called)?;
+            return Some((shown, signature));
+        }
+        let token = line.tokens.iter().find(|token| {
+            token.start as usize == called.start && usize::from(token.len) == name.len()
+        })?;
+        if !matches!(token.kind, TokenKind::Param | TokenKind::Local)
+            // A register written over is not the parameter any more.
+            || self.header_params.iter().any(|param| param == name) && self.written.contains(name)
+        {
+            return None;
+        }
+        let ty = self.vars.get(name)?.ty.clone();
+        let signature = self.function_pointed(&ty, "")?;
+        Some((self.typed_base(name, Some(&ty)), signature))
+    }
+
+    /// The pointer a global of `line` holds that is read in `within`: how it
+    /// reads, its type, and where the text has it. `g_140005000`, or
+    /// `*(uint64_t*)&table /* 0x5000 */`.
+    fn loaded_global(
+        &mut self,
+        line: &SourceLine,
+        within: std::ops::Range<usize>,
+    ) -> Option<(String, Ty, std::ops::Range<usize>)> {
+        const LOAD: &str = "*(uint64_t*)";
+        let text = line.text.as_str();
+        let mut inside = line.tokens.iter().filter(|token| {
+            within.contains(&(token.start as usize))
+                && matches!(
+                    token.kind,
+                    TokenKind::Param | TokenKind::Local | TokenKind::Global
+                )
+        });
+        let (Some(token), None) = (inside.next(), inside.next()) else {
+            return None;
+        };
+        if token.kind != TokenKind::Global {
+            return None;
+        }
+        let mut place = token.start as usize..token.start as usize + usize::from(token.len);
+        let name = text.get(place.clone())?;
+        let bare = name.strip_prefix('&');
+        let address = match token.entity {
+            Some(EntityRef::Address { address }) => address,
+            _ => u64::from_str_radix(bare.unwrap_or(name).strip_prefix("g_")?, 16).ok()?,
+        };
+        if bare.is_some() || text[..place.start].ends_with('&') {
+            let before = text[..place.start].trim_end_matches('&');
+            place.start = before.strip_suffix(LOAD)?.len();
+            // `&table /* 0x5000 */`: where it is.
+            let note = &text[place.end..];
+            if let Some(rest) = note.strip_prefix(&format!(" /* 0x{address:x} */")) {
+                place.end += note.len() - rest.len();
+            }
+        } else if !is_identifier(name)
+            || self.spellings.get(name).is_some_and(|ty| ty != "uint64_t")
+        {
+            return None;
+        }
+        if place.start < within.start || place.end > within.end {
+            return None;
+        }
+        let (shown, ty) = self.global(address, u64::from(self.abi.pointer_size))?;
+        let start = self.enclosing(address)?.0;
+        let whole = self.globals.get(&start)?.ty.clone();
+        // An entry of a virtual table is a method, called by its own name.
+        let table = self.name_at(start, &super::globals::names(self.set));
+        if table.is_some_and(|name| name.ends_with("`vftable'"))
+            || address != start && self.one_of_several(&whole, address - start, 0)
+        {
+            return None;
+        }
+        Some((shown, ty, place))
+    }
+
+    /// The members loaded through a global at `called`, the last a pointer
+    /// to a function.
+    fn global_chain(&mut self, line: &SourceLine, called: std::ops::Range<usize>) -> Option<Chain> {
+        let (shown, ty, place) = self.loaded_global(line, called.clone())?;
+        let bytes = u64::from(self.abi.pointer_size);
+        let offsets = flow::loaded_through(&line.text, &called, place, bytes)?;
+        if offsets.is_empty() {
+            return None;
+        }
+        self.chain_from(shown, ty, &offsets)
     }
 
     /// The call instructions of `line`: [`sites`], or, where the lines were
@@ -404,12 +571,15 @@ impl Context<'_> {
                 }
                 self.computed_pointer(text, (call.start, call.end), &call.signature, edits);
             }
+            // Shown last, by `system_v_arguments`.
+            if self.numbers_apart(text, call).is_some() {
+                continue;
+            }
             self.declared_arguments(text, call.end, &call.signature, edits);
-            let callee = flow::Called::Entry(call.offset);
             if let Some((from, to, list)) = self.pointed_arguments(
                 text,
                 call.end,
-                (callee, &call.name, &call.sites),
+                (call.callee, &call.name, &call.sites),
                 &call.signature,
             ) && self.whole(from, to, edits)
             {
@@ -586,12 +756,164 @@ impl Context<'_> {
         Some((start, close, format!("{}{rest}", own.join(", "))))
     }
 
+    /// The registers `call` passes the parameters of its prototype in, where
+    /// that or the text has numbers under System V: the text lists those after
+    /// the integers, and not what the function received and passes on.
+    fn numbers_apart(&self, text: &str, call: &MemberCall) -> Option<Vec<(&'static str, usize)>> {
+        let signature = &call.signature;
+        if self.abi.name != "sysv-x86_64"
+            || signature.variadic
+            || self.hidden_return(signature) != Ok(None)
+        {
+            return None;
+        }
+        let places = self.parameter_registers(signature);
+        if places.len() != signature.params.len()
+            || (places.iter().enumerate())
+                .any(|(at, place)| at != place.1 || place.0.starts_with("stack_"))
+        {
+            return None;
+        }
+        let (spans, _) = super::argument_list(text, call.end)?;
+        let number = |&(from, to): &(usize, usize)| super::calls::numeric(&text[from..to]);
+        (spans.iter().any(number) || places.iter().any(|place| place.0.starts_with("xmm")))
+            .then_some(places)
+    }
+
+    /// The arguments of the calls of [`Self::numbers_apart`] in the order of
+    /// their prototypes. What the text lists past the parameters goes to the
+    /// registers that may pass more. The list is one edit, so this comes after
+    /// all that shows a part of it otherwise.
+    pub(super) fn system_v_arguments(
+        &self,
+        text: &str,
+        calls: &[MemberCall],
+        edits: &mut Vec<LineEdit>,
+    ) {
+        for call in calls {
+            let Some(places) = self.numbers_apart(text, call) else {
+                continue;
+            };
+            // The code contradicts the prototype, which the line says.
+            if (self.arguments_checked(text, call)).is_some_and(|note| note != UNCHECKED) {
+                continue;
+            }
+            let Some((spans, close)) = super::argument_list(text, call.end) else {
+                continue;
+            };
+            let (numbers, integers): (Vec<_>, Vec<_>) = (spans.iter().copied())
+                .filter(|&(from, to)| !text[from..to].trim().is_empty())
+                .partition(|&(from, to)| super::calls::numeric(&text[from..to]));
+            match self.in_order(text, call, &integers, &numbers, &places, edits) {
+                Some(list) if self.whole(call.end + 1, close, edits) => {
+                    // `list` has what was inserted at either end of it.
+                    edits.retain(|edit| {
+                        edit.start != edit.end || edit.start != call.end + 1 && edit.start != close
+                    });
+                    own::replace(edits, text, call.end + 1, close, list, "argument");
+                }
+                _ => self.note_after(close + 1, format!(" /* {UNCHECKED} */"), edits),
+            }
+        }
+    }
+
+    /// The list [`Self::system_v_arguments`] shows, of the `integers` and the
+    /// `numbers` the text lists for parameters in the registers `places`. None
+    /// where one of them is not known, or one listed past them is no value a
+    /// note can hold.
+    fn in_order(
+        &self,
+        text: &str,
+        call: &MemberCall,
+        integers: &[(usize, usize)],
+        numbers: &[(usize, usize)],
+        places: &[(&'static str, usize)],
+        edits: &[LineEdit],
+    ) -> Option<String> {
+        const MARK: &str = "/*?*/ ";
+        let known = |&(from, to): &(usize, usize)| !text[from..to].trim().ends_with('?');
+        let entries = super::calls::note_entries(text, call.end);
+        let noted = |register: &str| {
+            (entries.iter()).any(|&(from, to)| text[from..to].split('=').next() == Some(register))
+        };
+        let (mut list, mut received) = (Vec::new(), Vec::new());
+        let (mut taken, mut taken_numbers) = (0, 0);
+        for (&(register, _), (_, ty)) in places.iter().zip(&call.signature.params) {
+            let listed = if register.starts_with("xmm") {
+                taken_numbers += 1;
+                numbers.get(taken_numbers - 1)
+            } else {
+                taken += 1;
+                integers.get(taken - 1)
+            };
+            if let Some(span) = listed.filter(|span| known(span)) {
+                let shown = edited(text, *span, edits)?;
+                let shown = shown.trim();
+                list.push(shown.strip_prefix(MARK).unwrap_or(shown).to_owned());
+            } else if noted(register) {
+                return None;
+            } else {
+                list.push(self.received(register, ty)?);
+                received.push(register);
+            }
+        }
+        if !received.is_empty()
+            && !(self.neighbours?).handed_on(self.entry, &call.sites, call.callee, &received)
+        {
+            return None;
+        }
+        let past = integers.get(taken..).unwrap_or_default();
+        let past_numbers = numbers.get(taken_numbers..).unwrap_or_default();
+        let registers = crate::types::store::argument_registers(&self.abi);
+        let mut more = Vec::new();
+        for (at, span) in (taken..).zip(past).filter(|(_, span)| known(span)) {
+            more.push((registers.get(at)?.to_string(), span));
+        }
+        for (at, span) in (taken_numbers..)
+            .zip(past_numbers)
+            .filter(|(_, span)| known(span))
+        {
+            more.push((format!("xmm{at}"), span));
+        }
+        let mut more: Vec<String> = more
+            .into_iter()
+            .map(|(register, span)| {
+                let shown = edited(text, *span, edits)?;
+                let shown = shown.trim();
+                let shown = shown.strip_prefix(MARK).unwrap_or(shown);
+                let shown = match shown.strip_prefix("/*") {
+                    Some(marked) => marked.split_once("*/")?.1.trim_start(),
+                    None => shown,
+                };
+                (!shown.contains("/*") && read_only(shown)).then(|| format!("{register}={shown}"))
+            })
+            .collect::<Option<_>>()?;
+        for &span in &entries {
+            more.push(edited(text, span, edits)?);
+        }
+        // Whether the callee takes more integers than the text knows of.
+        let open = integers.iter().chain(numbers).any(|span| !known(span));
+        if open {
+            list.push("?".to_owned());
+        }
+        let mut list = list.join(", ");
+        if !more.is_empty() {
+            let space = if list.is_empty() { "" } else { " " };
+            list.push_str(&format!("{space}/* {}? */", more.join(", ")));
+        }
+        Some(list)
+    }
+
     /// How the value the function shown received in `register` reads where a
     /// call passes it on to a parameter of type `ty`.
     fn received(&self, register: &str, ty: &Ty) -> Option<String> {
         {
             // `?` for a parameter on the stack too.
             if register.starts_with("stack_") || self.written.contains(register) {
+                return None;
+            }
+            // The header of the text may lack a parameter only handed on.
+            if !self.whole_header && !self.header_params.iter().any(|name| name == register) {
                 return None;
             }
             let own = self.vars.get(register)?;
@@ -620,6 +942,51 @@ impl Context<'_> {
         }
     }
 
+    /// Keeps the arithmetic on the result of the call at `start..end` of
+    /// `code` unsigned, where the prototype returns a signed number: what the
+    /// machine adds or multiplies wraps, and in C an `int` does not.
+    fn unsigned_result(
+        &self,
+        code: &str,
+        (start, end): (usize, usize),
+        signature: &Signature,
+        edits: &mut Vec<LineEdit>,
+    ) {
+        const OPERATORS: [char; 9] = ['+', '-', '*', '/', '%', '<', '>', '|', '^'];
+        let cast = match signature.ret.as_ref().map(|ty| self.strip(ty)) {
+            Some(Ty::Base {
+                encoding: Encoding::Signed,
+                size: 4,
+                ..
+            }) => "(uint32_t)",
+            Some(Ty::Base {
+                encoding: Encoding::Signed,
+                size: 8,
+                ..
+            }) => "(uint64_t)",
+            _ => return,
+        };
+        let (before, after) = (code[..start].trim_end(), code[end..].trim_start());
+        let computed = before.ends_with(OPERATORS) && !before.ends_with("||")
+            || after.starts_with(OPERATORS) && !after.starts_with("||");
+        // `(int32_t)f(x) > 5` says how the number is read.
+        if computed
+            && !before.ends_with("_t)")
+            && !edits
+                .iter()
+                .any(|edit| edit.start < start && start < edit.end)
+        {
+            edits.push(LineEdit {
+                start,
+                end: start,
+                text: cast.to_owned(),
+                kind: "argument",
+                was: String::new(),
+            });
+            edits.sort_by_key(|edit| (edit.start, edit.end));
+        }
+    }
+
     /// Notes what `line` does with the results of `calls` that their
     /// prototypes do not give: a value of nothing or of another register
     /// makes the text unproven, more bytes than there are get a note.
@@ -642,7 +1009,9 @@ impl Context<'_> {
             else {
                 continue;
             };
-            if let Some(note) = self.arguments_checked(&line.text, call) {
+            if let Some(note) = self.arguments_checked(&line.text, call)
+                && (note != UNCHECKED || self.numbers_apart(&line.text, call).is_none())
+            {
                 // Fewer listed than there are parameters: already said.
                 let unchecked = |edit: &LineEdit| {
                     edit.start == close + 1 && edit.text == format!(" /* {UNCHECKED} */")
@@ -655,17 +1024,13 @@ impl Context<'_> {
                 }
             }
             let used = self.neighbours.and_then(|neighbours| {
-                neighbours.result_use(
-                    self.entry,
-                    &call.sites,
-                    flow::Called::Entry(call.offset),
-                    self.abi.name,
-                )
+                neighbours.result_use(self.entry, &call.sites, call.callee, self.abi.name)
             });
             if let Some(note) = self.number_checked(call, used, line, close, whole) {
                 self.note_after(close + 1, format!(" /* {note} */"), edits);
             }
             let (start, end) = wrapped(&code, call.start, close + 1);
+            self.unsigned_result(&code, (start, end), &call.signature, edits);
             // `v = f(x) + 1`: no more is known than that all of RAX is used.
             let whole_value = code[end..].trim_start().starts_with(';');
             let result = match taken(&code[..start]) {
@@ -686,12 +1051,17 @@ impl Context<'_> {
             let placeable = self.placeable(signature);
             let read_there =
                 placeable && used.is_some_and(|used| matches!(used.first, Some(Read::Bytes(_))));
-            let unproven = match (&signature.ret, read_there) {
-                (None | Some(Ty::Void), true) => Some(VOID_MEMBER),
-                (None | Some(Ty::Void), false) => Some(MAYBE_VOID_MEMBER),
+            let member = call.callee != flow::Called::Pointer;
+            let unproven = match (&signature.ret, read_there, member) {
+                (None | Some(Ty::Void), true, true) => Some(VOID_MEMBER),
+                (None | Some(Ty::Void), true, false) => Some(VOID_POINTER),
+                (None | Some(Ty::Void), false, true) => Some(MAYBE_VOID_MEMBER),
+                (None | Some(Ty::Void), false, false) => Some(MAYBE_VOID_POINTER),
                 _ if self.float_result(signature).is_none() => None,
-                (_, true) => Some(FLOAT_MEMBER),
-                (_, false) => Some(MAYBE_FLOAT_MEMBER),
+                (_, true, true) => Some(FLOAT_MEMBER),
+                (_, true, false) => Some(FLOAT_POINTER),
+                (_, false, true) => Some(MAYBE_FLOAT_MEMBER),
+                (_, false, false) => Some(MAYBE_FLOAT_POINTER),
             };
             // What of RAX the function returns is told by its own header.
             let own = self.returned_bytes();
@@ -794,7 +1164,7 @@ impl Context<'_> {
             neighbours.arguments_placed(
                 self.entry,
                 &call.sites,
-                flow::Called::Entry(call.offset),
+                call.callee,
                 &taken,
                 self.abi.name,
                 &received,

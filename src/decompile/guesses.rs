@@ -80,6 +80,12 @@
 //!   nothing else reaches are variables, which is no guess
 //!   (`super::stack_locals`).
 //!
+//! - called parameter: a parameter without a type that the function calls,
+//!   `(*rcx)(a, 3)`, is declared a pointer to a function,
+//!   `uint64_t (*rcx)(uint64_t, uint64_t) /*~*/` (`called_parameters`).
+//!   That it is one is certain; the guess is the prototype, which takes what
+//!   the calls list and gives what the function reads.
+//!
 //! - vtable by its form: the class layer names a table without a `_ZTV`
 //!   symbol, `&Dog::vftable`, when it has the form {offset, typeinfo of the
 //!   class, code...}. The `// assumes:` line says so and lists the tables;
@@ -192,10 +198,13 @@ pub enum Candidate {
     /// A call without the registers it hands on past the parameters its
     /// callee's prototype lists: ` /*~ also r8, r9 */`.
     PrototypeArguments,
+    /// A parameter the function calls, declared as a pointer to a function
+    /// that takes what its calls list (`called_parameters`).
+    CalledParameter,
 }
 
 impl Candidate {
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 22] = [
         Self::InferredReturn,
         Self::LikelyVoid,
         Self::ByteResult,
@@ -217,6 +226,7 @@ impl Candidate {
         Self::InferredThis,
         Self::FloatResult,
         Self::PrototypeArguments,
+        Self::CalledParameter,
     ];
 
     /// The key of the answer's `readable.candidates`.
@@ -243,6 +253,7 @@ impl Candidate {
             Self::InferredThis => "inferred_this",
             Self::FloatResult => "float_result",
             Self::PrototypeArguments => "prototype_arguments",
+            Self::CalledParameter => "called_parameter",
         }
     }
 
@@ -270,6 +281,7 @@ impl Candidate {
             Self::InferredThis => "inferred this class",
             Self::FloatResult => "float result",
             Self::PrototypeArguments => "arguments past a prototype",
+            Self::CalledParameter => "called parameter",
         }
     }
 
@@ -471,6 +483,10 @@ pub fn apply_framed_with(
         guesses.add(
             Candidate::PositionRegister,
             position_registers(lines, convention),
+        );
+        guesses.add(
+            Candidate::CalledParameter,
+            super::called_parameters::apply(lines),
         );
         super::fold_loads::apply(
             lines,
@@ -1942,7 +1958,7 @@ pub(super) fn closing(line: &str, open: usize, ranges: &[Range<usize>]) -> Optio
 
 /// The arguments between `open` and `close` (the call's parentheses),
 /// split at top-level commas and trimmed.
-fn arguments<'l>(
+pub(super) fn arguments<'l>(
     line: &'l str,
     open: usize,
     close: usize,

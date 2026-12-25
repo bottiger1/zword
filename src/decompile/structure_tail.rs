@@ -20,7 +20,7 @@
 use crate::ir::{BinaryOp, CallConvention};
 use crate::ssa::Variable;
 
-use super::calls::{convention_for_image, stack_pointer};
+use super::calls::{convention_for_image, entry_memory, stack_pointer};
 use super::hir::{
     Arg, ArgLoc, Assumption, AssumptionKind, CallSite, Function, Issue, IssueKind, Op, RetLoc,
     Target, Terminator, ValueId, VarId,
@@ -261,6 +261,19 @@ pub(crate) fn link_is_the_callers(
     }
 }
 
+/// Whether `target` is what one of the argument registers `inputs` had when
+/// the function was entered: a pointer its caller passed. RAX is one of them
+/// for the count of numbers a variadic call passes in XMM registers, which is
+/// no pointer.
+fn received(function: &Function, target: ValueId, inputs: &[VarId]) -> bool {
+    let Some(Op::LiveIn(var)) = function.values.get(target as usize).map(|value| &value.op) else {
+        return false;
+    };
+    let count = matches!(function.vars.get(*var as usize).map(|var| &var.variable),
+        Some(Variable::Register { root }) if &**root == "rax");
+    inputs.contains(var) && !count
+}
+
 /// Turn every indirect jump of one of the two shapes into a tail call
 /// under the image's convention. Returns how many were converted.
 pub fn indirect_tail_calls(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
@@ -290,6 +303,7 @@ pub fn indirect_tail_calls(function: &mut Function, side: Option<&GraphSideInfo>
         else {
             continue;
         };
+        let given = received(function, *target, &inputs);
         if !targets.is_empty() || block.insn_count == 0 || !tail_target(function, *target) {
             continue;
         }
@@ -298,12 +312,15 @@ pub fn indirect_tail_calls(function: &mut Function, side: Option<&GraphSideInfo>
             continue;
         };
         let address = insn.address;
-        let Some(&(_, mem)) = values
+        // A function that touches no memory and jumps to what it was given
+        // passes the memory as it was at entry.
+        let memory = values
             .iter()
             .find(|(loc, _)| matches!(loc, RetLoc::Memory(_)))
-        else {
+            .copied();
+        if memory.is_none() && !given {
             continue;
-        };
+        }
         // The frame is the caller's again.
         if let Some(sp) = sp {
             let Some(&(_, stack)) = values.iter().find(|(loc, _)| loc.var() == sp) else {
@@ -361,7 +378,7 @@ pub fn indirect_tail_calls(function: &mut Function, side: Option<&GraphSideInfo>
                 })
             })
             .collect();
-        let kept: Vec<(RetLoc, ValueId)> = values
+        let mut kept: Vec<(RetLoc, ValueId)> = values
             .iter()
             .filter_map(|&(loc, value)| match loc {
                 RetLoc::Memory(_) => Some((loc, value)),
@@ -376,6 +393,14 @@ pub fn indirect_tail_calls(function: &mut Function, side: Option<&GraphSideInfo>
             })
             .collect();
         let target = *target;
+        let mem = match memory {
+            Some((_, mem)) => mem,
+            None => {
+                let (var, mem) = entry_memory(function);
+                kept.push((RetLoc::Memory(var), mem));
+                mem
+            }
+        };
         let assumption = assumption(function, convention);
         function.blocks[index].term = Terminator::TailCall {
             site: Box::new(CallSite {

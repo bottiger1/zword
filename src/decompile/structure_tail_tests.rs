@@ -197,6 +197,24 @@ fn a_jump_through_a_pointer_argument_is_a_tail_call() {
     assert_eq!(check_traces("pointer_argument", &ir, &output), 6);
 }
 
+#[test]
+fn a_jump_to_an_argument_in_a_function_without_memory_is_a_tail_call() {
+    // `edi = 3; jmp rsi`, `void f(int, void (*done)(int)) { done(3); }`.
+    let alone = |register: &str| {
+        let three = write("rdi", constant(3));
+        let ir = function(vec![block(0, &[], vec![three, jump_to(register)])]);
+        let output = run(&ir, Some(side("elf", "x86_64")));
+        (text(&output), check_traces("argument_alone", &ir, &output))
+    };
+    let (text, traces) = alone("rsi");
+    assert!(text.contains("(*rsi)(3"), "{text}");
+    assert!(text.contains("/* tail call */"), "{text}");
+    assert_eq!(traces, 6);
+    // RAX is no argument: nothing says what the jump goes to.
+    let (text, _) = alone("rax");
+    assert!(text.contains("__jump_indirect"), "{text}");
+}
+
 /// `autia x16, x17`: authenticate X16 into itself.
 fn authenticate_x16() -> Effect {
     use crate::decompile::ssa_build::tests::slice;

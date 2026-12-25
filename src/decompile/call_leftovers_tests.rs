@@ -180,3 +180,31 @@ fn a_call_through_a_table_is_known_by_its_entry() {
     assert!(!set.left_over(&[], Called::Entry(0x10), 1..4, 0));
     assert!(set.left_over(&[], Called::Entry(0x10), 2..4, 0));
 }
+
+/// `void f(struct s *s, void (*done)(struct s *)) { done(s); done(s); }`: the
+/// second call gets `s` back from the register it was kept in.
+#[test]
+fn a_register_restored_from_a_preserved_one_is_handed_on() {
+    let twice = |keep: &[u8], restore: &[u8]| {
+        let first = [0xff, 0xd7]; // call rdi
+        let bytes = [keep, &first, restore, &[0x48, 0xff, 0xe0]].concat(); // jmp rax
+        code(&[(0x1000, &bytes, &[])])
+    };
+    let keep = [0x48, 0x89, 0xcb]; // mov rbx, rcx
+    let restore = [0x48, 0x89, 0xd9]; // mov rcx, rbx
+    let handed = |code: &Code| code.handed_on(&[], Called::Pointer, &["rcx"]);
+    assert!(handed(&twice(&keep, &restore)));
+    // What the first call left there.
+    assert!(!handed(&twice(&keep, &[])));
+    // mov ecx, ebx: half of it.
+    assert!(!handed(&twice(&keep, &[0x89, 0xd9])));
+    // mov rbx, rdx: another argument.
+    assert!(!handed(&twice(&[0x48, 0x89, 0xd3], &restore)));
+    // A register a call may write: mov rsi, rcx ... mov rcx, rsi.
+    assert!(!handed(&twice(&[0x48, 0x89, 0xce], &[0x48, 0x89, 0xf1])));
+    // Written between the two calls: xor ebx, ebx.
+    assert!(!handed(&twice(
+        &keep,
+        &[&[0x31, 0xdb][..], &restore].concat()
+    )));
+}

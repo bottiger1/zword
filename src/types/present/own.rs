@@ -571,7 +571,8 @@ impl Context<'_> {
                 if wide
                     && !number
                     && self.abi.pointer_size == 8
-                    && !c::render(&ty, "").contains(['(', '['])
+                    && (flow::Stated::to_function(self, &ty)
+                        || !c::render(&ty, "").contains(['(', '[']))
                     && uses
                         .others
                         .iter()
@@ -1440,7 +1441,17 @@ impl Context<'_> {
         // One declaration for each type, in the order of its first name.
         let mut groups: Vec<(String, Vec<String>)> = Vec::new();
         let mut noted = Vec::new();
+        // `int (*v1)(int)` has its name inside the type.
+        let mut functions = Vec::new();
         for (stars, name) in &names {
+            if let Some(retyped) = self.retyped.get(name)
+                && flow::Stated::to_function(self, &retyped.ty)
+            {
+                noted.push(retyped.ty.clone());
+                let shown = c::render(&retyped.ty, &self.display(name));
+                functions.push(format!("{storage}{shown};"));
+                continue;
+            }
             let (spelled, name) = match self.retyped.get(name) {
                 Some(retyped) => {
                     noted.push(retyped.ty.clone());
@@ -1471,6 +1482,7 @@ impl Context<'_> {
         let shown: Vec<String> = groups
             .iter()
             .map(|(ty, names)| format!("{storage}{ty} {};", names.join(", ")))
+            .chain(functions)
             .collect();
         let end = code.trim_end().len();
         replace(edits, text, lead, end, shown.join(" "), "variable");

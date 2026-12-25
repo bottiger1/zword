@@ -224,13 +224,15 @@ pub(crate) enum Callee {
     /// where `table` is what an object begins with whose class has one
     /// there.
     Slot { table: Write, offset: i64 },
+    /// What the value points to: a variable or a global.
+    Pointer(Write),
 }
 
 impl Callee {
     pub(super) fn address(&self) -> Option<u64> {
         match self {
             Callee::At(address) => Some(*address),
-            Callee::Slot { .. } => None,
+            Callee::Slot { .. } | Callee::Pointer(_) => None,
         }
     }
 
@@ -238,11 +240,13 @@ impl Callee {
         match self {
             Callee::At(address) => format!("0x{address:x}"),
             Callee::Slot { offset, .. } => format!("the virtual function at 0x{offset:x}"),
+            Callee::Pointer(_) => "the function pointed to".to_owned(),
         }
     }
 }
 
-/// One call printed in the text, direct or of a virtual function.
+/// One call printed in the text, direct, of a virtual function or through
+/// a pointer.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Call {
     pub callee: Callee,
@@ -533,6 +537,21 @@ impl<'l> Line<'l> {
             }
             _ => None,
         }
+    }
+
+    /// The global `range` reads a pointer from by its address, as the text
+    /// has one with a symbol: `*(uint64_t*)&g /* 0x40f0 */`.
+    fn loaded_global(&self, range: &Range<usize>, pointer_bytes: u64) -> Option<u64> {
+        if pointer_bytes != 8 {
+            return None;
+        }
+        let value = self.text.get(range.clone())?;
+        let place = value.strip_prefix("*(uint64_t*)")?;
+        let place = place.split(" /* 0x").next()?;
+        let start = range.start + "*(uint64_t*)".len();
+        let at = self.address(&(start..start + place.len()))?;
+        let note = &value["*(uint64_t*)".len() + place.len()..];
+        (note.is_empty() || note == format!(" /* 0x{at:x} */")).then_some(at)
     }
 
     /// The global `range` is the address of (`&g`). The token of an address
@@ -1154,6 +1173,7 @@ impl Body {
     /// The callee `(**(uint64_t*)(*(uint64_t*)v + 8))` whose parenthesis
     /// opens at `open`, and where it stands: what an entry of the table an
     /// object begins with points to. `(*t[1])` where `t` holds the table.
+    /// `(*v)` calls what `v` points to.
     fn slot(
         &self,
         line: &Line<'_>,
@@ -1166,8 +1186,16 @@ impl Body {
         };
         // The outermost `*` is the function's own.
         let loaded = whole.start + 1..whole.end;
-        let (table, offset) = self.value(line, loaded, &[], pointer_bytes).loaded()?;
-        Some((open..close + 1, Callee::Slot { table, offset }))
+        let callee = match self.value(line, loaded, &[], pointer_bytes) {
+            value @ (Write::Copy(_) | Write::Global { address: false, .. }) => {
+                Callee::Pointer(value)
+            }
+            value => {
+                let (table, offset) = value.loaded()?;
+                Callee::Slot { table, offset }
+            }
+        };
+        Some((open..close + 1, callee))
     }
 
     /// The sink of a statement `<place> = v;` whose place is a global or
@@ -1281,6 +1309,9 @@ impl Body {
             .find(|&&(start, close, _)| start == range.start && close + 1 == range.end)
         {
             return Write::Result(call);
+        }
+        if let Some(at) = line.loaded_global(&range, pointer_bytes) {
+            return Write::Global { at, address: false };
         }
         // One variable, accessed: the whole value.
         let mut inside = (0..line.tokens.len())
@@ -1604,6 +1635,10 @@ pub(crate) trait Facts {
     }
     /// Whether the member `name` of type `ty` is a pointer to a function of a
     /// known prototype.
+    /// Whether `ty` is a pointer to a function.
+    fn to_function(&self, _ty: &Ty) -> bool {
+        false
+    }
     fn function_pointer(&self, _ty: &Ty, _name: &str) -> bool {
         false
     }
@@ -1724,6 +1759,12 @@ impl Solver<'_, '_> {
         self.facts.travels(ty) || self.numbers.is_some() && self.facts.to_number(ty)
     }
 
+    /// Whether the type `ty` of the member `name` is looked for: a table of
+    /// virtual functions does not say what it points to.
+    fn loaded(&self, ty: &Ty, name: &str) -> bool {
+        self.wanted(ty) && (!self.facts.to_function(ty) || self.facts.function_pointer(ty, name))
+    }
+
     fn seed(&mut self, index: usize) -> Option<Fact> {
         if let Some(known) = self.seeds.get(&index) {
             return known.clone();
@@ -1744,6 +1785,19 @@ impl Solver<'_, '_> {
         let count = (!site.open).then_some(site.args.len());
         let callee = match &site.callee {
             Callee::At(address) => *address,
+            Callee::Pointer(value) => {
+                let (pointer, of) = self.called_pointer(value, found, line)?;
+                let ty = self
+                    .facts
+                    .pointed_param(&pointer, index, count)
+                    .filter(|ty| self.facts.travels(ty))?;
+                return Some(Fact {
+                    ty,
+                    chain: of
+                        .then(format!("passed as argument {} of it", index + 1))
+                        .chain,
+                });
+            }
             // By what the object is found to be so far.
             Callee::Slot { table, offset } => {
                 if let Some((member, of)) = self.member_function(table, *offset, found, line) {
@@ -1811,12 +1865,35 @@ impl Solver<'_, '_> {
             .then(|| (ty, table.then(format!("calls member {name}"))))
     }
 
+    /// The type of the pointer to a function that `value`, a variable or a
+    /// global, is, and where it comes from.
+    fn called_pointer(&mut self, value: &Write, found: &Found, line: usize) -> Option<(Ty, Fact)> {
+        let Evaluated::Typed(pointer) = self.evaluate(value, found, line) else {
+            return None;
+        };
+        let ty = pointer.ty.clone();
+        self.facts
+            .function_pointer(&ty, "")
+            .then(|| (ty, pointer.then("is called".to_owned())))
+    }
+
     fn result(&mut self, call: usize, found: &Found, line: usize) -> Option<Fact> {
         if let Some(known) = self.callee_returns.get(&call) {
             return known.clone();
         }
         let callee = match &self.body.calls[call].callee {
             Callee::At(address) => *address,
+            Callee::Pointer(value) => {
+                let (pointer, of) = self.called_pointer(value, found, line)?;
+                let ty = self
+                    .facts
+                    .pointed_return(&pointer)
+                    .filter(|ty| self.facts.travels(ty))?;
+                return Some(Fact {
+                    ty,
+                    chain: of.then("holds its result".to_owned()).chain,
+                });
+            }
             slot @ Callee::Slot { table, offset } => {
                 if let Some((member, of)) = self.member_function(table, *offset, found, line) {
                     let ty = self
@@ -1967,7 +2044,7 @@ impl Solver<'_, '_> {
                     return self.evaluate(&load, found, line);
                 };
                 match self.facts.member(&fact.ty, *offset, self.pointer_bytes) {
-                    Some((ty, name)) if self.wanted(&ty) => Evaluated::Typed(Fact {
+                    Some((ty, name)) if self.loaded(&ty, &name) => Evaluated::Typed(Fact {
                         ty,
                         chain: fact.then(format!("member {name} of {base}")).chain,
                     }),
@@ -1980,6 +2057,7 @@ impl Solver<'_, '_> {
                 };
                 let mut fact = fact.clone();
                 let mut of = base.clone();
+                let mut last = String::new();
                 for offset in offsets {
                     let Some((ty, name)) = self.facts.member(&fact.ty, *offset, self.pointer_bytes)
                     else {
@@ -1989,9 +2067,10 @@ impl Solver<'_, '_> {
                         ty,
                         chain: fact.then(format!("member {name} of {of}")).chain,
                     };
+                    last.clone_from(&name);
                     of = name;
                 }
-                if self.wanted(&fact.ty) {
+                if self.loaded(&fact.ty, &last) {
                     Evaluated::Typed(fact)
                 } else {
                     Evaluated::Unknown
@@ -2219,7 +2298,7 @@ impl Solver<'_, '_> {
                 Callee::Slot { table, offset } => {
                     (self.body.object(table)? == Write::Copy(name.to_owned())).then_some(*offset)
                 }
-                Callee::At(_) => None,
+                Callee::At(_) | Callee::Pointer(_) => None,
             })
             .collect();
         let reads = |fact: &Fact| {
@@ -3212,6 +3291,10 @@ pub(crate) trait Stated {
     fn pointed_function(&self, _ty: &Ty, _name: &str) -> Option<super::model::Signature> {
         None
     }
+    /// See [`Facts::to_function`].
+    fn to_function(&self, _ty: &Ty) -> bool {
+        false
+    }
 }
 
 /// Solves functions together (see the module documentation).
@@ -3539,6 +3622,10 @@ impl Facts for Function<'_, '_> {
     fn virtual_return(&self, pointer: &Ty, offset: i64) -> Option<Ty> {
         let stated = &self.propagator.stated;
         stated.result(&stated.virtual_function(pointer, offset)?)
+    }
+
+    fn to_function(&self, ty: &Ty) -> bool {
+        self.propagator.stated.to_function(ty)
     }
 
     fn function_pointer(&self, ty: &Ty, name: &str) -> bool {

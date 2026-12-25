@@ -466,6 +466,8 @@ struct Context<'a> {
     decls: HashMap<String, flow::Decl>,
     /// The parameters the function's text declares, by register.
     header_params: Vec<String>,
+    /// The header is that of the prototype, with every parameter it has.
+    whole_header: bool,
     /// The struct-types layer's structures of the function, by name.
     structs: fields::LocalStructs,
     /// What the set states of the function's variables (`vars` before
@@ -1471,6 +1473,7 @@ fn apply_under(
         global_names: HashMap::new(),
         decls: HashMap::new(),
         header_params: Vec::new(),
+        whole_header: false,
         structs: fields::LocalStructs::new(),
         stated: HashMap::new(),
         typed_params: Vec::new(),
@@ -1803,6 +1806,7 @@ fn apply_under(
             && let Some(edit) = context.header(line, name.as_deref(), sig)
         {
             header_done = true;
+            context.whole_header = true;
             header_line = Some(edits.len());
             context.plan_byte_pointers(function);
             context.float_result = context.float_result(sig);
@@ -1892,6 +1896,7 @@ fn apply_under(
                 context.no_result(line, last, known, &mut line_edits);
             }
             context.returned_members(&line.text, &members, &mut line_edits);
+            context.system_v_arguments(&line.text, &members, &mut line_edits);
         }
         places.push(context.places.take());
         arguments.push(context.enum_arguments.take());
@@ -11416,6 +11421,11 @@ impl flow::Stated for Context<'_> {
             .map(|function| function.signature)
     }
 
+    fn to_function(&self, ty: &Ty) -> bool {
+        matches!(self.strip(ty), Ty::Pointer { to, .. }
+            if matches!(self.strip(&to), Ty::Function(_)))
+    }
+
     fn pointed_function(&self, ty: &Ty, name: &str) -> Option<Signature> {
         self.function_pointed(ty, name)
     }
@@ -11449,6 +11459,9 @@ impl flow::Stated for Context<'_> {
             return false;
         };
         let mut to = *to;
+        if matches!(self.strip(&to), Ty::Function(_)) {
+            return true;
+        }
         for _ in 0..4 {
             match self.strip(&to) {
                 Ty::Named {

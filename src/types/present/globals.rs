@@ -180,7 +180,7 @@ fn own_name(name: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
-fn names(set: &AnnotationSet) -> Arc<Names> {
+pub(super) fn names(set: &AnnotationSet) -> Arc<Names> {
     set.memo("types.placed_names", || {
         let index = |kind: &str| {
             set.kind(kind)
@@ -688,7 +688,7 @@ impl Context<'_> {
         }
     }
 
-    fn name_at(&self, start: u64, index: &Names) -> Option<String> {
+    pub(super) fn name_at(&self, start: u64, index: &Names) -> Option<String> {
         match index.globals.get(&start) {
             Some(named) => Some(named.name.clone()),
             None => self.globals.get(&start)?.name.clone(),

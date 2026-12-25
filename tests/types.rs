@@ -6133,3 +6133,75 @@ fn a_name_changes_nothing_else_in_the_text() {
     // Where the declaration stays, the casts are what makes it right.
     assert!(converted > 0);
 }
+
+/// `typed_pointers`: a call through a parameter, a global, a table behind one
+/// or a local copy is one of the type the debug information gives the
+/// pointer, with what that lists, in its order.
+#[test]
+fn a_call_through_a_typed_pointer_passes_what_its_type_lists() {
+    let scratch = fixtures::Scratch::new("types-pointers");
+    for (at, text) in both_images(&scratch.0, "pointers").into_iter().enumerate() {
+        let elf = at == 1;
+        for (function, call) in [
+            ("by_parameter", "search(item, (uint32_t)item->count)"),
+            ("by_table", "g_table->find(item, 3)"),
+            ("by_local", "v1(item, (uint32_t)key + 1)"),
+            ("any_number", ", (uint32_t)item->id, (uint32_t)item->count"),
+            // System V lists numbers after the integers: `by` is in XMM0,
+            // where the caller received it. No integer of the caller goes on.
+            ("handed_number", "scale(0xe, "),
+            ("number_alone", "curve(/*double*/ (double)item->low"),
+        ] {
+            let shown = text(function);
+            assert!(shown.contains(call), "{function}: {shown}");
+            assert!(!shown.contains("(*(uint64_t)"), "{function}: {shown}");
+        }
+        let number = text("handed_number");
+        let handed = if elf {
+            "scale(0xe, by)"
+        } else {
+            "scale(0xe, /*xmm1*/ by)"
+        };
+        assert!(number.contains(handed), "{number}");
+        assert!(!text("number_alone").contains("curve(item"), "{elf}");
+        // An `int` may not overflow, where the machine's number wraps.
+        let product = text("wrapped");
+        assert!(product.contains("search(item, (uint32_t)key)"), "{product}");
+        for call in ["search(item", "g_table->find(item, 1)"] {
+            for (at, _) in product.match_indices(call) {
+                let whole = product[..at].ends_with(" = ");
+                assert!(whole || product[..at].ends_with("(uint32_t)"), "{product}");
+            }
+        }
+        // What converts an argument stays with it.
+        let converted = text("converted");
+        let blend = if elf {
+            "blend((uint8_t)((uint32_t)part != 0), by, "
+        } else {
+            "blend(((uint32_t)part != 0), /*xmm1*/ by, (uint8_t)part)"
+        };
+        assert!(converted.contains(blend), "{converted}");
+        // The copy is declared as what it is.
+        let local = text("by_local");
+        let convention = if elf { "" } else { "__cdecl " };
+        let copy = format!("int ({convention}*v1)(struct Item *, int) = g_table->find;");
+        assert!(local.contains(&copy), "{local}");
+        // Which member of the union it calls is not known, and an integer has
+        // no type to call it by.
+        assert!(
+            text("either").contains("(*one->find)("),
+            "{}",
+            text("either")
+        );
+        let integer = text("no_pointer");
+        assert!(integer.contains("(*(uint64_t)address)("), "{integer}");
+        if !elf {
+            let global = text("by_global");
+            assert!(
+                global.contains("(__cdecl *v1)(struct Item *, int) = g_hook;")
+                    && global.contains("v1(item, 7)"),
+                "{global}"
+            );
+        }
+    }
+}

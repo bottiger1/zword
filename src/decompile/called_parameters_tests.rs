@@ -1,0 +1,106 @@
+use super::super::guesses::{Candidate, Guesses, apply};
+
+fn readable(text: &str) -> (String, usize) {
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let guesses = apply(&mut lines, true, &Guesses::default());
+    (lines.join("\n"), guesses.count(Candidate::CalledParameter))
+}
+
+/// `int f(int (*visit)(struct item *, int), struct item *i)
+/// { return visit(i, 3) + 1; }`
+#[test]
+fn a_called_parameter_is_a_pointer_to_a_function_of_what_its_call_lists() {
+    let (text, count) = readable(
+        "uint64_t f(uint64_t rcx, uint64_t rdx) {\n\
+         \x20   return (uint32_t)(*rcx)(rdx, 3) + 1;\n\
+         }",
+    );
+    assert_eq!(count, 1, "{text}");
+    assert!(
+        text.contains("uint64_t f(uint64_t (*rcx)(uint64_t, uint64_t) /*~*/, uint64_t rdx) {"),
+        "{text}"
+    );
+    assert!(text.contains("(called parameter 1)"), "{text}");
+}
+
+#[test]
+fn a_call_whose_result_nothing_reads_is_of_a_function_that_gives_none() {
+    let (text, _) = readable(
+        "void f(uint64_t rcx, uint64_t rdx) {\n\
+         \x20   if (rdx != 0) (*rdx)(rcx);\n\
+         \x20   g(rdx, 1);\n\
+         }",
+    );
+    assert!(text.contains("void (*rdx)(uint64_t) /*~*/) {"), "{text}");
+    let (text, _) = readable(
+        "void f(uint64_t rcx) {\n\
+         \x20   uint64_t v1 = (*rcx)(\"n=%d\");\n\
+         \x20   return /*~ v1 */;\n\
+         }",
+    );
+    assert!(text.contains("f(void (*rcx)(uint64_t) /*~*/) {"), "{text}");
+    // A conversion is no condition.
+    let (text, _) = readable(
+        "void f(uint64_t rcx) {\n\
+         \x20   if ((uint32_t)(*rcx)()) g();\n\
+         }",
+    );
+    assert!(text.contains("f(uint64_t (*rcx)(void) /*~*/) {"), "{text}");
+}
+
+#[test]
+fn numbers_a_call_passes_and_gives_are_in_the_prototype() {
+    let (text, _) = readable(
+        "float f(uint64_t rcx, float xmm1) {\n\
+         \x20   float v1 = (*rcx)(/*float*/ xmm1, 2) /*~*/;\n\
+         \x20   return v1 + v1;\n\
+         }",
+    );
+    assert!(
+        text.contains("f(float (*rcx)(float, uint64_t) /*~*/, float xmm1)"),
+        "{text}"
+    );
+}
+
+/// The text does not know what such calls pass: the prototype says nothing
+/// of its parameters.
+#[test]
+fn a_call_with_arguments_not_known_leaves_the_list_open() {
+    for call in [
+        "(*rcx)(?);",
+        "(*rcx)(1, /*?*/ rdx);",
+        "(*rcx)(1);\n    (*rcx)(1, 2);",
+        "(*rcx)(1, 2);\n    (*rcx)(1);\n    (*rcx)(1);",
+    ] {
+        let (text, count) = readable(&format!("void f(uint64_t rcx) {{\n    {call}\n}}"));
+        assert_eq!(count, 1, "{text}");
+        assert!(text.contains("void f(void (*rcx)() /*~*/) {"), "{text}");
+    }
+}
+
+#[test]
+fn a_parameter_that_is_a_number_or_not_called_itself_stays() {
+    for body in [
+        // What it points to is called.
+        "(**rcx)(1);",
+        "(*rcx[2])(rcx);",
+        // Written over: not the parameter that is called.
+        "rcx = g();\n    (*rcx)(1);",
+        // Computed with.
+        "(*rcx)(rcx & 0xff);",
+        "(*rcx)(1);\n    v1 = (uint32_t)rcx;",
+        "(*rcx)(1);\n    v1 = rcx + 8;",
+        // Two registers of a result are of no type of C.
+        "v1 = (*rcx)(1);\n    v2 = __result_rdx();",
+        // Only in a comment.
+        "g(1 /* (*rcx)(1) */);",
+        "g(rcx);",
+    ] {
+        let (text, count) = readable(&format!("void f(uint64_t rcx) {{\n    {body}\n}}"));
+        assert_eq!(count, 0, "{text}");
+        assert!(text.contains("void f(uint64_t rcx) {"), "{text}");
+    }
+    // It has a name, so a type somebody gave it.
+    let (_, count) = readable("void f(uint64_t handle) {\n    (*handle)(1);\n}");
+    assert_eq!(count, 0);
+}

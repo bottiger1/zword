@@ -4174,7 +4174,7 @@ fn code_pointer(function: &Function, target: ValueId) -> bool {
 
 /// The memory variable and its value at entry, added when the function has
 /// neither.
-fn entry_memory(function: &mut Function) -> (VarId, ValueId) {
+pub(super) fn entry_memory(function: &mut Function) -> (VarId, ValueId) {
     entry_value(function, Variable::Memory, 0, Class::Mem)
 }
 

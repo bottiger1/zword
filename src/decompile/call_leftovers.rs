@@ -78,6 +78,8 @@ pub(crate) enum Called {
     /// The function whose address stands so many bytes into a table, which
     /// is a virtual call.
     Entry(i64),
+    /// What a variable or a global points to.
+    Pointer,
 }
 
 impl Called {
@@ -86,18 +88,44 @@ impl Called {
     pub(super) fn called_by(self, instruction: &Instruction) -> bool {
         match self {
             Called::Function(address) => instruction.near_branch_target() == address,
+            Called::Pointer => indirect(instruction),
             Called::Entry(offset) => {
-                let indirect = matches!(
-                    instruction.flow_control(),
-                    FlowControl::IndirectCall | FlowControl::IndirectBranch
-                );
-                indirect
+                indirect(instruction)
                     && (instruction.op0_kind() != OpKind::Memory
                         || !instruction.is_ip_rel_memory_operand()
                             && instruction.memory_displacement64() == offset.cast_unsigned())
             }
         }
     }
+}
+
+/// The registers a function leaves as they were in every calling convention
+/// of x86-64.
+const PRESERVED: [Register; 6] = [
+    Register::RBX,
+    Register::RBP,
+    Register::R12,
+    Register::R13,
+    Register::R14,
+    Register::R15,
+];
+
+/// The register whole of which `instruction` copies to `register`.
+fn copied(instruction: &Instruction, register: Register) -> Option<Register> {
+    (instruction.mnemonic() == iced_x86::Mnemonic::Mov
+        && instruction.op0_kind() == OpKind::Register
+        && instruction.op1_kind() == OpKind::Register
+        && instruction.op0_register() == register
+        && instruction.op1_register().is_gpr64())
+    .then(|| instruction.op1_register())
+}
+
+/// Whether `instruction` calls or jumps to what a pointer says.
+fn indirect(instruction: &Instruction) -> bool {
+    matches!(
+        instruction.flow_control(),
+        FlowControl::IndirectCall | FlowControl::IndirectBranch
+    )
 }
 
 /// What an instruction does with a register.
@@ -330,29 +358,34 @@ impl Code {
         found
     }
 
-    /// Whether no way from the entry to instruction `index` of the block at
-    /// `start` calls anything or writes `register`.
+    /// Whether `register` holds what it held at the entry before instruction
+    /// `index` of the block at `start`, whatever way led there: nothing
+    /// wrote it since, or it was copied back from a register that every
+    /// function preserves (`mov rbx, rcx` ... `mov rcx, rbx`).
     fn received(&self, register: Register, start: u64, index: usize) -> bool {
         let mut seen = HashSet::new();
-        let mut work = vec![(start, index)];
-        while let Some((at, end)) = work.pop() {
+        let mut work = vec![(start, index, register)];
+        while let Some((at, end, mut held)) = work.pop() {
             let Some(block) = self.blocks.get(&at) else {
                 return false;
             };
-            if block[..end]
-                .iter()
-                .any(|instruction| calls(instruction) || used(instruction, register).writes)
-            {
-                return false;
+            for instruction in block[..end].iter().rev() {
+                if let Some(from) = copied(instruction, held) {
+                    held = from;
+                } else if calls(instruction) && !PRESERVED.contains(&held)
+                    || used(instruction, held).writes
+                {
+                    return false;
+                }
             }
             let before = self.before.get(&at).map_or(&[][..], Vec::as_slice);
-            if before.is_empty() && at != self.entry {
+            if at == self.entry && held != register || before.is_empty() && at != self.entry {
                 return false;
             }
             for &previous in before {
-                if seen.insert(previous) {
+                if seen.insert((previous, held)) {
                     let length = self.blocks.get(&previous).map_or(0, Vec::len);
-                    work.push((previous, length));
+                    work.push((previous, length, held));
                 }
             }
         }
