@@ -193,6 +193,18 @@ fn a_number_missing_beside_one_that_is_shown_is_noted() {
         }
         let text = text("ignored_after", true, readable);
         assert!(text.contains("; the call shows 2 */"), "{text}");
+        // Of `six(x, y, 7, w, 1, 2.0f)`, a list with a `?` for a register
+        // that is not known does not count it.
+        let text = self::text("first_two_received", true, readable);
+        let line = text.lines().find(|line| line.contains("six(")).unwrap();
+        for (list, shown) in [("six(/*xmm0*/ ?, /*xmm1*/ ?, 7)", 1), ("six(x, y, 7)", 3)] {
+            if line.contains(list) {
+                let note =
+                    format!("{list} /* the prototype has 6 parameters; the call shows {shown} */");
+                assert!(line.contains(&note), "{text}");
+            }
+        }
+        assert!(line.contains("; the call shows "), "{text}");
     }
 }
 
@@ -225,6 +237,13 @@ fn a_structure_passed_on_the_stack_is_not_missing_silently() {
             assert!(said, "{function} {readable}\n{text}");
         }
     }
+    // The object and eight numbers are in the list; what other registers hold
+    // is a note there and no argument.
+    let text = by_value("virtual_nine", true);
+    assert!(
+        text.contains("the prototype has 10 parameters; the call shows 9 */"),
+        "{text}"
+    );
     for function in ["member_small", "virtual_small"] {
         let text = by_value(function, false);
         assert!(!text.contains("the call shows"), "{text}");

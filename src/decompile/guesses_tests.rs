@@ -2,7 +2,7 @@
 
 use serde_json::json;
 
-use super::guesses::{Candidate, Guesses, apply, apply_answer};
+use super::guesses::{Candidate, Guesses, apply, apply_answer, shown_arguments, shows_fewer};
 
 fn lines(text: &str) -> Vec<String> {
     text.lines().map(str::to_owned).collect()
@@ -671,6 +671,33 @@ fn a_table_pointer_that_goes_is_not_counted_as_shown() {
         ),
         "{text}"
     );
+}
+
+/// Neither a `?` behind the note of its register nor the registers a note
+/// names as only possible are arguments the call shows; a literal's commas
+/// and brackets are none of the list's.
+#[test]
+fn only_arguments_with_a_value_are_counted_as_shown() {
+    for (list, shown) in [
+        ("()", 0),
+        ("(?)", 0),
+        ("(/*xmm0*/ ?, /*xmm1*/ ?, 7)", 1),
+        ("(v, d, 2.0 /* rsi, rdx=0x40? */)", 3),
+        ("( /* rcx=v1? */)", 0),
+        ("(\"a), ?\", g(1, ?)[2], ',')", 3),
+    ] {
+        assert_eq!(shown_arguments(list, 0), Some(shown), "{list}");
+    }
+    assert_eq!(shown_arguments("(a, b", 0), None);
+    assert_eq!(shown_arguments("f(a)", 0), None);
+    assert_eq!(
+        shows_fewer("1 parameter", Some(0)),
+        "/* the prototype has 1 parameter; the call shows 0 */"
+    );
+    // Not known, or no fewer: no number.
+    let unknown = "/* the arguments shown could not be checked against the prototype */";
+    assert_eq!(shows_fewer("3 parameters", None), unknown);
+    assert_eq!(shows_fewer("3 parameters", Some(3)), unknown);
 }
 
 /// With the object's type loaded the call names its function; the table in

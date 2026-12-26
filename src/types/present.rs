@@ -112,6 +112,8 @@ mod stack;
 mod strings;
 mod sums;
 mod virtuals;
+
+pub(crate) use members::UNCHECKED;
 pub(crate) mod wide;
 
 /// One replacement of a byte range of a stored line.
@@ -2192,6 +2194,10 @@ fn apply_under(
             }
         }
     }
+    // The other edits of a list are made now.
+    for (line, edits) in lines.iter().zip(&mut edits) {
+        context.recount_shown(&line.text, edits);
+    }
     let mut substitutions = Vec::new();
     let mut count = 0;
     let mut seen = std::collections::BTreeSet::new();
@@ -2465,9 +2471,10 @@ fn noted_registers(text: &str) -> usize {
         .map_or(0, |note| note.split(", ").count())
 }
 
-/// How many arguments the call whose list starts at `after` lists, with the
-/// registers a note after them names ([`noted_registers`]), and whether it
-/// may take more (`?`), which is not counted.
+/// How many places the call whose list starts at `after` may pass arguments
+/// in: those it lists, with the registers a note after them names
+/// ([`noted_registers`]), and whether it may take more (`?`), which is not
+/// counted. How many arguments it shows is [`guesses::shown_arguments`].
 fn listed_arguments(text: &str, after: usize) -> Option<(usize, bool)> {
     let (spans, close) = argument_list(text, after)?;
     let &(from, to) = spans.last()?;
@@ -5892,16 +5899,9 @@ impl Context<'_> {
             // an XMM register or a value in a stack slot may be missing
             // in the text, and a `?` stands for any count.
             text: if callee.is_some() {
-                let unknown = (spans[..listed].iter())
-                    .filter(|&&(from, to)| {
-                        more(text[from..to].split("/*").next().unwrap_or_default())
-                    })
-                    .count();
-                format!(
-                    " /* the prototype has {} parameters; the call shows {} */",
-                    params.len(),
-                    count - unknown
-                )
+                let shown = self.shown_with(text, (after, close), out);
+                let parameters = format!("{} parameters", params.len());
+                format!(" {}", guesses::shows_fewer(&parameters, shown))
             } else {
                 format!(" /* {} */", members::UNCHECKED)
             },

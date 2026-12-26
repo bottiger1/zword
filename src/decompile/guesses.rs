@@ -485,6 +485,9 @@ pub fn apply_framed_with(
             Candidate::PositionRegister,
             position_registers(lines, convention),
         );
+        for line in lines.iter_mut().filter(|line| !line.starts_with("//")) {
+            recount_shown(line);
+        }
         guesses.add(
             Candidate::CalledParameter,
             super::called_parameters::apply(lines),
@@ -1496,31 +1499,84 @@ fn table_call(
             .chain(noted)
             .map(|argument| format!(", {argument}"))
             .collect::<String>();
-        let gone = plain[position..]
-            .iter()
-            .filter(|argument| argument.trim() != "?")
-            .count();
         return Some(format!(
             "{}({kept} /*~ not passed: table pointer {table}{past} */{}",
             &line[..open],
-            shows_fewer(&line[close..], gone)
+            &line[close..]
         ));
     }
 }
 
-/// `rest`, a line from the `)` of a call on, where the note that counts the
-/// arguments shown (`; the call shows 3 */`) counts `gone` fewer.
-fn shows_fewer(rest: &str, gone: usize) -> String {
-    const NOTE: &str = ") /* the prototype has ";
-    const SHOWS: &str = "; the call shows ";
-    rest.strip_prefix(NOTE)
-        .and_then(|note| {
-            let at = note.find(SHOWS)? + SHOWS.len();
-            let end = at + note[at..].find(" */")?;
-            let shown = note[at..end].parse::<usize>().ok()?.checked_sub(gone)?;
-            Some(format!("{NOTE}{}{shown}{}", &note[..at], &note[end..]))
+/// How many arguments the call whose list `line` opens at `open` shows with
+/// a value: not a `?`, and not the registers a note names as only possible
+/// (`f(v1 /* rdx=2? */)`). None where the list cannot be told. Every note
+/// that says how many a call shows has its number from here.
+pub(crate) fn shown_arguments(line: &str, open: usize) -> Option<usize> {
+    let ranges = code_ranges(line);
+    if line.as_bytes().get(open) != Some(&b'(') || !in_code(&ranges, open) {
+        return None;
+    }
+    let close = closing(line, open, &ranges)?;
+    let shown = arguments(line, open, close, &ranges)
+        .into_iter()
+        .filter(|argument| {
+            let value = without_notes(argument);
+            !matches!(value.trim(), "" | "?")
         })
-        .unwrap_or_else(|| rest.to_owned())
+        .count();
+    Some(shown)
+}
+
+/// Where the list that the `)` at `close` of `line` ends begins.
+pub(crate) fn opening(line: &str, close: usize) -> Option<usize> {
+    let ranges = code_ranges(line);
+    (0..close)
+        .rev()
+        .filter(|&open| line.as_bytes()[open] == b'(' && in_code(&ranges, open))
+        .find(|&open| closing(line, open, &ranges) == Some(close))
+}
+
+/// The note on a call that shows fewer arguments than its function has
+/// `parameters` (`4 parameters`); the one that gives no number where `shown`
+/// is not known or not fewer.
+pub(crate) fn shows_fewer(parameters: &str, shown: Option<usize>) -> String {
+    let count = parameters.split(' ').next().and_then(|n| n.parse().ok());
+    match shown.zip(count) {
+        Some((shown, count)) if shown < count => {
+            format!("/* the prototype has {parameters}; the call shows {shown} */")
+        }
+        _ => format!("/* {} */", crate::types::present::UNCHECKED),
+    }
+}
+
+/// Counts anew what the calls of `line` show where a note says how many that
+/// are: a guess may have taken an argument out of the list, or put one in.
+fn recount_shown(line: &mut String) {
+    const NOTE: &str = "/* the prototype has ";
+    let mut from = 0;
+    while let Some(at) = line[from..].find(NOTE).map(|at| from + at) {
+        from = at + NOTE.len();
+        let Some(end) = line[at..].find("*/").map(|end| at + end + 2) else {
+            return;
+        };
+        let note = &line[from..end];
+        let Some((parameters, _)) = note.split_once("; the call shows ") else {
+            continue;
+        };
+        let ranges = code_ranges(line);
+        // The list ends before the note, or before other notes.
+        let close = line[..at]
+            .char_indices()
+            .rev()
+            .find(|&(place, c)| in_code(&ranges, place) && !c.is_whitespace())
+            .filter(|&(_, c)| c == ')')
+            .map(|(place, _)| place);
+        let shown = close
+            .and_then(|close| opening(line, close))
+            .and_then(|open| shown_arguments(line, open));
+        let note = shows_fewer(parameters, shown);
+        line.replace_range(at..end, &note);
+    }
 }
 
 /// The readable guess of which register a Microsoft x64 position whose

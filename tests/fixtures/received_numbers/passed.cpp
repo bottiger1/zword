@@ -76,3 +76,12 @@ API float fewer(Dial *d) {
     typedef float (*Short)(Dial *, float);
     return (*(Short **)d)[0](d, 0) + 3.0f;
 }
+
+// Two numbers handed on in the registers they came in, before others.
+NI extern "C" int six(float, float, int k, float, int, float) {
+    for (int i = 4; i < 64; i++)
+        if (table[i] > table[i - 1])
+            table[i - 1] = ++counted;
+    return counted;
+}
+API int first_two_received(float x, float y, float, float w) { return six(x, y, 7, w, 1, 2.0f) + 1; }

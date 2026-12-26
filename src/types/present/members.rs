@@ -18,6 +18,7 @@ use super::{
 };
 use crate::annotations::inferred_names::group;
 use crate::decompile::SourceLine;
+use crate::decompile::guesses;
 use crate::decompile::tokens::{EntityRef, TokenKind};
 use crate::types::flow::{self, Read, ResultUse};
 use crate::types::model::{DefKind, Encoding, Signature, Ty};
@@ -44,7 +45,7 @@ const MAYBE_FLOAT_MEMBER: &str = "whether an integer is taken from a call throug
 
 /// What is said where neither the code nor the text tells whether a call
 /// passes what the prototype takes.
-pub(super) const UNCHECKED: &str = "the arguments shown could not be checked against the prototype";
+pub(crate) const UNCHECKED: &str = "the arguments shown could not be checked against the prototype";
 
 /// The same of a call through a variable or a global.
 const VOID_POINTER: &str = "a value is taken from a call through a pointer whose prototype \
@@ -733,20 +734,50 @@ impl Context<'_> {
             .unwrap_or_default()
             .iter()
             .any(|&(from, to)| super::more(&text[from..to]));
-        if let Some((listed, false)) = listed_arguments(text, after)
-            && !open
-            && (listed < count || self.passes_in_memory(signature))
-        {
+        let shown = self.shown_with(text, (after, close), edits);
+        if !open && (shown.is_none_or(|shown| shown < count) || self.passes_in_memory(signature)) {
             // Where an object goes by value hangs on more than its members.
-            if !by_slot || self.hidden_return(signature) != Ok(None) || !self.placeable(signature) {
-                self.note_after(close + 1, format!(" /* {UNCHECKED} */"), edits);
-                return;
-            }
-            let plural = if count == 1 { "" } else { "s" };
-            let note = format!(
-                " /* the prototype has {count} parameter{plural}; the call shows {listed} */"
-            );
-            self.note_after(close + 1, note, edits);
+            let sure =
+                by_slot && self.hidden_return(signature) == Ok(None) && self.placeable(signature);
+            let parameters = format!("{count} parameter{}", if count == 1 { "" } else { "s" });
+            let note = guesses::shows_fewer(&parameters, shown.filter(|_| sure));
+            self.note_after(close + 1, format!(" {note}"), edits);
+        }
+    }
+
+    /// How many arguments the list of `text` between the parentheses `open`
+    /// and `close` shows with `edits` made ([`guesses::shown_arguments`]).
+    pub(super) fn shown_with(
+        &self,
+        text: &str,
+        (open, close): (usize, usize),
+        edits: &[LineEdit],
+    ) -> Option<usize> {
+        // What is inserted before the list or behind it is none of it.
+        let mut edits = edits.to_vec();
+        edits.sort_by_key(|edit| (edit.start, edit.end));
+        let list = edited(text, (open + 1, close), &edits)?;
+        guesses::shown_arguments(&format!("({list})"), 0)
+    }
+
+    /// Counts anew the arguments the notes of [`guesses::shows_fewer`] among
+    /// `edits` give, once all edits of `text` are known: a later one may show
+    /// that what is in a register is not known (`/*xmm0*/ ?`).
+    pub(super) fn recount_shown(&self, text: &str, edits: &mut [LineEdit]) {
+        for index in 0..edits.len() {
+            let Some((parameters, _)) = edits[index]
+                .text
+                .strip_prefix(" /* the prototype has ")
+                .and_then(|note| note.split_once("; the call shows "))
+            else {
+                continue;
+            };
+            let shown = edits[index]
+                .start
+                .checked_sub(1)
+                .and_then(|close| Some((guesses::opening(text, close)?, close)))
+                .and_then(|list| self.shown_with(text, list, edits));
+            edits[index].text = format!(" {}", guesses::shows_fewer(parameters, shown));
         }
     }
 
