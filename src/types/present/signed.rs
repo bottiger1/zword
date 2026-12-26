@@ -345,6 +345,8 @@ impl Context<'_> {
             }
         }
         let mut stated = HashMap::new();
+        // Shown as the same number by another name: the declaration's wins.
+        let mut same = HashSet::new();
         for (name, ty) in signature.iter().flat_map(|signature| &signature.params) {
             let name = crate::ident::display(name);
             let Some(parameter) = parameters.iter().find(|parameter| parameter.name == name) else {
@@ -354,10 +356,29 @@ impl Context<'_> {
                 said.roots.insert(name.into_owned(), ty.clone());
                 continue;
             };
-            if signs::int(&parameter.ty).is_some_and(|shown| shown != int) {
-                stated.insert(name.into_owned(), int);
+            match signs::int(&parameter.ty) {
+                Some(shown) if shown != int => {
+                    stated.insert(name.into_owned(), int);
+                }
+                Some(_) => {
+                    same.insert(name.into_owned());
+                }
+                None => {}
             }
         }
+        // Nothing but the code says that these are signed.
+        let used = (parameters.iter())
+            .filter(|parameter| parameter.ty == "int32_t")
+            .filter(|parameter| {
+                !(signature.iter())
+                    .flat_map(|signature| &signature.params)
+                    .any(|(name, ty)| {
+                        crate::ident::display(name) == parameter.name
+                            && matches!(self.said(ty), Type::Int(_))
+                    })
+            })
+            .map(|parameter| parameter.name.clone())
+            .collect();
         for (index, (from, open), callee) in called_names(lines, edits, &texts, header + 1) {
             said.callees
                 .entry(texts[index].text[from..open].to_owned())
@@ -403,16 +424,17 @@ impl Context<'_> {
                 })
                 .collect(),
             stated,
+            used,
             wrapping: signed.keys().map(|&name| name.to_owned()).collect(),
         };
         let (written, restated) = signs::settle(&text, &said);
         for (index, new) in written {
             out.insert(text.lines[index].to_owned(), new);
         }
-        if !restated.is_empty() {
+        if !restated.is_empty() || !same.is_empty() {
             let mut new = head.clone();
             for parameter in parameters.iter().rev() {
-                if restated.contains(&parameter.name)
+                if (restated.contains(&parameter.name) || same.contains(&parameter.name))
                     && let Some((_, ty)) = signature
                         .iter()
                         .flat_map(|signature| &signature.params)
@@ -422,7 +444,9 @@ impl Context<'_> {
                     new.replace_range(parameter.from..parameter.to, &declared);
                 }
             }
-            out.insert(head, new);
+            if new != head {
+                out.insert(head, new);
+            }
         }
         self.write_signs(&out, lines, edits);
         out

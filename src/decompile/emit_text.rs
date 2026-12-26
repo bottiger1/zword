@@ -33,6 +33,7 @@ mod lanes;
 #[path = "emit_text_vector.rs"]
 mod vector;
 
+pub(crate) use float::signed_conversion;
 use serde::Serialize;
 
 use crate::ir::{
@@ -1945,11 +1946,15 @@ impl Printer<'_> {
     ) {
         let value = self.function.value(id);
         let casts = self.infix_casts(id, left.0, right.0);
-        self.operand_as(line, left.0, value.bits, casts.0, left.1);
+        let suffix = casts == (true, false) && self.unsigned_right(id, left.0, right.0);
+        self.operand_as(line, left.0, value.bits, casts.0 && !suffix, left.1);
         line.text.push(' ');
         self.token(line, symbol, TokenKind::Operator, value.origin, value.basis);
         line.text.push(' ');
         self.operand_as(line, right.0, value.bits, casts.1, right.1);
+        if suffix {
+            line.text.push('u');
+        }
     }
 
     /// [`Printer::operand`], under a cast to `uintN_t` of `bits` where
@@ -2073,7 +2078,7 @@ impl Printer<'_> {
             match self.low(at, 64, false).0 {
                 Low::Trunc(v) => at = v,
                 Low::Plain | Low::Op => break,
-                Low::Literal(_) | Low::Zext(_) => return None,
+                Low::Literal(_) | Low::Zext(_) | Low::Unsigned(_) => return None,
             }
         }
         (self.bits(at) == 128).then_some(at)
@@ -2245,6 +2250,34 @@ impl Printer<'_> {
         self.operand(line, id, UNARY);
         self.bare_signed = None;
         true
+    }
+
+    /// Whether `id` prints as a variable or parameter the text declares
+    /// `int32_t` (`inferred_types::signed`).
+    fn declared_signed(&self, id: ValueId) -> bool {
+        self.casts() && self.inferred() && {
+            let shown = match self.function.value(id).op {
+                Op::Extract { lo: 0, v } if self.tree.var(id).is_none() => v,
+                _ => id,
+            };
+            let declared = match (self.tree.var(shown), &self.function.value(shown).op) {
+                (Some(var), _) => self.decls.var(var),
+                (None, &Op::LiveIn(register)) => self.decls.param(register),
+                _ => None,
+            };
+            declared == Some(super::inferred_types::Decl::Int32) && self.signed_already(id, 32)
+        }
+    }
+
+    /// An operand of `id`, an operation on signed numbers of `bits`: under
+    /// an `(intN_t)` cast unless it is a variable of that type.
+    fn signed_side(&mut self, line: &mut Line, id: ValueId, side: ValueId, bits: u16) {
+        if bits == 32 && self.declared_signed(side) {
+            self.cite(line, id);
+        } else {
+            self.cast(line, id, &format!("int{bits}_t"));
+        }
+        self.signed_operand(line, side, bits);
     }
 
     /// The operand of a signed comparison at `bits`, after its `(intN_t)`
@@ -2781,8 +2814,7 @@ impl Printer<'_> {
             }
             self.cast(line, id, &type_name(bits));
             line.text.push('(');
-            self.cast(line, id, &format!("int{bits}_t"));
-            self.signed_operand(line, a, bits);
+            self.signed_side(line, id, a, bits);
             let _ = write!(line.text, " >> {count})");
             if parens {
                 line.text.push(')');
@@ -2888,11 +2920,13 @@ impl Printer<'_> {
             (BinaryOp::Add, Some(constant)) if bits >= 8 && constant >= half => {
                 let value = self.function.value(id);
                 let negated = (mask(bits) - constant + 1) & mask(bits);
+                let mut suffix = false;
                 if low {
                     self.print_low(line, a, bits, left, false);
                 } else {
                     let cast = !self.int_result(id) && self.negated_cast(bits, a, negated);
-                    self.operand_as(line, a, bits, cast, left);
+                    suffix = cast && self.unsigned_literal(op, bits, a, negated);
+                    self.operand_as(line, a, bits, cast && !suffix, left);
                 }
                 line.text.push(' ');
                 self.token(line, "-", TokenKind::Operator, value.origin, value.basis);
@@ -2905,6 +2939,9 @@ impl Printer<'_> {
                     constant_value.origin,
                     constant_value.basis,
                 );
+                if suffix {
+                    line.text.push('u');
+                }
             }
             (BinaryOp::X86ShiftLeft | BinaryOp::X86ShiftRight, _) => {
                 let value = self.function.value(id);
@@ -3047,6 +3084,8 @@ impl Printer<'_> {
             // `<` of a signed number compares it as one.
             if !equality && self.prints_signed(a) {
                 self.operand_as(line, a, bits, true, ADD);
+            } else if equality && self.equal_signed(a) {
+                self.print_low(line, a, bits, ADD, false);
             } else {
                 self.compared(line, a, ADD);
             }
@@ -3060,6 +3099,8 @@ impl Printer<'_> {
             // `<` of a signed number compares it as one.
             if !equality && self.prints_signed(b) {
                 self.operand_as(line, b, bits, true, ADD);
+            } else if equality && self.equal_signed(b) {
+                self.print_low(line, b, bits, ADD, false);
             } else {
                 self.compared(line, b, ADD);
             }
@@ -3584,8 +3625,7 @@ impl Printer<'_> {
             }
             self.cast(line, id, &type_name(bits));
             line.text.push('(');
-            self.cast(line, id, &format!("int{bits}_t"));
-            self.signed_operand(line, a, bits);
+            self.signed_side(line, id, a, bits);
             line.text.push(' ');
             self.token(line, symbol, TokenKind::Operator, origin, basis);
             line.text.push(' ');
@@ -3596,8 +3636,7 @@ impl Printer<'_> {
             {
                 self.operand(line, b, UNARY);
             } else {
-                self.cast(line, id, &format!("int{bits}_t"));
-                self.signed_operand(line, b, bits);
+                self.signed_side(line, id, b, bits);
             }
             line.text.push(')');
             if parens {
@@ -3609,11 +3648,13 @@ impl Printer<'_> {
         if parens {
             line.text.push('(');
         }
-        self.operand(line, a, MULTIPLY);
+        // C divides two `int`s, and an `int` by a literal, as signed numbers.
+        let (left, right) = self.unsigned_casts(bits, a, b);
+        self.operand_as(line, a, bits, left, MULTIPLY);
         line.text.push(' ');
         self.token(line, symbol, TokenKind::Operator, origin, basis);
         line.text.push(' ');
-        self.operand(line, b, UNARY);
+        self.operand_as(line, b, bits, right, UNARY);
         if parens {
             line.text.push(')');
         }
@@ -9559,6 +9600,7 @@ impl Printer<'_> {
         let width = |var: usize, info: &emit::VarInfo| match decls.var(var as VarIx) {
             Some(super::inferred_types::Decl::Uint(bits)) => bits,
             Some(super::inferred_types::Decl::Bool) => 1,
+            Some(super::inferred_types::Decl::Int32) => 32,
             _ => info.bits,
         };
         let mut widths: Vec<(u16, Class, Option<String>)> = Vec::new();
@@ -9808,7 +9850,7 @@ impl Printer<'_> {
                 .collect();
             names.sort_unstable();
             let groups: Vec<Vec<u32>> = match ty.as_deref() {
-                Some(ty) if !matches!(ty, "float" | "double") => {
+                Some(ty) if !matches!(ty, "float" | "double" | "int32_t") => {
                     names.into_iter().map(|name| vec![name]).collect()
                 }
                 _ => vec![names],

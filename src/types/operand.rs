@@ -552,6 +552,8 @@ pub(super) fn zero_or_one(
 }
 
 pub(super) fn number(text: &str) -> Option<u64> {
+    // `v1 + 1u`, computed unsigned.
+    let text = text.strip_suffix('u').unwrap_or(text);
     match text.strip_prefix("0x") {
         Some(hex) => u64::from_str_radix(hex, 16).ok(),
         None => text.parse().ok(),

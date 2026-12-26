@@ -797,7 +797,10 @@ impl<'l> Text<'l> {
             None if number(ty) && self.member_of_known(load) => (ty.to_owned(), Place::Unknown),
             None => return None,
         };
-        if spelled(&read) != spelled(ty) {
+        // `int32_t v1 = rcx->field_8;` of a member declared unsigned: what
+        // reads the variable reads `(int32_t)rcx->field_8`.
+        let signed = ty == "int32_t" && read == "uint32_t";
+        if spelled(&read) != spelled(ty) && !signed {
             return None;
         }
         let uses: Vec<(usize, usize)> = self
@@ -837,6 +840,14 @@ impl<'l> Text<'l> {
                     return None;
                 }
                 let after = &old[start + name.len()..];
+                if signed {
+                    // `(uint32_t)v1` is the load as it is declared.
+                    let new = match before.strip_suffix("(uint32_t)") {
+                        Some(before) => format!("{before}{load}{after}"),
+                        None => format!("{before}(int32_t){load}{after}"),
+                    };
+                    return self.moved(at, to, (name, load), place, (old, new));
+                }
                 // `v1->field_8` of `v1 = *(struct s *)(rcx + 8)`.
                 let next = code[start + name.len()..].trim_start();
                 if load.starts_with(['*', '('])
@@ -875,6 +886,19 @@ impl<'l> Text<'l> {
             0 => new,
             _ => without(&new, &table_notes(&new, name)),
         };
+        self.moved(at, to, (name, load), place, (old, new))
+    }
+
+    /// The line `to`, now `new` and before `old`, when the load of the line
+    /// `at` into the variable may run there.
+    fn moved(
+        &self,
+        at: usize,
+        to: usize,
+        (name, load): (&str, &str),
+        place: Place<'_>,
+        (old, new): (&str, String),
+    ) -> Option<(usize, String)> {
         if new.trim_end().len() > LONGEST.max(old.len()) || !self.takes(at, to, Some(name)) {
             return None;
         }

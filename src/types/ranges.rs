@@ -1053,6 +1053,8 @@ impl Ranges {
                 let (name, by, signed) = self.place(code, from, operator.at)?;
                 let more = constant(code, operator.end(), to)?;
                 let more = if operator.text == "-" { -more } else { more };
+                // `v1 - 8u` is unsigned whatever `v1` is.
+                let signed = signed && !code[operator.end()..to].trim_end().ends_with('u');
                 Some((name, by.checked_add(more)?, signed))
             }
             _ => None,
@@ -1100,6 +1102,8 @@ impl Ranges {
         let Some((name, by, signed)) = self.place(code, place.0, place.1) else {
             return Vec::new();
         };
+        let other = if turned { left } else { right };
+        let signed = signed && !code[other.0..other.1].trim_end().ends_with('u');
         let text = match (relation.text, turned) {
             ("<", true) => ">",
             (">", true) => "<",

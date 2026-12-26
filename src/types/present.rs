@@ -12014,6 +12014,10 @@ fn masked(expression: &str, limit: u64) -> bool {
     cuts.push(expression.len());
     cuts.windows(2).any(|pair| {
         let operand = expression[pair[0]..pair[1]].trim_start_matches('&').trim();
+        let operand = match operand.strip_suffix('u') {
+            Some(digits) if operand.starts_with(|first: char| first.is_ascii_digit()) => digits,
+            _ => operand,
+        };
         let value = match operand.strip_prefix("0x") {
             Some(hex) => u64::from_str_radix(hex, 16).ok(),
             None => operand.parse::<u64>().ok(),

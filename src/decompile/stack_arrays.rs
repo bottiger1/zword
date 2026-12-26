@@ -263,6 +263,8 @@ pub(super) fn matching(code: &str, open: usize) -> Option<usize> {
 }
 
 fn constant(text: &str) -> Option<i64> {
+    // `i + 1u` of an `int32_t` counter.
+    let text = text.strip_suffix('u').unwrap_or(text);
     match text.strip_prefix("0x") {
         Some(digits) => i64::from_str_radix(digits, 16).ok(),
         None if text.bytes().next()?.is_ascii_digit() => text.parse().ok(),
@@ -603,7 +605,11 @@ impl<'l> Body<'l> {
             None => -constant(step.strip_prefix(" - ")?)?,
         };
         let (tested, operator, last) = test_of(test)?;
-        let signed = tested.starts_with('(');
+        let signed = tested.starts_with('(')
+            || self
+                .types
+                .get(name)
+                .is_some_and(|spelled| spelled == "int32_t");
         if tested.trim_start_matches("(int32_t)") != name
             || parts.next().is_some()
             || !(0..=LARGEST).contains(&first)

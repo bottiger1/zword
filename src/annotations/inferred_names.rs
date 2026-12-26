@@ -563,7 +563,7 @@ fn integer_literal(text: &str) -> bool {
     hex || (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// The step of a counted loop: `x = x + 1`, `x = x - 1`, `x++`, `++x`,
+/// The step of a counted loop: `x = x + 1`, `x = x + 1u`, `x = x - 1`, `x++`, `++x`,
 /// `x--`, `--x`, `x += 1`, `x -= 1`; the stepped identifier.
 fn step_of(text: &str) -> Option<&str> {
     let text = text.trim();
@@ -585,7 +585,11 @@ fn step_of(text: &str) -> Option<&str> {
     }
     let (left, right) = text.split_once(" = ")?;
     let left = name(left)?;
+    // `x = x + 1u` of an `int32_t x`.
     let right = right.trim();
+    let right = right
+        .strip_suffix("1u")
+        .map_or(right, |_| &right[..right.len() - 1]);
     let rest = right
         .strip_suffix(" + 1")
         .or_else(|| right.strip_suffix(" - 1"))?;

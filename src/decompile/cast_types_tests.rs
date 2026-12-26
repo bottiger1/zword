@@ -151,7 +151,8 @@ fn a_narrow_unsigned_operand_of_a_signed_comparison_is_promoted() {
     println!("{before}\n----\n{after}");
     assert!(before.contains("(int32_t)*rcx < (int32_t)rdx"), "{before}");
     // C promotes the byte to a non-negative `int`.
-    has(&after, "return *rcx < (int32_t)rdx;");
+    // All that reads `rdx` compares it signed.
+    has(&after, "return *rcx < rdx;");
 }
 
 #[test]
