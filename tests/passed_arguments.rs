@@ -238,8 +238,11 @@ fn stack_arguments_below_an_indexed_table_are_shown() {
     let known = format!("{first}{all}");
     msvc.check("passes_beside_table", &[&known], &[&known]);
     for view in [&[][..], &["--readable"]] {
+        // The table is written between the function's entry and the call: a
+        // sixth slot, which the callee ignores, is not ruled out.
         let text = msvc.text("passes_beside_table", view);
-        assert!(!text.contains("// partial"), "{text}");
+        assert!(text.contains("// partial: stack argument"), "{text}");
+        assert!(text.contains(", ?)"), "{text}");
         let text = msvc.text("passes_after_a_store", view);
         assert!(text.contains(&format!("{first}?)")), "{text}");
         assert!(text.contains("// partial: stack argument"), "{text}");
@@ -357,30 +360,6 @@ fn pointers_beside_a_number_are_marked_where_the_callee_ignores_them() {
 /// a slot written for the call and not shown is a `?`, never left out.
 #[test]
 fn an_argument_behind_an_indexed_table_is_shown_or_in_doubt() {
-    let shown = |text: &str, callee: &str| -> Vec<String> {
-        let start = text.find(&format!("{callee}(")).unwrap_or_else(|| {
-            panic!("no call of {callee}: {text}");
-        }) + callee.len();
-        let (mut depth, mut last, mut found) = (0, start + 1, Vec::new());
-        for (at, character) in text[start..].char_indices() {
-            match character {
-                '(' => depth += 1,
-                ',' if depth == 1 => {
-                    found.push(text[last..start + at].trim().to_owned());
-                    last = start + at + 1;
-                }
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        found.push(text[last..start + at].trim().to_owned());
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        found
-    };
     for image in ["behind_o1.dll", "behind_o2.dll"] {
         let fixture = Fixture::of("passed_arguments", image);
         for view in [&[][..], &["--readable"]] {
@@ -392,20 +371,82 @@ fn an_argument_behind_an_indexed_table_is_shown_or_in_doubt() {
             ] {
                 let text = fixture.text(function, view);
                 // Its only call; the header names the function itself.
-                let body = &text[text.find(") {\n").unwrap()..];
-                let callee = body
+                let callee = text[text.find(") {\n").unwrap()..]
                     .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                     .find(|word| word.starts_with("sub_"))
                     .unwrap();
-                let list = shown(body, callee);
+                let list = &lists(&text, callee)[0];
                 assert!(list.len() >= passed, "{function}: {text}");
                 assert!(!list[..passed].iter().any(|one| one == "?"), "{text}");
             }
             let text = fixture.text("passes_an_unread_one", view);
-            let body = &text[text.find(") {\n").unwrap()..];
-            let list = shown(body, "unread_last");
+            let list = &lists(&text, "unread_last")[0];
             assert!(list.len() == 6 && list[5] == "?", "{text}");
             assert!(text.contains("// partial: stack argument"), "{text}");
+        }
+    }
+}
+
+/// Each call of `callee` in the body of `text`: the list it is shown with.
+fn lists(text: &str, callee: &str) -> Vec<Vec<String>> {
+    let body = &text[text.find(") {\n").unwrap()..];
+    body.match_indices(&format!("{callee}("))
+        .map(|(at, _)| {
+            let start = at + callee.len() + 1;
+            let (mut depth, mut last, mut found) = (1, start, Vec::new());
+            for (step, character) in body[start..].char_indices() {
+                match character {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 || depth == 1 && character == ',' {
+                    found.push(body[last..start + step].trim().to_owned());
+                    last = start + step + 1;
+                }
+                if depth == 0 {
+                    break;
+                }
+            }
+            found
+        })
+        .collect()
+}
+
+/// `unread_last` takes eight arguments and reads seven. A list that is
+/// shorter ends in `?`, and the text is partial; the types of the image
+/// change nothing about it.
+#[test]
+fn an_argument_pushed_under_the_index_of_a_table_is_never_left_out() {
+    for image in ["behind_o1.so", "behind_o2.so", "behind_os.so"] {
+        for typed in [false, true] {
+            let fixture = Fixture::of("passed_arguments", image);
+            if typed {
+                let loaded = Command::new(env!("CARGO_BIN_EXE_zword"))
+                    .env("ZWORD_SYMBOL_PATH", "")
+                    .arg("types-load")
+                    .arg(&fixture.image)
+                    .arg("--store")
+                    .arg(&fixture.store)
+                    .output()
+                    .unwrap();
+                assert!(loaded.status.success());
+            }
+            for function in ["unread_first", "unread_second"] {
+                for view in [&[][..], &["--readable"]] {
+                    let text = fixture.text(function, view);
+                    let [list] = &lists(&text, "unread_last")[..] else {
+                        panic!("{image} {typed}: {text}");
+                    };
+                    // Every argument the callee reads is there.
+                    assert!(list.len() >= 7, "{image} {typed}: {text}");
+                    assert!(!list[..7].iter().any(|one| one == "?"), "{text}");
+                    if list.len() < 8 || list[7] == "?" {
+                        assert_eq!(list.last().unwrap(), "?", "{image} {typed}: {text}");
+                        assert!(text.contains("// partial: stack arg"), "{image}: {text}");
+                    }
+                }
+            }
         }
     }
 }

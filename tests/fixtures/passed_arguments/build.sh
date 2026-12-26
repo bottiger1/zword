@@ -5,6 +5,7 @@
 # - numbers_gcc.so (-O2), numbers_o0.so (-O0), numbers.dll (/O2) and
 #   numbers_od.dll (/Od) from numbers.c, the same way;
 # - behind_o1.dll (/O1) and behind_o2.dll (/O2) from behind.cpp, no runtime;
+# - behind_o1.so, behind_o2.so and behind_os.so from behind_gcc.cpp, with DWARF;
 # - passed.dll (/O2) and passed_o1.dll (/O1) (MSVC cl.exe, x64, under Wine
 #   with msvc-wine, FH3 tables, no PDB) with `./build.sh msvc`, MSVC's bin/x64 on PATH and WINEPREFIX set.
 set -eu
@@ -17,6 +18,11 @@ gcc)
     g++-13 -O2 -fPIC -shared -nostdlib -fvisibility=hidden -fno-exceptions \
         -fno-stack-protector -fcf-protection=none \
         -Wl,--build-id=none -o stacked_gcc.so stacked.cpp
+    for level in 1 2 s; do
+        g++-13 -O$level -g -ffile-prefix-map="$PWD"=. -fPIC -shared -nostdlib -fvisibility=hidden \
+            -fno-exceptions -fno-stack-protector -fcf-protection=none \
+            -Wl,--build-id=none -o behind_o$level.so behind_gcc.cpp
+    done
     for level in 2:numbers_gcc 0:numbers_o0; do
         gcc-13 -O${level%%:*} -fwrapv -fPIC -shared -nostdlib -fvisibility=hidden \
             -fno-stack-protector -fcf-protection=none \

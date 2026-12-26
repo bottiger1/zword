@@ -2986,8 +2986,8 @@ pub struct RecoveredCall {
     /// before, so the argument is not known. The list stops before it
     /// ([`narrow_stack_argument`]) and the call is reported as dropping a
     /// stack argument.
-    /// So is one behind whose last argument a slot was written that may be
-    /// another ([`further_argument_in_doubt`]).
+    /// So is one that may take another argument behind the last it shows
+    /// ([`further_argument_in_doubt`]).
     #[serde(skip)]
     pub(crate) narrow_stack: bool,
     /// The callee may hand its stack argument slots on to a destination
@@ -6393,7 +6393,7 @@ fn stack_slots(
     walked_slots(
         function, site, frame, convention, wanted, tail, callees, declared,
     )
-    .map(|(slots, _)| slots)
+    .map(|walked| walked.slots)
 }
 
 /// Whether the function wrote the first integer register after those `args`
@@ -6476,13 +6476,14 @@ fn variable_argument_in_doubt(
         callees,
         0,
     )
-    .is_some_and(|(_, indexed)| indexed & (1 << shown) != 0)
+    .is_some_and(|walked| walked.indexed & (1 << shown) != 0)
 }
 
-/// Whether a slot behind the last stack argument `args` shows was written for
-/// this call and is no argument only because an index into the frame may reach
-/// it. What a callee is seen to read is the least it takes
-/// (`CalleeSource::stack_argument_reads`), so the slot may be one more.
+/// Whether the call shows a stack argument that [`SlotWalk::below`] has, and
+/// it is not proven that none follows the last one shown. What a callee is
+/// seen to read is the least it takes (`CalleeSource::stack_argument_reads`),
+/// so the slot behind may be an argument whatever is known of it: only bytes
+/// that nothing wrote for the call are none.
 fn further_argument_in_doubt(
     function: &Function,
     site: &CallSite,
@@ -6496,33 +6497,131 @@ fn further_argument_in_doubt(
     else {
         return false;
     };
-    let Some(base) = outgoing_stack_base(convention) else {
+    let (Some(base), Some(frame)) = (outgoing_stack_base(convention), frame) else {
         return false;
     };
     let word = stack_argument_slot_bytes(convention);
-    // With no stack argument shown nothing says the callee takes any, and
-    // what lies there is a local variable as a rule.
-    let Some(shown) = args
+    let shown: Vec<i64> = args
         .iter()
         .filter_map(|arg| match arg.place {
-            ArgPlace::Stack { offset } => u32::try_from((i64::from(offset) - base) / word + 1).ok(),
+            ArgPlace::Stack { offset } => Some((i64::from(offset) - base) / word),
             _ => None,
         })
-        .max()
-    else {
+        .collect();
+    let Some(last) = shown.iter().max() else {
         return false;
     };
-    walked_slots(
+    // Every slot asked for as one the callee takes: whichever way the
+    // argument was found, it is in the mask.
+    let Some(walked) = walked_slots(
         function,
         site,
-        frame,
+        Some(frame),
         convention,
         MAX_STACK_ARGUMENTS,
         tail,
         callees,
-        0,
-    )
-    .is_some_and(|(_, indexed)| indexed.checked_shr(shown).is_some_and(|behind| behind != 0))
+        u32::MAX,
+    ) else {
+        return false;
+    };
+    if !shown
+        .iter()
+        .any(|&slot| u32::try_from(slot).is_ok_and(|slot| walked.below & (1 << slot) != 0))
+    {
+        return false;
+    }
+    first_slot_offset(function, site, frame, convention, tail)
+        .and_then(|first| first.checked_add(word * (last + 1)))
+        .is_none_or(|end| !unwritten_from(function, site.mem, end, frame.sp))
+}
+
+/// Whether nothing between the call before `memory` and `memory` can have
+/// written a byte at or above `end`, an offset from the entry stack pointer:
+/// on every path there are only stores proven to lie below it or outside the
+/// frame, and that call was handed no stack address.
+fn unwritten_from(function: &Function, memory: ValueId, end: i64, sp: VarId) -> bool {
+    // An address made of constants and of what the function received alone
+    // is none of its own frame.
+    let outside = |addr: ValueId| {
+        let mut work = vec![addr];
+        for _ in 0..64 {
+            let Some(id) = work.pop() else {
+                return true;
+            };
+            match &function.value(id).op {
+                Op::Const(_) => {}
+                Op::LiveIn(var) if *var != sp => {}
+                Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b) => work.extend([*a, *b]),
+                _ => return false,
+            }
+        }
+        false
+    };
+    // What a call is handed that may hold a stack address, followed through
+    // sums, joins and parts.
+    let on_stack = |value: ValueId| {
+        let mut work = vec![value];
+        let mut seen = BTreeSet::new();
+        while let Some(id) = work.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if seen.len() > 64 {
+                return true;
+            }
+            match &function.value(id).op {
+                Op::LiveIn(var) if *var == sp => return true,
+                Op::Call(_) => {}
+                op => op.for_each_operand(|operand| {
+                    if function.value(operand).class != Class::Mem {
+                        work.push(operand);
+                    }
+                }),
+            }
+        }
+        false
+    };
+    let mut work = vec![memory];
+    let mut seen = BTreeSet::new();
+    while let Some(memory) = work.pop() {
+        if !seen.insert(memory) {
+            continue;
+        }
+        if seen.len() > MAX_STORE_WALK {
+            return false;
+        }
+        match &function.value(memory).op {
+            Op::LiveIn(_) => {}
+            Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|(_, input)| *input)),
+            Op::Store { mem_in, addr, v } => {
+                let bytes = i64::from(function.value(*v).bits.div_ceil(8));
+                let below = entry_stack_offset_through(function, *addr, sp)
+                    .and_then(|at| at.checked_add(bytes))
+                    .is_some_and(|past| past <= end);
+                if !below && !outside(*addr) {
+                    return false;
+                }
+                work.push(*mem_in);
+            }
+            Op::Call(site) => {
+                if site.convention.is_none() || site.args.iter().any(|arg| on_stack(arg.value)) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// What [`walked_slots`] found.
+struct Walked {
+    slots: Vec<Option<ValueId>>,
+    /// [`SlotWalk::indexed`].
+    indexed: u32,
+    /// [`SlotWalk::below`].
+    below: u32,
 }
 
 /// [`stack_slots`], with the slots (a mask) that [`SlotWalk::indexed`] has.
@@ -6536,7 +6635,7 @@ fn walked_slots(
     tail: bool,
     callees: &dyn CalleeSource,
     declared: u32,
-) -> Option<(Vec<Option<ValueId>>, u32)> {
+) -> Option<Walked> {
     let mips_o32 = convention == CallConvention::MipsO32;
     let frame = frame?;
     let relative_to = first_slot_offset(function, site, frame, convention, tail)?;
@@ -6573,6 +6672,7 @@ fn walked_slots(
             && told_arguments(function, site, None, callees).saved != 0,
         indexed: 0,
         unplaced: false,
+        below: 0,
     };
     let (mut slots, _) = walk.walk(site.mem, vec![None; wanted], vec![false; wanted]);
     if convention == CallConvention::MicrosoftX64
@@ -6581,7 +6681,11 @@ fn walked_slots(
         slots[first..].fill(None);
         walk.indexed &= (1 << first) - 1;
     }
-    Some((slots, walk.indexed))
+    Some(Walked {
+        slots,
+        indexed: walk.indexed,
+        below: walk.below,
+    })
 }
 
 /// The slot of `slots`, the first at `relative_to` from the entry stack
@@ -7662,6 +7766,9 @@ struct SlotWalk<'a> {
     /// A store through an address with an index in it stands between a slot's
     /// store and the call, on some path.
     unplaced: bool,
+    /// The slots, as a mask, that are arguments only because the callee reads
+    /// them: an index that may be negative reaches down to them.
+    below: u32,
 }
 
 /// Whether anything but a call's argument registers uses a value loaded from
@@ -7852,6 +7959,13 @@ impl SlotWalk<'_> {
                                 ))
                     {
                         slots[slot] = Some(*v);
+                        if self.frame.reached_from_base(offset, self.slot_bytes)
+                            && !self
+                                .frame
+                                .passes_only(function, memory, offset, self.slot_bytes)
+                        {
+                            self.below |= 1 << slot;
+                        }
                     } else if slot < slots.len()
                         && slots[slot].is_none()
                         && !covered[slot]
@@ -8252,13 +8366,14 @@ fn describe(
     };
     // Without explicit call arguments there is no mark to give: partial.
     let stale_stack = stale.0 != 0 && stale.0 & stale.1 == 0 && explicit_call_arguments;
-    let further = arity != Source::Prototype
-        && prototype.is_none()
-        && declared_numbers.is_none()
-        && contract_arg.is_none()
-        && objc_arc.is_none()
-        && !hide_arguments
-        && further_argument_in_doubt(function, site, frame, &args, tail, callees);
+    // A prototype that says how many there are settles it.
+    let all_declared = prototype.is_some_and(|prototype| {
+        !prototype.variadic
+            && !matches!(prototype.row, ITANIUM_ONE_MORE_ROW | ITANIUM_TWO_MORE_ROW)
+            && args.len() >= usize::from(prototype.parameters)
+    });
+    let further =
+        !all_declared && further_argument_in_doubt(function, site, frame, &args, tail, callees);
     let incomplete_arguments = explicit_call_arguments
         && (further
             || i386::incomplete(site.convention, args.len())
