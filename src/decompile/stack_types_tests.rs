@@ -7,6 +7,7 @@ fn hit() -> ObjectType {
         spelled: spelled.to_owned(),
         bytes,
         enumeration: false,
+        qualified: false,
     };
     ObjectType {
         spelled: "struct Hit".to_owned(),
@@ -105,40 +106,69 @@ fn a_type_smaller_than_the_room_keeps_the_bytes_after_it() {
     assert!(lines.contains(&"    struct s_1000_1 local_28;".to_owned()));
 }
 
-/// `h.what = p;` stores the address the text keeps as an integer. Where
-/// something takes the value of the store or it is an update, the address
-/// would be converted or stepped by what it points to: it stays a cast.
+/// `h.what = p;` stores the address the text keeps as an integer. A pointer
+/// of another type C++ would step to the base there; where something takes
+/// the value of the store or it is an update, the address would be converted
+/// or stepped by what it points to: these stay a cast.
 #[test]
-fn a_pointer_member_is_given_an_address_kept_as_an_integer() {
-    let shown = |line: &str| {
-        let lines = retyped(&["    g(&local_28);", line]);
-        assert_eq!(lines[1], "    struct Hit local_28 /*~*/;", "{lines:?}");
-        lines[3].clone()
+fn a_pointer_member_is_given_an_address_as_it_is() {
+    let shown = |line: &str, spelled: &str, qualified: bool| {
+        let mut object = hit();
+        let what = object.scalars.get_mut(&8).unwrap();
+        what.spelled = spelled.to_owned();
+        what.qualified = qualified;
+        let body = [
+            "    int32_t v1;",
+            "    struct Two *v2 = make(rdi);",
+            "    bool v3 = rdi != 0;",
+            "    g(&local_28);",
+            line,
+        ];
+        let lines = retyped_in(&body, "    uint64_t field_8;", object);
+        lines[lines.len() - 2].trim().to_owned()
     };
-    assert_eq!(
-        shown("    local_28.field_8 = rdi;"),
-        "    local_28.what = rdi;"
-    );
-    assert_eq!(
-        shown("    local_28.field_8 = rdi + 8;"),
-        "    local_28.what = rdi + 8;"
-    );
-    for (line, kept) in [
-        (
-            "    local_28.field_8 += 8;",
-            "    *(uint64_t*)&local_28.what += 8;",
-        ),
-        (
-            "    return (local_28.field_8 = rdi) + 8;",
-            "    return (*(uint64_t*)&local_28.what = rdi) + 8;",
-        ),
-        (
-            "    local_28.field_8 = *(uint64_t*)(rcx + 8) = rdi;",
-            "    *(uint64_t*)&local_28.what = *(uint64_t*)(rcx + 8) = rdi;",
-        ),
-    ] {
-        assert_eq!(shown(line), kept);
+    for value in ["rdi", "v1", "v2", "0", "0x2000"] {
+        assert_eq!(
+            shown(
+                &format!("    local_28.field_8 = {value};"),
+                "struct Two *",
+                false
+            ),
+            format!("local_28.what = {value};")
+        );
     }
+    let cast = "*(uint64_t*)&local_28.what";
+    for (value, spelled, qualified) in [
+        // `Tag` is a base of `Two`, as far as is known.
+        ("v2", "struct Tag *", false),
+        ("v2", "const struct Two *", false),
+        ("v2", "void *", false),
+        ("v3", "void *", false),
+        ("rdi + 8", "void *", false),
+        ("make(rdi)", "struct Two *", false),
+        ("(uint64_t)v2", "void *", false),
+        ("*(uint64_t*)(rcx + 8) = rdi", "void *", false),
+        // `T *const what;`
+        ("rdi", "void *", true),
+    ] {
+        assert_eq!(
+            shown(
+                &format!("    local_28.field_8 = {value};"),
+                spelled,
+                qualified
+            ),
+            format!("{cast} = {value};"),
+            "{spelled}"
+        );
+    }
+    assert_eq!(
+        shown("    local_28.field_8 += 8;", "void *", false),
+        format!("{cast} += 8;")
+    );
+    assert_eq!(
+        shown("    return (local_28.field_8 = rdi) + 8;", "void *", false),
+        format!("return ({cast} = rdi) + 8;")
+    );
 }
 
 /// Bytes past the type are of another object, and a copy of the whole is of
@@ -194,6 +224,7 @@ fn mix() -> ObjectType {
                     spelled: spelled.to_owned(),
                     bytes,
                     enumeration: spelled.starts_with("enum"),
+                    qualified: false,
                 };
                 (at, scalar)
             })
@@ -317,6 +348,7 @@ fn a_store_over_many_characters_stays() {
             spelled: "int8_t".to_owned(),
             bytes: 1,
             enumeration: false,
+            qualified: false,
         };
         object.scalars.insert(48 + at, scalar);
     }

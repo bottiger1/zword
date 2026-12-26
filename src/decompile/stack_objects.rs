@@ -928,6 +928,7 @@ fn write(lines: &mut Vec<String>, declaration: usize, edits: Vec<Edits>) {
     lines.splice(declaration + 1..declaration + 1, locals);
     lines.splice(declaration..declaration, definitions);
     super::stack_types::split_constants(lines, &objects);
+    super::stack_types::bare_stores(lines, &objects);
     settle_clauses(lines, &clauses);
 }
 
