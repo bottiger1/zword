@@ -53,6 +53,9 @@ pub struct Scalar {
     pub bytes: i64,
     /// An enumeration, which C++ does not convert an integer to.
     pub enumeration: bool,
+    /// `const` or `volatile`, by itself or as a part of what is, or that is
+    /// not known.
+    pub qualified: bool,
 }
 
 /// The objects of `given` (offset from the entry stack pointer, type) that a
@@ -246,6 +249,7 @@ pub(super) fn retype_locals(
             lines.splice(first..=first + length, kept.into_iter().flatten());
         }
         split_constants(lines, &shown_as);
+        bare_stores(lines, &shown_as);
     }
     (left, changed)
 }
@@ -347,6 +351,52 @@ fn split_constant(line: &str, objects: &[(String, ObjectType)]) -> Option<Vec<St
             .map(|statement| format!("{head}{statement}"))
             .collect(),
     )
+}
+
+/// Shows an address stored whole to a pointer member of one of `objects`,
+/// `*(uint64_t*)&frame.obj_38.what = v3;`, as `frame.obj_38.what = v3;` where
+/// C++ would change nothing on the way: the value is a constant or a variable
+/// the text declares as an integer, or as exactly the member's type. To a
+/// pointer of another type it adds the offset of a base. Only a statement of
+/// its own: something that takes the value of the store, a chain too, would
+/// have it with the member's type.
+pub(super) fn bare_stores(lines: &mut [String], objects: &[(String, ObjectType)]) {
+    let member = |target: &str| {
+        objects.iter().find_map(|(path, object)| {
+            let rest = target.strip_prefix(path.as_str())?;
+            let mut scalars = object.scalars.values();
+            scalars.find(|scalar| {
+                scalar.bytes == 8
+                    && !scalar.qualified
+                    && scalar.spelled.ends_with('*')
+                    && member("", &scalar.path) == rest
+            })
+        })
+    };
+    let mut types = None;
+    for index in 0..lines.len() {
+        let line = &lines[index];
+        let indent = line.len() - line.trim_start().len();
+        let Some((target, value)) = ["*(uint64_t*)&", "*(int64_t*)&"]
+            .iter()
+            .find_map(|cast| line[indent..].strip_prefix(cast))
+            .and_then(|store| store.strip_suffix(';')?.split_once(" = "))
+        else {
+            continue;
+        };
+        let Some(scalar) = member(target) else {
+            continue;
+        };
+        let types = types.get_or_insert_with(|| super::declared_types::declared_types(lines));
+        let same = literal(value).is_some()
+            || types.get(value).and_then(Option::as_ref).is_some_and(|ty| {
+                super::declared_types::is_integer(ty)
+                    || *ty == super::declared_types::plain(&scalar.spelled)
+            });
+        if same {
+            lines[index] = format!("{}{target} = {value};", &line[..indent]);
+        }
+    }
 }
 
 fn literal(text: &str) -> Option<u128> {
@@ -581,19 +631,6 @@ impl ObjectType {
             && !super::stack_locals::address_taken(before)
             && super::stack_locals::integral(spelling)
             && super::stack_locals::integral(&scalar.spelled)
-        {
-            return name;
-        }
-        // An address kept as an integer and stored whole to a pointer: the
-        // same bits. Only as a statement, whose value nothing takes, and not
-        // in a chain, which would give it the value of an integer place.
-        if after
-            .strip_prefix("= ")
-            .is_some_and(|value| !value.contains(" = "))
-            && before.trim().is_empty()
-            && bytes == Some(8)
-            && super::stack_locals::integral(spelling)
-            && scalar.spelled.ends_with('*')
         {
             return name;
         }
