@@ -867,6 +867,7 @@ fn a_value_does_not_move_behind_an_assignment_its_reader_makes_first() {
         "rcx[(uint32_t)v1] = v2 = r8;",
         "sub_1000(v2 = r8, v1);",
         "return (float)(v2 = r8) - v1;",
+        "v2 = r8, rcx[6] = v1;",
     ] {
         for value in ["float v1 = (float)v2;", "float v1 = rcx[v2];"] {
             let mut body = vec!["uint32_t v2 = r9;", value, reader];
@@ -900,6 +901,13 @@ fn a_value_does_not_move_behind_an_assignment_its_reader_makes_first() {
                 "v3 = v1 + 1.0f;",
             ],
             vec!["float v3 = rcx[4];", "v3 = v3 * v3 + 1.0f;"],
+        ),
+        (
+            vec![
+                "float v1 = frame.slot_40 * 2.0f;",
+                "sub_1000(&frame.slot_38, v1);",
+            ],
+            vec!["sub_1000(&frame.slot_38, frame.slot_40 * 2.0f);"],
         ),
         (
             vec![

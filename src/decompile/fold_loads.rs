@@ -670,7 +670,9 @@ impl<'l> Text<'l> {
     /// leaves what `names` spell and what a load of `place` reads as it is
     /// until then: `if (v3 > 2 || (v2 = rcx[1]) > 2 || v1 > 3)` gives `v2` a
     /// value first. An assignment inside an expression counts wherever it is,
-    /// since C orders few operands; one the statement ends with comes last.
+    /// since C orders few operands; one the statement ends with comes last. An
+    /// address among the arguments (`f(&v2, v1)`) is used by the call alone,
+    /// after all of them are read.
     fn settled(&self, line: usize, start: usize, names: &[&str], place: Place) -> bool {
         let code = self.body.code[line].as_str();
         let lead = code.len() - code.trim_start().len();
@@ -684,12 +686,10 @@ impl<'l> Text<'l> {
             }
             _ => (lead, code),
         };
-        if names.iter().any(|name| addressed(code, name)) {
-            return false;
-        }
         let bytes = code.as_bytes();
         // The start of the operand in each bracket that is open.
         let mut open = vec![from];
+        let mut assigned = false;
         for at in from..bytes.len() {
             match bytes[at] {
                 b'(' | b'[' | b'{' => open.push(at + 1),
@@ -699,8 +699,8 @@ impl<'l> Text<'l> {
                         return false;
                     }
                 }
-                // `v2 = r8, v3 = v1`
-                b',' if open.len() == 1 => return false,
+                // `v2 = r8, v3 = v1`, but not `pair<int,int> *v3 = v1`.
+                b',' if open.len() == 1 && assigned => return false,
                 b',' | b'?' | b':' | b'|' | b'&' if bytes.get(at + 1) != Some(&b'=') => {
                     if let Some(operand) = open.last_mut() {
                         *operand = at + 1;
@@ -718,6 +718,7 @@ impl<'l> Text<'l> {
                     let operand = open
                         .last_mut()
                         .map(|operand| std::mem::replace(operand, at + 1));
+                    assigned |= open.len() == 1;
                     // The statement's own: `rcx[v1] = v2 = v1`.
                     if open.len() == 1 && (at < start || operand == Some(from)) {
                         continue;
