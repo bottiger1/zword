@@ -1466,6 +1466,25 @@ impl Function {
             .count()
     }
 
+    /// Whether computing `id` reads memory or may trap although it is a value
+    /// like any other: lanes loaded, or a quotient whose divisor is not a
+    /// constant other than zero.
+    pub fn may_fault(&self, id: ValueId) -> bool {
+        let Op::Intrinsic { name, args } = &self.value(id).op else {
+            return false;
+        };
+        let Some(IntrinsicDef::Value { op }) = self.intrinsics.get(*name as usize) else {
+            return false;
+        };
+        match op {
+            ValueOp::LoadLanes { .. } => true,
+            ValueOp::Divide { .. } => !args.get(1).is_some_and(
+                |&by| matches!(self.value(by).op, Op::Const(number) if number.get() != 0),
+            ),
+            _ => false,
+        }
+    }
+
     /// Values a later pass must keep even when nothing reads them.
     pub fn is_root(&self, id: ValueId) -> bool {
         match &self.value(id).op {

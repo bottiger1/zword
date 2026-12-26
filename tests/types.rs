@@ -3135,6 +3135,62 @@ fn a_type_named_in_a_template_has_its_sign() {
     }
 }
 
+/// `typed_tested`: the program loads or divides to test something, and both
+/// ways of the test do the same for the text. The access stays all the same,
+/// in the condition or in a statement of its own; a test without one goes.
+#[test]
+fn an_access_made_only_for_a_test_stays() {
+    let scratch = fixtures::Scratch::new("types-tested");
+    for (view, readable) in [("exact", false), ("readable", true)] {
+        let own = scratch.0.join(view);
+        for (image, text) in ["msvc", "gcc"]
+            .iter()
+            .zip(both_images_as(&own, "tested", readable))
+        {
+            for (name, accesses) in [
+                ("one_load", &["*p"][..]),
+                ("member_load", &["i->count"]),
+                ("second_load", &["*q"]),
+                ("either_load", &["*p", "*q"]),
+                ("through_next", &["i->next", "->key"]),
+                ("divided", &["k / n"]),
+                ("rest_of", &["k != 5", "k % n"]),
+                ("nested", &["i->count", "*p"]),
+                ("each_time", &["q["]),
+                ("before_store", &["*p"]),
+                ("used_twice", &["*p"]),
+                ("by_kind", &["i->kind"]),
+            ] {
+                let text = text(name);
+                // `rest_of` of g++ asks the other way round.
+                let shown = ["(uint32_t)", "(int32_t)"]
+                    .iter()
+                    .fold(text.replace("k == 5", "k != 5"), |shown, cast| {
+                        shown.replace(cast, "")
+                    });
+                for access in accesses {
+                    assert!(
+                        shown.contains(access),
+                        "{image} {view} {name}: {access}\n{text}"
+                    );
+                }
+            }
+            // The access of the test comes before the store to its place.
+            let store = text("before_store").replace("(int32_t)", "");
+            let at = |part: &str| store.find(part).unwrap_or_else(|| panic!("{store}"));
+            assert!(at("*p <= 3") < at("*p = "), "{store}");
+            // cl.exe has no call left whose argument could show the test. The
+            // exact view keeps the argument's variable.
+            if *image == "msvc" && readable {
+                for name in ["no_access", "by_constant", "own_memory"] {
+                    let text = text(name);
+                    assert!(!text.contains("if ("), "{view} {name}:\n{text}");
+                }
+            }
+        }
+    }
+}
+
 /// `typed_ends`: a pointer that a condition compares with null behind `&&`,
 /// or loads, is one of its class everywhere.
 #[test]
