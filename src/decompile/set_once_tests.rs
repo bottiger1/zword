@@ -3,8 +3,11 @@
 
 use super::apply;
 
-fn function(body: &str) -> Vec<String> {
-    let mut lines = vec!["float f(float *a, uint32_t b) {".to_owned()];
+const HEADER: &str = "float f(float *a, uint32_t b) {";
+const VECTORS: &str = "float f(const struct Vector &maxs, struct Vector by, struct Vector *to) {";
+
+fn function(header: &str, body: &str) -> Vec<String> {
+    let mut lines = vec![header.to_owned()];
     lines.extend(body.lines().skip(1).map(str::to_owned));
     if !lines.iter().any(|line| line == "}") {
         lines.push("}".to_owned());
@@ -14,9 +17,14 @@ fn function(body: &str) -> Vec<String> {
 
 #[track_caller]
 fn becomes(before: &str, after: &str) {
-    let mut lines = function(before);
+    reads(HEADER, before, after);
+}
+
+#[track_caller]
+fn reads(header: &str, before: &str, after: &str) {
+    let mut lines = function(header, before);
     apply(&mut lines);
-    assert_eq!(lines.join("\n"), function(after).join("\n"));
+    assert_eq!(lines.join("\n"), function(header, after).join("\n"));
 }
 
 #[track_caller]
@@ -204,4 +212,122 @@ fn only_the_variable_and_only_its_type() {
     return v1;
 ",
     );
+}
+
+#[test]
+fn a_pointer_to_a_parameter_is_the_parameter() {
+    reads(
+        VECTORS,
+        "
+    const struct Vector *v1 = &maxs;
+    struct Vector *v2 = &by;
+    v2->x = v1->x * v1->m[2] - -v1->y;
+    if (*to == *v1) g(v1, /*?*/ v2, (uint64_t)v1);
+    *to = *v2;
+    h(&v2->y);
+    return v1->z;
+",
+        "
+    by.x = maxs.x * maxs.m[2] - -maxs.y;
+    if (*to == maxs) g(&maxs, /*?*/ &by, (uint64_t)&maxs);
+    *to = by;
+    h(&by.y);
+    return maxs.z;
+",
+    );
+}
+
+#[test]
+fn a_pointer_to_a_variable_is_the_variable() {
+    reads(
+        VECTORS,
+        "
+    struct Vector sum;
+    h(&sum);
+    struct Vector *v1 = &sum;
+    if (v1->x > 0.0f) v1->y = 2.0f;
+    g(v1);
+",
+        "
+    struct Vector sum;
+    h(&sum);
+    if (sum.x > 0.0f) sum.y = 2.0f;
+    g(&sum);
+",
+    );
+    for other in [
+        "extern struct Vector sum;",
+        "struct Vector sum[4];",
+        "struct Vector *sum;",
+        "struct Vector sum, by;",
+    ] {
+        let body = format!("\n    {other}\n    struct Vector *v1 = &sum;\n    g(v1);\n");
+        reads(VECTORS, &body, &body);
+    }
+}
+
+/// The object's own type, and not one it begins with or a number.
+#[test]
+fn a_pointer_of_another_type_stays() {
+    for set in [
+        "struct Base *v1 = &by;",
+        "uint64_t v1 = &by;",
+        "volatile struct Vector *v1 = &by;",
+        "struct Vector **v1 = &by;",
+        "struct Vector *v1 = &g_1000;",
+        "struct Vector *v1 = &to;",
+    ] {
+        let body = format!("\n    {set}\n    g(v1);\n    return v1->x;\n");
+        reads(VECTORS, &body, &body);
+    }
+}
+
+/// Compared, stepped, indexed, changed, or its own address taken.
+#[test]
+fn a_pointer_that_is_more_than_read_through_stays() {
+    for line in [
+        "if (v1 == 0) return 0.0f;",
+        "if (v1) return 0.0f;",
+        "g(v1 + 1);",
+        "g(v1[1].x);",
+        "g(&v1);",
+        "v1 = to;",
+        "v1 = v1 + 1;",
+        "g(*(uint64_t*)v1);",
+        "g(b ? v1 : to);",
+        "g(\"v1->x\");",
+    ] {
+        let body = format!("\n    struct Vector *v1 = &by;\n    {line}\n    return v1->x;\n");
+        reads(VECTORS, &body, &body);
+    }
+}
+
+/// `by` is another variable inside.
+#[test]
+fn a_name_declared_twice_is_not_put_in() {
+    let body = "
+    struct Vector *v1 = &by;
+    if (to != 0) {
+        struct Vector by;
+        h(&by);
+        g(v1);
+    }
+    return v1->x;
+";
+    reads(VECTORS, body, body);
+}
+
+/// The catch funclet runs with what the body left.
+#[test]
+fn a_pointer_a_funclet_reads_stays() {
+    let body = "
+    struct Vector *v1 = &by;
+    g(v1);
+    return v1->x;
+}
+void catch_1000() {
+    h(v1);
+}
+";
+    reads(VECTORS, body, body);
 }

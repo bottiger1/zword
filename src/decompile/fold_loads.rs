@@ -207,7 +207,7 @@ fn calls_nothing(code: &str) -> bool {
 
 /// Whether `code` takes the address of the variable `name`: `&rcx->field_8`
 /// and `&rcx[1]` are ones of what it points at.
-fn addressed(code: &str, name: &str) -> bool {
+pub(super) fn addressed(code: &str, name: &str) -> bool {
     words(code).any(|(at, found)| {
         let after = &code[at + name.len().min(code.len() - at)..];
         found == name
