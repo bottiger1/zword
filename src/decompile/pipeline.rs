@@ -61,6 +61,8 @@ pub struct GraphSideInfo {
     /// control flow that enters an instruction.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub graph_partial: bool,
+    /// The warnings that say so ([`unaccounted_warnings`]).
+    pub graph_gaps: Vec<String>,
     /// The image's PE exception directory is not indexed, which leaves the
     /// graph partial: the text names it
     /// (`IssueKind::ExceptionDirectoryNotRead`).
@@ -302,6 +304,55 @@ fn warnings_leave_gaps(status: AnalysisStatus, warnings: &[String]) -> bool {
         && (warnings.is_empty() || warnings.iter().any(|warning| leaves_gap(warning)))
 }
 
+/// The warnings of a graph that is not complete that name a gap the text does
+/// not account for.
+fn unaccounted_warnings(status: AnalysisStatus, warnings: &[String]) -> Vec<String> {
+    if status == AnalysisStatus::Complete {
+        return Vec::new();
+    }
+    warnings
+        .iter()
+        .filter(|warning| leaves_gap(warning))
+        .cloned()
+        .collect()
+}
+
+/// What [`hir::IssueKind::SourcePartial`] stands for in this function: the
+/// first gap of its graph and the first instruction that is not lifted
+/// whole, and how many more there are of each. `None` where neither says it.
+fn source_gap(ir: &FunctionIr, side: Option<&GraphSideInfo>) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some((first, more)) = side.and_then(|side| side.graph_gaps.split_first()) {
+        // `;` separates the reasons of the line.
+        let mut text = first.replace(';', ",");
+        if !more.is_empty() {
+            text.push_str(&format!(" (and {} more)", more.len()));
+        }
+        parts.push(text);
+    }
+    let mut inexact = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| !lifted_or_assumed(instruction));
+    if let Some(first) = inexact.next() {
+        let more = inexact.count();
+        parts.push(if more == 0 {
+            format!(
+                "the instruction at {:#x} is not modeled whole",
+                first.address
+            )
+        } else {
+            format!(
+                "{} instructions are not modeled whole, the first at {:#x}",
+                more + 1,
+                first.address
+            )
+        });
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
 /// Whether a graph warning says the image's PE exception directory is not
 /// indexed.
 fn unread_exception_directory(warning: &str) -> bool {
@@ -338,6 +389,7 @@ impl GraphSideInfo {
             architecture: graph.architecture.clone(),
             arm_mode: graph.arm_mode,
             graph_partial: has_unaccounted_gaps(graph),
+            graph_gaps: unaccounted_warnings(graph.status, &graph.warnings),
             exception_directory_unread: graph.status != AnalysisStatus::Complete
                 && graph
                     .warnings
@@ -445,7 +497,9 @@ impl GraphSideInfo {
                 // The continuations are rendered after the body
                 // (`with_exception_continuations`), each with the warnings
                 // of its own traversal; one that is not is reported there.
-                side.graph_partial = warnings_leave_gaps(graph.status, &pe_catch::warnings(graph));
+                let warnings = pe_catch::warnings(graph);
+                side.graph_partial = warnings_leave_gaps(graph.status, &warnings);
+                side.graph_gaps = unaccounted_warnings(graph.status, &warnings);
             }
             side
         })
@@ -1510,8 +1564,13 @@ fn only_assumed_calls_are_inexact(ir: &FunctionIr, side: Option<&GraphSideInfo>)
             .blocks
             .iter()
             .flat_map(|block| &block.instructions)
-            .all(|instruction| {
-                instruction.status == LiftStatus::Exact
+            .all(lifted_or_assumed)
+}
+
+/// Whether `instruction` is lifted whole, or is a call modeled by the
+/// convention its results are assumed to follow.
+fn lifted_or_assumed(instruction: &crate::ir::InstructionIr) -> bool {
+    instruction.status == LiftStatus::Exact
                     // A call and what its callee hands back.
                     || crate::callee_effects::kept_call(&instruction.effects)
                         .is_some_and(calls::names_integer_result)
@@ -1533,7 +1592,6 @@ fn only_assumed_calls_are_inexact(ir: &FunctionIr, side: Option<&GraphSideInfo>)
                                     Effect::Aarch64PointerAuth { destination: None, .. }
                                 ))
                     )
-            })
 }
 
 /// The second status axis of a function: what its output assumes.
@@ -4873,6 +4931,7 @@ pub(crate) fn native(
             if let Some(entry) = side.as_ref().and_then(|side| side.pad_entry.as_ref()) {
                 super::pad_entry::apply(&mut function, entry);
             }
+            function.source_gap = source_gap(&ir, side.as_ref());
             if calls_pass {
                 if only_assumed_calls_are_inexact(&ir, side.as_ref()) {
                     function

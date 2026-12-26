@@ -4070,6 +4070,7 @@ impl<'a> Builder<'a> {
                 omitted_issues: 0,
                 fragment_exits: Vec::new(),
                 routine_exits: Vec::new(),
+                source_gap: None,
                 assumed_noreturn: Vec::new(),
                 sysv_float_returns: false,
                 sysv_float_shared: false,

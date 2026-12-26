@@ -1157,7 +1157,7 @@ fn continuations_read_from_the_image_are_rendered_as_routines() {
         assert!(
             old.unknowns
                 .iter()
-                .any(|unknown| unknown.reason == "source IR coverage is partial")
+                .any(|unknown| unknown.reason.starts_with("source IR coverage is partial"))
         );
         let selected = profile::for_graph(current, &graph);
         assert!(selected.renders_pe_catch_continuations());
