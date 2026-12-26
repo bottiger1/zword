@@ -302,8 +302,11 @@ fn a_load_in_front_of_an_atomic_operation_is_not_repeated_behind_it() {
                 assert!(!after.contains(builtin), "{place}");
                 assert_eq!(answer["status"], "complete", "{place}");
                 let (arguments, after) = after.split_once(';').expect(&place);
-                assert_eq!(memory_reads(before), 1, "before, {place}");
-                assert_eq!(memory_reads(arguments), 0, "arguments, {place}");
+                // The readable view may give the one load as an argument, which
+                // is read in front of the operation too.
+                let given = memory_reads(arguments);
+                assert_eq!(memory_reads(before) + given, 1, "in front, {place}");
+                assert!(given == 0 || !view.is_empty(), "arguments, {place}");
                 assert_eq!(memory_reads(after), behind[microsoft], "behind, {place}");
             }
         }
