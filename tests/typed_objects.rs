@@ -635,3 +635,55 @@ fn twice_a_short_is_no_floating_point_number() {
         }
     }
 }
+
+/// `tests/fixtures/typed_objects/names.cpp`: each function reads what `p`
+/// points to, then calls something that changes it. The call may have the
+/// name of any operator, or one with letters outside ASCII.
+#[test]
+fn a_call_by_any_name_is_behind_the_read_before_it() {
+    let reads = [
+        "*(uint32_t *)p",
+        "*(uint32_t*)p",
+        "= *p;",
+        "->uses",
+        "*rcx",
+        "*rdi",
+        "->field_0",
+    ];
+    let pairs = [('o', 1..=9), ('p', 1..=9), ('q', 1..=7), ('r', 1..=1)];
+    let mut functions: Vec<String> = pairs
+        .into_iter()
+        .flat_map(|(letter, numbers)| {
+            numbers.flat_map(move |number| {
+                [format!("{letter}{number}"), format!("{letter}{number}_b")]
+            })
+        })
+        .collect();
+    functions.extend((1..=7).map(|number| format!("name_{number}")));
+    functions.extend(["text_a1", "text_a5", "text_a8", "text_b1", "text_b3"].map(String::from));
+    for image in ["names_o1.dll", "names_o1.so"] {
+        for fixture in [Fixture::typed(image), Fixture::of(image)] {
+            for function in &functions {
+                let text = fixture.text(function, &["--readable"]);
+                let (_, body) = text.split_once(") {\n").expect("a function");
+                let lines: Vec<&str> = body.lines().map(str::trim).collect();
+                let found: Vec<usize> = (0..lines.len())
+                    .filter(|&at| reads.iter().any(|read| lines[at].contains(read)))
+                    .collect();
+                assert_eq!(found.len(), 1, "{image} {function}: {text}");
+                let (declared, _) = lines[found[0]].split_once(" = ").expect("a variable");
+                let name = declared.rsplit(' ').next().unwrap();
+                assert!(
+                    name.starts_with('v') && name[1..].bytes().all(|byte| byte.is_ascii_digit()),
+                    "{image} {function}: {text}"
+                );
+                // Nothing is called before it or beside it.
+                assert!(
+                    !(lines[..=found[0]].iter())
+                        .any(|line| line.contains("(p") || line.contains("(rcx, ")),
+                    "{image} {function}: {text}"
+                );
+            }
+        }
+    }
+}

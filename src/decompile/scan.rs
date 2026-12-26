@@ -34,6 +34,12 @@ const KEYWORDS: [&str; 10] = [
     "if", "while", "for", "switch", "return", "sizeof", "case", "else", "do", "alignof",
 ];
 
+/// What the printer writes between two operands, with a space on each side.
+const BINARY: [&str; 31] = [
+    "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "<", ">", "<=", ">=", "==", "!=", "&&",
+    "||", "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "?", ":",
+];
+
 /// Words that do more than compute without a `(` to show it.
 const ACTS: [&str; 9] = [
     "new",
@@ -79,13 +85,17 @@ impl<'t> Scan<'t> {
             }
             while at < code.end {
                 let start = at;
+                at = letters_end(bytes, at);
+                if at > start {
+                    tokens.push((Kind::Word, start..at));
+                    continue;
+                }
                 let kind = match bytes[at] {
-                    byte if word(byte) => {
-                        let number = byte.is_ascii_digit();
-                        while at < code.end && (word(bytes[at]) || number && bytes[at] == b'.') {
+                    byte if byte.is_ascii_digit() => {
+                        while at < code.end && (word(bytes[at]) || bytes[at] == b'.') {
                             at += 1;
                         }
-                        if number { Kind::Number } else { Kind::Word }
+                        Kind::Number
                     }
                     byte => {
                         at += 1;
@@ -220,10 +230,36 @@ impl<'t> Scan<'t> {
         is_type(self.text[inner].trim()) && self.starts(open)
     }
 
+    /// Whether the name of an operator may end at `token`: `operator` stands
+    /// before it in the same brackets. Its name has any sign, `,` too, and
+    /// where it ends is not asked.
+    fn of_operator(&self, token: usize) -> bool {
+        let mut at = token;
+        while let Some(before) = self.before(at) {
+            match self.tokens[before].0 {
+                Kind::Close => match self.matching(before) {
+                    Some(open) => at = open,
+                    None => return true,
+                },
+                Kind::Open => return false,
+                Kind::Word if self.shown(before) == "operator" => return true,
+                _ if self.shown(before) == ";" => return false,
+                _ => at = before,
+            }
+        }
+        false
+    }
+
     /// Whether an operand certainly starts at `token`: a `(` there groups or
     /// casts. The printer writes a binary operator between two spaces and a
     /// unary one right before its operand.
     fn starts(&self, token: usize) -> bool {
+        !self.of_operator(token) && self.follows_a_sign(token)
+    }
+
+    /// Whether what stands before `token` is certainly between two operands
+    /// or before one, in code that names no operator.
+    fn follows_a_sign(&self, token: usize) -> bool {
         let Some(before) = self.before(token) else {
             return true;
         };
@@ -235,7 +271,7 @@ impl<'t> Scan<'t> {
             Kind::Number | Kind::Literal | Kind::Comment => return false,
             Kind::Sign => {}
         }
-        if [",", ";", "{", "}"].contains(&self.shown(before)) {
+        if [",", ";", "{"].contains(&self.shown(before)) {
             return true;
         }
         // The signs that touch one another.
@@ -247,21 +283,15 @@ impl<'t> Scan<'t> {
             first -= 1;
         }
         let run = &self.text[self.tokens[first].1.start..range.end];
-        let named = self
-            .before(first)
-            .is_some_and(|before| self.shown(before) == "operator");
-        if named {
-            return false;
-        }
         let apart = |one: usize, two: usize| self.tokens[one].1.end < self.tokens[two].1.start;
         if apart(before, token) {
             // `a + (b)`, or the label `case 1: (`.
-            return run == ":" || first > 0 && apart(first - 1, first);
+            return run == ":" || BINARY.contains(&run) && first > 0 && apart(first - 1, first);
         }
         run.bytes().all(|sign| b"*&-!~+".contains(&sign))
             && !run.contains("++")
             && !run.contains("--")
-            && self.starts(first)
+            && self.follows_a_sign(first)
     }
 
     /// Where the code calls something, from the name or the pointer called
@@ -319,6 +349,26 @@ impl<'t> Scan<'t> {
         !code.contains("++")
             && !code.contains("--")
             && self.calls(known).is_some_and(|calls| calls.is_empty())
+    }
+}
+
+/// Where the name that starts at `at` ends, `at` where none does. A letter
+/// outside ASCII is one of it, itself or as the `\u{e9}` it is printed as.
+fn letters_end(bytes: &[u8], at: usize) -> usize {
+    let mut end = at;
+    loop {
+        let rest = &bytes[end..];
+        end += match rest.first() {
+            Some(byte) if byte.is_ascii_digit() && end == at => return at,
+            Some(&byte) if word(byte) || !byte.is_ascii() => 1,
+            Some(b'\\') if rest.starts_with(b"\\u{") => {
+                match rest.iter().position(|&byte| byte == b'}') {
+                    Some(close) => close + 1,
+                    None => return end,
+                }
+            }
+            _ => return end,
+        };
     }
 }
 

@@ -108,3 +108,104 @@ fn every_other_bracket_is_a_call_s() {
     assert!(!Scan::of("v1 = v2++;").acts_on_nothing(&[]));
     assert!(Scan::of("f(\"v2++\");").acts_on_nothing(&["f"]));
 }
+
+/// A function is called by any name C++ has for one, in any expression.
+#[test]
+fn an_operator_of_any_name_is_called() {
+    let signs = [
+        "+", "-", "*", "/", "%", "^", "&", "|", "~", "!", "=", "<", ">", "+=", "-=", "*=", "/=",
+        "%=", "^=", "&=", "|=", "<<", ">>", ">>=", "<<=", "==", "!=", "<=", ">=", "<=>", "&&",
+        "||", "++", "--", ",", "->*", "->", "()", "[]",
+    ];
+    let words = [
+        " new",
+        " delete",
+        " new[]",
+        " delete[]",
+        " co_await",
+        "\"\"_x",
+        "\"\" _x",
+        " bool",
+        " uint32_t *",
+        " const uint32_t*",
+        " const uint32_t *",
+        " uint32_t&",
+        " uint32_t &&",
+        " uint32_t*\\u{20}",
+        " uint32_t *const",
+        " Pair<int, char>",
+        " Pair<int, Pair<int, char> >",
+        " int (*)(int, char)",
+        " int Shelf::*",
+        " decltype(nullptr)",
+        " Shelf::Caf\\u{e9}",
+        "+<int>",
+        ",<int, char>",
+        "< <int>",
+        " Pair<int>*<char>",
+    ];
+    let names = signs.iter().chain(&words).flat_map(|name| {
+        ["", "Shelf::", "Pair<int, char>::", "v3->", "(*v3)."]
+            .map(|scope| format!("{scope}operator{name}"))
+    });
+    called(names);
+}
+
+/// `caf\u{e9}(v2)`: a letter the text escapes is one of the name, wherever it
+/// stands.
+#[test]
+fn a_letter_outside_ascii_belongs_to_the_name() {
+    let names = [
+        "\\u{e9}t",
+        "r\\u{e9}el",
+        "caf\\u{e9}",
+        "\\u{e9}",
+        "\\u{65e5}\\u{672c}",
+        "Shelf::caf\\u{e9}",
+        "Caf\\u{e9}::~Caf\\u{e9}",
+        "Caf\\u{e9}::put<Caf\\u{e9}>",
+        "put<Caf\\u{e9} *>",
+        "caf\u{e9}",
+        "\u{e9}",
+        "f$",
+        "f@4",
+        "f?",
+        "`lambda'",
+        "}",
+        "a#",
+        "f\\",
+    ];
+    called(names.iter().map(|name| (*name).to_owned()));
+    let scan = Scan::of("v1 = caf\\u{e9} + \\u{e9}v2 + 0x1f;");
+    let words: Vec<&str> = scan.words().map(|(_, word)| word).collect();
+    assert_eq!(words, ["v1", "caf\\u{e9}", "\\u{e9}v2"]);
+}
+
+/// Whether each of `names` before a list is a call, first in the line, as an
+/// operand and as an argument.
+#[track_caller]
+fn called(names: impl Iterator<Item = String>) {
+    for name in names {
+        for (before, after) in [
+            ("", ";"),
+            ("v1 = ", ";"),
+            ("v1 = 2 + ", " * 3;"),
+            ("if (", " == v4) {"),
+            ("f(v4, ", ", v5);"),
+            ("return (uint32_t)", ";"),
+        ] {
+            let list = "(v2, k)";
+            let code = format!("{before}{name}{list}{after}");
+            let at = before.len() + name.len();
+            let scan = Scan::of(&code);
+            assert!(!scan.acts_on_nothing(&["f"]), "{code}");
+            assert!(scan.lists().contains(&at), "{code}");
+            if let Some(calls) = scan.calls(&["f"]) {
+                assert!(
+                    calls.iter().any(|call| call.end == at + list.len()),
+                    "{code}"
+                );
+            }
+        }
+    }
+}
