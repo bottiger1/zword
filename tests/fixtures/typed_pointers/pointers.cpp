@@ -148,3 +148,31 @@ typedef long long (*Any)();
 EXPORT int other_type(Any any, int key, float by) {
     return ((int (*)(int, float))any)(key + 1, by * 2) + 1;
 }
+
+// System V passes `at` in XMM0 and `span` in two registers.
+struct Point {
+    float x, y;
+};
+struct Span {
+    long long from, to;
+};
+struct Places {
+    int count;
+    int (*move)(Point at, int key);
+    int (*cut)(Span span, float by);
+    int (*fill)(int, int, int, int, int, Span span);
+};
+EXPORT int member_point(Places *places, float by, int key) {
+    Point at = {by, by + 1};
+    return places->move(at, key) + 1;
+}
+EXPORT int member_span(Places *places, float by, long long key) {
+    Span span = {key, key + 1};
+    return places->cut(span, by * 3) + 1;
+}
+// The span is on the stack, and a register holds the member before the call.
+EXPORT int member_fill(Places *places, int key, long long from) {
+    int (*fill)(int, int, int, int, int, Span) = places->fill;
+    if (!fill) return 0;
+    return fill(key, 2, 3, 4, 5, Span{from, 6}) + 1;
+}
