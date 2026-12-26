@@ -4155,6 +4155,7 @@ impl Context<'_> {
         for call in &members {
             self.bool_arguments(text, call.end, &call.signature, &mut arguments, &mut cut);
             self.string_arguments(text, call.end, &call.signature, &mut prototyped);
+            self.zero_arguments(text, call.end, &call.signature, &mut prototyped);
             self.float_arguments(text, call.end, &call.signature, &mut forwarded);
             // An argument no parameter takes stays: what is called is not
             // known.
@@ -4404,6 +4405,12 @@ impl Context<'_> {
                         );
                         if callee.is_some_and(|callee| !self.folded(callee)) {
                             self.string_arguments(
+                                text,
+                                start + original.len(),
+                                &signature,
+                                &mut prototyped,
+                            );
+                            self.zero_arguments(
                                 text,
                                 start + original.len(),
                                 &signature,
@@ -5594,6 +5601,71 @@ impl Context<'_> {
                 out.insert(
                     to - (text[from..to].len() - text[from..to].trim_end().len()) - value.len(),
                 );
+            }
+        }
+    }
+
+    /// Shows the zeroed XMM register a call passes to a `float` or `double`
+    /// parameter, `/*xmm2*/ 0`, as the number it is, `/*float*/ 0.0f`, in the
+    /// readable view. The other arguments of a floating-point register have to
+    /// stand where the convention has them: then the note names the register of
+    /// the argument's place and nothing else.
+    fn zero_arguments(
+        &self,
+        text: &str,
+        after: usize,
+        signature: &Signature,
+        out: &mut Vec<LineEdit>,
+    ) {
+        let win64 = self.abi.name == "win64";
+        if !win64 && self.abi.name != "sysv-x86_64"
+            || !self.neighbours.is_some_and(|world| world.readable())
+            || !text[after..].contains("*/ 0")
+        {
+            return;
+        }
+        let Some(spans) = call_arguments(text, after) else {
+            return;
+        };
+        let received = self.parameter_registers(signature);
+        let mut numbers = 0;
+        for (position, (from, to)) in spans.into_iter().enumerate() {
+            let argument = text[from..to].trim();
+            let place = if win64 { position } else { numbers };
+            let in_xmm = argument.starts_with("/*xmm");
+            if in_xmm || argument.starts_with("/*float*/ ") || argument.starts_with("/*double*/ ") {
+                numbers += 1;
+            } else if argument.starts_with("xmm") || argument == "?" || argument.starts_with("? ") {
+                // A register without a note, and an unknown number of arguments.
+                if !win64 {
+                    return;
+                }
+            }
+            let register = format!("xmm{place}");
+            if argument != format!("/*{register}*/ 0") {
+                continue;
+            }
+            let number = received
+                .iter()
+                .find(|(name, _)| *name == register)
+                .and_then(|&(_, index)| signature.params.get(index))
+                .and_then(|(_, ty)| match self.strip(ty) {
+                    Ty::Base {
+                        encoding: Encoding::Float,
+                        size: 4,
+                        ..
+                    } => Some("/*float*/ 0.0f"),
+                    Ty::Base {
+                        encoding: Encoding::Float,
+                        size: 8,
+                        ..
+                    } => Some("/*double*/ 0.0"),
+                    _ => None,
+                });
+            if let Some(number) = number {
+                let start = from + text[from..to].len() - text[from..to].trim_start().len();
+                let end = start + argument.len();
+                own::replace(out, text, start, end, number.to_owned(), "argument");
             }
         }
     }

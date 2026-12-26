@@ -121,3 +121,20 @@ fn an_address_that_may_be_another_object_stays() {
         assert!(!steps.contains(&format!("{sign} \"")), "{steps}");
     }
 }
+
+/// A zeroed register is 0.0 of the type its parameter has.
+#[test]
+fn a_zero_passed_as_a_number_is_one() {
+    let library = library("zeros");
+    let text = library.text("zeros", true);
+    for call in [
+        "mix(0, /*float*/ 0.0f, /*double*/ 0.0, /*float*/ -0.0f, /*float*/ 0.0f)",
+        "first(/*float*/ 0.0f, 0, /*double*/ 0.0)",
+        "bits(0, 0)",
+        "grow(item, 0, /*float*/ 0.0f, /*double*/ 0.0)",
+    ] {
+        assert!(text.contains(call), "{call}:\n{text}");
+    }
+    let text = library.text("zeros", false);
+    assert!(text.contains("mix(0, /*xmm1*/ 0, /*xmm2*/ 0,"), "{text}");
+}

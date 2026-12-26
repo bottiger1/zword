@@ -212,6 +212,7 @@ impl Context<'_> {
                     own::replace(edits, text, start, stop, list, "argument");
                 } else {
                     self.fewer_arguments(text, end, &signature, true, edits);
+                    self.zero_arguments(text, end, &signature, edits);
                 }
             }
         }
