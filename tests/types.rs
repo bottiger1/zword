@@ -5915,18 +5915,21 @@ fn a_stack_argument_is_what_its_parameter_is_declared_as() {
             "call_mode",
             &["by_mode(p, 3, 5, 0xa, (enum Mode)(__float_bits(v1)));"],
         ),
-        ("call_pair", &["by_pair(p, 3, 5, 0xb, __float_bits(v1));"]),
-        ("call_value", &["by_value(p, 3, 5, 0xc, v1);"]),
+        (
+            "call_pair",
+            &["by_pair(p, 3, 5, 0xb, __float_bits(x * 0.5f"],
+        ),
+        ("call_value", &["by_value(p, 3, 5, 0xc, x * 0.5f"]),
         (
             "call_big_bits",
             &[", p, 3, 5, (unsigned long)(__float_bits(v1)))"],
         ),
-        ("call_big_value", &[", p, 3, 5, /*float*/ v1)"]),
+        ("call_big_value", &[", p, 3, 5, /*float*/ x * 0.5f"]),
         (
             "call_named_bits",
             &["named_bits(p, 3, 5, 8, (unsigned long)(__float_bits(v1)));"],
         ),
-        ("call_named_value", &["named_value(p, 3, 5, 8, v1);"]),
+        ("call_named_value", &["named_value(p, 3, 5, 8, x * 0.5f"]),
         (
             "call_constants",
             &[

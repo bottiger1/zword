@@ -16,6 +16,12 @@
 //! `frame.slot_160 = a * b; frame.slot_160 = frame.slot_160 + c * d;` is one
 //! sum: nothing reads the first store but the second statement.
 //!
+//! `float v3 = a->z + b->z; q->z = v3 * -0.5f;` is `q->z = (a->z + b->z) *
+//! -0.5f;`: a sum used once is no different. One that reads memory passes no
+//! store and stands in no arm that may not run; one of variables alone passes
+//! stores. It keeps its brackets wherever its reader binds as tight, so the
+//! operations and their order are the same.
+//!
 //! Where an exception runs other code in the frame (`__except`, `__finally`,
 //! a landing pad), a load that faults leaves the frame to it as it is then:
 //! no load moves past a store there, and no store goes.
@@ -67,6 +73,8 @@ enum Place<'t> {
     /// pointer into its own frame is.
     Caller,
     Unknown,
+    /// No memory: a value of variables nothing takes the address of.
+    Nothing,
 }
 
 struct Text<'l> {
@@ -114,7 +122,8 @@ pub(super) fn apply(lines: &mut Vec<String>, entered: bool, frame: bool, guarded
     for at in range {
         let taken = text
             .used_once(&stored, at)
-            .or_else(|| text.only_noted(&stored, at));
+            .or_else(|| text.only_noted(&stored, at))
+            .or_else(|| text.computed_once(&stored, at));
         if let Some((to, line)) = taken {
             text.replace(&mut stored, &mut dropped, at, to, line);
         }
@@ -190,6 +199,52 @@ fn loaded(ty: &str) -> bool {
                 crate::classes::fields::spelling_bytes(ty),
                 Some(1 | 2 | 4 | 8)
             )
+}
+
+/// The number of the type `ty` that `text` spells: `0.5f` is a `float`.
+fn constant(text: &str, ty: &str) -> bool {
+    let digits = match ty {
+        "float" => text.strip_suffix('f'),
+        _ => Some(text),
+    };
+    text.starts_with(|c: char| c.is_ascii_digit())
+        && !text.starts_with("0x")
+        && text.contains(['.', 'e'])
+        && digits.is_some_and(|digits| digits.parse::<f64>().is_ok())
+}
+
+/// How tight the reader of a value between `before` and `after` binds:
+/// nothing (0), a comparison, a sum or a product, as [`operators`] ranks them.
+/// The right operand of a sum is one that binds tighter than it, and a sum in
+/// a sum keeps its brackets on either side.
+fn reader(before: &str, after: &str) -> u8 {
+    const TIGHT: u8 = 11;
+    let (left, right) = (before.trim_end(), after.trim_start());
+    let ends = |all: &[&str]| all.iter().any(|end| left.ends_with(end));
+    let starts = |all: &[&str]| all.iter().any(|start| right.starts_with(start));
+    let compares = [" <", " >", " <=", " >=", " ==", " !=", " &&", " ||"];
+    let first = if ends(&compares) {
+        8
+    } else if ends(&[" =", " +=", " -=", " *=", " /=", "(", ","]) || left.trim_start() == "return" {
+        0
+    } else if before.ends_with(' ') && ends(&[" +", " -"]) {
+        10
+    } else {
+        TIGHT
+    };
+    let last = if right.starts_with([')', ';', ',']) {
+        0
+    } else if compares
+        .iter()
+        .any(|compare| right.starts_with(compare.trim_start()))
+    {
+        8
+    } else if starts(&["+ ", "- ", "* ", "/ "]) {
+        10
+    } else {
+        TIGHT
+    };
+    first.max(last)
 }
 
 /// `uint64_t *` and `uint64_t*` as one.
@@ -604,6 +659,8 @@ impl<'l> Text<'l> {
                             .is_some_and(|name| self.parameters.iter().any(|known| known == name))
                 }
                 Place::Caller => self.member_path(target),
+                // `if (v1 > 2) v2 = 1;` stores in a variable as well.
+                Place::Nothing => words(target).all(|(_, name)| !names.contains(&name)),
                 Place::Unknown => false,
             }
         })
@@ -744,6 +801,187 @@ impl<'l> Text<'l> {
         (at + 1..to)
             .all(|line| self.passes(line, &names, place))
             .then_some((to, new))
+    }
+
+    /// The line `at` computes a number into a variable read once: the line
+    /// that reads it, with the expression in it.
+    fn computed_once(&self, stored: &[String], at: usize) -> Option<(usize, String)> {
+        let code = self.body.code[at].trim();
+        let (target, value) = code.strip_suffix(';')?.split_once(" = ")?;
+        let (_, name) = words(target).last()?;
+        let ty = target.strip_suffix(name)?.trim_end();
+        let bare = value.trim().trim_start_matches('-');
+        if self.guarded
+            || !number(ty)
+            || !self.own(name)
+            || !super::literals::generated_name(name)
+            || self.body.types.get(name).is_none_or(|known| known != ty)
+            || self.body.addressed.contains(name)
+            || self.mentions.get(name) != Some(&2)
+            // Another matter, whose name may say something.
+            || constant(bare, "float")
+            || constant(bare, "double")
+            || [" = ", " ? ", "volatile"].iter().any(|it| value.contains(it))
+            || !calls_nothing(value)
+            || !self.computes(value, ty)
+        {
+            return None;
+        }
+        let place = if self.reads_nothing(value) {
+            Place::Nothing
+        } else {
+            Place::Unknown
+        };
+        let (to, start) = (self.named.get(name)?.iter())
+            .filter(|&&line| line != at)
+            .find_map(|&line| {
+                let mut found = words(&self.body.code[line]).filter(|&(_, word)| word == name);
+                found.next().map(|(start, _)| (line, start))
+            })?;
+        let code = &self.body.code[to];
+        let (before, after) = (code.get(..start)?, code.get(start + name.len()..)?);
+        if self.body.writes(to, name)
+            || before.ends_with(['&', '/', '.', '>', ':'])
+            || !self.takes(at, to, Some(name))
+        {
+            return None;
+        }
+        let choice = ["&&", "||", " ? "].iter().any(|it| before.contains(it));
+        if place == Place::Unknown && (choice || code.matches(" = ").count() > 1) {
+            return None;
+        }
+        let names: Vec<&str> = words(value).map(|(_, name)| name).collect();
+        if !(at + 1..to).all(|line| {
+            !self.body.code[line].contains("volatile") && self.passes(line, &names, place)
+        }) {
+            return None;
+        }
+        // As shown, with its comments.
+        let shown = &stored[at];
+        let from = self.body.code[at].find(" = ")? + 3;
+        let shown = shown.get(from..)?.trim_end();
+        let shown = shown.strip_suffix(';')?.trim();
+        if Scan::of(shown).code().trim() != value.trim() {
+            return None;
+        }
+        let binds = operators(value)?
+            .iter()
+            .map(|&(_, _, binds)| binds)
+            .min()
+            .unwrap_or(if value.starts_with('-') { 10 } else { u8::MAX });
+        let brackets = binds < reader(before, after);
+        let old = &stored[to];
+        let (before, after) = (&old[..start], &old[start + name.len()..]);
+        let new = if brackets {
+            format!("{before}({shown}){after}")
+        } else {
+            format!("{before}{shown}{after}")
+        };
+        (new.trim_end().len() <= LONGEST.max(old.len())).then_some((to, new))
+    }
+
+    /// Whether every operation of `expression` is one of numbers of the type
+    /// `ty`, and so its value. A member of an object whose type the text does
+    /// not lay out has the type its reader has ([`Self::member_of_known`]).
+    fn computes(&self, expression: &str, ty: &str) -> bool {
+        let expression = expression.trim();
+        let Some(found) = operators(expression) else {
+            return false;
+        };
+        if !found.is_empty() {
+            let mut start = 0;
+            return found
+                .iter()
+                .map(|&(at, operator, _)| (at, operator))
+                .chain(std::iter::once((expression.len(), "")))
+                .all(|(at, operator)| {
+                    let operand = &expression[start.min(at)..at];
+                    start = at + operator.len();
+                    matches!(operator, "+" | "-" | "*" | "/" | "") && self.computes(operand, ty)
+                });
+        }
+        if let Some(rest) = expression.strip_prefix('-') {
+            return self.computes(rest, ty);
+        }
+        if expression.starts_with('(')
+            && let Some(close) = matching(expression, 0)
+        {
+            let inner = &expression[1..close];
+            return if close == expression.len() - 1 {
+                self.computes(inner, ty)
+            } else {
+                inner == ty
+            };
+        }
+        if let Some(open) = expression.find('(')
+            && matching(expression, open) == Some(expression.len() - 1)
+            && HARMLESS.contains(&&expression[..open])
+        {
+            let gives = match &expression[..open] {
+                "sqrtf" | "fabsf" | "__float_from_bits" => "float",
+                "sqrt" | "fabs" | "__double_from_bits" => "double",
+                _ => return false,
+            };
+            return gives == ty;
+        }
+        if constant(expression, ty) {
+            return true;
+        }
+        match self.body.types.get(expression) {
+            Some(known) => known == ty,
+            None => match self.load(expression) {
+                Some((read, _)) => read == ty,
+                None => {
+                    self.member_of_known(expression)
+                        || self.object_in_frame(expression)
+                        || expression
+                            .strip_prefix("*(")
+                            .and_then(|rest| rest.split_once("*)"))
+                            .is_some_and(|(read, _)| read.trim_end() == ty)
+                }
+            },
+        }
+    }
+
+    /// Whether `load` is a member of an object of the frame whose type the
+    /// text does not lay out: `frame.right.z`.
+    fn object_in_frame(&self, load: &str) -> bool {
+        let mut parts = load.split('.').skip(1);
+        let of = parts
+            .next()
+            .filter(|_| self.member_path(load))
+            .and_then(|member| {
+                let mut frames = self.structures.iter();
+                let frame = frames.find(|(name, _)| name.starts_with("struct frame_"))?;
+                frame.1.get(member)
+            });
+        of.is_some_and(|ty| {
+            ty.starts_with("struct ")
+                && ty.bytes().all(|byte| word(byte) || byte == b' ')
+                && !self.structures.contains_key(ty)
+        }) && parts.next().is_some()
+    }
+
+    /// Whether `value` reads no memory: it is one of numbers and of variables
+    /// and parameters that no pointer reaches.
+    fn reads_nothing(&self, value: &str) -> bool {
+        !value.contains(['[', '&', '"', '\'', '{'])
+            && !value.contains("->")
+            && value
+                .match_indices('*')
+                .all(|(at, _)| value[..at].ends_with(' ') && value[at + 1..].starts_with(' '))
+            && words(value).all(|(at, name)| {
+                let after = &value[at + name.len()..];
+                !after.starts_with('.')
+                    && !value[..at].ends_with('.')
+                    // `home_18` and `local_18` are slots of the frame.
+                    && (self.own(name)
+                        && super::copies::numbered(name)
+                        && !self.body.addressed.contains(name)
+                        || self.parameters.iter().any(|known| known == name)
+                        || HARMLESS.contains(&name) && after.starts_with('(')
+                        || crate::classes::fields::spelling_bytes(name).is_some())
+            })
     }
 
     /// Whether `to` is one statement, or an `if`, after `at` in its block

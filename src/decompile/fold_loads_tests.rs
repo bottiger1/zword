@@ -709,3 +709,222 @@ fn a_load_that_may_fault_stays_before_what_a_handler_reads() {
     );
     assert_eq!(kept[1], two[0]);
 }
+
+/// `q[2] = (p[2] + d[2]) * 0.5f` with other statements between, as cl and g++
+/// schedule them.
+#[test]
+fn a_sum_used_once_stands_where_it_is_used() {
+    for (body, expected) in [
+        (
+            vec![
+                "float v1 = rcx[0] + rdx->field_4;",
+                "rdx->field_0 = v1 * 0.5f;",
+            ],
+            vec!["rdx->field_0 = (rcx[0] + rdx->field_4) * 0.5f;"],
+        ),
+        // A value of variables passes a store.
+        (
+            vec![
+                "float v1 = rcx[0];",
+                "float v2 = v1 * v1 /* 0x2000 */;",
+                "rcx[1] = v1;",
+                "rcx[2] = v1 - v2;",
+            ],
+            vec![
+                "float v1 = rcx[0];",
+                "rcx[1] = v1;",
+                "rcx[2] = v1 - v1 * v1 /* 0x2000 */;",
+            ],
+        ),
+        // The brackets a sum keeps in a sum, on both sides, and a product in
+        // a product on the right.
+        (
+            vec!["float v1 = rcx[0] + rcx[1];", "rcx[2] = v1 + rcx[3];"],
+            vec!["rcx[2] = (rcx[0] + rcx[1]) + rcx[3];"],
+        ),
+        (
+            vec!["float v1 = rcx[0] - rcx[1];", "rcx[2] = rcx[3] - v1;"],
+            vec!["rcx[2] = rcx[3] - (rcx[0] - rcx[1]);"],
+        ),
+        (
+            vec!["float v1 = rcx[0] * rcx[1];", "rcx[2] = rcx[3] * v1;"],
+            vec!["rcx[2] = rcx[3] * (rcx[0] * rcx[1]);"],
+        ),
+        (
+            vec![
+                "float v1 = rcx[0] / rcx[1];",
+                "rcx[2] = v1 * rcx[3] + 1.0f;",
+            ],
+            vec!["rcx[2] = rcx[0] / rcx[1] * rcx[3] + 1.0f;"],
+        ),
+        (
+            vec!["float v1 = rcx[0] + rcx[1];", "rcx[2] = -v1;"],
+            vec!["rcx[2] = -(rcx[0] + rcx[1]);"],
+        ),
+        (
+            vec!["float v1 = rcx[0] + rcx[1];", "rdx->field_8 = (int32_t)v1;"],
+            vec!["rdx->field_8 = (int32_t)(rcx[0] + rcx[1]);"],
+        ),
+        (
+            vec![
+                "float v1 = rcx[0] + rcx[1];",
+                "if (v1 > 2.0f) {",
+                "    rcx[2] = 0.0f;",
+                "}",
+            ],
+            vec!["if (rcx[0] + rcx[1] > 2.0f) {", "    rcx[2] = 0.0f;", "}"],
+        ),
+        (
+            vec!["float v1 = rcx[0] - rcx[1];", "rcx[2] += v1;"],
+            vec!["rcx[2] += rcx[0] - rcx[1];"],
+        ),
+        (
+            vec!["float v1 = rcx[0] * 2.0f;", "return v1;"],
+            vec!["return rcx[0] * 2.0f;"],
+        ),
+        // Conversions that are written, and one argument of one call.
+        (
+            vec!["double v1 = (double)rcx[1];", "sub_1000(r8, v1);"],
+            vec!["sub_1000(r8, (double)rcx[1]);"],
+        ),
+        (
+            vec![
+                "float v1 = (float)r8;",
+                "rcx[1] = 2.0f;",
+                "rcx[2] = v1 / 3.0f;",
+            ],
+            vec!["rcx[1] = 2.0f;", "rcx[2] = (float)r8 / 3.0f;"],
+        ),
+    ] {
+        assert_eq!(folded(&body), expected);
+    }
+}
+
+#[test]
+fn a_sum_does_not_move_past_what_may_change_it() {
+    // A store, a call, and a variable of its own that is given a new value.
+    for between in [
+        "rcx[1] = 2.0f;",
+        "rdx->field_8 = 2;",
+        "frame.slot_38 = r8;",
+        "sub_1000();",
+        "v3 = 2.0f;",
+        "uint32_t v4 = *(volatile uint32_t*)(rdx + 1);",
+        "L_1000:",
+    ] {
+        stays(&[
+            "float v3 = rcx[4];",
+            "rcx[9] = v3;",
+            "float v1 = rcx[0] + v3;",
+            between,
+            "rcx[2] = v1 * v3;",
+            "rcx[3] = v3;",
+        ]);
+    }
+    // Of variables alone: what is given a value, and what a pointer reaches.
+    stays(&[
+        "float v3 = rcx[4];",
+        "float v1 = v3 * v3;",
+        "v3 = 2.0f;",
+        "rcx[2] = v1 * v3;",
+    ]);
+    stays(&[
+        "float v3 = rcx[4];",
+        "float v1 = v3 * v3;",
+        "if (r8 > 2) v3 = 2.0f;",
+        "rcx[2] = v1 * v3;",
+    ]);
+    // A slot of the frame is memory.
+    stays(&[
+        "float local_18 = rcx[4];",
+        "float v1 = local_18 * local_18;",
+        "*(float*)(rsp + 0x18) = 2.0f;",
+        "rcx[2] = v1 * rcx[3];",
+    ]);
+    stays(&[
+        "float v3 = rcx[4];",
+        "sub_1000(&v3);",
+        "float v1 = v3 * v3;",
+        "rcx[1] = 2.0f;",
+        "rcx[2] = v1 * v3;",
+    ]);
+}
+
+#[test]
+fn a_sum_used_otherwise_stays() {
+    for body in [
+        // In a loop, or where it may not run.
+        &[
+            "float v1 = rcx[0] + rcx[1];",
+            "while (r8 < 4) {",
+            "    rcx[2] = v1 * rcx[2];",
+            "}",
+        ][..],
+        &[
+            "float v1 = rcx[0] + rcx[1];",
+            "while (v1 > rcx[2]) {",
+            "    rcx[2] = 1.0f;",
+            "}",
+        ],
+        &[
+            "float v1 = rcx[0] + rcx[1];",
+            "if (r8 == 1 && v1 > 2.0f) {",
+            "    r8 = 0;",
+            "}",
+        ],
+        &[
+            "float v1 = rcx[0] + rcx[1];",
+            "rcx[2] = r8 == 1 ? v1 : 2.0f;",
+        ],
+        &["float v1 = rcx[0] + rcx[1];", "if (r8 == 1) rcx[2] = v1;"],
+        // Two readers, and one beside a call.
+        &[
+            "float v1 = rcx[0] + rcx[1];",
+            "rcx[2] = v1;",
+            "rcx[3] = v1;",
+        ],
+        &["float v1 = rcx[0] + rcx[1];", "rcx[2] = v1 * sub_1000();"],
+        &["float v1 = rcx[0] + rcx[1];", "sub_1000(v1, sub_2000());"],
+        // Two stores.
+        &["float v1 = rcx[0] + rcx[1];", "rcx[2] = rcx[3] = v1;"],
+        // A conversion the text does not write.
+        &["float v1 = (double)rcx[0] * 0.1;", "rcx[2] = v1;"],
+        &["double v1 = rcx[0] * rcx[1];", "frame.slot_30 = v1;"],
+        &["float v1 = r8 / 2;", "rcx[2] = v1;"],
+        // With a note of its own.
+        &["float v1 = rcx[0] + rcx[1]; /* 0x2000 */", "rcx[2] = v1;"],
+        // A number, and a name of the program's.
+        &["float v1 = 25.0f;", "rcx[2] = v1;"],
+        &["float v1 = -1.0f;", "rcx[2] = v1;"],
+        &["float speed = rcx[0] + rcx[1];", "rcx[2] = speed;"],
+    ] {
+        stays(body);
+    }
+    // Where an exception runs code of the frame.
+    let body = ["float v1 = rcx[0] + rcx[1];", "rcx[2] = v1;"];
+    assert_eq!(
+        folded_behind(&HEAD, &body, true, true, Some(&["void f_pad(void) {", "}"])),
+        body
+    );
+}
+
+/// `frame.pos.x` of an object whose type a header has.
+#[test]
+fn a_sum_of_an_object_in_the_frame_stands_where_it_is_used() {
+    let mut head = HEAD.to_vec();
+    head.insert(15, "    struct Vec3 pos;");
+    let body = [
+        "float v1 = frame.pos.x * rcx[1];",
+        "rcx[2] = v1 + frame.pos.y;",
+    ];
+    assert_eq!(
+        folded_in(&head, &body, true),
+        ["rcx[2] = frame.pos.x * rcx[1] + frame.pos.y;"]
+    );
+    // Not of one whose members the text gives another type.
+    let body = [
+        "float v1 = frame.slot_38 * rcx[1];",
+        "rcx[2] = v1 + rcx[3];",
+    ];
+    assert_eq!(folded_in(&head, &body, true), body);
+}
