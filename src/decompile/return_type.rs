@@ -105,12 +105,23 @@ impl Claim {
         }
     }
 
+    const OF_THE_LAST_CALL: &str = "XMM0 as it was before a call that does not write it, or RAX as that \
+                                    call leaves it";
+
+    /// What the text does not show under [`Self::rax_of_the_last_call`]: it
+    /// returns XMM0, and nothing tells that value from the result of the
+    /// last call, which it drops.
+    pub(crate) fn unshown(&self) -> Option<&'static str> {
+        (self.stored.evidence == Self::OF_THE_LAST_CALL).then_some(
+            "the result may be what the last call leaves in RAX: the text returns XMM0 as it was \
+             before that call",
+        )
+    }
+
     /// The claim of a function whose returns show XMM0 from before a call
     /// that writes RAX alone ([`rax_of_a_later_call`]).
     fn rax_of_the_last_call() -> Self {
-        let evidence = "XMM0 as it was before a call that does not write it, or RAX as that \
-                        call leaves it"
-            .to_owned();
+        let evidence = Self::OF_THE_LAST_CALL.to_owned();
         Self {
             line: Some(format!("// return type: unknown ({evidence})")),
             stored: ReturnType {

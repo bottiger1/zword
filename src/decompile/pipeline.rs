@@ -5439,6 +5439,12 @@ pub(crate) fn native(
                         for (address, reason) in calls::i386::unlocated(&function, &table) {
                             decompilation.unknown(Some(address), reason);
                         }
+                        // The other register may hold the result.
+                        if let Some(reason) = (function.return_claim.as_ref())
+                            .and_then(super::return_type::Claim::unshown)
+                        {
+                            decompilation.unknown(None, reason.to_owned());
+                        }
                         // An atomic operation the text does not print as one.
                         if !decompilation.coverage.output_limited {
                             for index in &result.unshown_atomics {
