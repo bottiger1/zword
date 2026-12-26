@@ -2372,8 +2372,8 @@ fn an_object_of_a_derived_class_is_given_as_its_base() {
             ("a5", "held(s.at)"),
             ("a5", "markf(s.mk)"),
             ("a5", "take(*(const struct Point *)&s.mk)"),
-            ("a13", "take(h.value)"),
-            ("a18", "take(h.value)"),
+            ("a13", "take(*(const struct Point *)&h)"),
+            ("a18", "take(*(const struct Point *)&h)"),
             ("b0", "take(*(const struct Point *)d)"),
             ("b1", "take(d->pos)"),
             ("b4", "take(*(const struct Point *)&d)"),
@@ -2420,6 +2420,36 @@ fn an_object_of_a_derived_class_is_given_as_its_base() {
     ] {
         let text = msvc(name);
         assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
+    }
+}
+
+/// `typed_constness`: a `const T &` is given an object that is not `const`
+/// through a cast where the address is that of an object around it too, or
+/// what a call returned: an overload for a `T &` would take it bare.
+#[test]
+fn an_object_is_given_to_a_reference_as_const_as_it_is() {
+    let scratch = fixtures::Scratch::new("types-constness");
+    let [msvc, gcc] = both_images(&scratch.0, "constness");
+    for text in [&msvc, &gcc] {
+        for (name, holds) in [
+            ("a0", "cn(*(const struct Point *)&s->at)"),
+            ("a1", "cn(s->at.value)"),
+            ("a4", "cn(*(const struct Point *)h)"),
+            ("a5", "cn(*(const struct Point *)&h)"),
+            ("a6", "cn(h->value)"),
+            ("a9", "cn(*(const struct Point *)&ph(*h))"),
+            ("b0", "rv(*(const struct Point *)&s->at)"),
+            // Two types of one name.
+            ("c0", "n1::g(*(const struct n1::Same *)w)"),
+            // No function is chosen by what is returned.
+            ("d0", "return *m;"),
+            ("d1", "return m;"),
+            ("d3", "return *m;"),
+            ("d6", "return *d;"),
+        ] {
+            let text = text(name).replace(" /* arguments inferred */", "");
+            assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
+        }
     }
 }
 
