@@ -18,8 +18,13 @@
 //! that does not return), and what is read there is padding or the next
 //! function. No instruction shows by itself that it stands before the end.
 //!
-//! What is not certain is not counted: a function whose extent no table
-//! states, a cold part that stands elsewhere, a call through a register that
+//! The first block of a function counts whether or not a table states where it
+//! ends (one of MSVC that calls nothing has no unwind data): every call of it
+//! runs that block, so a caller that goes on after the call finds what the
+//! block wrote ([`first_block`]).
+//!
+//! What is not certain is not counted: the rest of a function whose extent no
+//! table states, a cold part that stands elsewhere, a call through a register that
 //! holds the address of a known function (GCC's large code model), a call
 //! through a slot of the linker's that is no import's (a TLS descriptor's
 //! resolver keeps every register but RAX), a jump through a pointer other
@@ -148,7 +153,31 @@ fn stated_extent(image: &Image, entry: u64) -> Option<Range<u64>> {
     .flatten()
     .min()
     .filter(|&end| end > entry)
-    .map(|end| entry..end)
+    .map(|mut end| {
+        // MSVC describes a function that saves registers after a branch with
+        // several rows, each later one chained to the first.
+        while image.pe_x64_chained_owner(end) == Some(entry)
+            && let Some(next) = image.pe_x64_unwind_row_end(end).filter(|&next| next > end)
+        {
+            end = next;
+        }
+        entry..end
+    })
+}
+
+/// The first block of a function whose graph no limit cut short: each call of
+/// it that returns has run all of the block, wherever the function ends.
+fn first_block(graph: &FunctionGraph) -> Option<Range<u64>> {
+    if graph.instruction_count >= LIMITS.max_instructions || graph.blocks.len() >= LIMITS.max_blocks
+    {
+        return None;
+    }
+    let block = graph
+        .blocks
+        .iter()
+        .find(|block| block.start == graph.entry)?;
+    let last = block.instructions.last()?;
+    Some(graph.entry..last.address.checked_add(u64::from(last.size))?)
 }
 
 /// `extent` up to the first jump table in it: MSVC puts a function's tables
@@ -205,7 +234,12 @@ fn read_losses(image: &Image, entry: u64, convention: CallConvention) -> Option<
     }
     let profile = super::profile::profile(super::profile::NATIVE_HIR_PROFILE)?;
     let graph = crate::analysis::analyze_function(image, entry, LIMITS).ok()?;
-    let extent = before_tables(image, &graph, stated_extent(image, entry)?)?;
+    let stated =
+        stated_extent(image, entry).and_then(|extent| before_tables(image, &graph, extent));
+    let extent = match (stated, first_block(&graph)) {
+        (Some(stated), Some(first)) => entry..stated.end.max(first.end),
+        (stated, first) => stated.or(first)?,
+    };
     let ir = lift_function_for_schema(&graph, profile.ir_schema);
     let tail_jumps = super::pipeline::GraphSideInfo::tail_jumps_of(&graph);
     let mut own = losses_of_code(&ir, &extent, convention, &tail_jumps);
