@@ -325,8 +325,10 @@ type Named = (Vec<usize>, Option<HashMap<usize, Line>>);
 /// line reads before another takes its place: what a register held on a way
 /// where only an argument the text no longer shows took it, or a constant
 /// that decided a test left out (`assigned_tests`). So does the entry of a
-/// jump table read just before its `switch` ([`jump_target`]). `own` are the names of the
-/// function's parameters.
+/// jump table read just before its `switch` ([`jump_target`]), and a byte put
+/// into a register, `v1 = (v2 & 0xffffffffffffff00) | v3;` (`mov al, cl`),
+/// whose only reader was a `return` that shows AL alone. `own` are the names
+/// of the function's parameters.
 fn unread_copies(body: &[String], own: &[String]) -> Vec<usize> {
     let copied = |at: usize, line: &str| -> Option<String> {
         let (name, value) = line.trim().strip_suffix(';')?.split_once(" = ")?;
@@ -335,7 +337,11 @@ fn unread_copies(body: &[String], own: &[String]) -> Vec<usize> {
         }
         let copy = identifier(value)
             && (numbered(value) || register(value) || own.iter().any(|own| own == value));
-        (numbered(name) && (copy || number(value))).then(|| name.to_owned())
+        let merged = || {
+            byte_merge(value)
+                .is_some_and(|(upper, low)| pure(upper) && pure(low) && !loads(value, own))
+        };
+        (numbered(name) && (copy || number(value) || merged())).then(|| name.to_owned())
     };
     let copies: Vec<(usize, String)> = body
         .iter()

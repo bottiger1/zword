@@ -961,7 +961,7 @@ fn a_call_argument_with_only_its_low_byte_written_is_that_byte_as_a_guess() {
          \x20   sub_3000(rcx, (rdx & 0xffffffffffffff00) | 1);\n\
          \x20   sub_4000((sub_5000() & 0xffffffffffffff00) | 1) /* arguments inferred */;\n\
          \x20   v2 = (rdx & 0xffffffffffffff00) | 1;\n\
-         \x20   if ((rdx & 0xffffffffffffff00) | 1) v2 = 0;\n\
+         \x20   if ((rdx & 0xffffffffffffff00) | 1) *rcx = v2;\n\
          \x20   return ((*g_1)(rcx, (rdx & 0xffffffffffffff00) | (*rcx > rdx), ?)); /* tail call */\n\
          }",
     );
@@ -978,7 +978,7 @@ fn a_call_argument_with_only_its_low_byte_written_is_that_byte_as_a_guess() {
             "    sub_4000((sub_5000() & 0xffffffffffffff00) | 1) /* arguments inferred */;",
             // No call argument.
             "    v2 = (rdx & 0xffffffffffffff00) | 1;",
-            "    if ((rdx & 0xffffffffffffff00) | 1) v2 = 0;",
+            "    if ((rdx & 0xffffffffffffff00) | 1) *rcx = v2;",
             // Arguments not known (`?`): no prototype either.
             "    return ((*g_1)(rcx, (*rcx > rdx) /*~ low byte; upper bits of rdx kept */, ?)); /* tail call */",
             "}",

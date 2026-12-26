@@ -614,3 +614,33 @@ fn an_unread_pointer_to_a_function_goes() {
         assert_eq!(left(read), read);
     }
 }
+
+/// `mov al, cl` before a return that shows AL alone: the byte put into the
+/// register is read by nothing, though another value of the variable is.
+#[test]
+fn a_byte_put_into_a_register_no_line_reads_goes() {
+    let text = |next: &str| {
+        [
+            "bool f(struct s *p, uint64_t rdx) {",
+            "    uint64_t v1;",
+            "    uint8_t v2 = rdx & 7;",
+            "    v1 = (rdx & 0xffffffffffffff00) | v2;",
+            next,
+            "    v1 = p->size;",
+            "    return v1 == rdx;",
+            "}",
+        ]
+        .map(str::to_owned)
+    };
+    let lines = |text: &[String]| {
+        unread_assignments(text, &[])
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(lines(&text("    if (v2 == 4) return true;")), [3]);
+    // Read on one way, and a byte from memory, which may be a volatile read.
+    assert_eq!(lines(&text("    if (v2 == 4) return v1 == rdx;")), [0; 0]);
+    let mut loaded = text("    if (v2 == 4) return true;");
+    loaded[3] = "    v1 = (rdx & 0xffffffffffffff00) | p->kind;".to_owned();
+    assert_eq!(lines(&loaded), [0; 0]);
+}

@@ -1094,6 +1094,10 @@ fn forwards(lines: &[SourceLine]) -> bool {
 /// A `float` or `double` prototype's result the text does not show.
 const NO_FLOAT_SHOWN: &str = "the floating-point result of the prototype is not shown";
 
+/// The upper bits of a `bool` result are shown, of a variable whose value the
+/// text no longer has.
+const UPPER_BITS_SHOWN: &str = "the bits above a `bool` result are shown without their value";
+
 /// A call returned under a `float` or `double` prototype that is not shown
 /// to leave its own result in XMM0.
 const KEPT_OVER_CALL: &str = "a returned float is not the result of the call before it: the \
@@ -1774,6 +1778,11 @@ fn apply_under(
         && signature
             .as_ref()
             .is_some_and(|(_, sig, _)| context.gives_nothing(sig));
+    // Without its header the text under the prototype is not shown.
+    context.bool_result = kept == Header::Prototype
+        && signature
+            .as_ref()
+            .is_some_and(|(_, sig, _)| context.bool_result(sig));
     if function.len() == lines.len() {
         context.plan_void_results(function, void);
         context.plan_float_results(function, void);
@@ -1879,6 +1888,11 @@ fn apply_under(
                 &mut line_edits,
             );
             context.bool_return(&line.text, &mut line_edits);
+            if !(context.void_calls.is_empty() && context.float_calls.is_empty())
+                && !context.byte_returned(&line.text, &line_edits)
+            {
+                context.unproven.set(Some(UPPER_BITS_SHOWN));
+            }
             if (header_done || return_shown)
                 && let Some((_, sig, _)) = &signature
             {
