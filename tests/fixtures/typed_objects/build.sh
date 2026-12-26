@@ -8,6 +8,7 @@
 # without, by the same compiler.
 # mirrors_o2.dll and .pdb: mirrors.cpp by the same compiler; waits_o2: waits.cpp;
 # once_o{d,2}: once.cpp, and once_o2.so by g++. leaves_o2: leaves.cpp.
+# reads_o1.dll and .pdb: reads.cpp by the same compiler; reads_o1.so: by g++ 13.
 # carry_o1.dll and .pdb: carry.cpp by the same compiler; carry_o2.so: by g++ 13.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -24,6 +25,12 @@ cl /nologo /c /O1 /GS- /Z7 /Brepro /TP carry.cpp
 link /nologo /DLL /NOENTRY /NODEFAULTLIB /DEBUG:FULL /INCREMENTAL:NO /OPT:NOICF /OPT:REF \
     /Brepro /PDB:carry_o1.pdb /PDBALTPATH:carry_o1.pdb /OUT:carry_o1.dll carry.obj
 rm -f carry.obj carry_o1.lib carry_o1.exp
+g++-13 -O1 -g -fPIC -fvisibility=hidden -shared -nostdlib -fno-exceptions -fno-stack-protector \
+    -fno-rtti -o reads_o1.so reads.cpp
+cl /nologo /c /O1 /GS- /GR- /Z7 /Brepro /TP reads.cpp
+link /nologo /DLL /NOENTRY /NODEFAULTLIB /DEBUG:FULL /INCREMENTAL:NO /OPT:NOICF /OPT:REF \
+    /Brepro /PDB:reads_o1.pdb /PDBALTPATH:reads_o1.pdb /OUT:reads_o1.dll reads.obj
+rm -f reads.obj reads_o1.lib reads_o1.exp
 cl /nologo /c /O2 /GS- /Z7 /Brepro /TP mirrors.cpp
 link /nologo /DLL /NOENTRY /NODEFAULTLIB /DEBUG:FULL /INCREMENTAL:NO /OPT:NOICF /OPT:REF \
     /Brepro /PDB:mirrors_o2.pdb /PDBALTPATH:mirrors_o2.pdb /OUT:mirrors_o2.dll mirrors.obj

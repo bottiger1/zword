@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::scan::Scan;
 use super::stack_floor::StackFacts;
 use super::stack_locals;
 use super::stack_objects::{self, Kind, hex};
@@ -196,7 +197,7 @@ impl Value {
 
 /// The body of the function as the rules here read it.
 pub(super) struct Body<'l> {
-    /// Its lines without comments and indentation.
+    /// Its lines without comments and what literals spell ([`Scan::code`]).
     pub code: Vec<String>,
     lines: &'l [String],
     /// The line of the `{` each line is inside, for the lines of the body.
@@ -346,7 +347,7 @@ impl<'l> Body<'l> {
         }
         let mut code = vec![String::new(); lines.len()];
         for at in range.clone() {
-            code[at] = stack_objects::without_comments(&lines[at]);
+            code[at] = Scan::of(&lines[at]).code();
         }
         let mut inside = vec![None; lines.len()];
         let mut close = BTreeMap::new();
@@ -390,7 +391,7 @@ impl<'l> Body<'l> {
 
     /// Reads the types of the parameters and the variables.
     fn declared(&mut self, declaration: usize, range: std::ops::Range<usize>) {
-        let head = stack_objects::without_comments(&self.lines[declaration]);
+        let head = Scan::of(&self.lines[declaration]).code();
         if let (Some(open), Some(end)) = (head.find('('), head.rfind(')')) {
             for parameter in head[open + 1..end.max(open + 1)].split(',') {
                 let parameter = parameter.trim();
@@ -830,6 +831,10 @@ impl<'l> Body<'l> {
     /// else or nothing is known of it.
     fn value(&self, text: &str, line: usize, depth: usize) -> Option<Value> {
         let text = text.trim();
+        // What it spells is not in `code`.
+        if text.contains('"') {
+            return None;
+        }
         let operators = operators(text)?;
         let Some(loosest) = operators.iter().map(|&(_, _, binds)| binds).min() else {
             return self.operand(text, line, depth);

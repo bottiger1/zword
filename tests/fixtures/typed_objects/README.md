@@ -7,7 +7,8 @@
 (no `/Z7`), by the same MSVC with `/Od` and `/O2`. `mirrors_o2.dll` (with
 `.pdb`) is `mirrors.cpp` and `waits_o2.dll` `waits.cpp`, by the same MSVC with `/O2`; `once_od.dll` and
 `once_o2.dll` are `once.cpp`, with `/Od` and `/O2`, and `once_o2.so` by g++ 13 with `-O2 -g`.
-`carry_o1.dll` (with `.pdb`) and `carry_o2.so` are `carry.cpp`, by the same MSVC with `/O1` and by g++ 13 with `-O2 -g`. Synthetic names only; none is
+`carry_o1.dll` (with `.pdb`) and `carry_o2.so` are `carry.cpp`, by the same MSVC with `/O1` and by g++ 13 with `-O2 -g`;
+`reads_o1.dll` (with `.pdb`) and `reads_o1.so` are `reads.cpp`, with `/O1 /GR-` and `-O1 -g -fno-rtti`. Synthetic names only; none is
 ever run. SHA-256:
 
 | File | SHA-256 |
@@ -34,5 +35,8 @@ ever run. SHA-256:
 | `once_od.dll` | `1aef8b37017785b5b8b9c3670addba97534c50591e603fc0b90de5d959f94e9c` |
 | `once_od.pdb` | `85df1807e2e5d7125788341da256abf8bc4aff53e5ae288440210e3ccf54ca5c` |
 | `once_o2.so` | `a46b1ed8b7b49d9d41e49c28d772c0bb29175796778a71567747a365a6b56dbd` |
+| `reads_o1.dll` | `90e44038841fa439c6ad66bf35f1fa980eaeb2228dbd5dcfcab82f43b1ffd32b` |
+| `reads_o1.pdb` | `badc94557123dd6119e213f7e8b5234d3190e356e1a27062837ee5cea9887676` |
+| `reads_o1.so` | `2af12f654b915de4e5eb9e0e69575a186c1ccbbe11092759b837a60c330df70e` |
 | `waits_o2.dll` | `b67922f6c6f308057abffc4e4c0552b00df68e5b4b7016daff00a595d12f9bb6` |
 | `waits_o2.pdb` | `0780f8b5f29ec42bceb359d15e4a3bf0d33c1aa57fd5f50e36d5cba34978c6e0` |

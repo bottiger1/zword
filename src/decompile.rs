@@ -126,6 +126,9 @@ pub mod return_type;
 pub mod return_uses;
 pub(crate) mod rides;
 pub mod rules;
+pub(crate) mod scan;
+#[cfg(test)]
+mod scan_tests;
 pub mod sccp;
 mod shared_ends;
 pub mod simplify;
