@@ -359,11 +359,11 @@ fn an_unsigned_compare_of_a_signed_result_says_so() {
             "loan_sum",
             "return (uint64_t)of->__vftable->due(of, by) + 1 > 9;",
         ),
-        ("carry_o1.dll", "hook_above", "return (uint64_t)(*hook)("),
-        ("carry_o1.dll", "hook_more", "return (*hook)("),
+        ("carry_o1.dll", "hook_above", "return (uint64_t)hook(of"),
+        ("carry_o1.dll", "hook_more", "return hook(of"),
         ("carry_o1.dll", "graded", "return (uint64_t)grade(of) > 5;"),
-        ("carry_o2.so", "hook_above", "return (uint64_t)(*hook)("),
-        ("carry_o2.so", "hook_more", "return (*hook)("),
+        ("carry_o2.so", "hook_above", "return (uint64_t)hook(of"),
+        ("carry_o2.so", "hook_more", "return hook(of"),
         ("carry_o2.so", "graded", "return (uint64_t)grade(of) > 5;"),
     ] {
         let text = Fixture::typed(image).text(function, &["--no-pdb", "--readable"]);
