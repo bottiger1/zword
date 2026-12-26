@@ -2495,6 +2495,11 @@ fn byte_result(lines: &mut [String]) -> usize {
                 },
                 Returned::Value(_) => {
                     if let Some((upper, low)) = byte_merge(expression) {
+                        // Of an `int32_t` variable: conversions, no call.
+                        let upper = upper
+                            .strip_prefix("(uint64_t)(uint32_t)")
+                            .filter(|name| name.bytes().all(ident_byte))
+                            .unwrap_or(upper);
                         if !commentable(&without_notes(upper)) {
                             return 0;
                         }
@@ -2569,8 +2574,10 @@ fn counted_loops(lines: &mut Vec<String>) -> usize {
             (found.last + 1).to_string()
         };
         let header = format!(
-            "{indent}for ({}{variable} = {}; {variable} < {end} {MARKER}; {variable} = {variable} + 1) {{",
-            found.declared, found.first
+            "{indent}for ({}{variable} = {}; {variable} < {end} {MARKER}; {variable} = {variable} + 1{}) {{",
+            found.declared,
+            found.first,
+            if found.unsigned { "u" } else { "" }
         );
         lines.drain(found.close - 2..found.close);
         lines[at] = header;
@@ -2592,6 +2599,8 @@ struct CountedLoop {
     last: u64,
     /// Whether the test spells its constant in hex.
     hex: bool,
+    /// Whether the step spells its constant `1u`.
+    unsigned: bool,
 }
 
 /// An unsigned integer constant as the printer writes it, and whether in
@@ -2690,8 +2699,12 @@ fn counted_loop(lines: &[String], head: usize) -> Option<CountedLoop> {
     if variable.is_empty()
         || variable.as_bytes()[0].is_ascii_digit()
         || !variable.bytes().all(ident_byte)
-        || step != format!("{variable} = {variable} + 1;")
     {
+        return None;
+    }
+    // `v + 1u` of an `int32_t v`.
+    let unsigned = step == format!("{variable} = {variable} + 1u;");
+    if !unsigned && step != format!("{variable} = {variable} + 1;") {
         return None;
     }
     let (last, hex) = literal(last)?;
@@ -2744,5 +2757,6 @@ fn counted_loop(lines: &[String], head: usize) -> Option<CountedLoop> {
         declared,
         last,
         hex,
+        unsigned,
     })
 }

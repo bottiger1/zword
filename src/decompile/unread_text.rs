@@ -335,6 +335,10 @@ fn unread_copies(body: &[String], own: &[String]) -> Vec<usize> {
         if numbered(name) && jump_target(body, at, value, own) {
             return Some(name.to_owned());
         }
+        // `v1 = (uint32_t)v2;` of an `int32_t v2` is one.
+        let value = (value.strip_prefix("(uint32_t)"))
+            .filter(|value| numbered(value))
+            .unwrap_or(value);
         let copy = identifier(value)
             && (numbered(value) || register(value) || own.iter().any(|own| own == value));
         let merged = || {

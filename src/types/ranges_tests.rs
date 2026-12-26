@@ -212,6 +212,10 @@ fn limits_hold_for_every_value() {
         ("b == 0", "a", None),
         ("n < 10", "n", None),
         ("n >= 0 && n < 10", "n", Some((0, 9))),
+        // `n` is an `int`; with `8u` C subtracts and compares unsigned.
+        ("n - 8 > 7 && n < 20", "n", Some((16, 19))),
+        ("n - 8u > 7 && n < 20", "n", None),
+        ("n - 8u <= 7", "n - 8", Some((0, 7))),
         // The low half is compared, the whole is used.
         ("(uint32_t)a <= 6", "a", None),
         ("(uint32_t)a <= 6", "(uint32_t)a", Some((0, 6))),

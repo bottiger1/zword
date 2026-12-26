@@ -1094,7 +1094,7 @@ fn a_small_class_result_with_member_functions_names_no_system_v_parameter() {
     );
     assert!(held.contains("seen_first = (int32_t)rsi;"), "{held}");
     assert!(
-        member.contains("Keeper::held(uint64_t rdi, uint64_t *rsi, uint32_t rdx, uint32_t rcx) {"),
+        member.contains("Keeper::held(uint64_t rdi, uint64_t *rsi, int32_t rdx, int32_t rcx) {"),
         "{member}"
     );
     assert!(!member.contains("this"), "{member}");
@@ -3798,7 +3798,7 @@ fn a_decorated_name_gives_a_prototype() {
     }
     for view in [&[][..], &["--readable"]] {
         for (name, header) in [
-            ("one", "void one(uint32_t rcx) {"),
+            ("one", "void one(int32_t rcx) {"),
             (
                 "Pool::add",
                 "void Pool::add(struct Pool *this, struct Item *rdx) {",
@@ -3809,11 +3809,11 @@ fn a_decorated_name_gives_a_prototype() {
             (
                 "Pool::sizes",
                 "struct Large *Pool::sizes(struct Pool *this, struct Large *__return_storage_ptr, \
-                 uint32_t r8) {",
+                 int32_t r8) {",
             ),
             (
                 "large",
-                "struct Large *large(struct Large *__return_storage_ptr, uint32_t rdx) {",
+                "struct Large *large(struct Large *__return_storage_ptr, int32_t rdx) {",
             ),
         ] {
             let text = text(&store, id, name, view);
@@ -4729,9 +4729,8 @@ fn a_value_kept_in_a_named_slot_has_the_variables_name() {
             for line in lines {
                 assert!(text.contains(line), "{function}, {line}: {text}");
             }
-            // The readable view declares it `int`, the other converts it.
-            let converted = text.contains("(int32_t)left");
-            assert_eq!(converted, function == "signs" && more.is_empty(), "{text}");
+            // Declared `int`, it needs no conversion in either view.
+            assert!(!text.contains("(int32_t)left"), "{text}");
             // Without the debug information nothing names the value.
             let text = parked_text("gcc_o0.so", function, false, more);
             assert!(text.contains("v1 = "), "{function}: {text}");

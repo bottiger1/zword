@@ -610,7 +610,9 @@ impl Context<'_> {
                 );
                 continue;
             }
-            let Some(bytes) = cast_size(&spelled).filter(|_| spelled.starts_with("uint")) else {
+            let Some(bytes) =
+                cast_size(&spelled).filter(|_| spelled.starts_with("uint") || spelled == "int32_t")
+            else {
                 continue;
             };
             let (places, _) = self.places_of(&function[*line]);
@@ -630,7 +632,7 @@ impl Context<'_> {
             if taken {
                 continue;
             }
-            if self.number(&place.ty) == Some(bytes) {
+            if self.number(&place.ty) == Some(bytes) && spelled != "int32_t" {
                 // Only what `own_types` reads as the number.
                 let Some((_, size)) = self.number_place(&places, &codes[*line], step.value) else {
                     continue;

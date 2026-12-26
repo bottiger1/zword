@@ -85,6 +85,14 @@ pub(super) fn x86_float_op(
     }
 }
 
+/// The width of the signed integer the scalar conversion `id` reads.
+pub(crate) fn signed_conversion(function: &Function, id: ValueId) -> Option<u16> {
+    match x86_float_op(function, id)? {
+        (X86FloatOp::FromSigned, _, width) => width,
+        _ => None,
+    }
+}
+
 /// An operation on the bits of a lane that C has a floating-point form
 /// for, on a value as wide as the lane.
 pub(super) enum LaneForm {
@@ -949,19 +957,31 @@ impl Printer<'_> {
                 self.token(line, cast, TokenKind::Type, value.origin, value.basis);
                 match op {
                     X86FloatOp::FromSigned => {
-                        self.token(
-                            line,
-                            "(int32_t)",
-                            TokenKind::Type,
-                            value.origin,
-                            value.basis,
-                        );
+                        // A variable declared `int32_t` is that number.
+                        let signed = matches!(function.value(source).op,
+                            Op::Ext { signed: false, v } | Op::Insert { lo: 0, v, .. }
+                                if self.tree.var(source).is_none()
+                                    && self.bits(v) == 32
+                                    && self.declared_signed(v));
+                        if !signed {
+                            self.token(
+                                line,
+                                "(int32_t)",
+                                TokenKind::Type,
+                                value.origin,
+                                value.basis,
+                            );
+                        }
                         match function.value(source).op {
                             Op::Ext { signed: false, v } | Op::Insert { lo: 0, v, .. }
                                 if self.tree.var(source).is_none() && self.bits(v) == 32 =>
                             {
                                 self.cite(line, source);
-                                self.operand(line, v, UNARY);
+                                if signed {
+                                    self.signed_operand(line, v, 32);
+                                } else {
+                                    self.operand(line, v, UNARY);
+                                }
                                 self.note_integer_lane(v);
                             }
                             _ => self.operand(line, source, UNARY),
@@ -1280,6 +1300,14 @@ impl Printer<'_> {
                     self.cast(line, id, &type_name(self.bits(v)));
                     self.operand(line, v, UNARY);
                     self.note_integer_lane(v);
+                    if parens {
+                        line.text.push(')');
+                    }
+                    return true;
+                }
+                if width == 32 && self.bits(a) == 32 && self.declared_signed(a) {
+                    self.signed_operand(line, a, 32);
+                    self.note_integer_lane(a);
                     if parens {
                         line.text.push(')');
                     }

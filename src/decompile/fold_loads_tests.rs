@@ -439,6 +439,15 @@ fn an_integer_loaded_for_one_reader_stands_there() {
             ["uint32_t v1 = rdx[1];", "rcx->field_0 = v1;"],
             "rcx->field_0 = rdx[1];",
         ),
+        // The same bits as a signed number, and as they are declared.
+        (
+            ["int32_t v1 = rdx[1];", "sub_2000(v1);"],
+            "sub_2000((int32_t)rdx[1]);",
+        ),
+        (
+            ["int32_t v1 = rdx[1];", "return (uint32_t)v1 >> 2;"],
+            "return rdx[1] >> 2;",
+        ),
         (
             ["int16_t v1 = rcx->field_10;", "return sub_2000(v1);"],
             "return sub_2000(rcx->field_10);",
@@ -498,6 +507,7 @@ fn an_integer_stays_where_its_load_would_be_another() {
     let head = [
         "struct s_1000_1 {",
         "    uint32_t field_0;",
+        "    uint16_t field_8;",
         "};",
         "void f(struct s_1000_1 *rcx, uint32_t *rdx, uint64_t r8) {",
     ];
@@ -513,7 +523,8 @@ fn an_integer_stays_where_its_load_would_be_another() {
             "rcx->field_0 = 5;",
             "sub_3000(v1);",
         ],
-        &["int32_t v1 = rdx[1];", "sub_3000(v1);"],
+        &["int32_t v1 = rcx->field_8;", "sub_3000(v1);"],
+        &["int64_t v1 = rcx->field_0;", "sub_3000(v1);"],
         &["uint64_t v1 = rcx->field_0;", "sub_3000(v1);"],
         &["uint32_t v1 = rdx[1];", "sub_3000(v1 /* r8=v1? */);"],
         &["uint32_t v1 = rdx[1];", "sub_3000(v1, v1);"],

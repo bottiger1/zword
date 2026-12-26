@@ -249,6 +249,9 @@ struct Names {
     /// None for a name declared as two types.
     types: HashMap<String, Option<Type>>,
     declared: HashMap<String, usize>,
+    /// Those the text itself declares `int32_t`, from how it uses them: no
+    /// declaration says that the code computes with them signed.
+    used: HashSet<String>,
 }
 
 fn word(byte: u8) -> bool {
@@ -848,6 +851,7 @@ struct Writer<'l> {
     wrapping: &'l HashSet<String>,
     /// The names the text declares; any other has its type by the types.
     declares: &'l HashMap<String, Option<Type>>,
+    used: &'l HashSet<String>,
     places: &'l dyn Places,
     returns: Type,
     returns_declared: bool,
@@ -869,6 +873,7 @@ impl<'l> Writer<'l> {
             stated,
             wrapping: &text.wrapping,
             declares: &names.types,
+            used: &names.used,
             places,
             returns: text.returns,
             returns_declared: text.returns_declared,
@@ -1488,7 +1493,7 @@ impl<'l> Writer<'l> {
             Kind::Path(_) => of(self.shown(node)),
             Kind::Name => match self.now.get(self.text(node)) {
                 Some(now) => of(Type::Int(*now)),
-                None => of(self.node(node).ty),
+                None => !self.used.contains(self.text(node)) && of(self.node(node).ty),
             },
             _ => false,
         }
@@ -1707,6 +1712,9 @@ pub(crate) struct Text<'t> {
     /// where the stored text computes with an unsigned register: a sum, a
     /// product or a shift to the left with one wraps.
     pub wrapping: HashSet<String>,
+    /// The parameters that are `int32_t` from how the code uses them: no
+    /// prototype gives them a type.
+    pub used: HashSet<String>,
 }
 
 /// The lines of `text` written anew, by their place, and the parameters
@@ -1724,6 +1732,7 @@ pub(crate) fn settle(
             .and_modify(|known| *known = known.filter(|known| *known == ty))
             .or_insert(Some(ty));
     };
+    let mut used = text.used.clone();
     for (name, ty) in &text.parameters {
         declare(name, spelled(ty));
     }
@@ -1737,12 +1746,16 @@ pub(crate) fn settle(
             None => &code[at..],
         };
         let one = || declaration(head, 0).map(|(end, ty, names)| vec![(0, end, ty, names)]);
-        for (_, _, ty, declared) in declarations(head, 0).or_else(one).unwrap_or_default() {
+        for (from, end, ty, declared) in declarations(head, 0).or_else(one).unwrap_or_default() {
             for name in &declared {
                 declare(name, ty);
             }
+            if &head[from..end] == "int32_t" {
+                used.extend(declared);
+            }
         }
     }
+    names.used = used;
     let lines: Vec<Option<Line>> = (text.lines.iter())
         .map(|text| line(text, &names, places))
         .collect();
@@ -1937,6 +1950,7 @@ mod tests {
             parameters: vec![("s".to_owned(), "struct rec *".to_owned())],
             stated: HashMap::new(),
             wrapping: HashSet::new(),
+            used: HashSet::new(),
         };
         let (written, _) = settle(&text, &Set);
         (lines.iter().enumerate())
@@ -2190,6 +2204,7 @@ mod tests {
                 parameters: vec![("n".to_owned(), "uint64_t".to_owned())],
                 stated: HashMap::from([("n".to_owned(), INT)]),
                 wrapping: HashSet::new(),
+                used: HashSet::new(),
             };
             let (mut written, stated) = settle(&text, &Set);
             (
@@ -2291,6 +2306,7 @@ mod tests {
                 parameters: vec![("n".to_owned(), "int".to_owned())],
                 stated: HashMap::new(),
                 wrapping: HashSet::from(["n".to_owned()]),
+                used: HashSet::new(),
             };
             let (mut written, _) = settle(&text, &Set);
             assert_eq!(written.remove(&0).as_deref().unwrap_or(line), expected);
@@ -2312,6 +2328,7 @@ mod tests {
                 parameters: vec![("k".to_owned(), k.to_owned())],
                 stated: HashMap::new(),
                 wrapping: HashSet::from(["k".to_owned()]),
+                used: HashSet::new(),
             };
             let (mut written, _) = settle(&text, &Set);
             written.remove(&0).unwrap_or(line.to_owned())
@@ -2352,6 +2369,29 @@ mod tests {
         ] {
             let line = format!("    {line}");
             assert_eq!(said(&line, k).trim(), expected, "{line}");
+        }
+    }
+
+    /// `int32_t` in the stored text is a type from use: that `v1` is compared
+    /// with its sign says nothing of `v1 + 1u`, which wraps in the code.
+    #[test]
+    fn a_variable_signed_by_its_use_wraps() {
+        for line in [
+            "    v1 = v1 + 1u;",
+            "    v1 = 0 - (uint32_t)v1;",
+            "    s->n = v1 - 3u;",
+            "    v1 = v1 * 3u;",
+            "    return v1 + 1u;",
+        ] {
+            let now = settled(
+                "int",
+                &["    int32_t v1 = s->n;", "    if (v1 < 0) return 1;", line],
+            );
+            let kept = now[2].contains("1u")
+                || now[2].contains("3u")
+                || now[2].contains("0u - v1")
+                || now[2].contains("(uint32_t)v1");
+            assert!(kept, "{line} became {}", now[2]);
         }
     }
 
@@ -2409,6 +2449,7 @@ mod tests {
                     ],
                     stated: HashMap::new(),
                     wrapping: HashSet::new(),
+                    used: HashSet::new(),
                 };
                 let (written, restated) = settle(&text, &Set);
                 assert!(
@@ -2751,6 +2792,7 @@ mod tests {
                     HashMap::from([("n".to_owned(), INT)])
                 },
                 wrapping: headed.then(|| "n".to_owned()).into_iter().collect(),
+                used: HashSet::new(),
             };
             let (mut written, stated) = settle(&text, &Set);
             let new: Vec<String> = (lines.iter().enumerate())
