@@ -996,6 +996,45 @@ fn a_comparison_decided_by_the_width_of_its_operand_is_gone() {
     }
 }
 
+/// `x > most ? x : y` with an answer known from the width: `x` is loaded all
+/// the same, and only the register it was loaded into still holds it at the
+/// return or at a call. Both loads of the source are in the text, and so is
+/// the division.
+#[test]
+fn a_value_a_decided_comparison_discards_is_still_loaded() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/width_compares/widths_o2.so"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-widths-o2", &bytes);
+    // What each function reads, by the registers System V passes it in.
+    let first = &["*rdi", "*(uint32_t*)rdi"][..];
+    let second = &["*rsi", "*(uint32_t*)rsi"][..];
+    let third = &["*rdx", "*(uint32_t*)rdx"][..];
+    for (function, accesses) in [
+        ("or_other", &[first, second][..]),
+        ("or_quotient", &[first, &["rsi / rdx"]]),
+        ("or_next", &[first, second]),
+        ("divided_or", &[&["rdi / rsi"], third]),
+        ("repeated", &[first]),
+        ("one_each", &[first, second]),
+        ("left_for_a_call", &[second]),
+    ] {
+        for view in [&[function][..], &[function, "--quiet"]] {
+            let answer = cold.cold("decompile", view);
+            settled(&answer);
+            assert_eq!(answer["status"], "complete", "{answer}");
+            let text = answer["pseudocode"].as_str().unwrap();
+            for access in accesses {
+                let shown = |line: &str| {
+                    !line.starts_with("//") && access.iter().any(|access| line.contains(access))
+                };
+                assert!(text.lines().any(shown), "{function}: {access:?} in {text}");
+            }
+        }
+    }
+}
+
 /// Microsoft x64 passes the Nth argument in the Nth integer register or in
 /// XMM N. When a caller sets both registers of a position, the code of a
 /// direct callee decides which one it takes: the one it reads at entry.
