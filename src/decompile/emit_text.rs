@@ -7360,10 +7360,11 @@ impl Printer<'_> {
         }
         let mut operands = Vec::new();
         emit::printed_operands(self.function, self.calls, id, &mut operands);
-        operands
+        let reads: usize = operands
             .iter()
             .map(|&operand| self.reads(operand, var, depth + 1))
-            .sum()
+            .sum();
+        reads * self.mask_reads(id)
     }
 
     /// Whether two operands print as the same text and mean the same.

@@ -7113,3 +7113,25 @@ fn a_member_behind_the_base_class_is_not_named_as_one_of_the_base() {
         }
     }
 }
+
+/// `typed_strides`: `sqrtss` changes the lowest lane of what the call
+/// returned, and `movmskps` reads all four of the changed value. The text
+/// reads it once for each lane, so it has to be given its value before.
+#[test]
+fn a_value_whose_lanes_are_read_one_by_one_is_assigned_before() {
+    let scratch = fixtures::Scratch::new("types-lanes");
+    for text in both_images_as(&scratch.0, "strides", true) {
+        let shown = text("root_lanes");
+        let line = |of: &str| {
+            let found = shown.lines().find(|line| line.contains(of));
+            found.unwrap_or_else(|| panic!("no {of}\n{shown}")).trim()
+        };
+        let (value, given) = line("sqrtf(").split_once(" = ").unwrap();
+        let value = value.rsplit(' ').next().unwrap();
+        assert!(given.starts_with("__insert32_into128_at0("), "{shown}");
+        let lanes = line("return ");
+        for shift in [31, 63, 95, 127] {
+            assert!(lanes.contains(&format!("({value} >> {shift})")), "{shown}");
+        }
+    }
+}

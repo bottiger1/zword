@@ -1706,6 +1706,29 @@ fn move_mask_domain(lane_bits: u16) -> Option<Domain> {
 }
 
 impl Printer<'_> {
+    /// How many times the text of `id` prints its operand: once for each lane
+    /// where it is the sign bits of a value shown as an integer
+    /// ([`Self::vector_move_mask`]).
+    pub(super) fn mask_reads(&self, id: ValueId) -> usize {
+        let Op::Intrinsic { name, args } = &self.function.value(id).op else {
+            return 1;
+        };
+        match (self.function.intrinsics.get(*name as usize), args.as_ref()) {
+            (
+                Some(IntrinsicDef::Value {
+                    op: ValueOp::MoveMask { lane_bits },
+                }),
+                [source],
+            ) if self.floats
+                && move_mask_domain(*lane_bits).is_some()
+                && self.vector_domain(*source).is_none() =>
+            {
+                usize::from(128 / lane_bits)
+            }
+            _ => 1,
+        }
+    }
+
     /// The sign bits of the lanes of a vector as the intrinsic that
     /// gathers them: `(uint32_t)_mm_movemask_epi8(v)`, `_mm_movemask_ps`,
     /// `_mm_movemask_pd`. `false` for another value.
