@@ -976,6 +976,9 @@ pub struct Session<'a> {
     /// uses itself, by the names they are shown by: [`answer_lines`] gives
     /// every read-time layer the lines with those.
     pub given_way: RefCell<Option<Arc<crate::annotations::value_names::GivenWay>>>,
+    /// The locals a PDB names in the text last shown, for the end of its
+    /// readable view (`crate::types::register_locals`).
+    pub(crate) local_names: RefCell<crate::types::register_locals::Names>,
 }
 
 /// The stored lines (with their tokens and call sites) that a
@@ -1117,6 +1120,7 @@ impl<'a> Session<'a> {
             readable_shown: Cell::new(false),
             stack_types: RefCell::new(None),
             given_way: RefCell::new(None),
+            local_names: RefCell::default(),
         }
     }
 

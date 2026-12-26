@@ -16,7 +16,8 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 use crate::types::model::{
     DebugIdentity, DebugInfo, DebugLimits, DefKind, Encoding, Field, Frame, FrameLocal, Function,
     Global, Location, MAX_MEMBER_ADDRESSES, MAX_MEMBERS, MAX_TYPE_DEPTH, MAX_VIRTUALS,
-    PublicFunction, Signature, Ty, TypeDef, Variable, Virtual, debug_name,
+    PublicFunction, RegisterLocal, RegisterRange, Signature, Ty, TypeDef, Variable, Virtual,
+    debug_name,
 };
 
 /// Where the PE puts its sections: PDB symbols give section:offset;
@@ -790,6 +791,18 @@ impl<'a> TypeTable<'a> {
 
     fn indices(&self) -> std::ops::Range<u32> {
         self.begin..self.begin.saturating_add(self.recs.len() as u32)
+    }
+}
+
+/// The bytes of an integer type of one or two, and whether it is signed.
+fn narrow(ty: &Ty) -> Option<(u32, bool)> {
+    match ty {
+        Ty::Qualified { ty, .. } => narrow(ty),
+        Ty::Base { size, encoding, .. } if *size < 4 => Some((
+            *size,
+            matches!(encoding, Encoding::Signed | Encoding::SignedChar),
+        )),
+        _ => None,
     }
 }
 
@@ -2007,6 +2020,10 @@ struct ProcBuild {
     frame_flags: Option<u32>,
     vars: Vec<VarRec>,
     inlined: Vec<InlinedVar>,
+    /// The variables with a register, with their scope.
+    registers: Vec<(u32, RegisterLocal)>,
+    /// A range of one of them could not be read.
+    unread: bool,
     /// Not every variable's places in the frame are known.
     lost: bool,
     /// The procedure's own scope id.
@@ -2320,26 +2337,54 @@ impl<'a> Ctx<'a> {
             let live = if whole {
                 None
             } else {
-                let (off, seg, len) = (c.u32()?, c.u16()?, c.u16()?);
-                let start = self.address(seg, off)?;
-                let end = start.checked_add(u64::from(len))?;
-                // Gaps: from the start of the range, and their length.
-                let mut live = Vec::new();
-                let mut from = start;
-                while c.left() > 0 {
-                    let (at, bytes) = (u64::from(c.u16()?), u64::from(c.u16()?));
-                    if start + at < from || start + at + bytes > end {
-                        return None;
-                    }
-                    live.push((from, start + at));
-                    from = start + at + bytes;
-                }
-                live.push((from, end));
-                Some(live)
+                Some(self.live(&mut c)?)
             };
             add_places(&mut places, vec![(base, offset, live)]);
         }
         Some(places)
+    }
+
+    /// The registers the live ranges of `p` name; `None` where a range cannot be read.
+    fn register_ranges(&self, p: &PendingLocal) -> Option<Vec<RegisterRange>> {
+        let mut ranges = Vec::new();
+        for &(kind, body) in &p.ranges {
+            let mut c = Cur::new(body);
+            let part = match kind {
+                S_DEFRANGE_REGISTER => false,
+                S_DEFRANGE_SUBFIELD_REGISTER => true,
+                _ => continue,
+            };
+            let (register, attributes) = (c.u16()?, c.u16()?);
+            if part {
+                c.u32()?;
+            }
+            ranges.push(RegisterRange {
+                register: register_name(self.machine, register)?,
+                doubtful: part || attributes != 0,
+                live: self.live(&mut c)?,
+            });
+        }
+        Some(ranges)
+    }
+
+    /// The code of a live range (its start and length, then its gaps).
+    fn live(&self, c: &mut Cur) -> Option<Vec<(u64, u64)>> {
+        let (off, seg, len) = (c.u32()?, c.u16()?, c.u16()?);
+        let start = self.address(seg, off)?;
+        let end = start.checked_add(u64::from(len))?;
+        // Gaps: from the start of the range, and their length.
+        let mut live = Vec::new();
+        let mut from = start;
+        while c.left() > 0 {
+            let (at, bytes) = (u64::from(c.u16()?), u64::from(c.u16()?));
+            if start + at < from || start + at + bytes > end {
+                return None;
+            }
+            live.push((from, start + at));
+            from = start + at + bytes;
+        }
+        live.push((from, end));
+        Some(live)
     }
 
     /// Notes the places `frame` of a variable of an inlined function.
@@ -2406,6 +2451,23 @@ impl<'a> Ctx<'a> {
             };
             return self.push_inlined(cur, var);
         }
+        if self.machine == Machine::X64 {
+            match self.register_ranges(&p) {
+                Some(ranges) => pb.registers.push((
+                    p.scope,
+                    RegisterLocal {
+                        name: p.name.clone(),
+                        parameter: p.flags & 1 != 0,
+                        // The second flag: its address is taken.
+                        memory: p.flags & 2 != 0 || ranges.len() < p.ranges.len(),
+                        narrow: narrow(&ty),
+                        block: self.blocks.get(&p.scope).copied(),
+                        ranges,
+                    },
+                )),
+                None => pb.unread = true,
+            }
+        }
         let loc = self.local_location(&p, pb);
         let split = (p.ranges.iter())
             .any(|&(kind, body)| kind == S_DEFRANGE_REGISTER_REL && u16_at(body, 2) != Some(0));
@@ -2438,6 +2500,8 @@ impl<'a> Ctx<'a> {
             sig_known,
             vars: raw_vars,
             inlined,
+            registers,
+            unread,
             lost,
             scope: proc_scope,
             cut,
@@ -2653,6 +2717,29 @@ impl<'a> Ctx<'a> {
             name.clear();
         }
         if self.machine == Machine::X64 {
+            // One variable may have several records.
+            let mut held: Vec<(u32, RegisterLocal)> = Vec::new();
+            for (scope, local) in registers {
+                match held
+                    .iter_mut()
+                    .find(|(of, known)| *of == scope && known.name == local.name)
+                {
+                    Some((_, known)) => {
+                        known.parameter |= local.parameter;
+                        known.memory |= local.memory;
+                        known.ranges.extend(local.ranges);
+                    }
+                    None => held.push((scope, local)),
+                }
+            }
+            held.retain(|(_, local)| !local.ranges.is_empty());
+            let held =
+                (!unread && !cut).then(|| held.into_iter().map(|(_, local)| local).collect());
+            self.info
+                .register_locals
+                .entry(func.low)
+                .and_modify(|known| *known = None)
+                .or_insert(held);
             self.info
                 .frames
                 .entry(func.low)
@@ -2730,6 +2817,7 @@ impl<'a> Ctx<'a> {
                         pl.ranges.push((kind, body));
                     } else if let Some(pb) = cur.as_mut() {
                         pb.lost = true;
+                        pb.unread = true;
                     }
                 }
                 continue;
@@ -2807,6 +2895,8 @@ impl<'a> Ctx<'a> {
                         frame_flags: None,
                         vars: Vec::new(),
                         inlined: Vec::new(),
+                        registers: Vec::new(),
+                        unread: false,
                         lost: false,
                         scope: stack.last().map(|s| s.1).unwrap_or(0),
                         cut: false,

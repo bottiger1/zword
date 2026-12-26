@@ -295,6 +295,7 @@ pub fn finish_view(
         .readable_shown
         .set(view.readable || view.readable_rows);
     session.given_way.replace(None);
+    session.local_names.take();
     let answer = if view.annotations {
         super::value_names::give_way(session, answer, view.types)
     } else {
@@ -361,6 +362,19 @@ pub fn finish_view(
             convention,
             &private_slots,
         );
+        let locals = session.local_names.borrow();
+        if !locals.named.is_empty()
+            && crate::decompile::guesses::is_whole(&shaped)
+            && let Some(text) = shaped["pseudocode"].as_str()
+        {
+            let mut lines: Vec<String> = text.split_terminator('\n').map(str::to_owned).collect();
+            let rows = crate::types::register_locals::rename(&mut lines, &locals);
+            if !rows.is_empty() {
+                let end = if text.ends_with('\n') { "\n" } else { "" };
+                shaped["pseudocode"] = json!(lines.join("\n") + end);
+                shaped["names"]["debug_info"] = json!(rows);
+            }
+        }
     }
     if view.annotations && !view.rows {
         say_open_reviews(session, &mut shaped);
@@ -612,6 +626,7 @@ struct NamesPage {
     offset: usize,
     line_count: usize,
     library_types: Option<Value>,
+    graph: Option<String>,
 }
 
 impl NamesPage {
@@ -623,7 +638,43 @@ impl NamesPage {
             offset: answer["offset"].as_u64().unwrap_or(0) as usize,
             line_count: answer["decompilation"]["line_count"].as_u64()? as usize,
             library_types: answer["decompilation"].get("library_types").cloned(),
+            graph: (answer["graph"]["artifact_id"].as_str())
+                .or_else(|| answer["decompilation"]["graph_artifact_id"].as_str())
+                .map(str::to_owned),
         })
+    }
+
+    /// The variables of the whole stored text `lines` the PDB names.
+    fn locals(
+        &self,
+        session: &Session<'_>,
+        registers: &Value,
+        lines: &[SourceLine],
+    ) -> Option<crate::types::register_locals::Names> {
+        let provenance = crate::decomp_store::read_provenance_for_evidence(
+            session.root,
+            session.binary_id,
+            self.entry,
+            &self.artifact,
+            16 << 20,
+        )
+        .ok()??;
+        let (graph, _) = crate::store::load_function_graph(
+            session.root,
+            session.binary_id,
+            self.entry,
+            Some(self.graph.as_deref()?),
+            100_000,
+            10_000,
+        )
+        .ok()?;
+        Some(crate::types::register_locals::plan(
+            self.entry,
+            registers,
+            lines,
+            &provenance,
+            &graph,
+        ))
     }
 
     /// Show the inferred names in the shaped answer's text, line by line
@@ -653,7 +704,7 @@ impl NamesPage {
         let Some(page) = all.get(self.offset..self.offset + shown.len()) else {
             return;
         };
-        let types = match self.library_types {
+        let types = match self.library_types.clone() {
             Some(value) => serde_json::from_value(value).ok(),
             None => crate::decomp_store::read_decompilation_page(
                 session.root,
@@ -673,24 +724,43 @@ impl NamesPage {
             .and_then(|index| crate::decompile::protos::Family::for_format(&index.header.format));
         let set = super::load(session.root, session.binary_id).ok();
         let entry = self.entry;
+        let registers = (session.readable_shown.get()
+            && session.types_shown.get()
+            && session.given_way.borrow().is_none())
+        .then(|| {
+            set.as_ref()?
+                .get(crate::types::store::SIGNATURE, &super::address_key(entry))
+        })
+        .flatten()
+        .and_then(|entry| {
+            let value = crate::types::store::unpack(&entry.value);
+            value.get("registers").cloned()
+        });
+        let locals = (registers.as_ref())
+            .and_then(|registers| self.locals(session, registers, &all))
+            .unwrap_or_default();
+        session.local_names.replace(locals.clone());
         let excluded = |identifier: &str| {
-            set.as_ref().is_some_and(|set| {
-                set.get(VARIABLE_NAME, &variable_key(entry, identifier))
-                    .is_some()
-            })
+            locals.named.iter().any(|local| local.was == identifier)
+                || set.as_ref().is_some_and(|set| {
+                    set.get(VARIABLE_NAME, &variable_key(entry, identifier))
+                        .is_some()
+                })
         };
         let prefix = format!("0x{entry:x}/");
         let taken = |name: &str| {
-            set.as_ref().is_some_and(|set| {
-                set.named(name).is_some()
-                    || set
-                        .prefixed(VARIABLE_NAME, &prefix)
-                        .any(|(_, entry)| entry.value["name"].as_str() == Some(name))
-            }) || shown.iter().any(|line| {
-                inferred_names::identifiers(line)
-                    .into_iter()
-                    .any(|range| &line[range] == name)
-            })
+            locals.own.contains(name)
+                || set.as_ref().is_some_and(|set| {
+                    set.named(name).is_some()
+                        || set
+                            .prefixed(VARIABLE_NAME, &prefix)
+                            .any(|(_, entry)| entry.value["name"].as_str() == Some(name))
+                })
+                || shown.iter().any(|line| {
+                    inferred_names::identifiers(line)
+                        .into_iter()
+                        .any(|range| &line[range] == name)
+                })
         };
         if std::env::var_os("ZWORD_NAMES_DEBUG").is_some() {
             eprintln!(
@@ -698,7 +768,16 @@ impl NamesPage {
                 serde_json::to_string(&types).unwrap_or_default()
             );
         }
-        let names = inferred_names::infer(&all, family, types.as_ref(), &excluded, &taken);
+        let mut names = inferred_names::infer(&all, family, types.as_ref(), &excluded, &taken);
+        // A name the PDB has for a local is no other variable's, nor is that
+        // name with a number.
+        names.retain(|inferred| {
+            let stem = (inferred.name)
+                .rsplit_once('_')
+                .filter(|(_, number)| number.bytes().all(|byte| byte.is_ascii_digit()))
+                .map_or(inferred.name.as_str(), |(stem, _)| stem);
+            !locals.own.contains(stem)
+        });
         if names.is_empty() {
             return;
         }

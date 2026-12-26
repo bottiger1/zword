@@ -3888,7 +3888,17 @@ fn loaded_values_have_the_declared_type() {
             ("low", &["(uint64_t)&g_"], &["g_high[", "g_low["]),
             ("high", &["(uint64_t)&g_"], &["g_high[", "g_low["]),
         ] {
-            check(image, text, name, holds, never);
+            // MSVC's debug information names what is in a register.
+            let variable = match (image, name) {
+                ("msvc", "detach_first" | "detach") => "*s = ",
+                ("msvc", "label_length") => "*p = ",
+                _ => "*v1 = ",
+            };
+            let holds: Vec<String> = (holds.iter())
+                .map(|part| part.replace("*v1 = ", variable))
+                .collect();
+            let holds: Vec<&str> = holds.iter().map(String::as_str).collect();
+            check(image, text, name, &holds, never);
         }
     }
     check("gcc", &gcc, "set_real", &["v->real = "], &["number"]);
@@ -5295,7 +5305,7 @@ fn a_value_kept_in_a_named_slot_has_the_variables_name() {
 /// `from` and `to` are two variables of one value: either name would say too
 /// little. Nor does a value take a name where the debug information gives no
 /// slot of the frame (MSVC's records are relative to the stack pointer after
-/// the prologue).
+/// the prologue). At /O2 `from` is recorded in a register and `to` is not.
 #[test]
 fn a_value_of_two_variables_or_of_none_has_no_name() {
     for more in [&[][..], &["--readable"][..]] {
@@ -5304,7 +5314,13 @@ fn a_value_of_two_variables_or_of_none_has_no_name() {
         assert!(!text.contains("from") && !text.contains(" to "), "{text}");
         for image in ["msvc_od.dll", "msvc_o2.dll"] {
             let text = parked_text(image, "both", true, more);
-            assert!(text.contains(" v1 = work("), "{image}: {text}");
+            let name = match (image, more) {
+                ("msvc_o2.dll", ["--readable"]) => "from",
+                _ => "v1",
+            };
+            let made = format!(" {name} = work(");
+            assert!(text.contains(&made), "{image}: {text}");
+            assert!(!text.contains(" to "), "{image}: {text}");
             let text = parked_text(image, "kept", true, more);
             assert!(text.contains(" = work("), "{image}: {text}");
             // `a` is the parameter's name alone.
