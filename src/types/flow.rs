@@ -1570,6 +1570,25 @@ pub(crate) trait Facts {
     }
     /// Whether a type travels (a pointer to a structure or union).
     fn travels(&self, ty: &Ty) -> bool;
+    /// Whether more than one member has bytes of the `bytes` at `offset` of
+    /// what `pointer` points to.
+    fn shared(&self, _pointer: &Ty, _offset: i64, _bytes: u64) -> bool {
+        false
+    }
+    /// Whether the type is `void *`.
+    fn untyped_pointer(&self, _ty: &Ty) -> bool {
+        false
+    }
+    /// Whether a pointer of type `from` is stored to a place of type `to`
+    /// as it is, and what is written through it may be: `to` is `void *` or
+    /// no pointer, or points to the same or the base it begins with.
+    fn stored_as(&self, _from: &Ty, _to: &Ty) -> bool {
+        true
+    }
+    /// Whether what `pointer` points to is `const`.
+    fn to_const(&self, _pointer: &Ty) -> bool {
+        false
+    }
     /// Whether `ty` is a pointer to a number, a pointer or `void`.
     fn to_number(&self, _ty: &Ty) -> bool {
         false
@@ -2236,7 +2255,7 @@ impl Solver<'_, '_> {
                 let fact = self.known(base, found, line)?;
                 match self.facts.member(&fact.ty, *offset, self.pointer_bytes) {
                     Some((ty, member))
-                        if self.facts.travels(&ty) && !self.facts.several(&fact.ty, *offset) =>
+                        if self.wanted(&ty) && !self.facts.several(&fact.ty, *offset) =>
                     {
                         Some(Fact {
                             ty,
@@ -2702,7 +2721,9 @@ impl Solver<'_, '_> {
                         _ => false,
                     }
                 });
-                if every && let Some(fact) = one {
+                if every && one.is_some() {
+                    added.extend(one.map(|fact| ((*name).clone(), fact)));
+                } else if let Some(fact) = self.kept_as(name, var, found) {
                     added.push(((*name).clone(), fact));
                 }
             }
@@ -2712,6 +2733,118 @@ impl Solver<'_, '_> {
             self.numbers.get_or_insert_default().extend(added);
         }
         self.numbers.take().unwrap_or_default()
+    }
+
+    /// Whether the function called is known, and nothing says what it returns
+    /// or it is a `void *`.
+    fn unstated_result(&mut self, call: usize) -> bool {
+        let Callee::At(callee) = self.body.calls[call].callee else {
+            return false;
+        };
+        self.facts
+            .callee_return(callee)
+            .is_none_or(|fact| self.facts.untyped_pointer(&fact.ty))
+    }
+
+    /// Whether a place takes `var` as something a pointer of type `ty` is not
+    /// without a conversion, or the memory is written before it is `const`.
+    fn otherwise(&mut self, var: &Evidence, ty: &Ty, found: &Found) -> bool {
+        self.facts.to_const(ty)
+            || var.sinks.iter().any(|sink| {
+                let place = match sink {
+                    Sink::Argument { call, index } => {
+                        let site = &self.body.calls[*call];
+                        let Callee::At(callee) = site.callee else {
+                            return false;
+                        };
+                        let count = (!site.open).then_some(site.args.len());
+                        (self.facts)
+                            .callee_param(callee, *index, count, !site.doubtful)
+                            .map(|fact| fact.ty)
+                    }
+                    Sink::Returned => self.facts.stated_return(),
+                    Sink::Global(at) => self.facts.global(*at),
+                    Sink::Store { base, offset } => {
+                        let Some(holder) = self.known(base, found, 0) else {
+                            return false;
+                        };
+                        (self.facts)
+                            .member(&holder.ty, *offset, self.pointer_bytes)
+                            .map(|(ty, _)| ty)
+                    }
+                    Sink::Begins(_) => None,
+                };
+                place.is_some_and(|place| !self.facts.stored_as(ty, &place))
+            })
+    }
+
+    /// The pointer to a number `var` is of by the members it is stored to:
+    /// `p = q ? realloc(q, n) : malloc(n); h->items = p;`. Each value must be
+    /// a call's result nothing states a type of, a null or one of the type,
+    /// and be stored to such a member before the next one or the end; and no
+    /// member may have it as anything else. `void *` says nothing, nor does
+    /// one of the members of a union.
+    fn kept_as(&mut self, name: &str, var: &Evidence, found: &Found) -> Option<Fact> {
+        let mut one: Option<Fact> = None;
+        let mut takes = Vec::new();
+        for sink in &var.sinks {
+            let Sink::Store { base, offset } = sink else {
+                takes.push(false);
+                continue;
+            };
+            let Some(fact) = self.taken(name, sink, found, 0) else {
+                // A number, or nothing known.
+                let holder = self.known(base, found, 0)?;
+                match self.facts.member(&holder.ty, *offset, self.pointer_bytes) {
+                    Some(_) => return None,
+                    None => takes.push(false),
+                }
+                continue;
+            };
+            let shared = self
+                .known(base, found, 0)
+                .is_none_or(|holder| self.facts.shared(&holder.ty, *offset, self.pointer_bytes));
+            if shared || !self.facts.to_number(&fact.ty) || self.facts.untyped_pointer(&fact.ty) {
+                return None;
+            }
+            if one
+                .as_ref()
+                .is_some_and(|known| !self.facts.same(&known.ty, &fact.ty))
+            {
+                return None;
+            }
+            one.get_or_insert(fact);
+            takes.push(true);
+        }
+        let one = one?;
+        if self.otherwise(var, &one.ty, found) {
+            return None;
+        }
+        for write in &var.writes {
+            let of = match (self.evaluate(write, found, 0), write) {
+                (Evaluated::Null, _) => true,
+                (Evaluated::Typed(fact), _) => self.facts.same(&fact.ty, &one.ty),
+                (Evaluated::Unknown, Write::Result(call)) => self.unstated_result(*call),
+                _ => false,
+            };
+            if !of {
+                return None;
+            }
+        }
+        let comes = self
+            .ways(name, var)?
+            .comes(&|at| takes.get(at) == Some(&true), &|_| false);
+        let ways = self.ways(name, var)?;
+        ways.lines()
+            .iter()
+            .zip(&comes)
+            .all(|(line, comes)| {
+                line.iter().all(|place| match place.event {
+                    Event::Write(at) => matches!(var.writes.get(at), Some(Write::Null)) || comes.1,
+                    _ => true,
+                })
+            })
+            .then_some(one)
     }
 
     /// One pass: each variable's type from the types `found` so far. With
@@ -2938,7 +3071,28 @@ impl Solver<'_, '_> {
                                     || has(&one.ty)
                                     || by_line.get(&place.line).is_some_and(|fact| has(&fact.ty))
                             });
-                    if fits && (!strict || values <= 1 || every) {
+                    // Every value is memory a call returns, and goes on to a
+                    // place that takes it as one, none as a class derived
+                    // from it: `p = q ? realloc(q, n) : malloc(n);
+                    // h->items = p;`.
+                    let memory =
+                        writes
+                            .iter()
+                            .zip(&var.writes)
+                            .all(|(write, given)| match (write, given) {
+                                (Evaluated::Null, _) => true,
+                                (Evaluated::Typed(fact), _) => self.facts.same(&fact.ty, &one.ty),
+                                (_, Write::Result(call)) => self.unstated_result(*call),
+                                _ => false,
+                            });
+                    let taken = memory
+                        && held
+                            .iter()
+                            .any(|held| held.always && self.facts.same(&held.ty, &one.ty))
+                        && (known.sinks.iter().flatten())
+                            .all(|fact| self.facts.same(&fact.ty, &one.ty))
+                        && !self.otherwise(var, &one.ty, found);
+                    if fits && (!strict || values <= 1 || every || taken) {
                         next.found.vars.insert(name.clone(), (*one).clone());
                     }
                 }
@@ -3255,6 +3409,25 @@ pub(crate) trait Stated {
         None
     }
     fn travels(&self, ty: &Ty) -> bool;
+    /// Whether more than one member has bytes of the `bytes` at `offset` of
+    /// what `pointer` points to.
+    fn shared(&self, _pointer: &Ty, _offset: i64, _bytes: u64) -> bool {
+        false
+    }
+    /// Whether the type is `void *`.
+    fn untyped_pointer(&self, _ty: &Ty) -> bool {
+        false
+    }
+    /// Whether a pointer of type `from` is stored to a place of type `to`
+    /// as it is, and what is written through it may be: `to` is `void *` or
+    /// no pointer, or points to the same or the base it begins with.
+    fn stored_as(&self, _from: &Ty, _to: &Ty) -> bool {
+        true
+    }
+    /// Whether what `pointer` points to is `const`.
+    fn to_const(&self, _pointer: &Ty) -> bool {
+        false
+    }
     /// Whether `ty` is a pointer to a number, a pointer or `void`.
     fn to_number(&self, _ty: &Ty) -> bool {
         false
@@ -3619,6 +3792,22 @@ impl Facts for Function<'_, '_> {
 
     fn travels(&self, ty: &Ty) -> bool {
         self.propagator.stated.travels(ty)
+    }
+
+    fn shared(&self, pointer: &Ty, offset: i64, bytes: u64) -> bool {
+        self.propagator.stated.shared(pointer, offset, bytes)
+    }
+
+    fn untyped_pointer(&self, ty: &Ty) -> bool {
+        self.propagator.stated.untyped_pointer(ty)
+    }
+
+    fn stored_as(&self, from: &Ty, to: &Ty) -> bool {
+        self.propagator.stated.stored_as(from, to)
+    }
+
+    fn to_const(&self, pointer: &Ty) -> bool {
+        self.propagator.stated.to_const(pointer)
     }
 
     fn to_number(&self, ty: &Ty) -> bool {

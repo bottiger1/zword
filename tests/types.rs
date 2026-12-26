@@ -2108,6 +2108,75 @@ fn both_images_as(scratch: &Path, name: &str, readable: bool) -> [TextOf; 2] {
     })
 }
 
+/// `typed_kept`: memory a function returns as `void *` is what the member it
+/// is stored to says, also where two calls give the one variable. A `void *`
+/// member, one of a union, a value that is a number too and a store on one
+/// path only do not say it.
+#[test]
+fn memory_a_call_returns_is_what_the_member_it_is_kept_in_says() {
+    let scratch = fixtures::Scratch::new("types-kept");
+    let [msvc, gcc] = both_images_as(&scratch.0, "kept", true);
+    // The declarations of the variables that get what the calls return.
+    let kinds = |text: &str| -> Vec<String> {
+        let calls = ["take(", "grow(", "number("];
+        let mut kinds: Vec<String> = text
+            .lines()
+            .filter(|line| {
+                calls
+                    .iter()
+                    .any(|call| line.contains(&format!(" = {call}")))
+            })
+            .map(|line| {
+                let place = line.split(" = ").next().unwrap().trim();
+                let (kind, name) = match place.rsplit_once([' ', '*']) {
+                    Some((_, name)) => (place.strip_suffix(name).unwrap(), name),
+                    None => ("", place),
+                };
+                if !kind.is_empty() {
+                    return kind.trim().to_owned();
+                }
+                // `struct Item *v3; uint64_t v5;`
+                let declared = text.split([';', '\n']).find_map(|code| {
+                    let code = code.strip_suffix(name)?;
+                    code.ends_with([' ', '*']).then(|| code.trim().to_owned())
+                });
+                declared.unwrap_or_else(|| panic!("no `{name};` in\n{text}"))
+            })
+            .collect();
+        kinds.dedup();
+        kinds
+    };
+    for text in [&msvc, &gcc] {
+        for (name, kind) in [
+            ("grow_items", "struct Item *"),
+            ("fill_items", "struct Item *"),
+            ("grow_marks", "int *"),
+            ("fill_marks", "int *"),
+            ("grow_sorted", "struct Item **"),
+            ("new_marks", "int *"),
+            ("grow_any", "uint64_t"),
+            ("grow_either", "uint64_t"),
+            ("keep_number", "uint64_t"),
+            ("keep_some", "uint64_t"),
+            ("keep_checked", "struct Item *"),
+            ("keep_rows", "struct Item *"),
+            ("keep_ports", "volatile int *"),
+            // Written before it is `const`, more than its base has, and two
+            // members that disagree.
+            ("keep_fixed", "uint64_t"),
+            ("keep_named", "uint64_t"),
+            ("keep_twice", "uint64_t"),
+            ("give_marks", "uint64_t"),
+        ] {
+            let text = text(name);
+            assert_eq!(kinds(&text), [kind], "{name}:\n{text}");
+        }
+        // The elements are those the source writes.
+        let filled = text("fill_items");
+        assert!(filled.contains(".size = "), "{filled}");
+    }
+}
+
 /// `typed_lanes`: the low lane of the register a `float` or `double`
 /// parameter arrives in is the parameter, moved as a number into a place
 /// the source declares a number and as its bits into an integer.

@@ -11508,6 +11508,62 @@ impl flow::Stated for Context<'_> {
         false
     }
 
+    fn shared(&self, pointer: &Ty, offset: i64, bytes: u64) -> bool {
+        let Ty::Pointer { to, .. } = self.strip(pointer) else {
+            return true;
+        };
+        let (mut ty, Ok(mut at)) = (self.strip(&to), u64::try_from(offset)) else {
+            return true;
+        };
+        for _ in 0..16 {
+            if let Ty::Array { of, .. } = &ty {
+                let Some(size) = self.size_of(of).filter(|size| *size > 0) else {
+                    return true;
+                };
+                at %= size;
+                ty = self.strip(of);
+                continue;
+            }
+            let Some(def) = self.aggregate(&ty) else {
+                return false;
+            };
+            let mut over = def.fields.iter().filter(|field| {
+                let size = self.size_of(&field.ty).unwrap_or(0);
+                field.offset < at + bytes && at < field.offset + size
+            });
+            let (Some(field), None) = (over.next(), over.next()) else {
+                return true;
+            };
+            let Some(within) = at.checked_sub(field.offset) else {
+                return true;
+            };
+            at = within;
+            ty = self.strip(&field.ty);
+        }
+        true
+    }
+
+    fn untyped_pointer(&self, ty: &Ty) -> bool {
+        matches!(self.strip(ty), Ty::Pointer { to, .. } if self.strip(&to) == Ty::Void)
+    }
+
+    fn stored_as(&self, from: &Ty, to: &Ty) -> bool {
+        match (self.strip(from), self.strip(to)) {
+            (Ty::Pointer { to: a, .. }, Ty::Pointer { to: b, .. }) => {
+                let (a, b) = (self.strip(&a), self.strip(&b));
+                b == Ty::Void || flow::Stated::same(self, &a, &b) || self.begins(from, to)
+            }
+            _ => true,
+        }
+    }
+
+    fn to_const(&self, pointer: &Ty) -> bool {
+        match self.strip(pointer) {
+            Ty::Pointer { to, .. } => (self.qualifiers(&to)).is_none_or(|(constant, _)| constant),
+            _ => false,
+        }
+    }
+
     fn to_number(&self, ty: &Ty) -> bool {
         let Ty::Pointer { to, .. } = self.strip(ty) else {
             return false;
