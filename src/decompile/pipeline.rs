@@ -4995,6 +4995,7 @@ pub(crate) fn native(
                 let stats = super::pac::run_and_simplify(&mut function, &ir, &options, stats);
                 let stats =
                     super::condense_canary::run_and_simplify(&mut function, &options, stats);
+                let stats = super::width_compares::run_and_simplify(&mut function, &options, stats);
                 if profile.is_legacy() {
                     stats
                 } else {
