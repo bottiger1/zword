@@ -6,9 +6,9 @@
 
 | File | SHA-256 |
 |---|---|
-| `pointers.dll` | `6ce9182109bcf5618e1da85466416c245397c0d29e10594f21cbe1beab78f329` |
-| `pointers.pdb` | `5b62ebffffbbbb97783f09ed1cd2fdb212ac7d8520207a0b45d8b30acc05d5ef` |
-| `pointers.so` | `e9940afc9c2d13a75ae967a681a6d389a625dd1f76603c6afbbb09515f0f294c` |
+| `pointers.dll` | `0e10c91896ecbf7295961eb051d251585f3714516e68d0fc81df4ecbf7a1262d` |
+| `pointers.pdb` | `c08b2e5cb0b9095744884dc6aed0d19a106b05a1e15ef74ec29474f2942bd922` |
+| `pointers.so` | `07ea3086eaf98f2a1feb496079cf07af008dfa3058a80068c73e7701c67f6339` |
 
 Calls through pointers to functions whose type the debug information gives: a parameter, a global, a
 member of a table behind a global, and a local copy. In `either` a union does not say which of two

@@ -6195,6 +6195,49 @@ fn a_call_through_a_typed_pointer_passes_what_its_type_lists() {
         );
         let integer = text("no_pointer");
         assert!(integer.contains("(*(uint64_t)address)("), "{integer}");
+        // Nor of a copy, which calls with the number its member takes; where
+        // all the members are of one type, the copy is.
+        let copied = text("either_copied");
+        assert!(
+            copied.contains("(*v1)((uint32_t)item->id, /*float*/ by + by)"),
+            "{copied}"
+        );
+        assert!(
+            !copied.contains("v1)(struct Item *, int)") && !copied.contains("v1)(int, float)"),
+            "{copied}"
+        );
+        let same = text("same_copied");
+        assert!(
+            same.contains(&format!(
+                "int ({convention}*v1)(struct Item *, int) = one->"
+            )),
+            "{same}"
+        );
+        // The number is the first argument. A list that has it last is no
+        // call by the pointer's type, nor is one without the object.
+        let many = text("many_arguments");
+        let list = if elf {
+            "(*(uint64_t)many)(1, 2, 3, 4, 5, "
+        } else {
+            "many(/*float*/ by + by, 1, 2, 3, 4, 5, "
+        };
+        assert!(many.contains(list), "{many}");
+        assert!(!elf || text("by_value").contains("(*(uint64_t)take)("));
+        // A number on the stack is that number, not its bits as an integer.
+        let late = text("late_numbers");
+        assert!(late.contains("late((uint32_t)key, 1, 2, 3, "), "{late}");
+        assert!(late.contains(" 2.5f") && late.contains(" 1.5"), "{late}");
+        assert!(!late.contains("_bits("), "{late}");
+        // Arguments the declared type does not list stay in the call, which
+        // under System V is none by that type.
+        let other = text("other_type");
+        let any = if elf { "(*(uint64_t)any)" } else { "any" };
+        assert!(
+            other.contains(&format!(
+                "{any}((uint32_t)((uint64_t)key + 1), /*float*/ by + by)"
+            )),
+            "{other}"
+        );
         if !elf {
             let global = text("by_global");
             assert!(

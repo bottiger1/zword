@@ -159,3 +159,37 @@ fn what_a_virtual_method_declares_is_no_doubtful_argument() {
     assert!(told.contains(" /* or xmm0 */)"), "{told}");
     std::fs::remove_dir_all(store).unwrap();
 }
+
+/// `tests/fixtures/typed_pointers` without its debug information: what the
+/// result of the pointer called is said to be. `forwarded` returns that of
+/// `search` as it is, which a jump to a function without one is as well.
+#[test]
+fn a_called_parameter_has_the_result_its_caller_reads() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/typed_pointers");
+    for (image, search) in [("pointers.dll", "rdx"), ("pointers.so", "rsi")] {
+        let image = fixtures.join(image);
+        // Under System V `ignored` leaves what `search` returned in RAX,
+        // where nothing says that it returns none itself.
+        let ignored = if search == "rdx" {
+            " void"
+        } else {
+            "/*?*/ auto"
+        };
+        for (function, result) in [
+            ("by_parameter", " uint64_t"),
+            ("forwarded", "/*?*/ auto"),
+            ("ignored", ignored),
+        ] {
+            let text = zword(&[
+                "decompile",
+                image.to_str().unwrap(),
+                function,
+                "--text",
+                "--readable",
+            ]);
+            let pointer = format!("{result} (*{search})(");
+            assert!(text.contains(&pointer), "{function}: {text}");
+            assert!(text.contains(") /*~*/)"), "{function}: {text}");
+        }
+    }
+}

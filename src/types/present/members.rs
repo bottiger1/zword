@@ -268,6 +268,66 @@ impl Context<'_> {
         })
     }
 
+    /// Whether a call of the type `signature` can be shown with its arguments
+    /// in order: Microsoft x64 lists every argument by its position, System V
+    /// the integers first. Where a parameter is on the stack beside a number,
+    /// or is an object, the text does not tell which argument is which.
+    pub(super) fn in_text_order(&self, signature: &Signature) -> bool {
+        if self.abi.name != "sysv-x86_64" {
+            return true;
+        }
+        let plain =
+            |ty: &Ty| self.scalar(ty).is_some() || integer_class(ty, &self.abi, &self.resolvers, 0);
+        signature.params.iter().all(|(_, ty)| plain(ty)) && !self.number_beside_stack(signature)
+    }
+
+    /// Whether a System V call of the type `signature` passes a number and
+    /// also something on the stack, which the text lists before it.
+    fn number_beside_stack(&self, signature: &Signature) -> bool {
+        let number = |(_, ty): &(String, Ty)| self.scalar(ty).is_some();
+        self.abi.name == "sysv-x86_64"
+            && signature.params.iter().any(number)
+            && (self.parameter_registers(signature).iter())
+                .any(|(place, _)| place.starts_with("stack_"))
+    }
+
+    /// Whether what `ty` is has pointers of several types at `offset`, one to
+    /// a function.
+    pub(super) fn several_pointers(&self, ty: &Ty, offset: u64) -> bool {
+        let mut there = Vec::new();
+        self.pointers_at(ty, offset, 0, &mut there);
+        let function = |ty: &Ty| self.function_there(ty, 0, 0);
+        there.iter().any(function) && there.iter().any(|ty| *ty != there[0])
+    }
+
+    /// The pointers at `offset` of what `ty` is, one of each member there.
+    fn pointers_at(&self, ty: &Ty, offset: u64, depth: usize, out: &mut Vec<Ty>) {
+        if depth > 16 {
+            return;
+        }
+        let ty = self.strip(ty);
+        let within = |ty: &Ty, offset: u64| match self.size_of(ty) {
+            Some(size) if size > 0 => offset % size,
+            _ => offset,
+        };
+        match &ty {
+            Ty::Pointer { .. } if within(&ty, offset) == 0 => out.push(ty),
+            Ty::Array { of, .. } => self.pointers_at(of, within(of, offset), depth + 1, out),
+            _ => {
+                let offset = within(&ty, offset);
+                let Some(def) = self.aggregate(&ty) else {
+                    return;
+                };
+                for field in &def.fields {
+                    let size = self.size_of(&field.ty).unwrap_or(0);
+                    if field.offset <= offset && offset < field.offset + size {
+                        self.pointers_at(&field.ty, offset - field.offset, depth + 1, out);
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether a union has more than one pointer to a function at `offset` of
     /// what `ty` is: which member a call goes through is not in the code.
     fn one_of_several(&self, ty: &Ty, offset: u64, depth: usize) -> bool {
@@ -366,12 +426,16 @@ impl Context<'_> {
                     false => Some(chain.shown),
                 };
                 (shown, chain.name, callee, chain.signature)
-            } else if let Some((shown, signature)) =
-                self.called_pointer(line, whole.start + 1..whole.end)
+            } else if let Some((shown, signature)) = self
+                .called_pointer(line, whole.start + 1..whole.end)
+                .filter(|(_, signature)| self.in_text_order(signature))
             {
                 let callee = flow::Called::Pointer;
                 (Some(shown.clone()), shown, callee, signature)
-            } else if let Some(chain) = self.global_chain(line, whole.start + 1..whole.end) {
+            } else if let Some(chain) = self
+                .global_chain(line, whole.start + 1..whole.end)
+                .filter(|chain| self.in_text_order(&chain.signature))
+            {
                 let callee = flow::Called::Entry(chain.offset);
                 (Some(chain.shown), chain.name, callee, chain.signature)
             } else {
@@ -467,7 +531,7 @@ impl Context<'_> {
         let whole = self.globals.get(&start)?.ty.clone();
         // An entry of a virtual table is a method, called by its own name.
         let table = self.name_at(start, &super::globals::names(self.set));
-        if table.is_some_and(|name| name.ends_with("`vftable'"))
+        if table.is_some_and(|name| name.contains("vftable"))
             || address != start && self.one_of_several(&whole, address - start, 0)
         {
             return None;
@@ -791,6 +855,9 @@ impl Context<'_> {
         edits: &mut Vec<LineEdit>,
     ) {
         for call in calls {
+            if self.number_beside_stack(&call.signature) {
+                self.raw_callee(text, call, edits);
+            }
             let Some(places) = self.numbers_apart(text, call) else {
                 continue;
             };
@@ -812,9 +879,20 @@ impl Context<'_> {
                     });
                     own::replace(edits, text, call.end + 1, close, list, "argument");
                 }
-                _ => self.note_after(close + 1, format!(" /* {UNCHECKED} */"), edits),
+                _ => {
+                    self.note_after(close + 1, format!(" /* {UNCHECKED} */"), edits);
+                    self.raw_callee(text, call, edits);
+                }
             }
         }
+    }
+
+    /// Shows what `call` calls as an address: its arguments are not in the
+    /// order of the type.
+    fn raw_callee(&self, text: &str, call: &MemberCall, edits: &mut Vec<LineEdit>) {
+        let callee = call.shown.as_ref().unwrap_or(&call.name);
+        let raw = format!("(*(uint64_t){callee})");
+        own::replace(edits, text, call.start, call.end, raw, "member");
     }
 
     /// The list [`Self::system_v_arguments`] shows, of the `integers` and the
@@ -832,10 +910,7 @@ impl Context<'_> {
     ) -> Option<String> {
         const MARK: &str = "/*?*/ ";
         let known = |&(from, to): &(usize, usize)| !text[from..to].trim().ends_with('?');
-        let entries = super::calls::note_entries(text, call.end);
-        let noted = |register: &str| {
-            (entries.iter()).any(|&(from, to)| text[from..to].split('=').next() == Some(register))
-        };
+        let mut entries = super::calls::note_entries(text, call.end);
         let (mut list, mut received) = (Vec::new(), Vec::new());
         let (mut taken, mut taken_numbers) = (0, 0);
         for (&(register, _), (_, ty)) in places.iter().zip(&call.signature.params) {
@@ -850,8 +925,18 @@ impl Context<'_> {
                 let shown = edited(text, *span, edits)?;
                 let shown = shown.trim();
                 list.push(shown.strip_prefix(MARK).unwrap_or(shown).to_owned());
-            } else if noted(register) {
-                return None;
+            } else if let Some(noted) = (entries.iter())
+                .position(|&(from, to)| text[from..to].split('=').next() == Some(register))
+            {
+                // What the call may pass there is what the parameter takes.
+                let (from, to) = entries.remove(noted);
+                let from = from + text[from..to].find('=')? + 1;
+                let value = &text[from..to];
+                let number = self.scalar(ty)?;
+                if !self.holds_number(value, number) {
+                    return None;
+                }
+                list.push(format!("{MARK}{}", edited(text, (from, to), edits)?.trim()));
             } else {
                 list.push(self.received(register, ty)?);
                 received.push(register);
@@ -880,6 +965,12 @@ impl Context<'_> {
             .map(|(register, span)| {
                 let shown = edited(text, *span, edits)?;
                 let shown = shown.trim();
+                // Only the value the caller received there, or a doubtful one,
+                // is left over for sure.
+                let raw = text[span.0..span.1].trim();
+                if !shown.starts_with(MARK) && raw != register {
+                    return None;
+                }
                 let shown = shown.strip_prefix(MARK).unwrap_or(shown);
                 let shown = match shown.strip_prefix("/*") {
                     Some(marked) => marked.split_once("*/")?.1.trim_start(),
@@ -1009,8 +1100,10 @@ impl Context<'_> {
             else {
                 continue;
             };
-            if let Some(note) = self.arguments_checked(&line.text, call)
-                && (note != UNCHECKED || self.numbers_apart(&line.text, call).is_none())
+            if let Some(note) = (self.arguments_checked(&line.text, call)).or_else(|| {
+                self.number_beside_stack(&call.signature)
+                    .then(|| UNCHECKED.to_owned())
+            }) && (note != UNCHECKED || self.numbers_apart(&line.text, call).is_none())
             {
                 // Fewer listed than there are parameters: already said.
                 let unchecked = |edit: &LineEdit| {

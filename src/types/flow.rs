@@ -1633,12 +1633,22 @@ pub(crate) trait Facts {
     fn pointed_param(&self, _ty: &Ty, _index: usize, _count: Option<usize>) -> Option<Ty> {
         None
     }
-    /// Whether the member `name` of type `ty` is a pointer to a function of a
-    /// known prototype.
     /// Whether `ty` is a pointer to a function.
     fn to_function(&self, _ty: &Ty) -> bool {
         false
     }
+    /// Whether what `pointer` points to has several pointers of other types at
+    /// `offset`, one a pointer to a function: a union does not say which of
+    /// its members is read.
+    fn several(&self, _pointer: &Ty, _offset: i64) -> bool {
+        false
+    }
+    /// The same of the global that `address` is in.
+    fn several_global(&self, _address: u64) -> bool {
+        false
+    }
+    /// Whether the member `name` of type `ty` is a pointer to a function of a
+    /// known prototype.
     fn function_pointer(&self, _ty: &Ty, _name: &str) -> bool {
         false
     }
@@ -1967,7 +1977,7 @@ impl Solver<'_, '_> {
         // The address of a number may be the end of what stands before it.
         let wanted = match address {
             true => self.facts.travels(&ty),
-            false => self.wanted(&ty),
+            false => self.wanted(&ty) && !self.facts.several_global(at),
         };
         wanted.then(|| Fact {
             ty,
@@ -2044,10 +2054,14 @@ impl Solver<'_, '_> {
                     return self.evaluate(&load, found, line);
                 };
                 match self.facts.member(&fact.ty, *offset, self.pointer_bytes) {
-                    Some((ty, name)) if self.loaded(&ty, &name) => Evaluated::Typed(Fact {
-                        ty,
-                        chain: fact.then(format!("member {name} of {base}")).chain,
-                    }),
+                    Some((ty, name))
+                        if self.loaded(&ty, &name) && !self.facts.several(&fact.ty, *offset) =>
+                    {
+                        Evaluated::Typed(Fact {
+                            ty,
+                            chain: fact.then(format!("member {name} of {base}")).chain,
+                        })
+                    }
                     _ => Evaluated::Unknown,
                 }
             }
@@ -2058,7 +2072,9 @@ impl Solver<'_, '_> {
                 let mut fact = fact.clone();
                 let mut of = base.clone();
                 let mut last = String::new();
+                let mut several = false;
                 for offset in offsets {
+                    several = self.facts.several(&fact.ty, *offset);
                     let Some((ty, name)) = self.facts.member(&fact.ty, *offset, self.pointer_bytes)
                     else {
                         return Evaluated::Unknown;
@@ -2070,7 +2086,7 @@ impl Solver<'_, '_> {
                     last.clone_from(&name);
                     of = name;
                 }
-                if self.loaded(&fact.ty, &last) {
+                if self.loaded(&fact.ty, &last) && !several {
                     Evaluated::Typed(fact)
                 } else {
                     Evaluated::Unknown
@@ -2121,7 +2137,7 @@ impl Solver<'_, '_> {
                     };
                     (ty, "the address of an element it reaches")
                 };
-                if !self.wanted(&ty) {
+                if !self.wanted(&ty) || *load && self.facts.several(&fact.ty, *offset) {
                     return Evaluated::Unknown;
                 }
                 Evaluated::Typed(Fact {
@@ -2217,12 +2233,16 @@ impl Solver<'_, '_> {
             Sink::Store { base, offset } => {
                 let fact = self.known(base, found, line)?;
                 match self.facts.member(&fact.ty, *offset, self.pointer_bytes) {
-                    Some((ty, member)) if self.facts.travels(&ty) => Some(Fact {
-                        ty,
-                        chain: fact
-                            .then(format!("stored into member {member} of {base}"))
-                            .chain,
-                    }),
+                    Some((ty, member))
+                        if self.facts.travels(&ty) && !self.facts.several(&fact.ty, *offset) =>
+                    {
+                        Some(Fact {
+                            ty,
+                            chain: fact
+                                .then(format!("stored into member {member} of {base}"))
+                                .chain,
+                        })
+                    }
                     _ => None,
                 }
             }
@@ -3291,6 +3311,14 @@ pub(crate) trait Stated {
     fn pointed_function(&self, _ty: &Ty, _name: &str) -> Option<super::model::Signature> {
         None
     }
+    /// See [`Facts::several`].
+    fn several(&self, _pointer: &Ty, _offset: i64) -> bool {
+        false
+    }
+    /// See [`Facts::several_global`].
+    fn several_global(&self, _address: u64) -> bool {
+        false
+    }
     /// See [`Facts::to_function`].
     fn to_function(&self, _ty: &Ty) -> bool {
         false
@@ -3622,6 +3650,14 @@ impl Facts for Function<'_, '_> {
     fn virtual_return(&self, pointer: &Ty, offset: i64) -> Option<Ty> {
         let stated = &self.propagator.stated;
         stated.result(&stated.virtual_function(pointer, offset)?)
+    }
+
+    fn several(&self, pointer: &Ty, offset: i64) -> bool {
+        self.propagator.stated.several(pointer, offset)
+    }
+
+    fn several_global(&self, address: u64) -> bool {
+        self.propagator.stated.several_global(address)
     }
 
     fn to_function(&self, ty: &Ty) -> bool {

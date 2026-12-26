@@ -11421,6 +11421,18 @@ impl flow::Stated for Context<'_> {
             .map(|function| function.signature)
     }
 
+    fn several(&self, pointer: &Ty, offset: i64) -> bool {
+        let Ty::Pointer { to, .. } = self.strip(pointer) else {
+            return false;
+        };
+        u64::try_from(offset).is_ok_and(|offset| self.several_pointers(&to, offset))
+    }
+
+    fn several_global(&self, address: u64) -> bool {
+        self.typed_global(address)
+            .is_some_and(|(start, ty)| self.several_pointers(&ty, address - start))
+    }
+
     fn to_function(&self, ty: &Ty) -> bool {
         matches!(self.strip(ty), Ty::Pointer { to, .. }
             if matches!(self.strip(&to), Ty::Function(_)))
@@ -11459,8 +11471,8 @@ impl flow::Stated for Context<'_> {
             return false;
         };
         let mut to = *to;
-        if matches!(self.strip(&to), Ty::Function(_)) {
-            return true;
+        if let Ty::Function(signature) = self.strip(&to) {
+            return self.in_text_order(&signature);
         }
         for _ in 0..4 {
             match self.strip(&to) {

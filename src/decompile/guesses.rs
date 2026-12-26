@@ -84,7 +84,8 @@
 //!   `(*rcx)(a, 3)`, is declared a pointer to a function,
 //!   `uint64_t (*rcx)(uint64_t, uint64_t) /*~*/` (`called_parameters`).
 //!   That it is one is certain; the guess is the prototype, which takes what
-//!   the calls list and gives what the function reads.
+//!   the calls list and gives what the function reads, nothing where it
+//!   ignores that, and `/*?*/ auto` where it only hands it back.
 //!
 //! - vtable by its form: the class layer names a table without a `_ZTV`
 //!   symbol, `&Dog::vftable`, when it has the form {offset, typeinfo of the

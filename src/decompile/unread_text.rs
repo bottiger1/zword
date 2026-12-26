@@ -1008,7 +1008,7 @@ fn never_read(body: &[String], own: &[String]) -> Vec<String> {
             entry.0 += 1;
             let after = &line[at + word.len()..];
             entry.1 += usize::from(
-                [" = ", ";", ",", " kept */"]
+                [" = ", ";", ",", " kept */", ")("]
                     .iter()
                     .any(|next| after.starts_with(next)),
             );
@@ -1397,6 +1397,10 @@ fn use_of(line: &str, name: &str) -> Use {
     let condition = line[..start].trim().to_owned();
     let before = line[start..place].trim_start();
     let after = &line[place + name.len()..];
+    let (before, after) = match function_pointer(before, after) {
+        Some(value) => ("auto ", value),
+        None => (before, after),
+    };
     let Some(statement) = after.trim_end().strip_suffix(';') else {
         return Use::Read;
     };
@@ -1437,6 +1441,22 @@ fn use_of(line: &str, name: &str) -> Use {
             .bytes()
             .all(|byte| ident_byte(byte) || matches!(byte, b' ' | b'*' | b','));
     if declares { Use::Declared } else { Use::Read }
+}
+
+/// ` = f(x);` of `int (__cdecl *v1)(int, int) = f(x);`, which declares a
+/// pointer to a function: `before` its name and `after` it.
+fn function_pointer<'a>(before: &str, after: &'a str) -> Option<&'a str> {
+    let (returned, convention) = before.strip_suffix('*')?.rsplit_once('(')?;
+    let plain = |byte: u8| ident_byte(byte) || matches!(byte, b' ' | b'*');
+    let parameters = after.strip_prefix(")(")?;
+    let close = parameters.find(") = ")?;
+    (returned.trim_end().bytes().next_back().is_some_and(plain)
+        && returned.bytes().all(plain)
+        && !returned.starts_with('*')
+        && !matches!(returned.trim_end(), "return" | "else" | "do" | "case")
+        && convention.trim().bytes().all(ident_byte)
+        && !parameters[..close].contains([';', '=']))
+    .then(|| &parameters[close + 1..])
 }
 
 /// Whether `byte` stands in the code of `text` outside brackets, `==` and

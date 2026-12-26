@@ -7,7 +7,10 @@
 //! (`(*rcx)(...)`, not what it points to), and otherwise only compares,
 //! copies or hands on. What the prototype says is one: as many arguments as
 //! every such call lists, none where a call has one it does not know (`?`,
-//! `/*?*/`) or two calls differ, and the result the function reads.
+//! `/*?*/`) or two calls differ, and the result the function reads. Where it ignores
+//! that of every call, there is none; where it only hands one back, whole or
+//! out of a variable, it is not known (`/*?*/ auto (*rcx)(uint64_t)`): a jump
+//! to a function without a result and what one leaves in RAX look the same.
 
 use super::guesses::{
     MARKER, arguments, closing, code_ranges, declaration, identifier_places, without_notes,
@@ -19,13 +22,25 @@ const REGISTERS: [&str; 14] = [
     "rcx", "rdx", "r8", "r9", "rdi", "rsi", "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
 ];
 
+/// What a function does with the result of a call, the more it says of one
+/// the greater.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Given {
+    /// Nothing reads it.
+    #[default]
+    Nothing,
+    /// It stays where the next `return` or an end of the block finds it.
+    Kept,
+    Read(&'static str),
+}
+
 /// What the calls of one parameter say of what it points to.
 #[derive(Default)]
 struct Calls {
     count: usize,
     /// What each call lists; None once two differ or one is not known.
     lists: Option<Vec<&'static str>>,
-    result: Option<&'static str>,
+    result: Given,
 }
 
 /// Declares the parameters of the function in `lines` that it calls as
@@ -59,7 +74,11 @@ pub(super) fn apply(lines: &mut [String]) -> usize {
             Some(list) => list.join(", "),
             None => String::new(),
         };
-        let result = calls.result.unwrap_or("void");
+        let result = match calls.result {
+            Given::Nothing => "void",
+            Given::Kept => "/*?*/ auto",
+            Given::Read(ty) => ty,
+        };
         lines[at].replace_range(
             place..place + declared.len(),
             &format!("{result} (*{name})({list}) {MARKER}"),
@@ -88,9 +107,7 @@ fn calls_of(body: &[String], name: &str) -> Option<Calls> {
                     _ => calls.lists.filter(|before| Some(before) == list.as_ref()),
                 };
                 calls.count += 1;
-                let next = body.get(index + 1).map_or("", String::as_str);
-                calls.result = calls.result.or(result(line, start - 2, close + 1, next)?
-                    .filter(|_| !unread(body, index, &line[..start - 2])));
+                calls.result = calls.result.max(result(body, index, start - 2, close + 1)?);
             } else if !handed(&line[..start], &line[end..]) {
                 return None;
             }
@@ -125,43 +142,119 @@ fn listed(line: &str, open: usize, close: usize) -> Option<Vec<&'static str>> {
         .collect()
 }
 
-/// What the call at `start..end` of `line` gives the function: `Some(None)`
-/// where it reads nothing of it, None where it reads what no one type of C is
-/// (a second register, a whole vector). `next` is the line after it.
-fn result(line: &str, start: usize, end: usize, next: &str) -> Option<Option<&'static str>> {
-    let next = next.trim_start();
+/// What the function does with the result of the call at `start..end` of line
+/// `at` of `body`; None where it reads what no one type of C is (a second
+/// register, a whole vector).
+fn result(body: &[String], at: usize, start: usize, end: usize) -> Option<Given> {
+    let line = &body[at];
+    let next = body.get(at + 1).map_or("", |next| next.trim_start());
     if next.contains("__result_") {
         let float = next.contains(" = _mm_cvtss_f32((__m128)__result_xmm0());");
         let double = next.contains(" = _mm_cvtsd_f64((__m128d)__result_xmm0());");
-        return (float || double).then_some(Some(if float { "float" } else { "double" }));
+        return (float || double).then_some(Given::Read(if float { "float" } else { "double" }));
     }
-    let before = line[..start].trim();
-    let statement = line[end..].trim_start().starts_with(';')
-        && (before.is_empty() || before == "else" || condition(before));
-    if statement {
-        return Some(None);
+    let after = without_notes(&line[end..]);
+    let (before, whole) = value_of(&line[..start], after.trim());
+    if whole && (before.is_empty() || before == "else" || condition(before)) {
+        return Some(Given::Nothing);
     }
-    let marked = line[end..].contains(MARKER) && before.ends_with('=');
-    Some(Some(match before.split(' ').next() {
-        Some("float") if marked => "float",
-        Some("double") if marked => "double",
-        _ => "uint64_t",
-    }))
+    if line[end..].contains(MARKER) && before.ends_with('=') {
+        for ty in ["float", "double"] {
+            if before.split(' ').next() == Some(ty) {
+                return Some(Given::Read(ty));
+            }
+        }
+    }
+    Some(match before.strip_suffix('=') {
+        _ if !whole => Given::Read("uint64_t"),
+        // `if (x) return (*rcx)(rdx);`
+        None if before.ends_with("return") => Given::Kept,
+        Some(target) if variable(target).is_some() => {
+            kept(body, at, variable(target).unwrap_or_default())
+        }
+        _ => Given::Read("uint64_t"),
+    })
 }
 
-/// Whether `before`, in front of a call on line `at` of `body`, declares a
-/// variable of its result that no code reads.
-fn unread(body: &[String], at: usize, before: &str) -> bool {
-    let Some(name) = (before.trim().strip_suffix(" ="))
-        .and_then(|declared| declared.split_once(' '))
-        .map(|(_, name)| name)
-        .filter(|name| name.starts_with('v') && !name.contains(' '))
-    else {
-        return false;
-    };
-    (body.iter().enumerate())
-        .filter(|&(index, _)| index != at)
-        .all(|(_, line)| identifier_places(line, name, &code_ranges(line)).is_empty())
+/// `before` a call without the casts, parentheses and marks between it and
+/// what takes the value, and whether that takes it whole, by the text `after`.
+fn value_of<'t>(before: &'t str, after: &str) -> (&'t str, bool) {
+    let mut before = before.trim();
+    let mut open = 0;
+    loop {
+        before = before.trim_end();
+        let shorter = [
+            "(uint64_t)",
+            "(uint32_t)",
+            "(uint16_t)",
+            "(uint8_t)",
+            "/*?*/",
+        ]
+        .iter()
+        .find_map(|cast| before.strip_suffix(cast));
+        if let Some(shorter) = shorter {
+            before = shorter;
+        } else if let Some(shorter) = before.strip_suffix('(')
+            && (shorter.is_empty() || shorter.ends_with([' ', '(', ')']))
+            && !shorter.ends_with("if ")
+            && !shorter.ends_with("while ")
+        {
+            open += 1;
+            before = shorter;
+        } else {
+            break;
+        }
+    }
+    let closed = after.bytes().take_while(|&byte| byte == b')').count();
+    let whole = closed == open && after[closed..].starts_with(';');
+    (before, whole)
+}
+
+/// The variable all of `target`, `uint64_t v1` or `if (x) v1`, names before
+/// a `=`: no place in memory.
+fn variable(target: &str) -> Option<&str> {
+    let name = target.trim().rsplit(' ').next()?;
+    (name.starts_with('v') && name[1..].bytes().all(|byte| byte.is_ascii_digit())).then_some(name)
+}
+
+/// What becomes of the variable `name`, which line `at` of `body` gives the
+/// result of a call: whether the lines after it read it as more than a value
+/// to return, before another is written and, where others are written
+/// somewhere, before the block ends.
+fn kept(body: &[String], at: usize, name: &str) -> Given {
+    let assigned = format!("{name} = ");
+    let several = (body.iter())
+        .filter(|line| line.contains(&assigned))
+        .nth(1)
+        .is_some();
+    let mut found = Given::Nothing;
+    for (index, line) in body.iter().enumerate() {
+        if several && (index <= at) || index == at || line.trim_start().starts_with("//") {
+            continue;
+        }
+        let text = line.trim_start();
+        if several && text.starts_with('}') {
+            break;
+        }
+        let places = identifier_places(line, name, &code_ranges(line));
+        let returned = |start: usize| {
+            let (before, whole) = value_of(&line[..start], &line[start + name.len()..]);
+            whole && before.ends_with("return")
+        };
+        for &start in &places {
+            if line[start..].starts_with(&assigned) {
+                // What the line itself computes with it is read first.
+                if places.len() == 1 && text.starts_with(&assigned) {
+                    return Given::Kept;
+                }
+            } else if line[..start].ends_with("/*?*/ ") || returned(start) {
+                found = Given::Kept;
+            } else {
+                return Given::Read("uint64_t");
+            }
+        }
+    }
+    if several { Given::Kept } else { found }
 }
 
 /// Whether `before` is all of an `if (...)` a statement follows.

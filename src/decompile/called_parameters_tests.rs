@@ -104,3 +104,41 @@ fn a_parameter_that_is_a_number_or_not_called_itself_stays() {
     let (_, count) = readable("void f(uint64_t handle) {\n    (*handle)(1);\n}");
     assert_eq!(count, 0);
 }
+
+/// Each of these is the code of a function without a result as well: a jump
+/// to it, and what it leaves in RAX behind a caller that gives nothing.
+#[test]
+fn a_result_only_handed_back_is_not_known() {
+    for body in [
+        "return (*rcx)(rdx);",
+        "if (rdx != 0) return (*rcx)(rdx);\n    return 0;",
+        "return /*?*/ (uint32_t)(*rcx)(rdx) /* tail call */;",
+        "uint64_t v1 = (*rcx)(rdx);\n    return /*?*/ v1;",
+        "v1 = rdx;\n    if (v1 != 0) v1 = (*rcx)(rdx);\n    return /*?*/ v1;",
+        // The value read is another one.
+        "v1 = (*rcx)(rdx);\n    v1 = rdx + 1;\n    return v1 * 2;",
+        "if (rdx != 0) {\n        v1 = (*rcx)(rdx);\n    }\n    v1 = 5;\n    g(v1);",
+        "uint64_t v1 = (*rcx)(rdx);\n    g(rdx, /*?*/ v1);",
+    ] {
+        let source = format!("uint64_t f(uint64_t rcx, uint64_t rdx) {{\n    {body}\n}}");
+        let (text, count) = readable(&source);
+        assert_eq!(count, 1, "{text}");
+        let open = "f(/*?*/ auto (*rcx)(uint64_t) /*~*/, uint64_t rdx) {";
+        assert!(text.contains(open), "{text}");
+    }
+    for body in [
+        "return (uint32_t)(*rcx)(rdx) + 1;",
+        "return (*rcx)(rdx) == 0;",
+        "uint64_t v1 = (*rcx)(rdx);\n    if (v1 == 0) g();\n    return v1;",
+        "v1 = (*rcx)(rdx);\n    v1 = v1 + 1;\n    return v1;",
+        "v1 = (*rcx)(rdx);\n    g(v1);\n    v1 = 5;",
+        "*(uint64_t*)rdx = (*rcx)(rdx);",
+        "(*rcx)(rdx);\n    if ((*rcx)(rdx) != 0) g();",
+        "while ((*rcx)(rdx)) g();",
+    ] {
+        let source = format!("uint64_t f(uint64_t rcx, uint64_t rdx) {{\n    {body}\n}}");
+        let (text, _) = readable(&source);
+        let known = "f(uint64_t (*rcx)(uint64_t) /*~*/, uint64_t rdx) {";
+        assert!(text.contains(known), "{text}");
+    }
+}

@@ -587,3 +587,30 @@ fn the_unread_bits_of_a_number_go() {
     assert!(!out.contains(&lines[1]), "{out:?}");
     assert!(out.iter().any(|line| line.contains("g(1.0f)")), "{out:?}");
 }
+
+/// A variable of a type that is written around its name is declared like any
+/// other: the call stays without its result, and a pointer that is called or
+/// handed on is read.
+#[test]
+fn an_unread_pointer_to_a_function_goes() {
+    assert_eq!(
+        left(
+            "    void (__cdecl *v1)(struct T *, int) = give(rcx, 3);
+    int (*v2)(void) = take(rcx);
+    sub_1000();"
+        ),
+        "    give(rcx, 3);
+    take(rcx);
+    sub_1000();"
+    );
+    for read in [
+        "    int (*v1)(int) = give(rcx);
+    v1(4);",
+        "    int (*v1)(int) = give(rcx);
+    (*v1)(4);",
+        "    int (*v1)(int) = give(rcx);
+    sub_1000(v1);",
+    ] {
+        assert_eq!(left(read), read);
+    }
+}

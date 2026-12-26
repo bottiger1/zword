@@ -96,3 +96,55 @@ typedef float (*Blend)(bool on, float by, unsigned char part);
 EXPORT float converted(Blend blend, int part, float by) {
     return blend(part, by, part) + 1.0f;
 }
+
+// `search` returns a number that this caller does not read.
+EXPORT void ignored(Item *item, Find search) {
+    search(item, 1);
+    item->count = 0;
+}
+
+EXPORT int forwarded(Item *item, Find search) {
+    return search(item, 2);
+}
+
+// A copy of a member of a union: which of them it is, its place does not say,
+// unless they are all of one type.
+EXPORT int either_copied(Item *item, Either *one, float by) {
+    Scale scale = one->scale;
+    if (!scale)
+        return 0;
+    return scale(item->id, by * 2) > 1.0f;
+}
+
+union Same {
+    Find first, second;
+};
+EXPORT int same_copied(Item *item, Same *one) {
+    Find find = one->second;
+    if (!find)
+        return 0;
+    return find(item, 6) + 1;
+}
+
+// System V passes the last two integers on the stack, and the number first.
+typedef int (*Many)(float by, int, int, int, int, int, int, int);
+EXPORT int many_arguments(Many many, float by, int key) {
+    return many(by * 2, 1, 2, 3, 4, 5, key, 7) + 1;
+}
+
+typedef int (*Take)(int key, Wide wide, float by);
+EXPORT int by_value(Take take, Wide *wide, float by) {
+    return take(3, *wide, by * 2) + 1;
+}
+
+// Microsoft x64 passes the last two on the stack.
+typedef int (*Late)(int, int, int, int, float, double);
+EXPORT int late_numbers(Late late, int key) {
+    return late(key, 1, 2, 3, 2.5f, 1.5) + 1;
+}
+
+// Called as another type than the declared one.
+typedef long long (*Any)();
+EXPORT int other_type(Any any, int key, float by) {
+    return ((int (*)(int, float))any)(key + 1, by * 2) + 1;
+}

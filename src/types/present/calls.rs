@@ -755,6 +755,10 @@ impl Context<'_> {
             was: text[start..end].to_owned(),
         };
         let mut narrow = false;
+        // The doubt whether it is one of the arguments stays.
+        if text[from..to].starts_with("/*?*/ ") {
+            from += "/*?*/ ".len();
+        }
         if let Some(rest) = text[from..to].strip_prefix("/*low ") {
             let Some((bits, rest)) = rest.split_once("*/ ") else {
                 return;
