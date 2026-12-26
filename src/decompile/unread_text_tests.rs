@@ -644,3 +644,72 @@ fn a_byte_put_into_a_register_no_line_reads_goes() {
     loaded[3] = "    v1 = (rdx & 0xffffffffffffff00) | p->kind;".to_owned();
     assert_eq!(lines(&loaded), [0; 0]);
 }
+
+/// The types applied to a text put the variables of several types on one
+/// line. Each is as unread as on a line of its own.
+#[test]
+fn a_variable_declared_beside_another_type_is_unread_all_the_same() {
+    let text = |declared: &str, last: &str| -> Vec<String> {
+        [
+            "int32_t f(struct List *l, int32_t n) {",
+            declared,
+            "    if (n > 4) {",
+            "        v6 = n >> 31;",
+            "        v7 = take(n);",
+            "    } else {",
+            "        v6 = 0;",
+            "        v7 = 0;",
+            "    }",
+            "    l->items = v7;",
+            last,
+            "}",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    };
+    for declared in [
+        "    uint64_t v6; struct Pair<int,Item *> **v7;",
+        "    struct Item *v7, *v8; uint64_t v6;",
+    ] {
+        let lines = text(declared, "    return n;");
+        let gone: Vec<usize> = unread_assignments(&lines, &[]).into_iter().collect();
+        assert_eq!(gone, [3, 6], "{declared}");
+        let lines = text(declared, "    return v6;");
+        assert!(unread_assignments(&lines, &[]).is_empty(), "{declared}");
+    }
+}
+
+/// What the readable view shows of such a line: a line for each type.
+#[test]
+fn each_type_is_declared_on_a_line_of_its_own() {
+    use super::guesses::{Guesses, apply};
+    let mut lines: Vec<String> = [
+        "int32_t f(struct List *l, int32_t n) {",
+        "    uint64_t v5, v6; struct Pair<int,Item *> **v7;",
+        "    for (v5 = 0; v5 < n; v5 = v5 + 1) {",
+        "        v6 = n >> 31;",
+        "        v7 = take(v5);",
+        "        l->items = v7; l->count = v5;",
+        "        give(v7); return 1;",
+        "    }",
+        "    return n;",
+        "}",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    apply(&mut lines, true, &Guesses::default());
+    let text = lines.join("\n");
+    assert!(
+        text.contains("    uint64_t v5;\n    struct Pair<int,Item *> **v7;\n"),
+        "{text}"
+    );
+    // No variable of these: statements stay as they stand.
+    for kept in [
+        "    for (v5 = 0; v5 < n; v5 = v5 + 1) {",
+        "        l->items = v7; l->count = v5;",
+        "        give(v7); return 1;",
+    ] {
+        assert!(text.contains(kept), "{text}");
+    }
+    assert!(!text.contains("v6"), "{text}");
+}

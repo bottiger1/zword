@@ -412,6 +412,7 @@ pub fn apply_framed_with(
     if whole {
         crate::types::present::wide::own_lines(lines);
         tidy_declarations(lines);
+        own_types(lines);
         super::low_lane::numbers(lines);
         // The stack's arrays read what a loop counts.
         guesses.add(Candidate::CountedLoop, counted_loops(lines));
@@ -1518,6 +1519,48 @@ fn join_unnamed(lines: &mut Vec<String>) {
             }
         }
     }
+}
+
+/// Puts the variables of each type on a line of their own where the types
+/// applied put several on one: `uint64_t v1, v4; struct T *v2;`. What reads
+/// declarations here takes one type for a line.
+fn own_types(lines: &mut Vec<String>) {
+    let Some(at) = declaration(lines) else {
+        return;
+    };
+    let mut at = at + 1;
+    while at < lines.len() && lines[at] != "}" {
+        if let Some(own) = several_types(&lines[at]) {
+            let count = own.len();
+            lines.splice(at..=at, own);
+            at += count;
+        } else {
+            at += 1;
+        }
+    }
+}
+
+/// The declarations of a line of nothing but several of them, each as a line.
+pub(super) fn several_types(line: &str) -> Option<Vec<String>> {
+    const NO_TYPE: [&str; 12] = [
+        "extern", "return", "goto", "if", "else", "for", "while", "do", "switch", "case",
+        "default", "break",
+    ];
+    let text = line.trim_start();
+    let indent = &line[..line.len() - text.len()];
+    let list = text.strip_suffix(';').filter(|list| list.contains("; "))?;
+    list.split("; ")
+        .map(|one| {
+            let first = one.split(' ').next()?;
+            let name = one.rfind(|c: char| !c.is_ascii() || !ident_byte(c as u8))?;
+            (one.len() > name + 1
+                && first.len() < one.len()
+                && first.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && !NO_TYPE.contains(&first)
+                && !one.contains(['=', '(', ')', ';', '"', '/']))
+            .then(|| format!("{indent}{one};"))
+        })
+        .collect()
 }
 
 /// Where the string or character literal that starts at `at` in `text` ends;
