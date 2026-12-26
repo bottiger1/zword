@@ -1869,6 +1869,32 @@ impl Context<'_> {
             && (self.abi.name == "win64" || !signature.params.is_empty())
     }
 
+    /// The code of `lines`, a `return` of a function that returns a `bool`
+    /// as [`Self::bool_return`] shows it: the bits above AL are no result,
+    /// and what `(v1 & 0xffffffffffffff00) | 0` has of `v1` is not read.
+    pub(super) fn result_codes(&self, lines: &[SourceLine]) -> Vec<Option<String>> {
+        lines
+            .iter()
+            .map(|line| {
+                let mut edits = Vec::new();
+                self.bool_return(&line.text, &mut edits);
+                operand::code(&edited_line(line, &edits))
+            })
+            .collect()
+    }
+
+    /// Whether `edits` leave out of the line `text` what
+    /// [`Self::result_codes`] took for not read.
+    pub(super) fn byte_returned(&self, text: &str, edits: &[LineEdit]) -> bool {
+        let mut alone = Vec::new();
+        self.bool_return(text, &mut alone);
+        alone.iter().filter(|cut| cut.start < cut.end).all(|cut| {
+            edits
+                .iter()
+                .any(|edit| (edit.start, edit.end) == (cut.start, cut.end))
+        })
+    }
+
     /// The lines of `function` that give a variable what a function
     /// returning nothing left in RAX, where nothing reads the variable
     /// before it gets another value: the call stands alone.
@@ -1890,10 +1916,7 @@ impl Context<'_> {
                 continue;
             }
             if codes.is_empty() {
-                codes = function
-                    .iter()
-                    .map(|line| operand::code(&line.text))
-                    .collect();
+                codes = self.result_codes(function);
             }
             if let Some(range) = self.unread_result(function, &codes, index, void) {
                 self.void_calls.insert(index, range);
@@ -2016,6 +2039,21 @@ impl Context<'_> {
                         })
                     })
             });
+            // A value given in a block around the read, between the call and
+            // it, is the one read: only a `case` leads past it.
+            reads.retain(|&read| {
+                !writes.iter().any(|&write| {
+                    (index + 1..read).contains(&write)
+                        && innermost(&order, write)
+                            .is_none_or(|(open, close)| (open..close).contains(&read))
+                        && !codes[write..read].iter().any(|code| {
+                            code.as_deref().is_none_or(|code| {
+                                let code = code.trim_start();
+                                code.starts_with("case ") || code.starts_with("default:")
+                            })
+                        })
+                })
+            });
             let read =
                 reads.iter().any(|&read| match next {
                     Some(next) => {
@@ -2069,10 +2107,7 @@ impl Context<'_> {
                 continue;
             }
             if codes.is_empty() {
-                codes = function
-                    .iter()
-                    .map(|line| operand::code(&line.text))
-                    .collect();
+                codes = self.result_codes(function);
             }
             let Some(code) = codes[index].as_deref() else {
                 continue;

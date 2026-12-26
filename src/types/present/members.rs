@@ -1339,8 +1339,7 @@ impl Context<'_> {
                     .then_some(place)
                     .flatten()
                     .and_then(|(lines, index)| {
-                        let codes: Vec<Option<String>> =
-                            lines.iter().map(|line| operand::code(&line.text)).collect();
+                        let codes = self.result_codes(lines);
                         self.unread_result(lines, &codes, index, void)
                     });
                 if let Some((from, to)) = unread {
