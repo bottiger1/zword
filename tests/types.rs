@@ -6878,3 +6878,33 @@ fn an_address_a_copy_is_given_is_of_the_element_the_source_names() {
         }
     }
 }
+
+/// `typed_overlap`: the run-time library's `memcpy` is its `memmove`, and the
+/// source gives it ranges that overlap. The text names the function that may
+/// have them, whichever record says which name.
+#[test]
+fn the_body_memcpy_shares_with_memmove_may_be_given_ranges_that_overlap() {
+    let scratch = fixtures::Scratch::new("types-overlap");
+    let file = |ending: &str| {
+        let name = format!("../typed_overlap/overlap.{ending}");
+        fixture(&name, &scratch.0.join("in"))
+    };
+    let (dll, pdb) = (file("dll"), file("pdb"));
+    let store = scratch.0.join("store");
+    let loaded = run(
+        &store,
+        &["types-load", dll.to_str().unwrap(), pdb.to_str().unwrap()],
+    );
+    assert_eq!(loaded["status"], "applied", "{loaded}");
+    let id = loaded["binary_id"].as_str().unwrap();
+    for arguments in [vec![], vec!["--readable"]] {
+        for (function, given) in [("shift_up", "memmove("), ("fill_from", "memmove(p, q, ")] {
+            let mut all = vec!["decompile", id, function];
+            all.extend(&arguments);
+            let shown = run(&store, &all);
+            let text = shown["pseudocode"].as_str().unwrap();
+            assert!(text.contains(given), "{text}");
+            assert!(!text.contains("memcpy"), "{text}");
+        }
+    }
+}

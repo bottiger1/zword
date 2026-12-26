@@ -2992,10 +2992,16 @@ pub fn identity(bytes: &[u8]) -> Result<DebugIdentity, String> {
 fn note_public<'n>(at: &mut BTreeMap<u64, (&'n [u8], usize)>, address: u64, name: &'n [u8]) {
     let held = at.entry(address).or_insert((name, 0));
     held.0 = match (held.0, name) {
-        (b"memcpy", b"memmove") | (b"memmove", b"memcpy") => b"memmove",
+        (first, name) if moves(first, name) || moves(name, first) => b"memmove",
         (first, name) => first.min(name),
     };
     held.1 += 1;
+}
+
+/// Whether the function named `name` has the name `other` too, which says
+/// more of it: `memmove` copies as `memcpy` does, and ranges that overlap.
+fn moves(name: &[u8], other: &[u8]) -> bool {
+    (name, other) == (b"memcpy", b"memmove")
 }
 
 /// The bytes of the literal whose symbol is `??_C@_05ABCDEFGH@hello@`, its NUL
@@ -3365,11 +3371,16 @@ fn read_bounded(
         let name = ctx.name(raw);
         if let Some(&i) = func_at.get(&address) {
             *names_at.entry(address).or_default() += 1;
-            if let Some(f) = ctx.info.functions.get_mut(i)
-                && f.linkage_name.is_none()
-                && f.name != name
-            {
-                f.linkage_name = Some(name);
+            if let Some(f) = ctx.info.functions.get_mut(i) {
+                if moves(f.name.as_bytes(), raw) {
+                    f.name = name;
+                    f.linkage_name = None;
+                } else if f.linkage_name.is_none()
+                    && f.name != name
+                    && !moves(name.as_bytes(), f.name.as_bytes())
+                {
+                    f.linkage_name = Some(name);
+                }
             }
         } else if let Some(&i) = global_at.get(&address) {
             if let Some(g) = ctx.info.globals.get_mut(i) {
