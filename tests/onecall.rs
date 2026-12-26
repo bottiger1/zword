@@ -967,6 +967,22 @@ fn a_comparison_decided_by_the_width_of_its_operand_is_gone() {
                 && !every.contains("if ("),
             "{every}"
         );
+        // The load and the division are made whatever the answer is: a text
+        // without the comparison shows them by themselves.
+        for (function, access) in [
+            ("selected", "*(uint32_t*)rdi|*rcx"),
+            ("returned", "*(uint32_t*)rdi|*rcx"),
+            ("quotient", "rdi / rsi|rcx / rdx"),
+            ("masked", "*(uint32_t*)rsi|*rdx"),
+            ("scaled", "*(uint32_t*)rsi|*rdx"),
+            ("one_of_two", "*(uint32_t*)rdi|*rcx"),
+        ] {
+            let text = text(function);
+            let shown = access.split('|').any(|access| {
+                (text.lines()).any(|line| !line.starts_with("//") && line.contains(access))
+            });
+            assert!(shown && !text.contains(state), "{text}");
+        }
         for (function, compare) in [
             ("almost_64", "> 0xfffffffffffffffe)"),
             ("below_signed", " < 0)"),
