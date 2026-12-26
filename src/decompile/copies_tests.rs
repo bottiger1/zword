@@ -6,11 +6,19 @@ use super::copies::apply;
 const HEAD: &str = "void f(uint32_t *rcx, float *rdx, uint64_t r8, uint32_t r9) {";
 
 fn joined(body: &[&str]) -> Vec<String> {
+    joined_before(body, &[])
+}
+
+/// With what an exception runs behind the body.
+fn joined_before(body: &[&str], behind: &[&str]) -> Vec<String> {
     let mut lines = vec![HEAD.to_owned()];
     lines.extend(body.iter().map(|line| format!("    {line}")));
     lines.push("}".to_owned());
+    let routine: Vec<String> = behind.iter().map(|&line| line.to_owned()).collect();
+    lines.extend(routine.iter().cloned());
     apply(&mut lines);
     assert_eq!(lines[0], HEAD);
+    assert_eq!(lines.split_off(lines.len() - routine.len()), routine);
     lines[1..lines.len() - 1]
         .iter()
         .map(|line| line[4..].to_owned())
@@ -320,5 +328,51 @@ fn a_write_that_may_not_run_ends_no_value() {
         "uint32_t v2 = v1;",
         "v2 = __sync_val_compare_and_swap(rcx, v1, v1 + 1);",
         "if (v2 != v1) sub_1000(v2);",
+    ]);
+}
+
+/// `Guard w(a); while (more) b = next(b); check(b);`: the clean-up of the
+/// call reads `a`, which no line of the body does after `b = a`.
+#[test]
+fn a_value_an_exception_reads_is_not_written() {
+    let body = [
+        "uint32_t v1 = *rcx;",
+        "uint32_t v2 = v1;",
+        "while (r8 != 0) {",
+        "    v2 = sub_1000(v2);",
+        "}",
+        "sub_1010(v2);",
+    ];
+    let one = [
+        "uint32_t v1 = *rcx;",
+        "while (r8 != 0) {",
+        "    v1 = sub_1000(v1);",
+        "}",
+        "sub_1010(v1);",
+    ];
+    for name in ["v1", "v2"] {
+        for line in [
+            format!("    sub_1020({name});"),
+            format!("    {name} = 0;"),
+            format!("    __continue_in_body(0x1000); // rax = {name}"),
+        ] {
+            let pad = ["void landing_pad_1281() {", &line, "}"];
+            assert_eq!(joined_before(&body, &pad), body, "{line}");
+        }
+    }
+    let other = ["void landing_pad_1281() {", "    sub_1020(v3);", "}"];
+    assert_eq!(joined_before(&body, &other), one);
+}
+
+/// `do .. while (r8 && (v2 = f(v1)) != v1);` reads `v1` after it wrote `v2`.
+#[test]
+fn a_condition_that_writes_goes_on() {
+    stays(&[
+        "uint32_t v1 = *rcx;",
+        "uint32_t v2 = v1;",
+        "do {",
+        "    rcx[1] = v2;",
+        "} while (r8 != 0 && (v2 = sub_1000(v1)) != v1);",
+        "sub_1000(v2);",
     ]);
 }

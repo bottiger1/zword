@@ -32,11 +32,27 @@ fn folded_in(head: &[&str], body: &[&str], entered: bool) -> Vec<String> {
 }
 
 fn folded_with(head: &[&str], body: &[&str], entered: bool, frame: bool) -> Vec<String> {
+    folded_behind(head, body, entered, frame, None)
+}
+
+/// With `behind` the text of what an exception runs in the frame.
+fn folded_behind(
+    head: &[&str],
+    body: &[&str],
+    entered: bool,
+    frame: bool,
+    behind: Option<&[&str]>,
+) -> Vec<String> {
     let mut lines: Vec<String> = head.iter().map(|&line| line.to_owned()).collect();
     lines.extend(body.iter().map(|line| format!("    {line}")));
     lines.push("}".to_owned());
-    apply(&mut lines, entered, frame);
+    let routine: Vec<String> = (behind.unwrap_or_default().iter())
+        .map(|&line| line.to_owned())
+        .collect();
+    lines.extend(routine.iter().cloned());
+    apply(&mut lines, entered, frame, behind.is_some());
     assert_eq!(lines[..head.len()], *head);
+    assert_eq!(lines.split_off(lines.len() - routine.len()), routine);
     lines[head.len()..lines.len() - 1]
         .iter()
         .map(|line| line.strip_prefix("    ").unwrap().to_owned())
@@ -641,4 +657,55 @@ fn twice_an_integer_is_no_floating_point_product() {
     ] {
         assert_eq!(folded_in(&head, &body, true), body);
     }
+}
+
+/// `__try { x.u = 3; v = p[2]; x.u = 4; .. } __except (1) { return x.u; }`:
+/// where the load faults the handler finds 3.
+#[test]
+fn a_load_that_may_fault_stays_before_what_a_handler_reads() {
+    let guarded =
+        |body: &[&str], behind: &[&str]| folded_behind(&HEAD, body, true, true, Some(behind));
+    for store in [
+        "frame.slot_40 = 4.0f;",
+        "home_18 = 4.0f;",
+        "local_18 = 4.0f;",
+    ] {
+        let body = [
+            "float home_18, local_18;",
+            "float v1 = rcx[2];",
+            store,
+            "rdx->field_4 = v1 * rcx[0];",
+        ];
+        assert_eq!(guarded(&body, &[]), body);
+        // Nothing sees it in between without a handler.
+        assert_eq!(
+            folded(&body),
+            [body[0], store, "rdx->field_4 = rcx[2] * rcx[0];"]
+        );
+    }
+    // The product is what the handler reads where `rcx[2]` faults.
+    let sum = [
+        "frame.slot_40 = rcx[0] * rcx[1];",
+        "frame.slot_40 = frame.slot_40 + rcx[2] * rcx[3];",
+    ];
+    assert_eq!(guarded(&sum, &[]), sum);
+    assert_eq!(
+        folded(&sum),
+        ["frame.slot_40 = rcx[0] * rcx[1] + rcx[2] * rcx[3];"]
+    );
+    // A variable of the body is seen where the handler names it.
+    let two = [
+        "float v1 = rcx[2];",
+        "float v2 = rcx[3];",
+        "rdx->field_4 = v1 * rcx[0] - v2;",
+    ];
+    assert_eq!(
+        guarded(&two, &[]),
+        ["rdx->field_4 = rcx[2] * rcx[0] - rcx[3];"]
+    );
+    let kept = guarded(
+        &["float v2;", two[0], "v2 = r8;", "rdx->field_4 = v1 * v2;"],
+        &["void landing_pad_1010() {", "    sub_1200(v2);", "}"],
+    );
+    assert_eq!(kept[1], two[0]);
 }

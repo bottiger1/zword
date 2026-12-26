@@ -10,8 +10,10 @@
 `carry_o1.dll` (with `.pdb`) and `carry_o2.so` are `carry.cpp`, by the same MSVC with `/O1` and by g++ 13 with `-O2 -g`;
 `reads_o1.dll` (with `.pdb`) and `reads_o1.so` are `reads.cpp`, with `/O1 /GR-` and `-O1 -g -fno-rtti`,
 and so are `names_o1.dll` and `names_o1.so` of `names.cpp` (`/utf-8`);
-`copies_o1.so` is `copies.cpp` by g++ with the same flags. Synthetic names only; none is
-ever run. SHA-256:
+`copies_o1.so` is `copies.cpp` by g++ with the same flags. `pads_o1.so` and `pads_o2.so` are `pads.cpp`
+by g++ with `-O1 -g` and `-O2 -g` and with exceptions; `pads_o2.dll` and `faults_o2.dll` are `pads.cpp` and
+`faults.cpp` by the same MSVC with `/O2 /EHsc /MD`, whose bytes differ from build to build. Synthetic names
+only; none is ever run. SHA-256:
 
 | File | SHA-256 |
 |---|---|
@@ -19,6 +21,12 @@ ever run. SHA-256:
 | `carry_o1.pdb` | `5bea60580982811eb934f95116d159ccf83b53a4f75bca3329365820b0d3f572` |
 | `carry_o2.so` | `4b8f4026f631a1a836f29185ed88cf7ad816b5516316665d60941a87d40bdc0c` |
 | `copies_o1.so` | `1a346ccc3f3ac242818f6f41b4096d5be9cb814f17b711d52e79e8e63d0ed19a` |
+| `faults_o2.dll` | `178a7b7604562f655f9384ed718b31e84cc8df966b2e48352f16ea4c5fc2c897` |
+| `faults_o2.pdb` | `1b443e6d7f2432927024a834960adfbe26de1d231eda1349bed09e197eaeefb4` |
+| `pads_o1.so` | `e476f93d5cf9ba64c59e73527375bf1c635e89bfc083abbac44660b3098da5d2` |
+| `pads_o2.dll` | `ba5fb4ec71ced5432b1a4b3d29414182dfb3ce09dcbc8217e85aceadadcdce81` |
+| `pads_o2.pdb` | `4a487219716ebf410936d4485c860aa4b74600d7244b6ecfc7a74a2418fd0797` |
+| `pads_o2.so` | `91816ed7a4fa0ea43d8b3e28f34f8d0316bdd5351ad69787a80c0b15ef55caca` |
 | `leaves_o2.dll` | `f0d190380025104d84b23d574165351bfea21cf74ef3347634e5f8b7410f5acc` |
 | `leaves_o2.pdb` | `eb94907f1f23a5a89034a1af9885510ab148cbf2134c560612e6c1e5dbd1e741` |
 | `mirrors_o2.dll` | `c008a77356003ff7602fad0b18320a878971d0d49592629ce0f6a43ce664cff3` |

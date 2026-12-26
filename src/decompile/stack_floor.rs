@@ -108,6 +108,10 @@ pub struct StackFacts {
     /// The registers the image's unwind data says its prologue saves, by
     /// their slots. Empty until the image was asked.
     pub unwound: BTreeSet<(i64, String)>,
+    /// Whether an exception runs other code in this frame, or the graph says
+    /// anything of one: that code reads the frame as it is when a load
+    /// faults or a call throws.
+    pub guarded: bool,
 }
 
 impl StackFacts {
@@ -227,6 +231,12 @@ pub fn stack_facts(graph: &FunctionGraph) -> Option<StackFacts> {
     let mut facts = StackFacts {
         entry: graph.entry,
         microsoft: graph.format == "pe",
+        guarded: graph.exception_cleanup.is_some()
+            || graph.warnings.iter().any(|warning| {
+                ["exception", "handler", "landing pad"]
+                    .iter()
+                    .any(|word| warning.contains(word))
+            }),
         ..StackFacts::default()
     };
     facts.lowest = walk(graph, Some(&mut facts))?;

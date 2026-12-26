@@ -10,6 +10,7 @@
 # once_o{d,2}: once.cpp, and once_o2.so by g++. leaves_o2: leaves.cpp.
 # reads_o1.dll and .pdb: reads.cpp by the same compiler; reads_o1.so: by g++ 13.
 # names_o1.dll, .pdb and .so: names.cpp by the same two; copies_o1.so: copies.cpp by g++ 13.
+# pads_o{1,2}.so and pads_o2.dll: pads.cpp by both; faults_o2.dll: faults.cpp by MSVC.
 # carry_o1.dll and .pdb: carry.cpp by the same compiler; carry_o2.so: by g++ 13.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -69,4 +70,14 @@ for level in d 2; do
     link /nologo /DLL /NOENTRY /NODEFAULTLIB /DEBUG:FULL /INCREMENTAL:NO /OPT:NOICF /OPT:REF \
         /Brepro /PDB:$name.pdb /PDBALTPATH:$name.pdb /OUT:$name.dll once.obj
     rm -f once.obj $name.lib $name.exp
+done
+# The two with exceptions take the runtime's handlers from its DLL.
+for level in 1 2; do
+    g++-13 -O$level -g -fPIC -fvisibility=hidden -shared -o pads_o$level.so pads.cpp
+done
+for name in pads faults; do
+    cl /nologo /c /O2 /GS- /EHsc /MD /Z7 /Brepro /TP $name.cpp
+    link /nologo /DLL /DEBUG:FULL /INCREMENTAL:NO /OPT:NOICF /OPT:REF /Brepro \
+        /PDB:${name}_o2.pdb /PDBALTPATH:${name}_o2.pdb /OUT:${name}_o2.dll $name.obj
+    rm -f $name.obj ${name}_o2.lib ${name}_o2.exp
 done

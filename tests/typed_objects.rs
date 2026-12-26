@@ -729,3 +729,71 @@ fn a_copy_is_the_variable_it_keeps() {
         assert!(last.contains("v2 = v1;"), "{last}");
     }
 }
+
+/// `tests/fixtures/typed_objects/pads.cpp`: `a` is what the clean-up and the
+/// handler of the call get, and the copy `b` goes on in the loop before it.
+#[test]
+fn what_an_exception_finds_is_not_the_copy_that_goes_on() {
+    for (image, typed) in [
+        ("pads_o1.so", false),
+        ("pads_o1.so", true),
+        ("pads_o2.so", false),
+        ("pads_o2.so", true),
+    ] {
+        let fixture = if typed {
+            Fixture::typed(image)
+        } else {
+            Fixture::of(image)
+        };
+        let text = fixture.text("guarded", &["--readable"]);
+        let (body, pad) = text.split_once("\n}\n").unwrap();
+        assert!(pad.contains("    note(v1)"), "{image} {text}");
+        assert!(body.contains(" v1 = first("), "{image} {text}");
+        assert_eq!(body.matches("v1 = ").count(), 1, "{image} {text}");
+        assert!(body.contains("= v2 * 3 + 1;"), "{image} {text}");
+        assert!(body.contains("return check(v2);"), "{image} {text}");
+    }
+    // The funclets of MSVC read the slot: `a` is there before the loop, and
+    // the register is `b`.
+    for fixture in [Fixture::typed("pads_o2.dll"), Fixture::of("pads_o2.dll")] {
+        let text = fixture.text("caught", &["--readable"]);
+        let (before, round) = text.split_once("while (").unwrap();
+        assert!(before.contains("    home_10 = v1;"), "{text}");
+        assert!(!round.contains("home_10"), "{text}");
+        assert!(round.contains("v1 = v1 * 3 + 1;"), "{text}");
+    }
+}
+
+/// `tests/fixtures/typed_objects/faults.cpp`: `m.at` is 3 and not 4 where
+/// `p[2]` faults, and the first product where `q` does. Run on a pointer to
+/// the end of a page, the functions give 3 and 6.
+#[test]
+fn a_store_stays_where_a_fault_leaves_it_to_a_handler() {
+    let fixture = Fixture::of("faults_o2.dll");
+    let order = |function: &str, parts: &[&str]| {
+        let text = fixture.text(function, &["--readable"]);
+        let mut from = 0;
+        for part in parts {
+            let Some(at) = text[from..].find(part) else {
+                panic!("{function}: {part} is not where the program has it: {text}");
+            };
+            from += at + part.len();
+        }
+    };
+    // `ended` has a `__finally`, of which the text has no line.
+    for function in ["stepped", "ended"] {
+        order(
+            function,
+            &["frame.slot_10 = 3.0f", "= rcx[2];", "frame.slot_10 = 4.0f"],
+        );
+    }
+    order(
+        "summed",
+        &[
+            "frame.slot_10 = rcx[1] * rcx[0];",
+            "frame.slot_10 = rdx[1] * rdx[0] + frame.slot_10;",
+        ],
+    );
+    // Nothing sees the frame there: the load may stand where it is used.
+    order("alone", &["frame.slot_10 = ", "frame.slot_34 = rcx[2];"]);
+}

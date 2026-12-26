@@ -15,6 +15,10 @@
 //!
 //! `frame.slot_160 = a * b; frame.slot_160 = frame.slot_160 + c * d;` is one
 //! sum: nothing reads the first store but the second statement.
+//!
+//! Where an exception runs other code in the frame (`__except`, `__finally`,
+//! a landing pad), a load that faults leaves the frame to it as it is then:
+//! no load moves past a store there, and no store goes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -70,6 +74,10 @@ struct Text<'l> {
     structures: Structures,
     /// Whether `frame` is the function's own frame.
     frame: bool,
+    /// Whether an exception may run other code in that frame.
+    guarded: bool,
+    /// The lines behind the body: what an exception runs.
+    behind: &'l [String],
     /// The parameters nothing writes, of a function entered by a call.
     parameters: Vec<String>,
     /// The types of the parameters that are references.
@@ -86,14 +94,15 @@ struct Text<'l> {
 /// Puts what is used once into its use. `entered` says that the function is
 /// entered by a call, so that its frame is its own, and `frame` that the
 /// variable `frame` is the structure declared for it: the program may call
-/// an object of its own so.
-pub(super) fn apply(lines: &mut Vec<String>, entered: bool, frame: bool) {
+/// an object of its own so. `guarded` says that an exception may run other
+/// code in that frame.
+pub(super) fn apply(lines: &mut Vec<String>, entered: bool, frame: bool, guarded: bool) {
     let Some(declaration) = super::guesses::declaration(lines) else {
         return;
     };
     let mut stored = lines.clone();
     let mut dropped = vec![false; lines.len()];
-    let Some(mut text) = Text::of(lines, declaration, entered, frame) else {
+    let Some(mut text) = Text::of(lines, declaration, entered, frame, guarded) else {
         return;
     };
     let range = super::stack_objects::routine(lines, declaration);
@@ -246,7 +255,13 @@ fn places(code: &str, name: &str) -> Vec<usize> {
 }
 
 impl<'l> Text<'l> {
-    fn of(lines: &'l [String], declaration: usize, entered: bool, frame: bool) -> Option<Text<'l>> {
+    fn of(
+        lines: &'l [String],
+        declaration: usize,
+        entered: bool,
+        frame: bool,
+        guarded: bool,
+    ) -> Option<Text<'l>> {
         let body = Body::of(lines, declaration)?;
         let head = Scan::of(&lines[declaration]).code();
         let list = head.split_once('(').map_or("", |(_, list)| list);
@@ -320,6 +335,8 @@ impl<'l> Text<'l> {
             mentions,
             globals,
             frame,
+            guarded,
+            behind: &lines[super::stack_objects::routine(lines, declaration).end..],
             references,
             structures: structures(&lines[..declaration]),
             body,
@@ -569,7 +586,14 @@ impl<'l> Text<'l> {
                 ty.is_empty() || ty.ends_with([' ', '*']) && !ty.contains(['(', '['])
             });
             if self.own(name) && declares && !target.starts_with('*') {
-                return !names.contains(&name) && !self.body.addressed.contains(name);
+                // `home_18` and `local_18` are slots of the frame.
+                let seen = self.guarded
+                    && (!super::copies::numbered(name)
+                        || super::copies::named_in(self.behind, name));
+                return !names.contains(&name) && !self.body.addressed.contains(name) && !seen;
+            }
+            if self.guarded {
+                return false;
             }
             // A store.
             let through = through(target);
@@ -768,7 +792,7 @@ impl<'l> Text<'l> {
     fn accumulated(&self, stored: &[String], at: usize) -> Option<(usize, String)> {
         let code = self.body.code[at].trim();
         let (slot, value) = code.strip_suffix(';')?.split_once(" = ")?;
-        if !self.member_path(slot) || value.contains(" = ") {
+        if self.guarded || !self.member_path(slot) || value.contains(" = ") {
             return None;
         }
         let (ty, place) = self.load(slot)?;

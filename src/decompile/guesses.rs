@@ -490,6 +490,7 @@ pub fn apply_framed_with(
             lines,
             stack.is_some_and(|stack| stack.entered_by_call),
             frame,
+            stack.is_none_or(|stack| stack.guarded),
         );
         join_unnamed(lines);
     }

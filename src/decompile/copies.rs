@@ -5,8 +5,13 @@
 //! a join or a call, and the program has one variable. A copy `v9 = v8;`
 //! between two variables of one type goes, and both get one name, where no
 //! statement writes either of them while the other's value is still to be
-//! read, on any way through the function. The two parts of a swap, or an old
+//! read, on any way through the body. The two parts of a swap, or an old
 //! value kept over a loop, are read after such a write and stay two.
+//!
+//! What an exception runs is printed behind the body (`landing_pad_1281`) and
+//! reads its variables as the call that threw left them. No way of the body
+//! leads there, so a copy goes only where neither of the two is named outside
+//! the body.
 
 use std::collections::BTreeSet;
 
@@ -126,7 +131,7 @@ fn copy(line: &str) -> Option<(&str, &str)> {
 }
 
 /// `v12`: a name that says nothing.
-fn numbered(name: &str) -> bool {
+pub(super) fn numbered(name: &str) -> bool {
     name.strip_prefix('v')
         .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
 }
@@ -186,9 +191,14 @@ impl Text<'_> {
         let end = self.header + 1 + self.next.len();
         if !numbered(&gone)
             || super::literals::slot_name(&name)
-            || (self.lines[..=self.header].iter())
-                .chain(&self.lines[end..])
-                .any(|line| words(line).any(|(_, word)| word == gone))
+            || self.named_outside(&gone, end)
+            // What stands before the body tells of the value a parameter has
+            // there; it is never written (below).
+            || if parameter {
+                named_in(&self.lines[end..], &name)
+            } else {
+                self.named_outside(&name, end)
+            }
         {
             return false;
         }
@@ -218,6 +228,12 @@ impl Text<'_> {
             return false;
         }
         self.rename(&gone, &name, &dropped)
+    }
+
+    /// Whether a line that is not of the body, which ends at `end`, names
+    /// `name`: how a value comes there is not told.
+    fn named_outside(&self, name: &str, end: usize) -> bool {
+        named_in(&self.lines[..=self.header], name) || named_in(&self.lines[end..], name)
     }
 
     /// The type of a variable that is the text's own and has no address.
@@ -379,6 +395,10 @@ impl Text<'_> {
             None => code,
         };
         let (target, _) = code.split_once(" = ")?;
+        // `} while (c && (v2 = f(v1)) != v1);` goes on after it writes.
+        if target.starts_with('}') || target.matches('(').count() != target.matches(')').count() {
+            return None;
+        }
         (!target.contains('?') && assignments(&format!("{target} = 0")) == 1).then_some(())
     }
 
@@ -523,6 +543,11 @@ impl Text<'_> {
         self.lines = lines;
         true
     }
+}
+
+/// Whether one of `lines` has the word `name`, in code or in a comment.
+pub(super) fn named_in(lines: &[String], name: &str) -> bool {
+    (lines.iter()).any(|line| words(line).any(|(_, word)| word == name))
 }
 
 /// How many assignments `code` has.
