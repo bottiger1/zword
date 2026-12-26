@@ -3134,11 +3134,7 @@ fn a_width_that_decides_a_value_stays() {
     let down = msvc("count_down");
     let lines: Vec<&str> = down.lines().map(str::trim).collect();
     let (at, counter) = (lines.iter().enumerate())
-        .filter_map(|(at, line)| Some((at, line.strip_suffix(" - 1;")?)))
-        .find_map(|(at, line)| {
-            let (counter, from) = line.split_once(" = ")?;
-            (counter == from).then_some((at, counter))
-        })
+        .find_map(|(at, line)| Some((at, line.strip_suffix("--;")?)))
         .unwrap_or_else(|| panic!("{down}"));
     let store = lines[at + 1];
     assert!(store.contains("] = v"), "{down}");
@@ -3527,13 +3523,7 @@ fn loaded_values_have_the_declared_type() {
         &["v1->flags = "],
         &["(uint32_t)*v2"],
     );
-    check(
-        "gcc",
-        &gcc,
-        "set_bit",
-        &["b->words[v1] = b->words[v1] | "],
-        &[],
-    );
+    check("gcc", &gcc, "set_bit", &["b->words[v1] |= "], &[]);
     // `bool &`: the pointer it is, and no address of what it points to.
     for (image, text) in [("msvc", &msvc), ("gcc", &gcc)] {
         check(image, text, "mark", &["bool *v1 = b->changed;"], &["&*"]);

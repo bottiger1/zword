@@ -705,7 +705,7 @@ fn each_type_is_declared_on_a_line_of_its_own() {
     );
     // No variable of these: statements stay as they stand.
     for kept in [
-        "    for (v5 = 0; v5 < n; v5 = v5 + 1) {",
+        "    for (v5 = 0; v5 < n; v5++) {",
         "        l->items = v7; l->count = v5;",
         "        give(v7); return 1;",
     ] {

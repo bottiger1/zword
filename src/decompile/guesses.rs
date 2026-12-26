@@ -558,6 +558,10 @@ pub fn apply_framed_with(
     }
     assume(lines, VTABLES_BY_FORM, &guesses.assumed_vtables);
     assume(lines, PAST_PROTOTYPE, &guesses.bounded_callees);
+    // Every pass above reads `x = x + 1`.
+    if whole {
+        super::compound::apply(lines);
+    }
     guesses
 }
 

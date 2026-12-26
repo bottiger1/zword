@@ -6385,7 +6385,7 @@ fn a_32_bit_loop_counter_is_one_variable() {
         })
         .count();
     assert_eq!(copies, 0, "{text}");
-    assert!(text.contains(" + 1"), "{text}");
+    assert!(text.contains("i++"), "{text}");
 }
 
 /// `tests/fixtures/inline_mem` (see its README): `rep stos` and `rep
@@ -13876,7 +13876,7 @@ fn the_readable_view_names_the_saves_and_the_exception_state_it_leaves_out() {
             &["rbp", "rsi", "rdi", "r14", "rbx"],
             true,
             // `n` is only parked in its home slot.
-            &["i < rdx; i = i + 1u"],
+            &["i < rdx; i += 1u"],
         ),
         expected("caught", &["rdi", "rbx", "rsi"], true, &["= rdx;"]),
         expected("filtered", &["rbx", "rsi", "rdi"], true, &[]),
@@ -14277,7 +14277,8 @@ fn the_readable_view_names_stack_slots_as_variables() {
         (
             "stack_argument",
             &[
-                "*(uint64_t*)(rsp + 0x38) = ",
+                // Written ` = ` or ` += `.
+                "    *(uint64_t*)(rsp + 0x38) ",
                 "use(rsp + 0x38)",
                 // `use` may be given the end of this one.
                 "+ *(uint64_t*)(rsp + 0x30)",

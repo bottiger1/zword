@@ -529,7 +529,7 @@ fn a_counter_and_a_note_follow_the_value_that_moved() {
         })
         .unwrap_or_else(|| panic!("{text}"));
     assert!(line.contains("(uint64_t)i << 5"), "{text}");
-    assert!(text.contains("total = total + i;"), "{text}");
+    assert!(text.contains("total += i;"), "{text}");
     let text = typed.text("Level::climb", &["--no-pdb", "--readable"]);
     assert!(!text.contains("read where it is used"), "{text}");
     let line = (text.lines())

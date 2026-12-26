@@ -157,9 +157,9 @@ fn counted_loops_read_as_for_loops() {
          void f(uint32_t *rdi) {\n\
          \x20   uint64_t v1;\n\
          \x20   uint8_t v2;\n\
-         \x20   for (v1 = 0; v1 < 0x2d /*~*/; v1 = v1 + 1) {\n\
+         \x20   for (v1 = 0; v1 < 0x2d /*~*/; v1++) {\n\
          \x20       rdi[v1] = 0;\n\
-         \x20       for (v2 = 3; v2 < 10 /*~*/; v2 = v2 + 1) {\n\
+         \x20       for (v2 = 3; v2 < 10 /*~*/; v2++) {\n\
          \x20           g(v1, v2);\n\
          \x20       }\n\
          \x20   }\n\
@@ -181,7 +181,7 @@ fn counted_loops_read_as_for_loops() {
         text,
         "// guesses: 1 marked /*~*/ (counted loop 1)\n\
          void f(void) {\n\
-         \x20   for (int32_t v1 = 1; v1 < 8 /*~*/; v1 = v1 + 1) {\n\
+         \x20   for (int32_t v1 = 1; v1 < 8 /*~*/; v1++) {\n\
          \x20       g(v1);\n\
          \x20   }\n\
          }"
@@ -212,7 +212,10 @@ fn loops_whose_counter_escapes_stay() {
     ] {
         let text = format!("void f(uint64_t rdi) {{\n{body}}}");
         let (shown, guesses) = readable(&text);
-        assert_eq!(shown, text);
+        let short = text
+            .replace("v1 = v1 + 1;", "v1++;")
+            .replace("rdi = rdi + 1;", "rdi++;");
+        assert_eq!(shown, short);
         assert_eq!(guesses.total(), 0);
     }
 }
@@ -918,7 +921,7 @@ fn float_results_of_calls_through_pointers_join_the_call() {
         format!("    sub_1000(rcx);\n{READ}"),
         // Two results already.
         format!("    uint64_t v1 = (*p)(rcx);\n{READ}\n    h(v1);"),
-        format!("    v1 = v1 + 1;\n{READ}"),
+        format!("    v1 += 2;\n{READ}"),
         format!("    }}\n{READ}"),
         format!("    f(1); (*p)(rcx);\n{READ}"),
     ] {

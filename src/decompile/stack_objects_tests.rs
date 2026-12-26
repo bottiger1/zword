@@ -300,7 +300,8 @@ fn the_stack_pointer_itself_beside_caller_bytes_leaves_the_text_alone() {
          \x20   return *(uint64_t*)(rsp - 0x18);\n\
          }",
     ] {
-        assert_eq!(readable(source).0, source);
+        let short = source.replace("rsp = rsp - rcx;", "rsp -= rcx;");
+        assert_eq!(readable(source).0, short);
     }
 }
 
