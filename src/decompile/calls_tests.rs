@@ -2716,11 +2716,16 @@ fn a_slot_only_unknown_code_may_read_whole_is_shown_and_in_doubt() {
     }
     let shown = |stack, seen| {
         let output = explicit_with(add6_dword_call(), "pe", &Handed { stack, seen });
-        let partial = output.decompilation.unknowns.iter().any(|unknown| {
-            unknown
-                .reason
-                .starts_with("stack argument of a call is not rendered")
-        });
+        let partial = |reason: &str| {
+            let unknowns = &output.decompilation.unknowns;
+            unknowns
+                .iter()
+                .any(|unknown| unknown.reason.starts_with(reason))
+        };
+        let partial = (
+            partial("stack argument of a call may be read wider"),
+            partial("stack argument of a call is not rendered"),
+        );
         (text(&output), partial)
     };
     let (printed, partial) = shown(0b11, 0);
@@ -2728,11 +2733,11 @@ fn a_slot_only_unknown_code_may_read_whole_is_shown_and_in_doubt() {
         printed.contains("sub_9000(1, 2, 3, 4, 5, /*low 32*/ 6, ?)"),
         "{printed}"
     );
-    assert!(partial, "{printed}");
+    assert_eq!(partial, (true, false), "{printed}");
     // One that loads the slot whole takes bytes nothing here wrote.
     let (printed, partial) = shown(0b11, 0b10);
     assert!(printed.contains("sub_9000(1, 2, 3, 4, 5) "), "{printed}");
-    assert!(partial, "{printed}");
+    assert_eq!(partial, (false, true), "{printed}");
 }
 
 /// `sub_9000(1, 2, 3, 4, 5, 6, 7, 8)` under System V when `registers`,

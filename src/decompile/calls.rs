@@ -2994,8 +2994,7 @@ pub struct RecoveredCall {
     /// ([`narrow_stack_argument`]) and the call is reported as dropping a
     /// stack argument.
     /// So is one that may take another argument behind the last it shows
-    /// ([`further_argument_in_doubt`]), and one that shows the low part of
-    /// a slot that code not known may load more of.
+    /// ([`further_argument_in_doubt`]).
     #[serde(skip)]
     pub(crate) narrow_stack: bool,
     /// The callee may hand its stack argument slots on to a destination
@@ -3020,6 +3019,10 @@ pub struct RecoveredCall {
     /// no more of: the text marks them `/*low 32*/`.
     #[serde(skip)]
     pub(crate) low_stack: Vec<(usize, u32)>,
+    /// One of `low_stack` is a slot code that is not known, which the callee
+    /// hands it on to, may read more of ([`narrow_stack_argument`]).
+    #[serde(skip)]
+    pub(crate) low_in_doubt: bool,
     /// A call shown without arguments whose callee is known to take none.
     #[serde(skip)]
     pub(crate) takes_nothing: bool,
@@ -8489,8 +8492,7 @@ fn describe(
     let (narrow, low_stack, low_in_doubt) =
         narrow_stack_argument(function, site, &mut args, prototype, callees);
     let incomplete_arguments = incomplete_arguments || low_in_doubt && explicit_call_arguments;
-    let narrow_stack =
-        further || low_in_doubt || narrow.is_some() || (stale.0 != 0 && !stale_stack);
+    let narrow_stack = further || narrow.is_some() || (stale.0 != 0 && !stale_stack);
     if let Some(position) = narrow {
         args.truncate(position);
     }
@@ -8658,6 +8660,7 @@ fn describe(
         unread,
         bases,
         low_stack,
+        low_in_doubt,
         possible,
         kept: waiting,
         takes_nothing,

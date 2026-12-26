@@ -2125,6 +2125,16 @@ fn dropped_stack_arguments(
             .collect();
         not_rendered(function, kind, flagged);
     }
+    let in_doubt = (table.calls.iter())
+        .filter(|call| call.low_in_doubt)
+        .map(|call| {
+            function
+                .insns
+                .get(call.instruction as usize)
+                .map(|insn| insn.address)
+        })
+        .collect();
+    not_rendered(function, IssueKind::CallStackArgumentWidth, in_doubt);
 }
 
 /// Calls of a function whose prototype is not known (an import, a PLT

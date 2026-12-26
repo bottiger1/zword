@@ -100,6 +100,7 @@ mod calls;
 pub(crate) use calls::BEYOND;
 pub(crate) use mirrors::READ_IN_PLACE;
 pub(crate) use own::{STATED_VOID, caller_reads};
+mod declared_widths;
 mod elements;
 mod globals;
 mod members;
@@ -412,6 +413,12 @@ pub struct Applied {
     /// Why the text under the types is not proven to compute what the code
     /// does, where the stored text is.
     pub unproven: Option<&'static str>,
+    /// The functions called directly whose prototype declares every stack
+    /// argument each of their printed calls shows, none wider than the
+    /// caller wrote it, and the number of those calls: what the stored text
+    /// says of their width is settled
+    /// (`decompile::listing::STACK_ARGUMENT_WIDTH`).
+    pub settled: BTreeMap<u64, usize>,
     /// The header shown declares every parameter the text names, or the
     /// stored header would not either.
     declares: bool,
@@ -657,6 +664,8 @@ struct Context<'a> {
     spellings: HashMap<String, String>,
     /// The first reason the text shown is not proven ([`Applied::unproven`]).
     unproven: std::cell::Cell<Option<&'static str>>,
+    /// The calls judged for [`Applied::settled`].
+    widths_declared: std::cell::RefCell<declared_widths::Judged>,
 }
 
 /// The bytes of the integer the stored header of a function returns
@@ -1541,6 +1550,7 @@ fn apply_under(
                 .map(|line| line.text.as_str()),
         ),
         unproven: std::cell::Cell::new(None),
+        widths_declared: Default::default(),
         float_result: None,
         stored_float: stored_float(if function.is_empty() { lines } else { function }),
         bool_result: false,
@@ -2339,6 +2349,7 @@ fn apply_under(
         edits,
         summary,
         unproven,
+        settled: context.widths_declared.take().settled(lines),
         declares,
         prototype,
         naming,
@@ -5748,6 +5759,11 @@ impl Context<'_> {
         out: &mut Vec<LineEdit>,
         removed: &mut Vec<(usize, usize)>,
     ) {
+        let settle = |declared: bool| {
+            self.widths_declared
+                .borrow_mut()
+                .note(text, after, callee, declared);
+        };
         let (kept, kept_removed) = (out.len(), removed.len());
         let kept_enums = self.enum_arguments.borrow().len();
         let folds = self.unseen_folds.borrow().clone();
@@ -5781,6 +5797,7 @@ impl Context<'_> {
                 && removed.len() == kept_removed
                 && self.enum_arguments.borrow().len() == kept_enums
         {
+            settle(false);
             return;
         }
         let passed =
@@ -5791,6 +5808,9 @@ impl Context<'_> {
                     if open { usize::MAX } else { listed }
                 })
             };
+        // A `?` after the low bits of a slot stands for the bits above
+        // them, which the prototype says are no part of the argument.
+        let widths = self.widths_declared(text, after, signature);
         let extra = parameters..passed;
         let mut reads = self.callee_reads(callee, extra.clone(), false);
         let fits = |reads: &flow::ParametersRead| reads.count <= parameters;
@@ -5803,12 +5823,18 @@ impl Context<'_> {
                 reads = self.callee_reads(callee, extra, true);
             }
             reads.is_some_and(|reads| fits(&reads) && reads.whole)
+                || widths
+                    && reads.is_none_or(|reads| fits(&reads))
+                    && removed[kept_removed..]
+                        .iter()
+                        .all(|&(from, to)| text[from..to].trim() == ", ?")
         };
         // Nothing reads the callee's code for the XMM registers.
         let applies = applies
             && !removed[kept_removed..]
                 .iter()
                 .any(|&(from, to)| text[from..to].split(',').any(calls::numeric));
+        settle(applies && removed.len() > kept_removed && widths);
         if !applies
             && removed.len() > kept_removed
             && reads.is_some_and(|reads| fits(&reads))
@@ -6060,6 +6086,9 @@ impl Context<'_> {
                 let listed = argument.split("/*").next().unwrap_or_default();
                 pure_argument(argument)
                     || readable && (more(listed) || member_address(argument.trim()))
+                    // The bits above those written, which the prototype has
+                    // no use for.
+                    || more(argument) && self.widths_declared(text, after, signature)
             };
             // Numbers go only as such a guess.
             if !readable && extra.iter().any(floats)

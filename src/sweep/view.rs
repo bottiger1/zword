@@ -181,9 +181,11 @@ impl<'a> Presenter<'a> {
             });
         let partial = crate::annotations::present::partial_under_types(saved.status, &shown)
             .map(str::to_owned);
+        let settled = crate::annotations::present::complete_under_types(saved.status, &shown);
         let Some(text) = shown["pseudocode"].as_str() else {
             return Shown {
                 partial,
+                settled,
                 ..Shown::default()
             };
         };
@@ -216,6 +218,7 @@ impl<'a> Presenter<'a> {
             guesses: Guesses::from_json(&shown["classes"]["readable"])
                 .with_references(&shown["types"]),
             partial,
+            settled,
         }
     }
 }
@@ -235,6 +238,8 @@ pub(super) struct Shown {
     pub(super) variables: serde_json::Map<String, Value>,
     /// Why the shown text is partial where the stored text is complete.
     pub(super) partial: Option<String>,
+    /// The types settle all the stored text is partial for.
+    pub(super) settled: bool,
 }
 
 /// The lines of a row: each stored line through the layers' text `shown`,

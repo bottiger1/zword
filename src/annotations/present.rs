@@ -21,7 +21,10 @@
 //!
 //! A binary without annotations gets its answer unchanged, byte for byte.
 
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use anyhow::{Result, ensure};
 use serde_json::{Map, Value, json};
@@ -337,6 +340,7 @@ pub fn finish_view(
     let mut private_slots = Vec::new();
     if let Some(page) = &mut page {
         page.typed = shaped["types"]["partial"].as_str().map(str::to_owned);
+        page.partial &= shaped["types"]["settled"] != true;
     }
     if let Some(page) = page {
         if view.quiet {
@@ -1086,19 +1090,22 @@ pub(super) fn rewrite_decompilation(
         .map_or(0, |count| count as usize);
     if returned == 0 {
         // A page with no line of the text still says what the text is.
-        if typed
-            && line_count > 0
-            && let Some(reason) = unproven_under_types(
+        if typed && line_count > 0 {
+            let (unproven, settled) = unproven_under_types(
                 root,
                 binary_id,
                 session,
                 set,
                 (entry, &artifact, line_count),
                 &[],
-            )
-        {
-            lower_status(answer);
-            summary.types = Some(json!({"partial": reason}));
+            );
+            if let Some(reason) = unproven {
+                lower_status(answer);
+                summary.types = Some(json!({"partial": reason}));
+            } else if settled_by_types(root, binary_id, session, (entry, &artifact), &settled) {
+                raise_status(answer);
+                summary.types = Some(json!({"settled": true}));
+            }
         }
         return Ok(());
     }
@@ -1215,8 +1222,10 @@ pub(super) fn rewrite_decompilation(
         .collect();
     // The types make a value the text shows another one than the code's.
     // The whole function says so, on each of its pages.
-    let unproven = match &applied {
-        Some(applied) if function.len() == lines.len() => applied.unproven,
+    let (unproven, settled) = match &applied {
+        Some(applied) if function.len() == lines.len() => {
+            (applied.unproven, applied.settled.clone())
+        }
         Some(_) => unproven_under_types(
             root,
             binary_id,
@@ -1225,10 +1234,15 @@ pub(super) fn rewrite_decompilation(
             (entry, &artifact, line_count),
             function,
         ),
-        None => None,
+        None => Default::default(),
     };
+    let settled = unproven.is_none()
+        && answer["decompilation"]["status"] == "partial"
+        && settled_by_types(root, binary_id, session, (entry, &artifact), &settled);
     if unproven.is_some() {
         lower_status(answer);
+    } else if settled {
+        raise_status(answer);
     }
     summary.types = applied.map(|applied| {
         let mut types = applied.summary;
@@ -1238,6 +1252,9 @@ pub(super) fn rewrite_decompilation(
             }
             (None, Some(types)) => {
                 types.remove("partial");
+                if settled {
+                    types.insert("settled".into(), json!(true));
+                }
             }
             _ => {}
         }
@@ -1297,8 +1314,9 @@ pub(super) fn rewrite_decompilation(
 }
 
 /// Why the whole text `artifact` of the function at `entry` is not proven
-/// under the types of `set`: `function` holds its lines, or none, and they
-/// are read here.
+/// under the types of `set`, and the calls whose stack arguments they settle
+/// (`types::present::Applied`): `function` holds its lines, or none, and
+/// they are read here.
 fn unproven_under_types(
     root: &Path,
     binary_id: &str,
@@ -1306,7 +1324,7 @@ fn unproven_under_types(
     set: &AnnotationSet,
     (entry, artifact, line_count): (u64, &str, usize),
     function: &[SourceLine],
-) -> Option<&'static str> {
+) -> (Option<&'static str>, BTreeMap<u64, usize>) {
     let read = if function.is_empty() {
         onecall::answer_lines(root, binary_id, session, entry, artifact, 0, line_count).ok()
     } else {
@@ -1314,7 +1332,7 @@ fn unproven_under_types(
     };
     let all: &[SourceLine] = read.as_deref().unwrap_or(function);
     if line_count == 0 || all.len() != line_count {
-        return Some(crate::types::present::NOT_READ_WHOLE);
+        return (Some(crate::types::present::NOT_READ_WHOLE), BTreeMap::new());
     }
     // Longer texts are shown without what travels between functions.
     let session = session.filter(|_| line_count <= crate::types::flow::MAX_LINES);
@@ -1338,7 +1356,94 @@ fn unproven_under_types(
             .map(|stored| stored as &dyn crate::types::flow::World),
         held,
     )
-    .and_then(|applied| applied.unproven)
+    .map_or_else(Default::default, |applied| {
+        (applied.unproven, applied.settled)
+    })
+}
+
+/// Whether the types settle everything the whole text `artifact` of the
+/// function at `entry` is partial for: each reason is a stack argument that
+/// may be read wider than it was written, at a direct call of a function
+/// whose prototype declares it no wider in each call the text prints
+/// (`settled`, `types::present::Applied::settled`). The code of the call,
+/// which the image has to show, says which function that is.
+fn settled_by_types(
+    root: &Path,
+    binary_id: &str,
+    session: Option<&Session<'_>>,
+    (entry, artifact): (u64, &str),
+    settled: &BTreeMap<u64, usize>,
+) -> bool {
+    if settled.is_empty() {
+        return false;
+    }
+    let Ok(page) = crate::decomp_store::read_diagnostic_page(
+        root,
+        binary_id,
+        entry,
+        artifact,
+        0,
+        crate::decomp_store::MAX_DECOMPILATION_PAGE_LINES,
+    ) else {
+        return false;
+    };
+    if page.omitted_unknowns != 0
+        || page.unknowns.is_empty()
+        || page.unknowns.len() != page.unknown_count
+        || (page.unknowns.iter())
+            .any(|unknown| unknown.reason != crate::decompile::listing::STACK_ARGUMENT_WIDTH)
+    {
+        return false;
+    }
+    let Some(Ok(Ok((_, image)))) = session.map(Session::kept_image) else {
+        return false;
+    };
+    let sites: BTreeSet<Option<u64>> = page.unknowns.iter().map(|at| at.address).collect();
+    let mut calls: BTreeMap<u64, usize> = BTreeMap::new();
+    for site in sites {
+        // call rel32
+        let target = site.and_then(|site| {
+            let code = image.read_code(site, 5).ok()?;
+            let (&0xe8, relative) = code.split_first()? else {
+                return None;
+            };
+            let relative = i32::from_le_bytes(relative.try_into().ok()?);
+            Some(site.wrapping_add(5).wrapping_add_signed(relative.into()))
+        });
+        let Some(target) = target else {
+            return false;
+        };
+        *calls.entry(target).or_default() += 1;
+    }
+    // A call the text does not print was not judged.
+    calls
+        .iter()
+        .all(|(callee, sites)| settled.get(callee).is_some_and(|printed| sites <= printed))
+}
+
+/// Say in a decompile answer that the text it shows is complete, where the
+/// types applied to it settle all the stored text is partial for
+/// (`types.settled`).
+fn raise_status(answer: &mut Value) {
+    if answer["decompilation"]["status"] == "partial" {
+        for key in ["status", "analysis_status"] {
+            if let Some(status) = answer.get_mut(key)
+                && *status == "partial"
+            {
+                *status = json!("complete");
+            }
+        }
+        answer["decompilation"]["status"] = json!("complete");
+    }
+}
+
+/// Whether the types an answer of [`finish_view`] or [`finish_in`] applied
+/// settle all its stored text, whose status is `stored`, is partial for.
+pub(crate) fn complete_under_types(
+    stored: crate::decompile::DecompilationStatus,
+    shown: &Value,
+) -> bool {
+    stored == crate::decompile::DecompilationStatus::Partial && shown["types"]["settled"] == true
 }
 
 /// Say in a decompile answer that the text it shows is partial where the

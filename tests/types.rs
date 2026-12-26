@@ -7313,3 +7313,104 @@ fn a_parameter_past_the_header_is_no_local_without_a_value() {
         }
     }
 }
+
+/// `relay` and `relay_flag` (`tests/fixtures/passed_arguments/handed.cpp`)
+/// end in a jump through a virtual function, which may read more of a stack
+/// slot than the caller wrote. Their prototypes declare an `int` in the 32
+/// bits written and a `bool` in the 8: no bit above belongs to them, and the
+/// callers are complete under the types. Declared wider than what was
+/// written, or not at all, they stay partial.
+#[test]
+fn a_prototype_no_wider_than_the_store_settles_a_stack_argument() {
+    // The image, `passes_a_number`, `passes_a_flag`, and what they call.
+    for (image, callers, relay, relay_flag) in [
+        (
+            "handed_o1",
+            ["passes_a_number", "passes_a_flag"],
+            "0x180001024",
+            "0x180001040",
+        ),
+        (
+            "handed_o2",
+            ["passes_a_number", "passes_a_flag"],
+            "0x180001030",
+            "0x180001050",
+        ),
+    ] {
+        let scratch = fixtures::Scratch::new(&format!("types-settled-{image}"));
+        let input = scratch.0.join("in");
+        let dll = fixture(&format!("../passed_arguments/{image}.dll"), &input);
+        let pdb = fixture(&format!("../passed_arguments/{image}.pdb"), &input);
+        let dll = dll.to_str().unwrap();
+        let check = |store: &Path, function: &str, call: &str, partial: bool| {
+            let status = if partial { "partial" } else { "complete" };
+            let shown = run(store, &["decompile", dll, function]);
+            let at = format!("{image} {function}: {shown}");
+            assert_eq!(shown["status"], status, "{at}");
+            assert_eq!(shown["decompilation"]["status"], status, "{at}");
+            let end = shown["decompilation"]["line_count"].to_string();
+            // A page of the text and one past its last line say the same.
+            for offset in ["2", &end] {
+                let page = run(store, &["decompile", dll, function, "--offset", offset]);
+                assert_eq!(page["status"], status, "{at}: {page}");
+            }
+            for view in [&[][..], &["--readable"]] {
+                let text = text(store, dll, function, view);
+                assert_eq!(text.contains("// partial: "), partial, "{text}");
+                // The plain view converts a wider variable, as C does.
+                let plain = text.replace("(int)", "");
+                assert!(plain.contains(call), "{call}: {text}");
+            }
+            // Without the types nothing says how wide the parameters are.
+            let untyped = text(store, dll, function, &["--no-types"]);
+            assert!(untyped.contains("// partial: "), "{untyped}");
+            assert!(untyped.contains(", ?)"), "{untyped}");
+        };
+        let store = scratch.0.join("pdb");
+        run(&store, &["types-load", dll, pdb.to_str().unwrap()]);
+        check(&store, callers[0], "relay(row, k, 2, 3, ", false);
+        check(&store, callers[1], "relay_flag(row, k, 2, 3, ", false);
+        let rows = scratch.0.join("rows.tsv");
+        for (name, view) in [("readable.tsv", &["--readable"][..]), ("rows.tsv", &[])] {
+            let output = scratch.0.join(name);
+            let args = ["sweep-export", dll, "--output", output.to_str().unwrap()];
+            let summary = run(&store, &[&args[..], view].concat());
+            assert_eq!(summary["complete_under_types"], 2, "{summary}");
+            assert_eq!(summary["partial_under_types"], 0, "{summary}");
+        }
+        let rows = std::fs::read_to_string(&rows).unwrap();
+        let settled: Vec<&str> = rows
+            .lines()
+            .filter(|row| row.contains("\"complete_under_types\":true"))
+            .collect();
+        assert_eq!(settled.len(), 2, "{rows}");
+        for row in settled {
+            assert_eq!(row.split('\t').nth(1), Some("complete"), "{row}");
+        }
+
+        // A 64-bit parameter over 32 bits written, an `int` over 8.
+        let store = scratch.0.join("wide");
+        for (callee, signature) in [
+            (
+                relay,
+                "int relay(void *row, int a, int b, int c, long long d)",
+            ),
+            (
+                relay_flag,
+                "int relay_flag(void *row, int a, int b, int c, int d, int e)",
+            ),
+        ] {
+            let args = ["types-apply", dll, "--address", callee, "--signature"];
+            let applied = run(&store, &[&args[..], &[signature]].concat());
+            assert_eq!(applied["status"], "applied", "{applied}");
+        }
+        check(&store, callers[0], "/*low 32*/ ", true);
+        check(&store, callers[1], "/*low 8*/ ", true);
+        // One parameter too few says nothing of the last slot.
+        let store = scratch.0.join("short");
+        let signature = "int relay_flag(void *row, int a, int b, int c, int d)";
+        let args = ["types-apply", dll, "--address", relay_flag, "--signature"];
+        run(&store, &[&args[..], &[signature]].concat());
+        check(&store, callers[1], "/*low 8*/ ", true);
+    }
+}

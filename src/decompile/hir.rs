@@ -161,6 +161,10 @@ pub enum IssueKind {
     /// A call at the address does not show a stack argument its callee
     /// loads (`pipeline::dropped_stack_arguments`).
     CallStackArgumentNotRendered,
+    /// A call at the address shows the low bits the caller wrote of a stack
+    /// argument, and code that is not known, which the callee hands the
+    /// slot on to, may read more (`RecoveredCall::low_in_doubt`).
+    CallStackArgumentWidth,
     /// A call at the address of a function whose prototype is not known
     /// may take a floating-point argument the function received and hands
     /// on (`pipeline::unknown_float_passthroughs`).

@@ -5513,6 +5513,7 @@ fn print_sweep_export(
             // The rows show the types; the counts of `sweep` and `prepare`
             // are of the stored texts, which hold none.
             "partial_under_types": exported.map(|exported| exported.partial_under_types),
+            "complete_under_types": exported.map(|exported| exported.complete_under_types),
             "prepare_ms": prepare_ms,
             "sweep_ms": sweep_ms,
             "export_ms": export_ms,

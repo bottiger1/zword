@@ -316,6 +316,9 @@ pub struct ExportedRows {
     /// Rows that are partial because of the types their text prints, while
     /// the sweep counts the stored text as complete.
     pub partial_under_types: usize,
+    /// Rows that are complete under those types, while the sweep counts the
+    /// stored text as partial.
+    pub complete_under_types: usize,
 }
 
 impl ExportedRows {
@@ -324,6 +327,7 @@ impl ExportedRows {
         Self {
             rows,
             partial_under_types: 0,
+            complete_under_types: 0,
         }
     }
 }
@@ -1270,6 +1274,7 @@ fn write_sweep(
             };
             let mut previous = None;
             let mut partial_under_types = 0;
+            let mut complete_under_types = 0;
             for offset in (0..count).step_by(MAX_SWEEP_PAGE_ENTRIES) {
                 let end = (offset + MAX_SWEEP_PAGE_ENTRIES).min(count);
                 let entries =
@@ -1288,8 +1293,9 @@ fn write_sweep(
                 }
                 match &pool {
                     Some(pool) => {
-                        for (row, partial) in pool.render(page)? {
-                            partial_under_types += usize::from(partial);
+                        for (row, change) in pool.render(page)? {
+                            partial_under_types += usize::from(change == Some(false));
+                            complete_under_types += usize::from(change == Some(true));
                             writer.write_all(&row)?;
                         }
                     }
@@ -1306,6 +1312,7 @@ fn write_sweep(
             Ok(ExportedRows {
                 rows: count,
                 partial_under_types,
+                complete_under_types,
             })
         });
     // The whole structure of every class, from the same artifacts.
@@ -1321,9 +1328,8 @@ fn write_sweep(
     Ok((written?, header))
 }
 
-/// A written row, and whether its text is partial only under the types it
-/// shows.
-type RenderedRow = (Vec<u8>, bool);
+/// A written row, and what [`write_read_row`] says of its status.
+type RenderedRow = (Vec<u8>, Option<bool>);
 
 /// Threads that write rows through the read-time layers
 /// ([`ExportText::Read`]), each with its own session.
@@ -1369,7 +1375,7 @@ impl ReadPool {
                     let row = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let mut row = Vec::new();
                         write_read_row(&mut row, root, binary_id, &result, &presenter, quiet)
-                            .map(|partial| (row, partial))
+                            .map(|change| (row, change))
                     }))
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("the read-time layers panicked")))
                     .with_context(|| format!("exporting candidate {:#x}", result.address));
@@ -1385,8 +1391,8 @@ impl ReadPool {
         }
     }
 
-    /// The rows of `page`, in its order, each with whether its text is
-    /// partial under the types where the stored text is complete.
+    /// The rows of `page`, in its order, each with what [`write_read_row`]
+    /// says of its status.
     fn render(&self, page: Vec<SweepResult>) -> Result<Vec<RenderedRow>> {
         let jobs = self.jobs.as_ref().context("export threads stopped")?;
         let count = page.len();
@@ -1415,7 +1421,8 @@ impl Drop for ReadPool {
 
 /// [`write_row`] through the read-time layers of `presenter`. The row's
 /// status is the shown text's, which the types can make partial where the
-/// stored text is complete; whether they do is returned.
+/// stored text is complete, or complete where they settle what it is
+/// partial for: `Some(false)` and `Some(true)`.
 fn write_read_row(
     writer: &mut impl Write,
     root: &Path,
@@ -1423,25 +1430,27 @@ fn write_read_row(
     result: &SweepResult,
     presenter: &super::view::Presenter<'_>,
     quiet: bool,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     let mut body = Vec::new();
     let text = result
         .decompilation_artifact_id
         .as_deref()
         .map(|pin| read_row_text(&mut body, root, binary_id, result, pin, presenter, quiet))
         .transpose()?;
-    let partial = text
-        .as_ref()
-        .is_some_and(|text| text.partial_under_types.is_some());
-    let status = match result.status {
-        SweepResultStatus::Complete if partial => SweepResultStatus::Partial,
-        status => status,
+    let change = text.as_ref().and_then(|text| {
+        (text.complete_under_types.then_some(true))
+            .or(text.partial_under_types.is_some().then_some(false))
+    });
+    let status = match (result.status, change) {
+        (SweepResultStatus::Complete, Some(false)) => SweepResultStatus::Partial,
+        (SweepResultStatus::Partial, Some(true)) => SweepResultStatus::Complete,
+        (status, _) => status,
     };
     write_fields(writer, result, status, |writer| {
         writer.write_all(&body)?;
         Ok(text)
     })?;
-    Ok(partial)
+    Ok(change)
 }
 
 /// Write the text of a row through the read-time layers.
@@ -1474,10 +1483,11 @@ fn read_row_text<'a>(
         guesses: prior,
         variables,
         partial: typed,
+        settled,
     } = presenter.shown(&artifact, lines.clone());
     let lines = stored.unwrap_or(lines);
     // The stored text's own reason, or the one the types add.
-    let partial = partial.or_else(|| {
+    let partial = partial.filter(|_| !settled).or_else(|| {
         typed
             .as_deref()
             .map(crate::annotations::present::typed_partial_line)
@@ -1555,6 +1565,8 @@ fn read_row_text<'a>(
     Ok(TextDetails {
         status: if typed.is_some() {
             DecompilationStatus::Partial
+        } else if settled {
+            DecompilationStatus::Complete
         } else {
             artifact.status
         },
@@ -1565,6 +1577,7 @@ fn read_row_text<'a>(
         return_type: artifact.return_type.clone(),
         readable,
         partial_under_types: typed,
+        complete_under_types: settled,
     })
 }
 
@@ -1596,6 +1609,9 @@ struct TextDetails<'a> {
     /// the stored text is complete.
     #[serde(skip_serializing_if = "Option::is_none")]
     partial_under_types: Option<String>,
+    /// The types the row prints settle all the stored text is partial for.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    complete_under_types: bool,
 }
 
 fn write_row(
@@ -1664,6 +1680,7 @@ fn write_verified_row<'a>(
             return_type: artifact.return_type.clone(),
             readable: None,
             partial_under_types: None,
+            complete_under_types: false,
         })
     })
 }
@@ -1692,6 +1709,7 @@ fn write_fresh_row(
             return_type: text.return_type.clone(),
             readable: None,
             partial_under_types: None,
+            complete_under_types: false,
         })
     })
 }
