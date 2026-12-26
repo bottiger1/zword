@@ -205,6 +205,13 @@ fn edited(text: &str, (from, to): (usize, usize), edits: &[LineEdit]) -> Option<
     Some(out)
 }
 
+/// Whether `edit` notes behind the list that ends at `close` that it was not
+/// checked, or how many arguments it shows.
+fn says_fewer(edit: &LineEdit, close: usize) -> bool {
+    edit.start == close + 1
+        && (edit.text == format!(" /* {UNCHECKED} */") || edit.text.contains("; the call shows "))
+}
+
 impl Context<'_> {
     /// The prototype of the function a pointer of type `ty` is of. An
     /// element without a name of its own (`name` is `[2]`) whose prototype
@@ -649,7 +656,7 @@ impl Context<'_> {
             {
                 own::replace(edits, text, from, to, list, "argument");
             } else {
-                self.fewer_arguments(text, call.end, &call.signature, edits);
+                self.fewer_arguments(text, call.end, &call.signature, false, edits);
             }
         }
         self.member_values(text, edits);
@@ -657,21 +664,37 @@ impl Context<'_> {
 
     /// Notes that the call whose callee ends at `after` in `text` lists fewer
     /// arguments than its prototype has parameters. A `?` in the list says so
-    /// already.
+    /// already. `by_slot`: the slot of a class's table tells the callee, which
+    /// a pointer in a structure does not: it may be of another type.
     pub(super) fn fewer_arguments(
         &self,
         text: &str,
         after: usize,
         signature: &Signature,
+        by_slot: bool,
         edits: &mut Vec<LineEdit>,
     ) {
         let count = signature.params.len();
         let Some((_, close)) = super::argument_list(text, after) else {
             return;
         };
+        if edits.iter().any(|edit| says_fewer(edit, close)) {
+            return;
+        }
+        // Under System V the integers come first: `f(?, 1.0)`.
+        let open = super::call_arguments(text, after)
+            .unwrap_or_default()
+            .iter()
+            .any(|&(from, to)| super::more(&text[from..to]));
         if let Some((listed, false)) = listed_arguments(text, after)
+            && !open
             && listed < count
         {
+            // Where an object goes by value hangs on more than its members.
+            if !by_slot || self.hidden_return(signature) != Ok(None) || !self.placeable(signature) {
+                self.note_after(close + 1, format!(" /* {UNCHECKED} */"), edits);
+                return;
+            }
             let plural = if count == 1 { "" } else { "s" };
             let note = format!(
                 " /* the prototype has {count} parameter{plural}; the call shows {listed} */"
@@ -1135,9 +1158,7 @@ impl Context<'_> {
             }) && (note != UNCHECKED || self.numbers_apart(&line.text, call).is_none())
             {
                 // Fewer listed than there are parameters: already said.
-                let unchecked = |edit: &LineEdit| {
-                    edit.start == close + 1 && edit.text == format!(" /* {UNCHECKED} */")
-                };
+                let unchecked = |edit: &LineEdit| says_fewer(edit, close);
                 if note != UNCHECKED {
                     edits.retain(|edit| !unchecked(edit));
                 }
