@@ -30,11 +30,10 @@
 //! from a block that still runs, the test stays ([`fold`]).
 
 use super::hir::{BlockId, Function, Op, Pred, Terminator, ValueId};
-use super::limits::Budget;
 use super::loop_entry::{Form, Relation, implies};
 use super::remainder_branches::add;
 use super::rules::SETTLED_TEST;
-use super::{dce, sccp, simplify, unread_loads};
+use super::{simplify, width_compares};
 
 /// Branches looked at above one edge.
 const MAX_ABOVE: usize = 32;
@@ -151,6 +150,12 @@ fn equal_to(function: &Function, cond: ValueId) -> Option<ValueId> {
 fn found(function: &Function) -> Vec<(usize, ValueId, bool)> {
     let mut found = Vec::new();
     let mut steps = 0;
+    // Not the test that says how many entries a table has whose targets are
+    // not known: one of them may be where the test goes.
+    let guards = width_compares::jump_values(function);
+    let guard = |id: &ValueId| {
+        guards.contains(id) || guards.contains(&width_compares::converted(function, *id))
+    };
     for (index, block) in function.blocks.iter().enumerate() {
         let Terminator::Branch { cond, then_, else_ } = block.term else {
             continue;
@@ -171,6 +176,7 @@ fn found(function: &Function) -> Vec<(usize, ValueId, bool)> {
         }
         let compared = compared(function, cond);
         if compared.is_empty()
+            || compared.iter().any(guard)
             || (block.phis.iter().chain(&block.body)).any(|id| compared.contains(id))
         {
             continue;
@@ -202,43 +208,31 @@ fn found(function: &Function) -> Vec<(usize, ValueId, bool)> {
     found
 }
 
-/// The function with these branches folded, unless a value goes unread that
-/// was read for more than its bits: a load may be of a `volatile` object or
-/// fault, and a division may trap.
+/// The function with these branches folded and simplified again, unless it
+/// would no longer make each access or operation that may trap, one for one
+/// (`width_compares::folded`).
 fn fold(
     function: &Function,
     found: &[(usize, ValueId, bool)],
-    budget: &mut Budget,
-) -> Option<Function> {
-    let mut folded = function.clone();
+    options: &simplify::Options,
+    stats: &simplify::Stats,
+) -> Option<(Function, simplify::Stats)> {
+    let mut marked = function.clone();
+    let mut answered = Vec::new();
     for &(index, cond, way) in found {
-        let always = add(
-            &mut folded,
-            Op::constant(u128::from(way)),
-            1,
-            cond,
-            SETTLED_TEST,
-        );
-        if let Terminator::Branch { cond, .. } = &mut folded.blocks[index].term {
-            *cond = always;
+        // Other branches may read the same comparison, which is not settled
+        // there: this one gets its own.
+        let op = marked.value(cond).op.clone();
+        let own = add(&mut marked, op, 1, cond, SETTLED_TEST);
+        let block = &mut marked.blocks[index];
+        block.body.push(own);
+        if let Terminator::Branch { cond, .. } = &mut block.term {
+            *cond = own;
         }
+        answered.push((own, way));
     }
-    folded.recount();
-    sccp::run(&mut folded, budget).ok()?;
-    let (before, after) = (dce::live(function), dce::live(&folded));
-    let frame = unread_loads::frame_addresses(function);
-    let kept = (folded.blocks.iter())
-        .flat_map(|block| &block.body)
-        .all(|&id| {
-            let index = id as usize;
-            let counts = match function.values.get(index).map(|value| &value.op) {
-                Some(Op::Load { addr, .. }) => !frame[*addr as usize],
-                Some(Op::Intrinsic { .. }) => true,
-                _ => false,
-            };
-            !counts || !before[index] || after[index]
-        });
-    kept.then_some(folded)
+    marked.recount();
+    width_compares::folded(&marked, &answered, options, stats)
 }
 
 /// Fold the settled tests of a simplified function and simplify again what
@@ -256,31 +250,21 @@ pub fn run_and_simplify(
         if found.is_empty() {
             break;
         }
-        let mut budget = Budget::new(options.work_budget.saturating_sub(stats.work));
-        let folded = fold(function, &found, &mut budget).or_else(|| {
-            // One of them would leave a value unread.
-            let mut kept = Vec::new();
-            for &one in found.iter().take(MAX_SINGLE) {
-                kept.push(one);
-                if fold(function, &kept, &mut budget).is_none() {
-                    kept.pop();
-                }
-            }
+        let folded = fold(function, &found, options, &stats).or_else(|| {
+            // One of them would lose an access.
+            let mut kept = found.clone();
+            kept.truncate(MAX_SINGLE);
+            kept.retain(|&one| fold(function, &[one], options, &stats).is_some());
             if kept.is_empty() {
-                None
-            } else {
-                fold(function, &kept, &mut budget)
+                return None;
             }
+            fold(function, &kept, options, &stats)
         });
-        let Some(folded) = folded else {
+        let Some((changed, total)) = folded else {
             break;
         };
-        *function = folded;
-        let options = simplify::Options {
-            work_budget: options.work_budget.saturating_sub(stats.work),
-            ..options.clone()
-        };
-        stats = stats.then(simplify::run(function, &options));
+        *function = changed;
+        stats = total;
     }
     stats
 }

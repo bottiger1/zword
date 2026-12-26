@@ -100,7 +100,7 @@ fn decided(function: &Function, value: &Value) -> Option<bool> {
 
 /// The values an indirect jump finds its target with. A comparison of one is
 /// the guard that says how many entries a jump table has.
-fn jump_values(function: &Function) -> HashSet<ValueId> {
+pub(super) fn jump_values(function: &Function) -> HashSet<ValueId> {
     let mut found = HashSet::new();
     let mut pending = Vec::new();
     for block in &function.blocks {
@@ -121,7 +121,7 @@ fn jump_values(function: &Function) -> HashSet<ValueId> {
 }
 
 /// `id` without the conversions that keep its number or a part of it.
-fn converted(function: &Function, mut id: ValueId) -> ValueId {
+pub(super) fn converted(function: &Function, mut id: ValueId) -> ValueId {
     while let Op::Ext { v, .. } | Op::Extract { v, .. } = function.value(id).op {
         id = v;
     }
@@ -447,7 +447,7 @@ fn found(function: &Function) -> Vec<(ValueId, bool)> {
 /// ones than before and none is always shown, a load becomes a statement
 /// (`Value::for_effect`). An operation that may trap cannot, and the
 /// comparisons stay.
-fn folded(
+pub(super) fn folded(
     function: &Function,
     answered: &[(ValueId, bool)],
     options: &simplify::Options,

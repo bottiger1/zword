@@ -170,7 +170,8 @@ fn a_load_the_settled_side_alone_reads_stays() {
         (&[&[0x89, 0x06], &[0xc3]], &[]),
     ]));
     assert!(check_traces("unread", &run.ir, &run.output) > 0);
-    assert!(run.text().contains("rdx"), "{}", run.text());
+    let text = run.text();
+    assert!(text.contains("*rdx") || text.contains("*)rdx"), "{text}");
 }
 
 /// ```text
@@ -201,4 +202,103 @@ fn a_test_in_a_row_of_cases_stays() {
     ]));
     assert!(check_traces("row", &run.ir, &run.output) > 0);
     assert!(run.text().contains("= 4;"), "{}", run.text());
+}
+
+/// The load behind which both ways of its test come to the same place once
+/// the settled one is gone.
+///
+/// ```text
+///       mov eax, [rdx]
+///       test edi, edi
+///       jle L
+///       mov [rsi], 1 ; ret
+/// L:    test eax, eax
+///       mov eax, 0
+///       je M
+///       test edi, edi     ; never above 0 here
+///       jg P
+///       ret
+/// M:    ret
+/// P:    mov [rsi], 2 ; ret
+/// ```
+#[test]
+fn a_load_whose_test_no_longer_matters_stays() {
+    let run = run_graph(&graph(&[
+        (&[&[0x8b, 0x02], &TEST_EDI, &[JLE, 7]], &[1, 2]),
+        (&[&[0xc7, 0x06, 1, 0, 0, 0], &[0xc3]], &[]),
+        (&[&TEST_EAX, &[0xb8, 0, 0, 0, 0], &[JE, 5]], &[3, 5]),
+        (&[&TEST_EDI, &[JG, 2]], &[4, 6]),
+        (&[&[0xc3]], &[]),
+        (&[&[0xc3]], &[]),
+        (&[&[0xc7, 0x06, 2, 0, 0, 0], &[0xc3]], &[]),
+    ]));
+    assert!(check_traces("both ways", &run.ir, &run.output) > 0);
+    let text = run.text();
+    assert!(text.contains("*rdx") || text.contains("*)rdx"), "{text}");
+}
+
+/// ```text
+///       mov eax, edi
+///       cdq
+///       idiv ecx
+///       mov r8d, eax
+///       mov eax, 0 ; mov edx, 0
+///       test edi, edi
+///       jle L
+///       ret
+/// L:    test edi, edi     ; never above 0 here
+///       jg P
+///       ret
+/// P:    mov [rsi], r8d ; ret
+/// ```
+#[test]
+fn a_division_the_settled_side_alone_reads_stays() {
+    let run = run_graph(&graph(&[
+        (
+            &[
+                &[0x89, 0xf8],
+                &[0x99],
+                &[0xf7, 0xf9],
+                &[0x41, 0x89, 0xc0],
+                &[0xb8, 0, 0, 0, 0],
+                &[0xba, 0, 0, 0, 0],
+                &TEST_EDI,
+                &[JLE, 1],
+            ],
+            &[1, 2],
+        ),
+        (&[&[0xc3]], &[]),
+        (&[&TEST_EDI, &[JG, 1]], &[3, 4]),
+        (&[&[0xc3]], &[]),
+        (&[&[0x44, 0x89, 0x06], &[0xc3]], &[]),
+    ]));
+    check_traces("division", &run.ir, &run.output);
+    let text = run.text();
+    assert!(text.contains('/') && text.contains("rcx"), "{text}");
+}
+
+/// The second test says which entries the table has. Nothing tells where
+/// they lead, which may be where that test goes.
+///
+/// ```text
+///       cmp edi, 3
+///       ja D
+///       cmp edi, 5        ; never above 3 here
+///       ja E
+///       mov eax, edi
+///       jmp [rdx + rax*8]
+/// E:    mov [rsi], 7 ; ret
+/// D:    ret
+/// ```
+#[test]
+fn the_test_before_an_unknown_table_stays() {
+    const JA: u8 = 0x77;
+    let run = run_graph(&graph(&[
+        (&[&[0x83, 0xff, 3], &[JA, 17]], &[1, 4]),
+        (&[&[0x83, 0xff, 5], &[JA, 5]], &[2, 3]),
+        (&[&[0x89, 0xf8], &[0xff, 0x24, 0xc2]], &[]),
+        (&[&[0xc7, 0x06, 7, 0, 0, 0], &[0xc3]], &[]),
+        (&[&[0xc3]], &[]),
+    ]));
+    assert!(run.text().contains("= 7;"), "{}", run.text());
 }
