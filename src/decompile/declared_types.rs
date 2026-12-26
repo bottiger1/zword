@@ -71,6 +71,33 @@ pub(super) fn is_integer(ty: &str) -> bool {
             })
 }
 
+/// Whether `value` as a whole is converted to a 64-bit integer:
+/// `(uint64_t)&x`, not `(uint64_t)p + 8`.
+pub(super) fn is_converted_whole(value: &str) -> bool {
+    let value = super::stack_objects::without_comments(value);
+    let Some(operand) = ["(uint64_t)", "(int64_t)"]
+        .iter()
+        .find_map(|cast| value.trim().strip_prefix(cast))
+    else {
+        return false;
+    };
+    // An operator stands between spaces, outside of what is in brackets.
+    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
+    for byte in operand.bytes() {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            _ if quoted => {}
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b' ' if depth == 0 => return false,
+            _ => {}
+        }
+    }
+    !operand.is_empty()
+}
+
 /// Records what the statement or parameter `code` declares, if it does.
 fn declare(code: &str, out: &mut HashMap<String, Option<String>>) {
     let code = code.trim();
@@ -167,6 +194,24 @@ fn parts(text: &str, mark: u8) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_is_an_integer_where_the_whole_is_converted_to_one() {
+        for (value, whole) in [
+            ("(uint64_t)&frame.obj_28", true),
+            ("(uint64_t)f(a, b + 1)", true),
+            ("(uint64_t)main /* inferred function start */", true),
+            ("(uint64_t)\"a \\\" + b\"", true),
+            ("(int64_t)*(int32_t*)(rcx + 8)", true),
+            ("(uint64_t)d + 8", false),
+            ("(uint64_t)c ? d : t", false),
+            ("(uint32_t)n", false),
+            ("(struct Two *)(uint64_t)n", false),
+            ("d", false),
+        ] {
+            assert_eq!(is_converted_whole(value), whole, "{value}");
+        }
+    }
 
     #[test]
     fn each_name_has_the_type_its_declaration_gives_it() {
