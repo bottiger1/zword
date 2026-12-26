@@ -2305,7 +2305,8 @@ fn kept_for_later(
 }
 
 /// The XMM registers after the arguments `args` that this function wrote and
-/// something after the call reads again, where the callee leaves them alone
+/// something after the call reads again, or nothing reads at all, where the
+/// callee leaves them alone
 /// and the list ended before them ([`end_before_untouched`]): the callee may
 /// have parameters it ignores there (`int first(int *p, double x) { return
 /// *p; }`). They join the arguments that are only possible.
@@ -2354,7 +2355,12 @@ fn waiting_numbers(
         let Some((value, lane)) = held else {
             break;
         };
-        if after().is_none_or(|after| after.needed >> 8 & (1 << index) == 0) {
+        // Compiled code writes no register for nothing: a number that no
+        // instruction reads is there for the call.
+        let alone = (site.args.iter())
+            .find(|arg| arg.loc == ArgLoc::Register(var))
+            .is_some_and(|arg| !arg.spare && read_by_nothing(function, arg));
+        if !alone && after().is_none_or(|after| after.needed >> 8 & (1 << index) == 0) {
             break;
         }
         list.push(RecoveredArg {
