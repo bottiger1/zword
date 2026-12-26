@@ -131,9 +131,12 @@ fn variables_copied_to_each_other_are_declared_alike() {
 const QUOTIENTS_DLL: &str = "signed_types/quotients.dll";
 const QUOTIENTS_SO: &str = "signed_types/quotients.so";
 
-/// The debug information of both images into `store`.
-fn load_types(store: &std::path::Path) {
-    for image in [QUOTIENTS_DLL, QUOTIENTS_SO] {
+const PARTS_DLL: &str = "signed_types/parts.dll";
+const PARTS_SO: &str = "signed_types/parts.so";
+
+/// The debug information of `images` into `store`.
+fn load_types(store: &std::path::Path, images: [&str; 2]) {
+    for image in images {
         let file = exports::fixture(image);
         let mut load = std::process::Command::new(env!("CARGO_BIN_EXE_zword"));
         load.env("ZWORD_SYMBOL_PATH", "")
@@ -154,7 +157,7 @@ fn load_types(store: &std::path::Path) {
 fn a_quotient_of_unsigned_numbers_stays_one() {
     let bare = fixtures::Scratch::new("signed_types_quotients");
     let typed = fixtures::Scratch::new("signed_types_quotients_typed");
-    load_types(&typed.0);
+    load_types(&typed.0, [QUOTIENTS_DLL, QUOTIENTS_SO]);
     // The divisors that are declared unsigned: `k`, and `p[2]` where no
     // declaration says that it is an `int`.
     let unsigned = [
@@ -224,13 +227,60 @@ fn a_quotient_of_unsigned_numbers_stays_one() {
 #[test]
 fn a_declared_type_wins_over_one_from_the_reads() {
     let store = fixtures::Scratch::new("signed_types_declared");
-    load_types(&store.0);
+    load_types(&store.0, [QUOTIENTS_DLL, QUOTIENTS_SO]);
     for image in [QUOTIENTS_DLL, QUOTIENTS_SO] {
         for function in ["kind", "slow_kind"] {
             let flags = ["--budget-ms", "600000", "--readable"];
             let text = exports::body(&exports::decompile(&store.0, image, function, &flags));
             let header = format!("int {function}(const int c, const int mask, ");
             assert!(text.contains(&header), "{image}:\n{text}");
+        }
+    }
+}
+
+/// The low 32 bits of a pointer, read with their sign: without debug
+/// information the parameter is the `int32_t` the reads show, and with it a
+/// pointer of which each read says that it takes those bits
+/// (`(int32_t)(uint64_t)whole % 0xf`).
+#[test]
+fn a_pointer_read_as_an_int_keeps_the_conversion() {
+    let store = fixtures::Scratch::new("signed_types_parts");
+    load_types(&store.0, [PARTS_DLL, PARTS_SO]);
+    for image in [PARTS_DLL, PARTS_SO] {
+        for (function, declared) in [
+            ("rest_of", "void *whole"),
+            ("quotient_of", "Part *whole"),
+            ("near", "const char *whole"),
+            ("limited", "void *whole"),
+            ("of_function", "*whole)(int)"),
+            ("of_table", "Part **whole"),
+            ("through", "Part &whole"),
+            ("widened", "int *whole"),
+            ("kept", "void *whole"),
+            ("handed", "void *whole"),
+        ] {
+            // The inferred arguments of the call stand in the way of the
+            // prototype there.
+            if function == "handed" && image == PARTS_SO {
+                continue;
+            }
+            for view in [&[][..], &["--readable"]] {
+                let flags = [&["--budget-ms", "600000"], view].concat();
+                let text = exports::body(&exports::decompile(&store.0, image, function, &flags));
+                let shown = format!("{image} {function} {view:?}:\n{text}");
+                let at = text.find(declared).unwrap_or_else(|| panic!("{shown}")) + declared.len();
+                let mut reads = 0;
+                for (read, name) in text[at..].match_indices("whole") {
+                    // A sum cut to 32 bits, for which its sign is nothing.
+                    if text[at + read + name.len()..].starts_with(" + ") {
+                        continue;
+                    }
+                    let before = text[at..at + read].trim_end_matches('&');
+                    assert!(before.ends_with("(int32_t)(uint64_t)"), "{shown}");
+                    reads += 1;
+                }
+                assert!(reads > 0, "{shown}");
+            }
         }
     }
 }

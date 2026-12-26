@@ -4311,6 +4311,13 @@ impl Context<'_> {
                 // Only a typed variable gets a name here.
                 _ if own && self.vars.contains_key(original) => {
                     let shown = self.display(original);
+                    // A pointer the text declares as a number narrower than
+                    // an address stands for those bits alone, wherever it
+                    // is read.
+                    if let Some(edit) = self.part_use(text, start, original, &shown) {
+                        edits.push(edit);
+                        continue;
+                    }
                     // A pointer the text computes with (`p + k`, `p[k]`,
                     // `*p`, `p++`): the type it is shown with would step
                     // by its own element, so it is cast back to the type
@@ -6316,6 +6323,69 @@ impl Context<'_> {
             start,
             end,
             text,
+            kind: "parameter",
+            was: ident.to_owned(),
+        })
+    }
+
+    /// The edit that shows the parameter `ident` at `start` of `text`, which
+    /// the stored text declares as a number narrower than an address
+    /// (`int32_t`) and the header shown as something that is no number, as
+    /// that number: `(int32_t)(uint64_t)p`. Every number is [`Self::integer_use`]'s.
+    fn part_use(&self, text: &str, start: usize, ident: &str, shown: &str) -> Option<LineEdit> {
+        if !self.own_declaration(ident) {
+            return None;
+        }
+        let spelled = self.stored_params.get(ident)?;
+        if !matches!(self.read_of(spelled), Some(Read::Integer { .. }))
+            || cast_size(spelled)? >= self.abi.pointer_size.into()
+        {
+            return None;
+        }
+        let pointer = match self.strip(&self.vars.get(ident)?.ty) {
+            Ty::Base { .. }
+            | Ty::Named {
+                kind: DefKind::Enum,
+                ..
+            } => return None,
+            Ty::Pointer { .. } => true,
+            _ => false,
+        };
+        let end = start + ident.len();
+        let before = &text[..start];
+        // The operand of `&` is the object: its low bytes are the number.
+        let object = before.ends_with('&') && !before.ends_with("&&");
+        let assigned = text[end..]
+            .strip_prefix(" = ")
+            .is_some_and(|_| before.trim().is_empty());
+        if object {
+            return None;
+        }
+        let shown = if pointer_use(text, start, end) == Some(PointerUse::Updated) {
+            format!("(*({spelled} *)&{shown})")
+        } else if assigned || !pointer {
+            format!("*({spelled} *)&{shown}")
+        } else {
+            // A conversion to no more bits stands in front already.
+            let cut = before.strip_suffix(')').is_some_and(|before| {
+                before.rsplit_once('(').is_some_and(|(_, cast)| {
+                    cast != "bool"
+                        && matches!(self.read_of(cast), Some(Read::Integer { .. }))
+                        && cast_size(cast) <= cast_size(spelled)
+                })
+            });
+            let part = if cut {
+                String::new()
+            } else {
+                format!("({spelled})")
+            };
+            let address = 8 * self.abi.pointer_size;
+            format!("{part}(uint{address}_t){shown}")
+        };
+        Some(LineEdit {
+            start,
+            end,
+            text: shown,
             kind: "parameter",
             was: ident.to_owned(),
         })

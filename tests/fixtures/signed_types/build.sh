@@ -11,13 +11,15 @@ cl /nologo /c /O2 /GS- /Brepro /Fosigned.obj signed.cpp
 link /nologo /DLL /NOENTRY /NODEFAULTLIB /INCREMENTAL:NO /OPT:NOICF /OPT:NOREF \
     /Brepro /OUT:signed.dll signed.obj
 rm -f signed.obj signed.lib signed.exp
-# The same two compilers, with their debug information (quotients.pdb; DWARF
-# in quotients.so).
-g++-13 -O2 -g -gno-record-gcc-switches -ffile-prefix-map="$here=." -fPIC \
-    -fvisibility=hidden -fno-tree-vectorize -shared -nostdlib \
-    -Wl,--build-id -o quotients.so quotients.cpp
-cl /nologo /c /O2 /GS- /Z7 /Brepro /Foquotients.obj quotients.cpp
-link /nologo /DLL /NOENTRY /NODEFAULTLIB /INCREMENTAL:NO /OPT:NOICF /OPT:NOREF \
-    /Brepro /DEBUG:FULL /PDB:quotients.pdb /PDBALTPATH:quotients.pdb \
-    /OUT:quotients.dll quotients.obj
-rm -f quotients.obj quotients.lib quotients.exp
+# The same two compilers, with their debug information (a .pdb; DWARF in the
+# .so).
+for name in quotients parts; do
+    g++-13 -O2 -g -gno-record-gcc-switches -ffile-prefix-map="$here=." -fPIC \
+        -fvisibility=hidden -fno-tree-vectorize -shared -nostdlib \
+        -Wl,--build-id -o $name.so $name.cpp
+    cl /nologo /c /O2 /GS- /Z7 /Brepro /Fo$name.obj $name.cpp
+    link /nologo /DLL /NOENTRY /NODEFAULTLIB /INCREMENTAL:NO /OPT:NOICF \
+        /OPT:NOREF /Brepro /DEBUG:FULL /PDB:$name.pdb /PDBALTPATH:$name.pdb \
+        /OUT:$name.dll $name.obj
+    rm -f $name.obj $name.lib $name.exp
+done
