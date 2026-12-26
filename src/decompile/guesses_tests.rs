@@ -962,3 +962,35 @@ fn pointers_only_an_address_names_are_declared_together() {
         "{text}"
     );
 }
+
+/// A mark in a tail that is written twice is there twice.
+#[test]
+fn marks_in_copied_lines_are_counted() {
+    let mut lines: Vec<String> = "uint32_t f(uint32_t a, uint32_t b) {
+    if (a == 0) {
+        if (b == 0) goto L_10;
+        g(1);
+        h(1);
+        return 1;
+    } else {
+        h(2);
+    L_10:
+        k(a) /*~*/;
+    }
+    return 0;
+}"
+    .lines()
+    .map(str::to_owned)
+    .collect();
+    let mut prior = Guesses::default();
+    prior.add(Candidate::LikelyVoid, 1);
+    apply(&mut lines, true, &prior);
+    let text = lines.join("\n");
+    assert!(!text.contains("goto"), "{text}");
+    assert_eq!(
+        lines[0],
+        "// guesses: 2 marked /*~*/ (likely void 1, in copied lines 1)"
+    );
+    // The count itself and the marks.
+    assert_eq!(text.matches("/*~*/").count(), 1 + 2, "{text}");
+}

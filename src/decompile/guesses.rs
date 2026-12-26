@@ -303,6 +303,9 @@ pub struct Guesses {
     /// The parameters that are references by their type
     /// ([`Self::with_references`]).
     references: Vec<String>,
+    /// Marks in lines the view shows more than once
+    /// ([`super::tail_copies`]). Only the count line says it.
+    written_again: usize,
 }
 
 impl Guesses {
@@ -373,9 +376,14 @@ impl Guesses {
             .filter(|(candidate, _)| **candidate != unmarked)
             .map(|(candidate, count)| format!("{} {count}", candidate.label()))
             .collect();
+        let again = self.written_again;
+        let (total, again) = match again {
+            0 => (total, String::new()),
+            _ => (total + again, format!(", in copied lines {again}")),
+        };
         Some(format!(
             "// guesses: {total} marked {MARKER} ({})",
-            parts.join(", ")
+            parts.join(", ") + &again
         ))
     }
 }
@@ -494,7 +502,12 @@ pub fn apply_framed_with(
             stack.is_none_or(|stack| stack.guarded),
         );
         join_unnamed(lines);
+        let marks = |lines: &[String]| -> usize {
+            lines.iter().map(|line| line.matches(MARKER).count()).sum()
+        };
+        let before = marks(lines);
         super::tail_copies::apply(lines);
+        guesses.written_again = marks(lines).saturating_sub(before);
     }
     for name in written {
         if let Some(at) = declaration(lines)

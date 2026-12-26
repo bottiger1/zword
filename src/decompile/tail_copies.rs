@@ -42,6 +42,8 @@ const MAX_GROWTH: usize = 20;
 /// Jumps of a function that is looked at, and its lines.
 const MAX_JUMPS: usize = 64;
 const MAX_LINES: usize = 4_000;
+/// Lines looked at for all jumps, each of which may look at every other.
+const MAX_WORK: usize = 1_500_000;
 const MAX_DEPTH: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,12 +123,13 @@ fn rewritten(header: &str, lines: &[String]) -> Option<Vec<String>> {
     let total: usize = jumps.values().sum();
     if total == 0
         || total > MAX_JUMPS
+        || total * total * lines.len() > MAX_WORK
         || labels.len() != jumps.len()
         || !labels.iter().all(|label| jumps.contains_key(label))
     {
         return None;
     }
-    let void = header.starts_with("void ");
+    let void = gives_nothing(header);
     let most = lines.len() + MAX_GROWTH.max(lines.len() / 4);
     // Each round takes one jump out and writes none.
     for _ in 0..total {
@@ -146,6 +149,17 @@ fn rewritten(header: &str, lines: &[String]) -> Option<Vec<String>> {
         }
     }
     None
+}
+
+/// Whether a function declared as `header` gives nothing: `void f(..)`, not
+/// `void *f(..)` or `void (*f(..))(..)`.
+fn gives_nothing(header: &str) -> bool {
+    // (`void /*~*/ f(..)`)
+    let header = code(header);
+    (header.strip_prefix("void ")).is_some_and(|rest| {
+        rest.trim_start()
+            .starts_with(|c: char| c.is_ascii() && ident_byte(c as u8))
+    })
 }
 
 /// The label a statement jumps to.
@@ -495,6 +509,10 @@ fn leaves(list: &[Item]) -> bool {
     match list.iter().rfind(|item| !remark(item)) {
         Some(Item::Line(text)) => {
             word(text, "return")
+                // `f(1); return;`, and calls control does not come back from.
+                || text.ends_with("; return;")
+                || text == "__no_fallthrough();"
+                || text == "__trap();"
                 || word(text, "break")
                 || word(text, "continue")
                 || jump(text).is_some()

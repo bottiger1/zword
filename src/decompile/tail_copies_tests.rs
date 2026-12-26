@@ -521,3 +521,75 @@ fn a_text_without_a_jump_is_the_same() {
     guesses::apply(&mut lines, true, &guesses::Guesses::default());
     assert_eq!(lines, function(INT, text));
 }
+
+/// `void *` is a value, and a call that does not come back ends a path.
+#[test]
+fn a_function_that_gives_a_pointer_has_no_bare_return() {
+    let body = "
+    if (a == 1) {
+        g(1);
+        while (g(b) != 0) {
+            if (h(b) != 0) goto L_10;
+        }
+        return 4;
+    } else {
+        g(2);
+    L_10:
+        k(b);
+    }
+    TAIL
+";
+    for header in [
+        "void *f(uint32_t a, uint32_t b) {",
+        "void **__fastcall f(uint32_t a, uint32_t b) {",
+        "void (*f(uint32_t a, uint32_t b))(int) {",
+    ] {
+        stays(header, &body.replace("TAIL", "h(a);"));
+    }
+    for (end, copy) in [
+        ("__no_fallthrough();", "__no_fallthrough();"),
+        ("h(a); return;", "h(a); return;"),
+        ("h(a);", "h(a);\n                return;"),
+    ] {
+        becomes(
+            "void /*~*/ f(uint32_t a, uint32_t b) {",
+            &body.replace("TAIL", end),
+            &body
+                .replace("TAIL", end)
+                .replace("    L_10:\n", "")
+                .replace(
+                    " goto L_10;",
+                    &format!(" {{\n                k(b);\n                {copy}\n            }}"),
+                ),
+        );
+    }
+}
+
+/// The longest texts with the most jumps the rule looks at.
+#[test]
+fn the_worst_texts_take_no_time() {
+    for jumps in [8, 19, 29, 64] {
+        let lines = (super::MAX_WORK / jumps / jumps).min(super::MAX_LINES);
+        let lines = lines.saturating_sub(4 * jumps + 16);
+        let mut body = String::from("\n");
+        for at in 0..jumps {
+            body.push_str(&format!("    if (g({at}) == 0) goto L_{at};\n"));
+        }
+        for line in 0..lines {
+            body.push_str(&format!("    v{line} = g(v{line}, b) + 4;\n"));
+        }
+        body.push_str("    return 1;\n");
+        for at in 0..jumps {
+            // Only the first stays, which is found out last.
+            let tail = if at == 0 { 7 } else { 1 };
+            body.push_str(&format!("L_{at}:\n"));
+            body.push_str(&"    k(a);\n".repeat(tail));
+            body.push_str("    return 2;\n");
+        }
+        let mut text = function(INT, &body);
+        let start = std::time::Instant::now();
+        apply(&mut text);
+        println!("{} lines {jumps} jumps {:?}", text.len(), start.elapsed());
+        assert!(start.elapsed().as_secs() < 5);
+    }
+}
