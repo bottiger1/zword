@@ -2679,6 +2679,29 @@ fn a_pointer_read_as_another_class_keeps_its_address() {
                 ),
                 ("element", "] = (struct Tag *)(void *)d;"),
                 ("read_twice", "over((struct Tag *)(void *)h->vw)"),
+                // A letter the text escapes is one of the name.
+                ("letter_first", r"cach\u{e9}(h)->t = t;"),
+                ("letter_second", r"cach\u{e9}(h)->w = d;"),
+                (
+                    "letter_moved",
+                    r"cach\u{e9}(h)->t = (struct Tag *)(void *)d;",
+                ),
+                (
+                    "letter_given",
+                    r"use_tag((const struct Tag *)(void *)id\u{e9}(d))",
+                ),
+                (
+                    "letter_back",
+                    r"use_tag((const struct Tag *)(void *)id\u{e9}((struct Two *)(void *)t))",
+                ),
+                ("letter_names", r"->cl\u{e9} = (struct Tag *)(void *)na"),
+                (
+                    "letter_member",
+                    r"use_two((struct Two *)(void *)c->cl\u{e9})",
+                ),
+                ("letter_class", " *)(void *)t)"),
+                // The base begins the class.
+                ("wide_given", "use_wide(v)"),
             ],
         );
         // The third, the seventh and the ninth; the object is at its start.

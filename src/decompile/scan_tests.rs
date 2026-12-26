@@ -209,3 +209,19 @@ fn called(names: impl Iterator<Item = String>) {
         }
     }
 }
+
+/// The bytes of a name from either end, and the braces that are none of one.
+#[test]
+fn a_name_is_as_long_from_its_end_as_from_its_start() {
+    use super::scan::{in_name, name_end, name_start};
+    let text = r"if (a) {\u{e9}t\u{65e5}x2} \{ab} u{1}";
+    let bytes = text.as_bytes();
+    let (from, to) = (8, 25);
+    assert_eq!(&text[from..to], r"\u{e9}t\u{65e5}x2");
+    assert_eq!(name_end(bytes, from), to);
+    assert_eq!(name_start(bytes, to), from);
+    assert!(!in_name(bytes, 7) && !in_name(bytes, to));
+    let braces = (to..text.len()).filter(|at| matches!(bytes[*at], b'{' | b'}'));
+    assert!(braces.into_iter().all(|at| !in_name(bytes, at)));
+    assert_eq!(name_end(bytes, bytes.len()), bytes.len());
+}

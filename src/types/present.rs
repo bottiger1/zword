@@ -88,6 +88,7 @@ use crate::{
     classes::fields,
     decompile::{
         SourceLine, argument_losses, guesses,
+        scan::{in_name, name_end, name_start},
         tokens::{EntityRef, TokenKind},
     },
 };
@@ -11742,9 +11743,9 @@ const INTEGER_CAST: &str = "(uint64_t)";
 /// Where the call starts whose callee's name is at `name`: `Cls::f(...)`
 /// with its class.
 fn call_start(text: &str, name: usize) -> usize {
-    let start = text[..name]
-        .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '~'))
-        .len();
+    let bytes = text.as_bytes();
+    let part = |at: &usize| in_name(bytes, *at) || matches!(bytes[*at], b':' | b'~');
+    let start = name - (0..name).rev().take_while(part).count();
     if text[start..name].contains("::") {
         start
     } else {
@@ -11762,8 +11763,7 @@ fn unary_star(text: &str) -> bool {
         return false;
     }
     let rest = rest.trim_end();
-    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let name = &rest[rest.trim_end_matches(word).len()..];
+    let name = &rest[name_start(rest.as_bytes(), rest.len())..];
     matches!(name, "" | "return" | "else" | "do" | "case")
 }
 

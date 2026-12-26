@@ -778,8 +778,7 @@ impl Context<'_> {
 
     /// The type of the variable `text` begins with, and what follows it.
     fn variable<'t>(&self, text: &'t str) -> Option<(Ty, &'t str)> {
-        let length = text.bytes().take_while(|&b| word(b.into())).count();
-        let (name, rest) = text.split_at(length);
+        let (name, rest) = text.split_at(name_end(text.as_bytes(), 0));
         let mut found = self
             .vars
             .iter()
@@ -799,7 +798,6 @@ impl Context<'_> {
     /// [`Self::place_from`], with the qualifiers the place has as C++ writes
     /// it: its own and those of what it is a part of.
     fn written_from(&self, mut ty: Ty, mut rest: &str) -> Option<Written> {
-        let word = |b: u8| word(b.into());
         let known = |ty: &Ty| match self.qualifiers(ty) {
             Some((constant, volatile)) => (Some(constant), volatile),
             None => (None, false),
@@ -829,7 +827,7 @@ impl Context<'_> {
             } else {
                 rest = rest.strip_prefix('.')?;
             }
-            let length = rest.bytes().take_while(|&b| word(b)).count();
+            let length = name_end(rest.as_bytes(), 0);
             let member = self.member_named(&self.aggregate(&ty)?, &rest[..length], 0)?;
             ty = member;
             // A member of a `const` object is one unless it is `mutable`,
@@ -853,7 +851,11 @@ impl Context<'_> {
     /// The type of the member of `def` called `name`, or of the one base
     /// that has it. A bit-field has none of its own.
     fn member_named(&self, def: &TypeDef, name: &str, depth: usize) -> Option<Ty> {
-        if let Some(field) = def.fields.iter().find(|field| field.name == name) {
+        if let Some(field) = def
+            .fields
+            .iter()
+            .find(|field| crate::ident::display(&field.name) == name)
+        {
             return field.bits.is_none().then(|| field.ty.clone());
         }
         if depth > 16 {

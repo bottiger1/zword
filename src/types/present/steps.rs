@@ -9,7 +9,7 @@
 use super::references::{Shown, shown};
 use super::{
     Context, DefKind, INTEGER_CAST, LineEdit, SourceLine, Ty, TypeDef, call_arguments, called,
-    unary_star,
+    in_name, name_end, name_start, unary_star,
 };
 use crate::types::c::{self, Resolver};
 use crate::types::operand;
@@ -23,6 +23,18 @@ struct Call {
     from: usize,
     open: usize,
     ret: Option<Ty>,
+}
+
+/// What one class is to another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Base {
+    /// A base that begins it.
+    Begins,
+    /// A base behind its start.
+    Behind,
+    /// Maybe a virtual base, of which the types say nothing.
+    Hidden,
+    Not,
 }
 
 /// A span of the text that is given to a place of the type.
@@ -168,9 +180,9 @@ impl Context<'_> {
     /// its name where it declares it.
     fn stored_as(&self, code: &str, from: usize, to: usize, calls: &[Call]) -> Option<Ty> {
         let left = code[from..to].trim();
-        let name = left.rfind(|c| !word(c)).map_or(0, |at| at + 1);
+        let name = name_start(left.as_bytes(), left.len());
         let before = left[..name].trim_end();
-        let declared = before.ends_with(word)
+        let declared = name_start(before.as_bytes(), before.len()) < before.len()
             || before.ends_with('>') && !before.ends_with("->")
             || before.ends_with('*') && !unary_star(before);
         if declared {
@@ -241,7 +253,10 @@ impl Context<'_> {
                 .flatten();
         }
         let found = self.place(text).or_else(|| {
-            let end = text.find(|c| !word(c) && c != ':').unwrap_or(text.len());
+            let bytes = text.as_bytes();
+            let end = (0..bytes.len())
+                .find(|at| !in_name(bytes, *at) && bytes[*at] != b':')
+                .unwrap_or(text.len());
             let named = self.labelled();
             let mut named = named.iter().filter(|(_, name)| *name == text[..end]);
             let (address, _) = named.next()?;
@@ -419,18 +434,22 @@ impl Context<'_> {
     /// it to a pointer `to`: one to a base that does not begin the class, or that
     /// may be a virtual one, of which the types say nothing.
     fn steps(&self, from: &Ty, to: &Ty) -> bool {
-        self.is_behind(from, to).unwrap_or(true)
+        match self.base(from, to) {
+            Base::Behind => true,
+            // What begins another class has no base, virtual or not, of it.
+            Base::Hidden => self.base(to, from) != Base::Begins,
+            Base::Begins | Base::Not => false,
+        }
     }
 
     /// Whether C++ makes another address of a pointer in either direction: a
     /// cast back to the class takes off the offset of the base.
     fn moved(&self, from: &Ty, to: &Ty) -> bool {
-        self.steps(from, to) || self.is_behind(to, from) == Some(true)
+        self.steps(from, to) || self.base(to, from) == Base::Behind
     }
 
-    /// Whether the class `to` points to is a base of the one `from` points
-    /// to, behind its start; None where it may be a virtual one.
-    fn is_behind(&self, from: &Ty, to: &Ty) -> Option<bool> {
+    /// What the class `to` points to is to the one `from` points to.
+    fn base(&self, from: &Ty, to: &Ty) -> Base {
         let class = |ty: &Ty| match self.strip(ty) {
             Ty::Pointer {
                 to,
@@ -443,10 +462,10 @@ impl Context<'_> {
             _ => None,
         };
         let (Some(from), Some(to)) = (class(from), class(to)) else {
-            return Some(false);
+            return Base::Not;
         };
         if from == to {
-            return Some(false);
+            return Base::Not;
         }
         let mut open = vec![(from, 0u64)];
         let mut seen = 0;
@@ -454,7 +473,7 @@ impl Context<'_> {
         while let Some((class, at)) = open.pop() {
             seen += 1;
             if seen > MAX_CLASSES {
-                return Some(true);
+                return Base::Behind;
             }
             let Some(def) = self.aggregate(&class) else {
                 continue;
@@ -469,18 +488,18 @@ impl Context<'_> {
                 if base != to {
                     open.push((base, at));
                 } else if at != 0 {
-                    return Some(true);
+                    return Base::Behind;
                 } else {
                     found = true;
                 }
             }
         }
-        (found || !hidden).then_some(false)
+        match (found, hidden) {
+            (true, _) => Base::Begins,
+            (_, true) => Base::Hidden,
+            _ => Base::Not,
+        }
     }
-}
-
-fn word(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
 }
 
 /// How much of `text` is a conversion an edit writes together with the name
@@ -502,17 +521,21 @@ fn converted(text: &str) -> usize {
 }
 
 /// The expression around `at`: up to the bracket it is in, a `;`, a brace or
-/// a comma.
+/// a comma. The braces of a letter of a name (`\u{e9}`) are none.
 fn region(code: &str, at: usize) -> (usize, usize) {
     let bytes = code.as_bytes();
-    let ends = |byte: u8| matches!(byte, b';' | b',' | b'{' | b'}');
+    let ends = |at: usize| match bytes[at] {
+        b';' | b',' => true,
+        b'{' | b'}' => !in_name(bytes, at),
+        _ => false,
+    };
     let (mut from, mut depth) = (at, 0usize);
     while from > 0 {
         match bytes[from - 1] {
             b')' | b']' => depth += 1,
             b'(' | b'[' if depth == 0 => break,
             b'(' | b'[' => depth -= 1,
-            byte if depth == 0 && ends(byte) => break,
+            _ if depth == 0 && ends(from - 1) => break,
             _ => {}
         }
         from -= 1;
@@ -523,7 +546,7 @@ fn region(code: &str, at: usize) -> (usize, usize) {
             b'(' | b'[' => depth += 1,
             b')' | b']' if depth == 0 => break,
             b')' | b']' => depth -= 1,
-            byte if depth == 0 && ends(byte) => break,
+            _ if depth == 0 && ends(to) => break,
             _ => {}
         }
         to += 1;
@@ -604,18 +627,17 @@ fn unary_end(code: &str, mut at: usize) -> Option<usize> {
     while matches!(bytes.get(at), Some(b'&' | b'*')) {
         at += 1;
     }
-    let first = *bytes.get(at)?;
-    if first == b'(' {
+    if *bytes.get(at)? == b'(' {
         let end = close(at)?;
         // Another conversion, or a group.
         let next = bytes.get(end).copied().unwrap_or(b';');
-        if word(next.into()) || matches!(next, b'(' | b'&' | b'*') {
+        if in_name(bytes, end) || matches!(next, b'(' | b'&' | b'*') {
             return unary_end(code, end);
         }
         at = end;
-    } else if word(first.into()) {
+    } else if in_name(bytes, at) {
         while at < bytes.len()
-            && (word(bytes[at].into()) || code[at..].starts_with("::") || bytes[at - 1] == b':')
+            && (in_name(bytes, at) || code[at..].starts_with("::") || bytes[at - 1] == b':')
         {
             at += if bytes[at] == b':' { 2 } else { 1 };
         }
@@ -627,7 +649,7 @@ fn unary_end(code: &str, mut at: usize) -> Option<usize> {
             Some(b'(' | b'[') => at = close(at)?,
             Some(b'.') => at += 1,
             Some(b'-') if bytes.get(at + 1) == Some(&b'>') => at += 2,
-            Some(&byte) if word(byte.into()) => at += 1,
+            Some(_) if in_name(bytes, at) => at = name_end(bytes, at),
             _ => return Some(at),
         }
     }
@@ -664,6 +686,10 @@ mod tests {
             ("((struct T *)d)->m == 2", "((struct T *)d)->m"),
             ("d", "d"),
             ("(d)", "(d)"),
+            (
+                r"&n\u{e9}::f\u{e9}(a)->m\u{ef}n + 1",
+                r"&n\u{e9}::f\u{e9}(a)->m\u{ef}n",
+            ),
         ] {
             let end = unary_end(code, 0);
             assert_eq!(end.map(|end| &code[..end]), Some(operand), "{code}");
@@ -695,5 +721,8 @@ mod tests {
         }
         let code = "f(a[1, 2] = b, c); g()";
         assert_eq!(region(code, 10), (2, 13));
+        let code = r"{ cach\u{e9}(h)->t = \u{e9}t; }";
+        assert_eq!(region(code, 19), (1, 28));
+        assert_eq!(&code[1..28], r" cach\u{e9}(h)->t = \u{e9}t");
     }
 }
