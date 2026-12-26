@@ -26,6 +26,9 @@
 //!   `v1 - c > 8`. All wrap at the width of `v1`, so no two labels become
 //!   one; a range that would wrap keeps the labels as they are. The same of
 //!   `switch (x - c)`, where no label leaves an `int`.
+//! * [`bare_selectors`]: `switch ((uint64_t)(int32_t)v1)` of a variable of 32
+//!   bits is `switch (v1)`, where no label leaves an `int`: a number that is
+//!   negative or above is none of the labels, extended or not.
 //!
 //! No guess: the text computes the same.
 
@@ -603,6 +606,39 @@ fn moved_inline(body: &[String], switch: &Switch) -> Option<Edits> {
         }
     })?);
     Some(edits)
+}
+
+/// Leaves out the conversion to 64 bits of a variable of 32 bits a `switch`
+/// reads.
+pub(super) fn bare_selectors(lines: &mut [String]) {
+    let mut types = None;
+    for head in 0..lines.len() {
+        let Some(name) = lines[head]
+            .trim_start()
+            .strip_prefix("switch (")
+            .and_then(|rest| rest.strip_suffix(") {"))
+            .and_then(|selector| {
+                let wide = ["(uint64_t)", "(int64_t)"];
+                let rest = wide.iter().find_map(|wide| selector.strip_prefix(wide))?;
+                Some(rest.strip_prefix("(int32_t)").unwrap_or(rest))
+            })
+            .filter(|name| !name.is_empty() && name.bytes().all(ident_byte))
+        else {
+            continue;
+        };
+        let types = types.get_or_insert_with(|| super::declared_types::declared_types(lines));
+        let narrow = (types.get(name).and_then(Option::as_ref))
+            .is_some_and(|ty| matches!(ty.as_str(), "int32_t" | "uint32_t"));
+        let Some(switch) = switch_at(lines, head).filter(|_| narrow) else {
+            continue;
+        };
+        let small = |group: &Group| {
+            (group.labels.iter().flatten()).all(|&(_, last)| last <= i32::MAX as u64)
+        };
+        if switch.groups.iter().all(small) {
+            lines[head] = format!("{}switch ({name}) {{", " ".repeat(switch.indent));
+        }
+    }
 }
 
 /// `line`, whose code names the unsigned `name` only where it compares it

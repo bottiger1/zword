@@ -12,6 +12,7 @@ fn written(text: &str) -> String {
         .map(str::to_owned)
         .collect();
     as_written(&mut lines);
+    bare_selectors(&mut lines);
     lines[1..lines.len() - 1].join("\n")
 }
 
@@ -532,4 +533,40 @@ fn a_label_in_an_arm_does_not_hide_the_switch() {
         return 0;
     }"
     );
+}
+
+/// `switch (kind)` of an `int` the code sign-extends for its table. A label
+/// above an `int` is a value the extended number has and the `int` has not; a
+/// variable of another width is another number.
+#[test]
+fn the_extended_value_of_an_int_needs_no_conversion() {
+    let text = |declared: &str, selector: &str, label: &str| {
+        format!(
+            "    {declared} v1 = sub_1000(rcx);
+    switch ({selector}) {{
+    case 0: case 2:
+        return 1;
+    case {label}:
+        return 7;
+    }}
+    return 3;"
+        )
+    };
+    for declared in ["int32_t", "uint32_t"] {
+        for selector in ["(uint64_t)(int32_t)v1", "(uint64_t)v1", "(int64_t)v1"] {
+            for label in ["5", "8 ... 0x7fffffff"] {
+                assert_eq!(
+                    written(&text(declared, selector, label)),
+                    text(declared, "v1", label)
+                );
+            }
+            stays(&text(declared, selector, "0xffffffff"));
+            stays(&text(declared, selector, "8 ... 0x80000000"));
+        }
+    }
+    for declared in ["uint64_t", "uint8_t", "struct Id"] {
+        stays(&text(declared, "(uint64_t)(int32_t)v1", "5"));
+    }
+    stays(&text("int32_t", "(uint64_t)(int32_t)(v1 + 1)", "5"));
+    stays(&text("int32_t", "(uint64_t)(uint8_t)v1", "5"));
 }

@@ -293,3 +293,14 @@ fn a_received_number_is_named_beside_a_leftover() {
     let text = exports::body(&output);
     assert!(text.contains("(rcx, /*?*/ v1 /* or xmm1 */, "), "{text}");
 }
+
+/// The `int` a table is indexed with is sign-extended in the code: the labels
+/// are 0 to 12, which its 32 bits are too.
+#[test]
+fn a_switch_reads_the_int_itself() {
+    let store = fixtures::Scratch::new("float_results_switch");
+    let answer = exports::decompile(&store.0, IMAGE, "make_shape", &["--readable"]);
+    let text = exports::body(&answer);
+    assert!(text.contains("    switch (v1) {"), "{text}");
+    assert!(text.contains("int32_t v1 = rdx->field_8;"), "{text}");
+}
