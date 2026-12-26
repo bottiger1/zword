@@ -105,3 +105,26 @@ fn an_int_member_of_a_local_is_given_as_it_is() {
         }
     }
 }
+
+/// `*p`, `p[1]` and `s->hits` of an `int` stored to an `int`: the product, the
+/// shift and the negation of the source are of `unsigned`.
+#[test]
+fn what_an_int_pointer_leads_to_wraps() {
+    let functions = [
+        "product", "element", "shifted", "negated", "member", "square",
+    ];
+    for (function, text) in texts("wraps", &functions) {
+        let wanted: &[&str] = match function.as_str() {
+            "product" => &["g_sum = *p * 0x14a117b5u;"],
+            "element" => &["g_sum = p[1] * 0x14a117b5u;"],
+            "shifted" => &["g_sum = (uint32_t)*p << 7;"],
+            "negated" => &["g_sum = 0u - *p;", "g_sum = -(uint32_t)*p;"],
+            "member" => &["g_sum = s->hits * 0x14a117b5u;"],
+            _ => &["uint32_t v1 = *p;", "g_sum = *p * (uint32_t)*p;"],
+        };
+        assert!(
+            wanted.iter().any(|wanted| text.contains(wanted)),
+            "{function}:\n{text}"
+        );
+    }
+}

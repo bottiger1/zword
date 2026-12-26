@@ -1466,7 +1466,7 @@ impl<'l> Writer<'l> {
                 self.retyped(one) || self.retyped(two)
             }
             Kind::Choice(_, one, two) => self.retyped(one) || self.retyped(two),
-            Kind::Path(_) => signed,
+            Kind::Path(_) | Kind::Unary(b'*', _) => signed,
             Kind::Name => {
                 let name = self.text(node);
                 signed && (self.wrapping.contains(name) || !self.declares.contains_key(name))
@@ -1495,6 +1495,10 @@ impl<'l> Writer<'l> {
             }
             Kind::Number(value) => value < 1 << 31,
             Kind::Path(_) => of(self.shown(node)),
+            // `*p` as `p[1]`: of a variable declared a pointer.
+            Kind::Unary(b'*', pointer) if matches!(self.node(pointer).kind, Kind::Name) => {
+                of(self.node(node).ty)
+            }
             Kind::Name => match self.now.get(self.text(node)) {
                 Some(now) => of(Type::Int(*now)),
                 None => !self.used.contains(self.text(node)) && of(self.node(node).ty),
@@ -2382,6 +2386,37 @@ mod tests {
         ] {
             let line = format!("    {line}");
             assert_eq!(said(&line, k).trim(), expected, "{line}");
+        }
+    }
+
+    /// `*p` of an `int *` is a number as `p[1]` is: `imul`, `shl` and `neg`
+    /// wrap, and the `int` they are written to asks for no conversion that
+    /// says so. A sum of nothing but `int` may be the signed one it reads as.
+    #[test]
+    fn what_a_pointer_leads_to_wraps_as_an_element_does() {
+        for (line, expected) in [
+            ("g_n = *p * 0x14a1;", "g_n = *p * 0x14a1u;"),
+            ("g_n = p[1] * 0x14a1;", "g_n = p[1] * 0x14a1u;"),
+            ("s->n = *p * *p;", "s->n = *p * (uint32_t)*p;"),
+            ("g_n = *p * 3 + s->n;", "g_n = *p * 3u + s->n;"),
+            ("g_n = *p << 3;", "g_n = (uint32_t)*p << 3;"),
+            ("g_n = -*p;", "g_n = -(uint32_t)*p;"),
+            ("s->u = *p + 1;", "s->u = *p + 1u;"),
+            ("return *p * 3;", "return *p * 3u;"),
+            ("g_n = *(int32_t*)p * 3;", "g_n = *(int32_t*)p * 3u;"),
+            ("g_n = *p + 1;", "g_n = *p + 1;"),
+            ("g_n = *p - s->n;", "g_n = *p - s->n;"),
+            ("g_n = *q * 3;", "g_n = *q * 3;"),
+        ] {
+            let now = settled(
+                "int",
+                &[
+                    "    int32_t *p = s->p;",
+                    "    uint32_t *q = s->q;",
+                    &format!("    {line}"),
+                ],
+            );
+            assert_eq!(now[2].trim(), expected, "{line}");
         }
     }
 
