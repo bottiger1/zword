@@ -20,7 +20,8 @@
 //!   nothing of the operation, which wraps in the code. The one exception is
 //!   a sum or a difference whose operands are all declared signed, given
 //!   whole to a place declared signed of the same width: `s->n = s->n + 1;`,
-//!   `return n + 1;`, `f(n + 1)`, `int32_t v1 = n + 1;`;
+//!   `return n + 1;`, `f(n + 1)`, `int32_t v1 = n + 1;`. `0 - n` is none:
+//!   it is how the text negates, and wraps where `n` is the least number;
 //! - what is not read here (a pointer, a `bool`, a floating-point number, a
 //!   call's result) keeps every conversion around it.
 //!
@@ -1478,6 +1479,8 @@ impl<'l> Writer<'l> {
             {
                 self.signed_sum(inner, to)
             }
+            // `0 - n` is what the code negates, no difference of the source.
+            Kind::Binary("-", one, _) if self.zero(one) => false,
             Kind::Binary("+" | "-", one, two) => {
                 self.signed_sum(one, to) && self.signed_sum(two, to)
             }
@@ -1487,6 +1490,15 @@ impl<'l> Writer<'l> {
                 Some(now) => of(Type::Int(*now)),
                 None => of(self.node(node).ty),
             },
+            _ => false,
+        }
+    }
+
+    /// Whether `node` is the number 0, converted or not.
+    fn zero(&self, node: usize) -> bool {
+        match self.node(node).kind {
+            Kind::Group(inner) | Kind::Cast(_, inner) => self.zero(inner),
+            Kind::Number(value) => value == 0,
             _ => false,
         }
     }
@@ -2242,6 +2254,13 @@ mod tests {
             ("    return n + 1;", "    return n + 1;"),
             ("    f(n + 1, 2, 3);", "    f(n + 1, 2, 3);"),
             ("    f(1, n + 1, 3);", "    f(1, n + 1u, 3);"),
+            // The code negates a register, which wraps where `n` is the least.
+            ("    return 0 - n;", "    return 0u - n;"),
+            ("    int32_t v1 = 0 - n;", "    int32_t v1 = 0u - n;"),
+            ("    f(0 - n, 2, 3);", "    f(0u - n, 2, 3);"),
+            ("    s->n = 0 - n;", "    s->n = 0u - n;"),
+            ("    return (0 - n) + 1;", "    return (0u - n) + 1;"),
+            ("    return 1 - n;", "    return 1 - n;"),
             ("    uint32_t v1 = n - 1;", "    uint32_t v1 = n - 1u;"),
             (
                 "    int64_t v1 = n + 1;",
