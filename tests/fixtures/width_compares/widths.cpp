@@ -80,3 +80,35 @@ EXPORT u64 read_again(const u64 *at) {
     if (*at > most) state = 32;
     return *at + 1;
 }
+// So does a value that no number selects.
+EXPORT u64 selected(const volatile u32 *at) {
+    register u64 most = 0xffffffffu;
+    u32 value = *at;
+    return (u64)value > most ? value : 7;
+}
+EXPORT u64 returned(const volatile u32 *at) {
+    register u64 most = 0xffffffffu;
+    u32 value = *at;
+    if ((u64)value > most) return value;
+    return 7;
+}
+EXPORT u64 quotient(u32 all, u32 parts) {
+    register u64 most = 0xffffffffu;
+    u32 value = all / parts;
+    return (u64)value > most ? value : 7;
+}
+EXPORT int masked(u32 count, const volatile u32 *at) {
+    register u32 none = 0;
+    return (count < none) & *at;
+}
+EXPORT int scaled(u32 count, const volatile u32 *at) {
+    register u32 none = 0;
+    return (int)(count < none) * (int)*at;
+}
+// Two comparisons: only one of them can go.
+EXPORT u64 one_of_two(const volatile u32 *at, u64 size) {
+    register u64 most = 0xffffffffu, all = ~0ull;
+    if (size > all) state = 41;
+    u32 value = *at;
+    return ((u64)value > most ? value : 7) + size;
+}
