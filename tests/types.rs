@@ -3104,6 +3104,37 @@ fn a_negated_value_wraps() {
     }
 }
 
+/// `typed_negated`: a parameter whose type is a typedef inside a class
+/// template, a class or a namespace is signed as the type is.
+#[test]
+fn a_type_named_in_a_template_has_its_sign() {
+    let scratch = fixtures::Scratch::new("types-named-signs");
+    let [msvc, gcc] = both_images_as(&scratch.0, "negated", true);
+    // DWARF keeps the names, the PDB has the plain types.
+    let header = gcc("mul_value");
+    assert!(header.contains("Val<int&>::value v,"), "{header}");
+    for text in [&msvc, &gcc] {
+        for (name, holds) in [
+            ("mul_value", "v * 3u"),
+            ("mul_wide", "(uint64_t)v * 5"),
+            ("mul_same", "v * 7u"),
+            ("mul_unsigned", "v * 7;"),
+            ("mul_two", "v * 9u"),
+            ("mul_count", "v * 0xbu"),
+            ("mul_num", "v * 0xdu"),
+            ("mul_const", "v * 0x11u"),
+            ("shift_value", "(uint32_t)v << 5"),
+            ("add_value", "(v + 7u) >> 3"),
+            ("less_value", "(int32_t)(v + 7u) "),
+            ("neg_value", "= 0u - v;"),
+            ("half_value", "return v / 2;"),
+        ] {
+            let text = text(name);
+            assert!(text.contains(holds), "{name}: {holds}\n{text}");
+        }
+    }
+}
+
 /// `typed_ends`: a pointer that a condition compares with null behind `&&`,
 /// or loads, is one of its class everywhere.
 #[test]

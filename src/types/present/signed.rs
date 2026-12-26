@@ -371,7 +371,20 @@ impl Context<'_> {
         // are read as the integers they are, or their sums would wrap unseen.
         let signed: HashMap<&str, Int> = (parameters.iter())
             .filter(|_| texts[header].text != lines[header].text)
-            .filter_map(|parameter| Some((parameter.name.as_str(), self.integer(&parameter.ty)?)))
+            .filter_map(|parameter| {
+                // `Val<int &>::value` is read by no parser: the header was
+                // written from the type itself.
+                let shown = self.integer(&parameter.ty).or_else(|| {
+                    let (_, ty) = (signature.iter())
+                        .flat_map(|signature| &signature.params)
+                        .find(|(name, _)| crate::ident::display(name) == parameter.name)?;
+                    match self.said(ty) {
+                        Type::Int(int) => Some(int),
+                        _ => None,
+                    }
+                });
+                Some((parameter.name.as_str(), shown?))
+            })
             .filter(|(_, ty)| ty.signed)
             .collect();
         let text = signs::Text {
