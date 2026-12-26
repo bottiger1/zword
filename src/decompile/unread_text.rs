@@ -1041,7 +1041,8 @@ fn never_read(body: &[String], own: &[String]) -> Vec<String> {
 
 /// Whether `value` may read memory, the 128-bit copy of a global aside: a
 /// dereference, or a name that is neither a variable of the printer's nor one
-/// of the parameters `own`.
+/// of the parameters `own`. A division by what may be zero faults like a
+/// read, so it counts as one.
 pub(super) fn loads(value: &str, own: &[String]) -> bool {
     let value = without_notes(value);
     let global = value
@@ -1051,7 +1052,8 @@ pub(super) fn loads(value: &str, own: &[String]) -> bool {
         return false;
     }
     let value = without_addresses(uncast(&value));
-    value.contains('[')
+    divides(&value)
+        || value.contains('[')
         || value.contains("->")
         || unary(&value, '*')
         || variables(&value).iter().any(|word| {
@@ -1266,10 +1268,26 @@ fn drop_unread(body: &mut Vec<String>, mut work: Vec<String>, own: &[String]) {
     }
 }
 
-/// Whether testing `condition` does nothing: it calls nothing and reads no
-/// memory.
+/// Whether testing `condition` does nothing: it calls nothing, reads no
+/// memory and divides by nothing that may be zero.
 fn idle(condition: &str, own: &[String]) -> bool {
     pure(condition) && !loads(condition, own)
+}
+
+/// Whether `text` divides by anything but a constant. A name may start like
+/// a number the text writes in hexadecimal (`F_count`).
+pub(super) fn divides(text: &str) -> bool {
+    let bare = without_notes(text);
+    [" / ", " % "].iter().any(|operator| {
+        bare.match_indices(operator).any(|(at, _)| {
+            let by = &bare[at + operator.len()..];
+            !by.starts_with(|c: char| c.is_ascii_digit())
+                || !by
+                    .trim_start_matches("0x")
+                    .trim_start_matches('0')
+                    .starts_with(|c: char| c.is_ascii_hexdigit())
+        })
+    })
 }
 
 /// Remove the statement `body[at]`, and the arm it was alone in.
