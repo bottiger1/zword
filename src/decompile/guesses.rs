@@ -485,6 +485,7 @@ pub fn apply_framed_with(
             Candidate::CalledParameter,
             super::called_parameters::apply(lines),
         );
+        super::copies::apply(lines);
         super::fold_loads::apply(
             lines,
             stack.is_some_and(|stack| stack.entered_by_call),

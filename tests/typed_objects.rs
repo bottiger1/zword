@@ -687,3 +687,45 @@ fn a_call_by_any_name_is_behind_the_read_before_it() {
         }
     }
 }
+
+/// `tests/fixtures/typed_objects/copies.cpp`: a register copied only to keep
+/// a variable is that variable, and one that keeps the older value while the
+/// newer is made is another.
+#[test]
+fn a_copy_is_the_variable_it_keeps() {
+    let image = "copies_o1.so";
+    for (fixture, link) in [(Fixture::typed(image), "link"), (Fixture::of(image), "rdi")] {
+        // `size` and `value`: one is changed under the condition and asked
+        // for, the other divided.
+        let mixed = fixture.text("mixed", &["--readable"]);
+        assert!(mixed.contains(&format!("v1 = follow({link}, ")), "{mixed}");
+        assert!(mixed.contains("if (v1 <= 5) return "), "{mixed}");
+        assert!(mixed.contains("v2 / 3"), "{mixed}");
+        assert!(!mixed.contains("v3"), "{mixed}");
+        // `kept`, `low` and `high`: three for the swap, read after it.
+        let ordered = fixture.text("ordered", &["--readable"]);
+        let lines: Vec<&str> = ordered.lines().map(str::trim).collect();
+        let swap = (lines.iter())
+            .position(|line| line.starts_with("if ("))
+            .unwrap();
+        assert!(lines[swap + 1].ends_with("v4 = v1;"), "{ordered}");
+        assert_eq!(
+            lines[swap + 2..swap + 5],
+            ["v1 = v2;", "v2 = v4;", "}"],
+            "{ordered}"
+        );
+        // The value before the call, the exchange or the round is another.
+        for (function, last) in [
+            ("changed", "return v2 - v1;"),
+            ("divisor", "return v2;"),
+            ("before_last", "v1 = v3;"),
+        ] {
+            let text = fixture.text(function, &["--readable"]);
+            assert!(text.contains(last), "{text}");
+        }
+        let divisor = fixture.text("divisor", &["--readable"]);
+        assert!(divisor.contains("v1 = v2;"), "{divisor}");
+        let last = fixture.text("before_last", &["--readable"]);
+        assert!(last.contains("v2 = v1;"), "{last}");
+    }
+}
