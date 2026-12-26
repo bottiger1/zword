@@ -36,7 +36,7 @@ pub mod pdb;
 mod places;
 pub mod present;
 mod ranges;
-mod signs;
+pub(crate) mod signs;
 pub mod store;
 pub mod symbols;
 pub mod tools;

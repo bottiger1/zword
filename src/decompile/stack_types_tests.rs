@@ -180,6 +180,72 @@ fn a_pointer_member_is_given_an_address_as_it_is() {
     );
 }
 
+/// `int n = hit.state;`: 32 bits given to a variable of 32 bits, whatever the
+/// sign of either. One of 64 bits gets them zero-extended, which the `int` does
+/// not give; what no `int` is converts otherwise, or may.
+#[test]
+fn an_integer_member_is_given_to_a_variable_of_its_width() {
+    let shown = |line: &str, spelled: &str, enumeration: bool, qualified: bool| {
+        let mut object = hit();
+        let state = object.scalars.get_mut(&0).unwrap();
+        state.spelled = spelled.to_owned();
+        (state.enumeration, state.qualified) = (enumeration, qualified);
+        let body = [
+            "    uint32_t v1;",
+            "    int32_t v2;",
+            "    uint64_t v3;",
+            "    struct Id v4;",
+            "    g(&local_28);",
+            line,
+        ];
+        let lines = retyped_in(&body, "    uint64_t field_8;", object);
+        lines[lines.len() - 2].trim().to_owned()
+    };
+    let read = "local_28.field_0;";
+    for (target, bare) in [
+        ("v1", true),
+        ("v2", true),
+        ("uint32_t v5", true),
+        ("int32_t v5", true),
+        ("v3", false),
+        ("v4", false),
+        ("v9", false),
+        ("*v1", false),
+        ("v3 = v1", false),
+    ] {
+        let cast = if bare { "" } else { "(uint32_t)" };
+        assert_eq!(
+            shown(&format!("    {target} = {read}"), "int32_t", false, false),
+            format!("{target} = {cast}local_28.state;")
+        );
+    }
+    for (line, now) in [
+        (
+            "    v1 = local_28.field_0 + 1;",
+            "v1 = (uint32_t)local_28.state + 1;",
+        ),
+        (
+            "    if ((v1 = local_28.field_0) == 0) return 1;",
+            "if ((v1 = (uint32_t)local_28.state) == 0) return 1;",
+        ),
+    ] {
+        assert_eq!(shown(line, "int32_t", false, false), now);
+    }
+    for (spelled, enumeration, qualified) in [
+        ("enum Level", true, false),
+        ("int32_t", false, true),
+        ("Handle", false, false),
+    ] {
+        let line = shown(
+            "    v1 = local_28.field_0;",
+            spelled,
+            enumeration,
+            qualified,
+        );
+        assert_ne!(line, "v1 = local_28.state;", "{spelled}");
+    }
+}
+
 /// Bytes past the type are of another object, and a copy of the whole is of
 /// the inferred structure: the variable stays.
 #[test]

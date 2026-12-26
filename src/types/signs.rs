@@ -431,7 +431,11 @@ impl Reader<'_> {
                 let inner = self.read(from + 1, close, depth + 1);
                 // A comment beside the value stays where it is. Behind a
                 // compare of such a call it leaves that to be read.
-                let called = self.nodes[first..].iter().any(|node| node.call.is_some());
+                // Nothing converts what is no integer, so it is no other
+                // text there: `((float)p->n - 0.1f /* 0x2000 */)`.
+                let called = self.nodes[first..].iter().any(|node| node.call.is_some())
+                    || matches!(self.nodes[inner].kind, Kind::Binary(..))
+                        && matches!(self.nodes[inner].ty, Type::Other);
                 if self.text[from + 1..self.nodes[inner].from].contains("/*")
                     || !called && self.text[self.nodes[inner].to..close].contains("/*")
                 {
@@ -2092,6 +2096,15 @@ mod tests {
             (
                 "    if ((uint32_t)s->n + (uint32_t)s->m == 3) return 1;",
                 "    if (s->n + (uint32_t)s->m == 3) return 1;",
+            ),
+            // The comment is on the number, inside the parentheses.
+            (
+                "    s->x = ((float)(int32_t)s->n - 0.1f /* 0x2000 */) * s->x;",
+                "    s->x = ((float)s->n - 0.1f /* 0x2000 */) * s->x;",
+            ),
+            (
+                "    s->x = ((float)(uint32_t)s->n - 0.1f /* 0x2000 */) * s->x;",
+                "    s->x = ((float)(uint32_t)s->n - 0.1f /* 0x2000 */) * s->x;",
             ),
         ] {
             assert_eq!(settled("int", &[line]), [expected]);

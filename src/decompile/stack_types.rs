@@ -250,6 +250,7 @@ pub(super) fn retype_locals(
         }
         split_constants(lines, &shown_as);
         bare_stores(lines, &shown_as);
+        bare_loads(lines, &shown_as);
     }
     (left, changed)
 }
@@ -397,6 +398,60 @@ pub(super) fn bare_stores(lines: &mut [String], objects: &[(String, ObjectType)]
             });
         if same {
             lines[index] = format!("{}{target} = {value};", &line[..indent]);
+        }
+    }
+}
+
+/// Shows an integer member of one of `objects` read whole into a variable of
+/// its width, `v1 = (uint32_t)frame.buf.used;`, without the conversion: the
+/// variable takes the same bits from the `int`. Only a statement of its own
+/// that gives a variable the text declares as an integer the member of an
+/// integer type, by itself: an enumeration, a `bool`, a type by another name
+/// and a `volatile` member keep it.
+pub(super) fn bare_loads(lines: &mut [String], objects: &[(String, ObjectType)]) {
+    let bits = |ty: &str| {
+        crate::types::signs::int(ty)
+            .filter(|_| super::declared_types::is_integer(ty))
+            .map(|int| int.bits)
+    };
+    let member = |place: &str| {
+        objects.iter().find_map(|(path, object)| {
+            let rest = place.strip_prefix(path.as_str())?;
+            let mut scalars = object.scalars.values();
+            scalars.find(|scalar| {
+                !scalar.enumeration && !scalar.qualified && member("", &scalar.path) == rest
+            })
+        })
+    };
+    let mut types = None;
+    for index in 0..lines.len() {
+        let Some((target, value)) = lines[index]
+            .strip_suffix(';')
+            .and_then(|line| line.split_once(" = ("))
+        else {
+            continue;
+        };
+        let Some((cast, place)) = value.split_once(')') else {
+            continue;
+        };
+        if !super::stack_locals::integral(cast) {
+            continue;
+        }
+        let (Some(width), Some(scalar)) = (bits(cast), member(place)) else {
+            continue;
+        };
+        if bits(&scalar.spelled) != Some(width) {
+            continue;
+        }
+        // `v1` or `uint32_t v1`, and nothing in front of it.
+        let name = target.trim_start();
+        let name = name.rsplit_once(' ').map_or(name, |(_, name)| name);
+        let types = types.get_or_insert_with(|| super::declared_types::declared_types(lines));
+        let given = types.get(name).and_then(Option::as_ref);
+        let statement = target.trim_start() == name
+            || given.is_some_and(|ty| target.trim_start() == format!("{ty} {name}"));
+        if statement && given.and_then(|ty| bits(ty)) == Some(width) {
+            lines[index] = format!("{target} = {place};");
         }
     }
 }
