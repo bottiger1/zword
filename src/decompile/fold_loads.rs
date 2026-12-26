@@ -19,8 +19,8 @@
 //! `float v3 = a->z + b->z; q->z = v3 * -0.5f;` is `q->z = (a->z + b->z) *
 //! -0.5f;`: a sum used once is no different. One that reads memory passes no
 //! store and stands in no arm that may not run; one of variables alone passes
-//! stores. It keeps its brackets wherever its reader binds as tight, so the
-//! operations and their order are the same.
+//! stores. It keeps its brackets unless C groups the line the same without
+//! them, so the operations and their order are the same.
 //!
 //! A store in the function's own frame changes nothing another pointer reads
 //! while the frame's address is known to nobody: `float v4 = a->x + b->x;
@@ -223,8 +223,8 @@ fn constant(text: &str, ty: &str) -> bool {
 
 /// How tight the reader of a value between `before` and `after` binds:
 /// nothing (0), a comparison, a sum or a product, as [`operators`] ranks them.
-/// The right operand of a sum is one that binds tighter than it, and a sum in
-/// a sum keeps its brackets on either side.
+/// The right operand of a sum is one that binds tighter than it; the left one
+/// is computed first without brackets as with them.
 fn reader(before: &str, after: &str) -> u8 {
     const TIGHT: u8 = 11;
     let (left, right) = (before.trim_end(), after.trim_start());
@@ -247,7 +247,9 @@ fn reader(before: &str, after: &str) -> u8 {
         .any(|compare| right.starts_with(compare.trim_start()))
     {
         8
-    } else if starts(&["+ ", "- ", "* ", "/ "]) {
+    } else if starts(&["+ ", "- "]) {
+        9
+    } else if starts(&["* ", "/ "]) {
         10
     } else {
         TIGHT

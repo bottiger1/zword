@@ -747,11 +747,32 @@ fn a_sum_used_once_stands_where_it_is_used() {
                 "rcx[2] = v1 - v1 * v1 /* 0x2000 */;",
             ],
         ),
-        // The brackets a sum keeps in a sum, on both sides, and a product in
-        // a product on the right.
+        // A sum keeps its brackets on the right of a sum, and a product on
+        // the right of a product.
         (
             vec!["float v1 = rcx[0] + rcx[1];", "rcx[2] = v1 + rcx[3];"],
-            vec!["rcx[2] = (rcx[0] + rcx[1]) + rcx[3];"],
+            vec!["rcx[2] = rcx[0] + rcx[1] + rcx[3];"],
+        ),
+        (
+            vec![
+                "float v1 = rcx[0] - rcx[1];",
+                "rcx[2] = v1 - rcx[3] * 2.0f;",
+            ],
+            vec!["rcx[2] = rcx[0] - rcx[1] - rcx[3] * 2.0f;"],
+        ),
+        (
+            vec![
+                "float v1 = rcx[0] + rcx[1];",
+                "rcx[2] = rcx[3] - v1 - rcx[4];",
+            ],
+            vec!["rcx[2] = rcx[3] - (rcx[0] + rcx[1]) - rcx[4];"],
+        ),
+        (
+            vec![
+                "float v1 = rcx[0] + rcx[1];",
+                "rcx[2] = rcx[3] * v1 + rcx[4];",
+            ],
+            vec!["rcx[2] = rcx[3] * (rcx[0] + rcx[1]) + rcx[4];"],
         ),
         (
             vec!["float v1 = rcx[0] - rcx[1];", "rcx[2] = rcx[3] - v1;"],
