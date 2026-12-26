@@ -4549,12 +4549,8 @@ impl Context<'_> {
         };
         // System V: the integer arguments come first; one after a
         // floating-point argument is no integer parameter's.
-        let floats = |(from, to): &(usize, usize)| {
-            let argument = text[*from..*to].trim_start();
-            ["/*xmm", "/*float*/", "/*double*/", "xmm"]
-                .iter()
-                .any(|form| argument.starts_with(form))
-        };
+        let floats =
+            |(from, to): &(usize, usize)| calls::in_number_register(text[*from..*to].trim_start());
         let integer_arguments = if positional {
             spans.len()
         } else {
@@ -5872,12 +5868,8 @@ impl Context<'_> {
         if spans.len() == 1 && text[spans[0].0..spans[0].1].trim().is_empty() {
             spans.clear();
         }
-        let floats = |(from, to): &(usize, usize)| {
-            let argument = text[*from..*to].trim_start();
-            ["/*xmm", "/*float*/", "/*double*/", "xmm"]
-                .iter()
-                .any(|form| argument.starts_with(form))
-        };
+        let floats =
+            |(from, to): &(usize, usize)| calls::in_number_register(text[*from..*to].trim_start());
         let numbers = spans.iter().filter(|span| floats(span)).count();
         let passed = self.possible_arguments(text, after, (&spans, close), numbers, signature);
         let listed = spans.len();
@@ -5891,6 +5883,31 @@ impl Context<'_> {
         }
         // `f(s, ?)` through a pointer: how many the code sets is not said.
         let open = callee.is_none() && listed_arguments(text, after).is_some_and(|(_, open)| open);
+        // The note that the text shows fewer values than the prototype lists,
+        // whatever else can be said of those it shows.
+        let missing = (count < params.len() && !open).then(|| LineEdit {
+            start: close + 1,
+            end: close + 1,
+            // What the code sets is not known from that: a number in
+            // an XMM register or a value in a stack slot may be missing
+            // in the text, and a `?` stands for any count.
+            text: if callee.is_some() {
+                let unknown = (spans[..listed].iter())
+                    .filter(|&&(from, to)| {
+                        more(text[from..to].split("/*").next().unwrap_or_default())
+                    })
+                    .count();
+                format!(
+                    " /* the prototype has {} parameters; the call shows {} */",
+                    params.len(),
+                    count - unknown
+                )
+            } else {
+                format!(" /* {} */", members::UNCHECKED)
+            },
+            kind: "argument",
+            was: String::new(),
+        });
         if self.abi.name == "win64" {
             if spans[..listed].iter().zip(&params).enumerate().any(
                 |(index, (span, (_, float, _, _)))| {
@@ -5912,6 +5929,7 @@ impl Context<'_> {
                         self.stack_number(text, (from + lead, end), *size, out);
                     }
                 }
+                out.extend(missing);
                 return;
             }
         } else if spans.iter().any(floats) || params.iter().any(|(_, float, _, _)| *float) {
@@ -5961,29 +5979,7 @@ impl Context<'_> {
             // The text shows fewer values than the prototype lists: which
             // parameter each one is cannot be told by position, so none
             // takes the prototype's type or an enumerator name.
-            out.push(LineEdit {
-                start: close + 1,
-                end: close + 1,
-                // What the code sets is not known from that: a number in
-                // an XMM register or a value in a stack slot may be missing
-                // in the text, and a `?` stands for any count.
-                text: if callee.is_some() {
-                    let unknown = (spans[..listed].iter())
-                        .filter(|&&(from, to)| {
-                            more(text[from..to].split("/*").next().unwrap_or_default())
-                        })
-                        .count();
-                    format!(
-                        " /* the prototype has {} parameters; the call shows {} */",
-                        params.len(),
-                        count - unknown
-                    )
-                } else {
-                    format!(" /* {} */", members::UNCHECKED)
-                },
-                kind: "argument",
-                was: String::new(),
-            });
+            out.extend(missing);
             return;
         } else if count == listed
             && !signature.variadic

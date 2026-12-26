@@ -12,6 +12,8 @@ struct Actor {
     virtual int beside(Two two, Big big);
     virtual int before(Big big, int last);
     virtual int small(Two two, int last);
+    virtual int nine(double a, double b, double c, double d, double e, double f, double g,
+                     double h, double i);
     int used;
 };
 
@@ -36,4 +38,10 @@ __attribute__((noinline)) int Actor::only(Big big) { return used + (int)big.c; }
 __attribute__((noinline)) int Actor::beside(Two two, Big big) { return used + (int)(two.b - big.c); }
 __attribute__((noinline)) int Actor::before(Big big, int last) { return used - (int)big.b * last; }
 __attribute__((noinline)) int Actor::small(Two two, int last) { return used ^ (int)two.a ^ last; }
+// The ninth number is on the stack.
+API int virtual_nine(Actor *t, double x) { return t->nine(x, x, x, x, x, x, x, x, 2.0) + 1; }
+__attribute__((noinline)) int Actor::nine(double a, double b, double c, double d, double e,
+                                          double f, double g, double h, double i) {
+    return used + (int)(a * b + c * d - e * f + g * h - i);
+}
 API int sum(Actor *t) { return t->used; }

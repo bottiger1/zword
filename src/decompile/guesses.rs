@@ -1496,12 +1496,31 @@ fn table_call(
             .chain(noted)
             .map(|argument| format!(", {argument}"))
             .collect::<String>();
+        let gone = plain[position..]
+            .iter()
+            .filter(|argument| argument.trim() != "?")
+            .count();
         return Some(format!(
             "{}({kept} /*~ not passed: table pointer {table}{past} */{}",
             &line[..open],
-            &line[close..]
+            shows_fewer(&line[close..], gone)
         ));
     }
+}
+
+/// `rest`, a line from the `)` of a call on, where the note that counts the
+/// arguments shown (`; the call shows 3 */`) counts `gone` fewer.
+fn shows_fewer(rest: &str, gone: usize) -> String {
+    const NOTE: &str = ") /* the prototype has ";
+    const SHOWS: &str = "; the call shows ";
+    rest.strip_prefix(NOTE)
+        .and_then(|note| {
+            let at = note.find(SHOWS)? + SHOWS.len();
+            let end = at + note[at..].find(" */")?;
+            let shown = note[at..end].parse::<usize>().ok()?.checked_sub(gone)?;
+            Some(format!("{NOTE}{}{shown}{}", &note[..at], &note[end..]))
+        })
+        .unwrap_or_else(|| rest.to_owned())
 }
 
 /// The readable guess of which register a Microsoft x64 position whose

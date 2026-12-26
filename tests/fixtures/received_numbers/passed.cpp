@@ -54,6 +54,23 @@ API int computed(Dial *d, int way, float to) {
 // xmm2 holds a number of other work and is no argument.
 API int converted(Dial *d, int, float to) { return ignores_way(d, (int)(to * 3.0f)) + 1; }
 
+// Reads neither number: what the callers pass shows only in their code.
+NI extern "C" int ignores_both(Dial *d, float, float) {
+    for (int i = 1; i < 64; i++)
+        if (table[i] == table[i - 1])
+            table[i - 1] = ++counted;
+    return d->used;
+}
+// xmm2 is as received; nothing in the code of the call says so.
+API int ignored_after(Dial *d, float, float to) { return ignores_both(d, 3.0f, to) + 1; }
+API int ignored_loaded(Dial *d, float, float to) { return ignores_both(d, *(float *)&d->used, to) + 1; }
+// Received in other registers than the callee takes them in.
+API int ignored_swapped(Dial *d, float from, float to) { return ignores_both(d, to, from) + 1; }
+API int ignored_moved(Dial *d, float from) { return ignores_both(d, 3.0f, from) + 1; }
+API int ignored_last(Dial *d, float, float to) { return ignores_both(d, to, 1.0f); }
+// Both are written.
+API int ignored_constants(Dial *d) { return ignores_both(d, 3.0f, 4.0f) + 1; }
+
 // Calls the first entry with one number: nothing is in xmm2.
 API float fewer(Dial *d) {
     typedef float (*Short)(Dial *, float);

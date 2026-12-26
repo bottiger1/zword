@@ -654,6 +654,12 @@ impl Context<'_> {
                 &call.signature,
             ) && self.whole(from, to, edits)
             {
+                // Added behind those the text lists: the source may call the
+                // member as one of fewer parameters.
+                let list = match from == to {
+                    true => list.replace(", ", ", /*?*/ "),
+                    false => list,
+                };
                 own::replace(edits, text, from, to, list, "argument");
             } else {
                 self.fewer_arguments(text, call.end, &call.signature, false, edits);
@@ -664,7 +670,8 @@ impl Context<'_> {
 
     /// Whether a parameter of `signature` is an object the caller copies to
     /// the stack under System V: one of more than 16 bytes, or any where the
-    /// six integer registers do not hold all parameters. The text lists what
+    /// six integer registers do not hold all parameters, or a number past the
+    /// eight XMM registers. The text lists what
     /// registers hold, `f(s, 7)` for `f(s, big, 7)`, and one of two registers
     /// may fill the count.
     fn passes_in_memory(&self, signature: &Signature) -> bool {
@@ -682,13 +689,30 @@ impl Context<'_> {
         let words = objects
             .iter()
             .fold(others, |sum, size| sum.saturating_add(size.div_ceil(8)));
-        objects.iter().any(|&size| size > 16) || !objects.is_empty() && words > REGISTERS
+        let numbers = signature
+            .params
+            .iter()
+            .filter(|(_, ty)| {
+                matches!(
+                    self.strip(ty),
+                    Ty::Base {
+                        encoding: Encoding::Float,
+                        size: 4 | 8,
+                        ..
+                    }
+                )
+            })
+            .count();
+        numbers > 8
+            || objects.iter().any(|&size| size > 16)
+            || !objects.is_empty() && words > REGISTERS
     }
 
     /// Notes that the call whose callee ends at `after` in `text` lists fewer
     /// arguments than its prototype has parameters, or cannot show one that
-    /// goes on the stack. A `?` in the list says so already. `by_slot`: the slot of a class's table tells the callee, which
-    /// a pointer in a structure does not: it may be of another type.
+    /// goes on the stack. A `?` in the list says so already. `by_slot`: the
+    /// slot of a class's table tells the callee, which a pointer in a
+    /// structure does not: it may be of another type.
     pub(super) fn fewer_arguments(
         &self,
         text: &str,
