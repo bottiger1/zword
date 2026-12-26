@@ -122,6 +122,9 @@ pub const ASSUMED_VTABLES: &str = "assumed_vtables";
 /// the objects they refer to.
 pub const REFERENCES: &str = "references";
 
+/// The field that says a function has a signature the text does not follow.
+pub const SIGNATURE_NOT_APPLIED: &str = "signature_not_applied";
+
 /// The `// assumes:` clause those names rest on, before their list.
 const VTABLES_BY_FORM: &str = "tables of the form {offset, typeinfo of a class, code...} are the \
      classes' vtables";
@@ -316,6 +319,9 @@ pub struct Guesses {
     /// What the text calls the `bool`s of the loaded types
     /// ([`Self::with_references`]).
     bools: super::truth::Bools,
+    /// The loaded types have a signature of the function, or its decorated
+    /// name, which says what it returns ([`Self::with_references`]).
+    signed: bool,
     /// Marks in lines the view shows more than once
     /// ([`super::tail_copies`]). Only the count line says it.
     written_again: usize,
@@ -362,6 +368,7 @@ impl Guesses {
     pub fn with_references(mut self, types: &Value) -> Self {
         self.references = references(types);
         self.bools = super::truth::Bools::from_json(&types[super::truth::BOOLS]);
+        self.signed = types["signature"].is_object() || types[SIGNATURE_NOT_APPLIED] == true;
         self
     }
 
@@ -530,7 +537,9 @@ pub fn apply_framed_with(
         super::truth::apply(lines, &prior.bools);
         super::comment_only::apply(lines);
         super::switch_text::bare_selectors(lines);
-        guesses.add(Candidate::PointerResult, pointer_result(lines));
+        if !prior.signed {
+            guesses.add(Candidate::PointerResult, pointer_result(lines));
+        }
     }
     for line in lines.iter_mut() {
         super::plain_numbers::drop_addresses(line);
@@ -2584,7 +2593,9 @@ fn byte_result(lines: &mut [String]) -> usize {
 /// what one points to, or 0, and one at least is not 0. It is declared
 /// `void *`, of which `+ 8` in a caller's text counts bytes as it does of the
 /// number there. A function whose parameters have names is left alone: a
-/// signature gives them, and with them the return type. 1 when made.
+/// signature gives them, and with them the return type. So is one that may
+/// return two registers, and one some exit of which the text does not show.
+/// 1 when made.
 fn pointer_result(lines: &mut [String]) -> usize {
     const CAST: &str = "(uint64_t)";
     let Some(at) = declaration(lines) else {
@@ -2601,6 +2612,12 @@ fn pointer_result(lines: &mut [String]) -> usize {
         return 0;
     };
     let end = at + 1 + end;
+    if return_type_line(&lines[..at])
+        .is_some_and(|line| line.contains(super::return_type::PAIR_EVIDENCE))
+        || lines[at + 1..end].iter().any(|line| leaves_unseen(line))
+    {
+        return 0;
+    }
     let types = super::declared_types::declared_types(&lines[..end]);
     let pointer = |name: &str| {
         types.get(name).is_some_and(|ty| {
@@ -2652,6 +2669,15 @@ fn pointer_result(lines: &mut [String]) -> usize {
     }
     lines[at] = format!("void * {MARKER} {rest}");
     1
+}
+
+/// Whether `line` leaves the function where the text does not say what it
+/// returns: a jump not followed, or one into another part.
+fn leaves_unseen(line: &str) -> bool {
+    let ranges = code_ranges(line);
+    ["__jump_", "__continue_in", "__unknown_continuation("]
+        .iter()
+        .any(|exit| (line.match_indices(exit)).any(|(at, _)| in_code(&ranges, at)))
 }
 
 /// Whether the declaration `rest`, from the function's name on, shows no sign

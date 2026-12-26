@@ -65,7 +65,7 @@ pub struct Claim {
 }
 
 /// The evidence of a two-register System V result.
-const PAIR_EVIDENCE: &str = "may hold a two-register result";
+pub(super) const PAIR_EVIDENCE: &str = "may hold a two-register result";
 
 impl Claim {
     /// The claim with an unknown type always told: the line, and the

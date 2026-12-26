@@ -6322,6 +6322,27 @@ fn a_return_register_left_over_from_other_work_is_guessed_void() {
             "{name}: {stored}"
         );
     }
+    // A signature that names no parameter still says what is returned, one
+    // the header does not follow too.
+    let found = ok(&store, &["decompile", &cold.path, "r_find"]);
+    for signature in ["uint64_t r_find(void *, int)", "double r_find(void *, int)"] {
+        ok(
+            &store,
+            &[
+                "types-apply",
+                found["binary_id"].as_str().unwrap(),
+                "--address",
+                found["address"].as_str().unwrap(),
+                "--signature",
+                signature,
+            ],
+        );
+        let text = decompiled(&store, &[&cold.path, "r_find", "--readable"]);
+        assert!(
+            !head(&text, "r_find").contains("/*~*/"),
+            "{signature}: {text}"
+        );
+    }
     // The call stays, and the byte is returned as the source writes it.
     let text = decompiled(&store, &[&cold.path, "v_call_then_store", "--readable"]);
     assert!(text.contains("sub_180001030("), "{text}");

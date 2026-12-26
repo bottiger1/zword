@@ -632,10 +632,35 @@ fn a_result_that_may_be_a_number_is_no_pointer() {
         "uint64_t f(struct T *item) {\n    return (uint64_t)item;\n}",
         "uint64_t f(struct T *this) {\n    return (uint64_t)this;\n}",
         "uint64_t first() {\n    extern struct T *g_1;\n    return (uint64_t)g_1;\n}",
+        // `struct { T *at; long n; }` of which a caller reads both registers.
+        "// return type: inferred integer (RAX:RDX may hold a two-register result; RAX read at 1 \
+         call site)\n/*?*/ uint64_t f(uint64_t *rdi) {\n    return /*?*/ (uint64_t)rdi;\n}",
+        // What another exit returns the text does not show.
+        "uint64_t f(uint64_t *rcx) {\n    if (*rcx == 0) __jump_indirect(rcx[1]);\n    \
+         return (uint64_t)rcx;\n}",
+        "uint64_t f(uint64_t *rcx) {\n    if (*rcx == 0) __jump_unrecovered(0x1200);\n    \
+         return (uint64_t)rcx;\n}",
     ] {
         let (shown, guesses) = readable(text);
         assert_eq!(guesses.count(Candidate::PointerResult), 0, "{shown}");
         assert!(!shown.contains("void *"), "{shown}");
+    }
+}
+
+#[test]
+fn a_known_signature_says_what_a_function_returns() {
+    // `uint64_t key(T *)` whose debug information names no parameter, and a
+    // compiler's copy of a function, whose signature the header cannot take.
+    let text = "uint64_t f(struct T *rdi) {\n    return (uint64_t)rdi;\n}";
+    for (types, count) in [
+        (json!({"applied": true}), 1),
+        (json!({"signature": {"decl": "uint64_t f(struct T *)"}}), 0),
+        (json!({"signature_not_applied": true}), 0),
+    ] {
+        let mut shown = lines(text);
+        let prior = Guesses::default().with_references(&types);
+        let guesses = apply(&mut shown, true, &prior);
+        assert_eq!(guesses.count(Candidate::PointerResult), count, "{shown:?}");
     }
 }
 

@@ -2281,6 +2281,15 @@ fn apply_under(
             }
         }
     }
+    // One is known, though its parameters are not the registers' (a compiler's
+    // copy of the function): nobody has to guess what it returns.
+    if signature.is_none()
+        && [store::SIGNATURE, store::PUBLIC]
+            .iter()
+            .any(|kind| set.get(kind, &annotations::address_key(entry)).is_some())
+    {
+        summary[crate::decompile::guesses::SIGNATURE_NOT_APPLIED] = json!(true);
+    }
     imported |= context
         .used_types
         .values()
