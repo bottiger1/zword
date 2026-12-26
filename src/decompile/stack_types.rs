@@ -355,8 +355,9 @@ fn split_constant(line: &str, objects: &[(String, ObjectType)]) -> Option<Vec<St
 
 /// Shows an address stored whole to a pointer member of one of `objects`,
 /// `*(uint64_t*)&frame.obj_38.what = v3;`, as `frame.obj_38.what = v3;` where
-/// C++ would change nothing on the way: the value is a constant or a variable
-/// the text declares as an integer, or as exactly the member's type. To a
+/// C++ would change nothing on the way: the value is a constant, a whole
+/// converted to an integer (`(uint64_t)&x`) or a variable the text declares as
+/// an integer, or as exactly the member's type. To a
 /// pointer of another type it adds the offset of a base. Only a statement of
 /// its own: something that takes the value of the store, a chain too, would
 /// have it with the member's type.
@@ -389,6 +390,7 @@ pub(super) fn bare_stores(lines: &mut [String], objects: &[(String, ObjectType)]
         };
         let types = types.get_or_insert_with(|| super::declared_types::declared_types(lines));
         let same = literal(value).is_some()
+            || super::declared_types::is_converted_whole(value)
             || types.get(value).and_then(Option::as_ref).is_some_and(|ty| {
                 super::declared_types::is_integer(ty)
                     || *ty == super::declared_types::plain(&scalar.spelled)

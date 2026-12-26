@@ -137,6 +137,15 @@ fn a_pointer_member_is_given_an_address_as_it_is() {
             format!("local_28.what = {value};")
         );
     }
+    // The conversion written is the only one.
+    assert_eq!(
+        shown(
+            "    local_28.field_8 = (uint64_t)v2;",
+            "struct Tag *",
+            false
+        ),
+        "local_28.what = (uint64_t)v2;"
+    );
     let cast = "*(uint64_t*)&local_28.what";
     for (value, spelled, qualified) in [
         // `Tag` is a base of `Two`, as far as is known.
@@ -146,7 +155,7 @@ fn a_pointer_member_is_given_an_address_as_it_is() {
         ("v3", "void *", false),
         ("rdi + 8", "void *", false),
         ("make(rdi)", "struct Two *", false),
-        ("(uint64_t)v2", "void *", false),
+        ("(uint64_t)v2 + 8", "void *", false),
         ("*(uint64_t*)(rcx + 8) = rdi", "void *", false),
         // `T *const what;`
         ("rdi", "void *", true),
