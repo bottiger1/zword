@@ -14490,6 +14490,80 @@ fn the_readable_view_names_no_slots_of_a_part_of_a_function() {
     }
 }
 
+/// The slots above the stack pointer a part of a function starts with are
+/// that function's frame: the header of the part ends at the last one its own
+/// text reads, not at the slot a saved register is given back from. A
+/// function that is called keeps every slot up to the one it reads, as its
+/// callers fill them (`pieces.c` of fixture `stack_locals`).
+#[test]
+fn the_header_of_a_part_ends_at_the_last_slot_its_text_reads() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stack_locals/pieces.dll"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-part-headers", &bytes);
+    let registers = "uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9";
+    let up_to = |last: u32| {
+        (0x28..=last)
+            .step_by(8)
+            .fold(registers.to_owned(), |list, slot| {
+                format!("{list}, uint64_t stack_{slot:x}")
+            })
+    };
+    for (file, view) in [("rows.tsv", &[][..]), ("readable.tsv", &["--readable"])] {
+        let rows = sweep_export_with(&cold, "store", file, view);
+        // Whose code it is, its headers in the order of the code, and what
+        // the text of each reads highest in the frame.
+        for (owner, parts) in [
+            (
+                "bare",
+                [(String::new(), "+ 0x20)"), (String::new(), "+ 0x20)")],
+            ),
+            // The loop reads `pair[3]`.
+            (
+                "middle",
+                [(up_to(0x38), "+ 0x38)"), (String::new(), "+ 0x20)")],
+            ),
+            // Both read `f`; the loop `e` too.
+            (
+                "given",
+                [(up_to(0x78), "+ 0x78)"), (up_to(0x78), "+ 0x78)")],
+            ),
+        ] {
+            let texts: Vec<&str> = rows
+                .iter()
+                .map(|(_, _, text, _)| text.as_str())
+                .filter(|text| text.starts_with(&format!("// part of {owner}: ")))
+                .collect();
+            assert_eq!(texts.len(), parts.len(), "{owner}: {rows:?}");
+            for (text, (list, highest)) in texts.iter().zip(&parts) {
+                let header = text.lines().find(|line| line.ends_with(") {")).unwrap();
+                let (_, shown) = header.split_once('(').unwrap();
+                assert_eq!(shown, format!("{list}) {{"), "{owner}: {text}");
+                assert!(text.contains(highest), "{owner}: {text}");
+            }
+        }
+        // `h` is the eighth argument.
+        let taken = rows
+            .iter()
+            .map(|(_, _, text, _)| text.as_str())
+            .find(|text| text.contains(" taken(uint64_t rcx"))
+            .unwrap();
+        assert!(
+            taken.contains(&format!(" taken({}) {{", up_to(0x40))),
+            "{taken}"
+        );
+        let gives = rows
+            .iter()
+            .map(|(_, _, text, _)| text.as_str())
+            .find(|text| text.contains("return taken("))
+            .unwrap();
+        for number in 3..=7 {
+            assert!(gives.contains(&format!("{number}, ")), "{gives}");
+        }
+    }
+}
+
 /// `says` names a string, then keeps its result in RAX over the call of a
 /// function that returns nothing (`call.so` of fixture `kept_result`), and
 /// its text returns what that call does: with the prototypes it is partial. The excerpt

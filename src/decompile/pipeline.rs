@@ -889,6 +889,131 @@ pub fn run_owned_with(
     })
 }
 
+/// End the header of a part of another function at the last stack slot its
+/// own text names or addresses (`rsp + 0x70`). The slots above the stack
+/// pointer a part starts with are its owner's frame, which no caller
+/// passes: a slot whose load is only a register the owner's prologue saved,
+/// read back, stands in no line of the part, and the slots below it were
+/// listed to fill the gap. A register that was listed only because a later
+/// location is used (`Confidence::Low`) goes with them once no slot is
+/// left. Only the header's text changes: the summary, from which nothing is
+/// taken away, keeps every slot.
+fn end_part_header(
+    decompilation: &mut super::Decompilation,
+    summary: &super::summary::FunctionSummary,
+) {
+    use super::summary::ParamPlace;
+    use super::tokens::{EntityRef, TokenKind};
+    let params = &summary.params;
+    let stack = |index: usize| matches!(params[index].place, ParamPlace::Stack { .. });
+    let Some(end) = (0..params.len()).rfind(|&index| stack(index)) else {
+        return;
+    };
+    let end = end + 1;
+    let entry = decompilation.entry;
+    let Some(at) = decompilation.lines.iter().position(|line| {
+        line.tokens.iter().any(|token| {
+            token.kind == TokenKind::Function
+                && token.entity == Some(EntityRef::Address { address: entry })
+        }) && line.text.ends_with(") {")
+    }) else {
+        return;
+    };
+    // Each parameter's name ends the parameter.
+    let header = &decompilation.lines[at];
+    let name = |token: &super::tokens::Token| {
+        header
+            .text
+            .get(token.start as usize..token.start as usize + usize::from(token.len))
+    };
+    let shown: Vec<_> = (header.tokens.iter())
+        .filter(|token| token.kind == TokenKind::Param)
+        .collect();
+    if shown.len() != params.len()
+        || !(0..params.len())
+            .all(|index| !stack(index) || name(shown[index]) == Some(params[index].name.as_str()))
+    {
+        return;
+    }
+    let ends: Vec<usize> = (shown.iter())
+        .map(|token| token.start as usize + usize::from(token.len))
+        .collect();
+    let word =
+        |byte: Option<u8>| byte.is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+    let body = || {
+        let lines = decompilation.lines.iter().enumerate();
+        lines
+            .filter(|(line, _)| *line != at)
+            .map(|(_, line)| line.text.as_str())
+    };
+    let named = |name: &str| {
+        body().any(|text| {
+            text.match_indices(name).any(|(start, _)| {
+                let bytes = text.as_bytes();
+                !word(start.checked_sub(1).map(|before| bytes[before]))
+                    && !word(bytes.get(start + name.len()).copied())
+            })
+        })
+    };
+    // The slots the text addresses: a later layer names one after the
+    // parameter the header lists for it (`stack_locals`).
+    let addressed: std::collections::BTreeSet<u32> = body()
+        .flat_map(|text| {
+            text.match_indices("rsp + ").filter_map(|(start, before)| {
+                let rest = &text[start + before.len()..];
+                let digits = rest.strip_prefix("0x");
+                let radix = if digits.is_some() { 16 } else { 10 };
+                let digits = digits.unwrap_or(rest);
+                let length = digits
+                    .find(|digit: char| !digit.is_digit(radix))
+                    .unwrap_or(digits.len());
+                let offset = u32::from_str_radix(&digits[..length], radix).ok()?;
+                Some(offset & !7)
+            })
+        })
+        .collect();
+    let used = |param: &super::summary::Param| {
+        named(&param.name)
+            || matches!(param.place, ParamPlace::Stack { offset } if addressed.contains(&(offset & !7)))
+    };
+    let mut from = end;
+    while from > 0 && stack(from - 1) && !used(&params[from - 1]) {
+        from -= 1;
+    }
+    if from == end {
+        return;
+    }
+    if from == 0 || !stack(from - 1) {
+        while from > 0
+            && params[from - 1].confidence == super::confidence::Confidence::Low
+            && !named(&params[from - 1].name)
+        {
+            from -= 1;
+        }
+    }
+    let Some(open) = header.text[..shown[0].start as usize].find('(') else {
+        return;
+    };
+    // From the end of the parameter before, with the comma; with none before,
+    // from the bracket up to the next parameter's type.
+    let (cut, until) = match from.checked_sub(1) {
+        Some(before) => (ends[before], ends[end - 1]),
+        None => (
+            open + 1,
+            ends[end - 1] + if end < params.len() { ", ".len() } else { 0 },
+        ),
+    };
+    let line = &mut decompilation.lines[at];
+    line.text.replace_range(cut..until, "");
+    line.tokens
+        .retain(|token| (token.start as usize) < cut || token.start as usize >= until);
+    for token in &mut line.tokens {
+        if token.start as usize >= until {
+            token.start -= (until - cut) as u32;
+        }
+    }
+}
+
 /// A part of another function ([`CalleeSource::part_owner`]: a later row
 /// of a function the PE x64 unwind table describes with several, or an
 /// x86-64 ELF cold part) is code that runs in its owner's frame. It keeps
@@ -925,6 +1050,9 @@ fn with_part_owner(mut output: Output, callees: &dyn CalleeSource) -> Output {
         "not reached by its graph"
     };
     let declared = super::pad_entry::note(None);
+    if let Some(emitted) = &output.emitted {
+        end_part_header(decompilation, &emitted.summary);
+    }
     for (at, text) in [format!("// part of {owner}: {what}; {reach}"), declared]
         .into_iter()
         .enumerate()
