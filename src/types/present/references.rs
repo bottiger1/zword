@@ -692,8 +692,36 @@ impl Context<'_> {
                 kind: DefKind::Typedef,
                 ..
             } => return None,
+            Ty::Named { kind, name } if !self.is_one_type(kind, &name) => return None,
             other => other,
         })
+    }
+
+    /// Whether the name stands for one type of the source. Two definitions
+    /// that look alike are one here where they have no name of their own
+    /// (`typedef struct { int n; } A;`, and the same as `B`), or that of an
+    /// unnamed namespace, which each file has for itself, or a number as a
+    /// template argument, whose type the name does not say (`U<1>` for
+    /// `U<1L>` too).
+    fn is_one_type(&self, kind: DefKind, name: &str) -> bool {
+        let unnamed = [
+            "(anonymous",
+            "`anonymous",
+            "<unnamed-",
+            "<lambda",
+            "{lambda",
+        ];
+        // `U<1>`, `U<int,1>`, `U<-1>`.
+        let number = name.match_indices(['<', ',']).any(|(at, _)| {
+            let argument = name[at + 1..].trim_start_matches([' ', '-']);
+            argument.starts_with(|c: char| c.is_ascii_digit())
+        });
+        !number
+            && !unnamed.iter().any(|part| name.contains(part))
+            && self
+                .resolvers
+                .lookup(kind, name)
+                .is_none_or(|def| !def.anonymous)
     }
 
     /// Whether an object of type `ty` is `const` and whether it is

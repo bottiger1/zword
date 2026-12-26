@@ -2510,6 +2510,70 @@ fn an_object_is_given_bare_only_as_what_the_parameter_refers_to() {
     }
 }
 
+/// `typed_alike`: two types the debug information has as one, or under one
+/// name, are two to C++, which calls another function for each. A name that
+/// may stand for two gives nothing by it: DWARF has the types of `An` and
+/// `Bn` without a name, and `Au<1>` is `Au<1L>` in both. `typed_equal`: of
+/// types with names of their own each part counts.
+#[test]
+fn types_that_look_alike_keep_the_cast() {
+    let scratch = fixtures::Scratch::new("types-alike");
+    let [msvc, gcc] = both_images(&scratch.0, "alike");
+    let holds = |text: &dyn Fn(&str) -> String, cases: &[(&str, &str)]| {
+        for (name, holds) in cases {
+            let text = text(name).replace(" /* arguments inferred */", "");
+            assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
+        }
+    };
+    holds(
+        &gcc,
+        &[
+            ("a0", "an(*(An *)w)"),
+            ("a1", "an(*(Bn *)w)"),
+            ("a3", "an(*(Bn *)w)"),
+            ("a4", "an(*(An *)w)"),
+        ],
+    );
+    // The typedef's name is the type's there.
+    holds(
+        &msvc,
+        &[
+            ("a0", "an(w->u.a)"),
+            ("a1", "an(w->u.b)"),
+            ("a3", "an(w->b)"),
+        ],
+    );
+    for text in [&msvc, &gcc] {
+        holds(
+            text,
+            &[
+                ("b1", "Be *)w)"),
+                ("d0", "au(*(struct Au<1> *)w)"),
+                ("d1", "au(*(struct Au<1> *)w)"),
+                ("e0", "na(w->u.a)"),
+                ("e1", "na(w->u.b)"),
+            ],
+        );
+        assert!(text("c0").contains("un(*(struct "));
+    }
+    let scratch = fixtures::Scratch::new("types-equal");
+    for text in &both_images(&scratch.0, "equal") {
+        holds(
+            text,
+            &[
+                ("a0", "cn(s->n.a)"),
+                ("a5", "cn(*(const struct Point *)&s->v)"),
+                ("a9", "cn(*(volatile struct Point *)&s->n)"),
+                ("c1", "sm(*(struct n2::S *)w)"),
+                ("c2", "sm(w->s)"),
+                ("e0", "in(o->i)"),
+                ("e1", "in(*(struct O2::In *)o)"),
+                ("f1", "te(*(struct Ve<int,"),
+            ],
+        );
+    }
+}
+
 /// `typed_stepped`: C++ adds the offset of the base where a pointer to a
 /// derived class is stored in one to the base, and says nothing. The text
 /// stores the address as it is, bare only where the types are the same.
