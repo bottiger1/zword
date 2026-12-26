@@ -107,15 +107,85 @@ pub(super) fn apply(lines: &mut Vec<String>) {
     }
 }
 
-fn rewritten(header: &str, lines: &[String]) -> Option<Vec<String>> {
+/// Leave out each `goto L;` behind which control runs on to `L:` anyway, over
+/// other labels, `case 1:` and the ends of blocks, and each label nothing jumps
+/// to then. A jump that is all an `if` has stays.
+pub(super) fn drop_jumps_to_next(lines: &mut Vec<String>) {
+    if lines.len() > MAX_LINES || !lines.iter().any(|line| line.contains("goto ")) {
+        return;
+    }
+    let Some(at) = declaration(lines) else {
+        return;
+    };
+    if let Some(body) = without_jumps_to_next(&lines[at], &lines[at + 1..]) {
+        lines.truncate(at + 1);
+        lines.extend(body);
+    }
+}
+
+fn without_jumps_to_next(header: &str, lines: &[String]) -> Option<Vec<String>> {
+    let mut tree = tree_of(header, lines)?;
+    let mut labels = Vec::new();
+    names(&tree, &mut labels);
+    let mut once = labels.clone();
+    once.sort_unstable();
+    once.dedup();
+    if once.len() != labels.len() {
+        return None;
+    }
+    let mut sites = Vec::new();
+    find_jumps(&tree, &mut Vec::new(), &mut sites);
+    let mut dropped = Vec::new();
+    // From the last, so that the places of the others stay.
+    for (path, index, label) in sites.iter().rev() {
+        let alone = path.last().is_some_and(|&(parent, _)| {
+            matches!(
+                list_at(&tree, &path[..path.len() - 1])[parent],
+                Item::If { .. }
+            ) && list_at(&tree, path).iter().all(|item| {
+                remark(item) || matches!(item, Item::Line(text) if jump(text).is_some())
+            })
+        });
+        if alone {
+            continue;
+        }
+        let Some((home, at)) = find_label(&tree, &mut Vec::new(), label) else {
+            continue;
+        };
+        if point(&tree, path, index + 1) == point(&tree, &home, at) {
+            list_at_mut(&mut tree, path)?.remove(*index);
+            dropped.push(label);
+        }
+    }
+    if dropped.is_empty() {
+        return None;
+    }
+    let mut jumps = HashMap::new();
+    count_jumps(&tree, &mut jumps);
+    for label in dropped {
+        if !jumps.contains_key(label)
+            && let Some((home, at)) = find_label(&tree, &mut Vec::new(), label)
+        {
+            list_at_mut(&mut tree, &home)?.remove(at);
+        }
+    }
+    let mut out = printed(&tree);
+    out.push("}".to_owned());
+    Some(out)
+}
+
+/// The body `lines` of a function as a tree that prints as the same lines.
+fn tree_of(header: &str, lines: &[String]) -> Option<Vec<Item>> {
     if !header.ends_with('{') || lines.last()? != "}" {
         return None;
     }
     let mut rest = lines;
-    let mut tree = parse(&mut rest, 0)?;
-    if rest.len() != 1 || printed(&tree) != lines[..lines.len() - 1] {
-        return None;
-    }
+    let tree = parse(&mut rest, 0)?;
+    (rest.len() == 1 && printed(&tree) == lines[..lines.len() - 1]).then_some(tree)
+}
+
+fn rewritten(header: &str, lines: &[String]) -> Option<Vec<String>> {
+    let mut tree = tree_of(header, lines)?;
     let mut jumps = HashMap::new();
     count_jumps(&tree, &mut jumps);
     let mut labels = Vec::new();

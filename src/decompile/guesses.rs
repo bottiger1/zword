@@ -502,6 +502,7 @@ pub fn apply_framed_with(
             stack.is_none_or(|stack| stack.guarded),
         );
         join_unnamed(lines);
+        super::tail_copies::drop_jumps_to_next(lines);
         let marks = |lines: &[String]| -> usize {
             lines.iter().map(|line| line.matches(MARKER).count()).sum()
         };

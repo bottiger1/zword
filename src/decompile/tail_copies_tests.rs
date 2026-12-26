@@ -2,7 +2,7 @@
 //! statements of the text with the jump, in the same order.
 
 use super::super::guesses;
-use super::apply;
+use super::{apply, drop_jumps_to_next};
 
 /// `body` as a function; the lines with their indentation.
 fn function(header: &str, body: &str) -> Vec<String> {
@@ -591,5 +591,124 @@ fn the_worst_texts_take_no_time() {
         apply(&mut text);
         println!("{} lines {jumps} jumps {:?}", text.len(), start.elapsed());
         assert!(start.elapsed().as_secs() < 5);
+    }
+}
+
+#[track_caller]
+fn next_dropped(header: &str, before: &str, after: &str) {
+    let mut lines = function(header, before);
+    drop_jumps_to_next(&mut lines);
+    assert_eq!(lines.join("\n"), function(header, after).join("\n"));
+}
+
+#[test]
+fn a_jump_to_what_follows_goes() {
+    // Over a `case`, and out of the arm of an `if`.
+    next_dropped(
+        VOID,
+        "
+    switch (a) {
+    case 1:
+        g(1);
+        goto L_10;
+    case 2:
+    L_10:
+        h(b);
+        break;
+    default:
+        if (b != 0) {
+            g(2);
+            goto L_20;
+        } else {
+            g(3);
+        }
+    }
+L_20:
+    k(b);
+",
+        "
+    switch (a) {
+    case 1:
+        g(1);
+    case 2:
+        h(b);
+        break;
+    default:
+        if (b != 0) {
+            g(2);
+        } else {
+            g(3);
+        }
+    }
+    k(b);
+",
+    );
+    // Another jump still needs the label.
+    next_dropped(
+        VOID,
+        "
+    if (a != 0) goto L_10;
+    g(1);
+    goto L_10;
+L_10:
+    h(b);
+",
+        "
+    if (a != 0) goto L_10;
+    g(1);
+L_10:
+    h(b);
+",
+    );
+}
+
+#[test]
+fn a_jump_over_something_stays() {
+    for body in [
+        // A statement, the head of a loop, the next turn of a loop.
+        "
+    g(1);
+    goto L_10;
+    g(2);
+L_10:
+    h(b);
+",
+        "
+    g(1);
+    goto L_10;
+    while (a != 0) {
+    L_10:
+        a = h(a);
+    }
+",
+        "
+    while (a != 0) {
+        a = h(a);
+        goto L_10;
+    }
+L_10:
+    h(b);
+",
+        "
+    do {
+        a = h(a);
+        goto L_10;
+    } while (a != 0);
+L_10:
+    h(b);
+",
+        // Backwards, and all that an `if` has.
+        "
+L_10:
+    g(1);
+    goto L_10;
+",
+        "
+    if (g(1) != 0) goto L_10;
+L_10:
+    h(b);
+",
+    ] {
+        next_dropped(VOID, body, body);
     }
 }
