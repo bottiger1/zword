@@ -879,6 +879,14 @@ fn identify_by_owner_data(
         }
     }
     let mut by_data = BTreeMap::new();
+    // Whether some owner's data decodes as the kind but in part.
+    let malformed = |table: &ScopeTable| {
+        table
+            .fh3
+            .as_ref()
+            .is_some_and(|fh3| !fh3.partial.is_empty())
+            || table.fh4.as_ref().is_some_and(|fh4| fh4.malformed())
+    };
     for (slot, owners) in &owners_of {
         let rva = index.handlers[*slot as usize].0;
         if !original_routine(rva) {
@@ -917,18 +925,34 @@ fn identify_by_owner_data(
         };
         if let Some(kind) = kind {
             let (name, data) = reader_of(kind);
+            let trial = Proof {
+                kind,
+                cookie: CookieRecord::None,
+                provenance: String::new(),
+                slot: None,
+                witnesses: Vec::new(),
+            };
+            let doubtful = owners.iter().any(|&at| {
+                decode_with(reader, index, &index.owners[at], rva, &trial, None)
+                    .map_or(true, |table| malformed(&table))
+            });
             by_data.insert(
                 rva,
                 (
                     kind,
                     format!(
-                        "{}: the handler data of the {} owners that name it decodes as {data}{alone}, so it is taken to be {name} or a routine that reads the data as it does (assumed; its code is not checked)",
+                        "{}: the handler data of the {} owners that name it decodes as {data}{alone}{part}, so it is taken to be {name} or a routine that reads the data as it does (assumed; its code is not checked)",
                         crate::analysis::HANDLER_BY_OWNER_DATA,
                         owners.len(),
                         alone = if kind == ScopeKind::Fh3 {
                             " with its magic number"
                         } else {
                             " and as no other kind's"
+                        },
+                        part = if doubtful {
+                            crate::analysis::HANDLER_DATA_MALFORMED
+                        } else {
+                            ""
                         },
                     ),
                 ),

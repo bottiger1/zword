@@ -74,6 +74,19 @@ pub(super) enum RethrowOrigin {
 }
 
 impl Fh4Data {
+    /// Whether some of the data is not what the compiler writes for this
+    /// runtime, other than what this decoder has a limit or no reading for.
+    pub fn malformed(&self) -> bool {
+        const NOT_READ: [&str; 5] = [
+            NO_CONTINUATION,
+            "FH4 object or pointer destructor actions are unsupported",
+            "FH4 inline cleanup actions exceed their row limit",
+            "FH4 catch continuations exceed their row limit",
+            "FH4 table exceeds its row limit",
+        ];
+        self.partial.iter().any(|reason| !NOT_READ.contains(reason))
+    }
+
     pub(super) fn prove_rethrows(
         &mut self,
         proof: impl Fn(u64) -> Option<(RethrowOrigin, Vec<ScopeEvidence>)>,

@@ -5789,6 +5789,19 @@ impl Image {
         self.pe_x64_chained_owners()?.get(&address).copied()
     }
 
+    /// The rows of the AMD64 PE exception directory that are part of the
+    /// function at `entry` ([`Self::pe_x64_chained_owner`]), by start. `None`
+    /// where the rows are not read whole.
+    pub(crate) fn pe_x64_chained_rows(&self, entry: u64) -> Option<Vec<u64>> {
+        Some(
+            self.pe_x64_chained_owners()?
+                .iter()
+                .filter(|&(_, &owner)| owner == entry)
+                .map(|(&row, _)| row)
+                .collect(),
+        )
+    }
+
     /// Whether every row of the AMD64 PE exception directory was read for
     /// [`Self::pe_x64_chained_owner`], so that a row it does not name is not
     /// chained. `true` for other images, which have no such rows.
