@@ -36,6 +36,11 @@
 //!   byte, is declared `uint8_t /*~*/`. Each such return gives the byte,
 //!   `return 1;`, and a value read as a byte its low byte,
 //!   `return (uint8_t)v1;`.
+//! - pointer result: a function declared `uint64_t` of which every return
+//!   gives a variable or parameter declared a pointer, the address of a
+//!   member of what one points to, or 0, is declared `void * /*~*/`; its
+//!   returns lose their `(uint64_t)`. Not a pointer to a type: a caller's
+//!   `sub_X(a) + 8` counts bytes.
 //! - compare without NaNs: `islessgreater(a, b)` (an equality compare
 //!   that does not test for unordered operands, as fast floating-point
 //!   code compiles `!=`) prints `a != b /*~*/`, and `!islessgreater(a, b)`
@@ -199,10 +204,12 @@ pub enum Candidate {
     /// A parameter the function calls, declared as a pointer to a function
     /// that takes what its calls list (`called_parameters`).
     CalledParameter,
+    /// `void *` for a function each of whose returns gives a pointer.
+    PointerResult,
 }
 
 impl Candidate {
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 22] = [
         Self::InferredReturn,
         Self::LikelyVoid,
         Self::ByteResult,
@@ -224,6 +231,7 @@ impl Candidate {
         Self::FloatResult,
         Self::PrototypeArguments,
         Self::CalledParameter,
+        Self::PointerResult,
     ];
 
     /// The key of the answer's `readable.candidates`.
@@ -250,6 +258,7 @@ impl Candidate {
             Self::FloatResult => "float_result",
             Self::PrototypeArguments => "prototype_arguments",
             Self::CalledParameter => "called_parameter",
+            Self::PointerResult => "pointer_result",
         }
     }
 
@@ -277,6 +286,7 @@ impl Candidate {
             Self::FloatResult => "float result",
             Self::PrototypeArguments => "arguments past a prototype",
             Self::CalledParameter => "called parameter",
+            Self::PointerResult => "pointer result",
         }
     }
 
@@ -520,6 +530,7 @@ pub fn apply_framed_with(
         super::truth::apply(lines, &prior.bools);
         super::comment_only::apply(lines);
         super::switch_text::bare_selectors(lines);
+        guesses.add(Candidate::PointerResult, pointer_result(lines));
     }
     for line in lines.iter_mut() {
         super::plain_numbers::drop_addresses(line);
@@ -2566,6 +2577,115 @@ fn byte_result(lines: &mut [String]) -> usize {
     }
     lines[at] = format!("uint8_t {MARKER} {rest}");
     1
+}
+
+/// The readable guess that a function declared `uint64_t` returns a pointer:
+/// every return gives a name declared a pointer, the address of a member of
+/// what one points to, or 0, and one at least is not 0. It is declared
+/// `void *`, of which `+ 8` in a caller's text counts bytes as it does of the
+/// number there. A function whose parameters have names is left alone: a
+/// signature gives them, and with them the return type. 1 when made.
+fn pointer_result(lines: &mut [String]) -> usize {
+    const CAST: &str = "(uint64_t)";
+    let Some(at) = declaration(lines) else {
+        return 0;
+    };
+    let Some(rest) = lines[at].strip_prefix("uint64_t ") else {
+        return 0;
+    };
+    let rest = rest.strip_prefix("/*~*/ ").unwrap_or(rest).to_owned();
+    if !nameless(&rest) {
+        return 0;
+    }
+    let Some(end) = lines[at + 1..].iter().position(|line| line == "}") else {
+        return 0;
+    };
+    let end = at + 1 + end;
+    let types = super::declared_types::declared_types(&lines[..end]);
+    let pointer = |name: &str| {
+        types.get(name).is_some_and(|ty| {
+            ty.as_deref().is_some_and(|ty| {
+                ty.ends_with('*')
+                    && !ty.contains(['(', '&', '['])
+                    && !ty
+                        .split([' ', '*'])
+                        .any(|word| word == "const" || word == "volatile")
+            })
+        })
+    };
+    let mut edits: Vec<(usize, Range<usize>)> = Vec::new();
+    for (index, line) in lines.iter().enumerate().take(end).skip(at + 1) {
+        if line.trim_start().starts_with("//") {
+            continue;
+        }
+        for (returned, range) in returns(line) {
+            match returned {
+                Returned::Constant if line[range.clone()].trim() == "0" => {}
+                Returned::Value(expression) => {
+                    let Some(value) = expression.strip_prefix(CAST) else {
+                        return 0;
+                    };
+                    // `v1` or `&v1->field_8`, nothing after it.
+                    let given = match value.strip_prefix('&') {
+                        Some(member) => member.split_once("->").is_some_and(|(name, path)| {
+                            pointer(name)
+                                && !path.is_empty()
+                                && path.bytes().all(|byte| ident_byte(byte) || byte == b'.')
+                        }),
+                        None => pointer(value),
+                    };
+                    if !given {
+                        return 0;
+                    }
+                    let from = expression.as_ptr() as usize - line.as_ptr() as usize;
+                    edits.push((index, from..from + CAST.len()));
+                }
+                Returned::Nothing | Returned::Constant => return 0,
+            }
+        }
+    }
+    if edits.is_empty() {
+        return 0;
+    }
+    for (index, range) in edits.into_iter().rev() {
+        lines[index].replace_range(range, "");
+    }
+    lines[at] = format!("void * {MARKER} {rest}");
+    1
+}
+
+/// Whether the declaration `rest`, from the function's name on, shows no sign
+/// of a signature: its parameters have the names of their registers and stack
+/// slots, or are the `this` a note says the class of; without parameters the
+/// function has no name either.
+fn nameless(rest: &str) -> bool {
+    const REGISTERS: [&str; 6] = ["rcx", "rdx", "r8", "r9", "rdi", "rsi"];
+    let ranges = code_ranges(rest);
+    let place = |name: &str| (identifier_places(rest, name, &ranges).into_iter()).next_back();
+    let Some(list) = rest
+        .strip_suffix(") {")
+        .and_then(|list| list.rfind('(').map(|open| &list[open + 1..]))
+    else {
+        return false;
+    };
+    if list.is_empty() {
+        return rest.starts_with("sub_");
+    }
+    super::stack_objects::without_comments(list)
+        .split(',')
+        .all(|parameter| {
+            let name = parameter
+                .trim_end()
+                .rsplit([' ', '*'])
+                .next()
+                .unwrap_or_default();
+            REGISTERS.contains(&name)
+                || ["xmm", "stack_"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+                || name == "this"
+                    && place("this").is_some_and(|at| rest[at + "this".len()..].starts_with(" /*"))
+        })
 }
 
 /// Whether `expression` is one call, perhaps in parentheses.

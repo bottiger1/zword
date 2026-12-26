@@ -6307,7 +6307,8 @@ fn a_return_register_left_over_from_other_work_is_guessed_void() {
         ("v_call_then_store", "void /*~*/ "),
         ("r_last_call", "/*?*/ uint64_t "),
         ("r_next_limit", "/*?*/ uint64_t "),
-        ("r_find", "uint64_t "),
+        // A `struct item *` in the source: each return gives a pointer or 0.
+        ("r_find", "void * /*~*/ "),
         ("b_check", "uint8_t /*~*/ "),
     ] {
         let text = decompiled(&store, &[&cold.path, name, "--readable"]);

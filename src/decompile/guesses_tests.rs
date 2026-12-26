@@ -581,6 +581,65 @@ fn a_byte_result_hands_on_calls_and_values_only_written_as_bytes() {
 }
 
 #[test]
+fn a_function_each_of_whose_returns_gives_a_pointer_is_declared_so() {
+    // `if (!p->next) return 0; if (n) return &p->next->at; return p;`: the
+    // same 64 bits, and `f(p) + 8` counts bytes with `void *` too.
+    let (shown, guesses) = readable(
+        "uint64_t f(struct s_1000_1 *rcx, uint32_t rdx) {\n\
+         \x20   struct s_1000_1 *v1 = rcx->field_8;\n\
+         \x20   if (v1 == 0) return 0;\n\
+         \x20   if (rdx != 0) return (uint64_t)&v1->field_18;\n\
+         \x20   return (uint64_t)rcx;\n\
+         }",
+    );
+    assert_eq!(
+        shown,
+        "// guesses: 1 marked /*~*/ (pointer result 1)\n\
+         void * /*~*/ f(struct s_1000_1 *rcx, uint32_t rdx) {\n\
+         \x20   struct s_1000_1 *v1 = rcx->field_8;\n\
+         \x20   if (v1 == 0) return 0;\n\
+         \x20   if (rdx != 0) return &v1->field_18;\n\
+         \x20   return rcx;\n\
+         }"
+    );
+    assert_eq!(guesses.count(Candidate::PointerResult), 1);
+    // The class of `this` comes from a guess and not from a signature.
+    let (shown, _) = readable(
+        "uint64_t /*~*/ A::f(struct A *this /* this: A, B */) {\n    return (uint64_t)this;\n}",
+    );
+    assert!(shown.contains("\nvoid * /*~*/ A::f("), "{shown}");
+    assert!(shown.contains("    return this;"), "{shown}");
+}
+
+#[test]
+fn a_result_that_may_be_a_number_is_no_pointer() {
+    for text in [
+        // Only 0; a number beside a pointer; no value on one path.
+        "uint64_t f(uint64_t *rcx) {\n    return 0;\n}",
+        "uint64_t f(uint64_t *rcx) {\n    if (*rcx == 0) return 1;\n    return (uint64_t)rcx;\n}",
+        "/*?*/ uint64_t f(uint64_t *rcx) {\n    return /*?*/ (uint64_t)rcx;\n}",
+        // Arithmetic on the number a pointer is, and a cast of an integer.
+        "uint64_t f(uint64_t *rcx) {\n    return (uint64_t)rcx + 8;\n}",
+        "uint64_t f(uint64_t *rcx) {\n    return (uint64_t)rcx & 0xfff;\n}",
+        "uint64_t f(uint64_t *rcx) {\n    return (uint64_t)*rcx;\n}",
+        "uint64_t f(uint32_t rcx) {\n    return (uint64_t)rcx;\n}",
+        "uint64_t f(uint32_t rcx) {\n    int32_t *v1 = g_1, v2 = 1;\n    return (uint64_t)v2;\n}",
+        // `void *` takes no `const` pointer; a local's address stays a number,
+        // of which a compiler does not make 0.
+        "uint64_t f(const char *rcx) {\n    return (uint64_t)rcx;\n}",
+        "uint64_t f() {\n    uint32_t local_18[2];\n    return (uint64_t)&local_18;\n}",
+        // The signature that names the parameter gives the return type too.
+        "uint64_t f(struct T *item) {\n    return (uint64_t)item;\n}",
+        "uint64_t f(struct T *this) {\n    return (uint64_t)this;\n}",
+        "uint64_t first() {\n    extern struct T *g_1;\n    return (uint64_t)g_1;\n}",
+    ] {
+        let (shown, guesses) = readable(text);
+        assert_eq!(guesses.count(Candidate::PointerResult), 0, "{shown}");
+        assert!(!shown.contains("void *"), "{shown}");
+    }
+}
+
+#[test]
 fn returns_of_more_than_a_byte_are_no_byte_result() {
     for text in [
         // No return writes the low byte alone.

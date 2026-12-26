@@ -713,7 +713,7 @@ pub(super) fn drop_last_return(lines: &mut Vec<String>) {
     let Some(at) = super::guesses::declaration(lines) else {
         return;
     };
-    let void = lines[at].starts_with("void ");
+    let void = lines[at].starts_with("void ") && !lines[at].starts_with("void *");
     let Some(end) = lines[at..].iter().position(|line| line == "}") else {
         return;
     };
