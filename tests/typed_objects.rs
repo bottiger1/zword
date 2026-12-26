@@ -90,9 +90,10 @@ fn has(fixture: &Fixture, function: &str, parts: &[&str]) {
 #[test]
 fn the_object_of_new_has_its_class() {
     let dll = Fixture::typed("objects_o2.dll");
-    has(
+    has_named(
         &dll,
         "make",
+        "square",
         &[
             "struct Square *v1",
             "v1->id = ",
@@ -104,6 +105,21 @@ fn the_object_of_new_has_its_class() {
             "v1->side;",
         ],
     );
+}
+
+/// As [`has`], of a variable the debug information has in a register: the
+/// readable view gives `v1` its `name`.
+fn has_named(fixture: &Fixture, function: &str, name: &str, parts: &[&str]) {
+    let text = fixture.text(function, &["--no-pdb"]);
+    let readable = fixture.text(function, &["--no-pdb", "--readable"]);
+    for part in parts {
+        assert!(text.contains(part), "{part} in {function}:\n{text}");
+        let part = part.replace("v1", name);
+        assert!(
+            readable.contains(&part),
+            "{part} in {function}:\n{readable}"
+        );
+    }
 }
 
 /// `cell = &board.cells[row]` is a `Cell *`.
@@ -121,9 +137,14 @@ fn a_product_spread_over_statements_is_an_element() {
 #[test]
 fn a_dynamic_cast_has_its_class() {
     for file in ["objects_o2.dll", "objects_o0.so", "objects_o2.so"] {
-        has(
+        has_named(
             &Fixture::typed(file),
             "side_of",
+            if file.ends_with(".dll") {
+                "square"
+            } else {
+                "v1"
+            },
             &["struct Square *v1", "v1->side"],
         );
     }
@@ -423,9 +444,17 @@ fn a_member_other_threads_change_is_read_as_often_as_the_code_does() {
         "while_used",
     ] {
         let text = Fixture::typed("waits_o2.dll").text(function, &["--no-pdb", "--readable"]);
-        assert!(text.contains("return 0x3e8 / v1;"), "{function}:\n{text}");
+        // The others share the end of `if (count == 0)` with its second read.
+        let count = match function {
+            "wait_for" => "count",
+            _ => "v1",
+        };
+        assert!(
+            text.contains(&format!("return 0x3e8 / {count};")),
+            "{function}:\n{text}"
+        );
         assert_eq!(
-            text.matches("v1 = queue.count;").count(),
+            text.matches(&format!("{count} = queue.count;")).count(),
             2,
             "{function}:\n{text}"
         );
@@ -462,10 +491,14 @@ fn a_value_read_once_by_the_next_statement_stands_in_it() {
 fn a_value_read_beside_what_its_call_changes_stays_a_variable() {
     let typed = Fixture::typed("once_o2.dll");
     for (function, made, read) in [
-        ("beside_memory", "v1 = compare(one, two);", "v1 <= total"),
-        ("beside_call", "v1 = table().first;", "v1[1]"),
-        ("into_read", "v1 = compare(one, one);", " = v1;"),
-        ("one_way", "v1 = compare(one, two);", "v1 <= 2"),
+        (
+            "beside_memory",
+            "found = compare(one, two);",
+            "found <= total)",
+        ),
+        ("beside_call", "found = table().first;", "found[1]"),
+        ("into_read", "found = compare(one, one);", " = found;"),
+        ("one_way", "found = compare(one, two);", "found <= 2"),
     ] {
         let text = typed.text(function, &["--no-pdb", "--readable"]);
         let at = text
@@ -485,11 +518,16 @@ fn a_conditional_argument_orders_nothing_behind_its_comma() {
     for image in ["once_o2.dll", "once_o2.so"] {
         let typed = Fixture::typed(image);
         let text = typed.text("chosen_first", &["--no-pdb", "--readable"]);
+        let found = if image.ends_with(".dll") {
+            "found"
+        } else {
+            "v1"
+        };
         for line in [
-            "    int32_t v1 = compare(one, two);\n",
-            "    put(v1 > 3 ? 0x64 : 7, total);\n",
+            format!("    int32_t {found} = compare(one, two);\n"),
+            format!("    put({found} > 3 ? 0x64 : 7, total);\n"),
         ] {
-            assert!(text.contains(line), "{image}: {line}:\n{text}");
+            assert!(text.contains(&line), "{image}: {line}:\n{text}");
         }
         let text = typed.text("chosen_alone", &["--no-pdb", "--readable"]);
         assert!(
@@ -516,7 +554,7 @@ fn a_variable_keeps_its_name_beside_a_value_that_moved() {
 }
 
 /// The layers after the types' go by the lines of the stored text: the name
-/// `i` of a loop's counter, and the note on a virtual call. Both follow the
+/// `at` of a loop's counter, and the note on a virtual call. Both follow the
 /// value into the line that shows it.
 #[test]
 fn a_counter_and_a_note_follow_the_value_that_moved() {
@@ -528,8 +566,8 @@ fn a_counter_and_a_note_follow_the_value_that_moved() {
                 .starts_with("keep(Table::find(&the_table, ")
         })
         .unwrap_or_else(|| panic!("{text}"));
-    assert!(line.contains("(uint64_t)i << 5"), "{text}");
-    assert!(text.contains("total = total + i;"), "{text}");
+    assert!(line.contains("(uint64_t)at << 5"), "{text}");
+    assert!(text.contains("total = total + at;"), "{text}");
     let text = typed.text("Level::climb", &["--no-pdb", "--readable"]);
     assert!(!text.contains("read where it is used"), "{text}");
     let line = (text.lines())
@@ -552,7 +590,12 @@ fn what_a_leaf_constructor_returns_is_its_own() {
         let text = typed.text("placed", flags);
         assert!(!text.contains("// partial"), "{text}");
         assert!(text.contains("Reading::Reading(at, "), "{text}");
-        assert!(text.contains("v1->unit"), "{text}");
+        let reading = if flags.contains(&"--readable") {
+            "reading->unit"
+        } else {
+            "v1->unit"
+        };
+        assert!(text.contains(reading), "{text}");
         // `clear` returns nothing: the value read before the call.
         let text = typed.text("taken", flags);
         assert!(!text.contains("// partial"), "{text}");

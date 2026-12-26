@@ -586,6 +586,37 @@ pub struct DebugInfo {
     pub frames: BTreeMap<u64, Option<Frame>>,
     /// The same from the stack pointer at entry (`super::frame_slots`).
     pub frame_slots: BTreeMap<u64, Vec<FrameSlot>>,
+    /// The variables a PDB places in registers, by the function's entry;
+    /// `None` where more than one function starts.
+    pub register_locals: BTreeMap<u64, Option<Vec<RegisterLocal>>>,
+}
+
+/// A variable or parameter of a function itself (not of one inlined there)
+/// and the code in which registers hold it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegisterLocal {
+    pub name: String,
+    pub parameter: bool,
+    /// It has a place in memory too, or its address is taken: a register
+    /// then only holds what it was at one time.
+    pub memory: bool,
+    /// The bytes of its type and whether that is signed, of an integer of one
+    /// or two: a register holds more.
+    pub narrow: Option<(u32, bool)>,
+    /// The code of the block it is declared in; `None` for the function.
+    pub block: Option<(u64, u64)>,
+    pub ranges: Vec<RegisterRange>,
+}
+
+/// The code (first byte, one past the last) at whose instructions a register
+/// holds a variable.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegisterRange {
+    pub register: &'static str,
+    /// The register holds a part of the variable, or the record says that it
+    /// may hold something else: no value there is known to be the variable's.
+    pub doubtful: bool,
+    pub live: Vec<(u64, u64)>,
 }
 
 /// The frame locals of one function.
