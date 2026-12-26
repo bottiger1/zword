@@ -2881,6 +2881,33 @@ pub(crate) fn rendered(function: &Function, calls: &CallTable, abi: Abi) -> Site
     sites
 }
 
+/// The instructions of the blocks that simplification dropped: a condition
+/// it answered keeps the program out of them, and the text has nothing of
+/// what they do. The builder lowered none of the others it left out, and
+/// those are not among the instructions.
+pub(crate) fn unmade(function: &Function) -> BTreeSet<u64> {
+    let mut kept = vec![false; function.insns.len()];
+    for block in &function.blocks {
+        let first = block.first_insn as usize;
+        if let Some(own) = kept.get_mut(first..first + block.insn_count as usize) {
+            own.fill(true);
+        }
+    }
+    let addresses = |wanted: bool| {
+        (function.insns.iter().zip(&kept))
+            .filter(move |&(_, &kept)| kept == wanted)
+            .map(|(insn, _)| insn.address)
+    };
+    let mut unmade: BTreeSet<u64> = addresses(false).collect();
+    // An instruction may stand in two blocks.
+    if !unmade.is_empty() {
+        for address in addresses(true) {
+            unmade.remove(&address);
+        }
+    }
+    unmade
+}
+
 /// Drop the floating-point issues of the places the recovered text shows
 /// (see [`rendered`]). `function` carries the issues [`report`] gave it
 /// from the same `ir`.
@@ -2907,7 +2934,8 @@ pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTa
     // Nor one past the numbers its symbols say it takes.
     let past = masked(|call| call.float_past);
     let alone = function.rax_result == Some(super::return_type::RaxResult::Alone);
-    if shown.is_empty() && untouched.is_empty() && past.is_empty() && !alone {
+    let unmade = unmade(function);
+    if shown.is_empty() && untouched.is_empty() && past.is_empty() && unmade.is_empty() && !alone {
         return;
     }
     // A place the text shows needs nothing more. A register an
@@ -2925,6 +2953,7 @@ pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTa
     let withheld = masked(|call| call.float_withheld);
     let remaining: Vec<Issue> = hidden(ir, &Sites::NONE, abi)
         .iter()
+        .filter(|entry| !unmade.contains(&entry.site))
         .filter(|entry| match entry.kind {
             // Nor is a value the code read already a result where RAX is
             // set for the return alone.

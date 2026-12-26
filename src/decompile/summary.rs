@@ -123,6 +123,12 @@ fn uses(
             work.push(id);
         }
     };
+    // The machine code reads these, though the text does not show where.
+    for &id in &function.split_reads {
+        if matches!(function.value(id).op, Op::LiveIn(_)) {
+            mark(id, &mut used, &mut work);
+        }
+    }
     let mut operands = Vec::new();
     for (index, block) in function.blocks.iter().enumerate() {
         for &id in &block.body {

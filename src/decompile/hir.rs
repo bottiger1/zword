@@ -1309,7 +1309,8 @@ pub struct Function {
     /// only the halves (`calls::read_by_an_instruction` counts it). Also
     /// the values a rule read through (`rules::reads_through`): the inner
     /// product of `(x * 2) * 8`, which an instruction read and `x * 16`
-    /// does not.
+    /// does not; and what only an answered comparison or the blocks it cut
+    /// off read (`width_compares`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub split_reads: Vec<ValueId>,
     /// Stores of a value into a frame slot whose every load was replaced by

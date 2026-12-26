@@ -45,6 +45,13 @@ pub(super) fn live(function: &Function) -> Vec<bool> {
             .term
             .for_each_operand(|operand| mark(operand, &mut live, &mut pending));
     }
+    // The function takes what only a comparison without a reader reads
+    // (`width_compares::read_for_nothing`): its parameters name it.
+    for &id in &function.split_reads {
+        if matches!(function.value(id).op, Op::LiveIn(_)) {
+            mark(id, &mut live, &mut pending);
+        }
+    }
     while let Some(id) = pending.pop() {
         function.values[id as usize]
             .op

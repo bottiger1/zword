@@ -1268,14 +1268,18 @@ fn idle(condition: &str, own: &[String]) -> bool {
     pure(condition) && !loads(condition, own)
 }
 
-/// Whether `text` divides by anything but a constant.
-fn divides(text: &str) -> bool {
+/// Whether `text` divides by anything but a constant. A name may start like
+/// a number the text writes in hexadecimal (`F_count`).
+pub(super) fn divides(text: &str) -> bool {
     let bare = without_notes(text);
     [" / ", " % "].iter().any(|operator| {
         bare.match_indices(operator).any(|(at, _)| {
-            let by = bare[at + operator.len()..].trim_start_matches("0x");
-            let by = by.trim_start_matches('0');
-            !by.starts_with(|c: char| c.is_ascii_hexdigit() && !c.is_ascii_lowercase())
+            let by = &bare[at + operator.len()..];
+            !by.starts_with(|c: char| c.is_ascii_digit())
+                || !by
+                    .trim_start_matches("0x")
+                    .trim_start_matches('0')
+                    .starts_with(|c: char| c.is_ascii_hexdigit())
         })
     })
 }

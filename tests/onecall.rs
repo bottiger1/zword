@@ -1035,6 +1035,62 @@ fn a_value_a_decided_comparison_discards_is_still_loaded() {
     }
 }
 
+/// `tests/fixtures/width_compares` (see its `asides.cpp`): a function with an
+/// answered comparison is complete, and the text has nothing of what the
+/// answer cut off.
+fn asides(image: &str, function: &str, view: &[&str]) -> (String, Vec<String>) {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/width_compares")
+            .join(image),
+    )
+    .unwrap();
+    let cold = Cold::new(&format!("onecall-{function}-{image}"), &bytes);
+    let answer = cold.cold("decompile", &[&[function], view].concat());
+    settled(&answer);
+    assert_eq!(answer["status"], "complete", "{answer}");
+    let text = answer["pseudocode"].as_str().unwrap();
+    let mut lines = text.lines().skip_while(|line| !line.contains(") {"));
+    let head = lines.next().unwrap().to_owned();
+    (head, lines.map(str::to_owned).collect())
+}
+
+const ASIDES: [(&str, [&str; 3]); 2] = [
+    ("asides_o1.so", ["rdi", "rsi", "rdx"]),
+    ("asides_o2.dll", ["rcx", "rdx", "r8"]),
+];
+
+/// What an answered comparison cut off, or read alone, leaves nothing false
+/// in the rest of the text: no argument is missing of a call that nothing
+/// makes, the number is still what the function returns, the parameter is
+/// still one, and the division stands before the store.
+#[test]
+fn a_decided_comparison_leaves_the_rest_of_the_text_as_it_is() {
+    for (image, [_, _, third]) in ASIDES {
+        for view in [&[][..], &["--quiet"], &["--readable"]] {
+            let (_, body) = asides(image, "not_scaled", view);
+            let text = body.join("\n");
+            assert!(!text.contains("sub_"), "{image}: {text}");
+            let (head, body) = asides(image, "doubled", view);
+            assert!(head.starts_with("float doubled("), "{image}: {head}");
+            let returned = body.iter().find(|line| line.contains("return ")).unwrap();
+            assert!(
+                returned.contains("* 2.0f") || returned.contains(" + "),
+                "{image}: {body:#?}"
+            );
+            let (head, body) = asides(image, "only_compared", view);
+            assert!(head.contains(third), "{image}: {head}");
+            assert!(!body.join("\n").contains(third), "{image}: {body:#?}");
+        }
+    }
+    // cl.exe answers this comparison itself.
+    for view in [&[][..], &["--quiet"], &["--readable"]] {
+        let (_, body) = asides("asides_o1.so", "divided_first", view);
+        let line = |part: &str| body.iter().position(|line| line.contains(part)).unwrap();
+        assert!(line(" / ") < line(" = 3;"), "{body:#?}");
+    }
+}
+
 /// `tests/fixtures/width_compares` (see its `places.cpp`): what a text may
 /// do with an access beside a comparison the width decides. One that the
 /// program makes on every path stands before each condition, and one that it

@@ -26,3 +26,11 @@ the same once the comparison is answered: it stays although the test decides not
 
 - `places_o1.so` (sha256 `a41ead322ca6dca816ccd5c3b2bd367a9d3c97eccc5864c23122cb61a6c3855c`): g++-13 `-O1`.
 - `places_o2.dll` (sha256 `87562e2af49c55b10aa9353e095532dde7708c5ed6426aa09ba4390a36a51982`): cl.exe as above.
+
+`asides.cpp` is about what else a text says of a function with an answered comparison: nothing about the stack cookie
+(`guarded`), a test that does nothing and reads only a constant (`below_half`) or a call that nothing makes
+(`not_scaled`), the number that is returned (`doubled`), and the parameter nothing else reads (`only_compared`). In
+`divided_first` a store stands behind the division.
+
+- `asides_o1.so` (sha256 `25d91372e5d777adca91836dc996130387c3abd80329ca6132099248bb73037c`): g++-13 `-O1 -fstack-protector`.
+- `asides_o2.dll` (sha256 `034e2e5f8528bdf69c34ad3adefb8a1788162be885378139bfd155e6629bb463`): cl.exe as above, with `/GS`.

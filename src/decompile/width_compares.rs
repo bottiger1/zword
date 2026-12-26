@@ -362,7 +362,13 @@ impl Readers {
     /// laid out like: a condition, a store outside the frame or the target
     /// of a call there reads it, and nothing between may make it one side of
     /// `?:`, `&&` or `||`. `None` when `work` is spent.
-    fn shown_in_place(&self, function: &Function, id: ValueId, work: &mut usize) -> Option<bool> {
+    fn shown_in_place(
+        &self,
+        function: &Function,
+        id: ValueId,
+        frame: &[bool],
+        work: &mut usize,
+    ) -> Option<bool> {
         let home = self.block[id as usize];
         let through = |user: ValueId| {
             let value = function.value(user);
@@ -374,7 +380,44 @@ impl Readers {
             self.block[user as usize] == home && !sides
         };
         let places = self.of(id, &through, work)?;
-        Some(places.contains(&(Reader::Shown, home)))
+        Some(
+            places.contains(&(Reader::Shown, home))
+                && !self.after_a_write(function, id, &through, frame),
+        )
+    }
+
+    /// Whether the division `id` would print behind a call or a store of its
+    /// block, being read only after it. A load keeps its place there as the
+    /// memory it reads names it.
+    fn after_a_write(
+        &self,
+        function: &Function,
+        id: ValueId,
+        through: &dyn Fn(ValueId) -> bool,
+        frame: &[bool],
+    ) -> bool {
+        if !function.may_fault(id) {
+            return false;
+        }
+        let body = &function.blocks[self.block[id as usize]].body;
+        let mut made = HashSet::from([id]);
+        for &next in body.iter().skip_while(|&&other| other != id).skip(1) {
+            let op = &function.value(next).op;
+            let mut reads = false;
+            op.for_each_operand(|operand| reads |= made.contains(&operand));
+            if !function.is_root(next) {
+                if reads && through(next) {
+                    made.insert(next);
+                }
+            } else if let Op::Store { addr, .. } = op {
+                if !frame[*addr as usize] {
+                    return !reads;
+                }
+            } else if !matches!(op, Op::Load { .. }) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -542,12 +585,61 @@ fn pin(
         let own = matches!(function.value(id).op, Op::Load { .. }) || function.may_fault(id);
         if own
             && !left.is_cookie(function, id, frame)
-            && !left.shown_in_place(function, id, &mut work)?
+            && !left.shown_in_place(function, id, frame, &mut work)?
         {
             function.values[id as usize].pinned = true;
         }
     }
     Some(())
+}
+
+/// The values that instructions read for the comparisons `answered`, or in
+/// the blocks that nothing reaches once they are replaced. The machine code
+/// goes on reading them: what a register holds for such a test is no more a
+/// result or an argument than it was before (`Function::split_reads`).
+fn read_for_nothing(function: &Function, answered: &[(ValueId, bool)]) -> Vec<ValueId> {
+    let reached = reached(function, answered);
+    let mut pending: Vec<ValueId> = answered.iter().map(|&(id, _)| id).collect();
+    let mut read = HashSet::new();
+    let target = |site: &CallSite| match site.target {
+        Target::Indirect { value } => Some(value),
+        _ => None,
+    };
+    for (block, _) in function.blocks.iter().zip(&reached).filter(|(_, on)| !**on) {
+        for &id in &block.body {
+            match &function.value(id).op {
+                Op::Call(site) => read.extend(target(site)),
+                _ => pending.push(id),
+            }
+        }
+        match &block.term {
+            Terminator::Branch { cond, .. } => read.extend([*cond]),
+            Terminator::Switch { sel, .. } => read.extend([*sel]),
+            Terminator::IndirectJump { target, .. } => read.extend([*target]),
+            Terminator::TailCall { site, .. } => read.extend(target(site)),
+            _ => {}
+        }
+    }
+    let mut seen = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        function.value(id).op.for_each_operand(|operand| {
+            read.insert(operand);
+            // An access stays, and with it what reads its address.
+            if !matches!(
+                function.value(operand).op,
+                Op::Phi { .. } | Op::Load { .. } | Op::Call(_)
+            ) {
+                pending.push(operand);
+            }
+        });
+    }
+    read.retain(|&id| !matches!(function.value(id).op, Op::Const(_)));
+    let mut read: Vec<_> = read.into_iter().collect();
+    read.sort_unstable();
+    read
 }
 
 /// The function with the comparisons `answered` replaced, simplified again,
@@ -563,6 +655,8 @@ fn folded(
 ) -> Option<(Function, simplify::Stats)> {
     let old = function;
     let mut function = old.clone();
+    let read = read_for_nothing(old, answered);
+    function.split_reads.extend(read);
     for &(id, holds) in answered {
         function.values[id as usize].op = Op::constant(u128::from(holds));
     }

@@ -3963,6 +3963,7 @@ fn win64_float_returns(
             .calls
             .iter()
             .any(|call| call.args.iter().any(|arg| entry_rcx.contains(&arg.value)))
+            || (function.split_reads.iter()).any(|read| entry_rcx.contains(read))
             || function.blocks.iter().any(|block| {
                 block.phis.iter().chain(&block.body).any(|&id| {
                     let mut found = false;
@@ -5217,6 +5218,9 @@ pub(crate) fn native(
                             .chain(super::xmm_results::calls_into_traps(&ir))
                             .collect();
                     stored.extend(moved.keys());
+                    // Nothing runs a block that simplification dropped.
+                    let unmade = super::xmm_results::unmade(&function);
+                    stored.retain(|address| !unmade.contains(address));
                     not_rendered(
                         &mut function,
                         IssueKind::UnresolvedContinuation,
