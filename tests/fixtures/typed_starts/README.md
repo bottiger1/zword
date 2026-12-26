@@ -6,9 +6,9 @@ Synthetic names only; neither is ever run. SHA-256:
 
 | File | SHA-256 |
 |---|---|
-| `starts.dll` | `6c99800dac9748610d4a2636c7fd55c7304aa692f9c1d3305665107db9cc4dae` |
-| `starts.pdb` | `e320588e5f97e8386efe0cd37faf22e1546a979c2ecb7470e350844806b2981a` |
-| `starts.so` | `fe2b950449fd7006034e3a829cbce762bb06b2ce4a6a998c6824b4d5bd3417fb` |
+| `starts.dll` | `975095a23077118a51dce74412a9dbdde301bd962fb3567c829c63d609f45eaf` |
+| `starts.pdb` | `db1ea3c346dd4e75696cb1f4f88f8589760522bcb5dc396210bafd79ffd8e049` |
+| `starts.so` | `0198f2adb21e30bb7434aa3c44a450797ed97bebceea43641605ef990859fd69` |
 
 Objects given to a reference parameter whose address is also that of a member, of a class derived
 from them, or the result of a call that returns a reference, and other types at such an address.
