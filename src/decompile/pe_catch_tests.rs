@@ -156,6 +156,13 @@ fn run_before(graph: &FunctionGraph) -> crate::decompile::Decompilation {
     pipeline::run(graph, &pipeline::Context::for_profile(before)).decompilation
 }
 
+/// Whether the text says that code is missing, whatever it names.
+fn source_partial(decompilation: &crate::decompile::Decompilation) -> bool {
+    reasons(decompilation)
+        .iter()
+        .any(|reason| reason.starts_with("source IR coverage is partial"))
+}
+
 fn reasons(decompilation: &crate::decompile::Decompilation) -> Vec<&str> {
     decompilation
         .unknowns
@@ -174,7 +181,7 @@ fn a_catch_continuation_is_rendered_as_a_routine_after_the_body() {
 
     let before = run_before(&graph);
     assert_eq!(before.status, DecompilationStatus::Partial);
-    assert!(reasons(&before).contains(&"source IR coverage is partial"));
+    assert!(source_partial(&before));
     assert!(!before.text().contains("exception continuation"));
 
     let now = run(&graph);
@@ -294,7 +301,7 @@ fn what_the_handler_data_leaves_open_stays_a_reason() {
         .push("Windows FH4 metadata: FH4 catch has no explicit continuation address".to_owned());
     let now = run(&graph);
     assert_eq!(now.status, DecompilationStatus::Partial);
-    assert!(reasons(&now).contains(&"source IR coverage is partial"));
+    assert!(source_partial(&now));
     assert!(now.text().contains("exception_continuation_140001011("));
 
     // A callback inside the owner.
@@ -312,7 +319,7 @@ fn what_the_handler_data_leaves_open_stays_a_reason() {
     ));
     let now = run(&graph);
     assert_eq!(now.status, DecompilationStatus::Partial);
-    assert!(reasons(&now).contains(&"source IR coverage is partial"));
+    assert!(source_partial(&now));
 
     // One it does account for, in the routine as in the body.
     let mut graph = function(&MOV_EAX_1);
@@ -551,7 +558,7 @@ fn a_c_scope_target_is_a_continuation_too_and_other_images_are_not() {
     silent.exception_cleanup.as_mut().unwrap().evidence.status = AnalysisStatus::Partial;
     let now = run(&silent);
     assert_eq!(now.status, DecompilationStatus::Partial);
-    assert!(reasons(&now).contains(&"source IR coverage is partial"));
+    assert!(source_partial(&now));
 
     for (format, architecture) in [("elf", "x86_64"), ("pe", "aarch64"), ("macho", "x86_64")] {
         let mut other = function(&MOV_EAX_1);

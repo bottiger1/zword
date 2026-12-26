@@ -471,6 +471,16 @@ fn variant_name(effect: &Effect) -> String {
     text[..end].to_ascii_lowercase()
 }
 
+/// [`issue_reason`] of an issue of `function`, with what its graph or its
+/// instructions lack where that is the issue.
+pub(crate) fn function_issue_reason(function: &Function, kind: IssueKind) -> String {
+    let reason = issue_reason(kind);
+    match &function.source_gap {
+        Some(gap) if kind == IssueKind::SourcePartial => format!("{reason}: {gap}"),
+        _ => reason.to_owned(),
+    }
+}
+
 pub(crate) fn issue_reason(kind: IssueKind) -> &'static str {
     match kind {
         IssueKind::SourcePartial => "source IR coverage is partial",
@@ -545,7 +555,7 @@ pub fn render(ir: &FunctionIr, function: &Function, profile: &SemanticProfile) -
     for issue in &function.issues {
         listing
             .result
-            .unknown(issue.address, issue_reason(issue.kind));
+            .unknown(issue.address, function_issue_reason(function, issue.kind));
     }
     if function.omitted_issues > 0 {
         listing.result.unknown(
