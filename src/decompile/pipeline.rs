@@ -5011,12 +5011,17 @@ pub(crate) fn native(
                         &options,
                         stats,
                     );
-                    super::entry_merge::run_and_simplify(
+                    let stats = super::entry_merge::run_and_simplify(
                         &mut function,
                         entry_convention,
                         &options,
                         stats,
-                    )
+                    );
+                    if profile.has_readable_declarations() {
+                        super::settled_tests::run_and_simplify(&mut function, &options, stats)
+                    } else {
+                        stats
+                    }
                 }
             });
             let mut fallback = None;
@@ -5201,7 +5206,13 @@ pub(crate) fn native(
                 // The floating-point values the recovered calls and
                 // returns show are no longer missing from the text.
                 if renders_xmm_values || sysv_float {
-                    super::xmm_results::discharge(&ir, &mut function, &table, float_abi);
+                    super::xmm_results::discharge(
+                        &ir,
+                        &mut function,
+                        &table,
+                        float_abi,
+                        profile.has_readable_declarations(),
+                    );
                     handed_and_kept_returns(&mut function, &table, &xmm0_kept);
                     handed_and_kept_tail_calls(&mut function, &table, callees);
                     mixed_float_returns(&mut function);
