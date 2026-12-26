@@ -2626,6 +2626,96 @@ fn a_pointer_is_stored_in_a_member_of_its_own_type() {
     );
 }
 
+/// `typed_moved`: C++ moves a pointer to a class where it converts it to one
+/// to a second base. A pointer the code hands on as it is goes through a
+/// `void *` there, and only there.
+#[test]
+fn a_pointer_read_as_another_class_keeps_its_address() {
+    let scratch = fixtures::Scratch::new("types-moved");
+    let [msvc, gcc] = both_images_as(&scratch.0, "moved", true);
+    let holds = |text: &dyn Fn(&str) -> String, cases: &[(&str, &str)]| {
+        for (name, holds) in cases {
+            let text = text(name).replace(" /* arguments inferred */", "");
+            assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
+        }
+    };
+    for text in [&msvc, &gcc] {
+        holds(
+            text,
+            &[
+                ("given", "use_tag((const struct Tag *)(void *)d)"),
+                ("given_ref", "ref_tag(*(const struct Tag *)(void *)d)"),
+                (
+                    "given_found",
+                    "use_tag((const struct Tag *)(void *)find(d))",
+                ),
+                (
+                    "given_member",
+                    "use_tag((const struct Tag *)(void *)&b->two)",
+                ),
+                ("given_third", "use_tag((const struct Tag *)(void *)d)"),
+                ("given_inner", "use_two((struct Two *)(void *)d)"),
+                // A virtual base: no debug information read here lists it.
+                ("given_far", "use_tag((const struct Tag *)(void *)f)"),
+                ("returned", "return (struct Tag *)(void *)d;"),
+                ("stored", "h->t = (struct Tag *)(void *)d;"),
+                // What C++ converts to the same address or not at all.
+                ("first", "use_obj(d)"),
+                ("first_kept", "h->o = d;"),
+                ("unrelated", "use_other(d)"),
+                // C++ takes the offset off again on the way back.
+                ("down", "use_two((struct Two *)(void *)t)"),
+                ("returned_down", "return (struct Two *)(void *)t;"),
+                ("over_tag", "over((struct Tag *)(void *)d)"),
+                ("over_const", "over((const struct Tag *)(void *)d)"),
+                ("over_down", "over((struct Two *)(void *)d)"),
+                ("over_object", "over((struct Tag *)(void *)&d)"),
+                ("ref_object", "over_ref(*(const struct Tag *)(void *)&d)"),
+                ("ref_found", "over_ref(*(struct Tag *)(void *)&same(*d))"),
+                ("returned_object", "return *(struct Tag *)(void *)&d;"),
+                (
+                    "in_strings",
+                    "said(\"d = d, (d)\", (struct Tag *)(void *)d, ",
+                ),
+                ("element", "] = (struct Tag *)(void *)d;"),
+                ("read_twice", "over((struct Tag *)(void *)h->vw)"),
+            ],
+        );
+        // The third, the seventh and the ninth; the object is at its start.
+        let many = text("many");
+        assert_eq!(many.matches("struct Tag *)(void *)d").count(), 3, "{many}");
+        assert_eq!(many.matches("(void *)").count(), 3, "{many}");
+        // A number, which C++ converts to no pointer.
+        assert!(text("again").contains("uint64_t v3 = d;"));
+        assert!(!text("stepped").contains("void *"));
+        assert!(!text("first_same").contains("void *"));
+    }
+    holds(
+        &msvc,
+        &[
+            (
+                "chain",
+                "h->ta[1] = h->ta[0] = h->t = (struct Tag *)(void *)d;",
+            ),
+            ("kept", "last_tag = (struct Tag *)(void *)d;"),
+            ("either", "(const struct Tag *)(void *)(n <= 1 ? d : o);"),
+            // The other one calls it through its PLT, by a name alone.
+            ("template_of", "read_as<Tag>((struct Tag *)(void *)d, 3)"),
+            ("compared", "(void *)d == t"),
+            ("given_one", "n <= 3 ? (void *)d : t;"),
+        ],
+    );
+    holds(
+        &gcc,
+        &[
+            ("given_one", "n > 3 ? t : (const struct Tag *)(void *)d"),
+            ("compared", "t == (void *)d"),
+            ("chain", "h->t = (struct Tag *)(void *)d;"),
+            ("chain", "h->ta[0] = h->ta[1] = (struct Tag *)(void *)d;"),
+        ],
+    );
+}
+
 /// `typed_results`: a callee that returns `T &` gives an address, which C
 /// steps by the size of a `T`. The text counts in bytes, so it computes with
 /// the number, through any element or cast the source reads it by; the whole

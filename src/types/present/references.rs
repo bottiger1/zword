@@ -92,6 +92,23 @@ impl Shown {
         }
     }
 
+    /// Where the name at `at` of the line begins in the text shown, behind
+    /// what edits put before it.
+    pub(super) fn name(&self, at: usize, line: &SourceLine, edits: &[LineEdit]) -> Option<usize> {
+        let behind = self
+            .parts
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, part)| {
+                let end = self.parts.get(index + 1).map_or(self.text.len(), |p| p.0);
+                let (start, edit, from) = *part;
+                (edit.is_none() && from <= at && at < from + (end - start))
+                    .then(|| start + at - from)
+            });
+        behind.or_else(|| self.start(at, line, edits))
+    }
+
     /// Puts `new` where `range` of the text shown is, whichever parts have
     /// it. The changes of one line are made from the last to the first.
     pub(super) fn respell(
@@ -891,7 +908,7 @@ fn whole_statement(before: &str) -> bool {
 }
 
 /// The value the `return` of a line gives.
-fn returned_value(code: &str) -> Option<(usize, usize)> {
+pub(super) fn returned_value(code: &str) -> Option<(usize, usize)> {
     let from = return_keyword(code)? + "return".len();
     let to = from + code[from..].find(';')?;
     let value = &code[from..to];

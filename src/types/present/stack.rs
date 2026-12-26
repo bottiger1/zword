@@ -41,15 +41,19 @@ impl Context<'_> {
             .then_some(index);
         }
         let mut position = usize::from(hidden.is_some());
+        let mut floats = 0;
         for (_, ty) in signature.params.get(..index)? {
             if integer_class(ty, &self.abi, &self.resolvers, 0) {
                 position += 1;
-            } else if self.scalar(ty).is_none() {
+            } else if self.scalar(ty).is_some() {
+                floats += 1;
+            } else {
                 return None;
             }
         }
-        // Past the registers the text lists the stack slots, of either kind.
-        (position < 6 || position == index).then_some(position)
+        // Past the registers the text lists the stack slots, of either kind:
+        // a float has one where the eight registers for them are taken.
+        (position < 6 || floats <= 8).then_some(position)
     }
 
     /// The types of the stack objects whose addresses the calls of the
