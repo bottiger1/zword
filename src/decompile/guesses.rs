@@ -494,6 +494,7 @@ pub fn apply_framed_with(
             stack.is_none_or(|stack| stack.guarded),
         );
         join_unnamed(lines);
+        super::tail_copies::apply(lines);
     }
     for name in written {
         if let Some(at) = declaration(lines)

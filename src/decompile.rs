@@ -160,6 +160,7 @@ pub mod summary;
 pub mod switch;
 mod switch_chains;
 pub(crate) mod switch_text;
+mod tail_copies;
 mod tail_inversion;
 pub(crate) mod tail_results;
 pub mod tailcall;
