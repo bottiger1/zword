@@ -104,7 +104,10 @@ fn a_received_number_behind_a_written_argument_is_passed() {
                 .find(|line| line.contains(call))
                 .unwrap_or_else(|| panic!("{function} {readable}\n{text}"));
             assert!(
-                line.contains(", to)") || line.contains(", to, ?)") || line.contains(", two)"),
+                line.contains(", to)")
+                    || line.contains(", /*?*/ to)")
+                    || line.contains(", to, ?)")
+                    || line.contains(", two)"),
                 "{function} {readable}\n{text}"
             );
             assert!(!line.contains("the call shows"), "{text}");
@@ -156,6 +159,43 @@ fn a_number_written_for_a_callee_that_ignores_it_is_shown() {
     assert!(!line.contains("/*?*/"), "{converted}");
 }
 
+/// The callee ignores both of its numbers. Where the text shows fewer than
+/// the prototype has it says so, whatever it shows of the others, and no
+/// register a parameter carries is said to be carried by none.
+#[test]
+fn a_number_missing_beside_one_that_is_shown_is_noted() {
+    for readable in [false, true] {
+        for (function, shown) in [
+            ("ignored_after", 2),
+            ("ignored_loaded", 2),
+            ("ignored_swapped", 3),
+            ("ignored_moved", 3),
+            ("ignored_last", 3),
+            ("ignored_constants", 3),
+        ] {
+            let text = text(function, true, readable);
+            let line = text
+                .lines()
+                .find(|line| line.contains("ignores_both(d"))
+                .unwrap_or_else(|| panic!("{function} {readable}\n{text}"));
+            let noted = line.contains("/* the prototype has 3 parameters; the call shows ");
+            // A line that shows all three needs no note.
+            let list = line.split_once("ignores_both(").unwrap().1;
+            let list = list.split(" /* the prototype").next().unwrap();
+            let listed = 1 + list.matches(", ").count();
+            assert_eq!(noted, listed < 3, "{function} {readable}\n{text}");
+            assert!(listed <= shown, "{function} {readable}\n{text}");
+            assert!(
+                !text.contains("// partial"),
+                "{function} {readable}\n{text}"
+            );
+            assert!(!text.contains("no parameter carries"), "{text}");
+        }
+        let text = text("ignored_after", true, readable);
+        assert!(text.contains("; the call shows 2 */"), "{text}");
+    }
+}
+
 /// A structure of more than 16 bytes is copied to the stack under System V:
 /// the text lists what the registers hold, and says that this is not all,
 /// also where a structure in two registers fills the count. One in registers
@@ -170,6 +210,7 @@ fn a_structure_passed_on_the_stack_is_not_missing_silently() {
         ("virtual_only", "only("),
         ("virtual_beside", "beside("),
         ("virtual_before", "before("),
+        ("virtual_nine", "nine("),
     ] {
         for readable in [false, true] {
             let text = by_value(function, readable);
@@ -177,7 +218,10 @@ fn a_structure_passed_on_the_stack_is_not_missing_silently() {
                 .lines()
                 .find(|line| line.contains(call) && line.contains("return "))
                 .unwrap_or_else(|| panic!("{function} {readable}\n{text}"));
-            let said = line.contains(NOTE) || line.contains("?)") || line.contains("? /*");
+            let said = line.contains(NOTE)
+                || line.contains("; the call shows ")
+                || line.contains("?)")
+                || line.contains("? /*");
             assert!(said, "{function} {readable}\n{text}");
         }
     }

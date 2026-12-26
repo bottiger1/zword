@@ -652,6 +652,27 @@ fn a_virtual_call_s_table_pointer_is_no_argument_as_a_guess() {
     );
 }
 
+/// The note that counts the arguments shown does not count the table that
+/// is no longer one of them.
+#[test]
+fn a_table_pointer_that_goes_is_not_counted_as_shown() {
+    let (text, _) = readable(
+        "// assumes: microsoft_x64 at 1 call with inferred arguments\n\
+         uint64_t f(struct S *s) {\n\
+         \x20   uint64_t *v1 = s->__vftable;\n\
+         \x20   s->__vftable->get(s, 3, v1) /* the prototype has 4 parameters; the call shows 3 */;\n\
+         \x20   return 0;\n\
+         }",
+    );
+    assert!(
+        text.contains(
+            "get(s, 3 /*~ not passed: table pointer v1 */) \
+             /* the prototype has 4 parameters; the call shows 2 */;"
+        ),
+        "{text}"
+    );
+}
+
 /// With the object's type loaded the call names its function; the table in
 /// its list is the same guess.
 #[test]

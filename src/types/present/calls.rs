@@ -357,7 +357,7 @@ pub(super) fn stack_addresses(code: &str, stack_pointer: &str) -> Vec<(usize, us
 
 /// Whether the stored text of an argument names the XMM register it is in,
 /// after other notes too: `/*?*/ /*xmm2*/ v1`.
-fn in_number_register(argument: &str) -> bool {
+pub(super) fn in_number_register(argument: &str) -> bool {
     let mut rest = argument;
     while let Some(note) = rest.strip_prefix("/*") {
         if ["xmm", "float*/", "double*/"]

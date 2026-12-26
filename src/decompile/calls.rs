@@ -2040,6 +2040,18 @@ fn read_by_nothing(function: &Function, arg: &Arg) -> bool {
         }
 }
 
+/// Whether `value` is what the function was entered with in some register,
+/// moved. Where nothing else reads that, no parameter of the text's header
+/// carries it, and the text would name a register nothing declares.
+fn received_elsewhere(function: &Function, mut value: ValueId) -> bool {
+    while let Op::Ext { v, .. } | Op::Insert { lo: 0, v, .. } | Op::Extract { lo: 0, v } =
+        &function.value(value).op
+    {
+        value = *v;
+    }
+    matches!(function.value(value).op, Op::LiveIn(_))
+}
+
 /// How many vector registers a System V call says in AL that its variable
 /// arguments use; `None` where the function sets no such number.
 fn vector_count(function: &Function, site: &CallSite) -> Option<u8> {
@@ -2306,8 +2318,7 @@ fn kept_for_later(
 
 /// The XMM registers after the arguments `args` that this function wrote and
 /// something after the call reads again, or nothing reads at all, where the
-/// callee leaves them alone
-/// and the list ended before them ([`end_before_untouched`]): the callee may
+/// callee leaves them alone and the list ended before them ([`end_before_untouched`]): the callee may
 /// have parameters it ignores there (`int first(int *p, double x) { return
 /// *p; }`). They join the arguments that are only possible.
 fn waiting_numbers(
@@ -2359,7 +2370,11 @@ fn waiting_numbers(
         // instruction reads is there for the call.
         let alone = (site.args.iter())
             .find(|arg| arg.loc == ArgLoc::Register(var))
-            .is_some_and(|arg| !arg.spare && read_by_nothing(function, arg));
+            .is_some_and(|arg| {
+                !arg.spare
+                    && read_by_nothing(function, arg)
+                    && !received_elsewhere(function, arg.value)
+            });
         if !alone && after().is_none_or(|after| after.needed >> 8 & (1 << index) == 0) {
             break;
         }
