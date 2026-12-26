@@ -655,8 +655,17 @@ fn declaration(code: &str, from: usize) -> Option<(usize, Type, Vec<String>)> {
     }
     let names: Option<Vec<String>> = head[lead.len()..]
         .split(',')
-        .map(|name| Some(name.trim()).filter(|name| is_name(name)))
-        .map(|name| name.map(str::to_owned))
+        .enumerate()
+        .map(|(index, name)| {
+            // `struct T *v1, *v2;`: the star of the first is in the type.
+            let name = match index {
+                0 => name.trim(),
+                _ => name
+                    .trim()
+                    .strip_prefix(&ty[last.len()..].replace(' ', ""))?,
+            };
+            is_name(name).then(|| name.to_owned())
+        })
         .collect();
     Some((from + ty.len(), spelled(ty), names?))
 }
@@ -2143,6 +2152,14 @@ mod tests {
                 "    return v3 / 3 + (v3 < 9);",
             ]
         );
+        let pointers = "    struct item *v2, *v5; uint32_t v1, v3; uint64_t v4;";
+        assert_eq!(
+            settled_with(pointers)[3],
+            "    v4 = (uint32_t)((int32_t)v1 >> 31);"
+        );
+        // A pointer beside what is none has another type than the line says.
+        let mixed = "    uint32_t v1, *v2; uint32_t v3; uint64_t v4;";
+        assert_eq!(settled_with(mixed)[3], body[2]);
         // Beside a statement it is not read: what it declares is not known.
         let kept = settled_with("    uint32_t v1, v3; uint64_t v4; v2 = at(v4);");
         assert_eq!(kept[3], body[2]);
