@@ -1060,6 +1060,56 @@ const ASIDES: [(&str, [&str; 3]); 2] = [
     ("asides_o2.dll", ["rcx", "rdx", "r8"]),
 ];
 
+/// The statements of `body` that only keep an access: the variable they set
+/// is named nowhere else.
+fn unread(body: &[String]) -> Vec<&String> {
+    let named = |line: &str, name: &str| {
+        line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|word| word == name)
+    };
+    body.iter()
+        .filter(|line| {
+            line.split_once(" = ")
+                .and_then(|(set, _)| set.rsplit([' ', '*']).next())
+                .is_some_and(|name| {
+                    name.strip_prefix('v')
+                        .is_some_and(|rest| rest.parse::<u32>().is_ok())
+                        && body.iter().filter(|line| named(line, name)).count() == 1
+                })
+        })
+        .collect()
+}
+
+/// The load of the stack cookie has no reader in the text either, but it is
+/// the compiler's: the one statement that keeps an access keeps the source's.
+#[test]
+fn the_stack_cookie_beside_a_decided_comparison_is_not_shown() {
+    for (image, [_, byte, _]) in ASIDES {
+        for view in [&[][..], &["--quiet"], &["--readable"]] {
+            let (_, body) = asides(image, "guarded", view);
+            let kept = unread(&body);
+            assert!(
+                matches!(kept[..], [line] if line.contains(byte)),
+                "{image}: {kept:?} in {body:#?}"
+            );
+        }
+    }
+}
+
+/// A test both ways of which do nothing stays for what it reads from the
+/// program's memory, not for a constant.
+#[test]
+fn a_test_of_a_constant_beside_a_decided_comparison_is_not_shown() {
+    for (image, [_, byte, _]) in ASIDES {
+        for view in [&[][..], &["--quiet"], &["--readable"]] {
+            let (_, body) = asides(image, "below_half", view);
+            let text = body.join("\n");
+            assert!(!text.contains("if ("), "{image}: {text}");
+            assert!(text.contains(&format!("*{byte}")) || text.contains(&format!("*){byte}")));
+        }
+    }
+}
+
 /// What an answered comparison cut off, or read alone, leaves nothing false
 /// in the rest of the text: no argument is missing of a call that nothing
 /// makes, the number is still what the function returns, the parameter is
