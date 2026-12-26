@@ -828,9 +828,11 @@ fn an_address_inside_a_chained_part_decompiles_its_owner() {
 /// export names, is identified by the handler data of the functions that
 /// name it. Its owners then show what that data says, as a named handler's
 /// would (an FH3 cleanup state, a C scope table's `__except` and its
-/// continuation), under an assumption, and stay partial: the data says
-/// what a compiler emitted for some handler, not what the routine does
-/// with an exception. A handler whose owners' data disagree stays
+/// continuation), under an assumption. Those with a continuation stay
+/// partial: the data says what a compiler emitted for some handler, not what
+/// the routine does with an exception. Those with a cleanup alone are whole:
+/// the text has each of their instructions, and nothing in it rests on the
+/// handler. A handler whose owners' data disagree stays
 /// unidentified, and its owners partial without the assumption.
 #[test]
 fn language_handlers_linked_in_are_identified_by_their_owners_data() {
@@ -856,7 +858,7 @@ fn language_handlers_linked_in_are_identified_by_their_owners_data() {
     };
     for owner in ["0x140001090", "0x1400010a0"] {
         let (status, text) = answer(owner);
-        assert_eq!(status, "partial", "{owner}: {text}");
+        assert_eq!(status, "complete", "{owner}: {text}");
         assert!(
             text.contains(&assumed("__CxxFrameHandler3").replace("{}", "140001030")),
             "{owner}: {text}"
@@ -885,6 +887,44 @@ fn language_handlers_linked_in_are_identified_by_their_owners_data() {
         let (status, text) = answer(owner);
         assert_eq!(status, "partial", "{owner}: {text}");
         assert!(!text.contains("reads its data as"), "{owner}: {text}");
+    }
+}
+
+/// `tests/fixtures/msvc_fh4_cleanups` (see its README): what a handler that
+/// only its owners' data identifies does with an exception leaves a function
+/// open where the data names a `catch`. Where it names destructors alone and
+/// every byte of the function is code that runs without an exception, or the
+/// jump table it reads, the text has all of the function. A partial one says
+/// what is missing.
+#[test]
+fn a_function_with_cleanups_alone_is_whole_whatever_its_handler_is() {
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/msvc_fh4_cleanups/cleanups.dll"),
+    )
+    .unwrap();
+    let cold = Cold::new("onecall-msvc-fh4-cleanups", &bytes);
+    for (function, whole) in [
+        ("cleanup_only", true),
+        ("cleanup_switch", true),
+        ("caught", false),
+    ] {
+        let answer = cold.cold("decompile", &[function]);
+        settled(&answer);
+        let text = answer["pseudocode"].as_str().unwrap();
+        assert_eq!(answer["status"] == "complete", whole, "{function}: {text}");
+        assert_eq!(!text.starts_with("// partial: "), whole, "{text}");
+        assert!(
+            text.contains("reads its data as __CxxFrameHandler4 does"),
+            "{text}"
+        );
+        if !whole {
+            assert!(
+                text.starts_with(
+                    "// partial: source IR coverage is partial: Windows exception metadata: the language handler is identified by its owners' data alone"
+                ),
+                "{text}"
+            );
+        }
     }
 }
 
