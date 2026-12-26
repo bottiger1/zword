@@ -52,6 +52,7 @@ pub(crate) fn resolve(function: &mut Function) -> usize {
                     tainted: false,
                     address: 0,
                     for_effect: false,
+                    pinned: false,
                     rule: None,
                 });
                 added.push(new);

@@ -347,6 +347,7 @@ impl Added {
             tainted: false,
             address: 0,
             for_effect: false,
+            pinned: false,
             rule: None,
         });
         self.values.push(id);

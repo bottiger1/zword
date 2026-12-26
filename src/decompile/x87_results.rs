@@ -362,6 +362,7 @@ fn place_after(function: &mut Function, like: ValueId, op: Op, basis: Basis) -> 
         tainted: false,
         address: 0,
         for_effect: false,
+        pinned: false,
         rule: None,
     };
     function.values.push(value);

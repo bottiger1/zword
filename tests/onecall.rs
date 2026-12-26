@@ -1035,6 +1035,107 @@ fn a_value_a_decided_comparison_discards_is_still_loaded() {
     }
 }
 
+/// `tests/fixtures/width_compares` (see its `places.cpp`): what a text may
+/// do with an access beside a comparison the width decides. One that the
+/// program makes on every path stands before each condition, and one that it
+/// makes for a test both ways of which do the same stands somewhere.
+#[test]
+fn an_access_beside_a_decided_comparison_keeps_its_place() {
+    // Each function with the argument it reads through, counted from 0, and
+    // whether it does on every path. `quotient_first` and the two after
+    // `nothing_either_way` divide.
+    let always = [
+        ("one_side", 1),
+        ("stored_behind", 1),
+        ("other_side", 1),
+        ("behind_and", 1),
+        ("late_return", 1),
+        ("in_a_loop", 1),
+        ("before_a_store", 1),
+        ("not_taken", 1),
+        ("before_a_call", 2),
+        ("nothing_either_way", 1),
+    ];
+    for (image, registers) in [
+        ("places_o1.so", ["rdi", "rsi", "rdx"]),
+        ("places_o2.dll", ["rcx", "rdx", "r8"]),
+    ] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/width_compares")
+                .join(image),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-{image}"), &bytes);
+        let body = |function: &str, view: &[&str]| {
+            let answer = cold.cold("decompile", &[&[function], view].concat());
+            settled(&answer);
+            assert_eq!(answer["status"], "complete", "{answer}");
+            let text = answer["pseudocode"].as_str().unwrap();
+            let lines = text.lines().skip_while(|line| !line.contains(") {"));
+            lines.skip(1).map(str::to_owned).collect::<Vec<_>>()
+        };
+        for view in [&[][..], &["--quiet"], &["--readable"]] {
+            let before_all = |function: &str, access: &dyn Fn(&str) -> Option<usize>| {
+                let body = body(function, view);
+                for line in &body {
+                    if let Some(at) = access(line) {
+                        let before = &line[..at];
+                        let open = |mark: &&str| before.contains(mark);
+                        assert!(
+                            line.starts_with("    ")
+                                && !line.starts_with("     ")
+                                && !["?", "&&", "||", "/*", ") return "]
+                                    .iter()
+                                    .any(|mark| open(&mark)),
+                            "{image} {function}: {line} in {body:#?}"
+                        );
+                        return;
+                    }
+                    assert!(
+                        !line.contains("return") && !line.contains(" while "),
+                        "{image} {function}: {body:#?}"
+                    );
+                }
+                panic!("{image} {function}: {body:#?}");
+            };
+            for (function, argument) in always {
+                let register = registers[argument];
+                before_all(function, &|line| {
+                    (line.find(&format!("*{register}")))
+                        .or_else(|| line.find(&format!("_t*){register}")))
+                });
+            }
+            before_all("quotient_first", &|line| {
+                line.find(&format!("{} / {}", registers[1], registers[2]))
+            });
+            for (function, accesses) in [
+                ("second_test", &["*", "*"][..]),
+                ("divided_test", &["*", " / "]),
+                ("same_return", &["*", " / "]),
+                ("each_time", &["*", "*"]),
+            ] {
+                let body = body(function, view);
+                let shown = |access: &str| {
+                    let bare = |line: &String| {
+                        let casts = line
+                            .replace("_t*)", "_t)")
+                            .replace("*/", "/")
+                            .replace("/*", "/");
+                        let types = casts.replace("_t *", "_t ");
+                        types.matches(access).count()
+                    };
+                    body.iter().map(bare).sum::<usize>()
+                };
+                for access in accesses {
+                    let wanted = accesses.iter().filter(|other| other == &access).count();
+                    assert!(shown(access) >= wanted, "{image} {function}: {body:#?}");
+                }
+            }
+        }
+    }
+}
+
 /// Microsoft x64 passes the Nth argument in the Nth integer register or in
 /// XMM N. When a caller sets both registers of a position, the code of a
 /// direct callee decides which one it takes: the one it reads at entry.

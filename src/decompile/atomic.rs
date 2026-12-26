@@ -323,6 +323,7 @@ pub fn run(function: &mut Function) -> bool {
                 tainted: function.value(candidate.stored).tainted,
                 address: 0,
                 for_effect: false,
+                pinned: false,
                 rule: None,
             });
             let body = &mut function.blocks[candidate.block as usize].body;

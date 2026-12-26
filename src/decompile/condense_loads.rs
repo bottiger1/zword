@@ -121,6 +121,7 @@ pub(crate) fn rematerialize(
             };
             if kind[slot] != Kind::Var
                 || kept.contains(&id)
+                || value.pinned
                 || !matches!(value.bits, 8 | 16 | 32 | 64)
                 || value.class != Class::Int
                 || function

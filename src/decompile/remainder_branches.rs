@@ -140,6 +140,7 @@ pub(super) fn add(
         tainted: false,
         address: 0,
         for_effect: false,
+        pinned: false,
         rule: Some(rule),
     });
     id

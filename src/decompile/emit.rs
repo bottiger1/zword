@@ -4785,6 +4785,7 @@ fn plan(
                 _ if is_trivial(function, id) => Kind::Trivial,
                 _ if mask_sources[slot] => Kind::Var,
                 _ if atomic_olds.contains(&id) || atomic_loads.contains(&id) => Kind::Var,
+                _ if value.pinned => Kind::Var,
                 _ if uses[slot] == 1 && use_block[slot] == positions.block[slot] => Kind::Fold,
                 _ => Kind::Var,
             };
@@ -5466,6 +5467,8 @@ struct Builder<'a> {
     pending: Vec<Pending>,
     /// Which plain stores a pending load may be read past.
     aliasing: &'a super::condense_alias::Aliasing,
+    /// The addresses in the function's own frame, once asked for.
+    frame: std::cell::OnceCell<Vec<bool>>,
     stats: TreeStats,
     budget: Budget,
     scratch: Vec<ValueId>,
@@ -5527,6 +5530,37 @@ impl Builder<'_> {
             web: false,
         });
         var
+    }
+
+    /// Whether printing `id` in place reads memory outside the function's
+    /// frame or divides by what may be zero. What a statement before it did
+    /// is in a variable.
+    fn makes_access(&self, id: ValueId) -> bool {
+        let function = self.function;
+        let frame = self
+            .frame
+            .get_or_init(|| super::unread_loads::frame_addresses(function));
+        let mut left = vec![id];
+        for _ in 0..=MAX_TREE_NODES {
+            let Some(id) = left.pop() else {
+                return false;
+            };
+            if !matches!(self.plan.kind[id as usize], Kind::Fold | Kind::Trivial) {
+                continue;
+            }
+            let op = &function.value(id).op;
+            match op {
+                Op::Load { addr, .. }
+                    if !frame[*addr as usize] && !function.read_only.contains_key(&id) =>
+                {
+                    return true;
+                }
+                Op::Intrinsic { .. } if function.may_fault(id) => return true,
+                _ => {}
+            }
+            op.for_each_operand(|operand| left.push(operand));
+        }
+        true
     }
 
     /// Write a folded value out to a temporary at this point.
@@ -6713,6 +6747,18 @@ impl Builder<'_> {
             // the join, not at the test.
             match (passes_through(&then_arm), passes_through(&else_arm)) {
                 (true, true) => {
+                    // The program makes the accesses of the test whichever
+                    // way it turns out. With the `if` around it, `a && *p`
+                    // makes the second one where the program does.
+                    if self.makes_access(cond.value) {
+                        self.stats.ifs += 1;
+                        out.push(Node::If {
+                            block,
+                            cond,
+                            then_: Vec::new(),
+                            else_: Vec::new(),
+                        });
+                    }
                     out.extend(then_arm);
                     out.extend(else_arm);
                 }
@@ -8653,10 +8699,32 @@ fn returned_in_place(
     let (Stmt::Copy { var, .. } | Stmt::Assign { var, .. }) = *statement else {
         return false;
     };
+    if stays_before(function, var_of, statement, block) {
+        return false;
+    }
     once.borrow_mut()
         .entry(block)
         .or_insert_with(|| returned_once(function, calls, var_of, kind, block).unwrap_or_default())
         .contains(&var)
+}
+
+/// Whether `statement` makes an access that has a line of its own
+/// (`Value::pinned`) and the return of `block` computes with it: one arm of
+/// a `?:` there would make it on one path only.
+pub(crate) fn stays_before(
+    function: &Function,
+    var_of: &[u32],
+    statement: &Stmt,
+    block: BlockId,
+) -> bool {
+    let Stmt::Assign { var, value } = *statement else {
+        return false;
+    };
+    let Terminator::Return { values, .. } = &function.blocks[block as usize].term else {
+        return false;
+    };
+    function.value(value).pinned
+        && returned(function, values).is_none_or(|id| var_of.get(id as usize) != Some(&var))
 }
 
 /// The variables the printed return of `block` reads once each, where it may
@@ -9368,6 +9436,7 @@ fn build_layout(
             depth: 0,
             pending: Vec::new(),
             aliasing,
+            frame: std::cell::OnceCell::new(),
             stats: TreeStats::default(),
             budget: budget.clone(),
             scratch: Vec::new(),

@@ -1,6 +1,6 @@
 # width_compares
 
-Synthetic names only. `widths.cpp`, built by `build.sh`, without symbols.
+Synthetic names only. `widths.cpp` and `places.cpp`, built by `build.sh`, without symbols.
 
 - `widths_o0.so` (sha256 `f96897cc72c454143a343bd5500eaaf618028588b1ff73146852ac08ee5421b6`): g++-13 `-O0`. The limits
   are `register` variables, which an unoptimised build compares with as they are.
@@ -19,3 +19,10 @@ the comparison or the access. In `one_of_two` the comparison of `size` goes, and
 `or_other` to `left_for_a_call` are read from `widths_o2.so`: the value the answer discards stays in the register it was
 loaded into, which a return or a call may read as far as the machine code tells. Every load and division of the source
 stands in the text.
+
+`places.cpp` is about where an access stands. The functions up to `before_a_call` load or divide first, on every path:
+no text may put that behind a condition. From `nothing_either_way` on the access is made for a test both ways of which do
+the same once the comparison is answered: it stays although the test decides nothing.
+
+- `places_o1.so` (sha256 `a41ead322ca6dca816ccd5c3b2bd367a9d3c97eccc5864c23122cb61a6c3855c`): g++-13 `-O1`.
+- `places_o2.dll` (sha256 `87562e2af49c55b10aa9353e095532dde7708c5ed6426aa09ba4390a36a51982`): cl.exe as above.

@@ -9,3 +9,8 @@ g++-13 -std=c++14 -w -O2 -fPIC -shared -nostdlib -fvisibility=hidden -fno-stack-
 cl /nologo /c /O2 /d2SSAOptimizer- /GS- /Brepro widths.cpp
 link /nologo /DLL /NOENTRY /NODEFAULTLIB /INCREMENTAL:NO /OPT:REF /OPT:NOICF /Brepro /OUT:widths_o2.dll widths.obj
 rm -f widths.obj widths_o2.lib widths_o2.exp
+g++-13 -std=c++14 -w -O1 -fPIC -shared -nostdlib -fvisibility=hidden -fno-stack-protector \
+  -fcf-protection=none -fno-asynchronous-unwind-tables -Wl,--build-id=none -s -o places_o1.so places.cpp
+cl /nologo /c /O2 /d2SSAOptimizer- /GS- /Brepro places.cpp
+link /nologo /DLL /NOENTRY /NODEFAULTLIB /INCREMENTAL:NO /OPT:REF /OPT:NOICF /Brepro /OUT:places_o2.dll places.obj
+rm -f places.obj places_o2.lib places_o2.exp

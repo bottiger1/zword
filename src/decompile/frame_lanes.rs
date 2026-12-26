@@ -249,6 +249,7 @@ fn split_scalars(function: &mut Function, sp: VarId) -> bool {
                 tainted: false,
                 address: 0,
                 for_effect: false,
+                pinned: false,
                 rule: None,
                 ..store.clone()
             });

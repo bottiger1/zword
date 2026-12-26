@@ -7304,6 +7304,11 @@ impl Printer<'_> {
         if emit::pac_lr_return_target(self.function, *target).is_some() {
             return None;
         }
+        if let Node::Stmt(statement) = &nodes[index]
+            && emit::stays_before(self.function, &self.tree.var_of, statement, *block)
+        {
+            return None;
+        }
         // A two-register result prints both registers, and the copy would
         // stand in for one of them only.
         if target.is_none() && emit::pair_returned(self.function, values).is_some() {
