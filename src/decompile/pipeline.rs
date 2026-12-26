@@ -5216,6 +5216,9 @@ pub(crate) fn native(
                             .chain(super::xmm_results::calls_into_traps(&ir))
                             .collect();
                     stored.extend(moved.keys());
+                    // Nothing runs a block that simplification dropped.
+                    let unmade = super::xmm_results::unmade(&function);
+                    stored.retain(|address| !unmade.contains(address));
                     not_rendered(
                         &mut function,
                         IssueKind::UnresolvedContinuation,
