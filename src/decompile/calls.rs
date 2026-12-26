@@ -2317,6 +2317,10 @@ fn waiting_numbers(
     callees: &dyn CalleeSource,
     after: &dyn Fn() -> Option<super::register_flow::AfterCalls>,
 ) {
+    if let Some(result) = result_handed_back(function, site, args, kept, callees, after) {
+        kept.integers.push(result);
+        return;
+    }
     let untouched = untouched_floats(function, site, callees);
     if untouched == 0 {
         return;
@@ -2360,6 +2364,45 @@ fn waiting_numbers(
             confidence: Confidence::Low,
         });
     }
+}
+
+/// The number an earlier call returned, still in XMM0 at a Microsoft x64 call
+/// without arguments, where something after the call reads XMM0 and the
+/// callee's code leaves it alone. `float same(float x) { return x; }` is a
+/// `ret`: `same(get())` and `get(); nothing();` are the same code, so the
+/// number is only possible.
+fn result_handed_back(
+    function: &Function,
+    site: &CallSite,
+    args: &[RecoveredArg],
+    kept: &Kept,
+    callees: &dyn CalleeSource,
+    after: &dyn Fn() -> Option<super::register_flow::AfterCalls>,
+) -> Option<RecoveredArg> {
+    let convention = CallConvention::MicrosoftX64;
+    if site.convention != Some(convention) || !args.is_empty() || !kept.integers.is_empty() {
+        return None;
+    }
+    let address = reads_address(function, site, convention)?;
+    let untouched =
+        callees.left_alone(address, convention) >> super::register_flow::UNTOUCHED_SHIFT;
+    if untouched & maybe_handed_back(address, convention, callees) & 1 == 0 {
+        return None;
+    }
+    let var = register(function, "xmm0")?;
+    let arg = (site.args.iter()).find(|arg| arg.loc == ArgLoc::Register(var))?;
+    let Op::CallResult { loc, .. } = &function.value(arg.value).op else {
+        return None;
+    };
+    if loc.var() != var || after()?.needed >> 8 & 1 == 0 {
+        return None;
+    }
+    Some(RecoveredArg {
+        place: ArgPlace::Register(var),
+        value: arg.value,
+        float: Some(FloatLane::Register),
+        confidence: Confidence::Low,
+    })
 }
 
 /// End the list `floats`, by XMM register, before the `untouched` ones that
@@ -3068,6 +3111,15 @@ impl RecoveredCall {
         } else {
             &self.args
         }
+    }
+
+    /// Whether the call shows one argument, only possible, and it is what an
+    /// earlier call returned ([`result_handed_back`]): no evidence that the
+    /// function passed it, nor that it did not keep it for its own return.
+    pub(super) fn possible_result(&self, function: &Function) -> bool {
+        self.possible[0] == 1
+            && matches!(self.args.as_slice(), [arg] if arg.float.is_some()
+                && matches!(function.value(arg.value).op, Op::CallResult { .. }))
     }
 
     pub fn lowest_confidence(&self) -> Option<Confidence> {

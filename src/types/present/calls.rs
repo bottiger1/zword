@@ -1438,6 +1438,17 @@ impl Context<'_> {
         let mut out = Vec::new();
         let from = spans.last().map_or(after + 1, |span| span.1);
         let entries = note_entries(text, after);
+        // `/* xmm0=v1? */` with nothing before it: an earlier call returned
+        // the number, and nothing wrote XMM0 for this call.
+        if self.abi.name == "win64"
+            && spans.is_empty()
+            && entries
+                .first()
+                .is_some_and(|&(at, end)| text[at..end].starts_with("xmm0="))
+            && !self.returns_first(signature)
+        {
+            return out;
+        }
         // An unknown argument in the list: the places are not known.
         if spans.iter().any(|&(from, to)| more(&text[from..to])) {
             return out;
@@ -1588,8 +1599,17 @@ impl Context<'_> {
         out
     }
 
+    /// Whether a function with this prototype that leaves XMM0 alone returns
+    /// its first argument: a `float` or `double` of one size, in and out.
+    /// Any other that leaves it alone ignores the number, and with `/LTCG`
+    /// cl then does not load it: XMM0 holds what it held before.
+    fn returns_first(&self, signature: &Signature) -> bool {
+        let first = signature.params.first().and_then(|(_, ty)| self.number(ty));
+        first.is_some() && first == signature.ret.as_ref().and_then(|ty| self.number(ty))
+    }
+
     /// Whether the header shown declares the parameter in `register`.
-    fn declares(&self, register: &str) -> bool {
+    pub(super) fn declares(&self, register: &str) -> bool {
         if self.stored_params.is_empty() {
             self.header_params.iter().any(|name| name == register)
         } else {
@@ -1684,7 +1704,7 @@ impl Context<'_> {
 
     /// Whether `value`, which the text gives an XMM register, is a number of
     /// `size` bytes: not the register's bits.
-    fn holds_number(&self, value: &str, size: u64) -> bool {
+    pub(super) fn holds_number(&self, value: &str, size: u64) -> bool {
         let bits = if size == 4 {
             "__float_from_bits("
         } else {
