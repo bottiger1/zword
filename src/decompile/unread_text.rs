@@ -739,6 +739,14 @@ pub(crate) fn unread_assignments(
         return out;
     };
     let mut body = lines[at + 1..at + 1 + end].to_vec();
+    // The declarations of several types on one line are read behind the
+    // others, which keep their places.
+    for index in 0..body.len() {
+        if let Some(own) = super::guesses::several_types(&body[index]) {
+            body[index].clear();
+            body.extend(own);
+        }
+    }
     let own = parameters(&lines[at]);
     loop {
         let before = out.len();
