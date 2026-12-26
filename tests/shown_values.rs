@@ -20,7 +20,7 @@ fn a_switch_tests_the_value_its_range_check_bounds() {
     // The two sources of a case that meet in one line of the text: `case 9:
     // case 10:` less the 3 the code takes off, and `case 12:`.
     for (image, function, bound, case) in [
-        ("sel.dll", "bytes", " > 0xc) {", "case 6: case 7:"),
+        ("sel.dll", "bytes", "", ""),
         ("sel.so", "pick", " > 0xc) {", "case 0xc:"),
     ] {
         let text = text(&store.0, image, function);
@@ -30,6 +30,16 @@ fn a_switch_tests_the_value_its_range_check_bounds() {
             selector.starts_with('v') && selector[1..].bytes().all(|b| b.is_ascii_digit()),
             "{image} {function}: the selector is a variable:\n{text}"
         );
+        // The calls behind the range check and behind the table are one, so
+        // the source's own `switch` stands there: its cases and a `default`.
+        if image == "sel.dll" {
+            assert!(text.contains(&format!("{selector} = (uint8_t)")), "{text}");
+            for arm in ["case 3:", "case 9: case 0xa:", "case 0xf:", "default:"] {
+                assert_eq!(text.matches(arm).count(), 1, "{arm}:\n{text}");
+            }
+            assert_eq!(text.matches("mix(").count(), 1, "{text}");
+            continue;
+        }
         // The variable is the one the range check compares, and nothing is
         // assigned to it between the two.
         let check = text

@@ -102,9 +102,18 @@ fn volatile_reads_keep_their_order() {
         let first = text.find(" 1").expect("the first test");
         // Two reads, as in the source: of the variable itself, or through its
         // address in `v1`.
-        let reads = [" = g_180", " = *v1;", "|| *v1 =="].map(|read| text.matches(read).count());
+        let reads = [
+            " = g_180",
+            "(g_180004144 ==",
+            "|| g_180004144 ==",
+            " = *v1;",
+            "|| *v1 ==",
+        ]
+        .map(|read| text.matches(read).count());
         assert_eq!(reads.iter().sum::<usize>(), 2, "{image}:\n{text}");
-        let second = text.rfind("|| *v1 ==").or(text.rfind(" = g_180"));
+        let second = ["|| *v1 ==", "|| g_180004144 ==", " = g_180"]
+            .iter()
+            .find_map(|read| text.rfind(read));
         assert!(first < second.expect("the second read"), "{image}:\n{text}");
     }
 }
