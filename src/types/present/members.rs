@@ -648,9 +648,36 @@ impl Context<'_> {
             ) && self.whole(from, to, edits)
             {
                 own::replace(edits, text, from, to, list, "argument");
+            } else {
+                self.fewer_arguments(text, call.end, &call.signature, edits);
             }
         }
         self.member_values(text, edits);
+    }
+
+    /// Notes that the call whose callee ends at `after` in `text` lists fewer
+    /// arguments than its prototype has parameters. A `?` in the list says so
+    /// already.
+    pub(super) fn fewer_arguments(
+        &self,
+        text: &str,
+        after: usize,
+        signature: &Signature,
+        edits: &mut Vec<LineEdit>,
+    ) {
+        let count = signature.params.len();
+        let Some((_, close)) = super::argument_list(text, after) else {
+            return;
+        };
+        if let Some((listed, false)) = listed_arguments(text, after)
+            && listed < count
+        {
+            let plural = if count == 1 { "" } else { "s" };
+            let note = format!(
+                " /* the prototype has {count} parameter{plural}; the call shows {listed} */"
+            );
+            self.note_after(close + 1, note, edits);
+        }
     }
 
     /// `return ((*f)(x)); /* tail call */` without the parentheses a call
@@ -740,7 +767,9 @@ impl Context<'_> {
     /// The arguments of the call listed at `spans` with those it shows as `?`
     /// that parameters of `signature` take, where the function shown received
     /// each itself: `f(s, ?, 1)` is `f(s, to, 1)`. A last `?` stands for all
-    /// that follow, and `note` for what of it no parameter takes.
+    /// that follow, and `note` for what of it no parameter takes. A list that
+    /// ends before the parameters do (`f(s, 0)`: nothing says that a number
+    /// in XMM2 is passed) gets those that follow at its end.
     fn received_arguments(
         &self,
         text: &str,
@@ -771,9 +800,6 @@ impl Context<'_> {
                     list.push((from, to, None));
                 }
                 span => {
-                    if span.is_none() && !open {
-                        return None;
-                    }
                     let own = self.received(register, &signature.params[index].1)?;
                     registers.push(register);
                     let (from, to) = span.copied().unwrap_or((close, close));
@@ -816,6 +842,9 @@ impl Context<'_> {
             None => ", ?".to_owned(),
         };
         let &(from, to) = spans.last()?;
+        if !open {
+            return Some((close, close, format!(", {}", own.join(", "))));
+        }
         let start = from + text[from..to].find('?')?;
         Some((start, close, format!("{}{rest}", own.join(", "))))
     }
@@ -1739,6 +1768,21 @@ impl Context<'_> {
                 return None;
             }
             return self.received_arguments(text, (spans, close), (callee, sites), signature, note);
+        }
+        if spans.len() < count {
+            // A note in the list names registers that may be the others.
+            let noted = !super::calls::note_entries(text, after).is_empty();
+            return (!noted)
+                .then(|| {
+                    self.received_arguments(
+                        text,
+                        (spans, close),
+                        (callee, sites),
+                        signature,
+                        Some(String::new()),
+                    )
+                })
+                .flatten();
         }
         let note = note?;
         let &(_, end) = spans.get(count - 1)?;

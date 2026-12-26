@@ -203,11 +203,16 @@ impl Context<'_> {
                     self.declared_arguments(text, end, &function.function.signature, edits);
                     true
                 }
-                && let Some((start, stop, list)) =
-                    self.virtual_arguments(text, end, &sites, function)
-                && self.whole(start, stop, edits)
             {
-                own::replace(edits, text, start, stop, list, "argument");
+                let signature = function.function.signature.clone();
+                if let Some((start, stop, list)) =
+                    self.virtual_arguments(text, end, &sites, function)
+                    && self.whole(start, stop, edits)
+                {
+                    own::replace(edits, text, start, stop, list, "argument");
+                } else {
+                    self.fewer_arguments(text, end, &signature, edits);
+                }
             }
         }
     }
