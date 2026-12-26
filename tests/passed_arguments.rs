@@ -202,7 +202,7 @@ fn a_value_kept_over_a_call_is_an_argument() {
 fn a_number_read_in_memory_is_an_argument() {
     let msvc = Fixture::of("passed_arguments", "stacked.dll");
     // `sixth(a + 1, b, c, d, 2.0, e) + a`; `e` is at [rsp + 0x28] on entry.
-    let shown = "(uint32_t)(v2 + 1), rdx, /*?*/ r8, /*?*/ r9, /*?*/ __double_bits(2.0 ";
+    let shown = "(uint32_t)(v2 + 1), rdx, /*?*/ r8, /*?*/ r9, /*?*/ __double_bits(2.0";
     // The readable text needs no copy of it.
     let sixth = [shown, "v1 = stack_28;", ", v1)"];
     msvc.check("passes_sixth", &sixth, &[shown, ", stack_28) + v2;"]);
@@ -236,7 +236,9 @@ fn stack_arguments_below_an_indexed_table_are_shown() {
     let first = ", 0x20, /*low 32*/ 0x202400b, ";
     let all = "r8, /*float*/ 100.0f /* 0x180002140 */, /*low 32*/ 7, ";
     let known = format!("{first}{all}");
-    msvc.check("passes_beside_table", &[&known], &[&known]);
+    // The readable text leaves out where the number was read.
+    let plain = known.replace(" /* 0x180002140 */", "");
+    msvc.check("passes_beside_table", &[&known], &[&plain]);
     for view in [&[][..], &["--readable"]] {
         // The table is written between the function's entry and the call: a
         // sixth slot, which the callee ignores, is not ruled out.

@@ -92,10 +92,10 @@ fn a_received_number_behind_a_written_argument_is_passed() {
         for (function, call) in [
             ("turned", "->turn(d, /*xmm1*/ 0, to"),
             ("turned_last", "->turn(d, /*xmm1*/ 0, to"),
-            ("turned_by_one", "->turn(d, /*float*/ 1.0f /* 0x"),
+            ("turned_by_one", "->turn(d, /*float*/ 1.0f"),
             ("moved", "->move(d, 3, to)"),
             ("both", "->turn(d, from, to"),
-            ("told", "->told(d, /*float*/ 2.0f /* 0x"),
+            ("told", "->told(d, /*float*/ 2.0f"),
             ("paired", "->pair(d, 4, two)"),
         ] {
             let text = text(function, true, readable);
