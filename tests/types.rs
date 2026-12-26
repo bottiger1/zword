@@ -3191,6 +3191,30 @@ fn an_access_made_only_for_a_test_stays() {
     }
 }
 
+/// `typed_tested`: where a constant keeps the program from a call that takes
+/// a `float`, the text is whole without it, and no later call or return is
+/// missing the number.
+#[test]
+fn a_call_nothing_makes_needs_no_number() {
+    let scratch = fixtures::Scratch::new("types-skipped");
+    for (view, readable) in [("exact", false), ("readable", true)] {
+        // cl.exe leaves the calls out itself.
+        let [_, text] = both_images_as(&scratch.0.join(view), "tested", readable);
+        for (name, holds) in [
+            ("skipped_call", "return "),
+            ("skipped_before", ")("),
+            ("skipped_result", "3.0f"),
+        ] {
+            let text = text(name);
+            assert!(!text.contains("// partial"), "{view} {name}:\n{text}");
+            assert!(text.contains(holds), "{view} {name}:\n{text}");
+            assert!(!text.contains("2.0f"), "{view} {name}:\n{text}");
+        }
+        let made = text("made_calls");
+        assert!(made.contains("2.0f") || made.contains("= 2;"), "{made}");
+    }
+}
+
 /// `typed_ends`: a pointer that a condition compares with null behind `&&`,
 /// or loads, is one of its class everywhere.
 #[test]

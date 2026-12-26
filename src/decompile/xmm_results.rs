@@ -2881,6 +2881,33 @@ pub(crate) fn rendered(function: &Function, calls: &CallTable, abi: Abi) -> Site
     sites
 }
 
+/// The instructions of the blocks that simplification dropped: a condition
+/// it answered keeps the program out of them, and the text has nothing of
+/// what they do. The builder lowered none of the others it left out, and
+/// those are not among the instructions.
+pub(crate) fn unmade(function: &Function) -> BTreeSet<u64> {
+    let mut kept = vec![false; function.insns.len()];
+    for block in &function.blocks {
+        let first = block.first_insn as usize;
+        if let Some(own) = kept.get_mut(first..first + block.insn_count as usize) {
+            own.fill(true);
+        }
+    }
+    let addresses = |wanted: bool| {
+        (function.insns.iter().zip(&kept))
+            .filter(move |&(_, &kept)| kept == wanted)
+            .map(|(insn, _)| insn.address)
+    };
+    let mut unmade: BTreeSet<u64> = addresses(false).collect();
+    // An instruction may stand in two blocks.
+    if !unmade.is_empty() {
+        for address in addresses(true) {
+            unmade.remove(&address);
+        }
+    }
+    unmade
+}
+
 /// Drop the floating-point issues of the places the recovered text shows
 /// (see [`rendered`]). `function` carries the issues [`report`] gave it
 /// from the same `ir`.
@@ -2907,7 +2934,10 @@ pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTa
     // Nor one past the numbers its symbols say it takes.
     let past = masked(|call| call.float_past);
     let alone = function.rax_result == Some(super::return_type::RaxResult::Alone);
-    if shown.is_empty() && untouched.is_empty() && past.is_empty() && !alone {
+    // Nothing runs a block that simplification dropped: no place in one needs
+    // a value, and none written in one arrives at a place elsewhere.
+    let unmade = unmade(function);
+    if shown.is_empty() && untouched.is_empty() && past.is_empty() && unmade.is_empty() && !alone {
         return;
     }
     // A place the text shows needs nothing more. A register an
@@ -2916,14 +2946,14 @@ pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTa
     // which the analysis finds with the shown places counted as readers.
     // A register nothing read was written for its place, and keeps its
     // issue until that place shows it.
-    let still: BTreeSet<(u64, u8)> = hidden(ir, &shown, abi)
+    let still: BTreeSet<(u64, u8)> = hidden_but(ir, &shown, abi, &unmade)
         .iter()
         .map(|entry| (entry.site, entry.register))
         .collect();
     // A register call recovery found ambiguous (`calls::ambiguous_floats`)
     // keeps its issue: the text shows the integer register of its position.
     let withheld = masked(|call| call.float_withheld);
-    let remaining: Vec<Issue> = hidden(ir, &Sites::NONE, abi)
+    let remaining: Vec<Issue> = hidden_but(ir, &Sites::NONE, abi, &unmade)
         .iter()
         .filter(|entry| match entry.kind {
             // Nor is a value the code read already a result where RAX is
@@ -2950,6 +2980,26 @@ pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTa
             IssueKind::FloatReturnNotRendered | IssueKind::FloatCallArgumentNotRendered
         ) || remaining.contains(issue)
     });
+    if unmade.is_empty() {
+        return;
+    }
+    // Where values of two instructions arrive at a place, the issue names
+    // the earlier one. If nothing comes from that one, it is the other's,
+    // which has no issue yet.
+    let named: BTreeSet<Option<u64>> = (hidden(ir, &Sites::NONE, abi).iter())
+        .map(|entry| Some(entry.definition))
+        .collect();
+    let other: Vec<Issue> = (remaining.into_iter())
+        .filter(|issue| !named.contains(&issue.address) && !function.issues.contains(issue))
+        .collect();
+    for issue in other {
+        if function.issues.len() < MAX_ISSUES && !function.issues.contains(&issue) {
+            function.issues.push(issue);
+        }
+    }
+    function
+        .issues
+        .sort_by_key(|issue| (issue.kind, issue.address));
 }
 
 /// The issues of a lifted Microsoft x64 function, sorted and without
@@ -2978,6 +3028,21 @@ fn unrendered_with(ir: &FunctionIr, rendered: &Sites, abi: Abi) -> Vec<Issue> {
 /// shows the XMM registers of `rendered` at its calls and jumps and XMM0
 /// at its returns.
 pub(crate) fn hidden(ir: &FunctionIr, rendered: &Sites, abi: Abi) -> Vec<Hidden> {
+    hidden_but(ir, rendered, abi, &BTreeSet::new())
+}
+
+/// [`hidden`] where the program never comes to the instructions `unmade`:
+/// they need no value, and hand none on. What they read counts as read all
+/// the same, as the value was written for them.
+fn hidden_but(ir: &FunctionIr, rendered: &Sites, abi: Abi, unmade: &BTreeSet<u64>) -> Vec<Hidden> {
+    let dropped: Vec<bool> = ir
+        .blocks
+        .iter()
+        .map(|block| {
+            !block.instructions.is_empty()
+                && (block.instructions.iter()).all(|one| unmade.contains(&one.address))
+        })
+        .collect();
     let arguments_of = abi.arguments();
     let index: BTreeMap<u64, usize> = ir
         .blocks
@@ -3115,7 +3180,7 @@ pub(crate) fn hidden(ir: &FunctionIr, rendered: &Sites, abi: Abi) -> Vec<Hidden>
         // Without a fixed point the last pass still reports what it has.
         let report = settled || pass == MAX_PASSES;
         let mut changed = false;
-        for block in 0..ir.blocks.len() {
+        for block in (0..ir.blocks.len()).filter(|&block| !dropped[block]) {
             // What the text shows after each instruction of the block.
             let mut after = vec![0_u16; steps[block].len()];
             let mut live = live_out(&live_in, block);
@@ -3358,6 +3423,48 @@ mod tests {
             returns_through_stored_addresses(&lifted(&[store, RET])),
             vec![0x1004]
         );
+    }
+
+    /// `if (c) xmm1 = [rcx]; call f`, with and without a value in XMM1
+    /// before the test, where nothing ever takes the way to the first load.
+    #[test]
+    fn a_block_nothing_runs_neither_needs_nor_leaves_a_value() {
+        let load: &[u8] = &[0xf3, 0x0f, 0x10, 0x09]; // movss xmm1, [rcx]
+        let nop: &[u8] = &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00];
+        let graph = |first: &[u8], arm: &[&[u8]]| {
+            let mut ir = lifted(&[first]);
+            ir.blocks[0].successors = vec![0x800, 0x2000];
+            for (start, code, next) in [(0x800, arm, vec![0x2000]), (0x2000, &[CALL, RET], vec![])]
+            {
+                let mut block = lifted(code).blocks.remove(0);
+                block.start = start;
+                block.successors = next;
+                for instruction in &mut block.instructions {
+                    instruction.address = instruction.address - 0x1000 + start;
+                }
+                ir.blocks.push(block);
+            }
+            ir
+        };
+        let found = |ir: &FunctionIr, unmade: &[u64]| {
+            let unmade = unmade.iter().copied().collect();
+            hidden_but(ir, &Sites::NONE, Abi::Microsoft, &unmade)
+                .iter()
+                .map(|entry| (entry.definition, entry.site))
+                .collect::<Vec<_>>()
+        };
+        // The value of the arm alone reaches the call, or none does.
+        let arm = graph(nop, &[load]);
+        assert_eq!(found(&arm, &[]), [(0x800, 0x2000)]);
+        assert_eq!(found(&arm, &[0x800]), []);
+        // The one before the test reaches it whatever becomes of the arm.
+        let both = graph(load, &[load]);
+        assert_eq!(found(&both, &[]), [(0x800, 0x2000)]);
+        assert_eq!(found(&both, &[0x800]), [(0x1000, 0x2000)]);
+        // A call in the arm takes nothing, and does not end the value.
+        let called = graph(load, &[CALL]);
+        assert_eq!(found(&called, &[]), [(0x1000, 0x800), (0x1000, 0x2000)]);
+        assert_eq!(found(&called, &[0x800]), [(0x1000, 0x2000)]);
     }
 
     #[test]

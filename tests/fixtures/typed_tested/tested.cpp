@@ -118,3 +118,42 @@ EX void own_memory(int k, int n) {
     if (own > 3) { z = k * 7; KEEP(z); }
     act(k, z);
 }
+
+// Nothing runs the call that takes the number: g++ does not know `never`,
+// which the machine code sets to 0 just before. cl.exe leaves the call out.
+#ifdef _MSC_VER
+extern "C" int _fltused = 0;
+#define HIDDEN(x)
+#else
+#define HIDDEN(x) __asm__("" : "+r"(x))
+#endif
+float g_sum;
+NI void put(Item *i, float value) { g_sum += value; i->count = (int)value; }
+NI float scaled(float left, float right) { g_sum += left; return left * right; }
+EX int skipped_call(Item *i, int k) {
+    int never = 0;
+    HIDDEN(never);
+    if (never) put(i, 2.0f);
+    act(k, 0);
+    return k;
+}
+EX int skipped_before(Item *i, int k, void (*f)(int)) {
+    int never = 0;
+    HIDDEN(never);
+    if (never) { put(i, 2.0f); k = 9; }
+    f(k);
+    return k;
+}
+EX float skipped_result(Item *i, float *p, int k) {
+    int never = 0;
+    HIDDEN(never);
+    if (never) return scaled(p[1], 2.0f);
+    act(k, 0);
+    return *p * 3.0f;
+}
+// Here the calls run.
+EX int made_calls(Item *i, int k, void (*f)(int)) {
+    if (k > 3) { put(i, 2.0f); k = 9; }
+    f(k);
+    return k;
+}
