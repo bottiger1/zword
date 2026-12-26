@@ -1,0 +1,9 @@
+#!/bin/sh
+# Rebuilds the fixture. Needs g++-13, and cl.exe and link.exe of MSVC 14.50 (x64) in PATH.
+# Without its SSA optimizer cl.exe leaves these comparisons in, as releases before it did.
+set -e
+g++-13 -std=c++14 -O0 -fPIC -shared -nostdlib -fvisibility=hidden -fno-stack-protector \
+  -fcf-protection=none -fno-asynchronous-unwind-tables -Wl,--build-id=none -s -o widths_o0.so widths.cpp
+cl /nologo /c /O2 /d2SSAOptimizer- /GS- /Brepro widths.cpp
+link /nologo /DLL /NOENTRY /NODEFAULTLIB /INCREMENTAL:NO /OPT:REF /OPT:NOICF /Brepro /OUT:widths_o2.dll widths.obj
+rm -f widths.obj widths_o2.lib widths_o2.exp

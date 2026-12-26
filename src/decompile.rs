@@ -166,6 +166,7 @@ mod unread_text_tests;
 mod unsigned_conversions;
 mod vector_lanes;
 mod wide_stores;
+mod width_compares;
 pub mod x86_atomic;
 mod x87_remainder;
 mod x87_results;
