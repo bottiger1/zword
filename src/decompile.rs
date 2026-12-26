@@ -169,7 +169,11 @@ pub(crate) mod tail_results;
 pub mod tailcall;
 pub(crate) mod text_flow;
 pub mod tokens;
+mod truth;
 pub(crate) mod try_regions;
+pub use truth::{BOOLS, Bools, keys as bool_keys};
+#[cfg(test)]
+mod truth_tests;
 mod unread_loads;
 pub(crate) mod unread_text;
 #[cfg(test)]

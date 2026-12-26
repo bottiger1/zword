@@ -303,6 +303,9 @@ pub struct Guesses {
     /// The parameters that are references by their type
     /// ([`Self::with_references`]).
     references: Vec<String>,
+    /// What the text calls the `bool`s of the loaded types
+    /// ([`Self::with_references`]).
+    bools: super::truth::Bools,
     /// Marks in lines the view shows more than once
     /// ([`super::tail_copies`]). Only the count line says it.
     written_again: usize,
@@ -343,11 +346,12 @@ impl Guesses {
         guesses
     }
 
-    /// These with the parameters the loaded types say are references: the
-    /// `references` of a decompile answer's `types`.
+    /// These with what the loaded types say of the text, in a decompile
+    /// answer's `types`: the parameters that are `references`, and the `bools`.
     #[must_use]
     pub fn with_references(mut self, types: &Value) -> Self {
         self.references = references(types);
+        self.bools = super::truth::Bools::from_json(&types[super::truth::BOOLS]);
         self
     }
 
@@ -513,6 +517,7 @@ pub fn apply_framed_with(
         let before = marks(lines);
         super::tail_copies::apply(lines);
         guesses.written_again = marks(lines).saturating_sub(before);
+        super::truth::apply(lines, &prior.bools);
     }
     for line in lines.iter_mut() {
         super::plain_numbers::drop_addresses(line);
@@ -663,6 +668,10 @@ pub fn apply_answer_framed(
             out.push('\n');
         }
         answer["pseudocode"] = json!(out);
+    }
+    // Said to the passes over the text alone.
+    if let Some(types) = answer.get_mut("types").and_then(Value::as_object_mut) {
+        types.remove(super::truth::BOOLS);
     }
     if answer.is_object() {
         let mut readable = json!({

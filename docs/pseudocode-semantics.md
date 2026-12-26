@@ -471,6 +471,7 @@ The loaded types have a base class as a member `__base_0`, `__base_1`. The text 
 
 - A function whose prototype returns `bool` returns the byte in `al`: `return (v1 & 0xffffffffffffff00) | (v1 > 2);` is `return (v1 > 2);`. A comparison and a variable declared `bool` or `uint8_t` stand alone, any other value keeps `(uint8_t)`.
 - `(uint8_t)x` is `x` where the text declares `x` as `bool` or `uint8_t`: C gives both as an `int` of the same value.
+- In the readable view a member, global or parameter declared `bool`, and the result of a call whose prototype returns `bool`, stand as truth values: `x` for `x != 0`, `!x` for `x == 0`, and `f()` for `(uint8_t)f() != 0`. `BOOL`, `int`, `char` and `uint8_t` keep their comparison, and so does a call without the cut: it reads the bits above the `bool` too. A variable that only holds such values is declared `bool`. `*(uint8_t*)&x`, a `bool` read as its byte, is `x` in a condition only, where the `// assumes:` line says that the `bool` holds 0 or 1.
 - `return /*?*/ v1;` says that the function may return nothing. Under a prototype from a PDB that returns an integer, an enum or a pointer the mark goes: MSVC computes the result also where no caller reads it. It stays under a prototype someone declared, and where the value is what a function that returns nothing left in `rax`.
 
 ## Floating-point arguments and results (Microsoft x64)

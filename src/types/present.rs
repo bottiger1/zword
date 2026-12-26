@@ -612,6 +612,11 @@ struct Context<'a> {
     result_vars: HashMap<String, u64>,
     /// The `_Bool`s shown on the line at hand, in the order found.
     bools: std::cell::RefCell<Vec<BoolAccess>>,
+    /// What tells the members, globals and locals shown that are no `_Bool`
+    /// from others ([`bool_keys`](crate::decompile::bool_keys)).
+    no_bools: std::cell::RefCell<BTreeSet<String>>,
+    /// The virtual functions the text calls, and whether each returns `bool`.
+    virtual_bools: BTreeMap<String, bool>,
     /// The pointers that step by one byte shown as such on the line at
     /// hand, where the text computes with their addresses.
     plain: std::cell::RefCell<Vec<value::Pointer>>,
@@ -1525,6 +1530,8 @@ fn apply_under(
         byte_pointers: HashSet::new(),
         result_vars: HashMap::new(),
         bools: std::cell::RefCell::new(Vec::new()),
+        no_bools: std::cell::RefCell::default(),
+        virtual_bools: BTreeMap::new(),
         plain: std::cell::RefCell::new(Vec::new()),
         float_reads: std::cell::RefCell::new(Vec::new()),
         places: std::cell::RefCell::new(Vec::new()),
@@ -2283,6 +2290,12 @@ fn apply_under(
     }
     if !names.is_empty() {
         summary[crate::decompile::guesses::REFERENCES] = json!(names);
+    }
+    if whole_text && neighbours.is_some_and(|neighbours| neighbours.readable()) {
+        let known = context.shown_bools(lines, &edits, &bools);
+        if !known.is_empty() {
+            summary[crate::decompile::BOOLS] = known.to_json();
+        }
     }
     if !context.used_types.is_empty() {
         summary["types_used"] = json!(
@@ -7983,6 +7996,10 @@ impl Context<'_> {
                 memory: !self.typed_params.contains(&&text[start..end]),
                 standing,
             });
+        } else if let Some((one, two)) = crate::decompile::bool_keys(&member) {
+            self.no_bools
+                .borrow_mut()
+                .extend([Some(one), two].into_iter().flatten());
         }
         // An integer cast no wider than the read already gives the bits
         // whatever the member's signedness.
@@ -11458,6 +11475,73 @@ impl Context<'_> {
                 ..
             }
         )
+    }
+
+    /// What the text of `lines` under `edits` calls the functions that
+    /// return `bool` and the `_Bool`s in memory (`bools`, by line), where a
+    /// prototype or a declaration of the debug information or a user says so
+    /// and nothing else shown has the name.
+    fn shown_bools(
+        &self,
+        lines: &[SourceLine],
+        edits: &[Vec<LineEdit>],
+        bools: &[Vec<BoolAccess>],
+    ) -> crate::decompile::Bools {
+        let mut calls: BTreeMap<String, bool> = BTreeMap::new();
+        for (line, edits) in lines.iter().zip(edits) {
+            for token in &line.tokens {
+                let Some(address) = called(token) else {
+                    continue;
+                };
+                let start = token.start as usize;
+                let end = start + usize::from(token.len);
+                let over = edits
+                    .iter()
+                    .find(|edit| edit.start < end && start < edit.end);
+                let name = match over {
+                    Some(edit) if (edit.start, edit.end) == (start, end) => {
+                        crate::ident::display_text(&edit.text).into_owned()
+                    }
+                    // The call is written another way.
+                    Some(_) => continue,
+                    None => match self.set.function_name(address) {
+                        Some(name) => crate::ident::display(name).into_owned(),
+                        None => line.text.get(start..end).unwrap_or_default().to_owned(),
+                    },
+                };
+                let callee = self.bound_callees.get(&address).copied().unwrap_or(address);
+                let says = self.result_stated(address)
+                    && !self.result_differs(callee)
+                    && !self.result_differs(address)
+                    && self
+                        .callee_signature(address)
+                        .is_some_and(|signature| self.bool_result(&signature));
+                let known = calls.entry(name).or_insert(says);
+                *known &= says;
+            }
+        }
+        let mut places = BTreeSet::new();
+        let mut others = self.no_bools.borrow().clone();
+        for access in bools.iter().flatten() {
+            if let Some((one, two)) = crate::decompile::bool_keys(&access.member) {
+                let keys = [Some(one), two].into_iter().flatten();
+                match access.shared {
+                    true => others.extend(keys),
+                    false => places.extend(keys),
+                }
+            }
+        }
+        let known = |names: &BTreeMap<String, bool>| {
+            (names.iter())
+                .filter(|(name, says)| **says && !name.is_empty())
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        crate::decompile::Bools {
+            calls: known(&calls),
+            virtuals: known(&self.virtual_bools),
+            places: places.difference(&others).cloned().collect(),
+        }
     }
 
     /// The types the set states for the variables of the function at
