@@ -216,9 +216,9 @@ fn a_number_missing_beside_one_that_is_shown_is_noted() {
 fn a_structure_passed_on_the_stack_is_not_missing_silently() {
     const NOTE: &str = "/* the arguments shown could not be checked against the prototype */";
     for (function, call) in [
-        ("member_only", "->only("),
-        ("member_beside", "->beside(t, "),
-        ("member_before", "->before(t, 7"),
+        ("member_only", "->only"),
+        ("member_beside", "->beside"),
+        ("member_before", "->before"),
         ("virtual_only", "only("),
         ("virtual_beside", "beside("),
         ("virtual_before", "before("),
@@ -230,6 +230,13 @@ fn a_structure_passed_on_the_stack_is_not_missing_silently() {
                 .lines()
                 .find(|line| line.contains(call) && line.contains("return "))
                 .unwrap_or_else(|| panic!("{function} {readable}\n{text}"));
+            // Typed, or raw because the object is apart; the list is the same.
+            let list = match function {
+                "member_beside" => "(t, (uint64_t)w->a, (uint64_t)w->b",
+                "member_before" => "(t, 7",
+                _ => "(",
+            };
+            assert!(line.contains(list), "{function} {readable}\n{text}");
             let said = line.contains(NOTE)
                 || line.contains("; the call shows ")
                 || line.contains("?)")
