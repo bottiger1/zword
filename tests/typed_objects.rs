@@ -577,6 +577,9 @@ fn what_is_read_before_a_call_stays_before_it() {
                 ("bracket", "\"size (\""),
                 ("behind_bump", "("),
                 ("behind_scale", "("),
+                ("plus", "("),
+                ("at", "("),
+                ("call", "("),
                 ("Shelf::room", "size"),
                 ("Shelf::both", "size"),
             ] {

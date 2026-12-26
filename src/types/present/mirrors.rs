@@ -158,15 +158,19 @@ pub(super) fn declared(text: &str) -> Option<(&str, &str)> {
     .then_some((spelling, name))
 }
 
-/// Where the lists of the calls in `code` open: a bracket right after a name
-/// or a closing bracket. A cast of a value in brackets counts as one.
+/// Where the lists of the calls in `code` open: every bracket that does not
+/// certainly group, cast or belong to a keyword. A cast of a value in
+/// brackets counts as one.
 pub(super) fn calls(code: &str) -> Vec<usize> {
     let bytes = code.as_bytes();
+    let scan = crate::decompile::scan::Scan::of(code);
+    let listed = scan.lists();
     (1..bytes.len())
         .filter(|&at| {
             bytes[at] == b'('
                 && (word(bytes[at - 1])
-                    || matches!(bytes[at - 1], b')' | b']' | b'>' | b'\'' | b'`' | b'"'))
+                    || matches!(bytes[at - 1], b')' | b']' | b'>' | b'\'' | b'`' | b'"')
+                    || listed.contains(&at))
         })
         .collect()
 }
