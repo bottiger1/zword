@@ -518,6 +518,7 @@ pub fn apply_framed_with(
         super::tail_copies::apply(lines);
         guesses.written_again = marks(lines).saturating_sub(before);
         super::truth::apply(lines, &prior.bools);
+        super::comment_only::apply(lines);
     }
     for line in lines.iter_mut() {
         super::plain_numbers::drop_addresses(line);

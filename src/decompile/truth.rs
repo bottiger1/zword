@@ -119,6 +119,18 @@ pub(super) fn opening(code: &[u8], close: usize) -> Option<usize> {
     None
 }
 
+/// The line that opens the body, also with a note behind it:
+/// `void f(void) { /* also the end of g */`.
+pub(super) fn header(lines: &[String]) -> Option<usize> {
+    declaration(lines).or_else(|| {
+        lines.iter().position(|line| {
+            !line.starts_with([' ', '\t', '/', '}'])
+                && line.ends_with("*/")
+                && line.split_once(") { /* ").is_some()
+        })
+    })
+}
+
 /// `line` with its comments blank and its literals filled with quotes, byte
 /// for byte as long.
 pub(super) fn masked(line: &str) -> Vec<u8> {
@@ -518,7 +530,7 @@ struct Shown {
 
 /// Shows the values of the text `lines` that are `bool` as such.
 pub(super) fn apply(lines: &mut [String], bools: &Bools) {
-    let Some(at) = declaration(lines) else {
+    let Some(at) = header(lines) else {
         return;
     };
     let shown = Shown {

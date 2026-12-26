@@ -3523,7 +3523,8 @@ fn loaded_values_have_the_declared_type() {
         "gcc",
         &gcc,
         "raise_flags",
-        &["int *v", "v1->flags = "],
+        // The pointer to it is used up.
+        &["v1->flags = "],
         &["(uint32_t)*v2"],
     );
     check(

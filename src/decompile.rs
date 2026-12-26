@@ -38,6 +38,9 @@ pub mod calls;
 pub mod cancel;
 #[cfg(test)]
 mod cast_types_tests;
+mod comment_only;
+#[cfg(test)]
+mod comment_only_tests;
 pub mod condense;
 pub(crate) mod condense_alias;
 pub mod condense_canary;
