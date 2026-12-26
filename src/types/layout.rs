@@ -1659,6 +1659,7 @@ mod tests {
                 most,
                 from: least,
                 to: most.or(Some(63)),
+                multiple: None,
             }];
             let of = Ty::Named {
                 kind: DefKind::Struct,

@@ -11380,6 +11380,7 @@ impl flow::Stated for Context<'_> {
         };
         let (scales, bounds): (Vec<i64>, Vec<ranges::Bounds>) = scales.iter().copied().unzip();
         self.scaled_member(&to, offset, &scales, bytes, &[], &bounds)
+            .filter(|(path, _)| !self.other_stride(&to, path, &bounds))
             .map(|(_, ty)| ty)
     }
 

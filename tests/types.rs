@@ -7092,3 +7092,24 @@ fn the_body_memcpy_shares_with_memmove_may_be_given_ranges_that_overlap() {
         }
     }
 }
+
+/// `typed_strides`: the member that points at the first of an array of
+/// `Whole` is declared as a pointer to its base `First`. What lies behind the
+/// base in an element is no member of `First`, however many of those fit.
+#[test]
+fn a_member_behind_the_base_class_is_not_named_as_one_of_the_base() {
+    let scratch = fixtures::Scratch::new("types-strides");
+    for readable in [false, true] {
+        let scratch = scratch.0.join(if readable { "a" } else { "b" });
+        for text in both_images_as(&scratch, "strides", readable) {
+            let shown = text("fill_whole");
+            // `f->f1` and `f->f0` are read from the first base itself.
+            assert_eq!(shown.matches("f1").count(), 1, "{shown}");
+            assert_eq!(shown.matches("f0").count(), 1, "{shown}");
+            assert!(shown.contains("field_10 = "), "{shown}");
+            assert!(shown.contains("field_1c = "), "{shown}");
+            let shown = text("walk_whole");
+            assert!(!shown.contains(".f") && !shown.contains("->f0"), "{shown}");
+        }
+    }
+}

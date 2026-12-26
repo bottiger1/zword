@@ -411,6 +411,29 @@ impl Context<'_> {
         Some((self.without_bases_from(pointee, path), ty))
     }
 
+    /// Whether the elements the first step of `path` goes over are several of
+    /// the class `pointee` each, and its constant is no whole number of them
+    /// (`p[i * 4 + 2]`, `p[n + 2]` with `n = i * 4`): the pointer is of a base class, or of the first
+    /// member, of what the array holds, and the names of `pointee` say
+    /// nothing of the bytes behind the first of each.
+    pub(super) fn other_stride(
+        &self,
+        pointee: &Ty,
+        path: &[ScaledStep],
+        bounds: &[Bounds],
+    ) -> bool {
+        let Some(ScaledStep::Index { at, terms }) = path.first() else {
+            return false;
+        };
+        *at != 0
+            && !terms.is_empty()
+            && self.aggregate(pointee).is_some()
+            && terms.iter().all(|&(term, times)| {
+                let of = bounds.get(term).and_then(|bounds| bounds.multiple);
+                at % times.saturating_mul(of.unwrap_or(1)).max(1) != 0
+            })
+    }
+
     /// The global whose address a term is: the object the sum's path starts
     /// in, the type there, the bytes into it, whether the object is an array
     /// of the type, and how many bytes of it are left.
@@ -848,6 +871,9 @@ impl Context<'_> {
             .map(|part| self.bounds(lines.0, at, part))
             .collect();
         let (path, ty) = self.scaled_member(&pointee, offset, &scales, size, touched, &bounds)?;
+        if object.is_none() && path.len() > 1 && self.other_stride(&pointee, &path, &bounds) {
+            return None;
+        }
         if open && offset == 0 && path.len() > 1 {
             return None;
         }

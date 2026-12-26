@@ -35,6 +35,8 @@ pub struct Bounds {
     /// value is not negative says nothing of the kind.
     pub from: Option<i64>,
     pub to: Option<i64>,
+    /// Every value it is given is so many times another.
+    pub multiple: Option<i64>,
 }
 
 impl Bounds {
@@ -48,6 +50,7 @@ impl Bounds {
             most: tighter(self.most, other.most, i64::min),
             from: tighter(self.from, other.from, i64::max),
             to: tighter(self.to, other.to, i64::min),
+            multiple: self.multiple.or(other.multiple),
         }
     }
 
@@ -58,6 +61,7 @@ impl Bounds {
             most: add(self.most),
             from: add(self.from),
             to: add(self.to),
+            multiple: self.multiple.filter(|of| by % of == 0),
         }
     }
 }
@@ -131,6 +135,9 @@ pub(crate) struct Ranges {
     lines: HashMap<(String, Option<u64>), Option<Arc<State>>>,
     /// Of every value a variable gets, by where it counts from and to.
     counted: HashMap<String, Bounds>,
+    /// What every value a variable gets is a multiple of, where that is more
+    /// than 1.
+    multiples: HashMap<String, i64>,
     /// The variables declared as signed integers.
     signed: HashSet<String>,
     /// The parameters nothing is assigned to.
@@ -352,6 +359,55 @@ fn condition(code: &str, word: &str) -> Option<(usize, usize)> {
     }
 }
 
+/// The number `code[from..to]` is so many times something of:
+/// `(uint64_t)v1 * 4`, `v1 << 2`. A constant is itself, and what is no
+/// product 1.
+fn factor(code: &str, from: usize, to: usize) -> i64 {
+    if let Some(value) = constant(code, from, to) {
+        return value;
+    }
+    let (from, to) = trim(code, from, to);
+    let [operator] = &operand::operators(code, from, to)[..] else {
+        return 1;
+    };
+    let Some(by) = constant(code, operator.end(), to) else {
+        return 1;
+    };
+    match operator.text {
+        "*" => by,
+        "<<" if (0..32).contains(&by) => 1 << by,
+        _ => 1,
+    }
+}
+
+/// [`Ranges::multiples`].
+fn multiples(codes: &[String], params: &[String], taken: &HashSet<&str>) -> HashMap<String, i64> {
+    let mut found: HashMap<&str, i64> = HashMap::new();
+    for code in codes {
+        for (name, (from, to), combined) in assignments(code) {
+            let (mut a, mut b) = (
+                if combined {
+                    1
+                } else {
+                    factor(code, from, to).abs()
+                },
+                found.get(name).copied().unwrap_or(0),
+            );
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            found.insert(name, a);
+        }
+    }
+    found
+        .into_iter()
+        .filter(|&(name, of)| {
+            of > 1 && !taken.contains(name) && !params.iter().any(|param| param == name)
+        })
+        .map(|(name, of)| (name.to_owned(), of))
+        .collect()
+}
+
 impl Ranges {
     /// Reads the text of a function whose parameters are `params`.
     pub(crate) fn read(function: &[SourceLine], params: &[String]) -> Ranges {
@@ -412,6 +468,7 @@ impl Ranges {
             }
         }
         out.count(&codes, params, &taken);
+        out.multiples = multiples(&codes, params, &taken);
         out.kept = (params.iter())
             .filter(|name| !writes.contains_key(name.as_str()) && !taken.contains(name.as_str()))
             .cloned()
@@ -962,13 +1019,13 @@ impl Ranges {
                         least: Some(first),
                         from: Some(first),
                         to: last,
-                        most: None,
+                        ..Bounds::default()
                     },
                     _ => Bounds {
                         most: Some(first),
                         to: Some(first),
                         from: last,
-                        least: None,
+                        ..Bounds::default()
                     },
                 };
                 *bounds = bounds.and(found);
@@ -1066,6 +1123,7 @@ impl Ranges {
             least: (!signed).then_some(0),
             // `i - 8 <= 7` starts at 8.
             from: (!signed && by != 0).then_some(0),
+            multiple: None,
         };
         let down = |value: i64| Bounds {
             from: Some(value),
@@ -1083,6 +1141,7 @@ impl Ranges {
                 most: Some(value),
                 from: Some(value),
                 to: Some(value),
+                multiple: None,
             },
             "!=" => {
                 not = value.checked_sub(by);
@@ -1196,8 +1255,8 @@ impl Ranges {
             return Bounds {
                 least: Some(0),
                 most: Some(mask),
-                from: None,
                 to: Some(mask),
+                ..Bounds::default()
             };
         }
         let Some((name, by, _)) = self.place(term, from, to) else {
@@ -1221,6 +1280,7 @@ impl Ranges {
                 *high = high.map(|high| high - i64::from(high == not));
             }
         }
+        bounds.multiple = self.multiples.get(name).copied();
         bounds.plus(by)
     }
 

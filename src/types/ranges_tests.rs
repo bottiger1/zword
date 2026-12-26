@@ -233,3 +233,21 @@ fn the_bits_of_a_number_are_no_call() {
     assert_eq!(calls("f(v1, __float_bits(0.5f))"), [(1, 24)]);
     assert_eq!(calls("__double_from_bits(v1) + 1.0"), []);
 }
+
+/// Every value a variable is given is a multiple of what all of them are.
+#[test]
+fn a_variable_is_a_multiple_of_what_every_value_it_is_given_is() {
+    let of = |body: &str, term: &str| bounds(body, term).multiple;
+    assert_eq!(of("v1 = a * 4;\nuse(v1);", "v1"), Some(4));
+    assert_eq!(of("v1 = (uint64_t)a << 3;\nuse(v1);", "v1"), Some(8));
+    assert_eq!(
+        of("v1 = 0;\nv1 = a * 6;\nuse(v1);\nv1 = b * 4;", "v1"),
+        Some(2)
+    );
+    // One more value that may be any number, or a step that is.
+    assert_eq!(of("v1 = a * 4;\nuse(v1);\nv1 = b;", "v1"), None);
+    assert_eq!(of("v1 = a * 4;\nv1 += b;\nuse(v1);", "v1"), None);
+    assert_eq!(of("v1 = a * 4 + 1;\nuse(v1);", "v1"), None);
+    // The caller gives a parameter its first value.
+    assert_eq!(of("a = b * 4;\nuse(a);", "a"), None);
+}
