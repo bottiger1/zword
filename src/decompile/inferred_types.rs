@@ -20,6 +20,7 @@
 //!   signed comparisons and sign extensions (at least one), equalities with
 //!   a constant, 32-bit stores and cuts is declared `int32_t`; those reads
 //!   take the same 32 bits without an `(int32_t)` cast.
+//!   `signed_types.rs` declares more so, and parameters.
 //! - **Pointers.** A 64-bit variable or header parameter joined and
 //!   stepped with others into a group is declared `uintN_t *` for the N
 //!   that saves the most casts, when that is more than it costs: an access
@@ -46,6 +47,7 @@ use std::collections::HashMap;
 
 use super::calls::CallTable;
 use super::emit::{self, Node, Tree, VarIx};
+use super::emit_text;
 use super::hir::{Class, Function, Op, Pred, Target, Terminator, ValueId, VarId};
 use crate::ir::BinaryOp;
 pub use propagated::{PropagateInputs, STRING_TYPE, is_string_constant, string_choice};
@@ -428,6 +430,35 @@ pub fn infer(
             inferred.params.insert(*var, Decl::Uint(width));
         }
     }
+    // The cast-types layer: more signed 32-bit variables, and parameters.
+    if casts {
+        let mut nodes: Vec<(Owner, Vec<ValueId>)> = Vec::new();
+        for (var, values) in members.iter().enumerate() {
+            let info = tree.vars[var];
+            let word = match vars[var] {
+                Some(Decl::Uint(32) | Decl::Int32) => true,
+                None => info.bits == 32,
+                _ => false,
+            };
+            if word && info.class == Class::Int && !values.is_empty() && !typed(var as VarIx) {
+                nodes.push((Owner::Var(var as VarIx), values.clone()));
+            }
+        }
+        for (register, values) in &entry {
+            if inferred.params.get(register) == Some(&Decl::Uint(32)) {
+                nodes.push((Owner::Param(*register), values.clone()));
+            }
+        }
+        let owners = pass.signed_owners(&nodes);
+        for owner in owners {
+            match owner {
+                Owner::Var(var) => vars[var as usize] = Some(Decl::Int32),
+                Owner::Param(register) => {
+                    inferred.params.insert(register, Decl::Int32);
+                }
+            }
+        }
+    }
     // Pointers, among the variables and parameters no rule above typed.
     let mut nodes: Vec<(Owner, Vec<ValueId>)> = Vec::new();
     for (var, values) in members.into_iter().enumerate() {
@@ -530,6 +561,9 @@ mod propagated;
 
 #[path = "cast_slots.rs"]
 mod cast_slots;
+
+#[path = "signed_types.rs"]
+mod signed;
 
 /// Union-find root.
 fn find(parent: &mut [usize], mut x: usize) -> usize {

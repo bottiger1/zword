@@ -4116,10 +4116,7 @@ fn conversions_to_int_read_as_signed_print_one_cast() {
         let whole = text(whole);
         assert!(whole.contains("(float)(int32_t)xmm0"), "{file}: {whole}");
         let halve = text(halve);
-        assert!(
-            halve.contains("((int32_t)xmm0 / (int32_t)r"),
-            "{file}: {halve}"
-        );
+        assert!(halve.contains("((int32_t)xmm0 / r"), "{file}: {halve}");
         let widen = text(widen);
         if file == "casts.so" {
             assert!(widen.contains("return (int32_t)xmm0;"), "{file}: {widen}");
@@ -4442,7 +4439,7 @@ fn system_v_calls_list_floating_point_arguments_after_integer_ones() {
         // mix(int, double, const char *, float)
         (
             "0x1530",
-            "double sub_1530(uint32_t rdi, uint64_t rsi, double xmm0, float xmm1)",
+            "double sub_1530(int32_t rdi, uint64_t rsi, double xmm0, float xmm1)",
         ),
         ("0x1520", "float sub_1520(float xmm0, float xmm1)"),
         // use_calls: two constants, then a constant and a conversion.
@@ -4558,7 +4555,7 @@ fn rotated_loops_print_as_the_loops_they_compile_from() {
             "loops-O0.so",
             vec![],
             // Counters in memory stay `while` loops.
-            vec![("0x1430", "    while ((int32_t)local_1c < (int32_t)rsi) {")],
+            vec![("0x1430", "    while ((int32_t)local_1c < rsi) {")],
         ),
         (
             "loops-O0.dll",
@@ -4597,7 +4594,7 @@ fn float_idioms_print_as_the_c_they_compile_from() {
         (
             "idioms.so",
             vec![
-                ("0x2080", "return (float)(int32_t)rdi;"),
+                ("0x2080", "return (float)rdi;"),
                 ("0x2090", "(double)*rdi"),
                 ("0x20a0", "(float)*rdi"),
                 ("0x20b0", "return -xmm0;"),
@@ -4615,7 +4612,7 @@ fn float_idioms_print_as_the_c_they_compile_from() {
         (
             "idioms.dll",
             vec![
-                ("0x180001000", "return (float)(int32_t)rcx;"),
+                ("0x180001000", "return (float)rcx;"),
                 ("0x180001010", "(double)*rcx"),
                 ("0x180001020", "(float)*rcx"),
                 ("0x180001030", "return -xmm0;"),
@@ -6097,8 +6094,8 @@ fn divisions_print_as_c_operators() {
     let needles = [
         "__x86_divide_bits64(",
         "rdi % rsi",
-        "(int32_t)rdi / (int32_t)rsi",
-        "(int32_t)rdi % (int32_t)rsi",
+        "(uint32_t)(rdi / rsi)",
+        "(uint32_t)(rdi % rsi)",
         "rdi % rsi",
         "(int64_t)rdi / (int64_t)rsi",
         "/ 0x3c)",
@@ -6164,6 +6161,9 @@ fn divisions_print_as_c_operators() {
             // The PE arguments are rcx and rdx.
             let needle = needle.replace("rdi", first).replace("rsi", second);
             assert!(text.contains(&needle), "{file} {address}: {needle}: {text}");
+            // Two `int`s: declared so, which needs no conversion.
+            let signed = format!("(int32_t {first}, int32_t {second}");
+            assert_eq!(text.contains(&signed), matches!(index, 2 | 3), "{text}");
             if index > 0 {
                 assert!(!text.contains("__x86_"), "{file} {address}: {text}");
             }
@@ -6178,15 +6178,16 @@ fn divisions_print_as_c_operators() {
 #[test]
 fn integer_idioms_print_as_the_source_operation() {
     // (function, ELF, PE, what the text has, what it has not); `A` and `B`
-    // stand for the argument registers.
+    // stand for the argument registers, `int32_t:` for a parameter that is
+    // declared signed and needs no conversion.
     let cases = [
-        ("rem3", 0x1000_u64, 0x1080_u64, "(int32_t)A % 3)", "*"),
+        ("rem3", 0x1000_u64, 0x1080_u64, "int32_t:A % 3)", "*"),
         ("urem3", 0x1020, 0x1160, "(A % 3)", "*"),
         ("urem12", 0x1040, 0x1140, "(A % 0xc)", "*"),
-        ("rem2", 0x1060, 0x1060, "(int32_t)A % 2)", "if ("),
-        ("rem4", 0x1070, 0x10a0, "(int32_t)A % 4)", "if ("),
+        ("rem2", 0x1060, 0x1060, "int32_t:A % 2)", "if ("),
+        ("rem4", 0x1070, 0x10a0, "int32_t:A % 4)", "if ("),
         ("rem8_64", 0x1090, 0x10c0, "(int64_t)A % 8)", ">>"),
-        ("half", 0x10b0, 0x1010, "(int32_t)A / 2)", ">>"),
+        ("half", 0x10b0, 0x1010, "int32_t:A / 2)", ">>"),
         (
             "quarter_next",
             0x10c0,
@@ -6214,7 +6215,7 @@ fn integer_idioms_print_as_the_source_operation() {
         ),
         ("shift_left", 0x1130, 0x10e0, "A << (B & 0x1f)", "__"),
         ("low_bits", 0x1140, 0x1040, "A & 0x80000003", "%"),
-        ("half_down", 0x1150, 0x1020, "(int32_t)A >> 1", "/ "),
+        ("half_down", 0x1150, 0x1020, "int32_t:A >> 1", "/ "),
         ("two_values", 0x1160, 0x1130, "(A + B * 4)", "* 5"),
     ];
     for (file, base, a, b) in [
@@ -6234,7 +6235,16 @@ fn integer_idioms_print_as_the_source_operation() {
             let text = complete_row(&rows, file, &address);
             let has = has.replace('A', a).replace('B', b);
             // The `return` and what precedes it; the head names types.
-            let body = text.split_once('{').map_or(text.as_str(), |split| split.1);
+            let (head, body) = text.split_once('{').unwrap_or(("", &text));
+            let has = match has.strip_prefix("int32_t:") {
+                Some(has) => {
+                    let parameter = format!("(int32_t {a}");
+                    assert!(head.contains(&parameter), "{file} {name}: {text}");
+                    assert!(!body.contains(&format!("(int32_t){a}")), "{text}");
+                    has.to_owned()
+                }
+                None => has,
+            };
             assert!(body.contains(&has), "{file} {name}: {has}: {text}");
             assert!(!body.contains(has_not), "{file} {name}: {has_not}: {text}");
         }
@@ -7795,7 +7805,7 @@ fn avx_and_fma_forms_print_as_c() {
                 ("0x19f0", "fma(-xmm1, xmm0, -xmm2)"),
                 ("0x1a40", "(xmm0 - xmm2) / (xmm1 - xmm2)"),
                 ("0x1a60", "xmm1 + (float)xmm0"),
-                ("0x1a70", "double widen_sum(uint32_t rdi, float xmm0) {"),
+                ("0x1a70", "double widen_sum(int32_t rdi, float xmm0) {"),
                 ("0x1ae0", "return /*xmm0*/ _mm_fmadd_pd(xmm1, xmm0, xmm2);"),
                 ("0x1af0", "return /*xmm0*/ _mm_fnmsub_ps(xmm1, xmm0, xmm2);"),
                 ("0x1b00", "return /*xmm0*/ _mm_add_epi32(xmm1, xmm0);"),
@@ -13844,7 +13854,7 @@ fn the_readable_view_names_the_saves_and_the_exception_state_it_leaves_out() {
             &["rbp", "rsi", "rdi", "r14", "rbx"],
             true,
             // `n` is only parked in its home slot.
-            &["(int32_t)rdx; i = i + 1"],
+            &["i < rdx; i = i + 1u"],
         ),
         expected("caught", &["rdi", "rbx", "rsi"], true, &["= rdx;"]),
         expected("filtered", &["rbx", "rsi", "rdi"], true, &[]),

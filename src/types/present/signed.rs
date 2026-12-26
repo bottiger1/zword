@@ -358,6 +358,19 @@ impl Context<'_> {
                 stated.insert(name.into_owned(), int);
             }
         }
+        // Nothing but the code says that these are signed.
+        let used = (parameters.iter())
+            .filter(|parameter| parameter.ty == "int32_t")
+            .filter(|parameter| {
+                !(signature.iter())
+                    .flat_map(|signature| &signature.params)
+                    .any(|(name, ty)| {
+                        crate::ident::display(name) == parameter.name
+                            && matches!(self.said(ty), Type::Int(_))
+                    })
+            })
+            .map(|parameter| parameter.name.clone())
+            .collect();
         for (index, (from, open), callee) in called_names(lines, edits, &texts, header + 1) {
             said.callees
                 .entry(texts[index].text[from..open].to_owned())
@@ -403,6 +416,7 @@ impl Context<'_> {
                 })
                 .collect(),
             stated,
+            used,
             wrapping: signed.keys().map(|&name| name.to_owned()).collect(),
         };
         let (written, restated) = signs::settle(&text, &said);

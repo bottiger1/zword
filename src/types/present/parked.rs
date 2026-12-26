@@ -274,8 +274,8 @@ impl Context<'_> {
                 ..
             }
         ) || self.enum_of_type(&ty).is_some();
-        (whole && self.size_of(&ty) == cast_size(spelled) && spelled.starts_with("uint"))
-            .then_some(ty)
+        let integer = spelled.starts_with("uint") || spelled == "int32_t";
+        (whole && self.size_of(&ty) == cast_size(spelled) && integer).then_some(ty)
     }
 
     /// Shows the variables of [`Self::plan_parked`] by their names, once

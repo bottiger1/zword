@@ -72,6 +72,9 @@ pub(super) enum Low {
     /// An unsigned extension of a value no wider than the low bits: the
     /// value itself.
     Zext(ValueId),
+    /// An unsigned extension of a value that prints as an `int32_t`: the
+    /// value converted to `uint32_t`.
+    Unsigned(ValueId),
     /// A cut, or an extension of a wider value: the low bits of the value.
     Trunc(ValueId),
     /// The operation itself, its operands at the low bits, with no cast.
@@ -276,6 +279,8 @@ impl Printer<'_> {
                     CTy::Other
                 } else if let Some(Decl::Uint(width)) = self.decls.param(var) {
                     promoted(width)
+                } else if self.decls.param(var) == Some(Decl::Int32) {
+                    CTy::I(32)
                 } else if let Some(Decl::Pointer(..) | Decl::Struct(_)) = self.decls.param(var) {
                     CTy::Other
                 } else {
@@ -295,6 +300,18 @@ impl Printer<'_> {
                     CTy::S(32)
                 } else {
                     promoted(bits)
+                }
+            }
+            // A choice between signed numbers is one.
+            Op::Select { t, f, .. } => {
+                match (self.printed_type(t, false), self.printed_type(f, false)) {
+                    (CTy::I(width), CTy::I(other)) if width == other => CTy::I(width),
+                    (CTy::I(width), CTy::S(other)) | (CTy::S(other), CTy::I(width))
+                        if other <= width =>
+                    {
+                        CTy::I(width)
+                    }
+                    _ => CTy::Other,
                 }
             }
             Op::Cmp { pred, a, .. } => {
@@ -473,6 +490,36 @@ impl Printer<'_> {
         result.is_some_and(|result| result <= INT_MAX)
     }
 
+    /// Whether `a op b` at 32 bits prints with the literal `b` as an
+    /// unsigned number, `v + 1u`: C then computes it unsigned with an
+    /// `int32_t` `a`, which needs no cast.
+    pub(super) fn unsigned_literal(&self, op: BinaryOp, bits: u16, a: ValueId, b: u128) -> bool {
+        self.casts()
+            && bits == 32
+            && matches!(
+                op,
+                BinaryOp::Add
+                    | BinaryOp::Subtract
+                    | BinaryOp::Multiply
+                    | BinaryOp::And
+                    | BinaryOp::Or
+                    | BinaryOp::Xor
+            )
+            && literal_type(b) == CTy::S(32)
+            && self.printed_type(a, false) == CTy::I(32)
+    }
+
+    /// The same of the right operand `b`, when it prints as a literal.
+    pub(super) fn unsigned_right(&self, id: ValueId, a: ValueId, b: ValueId) -> bool {
+        let Op::Bin(op, ..) = self.function.value(id).op else {
+            return false;
+        };
+        self.literal_operand(b)
+            && self
+                .constant(b)
+                .is_some_and(|constant| self.unsigned_literal(op, self.bits(id), a, constant))
+    }
+
     /// [`Printer::width_casts`] of `a op b`.
     pub(super) fn infix_casts(&self, id: ValueId, a: ValueId, b: ValueId) -> (bool, bool) {
         let Op::Bin(op, ..) = self.function.value(id).op else {
@@ -614,6 +661,15 @@ impl Printer<'_> {
                     let cut = constant & mask(from);
                     return (Low::Literal(cut), literal_type(cut));
                 }
+                // An `int32_t` read without its sign: `(uint32_t)v`, or
+                // `v` where the low 32 bits are all that is read.
+                if self.casts() && from == 32 && self.printed_type(v, false) == CTy::I(32) {
+                    return if m == 32 {
+                        (Low::Trunc(v), CTy::I(32))
+                    } else {
+                        (Low::Unsigned(v), CTy::U(32))
+                    };
+                }
                 // The cast-types layer: the innermost exact value of a
                 // chain of unsigned extensions.
                 if self.casts() {
@@ -662,11 +718,11 @@ impl Printer<'_> {
                     | BinaryOp::And
                     | BinaryOp::Or
                     | BinaryOp::Xor => {
-                        let ta = self.low(a, m, false).1;
-                        let mut tb = self.low(b, m, false).1;
+                        let (mut ta, mut tb, ..) = self.low_sides(a, Some(b), m);
                         if op == BinaryOp::Add
                             && let Some(negated) = self.negated_addend(a, b, m)
                         {
+                            ta = self.low_sides(a, None, m).0;
                             tb = literal_type(negated);
                         }
                         let ty = usual(ta, tb);
@@ -691,7 +747,7 @@ impl Printer<'_> {
                         } else {
                             count
                         };
-                        match self.low(a, m, false).1 {
+                        match self.low_sides(a, None, m).0 {
                             CTy::U(width) if width >= m && width >= 32 && count < u128::from(m) => {
                                 (Low::Op, CTy::U(width))
                             }
@@ -701,11 +757,34 @@ impl Printer<'_> {
                     _ => plain,
                 }
             }
-            Op::Not(v) | Op::Neg(v) if is_standard(value.bits) => match self.low(v, m, false).1 {
-                CTy::U(width) if width >= m && width >= 32 => (Low::Op, CTy::U(width)),
-                _ => plain,
-            },
+            Op::Not(v) | Op::Neg(v) if is_standard(value.bits) => {
+                match self.low_sides(v, None, m).0 {
+                    CTy::U(width) if width >= m && width >= 32 => (Low::Op, CTy::U(width)),
+                    _ => plain,
+                }
+            }
             _ => plain,
+        }
+    }
+
+    /// The types of the operands of an operator printed at the low `m`
+    /// bits, and which of them prints under a `(uint32_t)` cast: an
+    /// `int32_t` one, unless the other is unsigned and at least as wide, to
+    /// whose type C converts it by the same low bits.
+    fn low_sides(&self, a: ValueId, b: Option<ValueId>, m: u16) -> (CTy, CTy, bool, bool) {
+        let whole = CTy::U(32);
+        let ta = self.low(a, m, false).1;
+        let tb = b.map_or(CTy::S(32), |b| self.low(b, m, false).1);
+        if !self.casts() || m > 32 {
+            return (ta, tb, false, false);
+        }
+        let signed = CTy::I(32);
+        match (ta, tb) {
+            (_, CTy::U(32 | 64)) if ta == signed => (tb, tb, false, false),
+            (CTy::U(32 | 64), _) if tb == signed => (ta, ta, false, false),
+            _ if ta == signed => (whole, if tb == signed { whole } else { tb }, true, false),
+            _ if tb == signed => (ta, whole, false, true),
+            _ => (ta, tb, false, false),
         }
     }
 
@@ -721,7 +800,7 @@ impl Printer<'_> {
         if constant < 1u128 << (m - 1) {
             return None;
         }
-        match self.low(a, m, false).1 {
+        match self.low_sides(a, None, m).0 {
             CTy::U(width) if width >= m && width >= 32 => Some((mask(m) - constant + 1) & mask(m)),
             _ => None,
         }
@@ -764,6 +843,17 @@ impl Printer<'_> {
                 } else {
                     self.cite(line, id);
                     self.operand(line, v, min);
+                }
+            }
+            Low::Unsigned(v) => {
+                let parens = UNARY < min;
+                if parens {
+                    line.text.push('(');
+                }
+                self.cast(line, id, "uint32_t");
+                self.operand(line, v, UNARY);
+                if parens {
+                    line.text.push(')');
                 }
             }
             Low::Trunc(v) => {
@@ -814,9 +904,24 @@ impl Printer<'_> {
                 } else {
                     None
                 };
-                self.print_low(line, a, m, left, false);
-                line.text.push(' ');
                 let shift = matches!(op, BinaryOp::ShiftLeft | BinaryOp::X86ShiftLeft);
+                let other = (!shift && negated.is_none()).then_some(b);
+                let (.., cast_left, cast_right) = self.low_sides(a, other, m);
+                // `v + 1u` for `(uint32_t)v + 1`.
+                let shown = negated.or_else(|| {
+                    self.literal_operand(b)
+                        .then(|| self.constant(b).map(|constant| constant & mask(m)))
+                        .flatten()
+                });
+                let suffix = cast_left
+                    && !shift
+                    && shown.is_some_and(|shown| literal_type(shown) == CTy::S(32));
+                let cast_left = cast_left && !suffix;
+                if cast_left {
+                    self.cast(line, id, "uint32_t");
+                }
+                self.print_low(line, a, m, if cast_left { UNARY } else { left }, false);
+                line.text.push(' ');
                 let symbol = if negated.is_some() { "-" } else { symbol };
                 self.token(line, symbol, TokenKind::Operator, value.origin, value.basis);
                 line.text.push(' ');
@@ -846,7 +951,13 @@ impl Printer<'_> {
                         constant.basis,
                     );
                 } else {
-                    self.print_low(line, b, m, right, false);
+                    if cast_right {
+                        self.cast(line, id, "uint32_t");
+                    }
+                    self.print_low(line, b, m, if cast_right { UNARY } else { right }, false);
+                }
+                if suffix {
+                    line.text.push('u');
                 }
                 if parens {
                     line.text.push(')');
@@ -863,6 +974,9 @@ impl Printer<'_> {
                     line.text.push('(');
                 }
                 self.token(line, symbol, TokenKind::Operator, value.origin, value.basis);
+                if self.low_sides(v, None, m).2 {
+                    self.cast(line, id, "uint32_t");
+                }
                 self.print_low(line, v, m, UNARY, false);
                 if parens {
                     line.text.push(')');
@@ -1792,6 +1906,13 @@ impl Printer<'_> {
         self.tree.var(id).is_none()
             && self.calls.constants.get(id).is_none()
             && matches!(self.function.value(id).op, Op::Const(_))
+    }
+
+    /// Whether `id`, a side of `==` or `!=` at 32 bits, prints as an
+    /// `int32_t`: C compares it with any other side of 32 bits or fewer by
+    /// the same bits.
+    pub(super) fn equal_signed(&self, id: ValueId) -> bool {
+        self.casts() && self.bits(id) == 32 && self.low(id, 32, false).1 == CTy::I(32)
     }
 
     /// An operand of an unsigned comparison.
