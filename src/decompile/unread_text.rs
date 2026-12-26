@@ -121,12 +121,6 @@ pub(super) fn with_marks<T>(
     out
 }
 
-/// Whether `name` is an object of the program and no value: see
-/// [`program_values`].
-pub(super) fn of_program(lines: &[String], name: &str) -> bool {
-    program_values(lines).iter().any(|object| object == name)
-}
-
 /// Make the function whose declaration is `lines[at]` return nothing:
 /// false, with nothing changed, where a return's value cannot go.
 pub(super) fn drop_results(lines: &mut Vec<String>, at: usize) -> bool {
