@@ -4222,6 +4222,8 @@ mod tests {
         let first_page = read_sweep_page(root, binary_id, sweep_id, 0, 1).unwrap();
         assert_eq!(first_page.next_offset, Some(1));
         assert!(first_page.entries[0].result.is_none());
+        claimed.0.unlock().unwrap();
+        claimed.1.unlock().unwrap();
         drop(claimed);
 
         let finished = runner.run(1, image).unwrap();
@@ -4867,6 +4869,8 @@ mod tests {
         assert_eq!(blocked.pending, 2);
         // A claim file of its own does not make a candidate claimable.
         assert!(!directory.join("claims/0.lock").exists());
+        // Closed alone, a child another test starts could still hold it.
+        chunk.unlock().unwrap();
         drop(chunk);
         let done = runner
             .run(2, || Image::open(&open_snapshot(root, binary_id)?))
@@ -4910,6 +4914,7 @@ mod tests {
         assert!(claims.join("chunk-0.lock").is_file());
         let chunk = open_lock(&claims.join("chunk-0.lock"))?;
         assert!(chunk.try_lock().is_ok());
+        chunk.unlock()?;
         drop(chunk);
         let progress = runner.run_with_snapshot(1, &snapshot)?;
         assert_eq!(progress.processed_this_call, Some(1));

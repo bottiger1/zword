@@ -641,6 +641,23 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_dead_mark_that_was_looked_at_is_free_while_children_start() {
+        // In a process of its own: the children would also keep the locks
+        // other tests of this one hold.
+        const ALONE: &str = "ZWORD_TEST_LOOKED_AT_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let test = "a_dead_mark_that_was_looked_at_is_free_while_children_start";
+            let module = module_path!().split_once("::").unwrap().1;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg(format!("{module}::{test}"))
+                .args(["--exact", "--nocapture"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{said}");
+            assert!(said.contains("1 passed"), "{said}");
+            return;
+        }
         let root = scratch("looked-at");
         let claims = root.join("sweeps/binary/sweep/claims");
         fs::create_dir_all(&claims).unwrap();
