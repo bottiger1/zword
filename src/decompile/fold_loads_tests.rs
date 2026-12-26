@@ -506,3 +506,37 @@ fn an_integer_stays_where_its_load_would_be_another() {
         assert_eq!(folded_in(&head, body, true), body);
     }
 }
+
+/// `o->f(3)` through a class's named table reads the table itself: a load of
+/// it that only the comment of the call names is none. A table something
+/// reads, or another comment tells of, stays.
+#[test]
+fn a_table_only_a_comment_names_is_not_loaded() {
+    let load = "uint64_t *v1 = o->__vftable;";
+    let head = ["void f(struct Lamp *o, uint32_t *rdx) {"];
+    let shown = |body: &[&str]| folded_in(&head, body, true);
+    assert_eq!(
+        shown(&[
+            load,
+            "rdx[1] = 5;",
+            "uint32_t v2 = o->__vftable->dim(o, 3 /*~ not passed: table pointer v1, ? */);",
+            "sub_2000(v2, v2);",
+        ]),
+        [
+            "rdx[1] = 5;",
+            "uint32_t v2 = o->__vftable->dim(o, 3 /*~ not passed: table pointer, ? */);",
+            "sub_2000(v2, v2);",
+        ]
+    );
+    for call in [
+        "o->__vftable->dim(o, v1);",
+        "o->__vftable->dim(o /*~ not passed: table pointer v1, r9=v1? */);",
+        "o->__vftable->dim(o /* v1 */);",
+        "o->__vftable->dim(o /*~ not passed: table pointer v12 */);",
+    ] {
+        assert_eq!(shown(&[load, call]), [load, call]);
+    }
+    let other = "uint64_t *v1 = sub_2000(o);";
+    let call = "o->__vftable->dim(o /*~ not passed: table pointer v1 */);";
+    assert_eq!(shown(&[other, call]), [other, call]);
+}
