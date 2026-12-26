@@ -6567,6 +6567,8 @@ fn a_call_through_a_typed_pointer_passes_what_its_type_lists() {
             assert_eq!(typed, !elf, "{function}: {shown}");
             let raw = shown.contains(&format!("(*(uint64_t)places->{member})("));
             assert_eq!(raw, elf, "{function}: {shown}");
+            let said = shown.contains("the arguments shown could not be checked");
+            assert!(said || !elf, "{function}: {shown}");
         }
         // A variable that holds the member's value stays what is called.
         let fill = text("member_fill");
@@ -6575,6 +6577,9 @@ fn a_call_through_a_typed_pointer_passes_what_its_type_lists() {
             fill.contains(callee) && !fill.contains("(uint64_t)fill"),
             "{fill}"
         );
+        // It does not list the object on the stack.
+        let said = fill.contains("the arguments shown could not be checked");
+        assert_eq!(said, elf, "{fill}");
         // A number on the stack is that number, not its bits as an integer.
         let late = text("late_numbers");
         assert!(late.contains("late((uint32_t)key, 1, 2, 3, "), "{late}");

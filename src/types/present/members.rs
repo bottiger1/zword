@@ -1261,9 +1261,11 @@ impl Context<'_> {
                 continue;
             };
             if let Some(note) = (self.arguments_checked(&line.text, call)).or_else(|| {
-                self.number_beside_stack(&call.signature)
+                (self.number_beside_stack(&call.signature) || self.object_apart(&call.signature))
                     .then(|| UNCHECKED.to_owned())
-            }) && (note != UNCHECKED || self.numbers_apart(&line.text, call).is_none())
+            }) && (note != UNCHECKED
+                || self.object_apart(&call.signature)
+                || self.numbers_apart(&line.text, call).is_none())
             {
                 // Fewer listed than there are parameters: already said.
                 let unchecked = |edit: &LineEdit| says_fewer(edit, close);
@@ -1538,6 +1540,7 @@ impl Context<'_> {
                     // Its address, or its bytes.
                     _ if win64 => vec![false],
                     17.. => continue,
+                    _ if self.unaligned(ty, 0, 0) => continue,
                     _ => {
                         let mut parts = [None; 2];
                         if !self.eightbytes(ty, 0, &mut parts, 0) {
@@ -1583,6 +1586,30 @@ impl Context<'_> {
             }
         }
         Some((taken, kinds))
+    }
+
+    /// Whether an object of type `ty`, `at` bytes into another, has a member
+    /// that is not aligned: such an object is passed on the stack.
+    fn unaligned(&self, ty: &Ty, at: u64, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        if self.scalar(ty).is_some() || integer_class(ty, &self.abi, &self.resolvers, 0) {
+            return (self.size_of(ty)).is_some_and(|size| !at.is_multiple_of(size));
+        }
+        match self.strip(ty) {
+            Ty::Array {
+                of,
+                count: Some(count),
+            } => self.size_of(&of).is_some_and(|size| {
+                (0..count.min(16)).any(|index| self.unaligned(&of, at + index * size, depth + 1))
+            }),
+            other => self.aggregate(&other).is_some_and(|def| {
+                (def.fields.iter())
+                    .filter(|field| field.bits.is_none())
+                    .any(|field| self.unaligned(&field.ty, at + field.offset, depth + 1))
+            }),
+        }
     }
 
     /// The System V class of each eight bytes of an object of type `ty` that
