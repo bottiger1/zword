@@ -322,7 +322,7 @@ fn a_number_stays_before_the_condition_that_changes_what_it_is_of() {
         .expect(&text)
         .1;
     assert!(
-        before.contains(&format!("float {number} = (float)(int32_t){assigned};")),
+        before.contains(&format!("float {number} = (float){assigned};")),
         "{text}"
     );
 }
