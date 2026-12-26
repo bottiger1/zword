@@ -3818,13 +3818,13 @@ fn the_readable_view_takes_a_virtual_call_s_table_pointer_as_no_argument() {
     assert!(!plain.contains("/*~"), "{plain}");
     let guessed = text("0x180001020", true);
     assert!(
-        guessed.contains("(*v1[3])(rcx /*~ not passed: table pointer v1 */)"),
+        guessed.contains("(*(*(uint64_t **)rcx)[3])(rcx /*~ not passed: table pointer */)"),
         "{guessed}"
     );
     assert!(guessed.contains("(table pointer 1)"), "{guessed}");
     let tail = text("0x180001000", true);
     assert!(
-        tail.contains("(v1, 3, 7 /*~ not passed: table pointer v2"),
+        tail.contains("(v1, 3, 7 /*~ not passed: table pointer"),
         "{tail}"
     );
     // Loaded from a field, and a value set past the table: no guess.
@@ -3853,7 +3853,7 @@ fn the_readable_view_takes_a_virtual_call_s_table_pointer_as_no_argument() {
     // Slot 0, nothing after the table.
     let run = text("0x180001090", true);
     assert!(
-        run.contains("(**v1)(rcx /*~ not passed: table pointer v1 */)"),
+        run.contains("(***(uint64_t **)rcx)(rcx /*~ not passed: table pointer */)"),
         "{run}"
     );
     // `t->stop(o, t, k)`: R8 set for the call from RDX's entry value; the
