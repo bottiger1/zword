@@ -3260,6 +3260,33 @@ fn an_access_made_only_for_a_test_stays() {
     }
 }
 
+/// `typed_spread`: a `double` for `...` goes into the XMM register and, copied,
+/// into the integer register of its position. The program passes a number:
+/// its text may not name the whole register there, sixteen bytes in C and
+/// so a pointer to them for the callee.
+#[test]
+fn a_number_for_variable_arguments_is_no_register() {
+    let scratch = fixtures::Scratch::new("types-spread");
+    for (view, readable) in [("exact", false), ("readable", true)] {
+        for text in both_images_as(&scratch.0.join(view), "spread", readable) {
+            for name in ["either_constant", "later_number", "changed_sign"] {
+                let text = text(name);
+                // The variable holds a `double` and nothing else.
+                assert!(
+                    text.contains(" double v") && !text.contains("uint128_t"),
+                    "{view}:\n{text}"
+                );
+            }
+            // What the program passes as an integer stays one.
+            let text = text("whole_number");
+            assert!(
+                !text.contains("__m128d") && !text.contains("double"),
+                "{view}:\n{text}"
+            );
+        }
+    }
+}
+
 /// `typed_ends`: a pointer that a condition compares with null behind `&&`,
 /// or loads, is one of its class everywhere.
 #[test]
