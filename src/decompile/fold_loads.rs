@@ -90,7 +90,10 @@ pub(super) fn apply(lines: &mut Vec<String>, entered: bool, frame: bool) {
         }
     }
     for at in range {
-        if let Some((to, line)) = text.used_once(&stored, at) {
+        let taken = text
+            .used_once(&stored, at)
+            .or_else(|| text.only_noted(&stored, at));
+        if let Some((to, line)) = taken {
             text.replace(&mut stored, &mut dropped, at, to, line);
         }
     }
@@ -124,6 +127,19 @@ fn structures(lines: &[String]) -> Structures {
         }
     }
     found
+}
+
+/// How often comments of `line` say that a call does not pass the table
+/// `name`, and how.
+fn table_notes(line: &str, name: &str) -> (usize, String) {
+    let note = format!("{TABLE_NOTE} {name}");
+    let count = line
+        .match_indices(&note)
+        .filter(|(at, _)| {
+            !line[at + note.len()..].starts_with(|c: char| u8::try_from(c).is_ok_and(word))
+        })
+        .count();
+    (count, note)
 }
 
 fn number(ty: &str) -> bool {
@@ -594,6 +610,33 @@ impl<'l> Text<'l> {
         })
     }
 
+    /// The line `at` loads a table that nothing but the comment of a virtual
+    /// call names (`o->__vftable->f(o /*~ not passed: table pointer v1 */)`
+    /// reads it itself): the line of the call, without the name.
+    fn only_noted(&self, stored: &[String], at: usize) -> Option<(usize, String)> {
+        let code = self.body.code[at].trim();
+        let (target, load) = code.strip_suffix(';')?.split_once(" = ")?;
+        let (_, name) = words(target).last()?;
+        let ty = target.strip_suffix(name)?.trim_end();
+        if !ty.ends_with('*')
+            || !is_type(ty)
+            || !self.own(name)
+            || !super::literals::generated_name(name)
+            || stored[at].trim() != code
+            || !load.ends_with("->__vftable")
+            || !calls_nothing(load)
+            || self.named.get(name)?.iter().any(|&line| line != at)
+        {
+            return None;
+        }
+        // A load that is not needed is none, whatever runs in between; the
+        // call is the next thing that names the table.
+        let to = (at + 1..stored.len()).find(|&line| table_notes(&stored[line], name).0 > 0)?;
+        let (noted, note) = table_notes(&stored[to], name);
+        (self.mentions.get(name) == Some(&(noted + 1)))
+            .then(|| (to, stored[to].replace(&note, TABLE_NOTE)))
+    }
+
     /// The line `at` is a load into a variable used once: the line that uses
     /// it, with the load in it.
     fn used_once(&self, stored: &[String], at: usize) -> Option<(usize, String)> {
@@ -635,12 +678,7 @@ impl<'l> Text<'l> {
         let old = &stored[to];
         // `(*v1[2])(rcx /*~ not passed: table pointer v1 */)` has the load
         // of the table in it then.
-        let note = format!("{TABLE_NOTE} {name}");
-        let noted = (old.match_indices(&note))
-            .filter(|(at, _)| {
-                !old[at + note.len()..].starts_with(|c: char| u8::try_from(c).is_ok_and(word))
-            })
-            .count();
+        let (noted, note) = table_notes(old, name);
         // Or another comment tells of it.
         if self.body.writes(to, name) || self.mentions.get(name) != Some(&(uses.len() + noted + 1))
         {
