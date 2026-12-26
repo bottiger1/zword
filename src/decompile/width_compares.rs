@@ -7,9 +7,10 @@
 //! can take. The comparison is replaced by its answer; simplification then
 //! drops the branch and records its instructions as never executed.
 //!
-//! A comparison stays where it is the only reader of a load or of an
-//! instruction that may trap: the text without it would not show that the
-//! program makes that access. So does one whose operand an indirect jump is
+//! A comparison stays where a load or an instruction that may trap would have
+//! no reader without it, because it is the only one or because its answer
+//! discards what the others compute: the text would not show that the program
+//! makes that access. So does one whose operand an indirect jump is
 //! computed from: `(x & 3) > 3` before a jump table says how long the table
 //! is, and recognising the `switch` reads it there.
 
@@ -22,6 +23,10 @@ use crate::ir::BinaryOp;
 
 /// How many operations a bound is looked for through.
 const DEPTH: u32 = 6;
+
+/// How many comparisons of a function are tried one by one where replacing
+/// all of them loses an access.
+const MAX_SINGLE: usize = 16;
 
 /// The greatest number the bits of `id` can hold, read as unsigned.
 fn highest(function: &Function, id: ValueId, depth: u32) -> u128 {
@@ -113,15 +118,17 @@ fn converted(function: &Function, mut id: ValueId) -> ValueId {
     id
 }
 
-/// The values the function still computes with the comparisons `answered`
-/// replaced, without the blocks nothing then reaches.
-fn read(function: &Function, answered: &[(ValueId, bool)]) -> HashSet<ValueId> {
-    let answer = |id: ValueId| {
-        answered
-            .iter()
-            .find(|&&(compare, _)| compare == id)
-            .map(|&(_, holds)| holds)
-    };
+/// The answer `answered` has for the comparison `id`.
+fn answer(answered: &[(ValueId, bool)], id: ValueId) -> Option<bool> {
+    answered
+        .iter()
+        .find(|&&(compare, _)| compare == id)
+        .map(|&(_, holds)| holds)
+}
+
+/// The blocks something still reaches with the comparisons `answered`
+/// replaced.
+fn reached(function: &Function, answered: &[(ValueId, bool)]) -> Vec<bool> {
     let mut reached = vec![false; function.blocks.len()];
     let mut blocks = vec![0];
     while let Some(block) = blocks.pop() {
@@ -130,16 +137,21 @@ fn read(function: &Function, answered: &[(ValueId, bool)]) -> HashSet<ValueId> {
         }
         let term = &function.blocks[block as usize].term;
         match *term {
-            Terminator::Branch { cond, then_, else_ } if answer(cond).is_some() => {
-                blocks.push(if answer(cond) == Some(true) {
-                    then_
-                } else {
-                    else_
-                });
-            }
+            Terminator::Branch { cond, then_, else_ } => match answer(answered, cond) {
+                Some(true) => blocks.push(then_),
+                Some(false) => blocks.push(else_),
+                None => blocks.extend([then_, else_]),
+            },
             _ => blocks.extend(term.successors()),
         }
     }
+    reached
+}
+
+/// The values the function still computes with the comparisons `answered`
+/// replaced, without the blocks nothing then reaches.
+fn read(function: &Function, answered: &[(ValueId, bool)]) -> HashSet<ValueId> {
+    let reached = reached(function, answered);
     let mut pending = Vec::new();
     for (block, _) in function.blocks.iter().zip(&reached).filter(|(_, on)| **on) {
         let placed = block.phis.iter().chain(&block.body);
@@ -148,7 +160,7 @@ fn read(function: &Function, answered: &[(ValueId, bool)]) -> HashSet<ValueId> {
     }
     let mut live = HashSet::new();
     while let Some(id) = pending.pop() {
-        if answer(id).is_some() || !live.insert(id) {
+        if answer(answered, id).is_some() || !live.insert(id) {
             continue;
         }
         match &function.value(id).op {
@@ -162,6 +174,32 @@ fn read(function: &Function, answered: &[(ValueId, bool)]) -> HashSet<ValueId> {
         }
     }
     live
+}
+
+/// Whether `op` is a load, but for one from the function's own `frame`, or an
+/// operation that may trap.
+fn accesses(op: &Op, frame: &[bool]) -> bool {
+    match op {
+        Op::Load { addr, .. } => !frame[*addr as usize],
+        Op::Intrinsic { .. } => true,
+        _ => false,
+    }
+}
+
+/// The instructions of the accesses among the values `live`, in the blocks
+/// `reached`.
+fn accessing(function: &Function, live: &HashSet<ValueId>, reached: &[bool]) -> HashSet<u32> {
+    let frame = unread_loads::frame_addresses(function);
+    let mut found = HashSet::new();
+    for (block, _) in function.blocks.iter().zip(reached).filter(|(_, on)| **on) {
+        for id in block.body.iter().filter(|id| live.contains(id)) {
+            let value = function.value(*id);
+            if accesses(&value.op, &frame) {
+                found.extend(function.origins.members(value.origin));
+            }
+        }
+    }
+    found
 }
 
 /// Whether `compare` reads, through whatever computes its operands, an
@@ -184,18 +222,16 @@ fn sole_reader(
             continue;
         }
         let op = &function.value(id).op;
-        match op {
-            Op::Load { addr, .. } if !frame[*addr as usize] => return true,
-            Op::Intrinsic { .. } => return true,
-            _ => {}
+        if accesses(op, frame) {
+            return true;
         }
         op.for_each_operand(|operand| pending.push(operand));
     }
     false
 }
 
-/// Replace the comparisons a width decides. Whether there were any.
-pub fn run(function: &mut Function) -> bool {
+/// The comparisons a width decides, with their answers.
+fn found(function: &Function) -> Vec<(ValueId, bool)> {
     let mut answered: Vec<(ValueId, bool)> = Vec::new();
     for block in &function.blocks {
         for &id in &block.body {
@@ -224,20 +260,55 @@ pub fn run(function: &mut Function) -> bool {
             break;
         }
     }
-    for &(id, holds) in &answered {
-        function.values[id as usize].op = Op::constant(u128::from(holds));
-    }
-    !answered.is_empty()
+    answered
 }
 
-/// [`run`], then simplification again where it changed anything.
+/// The function with the comparisons `answered` replaced, simplified again,
+/// and the totals; `None` where an access of the program is gone with a value
+/// the answers leave unread: `x > max ? x : 7` reads `x` twice.
+fn folded(
+    function: &Function,
+    answered: &[(ValueId, bool)],
+    options: &simplify::Options,
+    stats: &simplify::Stats,
+) -> Option<(Function, simplify::Stats)> {
+    let before = accessing(function, &read(function, &[]), &reached(function, answered));
+    let mut function = function.clone();
+    for &(id, holds) in answered {
+        function.values[id as usize].op = Op::constant(u128::from(holds));
+    }
+    let stats = simplify::run_again(&mut function, options, stats.clone());
+    if stats.limit.is_some() {
+        return None;
+    }
+    let after = accessing(&function, &read(&function, &[]), &reached(&function, &[]));
+    before.is_subset(&after).then_some((function, stats))
+}
+
+/// Replaces the comparisons a width decides and simplifies again where there
+/// were any.
 pub fn run_and_simplify(
     function: &mut Function,
     options: &simplify::Options,
     stats: simplify::Stats,
 ) -> simplify::Stats {
-    if stats.limit.is_some() || !run(function) {
+    if stats.limit.is_some() {
         return stats;
     }
-    simplify::run_again(function, options, stats)
+    let mut answered = found(function);
+    if answered.is_empty() {
+        return stats;
+    }
+    let mut result = folded(function, &answered, options, &stats);
+    if result.is_none() && (2..=MAX_SINGLE).contains(&answered.len()) {
+        answered.retain(|&one| folded(function, &[one], options, &stats).is_some());
+        if !answered.is_empty() {
+            result = folded(function, &answered, options, &stats);
+        }
+    }
+    let Some((changed, stats)) = result else {
+        return stats;
+    };
+    *function = changed;
+    stats
 }
