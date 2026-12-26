@@ -2,9 +2,9 @@
 
 Synthetic names only. `widths.cpp`, built by `build.sh`, without symbols.
 
-- `widths_o0.so` (sha256 `d1fd83c638fa3037d1d22209639f7a4d0ef8992ff94979613ea9893357f0994e`): g++-13 `-O0`. The limits
+- `widths_o0.so` (sha256 `02e7dbdb83a791afda41e8c1e1ac06ee70d4a955c1247428a32069515cc6118b`): g++-13 `-O0`. The limits
   are `register` variables, which an unoptimised build compares with as they are.
-- `widths_o2.dll` (sha256 `ad7888c796f311a7a3fa9693fb0cfd0080904b60b3f188b8493928c15972f075`): MSVC 14.50 (cl.exe
+- `widths_o2.dll` (sha256 `f524e9f4274da4c5bc7e8e465d08f64b2ff1fe768c16f254cf5071c08a2f409e`): MSVC 14.50 (cl.exe
   19.50.35741, x64) under Wine, `/O2 /d2SSAOptimizer-`. Without its SSA optimizer cl.exe leaves these comparisons in the
   code, as releases before it did.
 
@@ -12,3 +12,5 @@ Synthetic names only. `widths.cpp`, built by `build.sh`, without symbols.
 operand decides: no text shows the comparison or the branch nothing takes. (g++ calls `too_many` in `divided`.)
 `almost_64`, `below_signed` and `sign_extended` are one step beside such a number, and `only_reader`, `only_divided` and
 the first load of `read_again` are accesses only the comparison makes: they stay.
+`selected`, `returned`, `quotient`, `masked` and `scaled` load or divide for a value the answer discards: the text keeps
+the comparison or the access. In `one_of_two` the comparison of `size` goes, and that of `value` stays where it is needed.
