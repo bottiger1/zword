@@ -55,7 +55,7 @@ use super::hir::{
 use super::inline_copy::Overlap;
 use super::joined_tests::{Arms, Joined, Test};
 use super::limits::Budget;
-use super::listing::issue_reason;
+use super::listing::{function_issue_reason, issue_reason};
 use super::origin::{AssumptionId, Basis, EMPTY_ORIGIN, InsnIx, OriginId};
 use super::private_stores::FrameStore;
 use super::profile::SemanticProfile;
@@ -10945,7 +10945,7 @@ fn emit_tree(
     for issue in &function.issues {
         // An assumed convention is an assumption, counted on its own axis.
         if issue.kind != IssueKind::InferredCallAbi {
-            result.unknown(issue.address, issue_reason(issue.kind));
+            result.unknown(issue.address, function_issue_reason(function, issue.kind));
         }
     }
     if function.omitted_issues > 0 {

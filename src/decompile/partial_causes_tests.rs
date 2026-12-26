@@ -40,6 +40,10 @@ fn reason_group(reason: &str) -> String {
             .collect::<Vec<_>>()
             .join(" ");
     }
+    // What is missing is counted by the graph warnings below.
+    if reason.starts_with("source IR coverage is partial") {
+        return "source IR coverage is partial".to_owned();
+    }
     let trimmed = reason.trim_start_matches(|c: char| c.is_ascii_digit() || c == ' ');
     if trimmed.len() != reason.len() {
         format!("N {trimmed}")
