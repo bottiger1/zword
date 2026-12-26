@@ -326,3 +326,22 @@ fn a_number_stays_before_the_condition_that_changes_what_it_is_of() {
         "{text}"
     );
 }
+
+/// `t = p->weight + p->load; return taken(drained(p), t);`: `drained` changes
+/// `weight`, and C orders no two arguments, so `t` is read before the call.
+#[test]
+fn a_number_stays_before_a_call_among_the_arguments_that_take_it() {
+    let store = fixtures::Scratch::new("number_read_call");
+    let text = exports::body(&exports::decompile(
+        &store.0,
+        "number_read_late/late.so",
+        "before_a_call",
+        &["--no-pdb", "--readable"],
+    ));
+    let (_, body) = text.split_once("float v1 = rdi[2] + rdi[3];").expect(&text);
+    let (_, taken) = body.split_once("sub_1000(rdi)").expect(&text);
+    assert!(
+        taken.contains("v1);") && !taken.contains("rdi[2]"),
+        "{text}"
+    );
+}

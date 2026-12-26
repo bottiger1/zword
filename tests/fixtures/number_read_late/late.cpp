@@ -24,3 +24,19 @@ EXPORT float converted_first(Node *p, Node *q, float a, float w, int v, int n) {
     } while (++i < n);
     return (float)v;
 }
+
+__attribute__((noinline)) static Node *drained(Node *p) {
+    p->weight = p->limit;
+    p->mode++;
+    return p;
+}
+
+__attribute__((noinline)) static float taken(Node *p, float t) {
+    p->total = t;
+    return p->weight * t;
+}
+
+EXPORT float before_a_call(Node *p) {
+    float t = p->weight + p->load;
+    return taken(drained(p), t);
+}

@@ -22,6 +22,12 @@
 //! stores. It keeps its brackets wherever its reader binds as tight, so the
 //! operations and their order are the same.
 //!
+//! A store in the function's own frame changes nothing another pointer reads
+//! while the frame's address is known to nobody: `float v4 = a->x + b->x;
+//! frame.obj_8.x = v3; frame.obj_8.y = v4;` has the sum in the last store. The
+//! first statement that gives a part of the frame to anything, or may, ends
+//! that.
+//!
 //! Where an exception runs other code in the frame (`__except`, `__finally`,
 //! a landing pad), a load that faults leaves the frame to it as it is then:
 //! no load moves past a store there, and no store goes.
@@ -82,6 +88,8 @@ struct Text<'l> {
     structures: Structures,
     /// Whether `frame` is the function's own frame.
     frame: bool,
+    /// Whether the function is entered by a call, with a frame no one knows.
+    entered: bool,
     /// Whether an exception may run other code in that frame.
     guarded: bool,
     /// The lines behind the body: what an exception runs.
@@ -390,6 +398,7 @@ impl<'l> Text<'l> {
             mentions,
             globals,
             frame,
+            entered,
             guarded,
             behind: &lines[super::stack_objects::routine(lines, declaration).end..],
             references,
@@ -747,6 +756,157 @@ impl<'l> Text<'l> {
         true
     }
 
+    /// Whether `value` at the line `at`, which names `names` and reads
+    /// `place`, is the same at the line `to`.
+    fn reaches(
+        &self,
+        stored: &[String],
+        (at, to): (usize, usize),
+        value: &str,
+        names: &[&str],
+        place: Place,
+    ) -> bool {
+        let mut hidden = None;
+        (at + 1..to).all(|line| {
+            self.passes(line, names, place)
+                || self.stores_in_frame(line, value)
+                    && *hidden.get_or_insert_with(|| self.frame_is_hidden(stored, at, to))
+        })
+    }
+
+    /// Whether the statement at `line` only stores in a member of the frame of
+    /// which `value` reads no part.
+    fn stores_in_frame(&self, line: usize, value: &str) -> bool {
+        let code = self.body.code[line].trim();
+        let Some((targets, _)) = code
+            .strip_suffix(';')
+            .and_then(|statement| statement.rsplit_once(" = "))
+        else {
+            return false;
+        };
+        // Two members of one object may be those of a union.
+        let object = |path: &str| path.split('.').nth(1).map(str::to_owned);
+        let read: Vec<Option<String>> = self.frame_paths(value).map(object).collect();
+        self.entered
+            && !self.guarded
+            && !read.contains(&None)
+            && calls_nothing(code)
+            && !["rsp", "rbp", "stack_"].iter().any(|it| value.contains(it))
+            && targets
+                .split(" = ")
+                .all(|target| self.member_path(target) && !read.contains(&object(target)))
+    }
+
+    /// The paths `code` names in the frame, `frame` alone where it names all
+    /// of it.
+    fn frame_paths<'c>(&self, code: &'c str) -> impl Iterator<Item = &'c str> {
+        self.frame_places(code).map(|(_, path)| path)
+    }
+
+    /// [`Self::frame_paths`], and where each starts.
+    fn frame_places<'c>(&self, code: &'c str) -> impl Iterator<Item = (usize, &'c str)> {
+        words(code)
+            .filter(|&(at, name)| name == "frame" && !code[..at].ends_with(['.', '>']))
+            .map(|(at, _)| {
+                let end = code[at..]
+                    .bytes()
+                    .position(|byte| !word(byte) && byte != b'.')
+                    .map_or(code.len(), |end| at + end);
+                (at, &code[at..end])
+            })
+    }
+
+    /// Whether nothing that ran before the line `to`, in whose block the line
+    /// `at` stands, knows an address in the frame.
+    fn frame_is_hidden(&self, stored: &[String], at: usize, to: usize) -> bool {
+        let label = |code: &String| {
+            code.trim().split_once(':').is_some_and(|(name, rest)| {
+                !rest.starts_with(':') && name != "default" && name.bytes().all(word)
+            })
+        };
+        // What stands below runs before it as well where the code goes back.
+        let mut open = self.body.inside[at];
+        let mut again = self.body.code.iter().any(label);
+        while let Some(line) = open {
+            let code = self.body.code[line].trim();
+            again |= !["if (", "} else", "switch ("]
+                .iter()
+                .any(|start| code.starts_with(start));
+            open = self.body.inside[line];
+        }
+        let end = if again { self.body.code.len() } else { to };
+        (0..end).all(|line| self.hides_frame(&self.body.code[line], &stored[line]))
+    }
+
+    /// Whether the statement `code`, shown as `line`, gives no address in the
+    /// frame away: it names numbers there alone, and none to a call, which may
+    /// take a reference.
+    fn hides_frame(&self, code: &str, line: &str) -> bool {
+        let code = code.trim();
+        if ["rsp", "rbp", "stack_", "__asm"]
+            .iter()
+            .any(|name| code.contains(name))
+        {
+            return false;
+        }
+        let calls = !calls_nothing(code);
+        // An argument the text is not sure of.
+        if calls && line.contains('?') {
+            return false;
+        }
+        if code.starts_with("struct frame_") || self.frame_paths(code).next().is_none() {
+            return true;
+        }
+        let assigned = code
+            .strip_suffix(';')
+            .and_then(|statement| statement.rsplit_once(" = "));
+        // An array in an object the text does not lay out is its address:
+        // `frame.pos.x` is a number where it is computed with as one, or
+        // where a variable of a number takes it.
+        let number_of = |path: &str| {
+            assigned.is_some_and(|(targets, value)| {
+                let taken = |target: &str| {
+                    let name = words(target).last().map_or("", |(_, name)| name);
+                    let ty = match self.load(target) {
+                        Some((ty, _)) => Some(ty),
+                        None => self.body.types.get(name).cloned(),
+                    };
+                    // Eight bytes hold an address.
+                    ty.is_some_and(|ty| {
+                        number(&ty)
+                            || crate::classes::fields::spelling_bytes(&ty)
+                                .is_some_and(|bytes| bytes < 8)
+                    })
+                };
+                targets.split(" = ").any(|target| target == path)
+                    || if value == path {
+                        targets.split(" = ").all(taken)
+                    } else {
+                        self.computes(value, "float") || self.computes(value, "double")
+                    }
+            })
+        };
+        !calls
+            && self.frame_places(code).all(|(at, path)| {
+                let before = &code[..at];
+                // `*(uint64_t*)&frame.pos.x`
+                let read = before.strip_suffix("*)&").is_some_and(|before| {
+                    before.rfind('(').is_some_and(|open| {
+                        before[..open].ends_with('*')
+                            && before[open + 1..]
+                                .bytes()
+                                .all(|byte| word(byte) || byte == b' ')
+                    })
+                });
+                path.contains('.')
+                    && !code[at + path.len()..].starts_with(['[', '-'])
+                    && (read
+                        || !before.ends_with('&')
+                            && (self.load(path).is_some()
+                                || self.object_in_frame(path) && number_of(path)))
+            })
+    }
+
     /// The line `at` loads a table that nothing but the comment of a virtual
     /// call names (`o->__vftable->f(o /*~ not passed: table pointer v1 */)`
     /// reads it itself): the line of the call, without the name.
@@ -846,7 +1006,7 @@ impl<'l> Text<'l> {
                         Some(before) => format!("{before}{load}{after}"),
                         None => format!("{before}(int32_t){load}{after}"),
                     };
-                    return self.moved(at, (to, start), (name, load), place, (old, new));
+                    return self.moved(stored, (at, to, start), (name, load), place, (old, new));
                 }
                 // `v1->field_8` of `v1 = *(struct s *)(rcx + 8)`.
                 let next = code[start + name.len()..].trim_start();
@@ -886,15 +1046,15 @@ impl<'l> Text<'l> {
             0 => new,
             _ => without(&new, &table_notes(&new, name)),
         };
-        self.moved(at, (to, start), (name, load), place, (old, new))
+        self.moved(stored, (at, to, start), (name, load), place, (old, new))
     }
 
     /// The line `to`, now `new` and before `old`, when the load of the line
     /// `at` into the variable may run there, at `start`.
     fn moved(
         &self,
-        at: usize,
-        (to, start): (usize, usize),
+        stored: &[String],
+        (at, to, start): (usize, usize, usize),
         (name, load): (&str, &str),
         place: Place<'_>,
         (old, new): (&str, String),
@@ -906,8 +1066,7 @@ impl<'l> Text<'l> {
         if !self.settled(to, start, &names, place) {
             return None;
         }
-        (at + 1..to)
-            .all(|line| self.passes(line, &names, place))
+        self.reaches(stored, (at, to), load, &names, place)
             .then_some((to, new))
     }
 
@@ -962,9 +1121,9 @@ impl<'l> Text<'l> {
         if !self.settled(to, start, &names, place) {
             return None;
         }
-        if !(at + 1..to).all(|line| {
-            !self.body.code[line].contains("volatile") && self.passes(line, &names, place)
-        }) {
+        if (at + 1..to).any(|line| self.body.code[line].contains("volatile"))
+            || !self.reaches(stored, (at, to), value, &names, place)
+        {
             return None;
         }
         // As shown, with its comments.

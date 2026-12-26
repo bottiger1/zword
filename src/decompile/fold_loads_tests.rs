@@ -817,7 +817,6 @@ fn a_sum_does_not_move_past_what_may_change_it() {
     for between in [
         "rcx[1] = 2.0f;",
         "rdx->field_8 = 2;",
-        "frame.slot_38 = r8;",
         "sub_1000();",
         "v3 = 2.0f;",
         "uint32_t v4 = *(volatile uint32_t*)(rdx + 1);",
@@ -884,6 +883,22 @@ fn a_value_does_not_move_behind_an_assignment_its_reader_makes_first() {
             let mut body = vec!["uint32_t v2 = r9;", value, reader];
             if reader.ends_with('{') {
                 body.extend(["    rcx[2] = (float)v2;", "}"]);
+            }
+            stays(&body);
+        }
+    }
+    // A call that runs before the arguments are all read, or beside them.
+    for value in ["float v1 = rcx[0] * rcx[1];", "float v1 = rcx[0];"] {
+        for reader in [
+            "sub_1000(sub_2000(rcx), v1);",
+            "sub_1000(v1, sub_2000(rcx));",
+            "rdx->field_8 = sub_1000(rcx) + v1;",
+            "if (v1 > sub_1000(rcx)) {",
+            "(*sub_1000(rcx))(v1);",
+        ] {
+            let mut body = vec![value, reader];
+            if reader.ends_with('{') {
+                body.extend(["    return;", "}"]);
             }
             stays(&body);
         }
@@ -1019,4 +1034,94 @@ fn a_sum_of_an_object_in_the_frame_stands_where_it_is_used() {
         "rcx[2] = v1 + rcx[3];",
     ];
     assert_eq!(folded_in(&head, &body, true), body);
+}
+
+/// `Vec3 pos; pos.x = a[0] + b[0]; pos.y = a[1] + b[1]; use(&pos);`, as MSVC
+/// schedules it: nothing knows the frame yet.
+#[test]
+fn a_store_in_a_frame_nothing_knows_changes_no_other_memory() {
+    let mut head = HEAD.to_vec();
+    head.insert(15, "    struct Vec3 pos;");
+    head.insert(15, "    struct Vec3 end;");
+    head.insert(15, "    uint64_t slot_48;");
+    let body = [
+        "float v1 = rcx[1] + rdx->field_4;",
+        "frame.pos.x = rcx[0] + rdx->field_0;",
+        "frame.pos.y = v1;",
+        "sub_1000(&frame.pos);",
+    ];
+    let sum = [
+        "frame.pos.x = rcx[0] + rdx->field_0;",
+        "frame.pos.y = rcx[1] + rdx->field_4;",
+        "sub_1000(&frame.pos);",
+    ];
+    assert_eq!(folded_in(&head, &body, true), sum);
+    // A load alone, and one of another object of the frame.
+    assert_eq!(
+        folded_in(
+            &head,
+            &[
+                "float *v9 = *(float**)(rcx + 2);",
+                "float v1 = v9[1];",
+                "float v2 = frame.end.x * 2.0f;",
+                "frame.pos.x = v9[0];",
+                "frame.pos.y = v1 + v2;",
+            ],
+            true
+        ),
+        [
+            "float *v9 = *(float**)(rcx + 2);",
+            "frame.pos.x = v9[0];",
+            "frame.pos.y = v9[1] + frame.end.x * 2.0f;",
+        ]
+    );
+    // A part of a function works on the frame of another.
+    assert_eq!(folded_in(&head, &body, false), body);
+    // Before it, the address goes to a call, a variable or an object, also of
+    // another part of the frame, or may do so.
+    for first in [
+        "sub_1000(&frame.pos);",
+        "sub_1000(frame.pos);",
+        "sub_1000(frame.slot_40);",
+        "rcx[4] = sub_1000(&frame.slot_40);",
+        "float *v9 = &frame.end.y;",
+        "rdx->field_10 = &frame;",
+        "rdx->field_10 = (uint64_t)&frame.slot_40;",
+        "float *v9 = frame.end.row;",
+        "frame.slot_48 = frame.end.row;",
+        "v9 = frame.end.row;",
+        "uint64_t v9 = rsp + 0x10;",
+        "sub_1000(?);",
+        "L_1000:",
+    ] {
+        let body = [&[first][..], &body].concat();
+        assert_eq!(folded_in(&head, &body, true), body);
+    }
+    // In a loop what stands below runs before it.
+    let looped = [
+        "while (r8 < 4) {",
+        "    float v1 = rcx[1] + rdx->field_4;",
+        "    frame.pos.x = rcx[0] + rdx->field_0;",
+        "    frame.pos.y = v1;",
+        "    rcx = sub_1000(&frame.pos);",
+        "}",
+    ];
+    assert_eq!(folded_in(&head, &looped, true), looped);
+    // Of the object it reads another member, which may be the same bytes; the
+    // whole of it; and stores elsewhere.
+    for between in [
+        "frame.end.x = 1.0f;",
+        "frame.end.whole = 1.0f;",
+        "*(uint64_t*)&frame.pos.x = 2;",
+        "rcx[1] = 1.0f;",
+        "g_1000 = 1.0f;",
+        "*(float*)(rsp + 0x10) = 1.0f;",
+    ] {
+        let body = [
+            "float v1 = rcx[1] * frame.end.x;",
+            between,
+            "frame.pos.y = v1;",
+        ];
+        assert_eq!(folded_in(&head, &body, true), body);
+    }
 }
