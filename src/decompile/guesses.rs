@@ -495,6 +495,9 @@ pub fn apply_framed_with(
             super::called_parameters::apply(lines),
         );
         super::copies::apply(lines);
+        for line in lines.iter_mut() {
+            super::plain_numbers::drop_addresses(line);
+        }
         super::set_once::apply(lines);
         super::fold_loads::apply(
             lines,

@@ -331,3 +331,24 @@ void catch_1000() {
 ";
     reads(VECTORS, body, body);
 }
+
+/// As the whole readable view has it: the literal comes with its address.
+#[test]
+fn the_readable_view_puts_a_constant_of_the_image_in() {
+    let mut lines = function(
+        HEADER,
+        "
+    float v1 = 25.0f /* 0x180002004 */;
+    g(b);
+    h(/*float*/ v1);
+    return v1 * *a;
+",
+    );
+    super::super::guesses::apply(&mut lines, true, &super::super::guesses::Guesses::default());
+    let after = "
+    g(b);
+    h(/*float*/ 25.0f);
+    return 25.0f * *a;
+";
+    assert_eq!(lines.join("\n"), function(HEADER, after).join("\n"));
+}
