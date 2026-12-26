@@ -291,6 +291,34 @@ impl Context<'_> {
                 .any(|(place, _)| place.starts_with("stack_"))
     }
 
+    /// Whether a System V call of the type `signature` passes an object so
+    /// that the text does not list one argument for each parameter in order:
+    /// in two registers, on the stack, or in an XMM register before an
+    /// integer. Not where the registers of an object are not known here: the
+    /// line then says that the arguments could not be checked.
+    fn object_apart(&self, signature: &Signature) -> bool {
+        if self.abi.name != "sysv-x86_64" {
+            return false;
+        }
+        let mut objects = (signature.params.iter().enumerate())
+            .filter(|(_, (_, ty))| {
+                self.scalar(ty).is_none() && !integer_class(ty, &self.abi, &self.resolvers, 0)
+            })
+            .map(|(index, _)| index)
+            .peekable();
+        if objects.peek().is_none() {
+            return false;
+        }
+        let Some((taken, _)) = self.parameters_taken(signature) else {
+            return false;
+        };
+        let number = |entry: &(usize, String, Option<u8>)| entry.1.starts_with("xmm");
+        objects.any(|object| taken.iter().filter(|entry| entry.0 == object).count() != 1)
+            || taken
+                .windows(2)
+                .any(|pair| number(&pair[0]) && !number(&pair[1]))
+    }
+
     /// Whether what `ty` is has pointers of several types at `offset`, one to
     /// a function.
     pub(super) fn several_pointers(&self, ty: &Ty, offset: u64) -> bool {
@@ -855,7 +883,7 @@ impl Context<'_> {
         edits: &mut Vec<LineEdit>,
     ) {
         for call in calls {
-            if self.number_beside_stack(&call.signature) {
+            if self.number_beside_stack(&call.signature) || self.object_apart(&call.signature) {
                 self.raw_callee(text, call, edits);
             }
             let Some(places) = self.numbers_apart(text, call) else {
@@ -888,9 +916,11 @@ impl Context<'_> {
     }
 
     /// Shows what `call` calls as an address: its arguments are not in the
-    /// order of the type.
+    /// order of the type. A variable that stays in the text has none.
     fn raw_callee(&self, text: &str, call: &MemberCall, edits: &mut Vec<LineEdit>) {
-        let callee = call.shown.as_ref().unwrap_or(&call.name);
+        let Some(callee) = &call.shown else {
+            return;
+        };
         let raw = format!("(*(uint64_t){callee})");
         own::replace(edits, text, call.start, call.end, raw, "member");
     }

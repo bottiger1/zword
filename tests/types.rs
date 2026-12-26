@@ -5942,8 +5942,16 @@ fn objects_by_value_are_never_said_not_to_fit() {
         for (name, member) in [
             // g++ returns the number in RAX and the weight in XMM0.
             ("id_sum", "->id("),
-            // On the stack, the float in XMM0 and the double in XMM1.
-            ("pass_tight", "->tight("),
+            // On the stack, the float in XMM0 and the double in XMM1: what
+            // g++ passes is no list of the parameters.
+            (
+                "pass_tight",
+                if extension == "so" {
+                    "->tight)("
+                } else {
+                    "->tight("
+                },
+            ),
             // By its address, in RSI or RDX.
             ("pass_noted", "->noted("),
             // `p.x` is the lower half of the register `p` came in.
@@ -6552,6 +6560,21 @@ fn a_call_through_a_typed_pointer_passes_what_its_type_lists() {
         };
         assert!(many.contains(list), "{many}");
         assert!(!elf || text("by_value").contains("(*(uint64_t)take)("));
+        // Nor one that has the members of an object as arguments.
+        for (function, member) in [("member_point", "move"), ("member_span", "cut")] {
+            let shown = text(function);
+            let typed = shown.contains(&format!("places->{member}("));
+            assert_eq!(typed, !elf, "{function}: {shown}");
+            let raw = shown.contains(&format!("(*(uint64_t)places->{member})("));
+            assert_eq!(raw, elf, "{function}: {shown}");
+        }
+        // A variable that holds the member's value stays what is called.
+        let fill = text("member_fill");
+        let callee = if elf { "(*v1)(" } else { " = places->fill;" };
+        assert!(
+            fill.contains(callee) && !fill.contains("(uint64_t)fill"),
+            "{fill}"
+        );
         // A number on the stack is that number, not its bits as an integer.
         let late = text("late_numbers");
         assert!(late.contains("late((uint32_t)key, 1, 2, 3, "), "{late}");
