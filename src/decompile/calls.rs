@@ -6516,6 +6516,7 @@ fn walked_slots(
         pops: convention == CallConvention::SysvAmd64
             && told_arguments(function, site, None, callees).saved != 0,
         indexed: 0,
+        unplaced: false,
     };
     let (mut slots, _) = walk.walk(site.mem, vec![None; wanted], vec![false; wanted]);
     if convention == CallConvention::MicrosoftX64
@@ -7529,6 +7530,9 @@ struct SlotWalk<'a> {
     /// The slots, as a mask, a store wrote that nothing reads but, it may be,
     /// a load or a call through an address with an index in it.
     indexed: u32,
+    /// A store through an address with an index in it stands between a slot's
+    /// store and the call, on some path.
+    unplaced: bool,
 }
 
 /// Whether anything but a call's argument registers uses a value loaded from
@@ -7695,7 +7699,11 @@ impl SlotWalk<'_> {
                             // An array may only seem to start here: a slot
                             // the callee reads is its argument. The store
                             // stays in the text (`is_outgoing`).
-                            || !self.frame.reached_from_base(offset, self.slot_bytes)
+                            // An index that may be negative stays in its
+                            // array: the argument area is no variable.
+                            || (!self.frame.reached_from_base(offset, self.slot_bytes)
+                                || !self.unplaced
+                                    && !self.frame.escapes_slot(offset, self.slot_bytes))
                                 && (self.taken)() & (1 << slot) != 0
                                 && !computes_with_slot(
                                     function,
@@ -7739,6 +7747,7 @@ impl SlotWalk<'_> {
                 // between the arguments MSVC stores for one call. (Where the
                 // index may be negative, `Frame::indexed` has the slots
                 // below as well.)
+                self.unplaced = true;
                 let Some(start) = indexed_start(function, *addr, self.frame.sp, 0) else {
                     break;
                 };
