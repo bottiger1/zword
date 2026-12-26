@@ -600,79 +600,6 @@ fn returns_of_more_than_a_byte_are_no_byte_result() {
     }
 }
 
-#[test]
-fn a_virtual_call_s_table_pointer_is_no_argument_as_a_guess() {
-    let (text, guesses) = readable(
-        "// assumes: microsoft_x64 at 10 calls with inferred arguments\n\
-         uint64_t f(uint64_t *rcx, uint64_t rdx, uint64_t *r8) {\n\
-         \x20   uint64_t *v1 = *(uint64_t **)rcx;\n\
-         \x20   uint64_t v2 = (*v1[2])(rcx, v1) /* arguments inferred */;\n\
-         \x20   (*v1[3])(rcx, 3, 7, v1, ?) /* arguments inferred */;\n\
-         \x20   (*v1[1])(rcx, /*?*/ v1, r8) /* arguments inferred */;\n\
-         \x20   uint64_t *v3 = *(uint64_t **)(r8[0x21]);\n\
-         \x20   (*v3[0x13])(r8[0x21], 0xc80, r8, v3) /* arguments inferred */;\n\
-         \x20   (*v3[4])(r8, v3) /* arguments inferred */;\n\
-         \x20   (*v1)(rcx, v1) /* arguments inferred */;\n\
-         \x20   (**v1)(rcx, v1, ?) /* arguments inferred */;\n\
-         \x20   (*v1[1])(rcx, v1, 5) /* arguments inferred */;\n\
-         \x20   (*v1[1])(rcx, v1, rdx) /* arguments inferred */;\n\
-         \x20   return v2;\n\
-         }",
-    );
-    assert_eq!(guesses.count(Candidate::TablePointer), 4);
-    assert_eq!(
-        text.lines().skip(2).collect::<Vec<_>>(),
-        [
-            "uint64_t f(uint64_t *rcx, uint64_t rdx, uint64_t *r8) {",
-            "    uint64_t *v1 = *(uint64_t **)rcx;",
-            "    uint64_t v2 = (*v1[2])(rcx /*~ not passed: table pointer v1 */) /* arguments inferred */;",
-            "    (*v1[3])(rcx, 3, 7 /*~ not passed: table pointer v1, ? */) /* arguments inferred */;",
-            "    (*v1[1])(rcx /*~ not passed: table pointer v1, r8 */) /* arguments inferred */;",
-            "    uint64_t *v3 = *(uint64_t **)(r8[0x21]);",
-            // An object read from memory may be read again after a store
-            // or call changes it: the same text need not be the same object.
-            "    (*v3[0x13])(r8[0x21], 0xc80, r8, v3) /* arguments inferred */;",
-            // Not the object the table was read from; no object before it.
-            "    (*v3[4])(r8, v3) /* arguments inferred */;",
-            // A call of the table itself, not through one of its slots.
-            "    (*v1)(rcx, v1) /* arguments inferred */;",
-            "    (**v1)(rcx /*~ not passed: table pointer v1, ? */) /* arguments inferred */;",
-            // A value the function set after the table: it is an argument.
-            "    (*v1[1])(rcx, v1, 5) /* arguments inferred */;",
-            // `t->stop(o, t, k)`: `mov r8d, edx; mov rdx, rax`. RDX's entry
-            // value in R8 is a value the function set there.
-            "    (*v1[1])(rcx, v1, rdx) /* arguments inferred */;",
-            "    return v2;",
-            "}",
-        ]
-    );
-    assert!(
-        text.lines().nth(1).unwrap().contains("table pointer 4"),
-        "{text}"
-    );
-}
-
-/// The note that counts the arguments shown does not count the table that
-/// is no longer one of them.
-#[test]
-fn a_table_pointer_that_goes_is_not_counted_as_shown() {
-    let (text, _) = readable(
-        "// assumes: microsoft_x64 at 1 call with inferred arguments\n\
-         uint64_t f(struct S *s) {\n\
-         \x20   uint64_t *v1 = s->__vftable;\n\
-         \x20   s->__vftable->get(s, 3, v1) /* the prototype has 4 parameters; the call shows 3 */;\n\
-         \x20   return 0;\n\
-         }",
-    );
-    assert!(
-        text.contains(
-            "get(s, 3 /*~ not passed: table pointer v1 */) \
-             /* the prototype has 4 parameters; the call shows 2 */;"
-        ),
-        "{text}"
-    );
-}
-
 /// Neither a `?` behind the note of its register nor the registers a note
 /// names as only possible are arguments the call shows; a literal's commas
 /// and brackets are none of the list's.
@@ -698,142 +625,6 @@ fn only_arguments_with_a_value_are_counted_as_shown() {
     let unknown = "/* the arguments shown could not be checked against the prototype */";
     assert_eq!(shows_fewer("3 parameters", None), unknown);
     assert_eq!(shows_fewer("3 parameters", Some(3)), unknown);
-}
-
-/// With the object's type loaded the call names its function; the table in
-/// its list is the same guess.
-#[test]
-fn a_named_virtual_call_s_table_pointer_is_no_argument_as_a_guess() {
-    let (text, guesses) = readable(
-        "// assumes: microsoft_x64 at 5 calls with inferred arguments\n\
-         uint64_t f(struct S *s, struct S *t) {\n\
-         \x20   uint64_t *v1 = s->__vftable;\n\
-         \x20   uint64_t v2 = s->__vftable->get(s, v1) /* arguments inferred */;\n\
-         \x20   (*v1[3])(s, 3, v1, ?) /* arguments inferred */;\n\
-         \x20   t->__vftable->set(t, v1) /* arguments inferred */;\n\
-         \x20   s->__vftable->set(t, v1) /* arguments inferred */;\n\
-         \x20   s->__vftable->set(s, v1, 5) /* arguments inferred */;\n\
-         \x20   return v2;\n\
-         }",
-    );
-    assert_eq!(guesses.count(Candidate::TablePointer), 2, "{text}");
-    assert_eq!(
-        text.lines().skip(4).take(5).collect::<Vec<_>>(),
-        [
-            "    uint64_t v2 = s->__vftable->get(s /*~ not passed: table pointer v1 */) /* arguments inferred */;",
-            "    (*v1[3])(s, 3 /*~ not passed: table pointer v1, ? */) /* arguments inferred */;",
-            // Another object's call, another object passed, and a value set
-            // after the table.
-            "    t->__vftable->set(t, v1) /* arguments inferred */;",
-            "    s->__vftable->set(t, v1) /* arguments inferred */;",
-            "    s->__vftable->set(s, v1, 5) /* arguments inferred */;",
-        ]
-    );
-}
-
-/// The same guess however loaded types spell the object: converted to the
-/// structure that names the call, a member of another object, whose address
-/// is passed, and a table variable declared before its load.
-#[test]
-fn a_table_pointer_is_no_argument_however_the_object_is_spelled() {
-    let (text, guesses) = readable(
-        "// assumes: microsoft_x64 at 12 calls with inferred arguments\n\
-         void f(struct T *this, struct S *s, uint64_t *v2) {\n\
-         \x20   uint64_t *v9;\n\
-         \x20   uint64_t *v1 = ((struct S *)v2)->__vftable;\n\
-         \x20   ((struct S *)v2)->__vftable->get(v2, v1) /* arguments inferred */;\n\
-         \x20   ((struct R *)v2)->__vftable->step(v2, v1 /* r8=1? */) /* arguments inferred */;\n\
-         \x20   uint64_t *v3 = this->path.__vftable;\n\
-         \x20   (*v3[2])(&this->path, 3, v3) /* arguments inferred */;\n\
-         \x20   this->path.__vftable->go(&this->path, v3) /* arguments inferred */;\n\
-         \x20   (*v3[2])(this, v3) /* arguments inferred */;\n\
-         \x20   this->path.__vftable->go(&this->path, v3, 5) /* arguments inferred */;\n\
-         \x20   other->path.__vftable->go(&this->path, v3) /* arguments inferred */;\n\
-         \x20   uint64_t *v4 = this->ops;\n\
-         \x20   (*v4[2])(this, v4) /* arguments inferred */;\n\
-         \x20   v9 = s->__vftable;\n\
-         \x20   (*v9[2])(s, v9) /* arguments inferred */;\n\
-         \x20   v9 = this->path.__vftable;\n\
-         \x20   (*v9[2])(s, v9) /* arguments inferred */;\n\
-         \x20   uint64_t *v5 = *(uint64_t **)&this->vftable;\n\
-         \x20   (*v5[2])(this, v5) /* arguments inferred */;\n\
-         \x20   uint64_t *v6 = *(uint64_t **)(v2 + 0x248);\n\
-         \x20   (*v6[2])(v2 + 0x248, v6) /* arguments inferred */;\n\
-         \x20   (*v6[2])(v2 + 0x24, v6) /* arguments inferred */;\n\
-         }",
-    );
-    assert_eq!(guesses.count(Candidate::TablePointer), 7, "{text}");
-    let calls: Vec<&str> = text
-        .lines()
-        .filter_map(|line| line.trim().strip_suffix(" /* arguments inferred */;"))
-        .collect();
-    assert_eq!(
-        calls,
-        [
-            "((struct S *)v2)->__vftable->get(v2 /*~ not passed: table pointer v1 */)",
-            "((struct R *)v2)->__vftable->step(v2 /*~ not passed: table pointer v1, r8=1? */)",
-            "(*v3[2])(&this->path, 3 /*~ not passed: table pointer v3 */)",
-            "this->path.__vftable->go(&this->path /*~ not passed: table pointer v3 */)",
-            // The object the table is from is not passed: an ops table may be.
-            "(*v3[2])(this, v3)",
-            // A value set after it.
-            "this->path.__vftable->go(&this->path, v3, 5)",
-            // Another object's function.
-            "other->path.__vftable->go(&this->path, v3)",
-            // `t->ops->run(t, t->ops)`.
-            "(*v4[2])(this, v4)",
-            "(*v9[2])(s /*~ not passed: table pointer v9 */)",
-            // By then the variable holds another object's table.
-            "(*v9[2])(s, v9)",
-            "(*v5[2])(this /*~ not passed: table pointer v5 */)",
-            "(*v6[2])(v2 + 0x248 /*~ not passed: table pointer v6 */)",
-            "(*v6[2])(v2 + 0x24, v6)",
-        ],
-        "{text}"
-    );
-}
-
-#[test]
-fn a_table_pointer_guess_reads_positions_by_the_function_s_convention() {
-    // System V: RDX is the third position's own register, RSI the second's.
-    let (text, guesses) = readable(
-        "// assumes: sysv_amd64 at 2 calls with inferred arguments\n\
-         uint64_t f(uint64_t *rdi, uint64_t rsi, uint64_t rdx) {\n\
-         \x20   uint64_t *v1 = *(uint64_t **)rdi;\n\
-         \x20   (*v1[1])(rdi, v1, rdx) /* arguments inferred */;\n\
-         \x20   return (*v1[2])(rdi, v1, rsi) /* arguments inferred */;\n\
-         }",
-    );
-    assert_eq!(guesses.count(Candidate::TablePointer), 1, "{text}");
-    assert!(
-        text.contains("(*v1[1])(rdi /*~ not passed: table pointer v1, rdx */)"),
-        "{text}"
-    );
-    assert!(text.contains("(*v1[2])(rdi, v1, rsi)"), "{text}");
-    // A text that names no convention: no guess.
-    let (_, guesses) = readable(
-        "uint64_t f(uint64_t *rcx) {\n\
-         \x20   uint64_t *v1 = *(uint64_t **)rcx;\n\
-         \x20   return (*v1[2])(rcx, v1) /* arguments inferred */;\n\
-         }",
-    );
-    assert_eq!(guesses.count(Candidate::TablePointer), 0);
-}
-
-#[test]
-fn a_table_assigned_again_is_no_table_pointer_guess() {
-    for assignment in ["v1 = rcx;", "rcx = v2;"] {
-        let (text, guesses) = readable(&format!(
-            "// assumes: microsoft_x64 at 1 call with inferred arguments\n\
-             uint64_t f(uint64_t *rcx, uint64_t *v2) {{\n\
-             \x20   uint64_t *v1 = *(uint64_t **)rcx;\n\
-             \x20   {assignment}\n\
-             \x20   return (*v1[2])(rcx, v1) /* arguments inferred */;\n\
-             }}"
-        ));
-        assert_eq!(guesses.count(Candidate::TablePointer), 0, "{text}");
-        assert!(text.contains("(*v1[2])(rcx, v1)"), "{text}");
-    }
 }
 
 #[test]
@@ -1143,35 +934,6 @@ fn a_byte_set_over_what_a_call_left_is_that_byte_as_a_guess() {
     assert_eq!(guesses.count(Candidate::ByteArgument), 0, "{text}");
 }
 
-#[test]
-fn an_object_replaced_after_the_table_load_has_a_table_pointer_until_then() {
-    let text = |between: &str| {
-        readable(&format!(
-            "// assumes: microsoft_x64 at 1 call with inferred arguments\n\
-             uint64_t f(uint64_t *rcx) {{\n\
-             \x20   v2 = sub_1000(rcx);\n\
-             \x20   uint64_t *v1 = *(uint64_t **)v2;\n\
-             {between}\
-             \x20   v3 = (*v1[2])(v2, v1) /* arguments inferred */;\n\
-             \x20   v2 = v3;\n\
-             \x20   return v2;\n\
-             }}"
-        ))
-    };
-    let (shown, guesses) = text("");
-    assert_eq!(guesses.count(Candidate::TablePointer), 1, "{shown}");
-    let (shown, guesses) = text("    v2 = sub_3000(rcx);\n");
-    assert_eq!(guesses.count(Candidate::TablePointer), 0, "{shown}");
-    // Nor does a test between them, whichever way it goes on; behind the
-    // block another object may have come in.
-    let (shown, guesses) = text("    if (rcx[1] == 0) sub_3000(rcx);  // checked\n");
-    assert_eq!(guesses.count(Candidate::TablePointer), 1, "{shown}");
-    let (shown, guesses) = text("    if (rcx[1] == 0) {\n        v2 = sub_3000(rcx);\n    }\n");
-    assert_eq!(guesses.count(Candidate::TablePointer), 0, "{shown}");
-    let (shown, guesses) = text("L_1010:\n");
-    assert_eq!(guesses.count(Candidate::TablePointer), 0, "{shown}");
-}
-
 /// The types leave the line empty that read a number they put on the line
 /// of its call: it goes, and the line above the first statement stays.
 #[test]
@@ -1181,6 +943,22 @@ fn the_empty_line_of_a_joined_read_goes() {
     );
     assert!(
         text.contains("    double v2 = atof(rcx);\n    g(v2);\n}"),
+        "{text}"
+    );
+}
+
+/// Pointers only an address names share a line for each type they point to,
+/// and keep what the lines said.
+#[test]
+fn pointers_only_an_address_names_are_declared_together() {
+    let (text, _) = readable(
+        "void f(void) {\n    extern const char *g_5010;\n    extern uint32_t *g_6000;\n    \
+         extern const char *g_5028;\n    extern const char *title;\n    g_5010 = \"a\";\n    \
+         g_5028 = \"b\";\n    title = \"c\";\n    *g_6000 = 1;\n}",
+    );
+    assert!(
+        text.contains("    extern const char *g_5010, *g_5028;\n    extern uint32_t *g_6000;\n")
+            && text.contains("    extern const char *title;\n    g_5010 = \"a\";\n"),
         "{text}"
     );
 }

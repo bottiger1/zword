@@ -3431,9 +3431,13 @@ mod callee_log {
         /// written even when empty.
         left_alone: BTreeMap<u64, u32>,
         /// `CalleeSource::declared_arguments` answers, by address
-        /// ([`declared_word`]). Encoded last, only when not empty; the
-        /// registers left alone are then written even when empty.
+        /// ([`declared_word`]). Encoded after the registers left alone,
+        /// which are then written even when empty.
         declared_arguments: BTreeMap<u64, u32>,
+        /// The addresses `CalleeSource::ignores_rax` answered yes for.
+        /// Encoded last, only when not empty; the declared arguments are
+        /// then written even when empty.
+        rax_ignored: BTreeSet<u64>,
     }
 
     /// [`DeclaredArguments`] as one number, from the low bit up: the least
@@ -3497,6 +3501,7 @@ mod callee_log {
                 && self.argument_uses.is_empty()
                 && self.left_alone.is_empty()
                 && self.declared_arguments.is_empty()
+                && self.rax_ignored.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3519,7 +3524,8 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let left = !self.left_alone.is_empty() || !self.declared_arguments.is_empty();
+            let declared = !self.declared_arguments.is_empty() || !self.rax_ignored.is_empty();
+            let left = !self.left_alone.is_empty() || declared;
             let uses = !self.argument_uses.is_empty() || left;
             let registers = !self.register_hand_ons.is_empty() || uses;
             let call_used = self.clears_call_used || registers;
@@ -3687,8 +3693,16 @@ mod callee_log {
             if left {
                 push_masks(out, entry, &self.left_alone);
             }
-            if !self.declared_arguments.is_empty() {
+            if declared {
                 push_masks(out, entry, &self.declared_arguments);
+            }
+            if !self.rax_ignored.is_empty() {
+                push_varint(out, self.rax_ignored.len() as u64);
+                let mut previous = entry;
+                for &address in &self.rax_ignored {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    previous = address;
+                }
             }
         }
 
@@ -4075,11 +4089,33 @@ mod callee_log {
                 BTreeMap::new()
             } else {
                 let declared: BTreeMap<u64, u32> = read_masks(input, entry, "declared argument")?;
+                // Empty only when ignored RAX values follow: one encoding.
                 ensure!(
-                    !declared.is_empty() && declared.values().all(|&word| word != 0),
+                    (!declared.is_empty() || !input.0.is_empty())
+                        && declared.values().all(|&word| word != 0),
                     "callee answers have an invalid declared argument section"
                 );
                 declared
+            };
+            let rax_ignored = if input.0.is_empty() {
+                BTreeSet::new()
+            } else {
+                let count = input.varint()?;
+                ensure!(
+                    count != 0 && count <= input.0.len() as u64,
+                    "callee answers have an invalid section of ignored RAX values"
+                );
+                let mut addresses = BTreeSet::new();
+                let mut previous = entry;
+                for _ in 0..count {
+                    let address = previous.wrapping_add(unzigzag(input.varint()?) as u64);
+                    ensure!(
+                        addresses.insert(address),
+                        "callee answers repeat an ignored RAX value"
+                    );
+                    previous = address;
+                }
+                addresses
             };
             let extension = Self {
                 defined_names,
@@ -4109,6 +4145,7 @@ mod callee_log {
                 argument_uses,
                 left_alone,
                 declared_arguments,
+                rax_ignored,
             };
             ensure!(
                 !extension.is_empty(),
@@ -4618,6 +4655,10 @@ mod callee_log {
 
         fn hands_on_stack(&self, address: u64, _convention: CallConvention) -> bool {
             self.extension.stack_hand_ons.contains(&address)
+        }
+
+        fn ignores_rax(&self, address: u64, _convention: CallConvention) -> bool {
+            self.extension.rax_ignored.contains(&address)
         }
 
         fn handed_unknown(&self, address: u64, _convention: CallConvention) -> u32 {
@@ -5163,6 +5204,14 @@ mod callee_log {
                     .extension
                     .argument_uses
                     .insert(address, masks);
+            }
+            answer
+        }
+
+        fn ignores_rax(&self, address: u64, convention: CallConvention) -> bool {
+            let answer = self.inner.ignores_rax(address, convention);
+            if answer {
+                self.log.borrow_mut().extension.rax_ignored.insert(address);
             }
             answer
         }
@@ -5905,6 +5954,45 @@ mod callee_log_tests {
         let mut invalid = bytes;
         invalid.push(0);
         assert!(CalleeLog::decode(&invalid, 0x1000).is_err());
+        Ok(())
+    }
+
+    /// The functions that ignore RAX replay from the log, after the
+    /// sections before them written empty; a trailing empty section, a
+    /// cut one and a repeated address are refused.
+    #[test]
+    fn ignored_rax_answers_round_trip_after_empty_sections() -> Result<()> {
+        const CONVENTION: crate::ir::CallConvention = crate::ir::CallConvention::MicrosoftX64;
+        struct Ignores;
+        impl CalleeSource for Ignores {
+            fn ignores_rax(&self, address: u64, _convention: crate::ir::CallConvention) -> bool {
+                matches!(address, 0x6000 | 0x9008)
+            }
+        }
+        let recording = Recording::new(&Ignores);
+        let addresses = [0x6000, 0x1000, 0x9008];
+        let answers = addresses.map(|address| recording.ignores_rax(address, CONVENTION));
+        assert_eq!(answers, [true, false, true]);
+        let log = recording.into_log();
+        let bytes = log.encode(0x1000)?;
+        let replay = CalleeLog::decode(&bytes, 0x1000)?;
+        assert_eq!(replay, log);
+        assert_eq!(
+            addresses.map(|address| replay.ignores_rax(address, CONVENTION)),
+            answers
+        );
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(CalleeLog::decode(&trailing, 0x1000).is_err());
+        assert!(CalleeLog::decode(&bytes[..bytes.len() - 1], 0x1000).is_err());
+        let one = Recording::new(&Ignores);
+        assert!(one.ignores_rax(0x6000, CONVENTION));
+        let mut repeated = one.into_log().encode(0x1000)?;
+        let count = repeated.len() - 4;
+        assert_eq!(repeated[count], 1);
+        repeated[count] = 2;
+        repeated.push(0);
+        assert!(CalleeLog::decode(&repeated, 0x1000).is_err());
         Ok(())
     }
 

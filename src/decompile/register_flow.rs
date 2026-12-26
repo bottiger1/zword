@@ -175,6 +175,9 @@ struct Step<'a> {
     writes: Registers,
     /// Registers written whole: nothing of the value before is left.
     whole: Registers,
+    /// Registers written only when a condition holds (`cmove`): the value
+    /// before may be the one after.
+    maybe: Registers,
     call: Option<(Callee, Option<CallConvention>)>,
 }
 
@@ -201,7 +204,7 @@ fn decode(source: &InstructionIr) -> Option<Instruction> {
 /// not decode.
 fn step<'a>(source: &'a InstructionIr, factory: &mut InstructionInfoFactory) -> Option<Step<'a>> {
     let decoded = decode(source)?;
-    let (mut reads, mut writes, mut whole) = (0, 0, 0);
+    let (mut reads, mut writes, mut whole, mut maybe) = (0, 0, 0, 0);
     // `vzeroupper` leaves the XMM registers alone.
     let clears_upper = decoded.mnemonic() == Mnemonic::Vzeroupper;
     for used in factory.info(&decoded).used_registers() {
@@ -218,7 +221,10 @@ fn step<'a>(source: &'a InstructionIr, factory: &mut InstructionInfoFactory) -> 
                     whole |= mask;
                 }
             }
-            OpAccess::CondWrite => writes |= mask,
+            OpAccess::CondWrite => {
+                writes |= mask;
+                maybe |= mask;
+            }
             OpAccess::ReadWrite | OpAccess::ReadCondWrite => {
                 reads |= mask;
                 writes |= mask;
@@ -245,6 +251,7 @@ fn step<'a>(source: &'a InstructionIr, factory: &mut InstructionInfoFactory) -> 
         reads,
         writes,
         whole: whole & !reads,
+        maybe,
         call,
     })
 }
@@ -546,6 +553,91 @@ pub fn writes(ir: &FunctionIr, counts: impl Fn(u64) -> bool) -> Writes {
     }
     found.callees = callees.into_iter().collect();
     found.slots = slots.into_iter().collect();
+    found
+}
+
+/// What a whole body does with the RAX it is called with.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EntryRax {
+    /// An instruction reads it before one writes it, or may leave it as the
+    /// result (`cmove rax, rcx`), or code not known here
+    /// is reached with it (a pointer, an import: the stack probe and a System
+    /// V function of variable arguments take a number in it).
+    pub used: bool,
+    /// Functions of the image called or jumped to with it in place.
+    pub passed: BTreeSet<u64>,
+}
+
+/// [`EntryRax`] of the body `ir`. A call answers in RAX: what is read there
+/// after one is the callee's.
+pub fn entry_rax(ir: &FunctionIr) -> EntryRax {
+    const RAX: Registers = 1;
+    let inside = places(ir);
+    let mut factory = InstructionInfoFactory::new();
+    let mut found = EntryRax::default();
+    let Some(&first) = inside.get(&ir.entry) else {
+        found.used = true;
+        return found;
+    };
+    let mut seen = vec![false; ir.blocks.len()];
+    let mut work = vec![first];
+    while let Some(position) = work.pop() {
+        if std::mem::replace(&mut seen[position], true) {
+            continue;
+        }
+        let block = &ir.blocks[position];
+        let mut gone = false;
+        for source in &block.instructions {
+            let step = step(source, &mut factory).filter(|_| {
+                !(source.effects.iter()).any(|effect| {
+                    matches!(effect, Effect::Opaque { .. } | Effect::BoundedOpaque { .. })
+                })
+            });
+            let Some(step) = step.filter(|step| (step.reads | step.maybe) & RAX == 0) else {
+                found.used = true;
+                return found;
+            };
+            match step.call {
+                Some((Callee::Direct(address), _)) => {
+                    found.passed.insert(address);
+                    gone = true;
+                }
+                Some(_) => {
+                    found.used = true;
+                    return found;
+                }
+                None => match leaves(&step, &block.successors, &inside) {
+                    Some(Some(address)) => {
+                        found.passed.insert(address);
+                    }
+                    Some(None) => {
+                        found.used = true;
+                        return found;
+                    }
+                    // `syscall`, an interrupt: what runs there is not known.
+                    None if matches!(
+                        step.decoded.flow_control(),
+                        FlowControl::Call
+                            | FlowControl::IndirectCall
+                            | FlowControl::Interrupt
+                            | FlowControl::XbeginXabortXend
+                    ) && step.decoded.mnemonic() != Mnemonic::Int3 =>
+                    {
+                        found.used = true;
+                        return found;
+                    }
+                    None => {}
+                },
+            }
+            gone |= step.whole & RAX != 0;
+            if gone {
+                break;
+            }
+        }
+        if !gone {
+            work.extend((block.successors.iter()).filter_map(|next| inside.get(next).copied()));
+        }
+    }
     found
 }
 

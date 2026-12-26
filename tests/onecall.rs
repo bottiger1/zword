@@ -928,6 +928,74 @@ fn a_function_with_cleanups_alone_is_whole_whatever_its_handler_is() {
     }
 }
 
+/// `tests/fixtures/surplus_arguments` (see its `surplus.cpp`): registers that
+/// hold what the code before a call needed are no arguments of it, and what
+/// the source passes is.
+#[test]
+fn what_the_code_before_a_call_left_is_no_certain_argument() {
+    for image in ["surplus.dll", "surplus.so"] {
+        let pe = image.ends_with(".dll");
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/surplus_arguments")
+                .join(image),
+        )
+        .unwrap();
+        let cold = Cold::new(&format!("onecall-{image}"), &bytes);
+        let store = cold.store("store");
+        let line = |function: &str, view: &str, word: &str| {
+            let answer = ok(&store, &["decompile", &cold.path, function, view]);
+            let text = answer["pseudocode"].as_str().unwrap().to_owned();
+            let mut lines = text.lines().filter(|line| line.contains(word));
+            let found = lines.next_back();
+            found.unwrap_or_else(|| panic!("{text}")).to_owned()
+        };
+        for view in ["--quiet", "--readable"] {
+            // One conversion: the number the call before took is left over.
+            for (function, format) in [("tell", "name"), ("tell_part", "%d%%")] {
+                let call = line(function, view, format);
+                assert!(call.contains("=0x11"), "{call}");
+                assert!(!call.contains(", 0x11"), "{call}");
+            }
+            // Two, and one that takes two: the number the function also
+            // stores is passed.
+            for (function, format) in [("tell_two", "%d is"), ("tell_wide", "%*d")] {
+                let call = line(function, view, format);
+                assert!(
+                    call.contains(", v1") || call.contains(" * 3"),
+                    "{function}: {call}"
+                );
+                assert!(!call.contains("/*?*/"), "{function}: {call}");
+            }
+        }
+        // The table copied for the call is what the source passes.
+        let shown = line("shown", "--quiet", "[3])(");
+        assert!(shown.contains(", v1)"), "{shown}");
+        if pe {
+            // `call [rdx + 8]`, `jmp [r8 + 16]`: the table is there for them.
+            let unlock = line("release", "--quiet", "[1])(");
+            assert!(unlock.contains("(rcx /* rdx=v2? */)"), "{unlock}");
+            let drop = line("release", "--quiet", "[2])(");
+            assert!(drop.contains("(rcx, v1 /* r8=v3? */)"), "{drop}");
+            let product = line("product", "--quiet", "[1])(");
+            assert!(
+                product.contains("__multiply_high_64(") && !product.contains("/*?*/"),
+                "{product}"
+            );
+        }
+        // The outgoing slots of every call are its arguments, also where
+        // the code is in several blocks.
+        let straight = cold.cold("decompile", &["straight", "--quiet"]);
+        let straight = straight["pseudocode"].as_str().unwrap();
+        let whole = |line: &&str| {
+            let line = line.replace("/*low 32*/ ", "");
+            line.contains(", 1, 2, 3, ") && line.contains(r#""kind""#)
+        };
+        assert_eq!(straight.lines().filter(whole).count(), 64, "{straight}");
+        assert!(!straight.contains("local_"), "{straight}");
+    }
+}
+
 /// Microsoft x64 passes the Nth argument in the Nth integer register or in
 /// XMM N. When a caller sets both registers of a position, the code of a
 /// direct callee decides which one it takes: the one it reads at entry.
@@ -1417,7 +1485,7 @@ fn a_callee_s_whole_code_decides_what_its_result_registers_hold() {
         &probe,
         "0x140001010",
         "partial",
-        &["    double v2 = sub_140001000(/*xmm0*/ xmm0, v1, rax=0);\n"],
+        &["    double v2 = sub_140001000(/*xmm0*/ xmm0, v1);\n"],
         &["v2 = __result_xmm0();\n    uint64_t v3"],
     );
 }
@@ -1538,7 +1606,7 @@ fn a_return_hands_on_what_its_callee_returns() {
         &probe,
         "0x140001040",
         "partial",
-        &["sub_140001000(/*xmm0*/ xmm0, v1, rax=0);\n"],
+        &["sub_140001000(/*xmm0*/ xmm0, v1);\n"],
     );
 }
 
@@ -3792,11 +3860,12 @@ fn a_store_that_may_write_the_return_address_leaves_the_function_partial() {
     }
 }
 
-/// `tests/fixtures/vcall_tables` (see its README): the default text passes
-/// a virtual call's table pointer, as C code passing an ops table does;
-/// the readable view takes it as no argument, marked.
+/// `tests/fixtures/vcall_tables` (see its README): the table pointer in the
+/// register the call goes through (`mov rdx, [rcx]; call [rdx + 24]`) is a
+/// possible argument in both views, as C code that passes an operations
+/// table may leave it there too.
 #[test]
-fn the_readable_view_takes_a_virtual_call_s_table_pointer_as_no_argument() {
+fn the_table_a_virtual_call_goes_through_is_a_possible_argument() {
     let file = "vtab.dll";
     let bytes = fs::read(
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3814,24 +3883,13 @@ fn the_readable_view_takes_a_virtual_call_s_table_pointer_as_no_argument() {
         ok(&store, &args)["pseudocode"].as_str().unwrap().to_owned()
     };
     let plain = text("0x180001020", false);
-    assert!(plain.contains("(*v1[3])(rcx, v1)"), "{plain}");
+    assert!(plain.contains("(*v1[3])(rcx /* rdx=v1? */)"), "{plain}");
     assert!(!plain.contains("/*~"), "{plain}");
     let guessed = text("0x180001020", true);
-    assert!(
-        guessed.contains("(*v1[3])(rcx /*~ not passed: table pointer v1 */)"),
-        "{guessed}"
-    );
-    assert!(guessed.contains("(table pointer 1)"), "{guessed}");
+    assert!(guessed.contains("(*v1[3])(rcx /* rdx=v1? */)"), "{guessed}");
     let tail = text("0x180001000", true);
-    assert!(
-        tail.contains("(v1, 3, 7 /*~ not passed: table pointer v2"),
-        "{tail}"
-    );
-    // Loaded from a field, and a value set past the table: no guess.
-    for address in ["0x180001040", "0x180001060"] {
-        let guessed = text(address, true);
-        assert!(!guessed.contains("table pointer"), "{address}: {guessed}");
-    }
+    assert!(tail.contains("(v1, 3, 7, ? /* r9=v2? */)"), "{tail}");
+    // A value set past the table: it is an argument.
     let before = text("0x180001060", true);
     assert!(before.contains("(*v1[1])(rcx, v1, 5)"), "{before}");
     // Microsoft compiler output for C operations tables (`ops.dll`).
@@ -3850,28 +3908,20 @@ fn the_readable_view_takes_a_virtual_call_s_table_pointer_as_no_argument() {
         }
         ok(&store, &args)["pseudocode"].as_str().unwrap().to_owned()
     };
-    // Slot 0, nothing after the table.
+    // `mov rdx, rax; call [rax]`: copied for the call. Slot 0.
     let run = text("0x180001090", true);
-    assert!(
-        run.contains("(**v1)(rcx /*~ not passed: table pointer v1 */)"),
-        "{run}"
-    );
+    assert!(run.contains("(**v1)(rcx, v1)"), "{run}");
     // `t->stop(o, t, k)`: R8 set for the call from RDX's entry value; the
     // table stays an argument, and the default text is the readable one.
     let stop = text("0x1800010b0", true);
     assert!(stop.contains("(*v1[1])(rcx, v1, rdx)"), "{stop}");
-    assert!(!stop.contains("table pointer"), "{stop}");
     assert!(
         text("0x1800010b0", false).contains("(*v1[1])(rcx, v1, rdx)"),
         "default"
     );
-    let ops_loop = text("0x180001000", true);
-    assert!(!ops_loop.contains("table pointer"), "{ops_loop}");
-    // The object read again from memory after a call that may change it:
-    // the table need not be the object's it passes, so no guess.
+    // The object read again from memory after a call that may change it.
     let reread = text("0x180001050", true);
     assert!(reread.contains("(**v1)(*rcx, v1)"), "{reread}");
-    assert!(!reread.contains("table pointer"), "{reread}");
 }
 
 #[test]

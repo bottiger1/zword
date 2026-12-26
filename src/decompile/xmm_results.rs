@@ -609,6 +609,9 @@ fn written_numbers(ir: &FunctionIr) -> BTreeMap<u64, u8> {
 /// an instruction read it (the base of a load, an operand, a compare), or
 /// nothing wrote it since the entry or the last call. A read says no more
 /// than that the value had another use: it may be an argument as well.
+/// The register a call finds its target through (`call [rdx + 0x10]`) is
+/// read there. The high half of a product (`mul`) is read with the low one:
+/// the instruction writes RDX whether or not anything wants it.
 /// Empty when the analysis does not settle.
 pub(crate) fn read_integers(ir: &FunctionIr, abi: Abi) -> BTreeMap<u64, u8> {
     read_integers_by(ir, abi, true)
@@ -641,6 +644,13 @@ fn read_integers_by(ir: &FunctionIr, abi: Abi, copies: bool) -> BTreeMap<u64, u8
     // The registers some path reaches a place with a value written and not
     // read since: grows to the fixed point.
     let mut unread_in = vec![0u8; ir.blocks.len()];
+    // The same for RDX with the high half of a product, until something
+    // reads RDX or RAX.
+    let mut half_in = vec![false; ir.blocks.len()];
+    let third = registers
+        .iter()
+        .position(|&name| name == "rdx")
+        .map_or(0u8, |index| 1 << index);
     let mut found = BTreeMap::new();
     let mut settled = false;
     for _ in 0..=MAX_PASSES {
@@ -648,8 +658,10 @@ fn read_integers_by(ir: &FunctionIr, abi: Abi, copies: bool) -> BTreeMap<u64, u8
         let mut changed = false;
         for (position, block) in ir.blocks.iter().enumerate() {
             let mut unread = unread_in[position];
+            let mut half = half_in[position];
             for instruction in &block.instructions {
                 let (mut reads, mut writes) = (0u8, 0u8);
+                let mut low = false;
                 let mut call = false;
                 let mut unknown = false;
                 let mut computes = !copies;
@@ -661,6 +673,9 @@ fn read_integers_by(ir: &FunctionIr, abi: Abi, copies: bool) -> BTreeMap<u64, u8
                         Some((read, written)) => {
                             computes &= !read.contains(&Variable::Memory)
                                 && written.iter().all(|variable| bit(variable) != 0);
+                            low |= read.iter().any(|variable| {
+                                matches!(variable, Variable::Register { root } if root == "rax")
+                            });
                             reads |= read.iter().map(bit).fold(0, |mask, bit| mask | bit);
                             writes |= written.iter().map(bit).fold(0, |mask, bit| mask | bit);
                         }
@@ -672,7 +687,20 @@ fn read_integers_by(ir: &FunctionIr, abi: Abi, copies: bool) -> BTreeMap<u64, u8
                 }
                 // A call's target is read before the call.
                 if report {
-                    found.insert(instruction.address, all & !unread);
+                    let held = unread | if half { third } else { 0 };
+                    let target = instruction
+                        .effects
+                        .iter()
+                        .flat_map(|effect| target_reads(effect, ir.schema_version))
+                        .fold(0, |mask, variable| mask | bit(&variable));
+                    found.insert(instruction.address, all & (!held | target));
+                }
+                let product = is_product(instruction);
+                half =
+                    !call && (product || half && !low && !unknown && (reads | writes) & third == 0);
+                if product {
+                    writes &= !third;
+                    unread &= !third;
                 }
                 unread = if call {
                     0
@@ -689,8 +717,9 @@ fn read_integers_by(ir: &FunctionIr, abi: Abi, copies: bool) -> BTreeMap<u64, u8
                 .filter_map(|start| index.get(start).copied())
             {
                 let merged = unread_in[next] | unread;
-                if merged != unread_in[next] {
+                if merged != unread_in[next] || half && !half_in[next] {
                     unread_in[next] = merged;
+                    half_in[next] |= half;
                     changed = true;
                 }
             }
@@ -703,6 +732,33 @@ fn read_integers_by(ir: &FunctionIr, abi: Abi, copies: bool) -> BTreeMap<u64, u8
     let places = call_places(ir);
     found.retain(|address, mask| *mask != 0 && places.contains(address));
     found
+}
+
+/// What a call or jump through a pointer reads to find where it goes.
+fn target_reads(effect: &Effect, schema_version: u32) -> BTreeSet<Variable> {
+    let target = match effect {
+        Effect::Call { target } | Effect::AbiCall { target, .. } => Effect::Call {
+            target: target.clone(),
+        },
+        Effect::Branch {
+            condition: None, ..
+        } => effect.clone(),
+        _ => return BTreeSet::new(),
+    };
+    effect_variables(&target, schema_version).map_or(BTreeSet::new(), |(read, _)| read)
+}
+
+/// Whether an x86-64 instruction is `mul` or the one-operand `imul`, which
+/// write a product to RDX and RAX.
+fn is_product(instruction: &crate::ir::InstructionIr) -> bool {
+    let Some(bytes) = crate::ir::decode_hex(&instruction.bytes) else {
+        return false;
+    };
+    let code = match bytes.as_slice() {
+        [0x40..=0x4f, code @ ..] => code,
+        code => code,
+    };
+    matches!(code, [0xf7, form, ..] if matches!(form >> 3 & 7, 4 | 5))
 }
 
 /// Every call and every last instruction of a block.
@@ -3225,6 +3281,30 @@ mod tests {
             graph.blocks[0].instructions.push(record);
         }
         lift_function_for_schema(&graph, crate::ir::X86_PACKED_CONVERT_IR_SCHEMA_VERSION)
+    }
+
+    /// What a body does with the RAX it is called with.
+    #[test]
+    fn the_rax_a_body_is_called_with() {
+        use crate::decompile::register_flow::{EntryRax, entry_rax};
+        const RET: &[u8] = &[0xc3];
+        let found = |instructions: &[&[u8]]| entry_rax(&lifted(instructions));
+        let used = |instructions: &[&[u8]]| found(instructions).used;
+        // mov eax, [rcx]; ret
+        assert_eq!(found(&[&[0x8b, 0x01], RET]), EntryRax::default());
+        // add rcx, rax; ret, and cmove rax, rcx; ret
+        assert!(used(&[&[0x48, 0x01, 0xc1], RET]));
+        assert!(used(&[&[0x48, 0x0f, 0x44, 0xc1], RET]));
+        // xor eax, eax reads nothing; mov al, 1 leaves the rest in place.
+        assert!(!used(&[&[0x31, 0xc0], &[0x48, 0x01, 0xc1], RET]));
+        assert!(used(&[&[0xb0, 1], &[0x48, 0x01, 0xc1], RET]));
+        // syscall, and call rdx: what runs there may read it.
+        assert!(used(&[&[0x0f, 0x05], RET]));
+        assert!(used(&[&[0xff, 0xd2], RET]));
+        // A call hands it on and answers in it.
+        let called = found(&[CALL, &[0x48, 0x01, 0xc1], RET]);
+        assert!(!called.used);
+        assert_eq!(called.passed.into_iter().collect::<Vec<_>>(), [0x1015]);
     }
 
     /// `movaps xmm1, xmm3; call; jmp 0x1000`, entered at 0x1100: the block

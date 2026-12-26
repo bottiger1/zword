@@ -208,3 +208,33 @@ fn a_register_restored_from_a_preserved_one_is_handed_on() {
         &[&[0x31, 0xdb][..], &restore].concat()
     )));
 }
+
+/// `mov ecx, 24; mul rdx; cmovo rax, r8; mov rdx, rax`-like code of an array
+/// size: a conditional move reads what it may leave in place.
+#[test]
+fn a_conditional_move_reads_the_half_of_the_product_it_keeps() {
+    // mul r9; mov r8, -1; cmovo rax, r8; mov rcx, rax; call
+    let bytes = [
+        &[0x49, 0xf7, 0xe1, 0x49, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff][..],
+        &[0x49, 0x0f, 0x40, 0xc0, 0x48, 0x89, 0xc1],
+        &call(0x1011),
+    ]
+    .concat();
+    let code = code(&[(0x1000, &bytes, &[])]);
+    // RDX holds the high half, which is left over.
+    assert!(code.left_over(&[0x1011], Called::Function(0x2000), 1..2, 0));
+}
+
+/// `mov rdx, [rcx]; call [rdx + 8]` loads the table to find the method;
+/// `mov rax, [rcx]; mov rdx, rax; call [rax + 8]` passes it.
+#[test]
+fn the_table_a_call_goes_through_is_left_over() {
+    let through = |bytes: &[u8], at: u64| {
+        code(&[(0x1000, bytes, &[])]).left_over(&[at], Called::Entry(8), 1..2, 0)
+    };
+    assert!(through(&[0x48, 0x8b, 0x11, 0xff, 0x52, 0x08], 0x1003));
+    assert!(!through(
+        &[0x48, 0x8b, 0x01, 0x48, 0x89, 0xc2, 0xff, 0x50, 0x08],
+        0x1006
+    ));
+}

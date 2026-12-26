@@ -133,6 +133,9 @@ fn indirect(instruction: &Instruction) -> bool {
 pub(super) struct Use {
     pub(super) reads: bool,
     pub(super) writes: bool,
+    /// It writes the register on a condition and leaves it alone otherwise
+    /// (`cmovb rax, rcx`).
+    pub(super) may_keep: bool,
 }
 
 pub(super) fn used(instruction: &Instruction, register: Register) -> Use {
@@ -144,7 +147,11 @@ pub(super) fn used(instruction: &Instruction, register: Register) -> Use {
         }
         match used.access() {
             OpAccess::Read | OpAccess::CondRead => out.reads = true,
-            OpAccess::Write | OpAccess::CondWrite => out.writes = true,
+            OpAccess::Write => out.writes = true,
+            OpAccess::CondWrite => {
+                out.writes = true;
+                out.may_keep = true;
+            }
             OpAccess::ReadWrite | OpAccess::ReadCondWrite => {
                 out.reads = true;
                 out.writes = true;
@@ -314,10 +321,14 @@ impl Code {
                     continue;
                 }
                 found = true;
-                if !registers
-                    .iter()
-                    .all(|&register| self.left_in(register, start, index))
-                {
+                // `call [rdx + 0x10]` finds its target with what the
+                // register holds.
+                let target =
+                    matches!(callee, Called::Entry(_)) && instruction.op0_kind() == OpKind::Memory;
+                if !registers.iter().all(|&register| {
+                    target && instruction.memory_base() == register
+                        || self.left_in(register, start, index)
+                }) {
                     return false;
                 }
             }
@@ -451,7 +462,7 @@ impl Code {
                 if used.reads && !(used.writes && forgets(instruction)) {
                     return true;
                 }
-                if used.writes {
+                if used.writes && !used.may_keep {
                     ended = true;
                     break;
                 }

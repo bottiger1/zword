@@ -502,6 +502,14 @@ pub trait CalleeSource {
         None
     }
 
+    /// Whether the function of the image at `address` is proven not to read
+    /// what RAX holds when it is called: neither its code nor that of the
+    /// functions it calls or jumps to before it writes the register
+    /// (`callee_reads::StoredReads::ignores_rax`).
+    fn ignores_rax(&self, _address: u64, _convention: CallConvention) -> bool {
+        false
+    }
+
     /// Whether the function of the image at `address`, or one it jumps to
     /// in tail position, jumps through a pointer to a destination it does
     /// not know with its caller's stack arguments still in place
@@ -7118,6 +7126,79 @@ fn doubt_unreceived(
     }
 }
 
+/// Mark as doubtful ([`Confidence::Low`]) the last integer arguments of a
+/// call of a variadic function that no format string among its arguments has
+/// a conversion for, where nothing was written to the register for the call
+/// alone. The function saves every register for `va_arg`, so its code does
+/// not say how many it takes, and what looks like a format string may be
+/// none: the arguments stay in the list.
+fn doubt_past_format(
+    function: &Function,
+    site: &CallSite,
+    prototype: Option<Prototype>,
+    args: &mut [RecoveredArg],
+    callees: &dyn CalleeSource,
+) {
+    if !matches!(
+        site.convention,
+        Some(CallConvention::SysvAmd64 | CallConvention::MicrosoftX64)
+    ) || told_arguments(function, site, prototype, callees).saved == 0
+    {
+        return;
+    }
+    let Some(asked) = (args.iter().enumerate())
+        .filter_map(|(index, arg)| {
+            let Op::Const(constant) = function.value(arg.value).op else {
+                return None;
+            };
+            let address = u64::try_from(constant.get()).ok()?;
+            let (text, _) = callees.string_at(address)?;
+            Some(index + 1 + conversions(&text))
+        })
+        .max()
+    else {
+        return;
+    };
+    let integers = args.iter().take_while(|arg| arg.float.is_none()).count();
+    // Microsoft x64 places a number after the integers before it.
+    if integers < args.len() && site.convention == Some(CallConvention::MicrosoftX64) {
+        return;
+    }
+    for arg in args[..integers].iter_mut().skip(asked).rev() {
+        let ArgPlace::Register(var) = arg.place else {
+            return;
+        };
+        let left = (site.args.iter())
+            .find(|raw| raw.loc == ArgLoc::Register(var))
+            .is_some_and(|raw| raw.spare || held(function, raw) == Held::Entry);
+        if !left {
+            return;
+        }
+        arg.confidence = Confidence::Low;
+    }
+}
+
+/// The most arguments the conversions of a `printf` or `scanf` format string
+/// `text` take: one each, and one for each `*`.
+fn conversions(text: &str) -> usize {
+    let mut rest = text;
+    let mut count = 0;
+    while let Some(at) = rest.find('%') {
+        rest = &rest[at + 1..];
+        if let Some(after) = rest.strip_prefix('%') {
+            rest = after;
+            continue;
+        }
+        let number = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        if number.starts_with('$') {
+            // `%2$s` names its argument by number.
+            return usize::MAX / 2;
+        }
+        count += 1;
+    }
+    count + text.matches('*').count()
+}
+
 /// Whether the function a call without arguments goes to is known to take
 /// none: its symbols say so, or all of its code is known and reads no
 /// argument.
@@ -8251,6 +8332,7 @@ fn describe(
         };
     if explicit_call_arguments && arity == Source::Heuristic && !hide_arguments {
         doubt_unreceived(function, site, &mut args, callees);
+        doubt_past_format(function, site, prototype, &mut args, callees);
     }
     let takes_nothing = args.is_empty()
         && arity == Source::Heuristic
@@ -8769,7 +8851,7 @@ pub(super) fn recover_with_objc_arc(
             table.calls[position as usize].result = Some(index as ValueId);
         }
     }
-    carry_return_registers(function, &mut table, carry_through_loads);
+    carry_return_registers(function, &mut table, callees, carry_through_loads);
     table.callee_reads = home_callee_reads(function, callees);
     table.own_arguments = sites
         .first()
@@ -8805,7 +8887,14 @@ const MAX_CARRIED_WORK: usize = 4_000_000;
 /// produced nothing that anything else reads: a register that merely still
 /// holds the wide form of a value whose narrow form was stored is a
 /// leftover and not something handed to the callee.
-fn carry_return_registers(function: &Function, table: &mut CallTable, through_loads: bool) {
+///
+/// A callee proven not to read the register receives nothing in it.
+fn carry_return_registers(
+    function: &Function,
+    table: &mut CallTable,
+    callees: &dyn CalleeSource,
+    through_loads: bool,
+) {
     // The candidates: the register's value at each call.
     let mut candidates: Vec<(u32, VarId, ValueId)> = Vec::new();
     for (&id, &position) in &table.by_value {
@@ -8982,7 +9071,12 @@ fn carry_return_registers(function: &Function, table: &mut CallTable, through_lo
                 }
             }
         }
-        if alone {
+        let call = &table.calls[position as usize];
+        let ignored = call
+            .target
+            .zip(call.convention)
+            .is_some_and(|(address, convention)| callees.ignores_rax(address, convention));
+        if alone && !ignored {
             table.calls[position as usize].carried = Some(RecoveredArg {
                 place: ArgPlace::Register(var),
                 float: None,

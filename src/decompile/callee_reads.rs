@@ -189,6 +189,9 @@ pub struct BodyReads {
     pub uses: Option<RegisterUses>,
     /// System V and Microsoft x64: the registers the code found writes.
     pub writes: Option<Arc<Writes>>,
+    /// System V and Microsoft x64: what becomes of the RAX the body is
+    /// called with; `None` where not every path of it is known.
+    pub entry_rax: Option<Arc<super::register_flow::EntryRax>>,
 }
 
 /// What a call's argument list may name of the registers the function
@@ -3646,6 +3649,9 @@ fn analyze_within(
     }
     reads.every_path = text_whole;
     reads.results = paths;
+    if abi.is_some() && graph_whole && !part && !retpoline(&ir, &pops) {
+        reads.entry_rax = Some(Arc::new(super::register_flow::entry_rax(&ir)));
+    }
     // The upper bound needs every path and what every instruction of the
     // body reads: a call through a pointer stops neither. What a landing
     // pad reads of these registers it reads from memory, and a store of
@@ -4384,6 +4390,26 @@ impl StoredReads {
             &import,
             MAX_BODIES,
         )
+    }
+
+    /// Whether neither the function at `entry` nor any it reaches with RAX as
+    /// it was at the call reads it there: every path of all of them known.
+    pub fn ignores_rax(&self, entry: u64, convention: CallConvention) -> bool {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut work = vec![entry];
+        while let Some(address) = work.pop() {
+            if !seen.insert(address) {
+                continue;
+            }
+            let rax = (seen.len() <= MAX_BODIES)
+                .then(|| self.body(address, convention)?.entry_rax)
+                .flatten();
+            let Some(rax) = rax.filter(|rax| !rax.used) else {
+                return false;
+            };
+            work.extend(&rax.passed);
+        }
+        true
     }
 
     /// What is known of the integer argument registers of the function at

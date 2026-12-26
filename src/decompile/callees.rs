@@ -2360,6 +2360,19 @@ impl CalleeSource for CalleeNames {
             .is_some_and(|reads| reads.hands_on_stack(address, convention))
     }
 
+    fn ignores_rax(&self, address: u64, convention: crate::ir::CallConvention) -> bool {
+        let bound = self.bound_functions.get(&address).copied();
+        if bound.is_none()
+            && (self.elf_slots.contains(&address)
+                || self.slots.contains_key(&address)
+                || self.import_stub(address))
+        {
+            return false;
+        }
+        let address = bound.unwrap_or(address);
+        (self.reads.as_ref()).is_some_and(|reads| reads.ignores_rax(address, convention))
+    }
+
     fn declared_arguments(
         &self,
         address: u64,
