@@ -86,8 +86,8 @@ fn a_result_made_before_a_call_is_returned() {
 fn a_result_tested_after_another_call_is_the_first_call_s() {
     let store = fixtures::Scratch::new("float_kept_counted");
     let pe = text(&store.0, "kept.dll", "counted");
-    has(&pe, "uint32_tv1=sub_");
-    has(&pe, "if((int32_t)v1<=0)returnrcx[3];returnxmm1;}");
+    has(&pe, "{int32_tv1=sub_");
+    has(&pe, "if(v1<=0)returnrcx[3];returnxmm1;}");
 }
 
 /// `clear(unit); return SLOT();`: the address is taken after the call and is

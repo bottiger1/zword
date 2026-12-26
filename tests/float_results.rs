@@ -86,7 +86,10 @@ fn a_number_copied_to_the_next_register_is_an_argument_too() {
         "{text}"
     );
     // The calls whose second parameter is an integer keep it.
-    assert!(text.contains("(rcx, v1, /*float*/ rdx->field_10"), "{text}");
+    assert!(
+        text.contains("(rcx, (uint32_t)v1, /*float*/ rdx->field_10"),
+        "{text}"
+    );
     assert!(
         text.contains("(rcx, rdx->field_c, /*float*/ rdx->field_14"),
         "{text}"
