@@ -3808,7 +3808,7 @@ fn a_function_declared_void_returns_nothing() {
         for name in ["enter", "newest"] {
             let text = text(name);
             // With the declared pointer type or as a number.
-            let bare = text.replace("(uint64_t)", "");
+            let bare = text.replace("(uint64_t)", "").replace("(int)", "");
             assert!(bare.contains("return &first;"), "{text}");
         }
     }
@@ -7191,6 +7191,124 @@ fn a_call_lists_every_argument_or_says_where_it_stops() {
                     assert!(stops && given.len() == registers + 16, "{text}");
                     assert_eq!(shown["status"], "partial", "{text}");
                 }
+            }
+        }
+    }
+}
+
+/// `typed_handed`: a function that hands on its stack arguments with a jump
+/// has all of them as parameters, and hands on each in its place. Where the
+/// callee takes more than are listed, the text says that the list stops.
+#[test]
+fn a_jump_hands_on_parameters_and_no_variable_without_a_value() {
+    let scratch = fixtures::Scratch::new("types-handed");
+    let input = scratch.0.join("in");
+    let store = scratch.0.join("store");
+    let file = |ending: &str| fixture(&format!("../typed_handed/handed.{ending}"), &input);
+    let (dll, pdb, so) = (file("dll"), file("pdb"), file("so"));
+    // Without the types first, then with them.
+    let views = [
+        (vec![dll.clone()], 4),
+        (vec![so.clone()], 6),
+        (vec![dll, pdb], 4),
+        (vec![so], 6),
+    ];
+    for (view, (files, registers)) in views.into_iter().enumerate() {
+        let store = store.join(view.to_string());
+        let command = if view < 2 { "import" } else { "types-load" };
+        let mut load = vec![command];
+        load.extend(files.iter().map(|file| file.to_str().unwrap()));
+        let loaded = run(&store, &load);
+        let id = loaded["binary_id"].as_str().unwrap();
+        for (function, count) in [
+            ("hand_twenty", 20),
+            ("hand_more", 24),
+            ("hand_changed", 20),
+            ("hand_few_changed", 8),
+            ("hand_replaced", 20),
+        ] {
+            for readable in [false, true] {
+                let mut arguments = vec!["decompile", id, function];
+                arguments.extend(readable.then_some("--readable"));
+                let shown = run(&store, &arguments);
+                let text = shown["pseudocode"].as_str().unwrap();
+                let text = &text
+                    .replace("/*low 32*/ ", "")
+                    .replace("(uint64_t)", "")
+                    .replace("(int)", "");
+                let (header, body) = text.split_once(") {").expect(text);
+                let parameters: Vec<&str> = header
+                    .split_once(&format!("{function}("))
+                    .expect(text)
+                    .1
+                    .split(", ")
+                    .map(|parameter| parameter.rsplit([' ', '*']).next().unwrap())
+                    .collect();
+                // A stack slot named in the text is a parameter, or something
+                // is assigned to it.
+                for word in body.split(|c: char| !c.is_alphanumeric() && c != '_') {
+                    if word.starts_with("stack_") || word.starts_with("home_") {
+                        assert!(
+                            parameters.contains(&word) || body.contains(&format!("{word} = ")),
+                            "{word}: {text}"
+                        );
+                    }
+                }
+                let call = body.split("take_").nth(1).expect(text);
+                let list = call.split_once('(').unwrap().1;
+                let end = [");", ") /*"].iter().filter_map(|end| list.find(end)).min();
+                let list = &list[..end.expect(text)];
+                let mut given: Vec<&str> = list.split(", ").collect();
+                let stops = given.last() == Some(&"?");
+                if stops {
+                    given.pop();
+                }
+                let whole = count <= registers + 16;
+                assert_eq!(stops, !whole, "{text}");
+                assert_eq!(given.len(), count.min(registers + 16), "{text}");
+                if !whole {
+                    assert_eq!(shown["status"], "partial", "{text}");
+                }
+                if function == "hand_twenty" || function == "hand_more" {
+                    // The first is handed on plus one, the rest as they came;
+                    // where `cl` pushes them anew, through a variable each.
+                    assert!(given.len() <= parameters.len(), "{text}");
+                    for (at, argument) in given.iter().enumerate().skip(1) {
+                        let set = format!(" {argument} = {};", parameters[at]);
+                        assert!(
+                            *argument == parameters[at] || body.contains(&set),
+                            "{at}: {text}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `typed_handed`: the names of the 24 parameters come from the debug
+/// information. One the header does not list is no local of its name, which
+/// nothing would assign.
+#[test]
+fn a_parameter_past_the_header_is_no_local_without_a_value() {
+    let scratch = fixtures::Scratch::new("types-handed-received");
+    for readable in [false, true] {
+        let scratch = scratch.0.join(if readable { "a" } else { "b" });
+        for text in both_images_as(&scratch, "handed", readable) {
+            for (function, whole) in [("take_twenty", true), ("take_more", false)] {
+                let shown = text(function);
+                let start = shown.find(&format!("{function}(")).expect(&shown);
+                let (header, body) = shown[start..].split_once(") {").expect(&shown);
+                let mut last = 0;
+                for name in (0..24).map(|at| format!("{}{}", ["a", "b", "c"][at / 10], at % 10)) {
+                    let listed = header.split([' ', ',', '*']).any(|word| word == name);
+                    let declared = body
+                        .lines()
+                        .any(|line| line.trim() == format!("int {name};"));
+                    assert!(!declared, "{name}: {shown}");
+                    last += usize::from(listed);
+                }
+                assert!(if whole { last == 20 } else { last >= 20 }, "{shown}");
             }
         }
     }

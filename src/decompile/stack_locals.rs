@@ -875,6 +875,11 @@ pub(super) fn caller(
             }
             continue;
         }
+        // An argument the declaration does not list and the text only reads,
+        // as a jump hands it on: a variable for it would have no value.
+        if at >= home_end && !uses.iter().any(|&occurrence| is_stored(lines, occurrence)) {
+            continue;
+        }
         for variable in storages(&accesses) {
             let name = format!("{prefix}_{:x}", variable.offset);
             let uses = uses

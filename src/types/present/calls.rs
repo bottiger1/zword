@@ -445,6 +445,15 @@ impl Context<'_> {
     /// the source has the address.
     pub(super) fn plan_slots(&mut self, function: &[SourceLine]) {
         self.aliased_slots.clear();
+        // The caller's stack arguments: the header lists them (`stack_8`), and
+        // one it does not list stays the memory it is. A local of its name
+        // would have no value.
+        let received = match self.abi.name {
+            "win64" => 0x28,
+            "sysv-x86_64" => 8,
+            _ => i64::MAX,
+        };
+        self.slots.retain(|&offset, _| offset < received);
         if self.slots.is_empty() {
             return;
         }

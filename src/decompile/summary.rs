@@ -16,15 +16,14 @@ use crate::ir::{BinaryOp, CallConvention};
 use crate::ssa::Variable;
 
 use super::calls::{
-    CallTable, argument_registers, entry_stack_offset, incoming_stack_base, stack_pointer,
+    CallTable, MAX_STACK_ARGUMENTS, argument_registers, entry_stack_offset, incoming_stack_base,
+    stack_pointer,
 };
 use super::confidence::Confidence;
 use super::emit::{printed_operands, terminator_operands};
 use super::hir::{Function, Op, RetLoc, Terminator, ValueId, VarId};
 
 pub const SUMMARY_SCHEMA_VERSION: u32 = 1;
-/// Most stack parameters one summary lists.
-pub const MAX_STACK_PARAMETERS: usize = 12;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -386,14 +385,14 @@ pub fn summarize(
             incoming_stack_base(convention),
             stack_pointer(convention).and_then(|root| register(function, root)),
         ) {
-            let mut loaded = vec![false; MAX_STACK_PARAMETERS];
-            let mut stored = vec![false; MAX_STACK_PARAMETERS];
+            let mut loaded = vec![false; MAX_STACK_ARGUMENTS];
+            let mut stored = vec![false; MAX_STACK_ARGUMENTS];
             let word = super::calls::stack_argument_slot_bytes(convention);
             let slot = |address: ValueId| {
                 let relative = entry_stack_offset(function, address, sp)?.checked_sub(base)?;
                 (relative >= 0
                     && relative % word == 0
-                    && (relative / word) < MAX_STACK_PARAMETERS as i64)
+                    && (relative / word) < MAX_STACK_ARGUMENTS as i64)
                     .then_some((relative / word) as usize)
             };
             for value in &function.values {
@@ -411,7 +410,7 @@ pub fn summarize(
                     _ => {}
                 }
             }
-            let stack = (0..MAX_STACK_PARAMETERS)
+            let stack = (0..MAX_STACK_ARGUMENTS)
                 .rposition(|index| loaded[index] && !stored[index])
                 .map_or(0, |last| last + 1);
             if stack > 0 {
@@ -582,7 +581,7 @@ pub fn declare_parameters(summary: &mut FunctionSummary, function: &Function, le
         return;
     };
     let word = super::calls::stack_argument_slot_bytes(CallConvention::SysvAmd64);
-    let missing = (listed..least.min(registers.len() + MAX_STACK_PARAMETERS)).map(|index| {
+    let missing = (listed..least.min(registers.len() + MAX_STACK_ARGUMENTS)).map(|index| {
         let Some(root) = registers.get(index) else {
             let offset = (base + word * (index - registers.len()) as i64) as u32;
             return Param {

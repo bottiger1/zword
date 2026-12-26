@@ -33,8 +33,10 @@ use super::ssa_build::integer_return_register;
 #[path = "calls_i386.rs"]
 pub(super) mod i386;
 
-/// Most stack arguments one call shows. A call that passes more shows `?`
-/// behind them and makes the function partial. The masks of
+/// Most stack arguments one call shows, and most stack parameters a header
+/// lists: a jump hands on the parameters its function was given, and names
+/// them as the header does. A call that passes more shows `?` behind them and
+/// makes the function partial. The masks of
 /// `callee_reads` hold no more than 16 slots each.
 pub const MAX_STACK_ARGUMENTS: usize = 16;
 /// In a mask of stack parameter slots a function reads: it reads one past
@@ -6517,6 +6519,15 @@ fn further_argument_in_doubt(
     let Some(last) = shown.iter().max() else {
         return false;
     };
+    // The list ends where the slots end, and the callee loads one behind them:
+    // a jump hands that one on where it lies, and no store shows it.
+    if *last + 1 >= MAX_STACK_ARGUMENTS as i64
+        && reads_address(function, site, convention)
+            .and_then(|address| callees.stack_argument_reads(address, convention))
+            .is_some_and(|reads| reads & PAST_STACK_ARGUMENTS != 0)
+    {
+        return true;
+    }
     // The list ends where the slots end, and the next one was written for
     // the call too.
     if *last + 1 >= MAX_STACK_ARGUMENTS as i64

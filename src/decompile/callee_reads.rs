@@ -2429,18 +2429,17 @@ fn stack_reads(function: &Function, convention: CallConvention) -> (u32, u32, [u
                 }
             }
         }
-        if let Op::Store { addr, .. } = &value.op
-            && offset_of(*addr)
-                .and_then(|at| at.checked_sub(base))
-                .is_some_and(|relative| relative / word >= MAX_STACK_ARGUMENTS as i64)
-        {
-            stored |= PAST_STACK_ARGUMENTS;
-        }
         let (addr, mask) = match &value.op {
             Op::Load { addr, .. } => (*addr, &mut loaded),
             Op::Store { addr, .. } => (*addr, &mut stored),
             _ => continue,
         };
+        if offset_of(addr)
+            .and_then(|at| at.checked_sub(base))
+            .is_some_and(|relative| relative / word >= MAX_STACK_ARGUMENTS as i64)
+        {
+            *mask |= PAST_STACK_ARGUMENTS;
+        }
         let Some(slot) = slot_of(addr) else {
             continue;
         };

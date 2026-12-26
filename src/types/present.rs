@@ -3137,17 +3137,20 @@ impl Context<'_> {
     /// `stack_28` for the fifth), up to a parameter whose slot size is not
     /// known.
     fn parameter_registers(&self, signature: &Signature) -> Vec<(&'static str, usize)> {
+        use crate::decompile::calls::MAX_STACK_ARGUMENTS;
         const XMM: [&str; 8] = [
             "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
         ];
         // The entry slots of the stack arguments, eight bytes apart.
-        const SYSV_STACK: [&str; 12] = [
+        const SYSV_STACK: [&str; MAX_STACK_ARGUMENTS] = [
             "stack_8", "stack_10", "stack_18", "stack_20", "stack_28", "stack_30", "stack_38",
-            "stack_40", "stack_48", "stack_50", "stack_58", "stack_60",
+            "stack_40", "stack_48", "stack_50", "stack_58", "stack_60", "stack_68", "stack_70",
+            "stack_78", "stack_80",
         ];
-        const WIN64_STACK: [&str; 12] = [
+        const WIN64_STACK: [&str; MAX_STACK_ARGUMENTS] = [
             "stack_28", "stack_30", "stack_38", "stack_40", "stack_48", "stack_50", "stack_58",
-            "stack_60", "stack_68", "stack_70", "stack_78", "stack_80",
+            "stack_60", "stack_68", "stack_70", "stack_78", "stack_80", "stack_88", "stack_90",
+            "stack_98", "stack_a0",
         ];
         let registers = store::argument_registers(&self.abi);
         let positional = self.abi.name.starts_with("win64") && !self.abi.name.contains("arm");
