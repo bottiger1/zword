@@ -509,6 +509,9 @@ pub fn apply_framed_with(
         super::tail_copies::apply(lines);
         guesses.written_again = marks(lines).saturating_sub(before);
     }
+    for line in lines.iter_mut() {
+        super::plain_numbers::drop_addresses(line);
+    }
     for name in written {
         if let Some(at) = declaration(lines)
             && let Some(place) = parameter_place(&lines[at], &name)

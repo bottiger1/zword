@@ -112,6 +112,7 @@ mod parked_values;
 mod partial_causes_tests;
 pub(crate) mod pe_catch;
 pub mod pipeline;
+mod plain_numbers;
 pub mod private_stores;
 #[cfg(test)]
 mod private_stores_tests;
