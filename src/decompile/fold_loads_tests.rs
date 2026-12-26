@@ -850,6 +850,79 @@ fn a_sum_does_not_move_past_what_may_change_it() {
     ]);
 }
 
+/// `if (v3 > 2 || (v2 = rcx[1]) > 2 || v1 > 3)` reads `v1` after `v2` has
+/// its next value.
+#[test]
+fn a_value_does_not_move_behind_an_assignment_its_reader_makes_first() {
+    for reader in [
+        "if (rcx[7] > xmm1 || (int32_t)(v2 = *(uint32_t*)(rdx + 4)) > 2 || rcx[3] > v1) {",
+        "if ((v2 = *(uint32_t*)(rdx + 4)) > 2 && v1 > 3.0f) {",
+        "if ((float)(v2 = r8) > v1) {",
+        "if (v1 > (float)(v2 = r8)) {",
+        "if (((v2 += r8) & 1) != 0 | v1 > 3.0f) {",
+        "if (((v2 <<= 1) & 1) != 0 | v1 > 3.0f) {",
+        "switch ((v2 = r8) + (int32_t)v1) {",
+        "rcx[6] = (float)(v2 = r8) * v1;",
+        "rcx[(uint32_t)v1] = (float)(v2 = r8);",
+        "rcx[(uint32_t)v1] = v2 = r8;",
+        "sub_1000(v2 = r8, v1);",
+        "return (float)(v2 = r8) - v1;",
+    ] {
+        for value in ["float v1 = (float)v2;", "float v1 = rcx[v2];"] {
+            let mut body = vec!["uint32_t v2 = r9;", value, reader];
+            if reader.ends_with('{') {
+                body.extend(["    rcx[2] = (float)v2;", "}"]);
+            }
+            stays(&body);
+        }
+    }
+    // A load of memory the reader stores in first, for a value that is one
+    // of memory and for a plain load.
+    for value in [
+        "float v1 = rcx[0] * rcx[1];",
+        "float v1 = rcx[0];",
+        "float v1 = rcx->field_8;",
+    ] {
+        stays(&[
+            value,
+            "if ((rcx[1] = r8) > 2 | v1 > 3.0f) {",
+            "    return;",
+            "}",
+        ]);
+        stays(&[value, "rcx[2] = (float)(*rdx = r8) + v1;"]);
+    }
+    // What is assigned last, or is none of the value's, changes nothing.
+    for (body, expected) in [
+        (
+            vec![
+                "float v3 = rcx[4];",
+                "float v1 = v3 * v3;",
+                "v3 = v1 + 1.0f;",
+            ],
+            vec!["float v3 = rcx[4];", "v3 = v3 * v3 + 1.0f;"],
+        ),
+        (
+            vec![
+                "float v3 = rcx[4];",
+                "uint32_t v2 = r9;",
+                "float v1 = v3 * v3;",
+                "if ((v2 = r8) > 2 || v1 >= v3) {",
+                "    rcx[2] = (float)v2;",
+                "}",
+            ],
+            vec![
+                "float v3 = rcx[4];",
+                "uint32_t v2 = r9;",
+                "if ((v2 = r8) > 2 || v3 * v3 >= v3) {",
+                "    rcx[2] = (float)v2;",
+                "}",
+            ],
+        ),
+    ] {
+        assert_eq!(folded(&body), expected);
+    }
+}
+
 #[test]
 fn a_sum_used_otherwise_stays() {
     for body in [

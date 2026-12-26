@@ -666,6 +666,86 @@ impl<'l> Text<'l> {
         })
     }
 
+    /// Whether the statement at `line`, which reads a variable at `start`,
+    /// leaves what `names` spell and what a load of `place` reads as it is
+    /// until then: `if (v3 > 2 || (v2 = rcx[1]) > 2 || v1 > 3)` gives `v2` a
+    /// value first. An assignment inside an expression counts wherever it is,
+    /// since C orders few operands; one the statement ends with comes last.
+    fn settled(&self, line: usize, start: usize, names: &[&str], place: Place) -> bool {
+        let code = self.body.code[line].as_str();
+        let lead = code.len() - code.trim_start().len();
+        // What is behind a condition runs after it.
+        let (from, code) = match code[lead..].find('(') {
+            Some(open) if ["if ", "switch "].contains(&&code[lead..lead + open]) => {
+                let Some(close) = matching(code, lead + open) else {
+                    return false;
+                };
+                (lead + open, &code[..close])
+            }
+            _ => (lead, code),
+        };
+        if names.iter().any(|name| addressed(code, name)) {
+            return false;
+        }
+        let bytes = code.as_bytes();
+        // The start of the operand in each bracket that is open.
+        let mut open = vec![from];
+        for at in from..bytes.len() {
+            match bytes[at] {
+                b'(' | b'[' | b'{' => open.push(at + 1),
+                b')' | b']' | b'}' => {
+                    open.pop();
+                    if open.is_empty() {
+                        return false;
+                    }
+                }
+                // `v2 = r8, v3 = v1`
+                b',' if open.len() == 1 => return false,
+                b',' | b'?' | b':' | b'|' | b'&' if bytes.get(at + 1) != Some(&b'=') => {
+                    if let Some(operand) = open.last_mut() {
+                        *operand = at + 1;
+                    }
+                }
+                b'=' => {
+                    let before = bytes[at - 1];
+                    let shift = at > 1 && matches!(&bytes[at - 2..at], b"<<" | b">>");
+                    if bytes.get(at + 1) == Some(&b'=')
+                        || matches!(before, b'=' | b'!')
+                        || matches!(before, b'<' | b'>') && !shift
+                    {
+                        continue;
+                    }
+                    let operand = open
+                        .last_mut()
+                        .map(|operand| std::mem::replace(operand, at + 1));
+                    // The statement's own: `rcx[v1] = v2 = v1`.
+                    if open.len() == 1 && (at < start || operand == Some(from)) {
+                        continue;
+                    }
+                    let target = operand.map_or("", |operand| &code[operand..at]);
+                    let target = target.trim_end_matches(|sign: char| {
+                        sign.is_ascii_punctuation() && !matches!(sign, ')' | ']' | '_')
+                    });
+                    let target = target.trim();
+                    let own = target.bytes().all(word) && self.own(target);
+                    let known = match own {
+                        true => !self.body.addressed.contains(target),
+                        // A store is nothing to a value of variables.
+                        false => matches!(place, Place::Nothing),
+                    };
+                    if !known
+                        || target.is_empty()
+                        || words(target).any(|(_, name)| names.contains(&name))
+                    {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
     /// The line `at` loads a table that nothing but the comment of a virtual
     /// call names (`o->__vftable->f(o /*~ not passed: table pointer v1 */)`
     /// reads it itself): the line of the call, without the name.
@@ -798,6 +878,9 @@ impl<'l> Text<'l> {
             return None;
         }
         let names: Vec<&str> = words(load).map(|(_, name)| name).collect();
+        if !self.settled(to, start, &names, place) {
+            return None;
+        }
         (at + 1..to)
             .all(|line| self.passes(line, &names, place))
             .then_some((to, new))
@@ -851,6 +934,9 @@ impl<'l> Text<'l> {
             return None;
         }
         let names: Vec<&str> = words(value).map(|(_, name)| name).collect();
+        if !self.settled(to, start, &names, place) {
+            return None;
+        }
         if !(at + 1..to).all(|line| {
             !self.body.code[line].contains("volatile") && self.passes(line, &names, place)
         }) {

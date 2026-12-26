@@ -298,3 +298,31 @@ fn a_read_before_a_call_stays_in_the_text() {
     let text = text(&store.0, "moved_addresses/moved.so", "read_then_call");
     assert!(text.contains(" = *(uint32_t*)"), "{text}");
 }
+
+/// `t = (float)v; .. if (.. || (v = p->kind[i]) > 2 || t < p->weight)`: the
+/// comparison is with the number of the old `v`, so it stays a variable set
+/// before the condition.
+#[test]
+fn a_number_stays_before_the_condition_that_changes_what_it_is_of() {
+    let store = fixtures::Scratch::new("number_read_late");
+    let text = exports::body(&exports::decompile(
+        &store.0,
+        "number_read_late/late.so",
+        "converted_first",
+        &["--no-pdb", "--readable"],
+    ));
+    let (before, condition) = text
+        .split_once("if (")
+        .and_then(|(before, rest)| Some((before, rest.split_once(") {\n")?.0)))
+        .expect(&text);
+    let (tests, number) = condition.rsplit_once(" > ").expect(&text);
+    let assigned = tests
+        .split_once(" = *")
+        .and_then(|(left, _)| left.rsplit_once('('))
+        .expect(&text)
+        .1;
+    assert!(
+        before.contains(&format!("float {number} = (float)(int32_t){assigned};")),
+        "{text}"
+    );
+}
