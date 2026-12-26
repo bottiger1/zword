@@ -13,5 +13,5 @@ Synthetic names only; neither is ever run. SHA-256:
 Objects given to a reference parameter whose address is also that of a member, of a class derived
 from them, or the result of a call that returns a reference, and other types at such an address.
 Parameters that are references, members that a class hides or has from two bases, and a function
-with an overload for the base.
+with an overload for the derived class.
 Read by the test `an_object_at_the_start_of_a_place_is_given_by_name`.

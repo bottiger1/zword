@@ -226,15 +226,15 @@ impl Context<'_> {
         // Where the object itself stands: in an argument of a reference.
         let mut objects = Vec::new();
         let mut changes: Vec<Change> = Vec::new();
-        for (from, to, ty, alone) in self.passed_on(&calls, line, &shown) {
+        for (from, to, ty) in self.passed_on(&calls, line, &shown) {
             // A parameter that is a reference, and what a call returns by
             // reference, are the object.
             let within = if names.iter().any(|name| *name == code[from..to]) {
                 self.place(&code[from..to])
                     .and_then(|own| self.referred(&own))
-                    .and_then(|own| self.at_start(&own, &ty, alone, 0))
+                    .and_then(|own| self.at_start(&own, &ty, false, 0))
             } else {
-                self.call_object(&calls, line, &shown, &code, (from, to), (&ty, alone))
+                self.call_object(&calls, line, &shown, &code, (from, to), &ty)
             };
             if let Some(within) = within {
                 objects.push((from, to));
@@ -242,7 +242,7 @@ impl Context<'_> {
                     changes.push((to, to, within));
                 }
             } else {
-                changes.extend(self.object(&code, from, to, &ty, alone));
+                changes.extend(self.object(&code, from, to, &ty, false));
             }
         }
         // A result that is a reference: `&f(x)` is the address the text
@@ -405,8 +405,7 @@ impl Context<'_> {
         line.tokens
             .iter()
             .filter_map(|token| {
-                let callee = called(token)?;
-                let signature = self.callee_signature(callee)?;
+                let signature = self.callee_signature(called(token)?)?;
                 let refers = signature
                     .params
                     .iter()
@@ -418,35 +417,22 @@ impl Context<'_> {
                     at,
                     after: at + usize::from(token.len),
                     signature,
-                    alone: self.alone(callee),
                 })
             })
             .collect()
     }
 
-    /// Whether the debug information has one function of the name the callee
-    /// is called by. Of several, C++ takes the one for the class of the
-    /// argument, which need not be this one where that is a derived class.
-    fn alone(&self, callee: u64) -> bool {
-        let callee = self.bound_callees.get(&callee).copied().unwrap_or(callee);
-        !self.folded(callee) && globals::one_of_its_name(self.set, callee)
-    }
-
     /// The arguments of `calls` that a callee's prototype takes as
-    /// references, in the text shown, what they refer to, and whether the
-    /// callee is the one function of its name ([`Self::alone`]).
+    /// references, in the text shown, and what they refer to.
     fn passed_on(
         &self,
         calls: &[Referring],
         line: &SourceLine,
         shown: &Shown,
-    ) -> Vec<(usize, usize, Ty, bool)> {
+    ) -> Vec<(usize, usize, Ty)> {
         let mut out = Vec::new();
         for Referring {
-            after,
-            signature,
-            alone,
-            ..
+            after, signature, ..
         } in calls
         {
             let Some(spans) = call_arguments(&line.text, *after) else {
@@ -466,7 +452,7 @@ impl Context<'_> {
                     let lead = code.len() - code.trim_start().len();
                     let end = code.trim_end().len();
                     if lead < end {
-                        out.push((from + lead, from + end, ty, *alone));
+                        out.push((from + lead, from + end, ty));
                     }
                 }
             }
@@ -584,7 +570,9 @@ impl Context<'_> {
     /// What of an object of type `found` a reference to `ty` takes that has
     /// the object's address: nothing to add where it is one or `ty` is its
     /// base, `.m` where the member `m` is one. An object of a derived class
-    /// stands for its base only with `bases`; a member of a base only where
+    /// stands for its base only with `bases`: as an argument it is what C++
+    /// chooses the function by, and an overload for the derived class need
+    /// not be in the debug information. A member of a base stands only where
     /// the class has no other of the name.
     fn at_start(&self, found: &Ty, ty: &Ty, bases: bool, depth: usize) -> Option<String> {
         if self.canonical(found, 0) == self.canonical(ty, 0) {
@@ -622,7 +610,7 @@ impl Context<'_> {
         shown: &Shown,
         code: &str,
         (from, to): (usize, usize),
-        (ty, bases): (&Ty, bool),
+        ty: &Ty,
     ) -> Option<String> {
         calls.iter().find_map(|call| {
             let at = shown.place(call.at, line)?;
@@ -632,7 +620,7 @@ impl Context<'_> {
                 return None;
             }
             let (_, close) = operand::enclosing(code, open + 1, open + 1).ok()??;
-            (close + 1 == to).then(|| self.at_start(&returned, ty, bases, 0))?
+            (close + 1 == to).then(|| self.at_start(&returned, ty, false, 0))?
         })
     }
 
@@ -705,8 +693,6 @@ struct Referring {
     at: usize,
     after: usize,
     signature: Signature,
-    /// See [`Context::alone`].
-    alone: bool,
 }
 
 /// Whether what follows `before` is a statement of its own, whose value
