@@ -269,7 +269,7 @@ fn moves(op: &Op) -> bool {
 }
 
 /// The values computed from the entry stack or frame pointer without memory.
-fn frame_addresses(function: &Function) -> Vec<bool> {
+pub(super) fn frame_addresses(function: &Function) -> Vec<bool> {
     let count = function.values.len();
     let mut frame = vec![false; count];
     for (slot, value) in function.values.iter().enumerate() {
