@@ -661,9 +661,13 @@ fn declaration(code: &str, from: usize) -> Option<(usize, Type, Vec<String>)> {
     Some((from + ty.len(), spelled(ty), names?))
 }
 
+/// A declaration in a line: where its type starts and ends, what the type is,
+/// and the names it declares.
+type Declaration = (usize, usize, Type, Vec<String>);
+
 /// The declarations of `code` from `from` on, where it is nothing but some of
 /// several types: `uint32_t v1, v2; struct T *v3;`.
-fn declarations(code: &str, from: usize) -> Option<Vec<(usize, usize, Type, Vec<String>)>> {
+fn declarations(code: &str, from: usize) -> Option<Vec<Declaration>> {
     let mut at = from;
     let mut out = Vec::new();
     for one in code[from..].trim_end().split_inclusive("; ") {
