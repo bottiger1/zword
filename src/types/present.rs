@@ -109,6 +109,7 @@ mod references;
 mod results;
 mod signed;
 mod stack;
+mod steps;
 mod strings;
 mod sums;
 mod virtuals;
@@ -2167,6 +2168,7 @@ fn apply_under(
         for (index, line) in lines.iter().enumerate() {
             if Some(index) != header_line {
                 referred &= context.references(line, &mut edits[index], &names, result);
+                context.keep_addresses(line, &mut edits[index], result);
             }
         }
     }

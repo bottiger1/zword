@@ -1,0 +1,699 @@
+//! Pointers the code takes as they are where C++ would move them.
+//!
+//! C++ converts a pointer to a class to one to its second base by adding the
+//! base's offset, and says nothing: `feed(d)`, `return d;`, `h->t = d;` and
+//! `(struct Tag *)d` all do. The code of the text adds nothing there, or the
+//! text would show the sum, so the pointer goes through a `void *`:
+//! `feed((struct Tag *)(void *)d)`.
+
+use super::references::{Shown, shown};
+use super::{
+    Context, DefKind, INTEGER_CAST, LineEdit, SourceLine, Ty, TypeDef, call_arguments, called,
+    unary_star,
+};
+use crate::types::c::{self, Resolver};
+use crate::types::operand;
+
+/// The most classes looked at for one relation.
+const MAX_CLASSES: usize = 256;
+
+/// A call of the line: where its name begins and its list opens in the text
+/// shown, and what it returns.
+struct Call {
+    from: usize,
+    open: usize,
+    ret: Option<Ty>,
+}
+
+/// A span of the text that is given to a place of the type.
+type Given = (usize, usize, Ty);
+
+impl Context<'_> {
+    /// Puts the conversions that keep an address in `line`. `result` is what
+    /// the header shown declares to be returned.
+    pub(super) fn keep_addresses(
+        &self,
+        line: &SourceLine,
+        edits: &mut Vec<LineEdit>,
+        result: Option<&Ty>,
+    ) {
+        if line.text.starts_with("//") {
+            return;
+        }
+        edits.sort_by_key(|edit| (edit.start, edit.end));
+        let shown = shown(line, edits);
+        let Some(code) = operand::code(&shown.text) else {
+            return;
+        };
+        let (calls, mut given) = self.arguments_given(line, &shown, edits);
+        for (at, _) in code.match_indices(" = ") {
+            let (from, to) = region(&code, at + 1);
+            let left = statement(&code[from..to]) + from;
+            let Some(before) = code.get(left..at) else {
+                continue;
+            };
+            let left = before.rfind(" = ").map_or(left, |last| left + last + 3);
+            if let Some(ty) = self.stored_as(&code, left, at, &calls) {
+                given.push((at + 3, to, ty));
+            }
+        }
+        if let Some(ty) = result
+            && let Some((from, to)) = super::references::returned_value(&code)
+        {
+            given.push((from, to, ty.clone()));
+        }
+        let mut changes: Vec<(usize, String)> = Vec::new();
+        for (from, to, ty) in given {
+            let arms = arms(&code, from, to);
+            // Beside an integer C++ converts no pointer.
+            if arms.len() > 1
+                && arms
+                    .iter()
+                    .any(|arm| code[arm.0..].starts_with(INTEGER_CAST))
+            {
+                continue;
+            }
+            let object = match &ty {
+                Ty::Pointer {
+                    to,
+                    reference: true,
+                    ..
+                } => Some(self.pointer_to(self.strip(to))),
+                _ => None,
+            };
+            for (from, to) in arms {
+                let own = self.value_type(&code, from, to, &calls, 0);
+                if let Some(ty) = &object {
+                    // An object given for a reference: its address is taken.
+                    if own.is_some_and(|own| self.moved(&self.pointer_to(own), ty))
+                        && operand::operators(&code, from, to).is_empty()
+                    {
+                        let cast = format!("({})(void *)", c::render(ty, ""));
+                        if code[from..].starts_with('*') {
+                            changes.push((from + 1, cast));
+                        } else {
+                            changes.push((from, format!("*{cast}&")));
+                        }
+                    }
+                } else if own.is_some_and(|own| self.moved(&own, &ty)) {
+                    let cast = format!("({})(void *)", c::render(&self.strip(&ty), ""));
+                    if operand::operators(&code, from, to).is_empty() {
+                        changes.push((from, cast));
+                    } else {
+                        changes.push((from, cast + "("));
+                        changes.push((to, ")".into()));
+                    }
+                }
+            }
+        }
+        self.chosen(&code, &calls, &mut changes);
+        self.compared(&code, &calls, &mut changes);
+        self.converted(&code, &calls, &mut changes);
+        if changes.is_empty() {
+            return;
+        }
+        // The last first, so those before keep their places.
+        changes.sort();
+        changes.dedup();
+        for (at, new) in changes.into_iter().rev() {
+            shown.respell(line, edits, (at, at), &new);
+        }
+        edits.sort_by_key(|edit| (edit.start, edit.end));
+    }
+
+    /// The calls of the line, and their arguments as what the callee takes.
+    fn arguments_given(
+        &self,
+        line: &SourceLine,
+        shown: &Shown,
+        edits: &[LineEdit],
+    ) -> (Vec<Call>, Vec<Given>) {
+        let (mut calls, mut given) = (Vec::new(), Vec::new());
+        for token in &line.tokens {
+            let Some(signature) = called(token).and_then(|at| self.callee_signature(at)) else {
+                continue;
+            };
+            let after = token.start as usize + usize::from(token.len);
+            let (Some(at), Some(open)) = (
+                shown.name(token.start as usize, line, edits),
+                shown.place(after, line),
+            ) else {
+                continue;
+            };
+            let at = at + converted(shown.text.get(at..open).unwrap_or(""));
+            calls.push(Call {
+                from: super::call_start(&shown.text, at),
+                open,
+                ret: signature.ret.clone(),
+            });
+            let Some(spans) = call_arguments(&line.text, after) else {
+                continue;
+            };
+            for (index, (_, ty)) in signature.params.iter().enumerate() {
+                if let Some(&(from, to)) = self
+                    .printed_position(&signature, index)
+                    .and_then(|position| spans.get(position))
+                    && let Some(from) = shown.place(from, line)
+                    && let Some(to) = shown.place(to, line)
+                    && from < to
+                {
+                    given.push((from, to, ty.clone()));
+                }
+            }
+        }
+        (calls, given)
+    }
+
+    /// The type of the place `code[from..to]` that a statement stores to, by
+    /// its name where it declares it.
+    fn stored_as(&self, code: &str, from: usize, to: usize, calls: &[Call]) -> Option<Ty> {
+        let left = code[from..to].trim();
+        let name = left.rfind(|c| !word(c)).map_or(0, |at| at + 1);
+        let before = left[..name].trim_end();
+        let declared = before.ends_with(word)
+            || before.ends_with('>') && !before.ends_with("->")
+            || before.ends_with('*') && !unary_star(before);
+        if declared {
+            return self.place(&left[name..]);
+        }
+        self.value_type(code, from, to, calls, 0)
+    }
+
+    /// The type C++ gives the expression `code[from..to]`, where that is a
+    /// pointer or a place one can be made of.
+    fn value_type(
+        &self,
+        code: &str,
+        from: usize,
+        to: usize,
+        calls: &[Call],
+        depth: usize,
+    ) -> Option<Ty> {
+        if depth > 16 || from >= to {
+            return None;
+        }
+        let (from, to) = bare(code, from, to);
+        let text = &code[from..to];
+        if text.is_empty() {
+            return None;
+        }
+        if let Some(first) = operand::operators(code, from, to).first() {
+            // `p + 1` points to the same, and `a = b` is what `a` is.
+            if !matches!(first.text, "+" | "-" | "=") {
+                return None;
+            }
+            let ty = self.value_type(code, from, first.at, calls, depth + 1)?;
+            let pointer = matches!(self.strip(&ty), Ty::Pointer { .. });
+            return (first.text == "=" || pointer).then_some(ty);
+        }
+        if let Some(rest) = text.strip_prefix('&') {
+            let to_it = self.value_type(code, to - rest.len(), to, calls, depth + 1)?;
+            return Some(self.pointer_to(to_it));
+        }
+        if text.starts_with('*') {
+            return match self.strip(&self.value_type(code, from + 1, to, calls, depth + 1)?) {
+                Ty::Pointer { to, .. } => Some(*to),
+                Ty::Array { of, .. } => Some(*of),
+                _ => None,
+            };
+        }
+        if text.starts_with('(') {
+            let close = operand::enclosing(code, from + 1, from + 1).ok()??.1 + 1;
+            let inside = &code[from + 1..close - 1];
+            if let Some(ty) = self.class_pointer(inside) {
+                return Some(ty);
+            }
+            // `((struct T *)p)->m`, no conversion to another type.
+            if !code[close..to].starts_with(['-', '.', '[']) {
+                return None;
+            }
+            let ty = self.value_type(code, from + 1, close - 1, calls, depth + 1)?;
+            return self.place_from(ty, &code[close..to]);
+        }
+        if let Some(call) = calls.iter().find(|call| call.from == from) {
+            let close = operand::enclosing(code, call.open + 1, call.open + 1)
+                .ok()??
+                .1
+                + 1;
+            let ty = self.referred_to(call.ret.clone()?);
+            return (close <= to)
+                .then(|| self.place_from(ty, &code[close..to]))
+                .flatten();
+        }
+        let found = self.place(text).or_else(|| {
+            let end = text.find(|c| !word(c) && c != ':').unwrap_or(text.len());
+            let named = self.labelled();
+            let mut named = named.iter().filter(|(_, name)| *name == text[..end]);
+            let (address, _) = named.next()?;
+            if named.next().is_some() {
+                return None;
+            }
+            self.place_from(self.globals.get(address)?.ty.clone(), &text[end..])
+        });
+        found.map(|ty| self.referred_to(ty))
+    }
+
+    /// The type of what a reference names, or the type itself.
+    fn referred_to(&self, ty: Ty) -> Ty {
+        match self.strip(&ty) {
+            Ty::Pointer {
+                to,
+                reference: true,
+                ..
+            } => *to,
+            _ => ty,
+        }
+    }
+
+    fn pointer_to(&self, ty: Ty) -> Ty {
+        Ty::Pointer {
+            to: Box::new(ty),
+            size: self.abi.pointer_size,
+            reference: false,
+        }
+    }
+
+    /// The pointer to a class that `spelled` names: `const struct Tag *`.
+    fn class_pointer(&self, spelled: &str) -> Option<Ty> {
+        let mut stars = 0;
+        let mut name = spelled.trim();
+        while let Some(rest) = name.strip_suffix('*') {
+            stars += 1;
+            name = rest.trim_end();
+            name = name.strip_suffix("*const").map_or(name, |_| {
+                name.strip_suffix("const").unwrap_or(name).trim_end()
+            });
+        }
+        while let Some(rest) = ["const ", "volatile "]
+            .iter()
+            .find_map(|word| name.strip_prefix(word))
+        {
+            name = rest;
+        }
+        let name = name.strip_prefix("struct ")?;
+        self.resolvers.lookup(DefKind::Struct, name)?;
+        (stars > 0).then_some(())?;
+        let mut ty = Ty::Named {
+            kind: DefKind::Struct,
+            name: name.to_owned(),
+        };
+        for _ in 0..stars {
+            ty = self.pointer_to(ty);
+        }
+        Some(ty)
+    }
+
+    /// `c ? d : t` of a class and its base gives the address of the base.
+    fn chosen(&self, code: &str, calls: &[Call], changes: &mut Vec<(usize, String)>) {
+        for (at, _) in code.match_indices(" ? ") {
+            let (from, to) = region(code, at + 1);
+            let from = from + statement(&code[from..to]);
+            // `f(?, a)`: nothing before it.
+            let Some(before) = code.get(from..at) else {
+                continue;
+            };
+            let from = before.rfind(" = ").map_or(from, |last| from + last + 3);
+            let arms: Vec<(usize, Option<Ty>)> = (arms(code, from, to).into_iter())
+                .map(|(from, to)| (from, self.value_type(code, from, to, calls, 0)))
+                .collect();
+            for (from, own) in &arms {
+                if let Some(own) = own
+                    && !changes.iter().any(|(at, _)| at == from)
+                    && arms.iter().any(|(_, other)| {
+                        other.as_ref().is_some_and(|other| self.steps(own, other))
+                    })
+                {
+                    changes.push((*from, "(void *)".into()));
+                }
+            }
+        }
+    }
+
+    /// `d == t` of a class and its base compares the address of the base.
+    fn compared(&self, code: &str, calls: &[Call], changes: &mut Vec<(usize, String)>) {
+        for sign in [" == ", " != ", " < ", " > ", " <= ", " >= "] {
+            for (at, _) in code.match_indices(sign) {
+                let (from, to) = region(code, at + 1);
+                let from = from + statement(&code[from..to]);
+                let all = operand::operators(code, from, to);
+                let Some(own) = all.iter().position(|operator| operator.at == at + 1) else {
+                    continue;
+                };
+                let binds = all[own].precedence();
+                let start = (all[..own].iter().rev())
+                    .find(|other| other.precedence() <= binds)
+                    .map_or(from, |other| other.end());
+                let end = (all[own + 1..].iter())
+                    .find(|other| other.precedence() <= binds)
+                    .map_or(to, |other| other.at);
+                let sides = [(start, at), (all[own].end(), end)].map(|(from, to)| {
+                    let lead = code[from..to].len() - code[from..to].trim_start().len();
+                    (from + lead, self.value_type(code, from, to, calls, 0))
+                });
+                let [(left, Some(one)), (right, Some(other))] = &sides else {
+                    continue;
+                };
+                if self.steps(one, other) {
+                    changes.push((*left, "(void *)".into()));
+                } else if self.steps(other, one) {
+                    changes.push((*right, "(void *)".into()));
+                }
+            }
+        }
+    }
+
+    /// The conversions written: `(struct Tag *)d` adds the offset too, and
+    /// `(struct Two *)t` takes it off.
+    fn converted(&self, code: &str, calls: &[Call], changes: &mut Vec<(usize, String)>) {
+        for (open, _) in code.match_indices('(') {
+            let Ok(Some((_, close))) = operand::enclosing(code, open + 1, open + 1) else {
+                continue;
+            };
+            let at = close + 1;
+            let Some(ty) = (code[open + 1..close].ends_with('*'))
+                .then(|| self.class_pointer(&code[open + 1..close]))
+                .flatten()
+            else {
+                continue;
+            };
+            let Some(end) = unary_end(code, at) else {
+                continue;
+            };
+            // Of `(struct Tag *)(c ? a : b)` each one.
+            if arms(code, at, end).iter().any(|&(from, to)| {
+                self.value_type(code, from, to, calls, 0)
+                    .is_some_and(|own| self.moved(&own, &ty))
+            }) {
+                changes.push((at, "(void *)".into()));
+            }
+        }
+    }
+
+    /// Whether the class may have a virtual base, which no debug information
+    /// read here lists: it is only declared, or MSVC left room for the
+    /// pointer to the table of such bases before its members.
+    fn may_have_a_virtual_base(&self, def: &TypeDef) -> bool {
+        if def.declaration_only {
+            return true;
+        }
+        if self.abi.name != "win64" {
+            // DWARF lists the pointer to the table such a class has.
+            return def
+                .fields
+                .iter()
+                .any(|field| field.name.starts_with("_vptr"));
+        }
+        let (bases, own): (Vec<_>, Vec<_>) =
+            (def.fields.iter()).partition(|field| super::bases::is_base(&field.name));
+        let mut used = if def.virtual_table { 8 } else { 0 };
+        for base in bases {
+            used = used.max(base.offset + self.size_of(&base.ty).unwrap_or(0));
+        }
+        let first = own.iter().map(|field| field.offset).min();
+        first
+            .or(def.size)
+            .is_some_and(|first| first >= used.next_multiple_of(8) + 8)
+    }
+
+    /// Whether C++ makes another address of a pointer `from` where it gives
+    /// it to a pointer `to`: one to a base that does not begin the class, or that
+    /// may be a virtual one, of which the types say nothing.
+    fn steps(&self, from: &Ty, to: &Ty) -> bool {
+        self.is_behind(from, to).unwrap_or(true)
+    }
+
+    /// Whether C++ makes another address of a pointer in either direction: a
+    /// cast back to the class takes off the offset of the base.
+    fn moved(&self, from: &Ty, to: &Ty) -> bool {
+        self.steps(from, to) || self.is_behind(to, from) == Some(true)
+    }
+
+    /// Whether the class `to` points to is a base of the one `from` points
+    /// to, behind its start; None where it may be a virtual one.
+    fn is_behind(&self, from: &Ty, to: &Ty) -> Option<bool> {
+        let class = |ty: &Ty| match self.strip(ty) {
+            Ty::Pointer {
+                to,
+                reference: false,
+                ..
+            } => self
+                .aggregate(&to)
+                .is_some()
+                .then(|| self.canonical(&to, 0)),
+            _ => None,
+        };
+        let (Some(from), Some(to)) = (class(from), class(to)) else {
+            return Some(false);
+        };
+        if from == to {
+            return Some(false);
+        }
+        let mut open = vec![(from, 0u64)];
+        let mut seen = 0;
+        let (mut found, mut hidden) = (false, false);
+        while let Some((class, at)) = open.pop() {
+            seen += 1;
+            if seen > MAX_CLASSES {
+                return Some(true);
+            }
+            let Some(def) = self.aggregate(&class) else {
+                continue;
+            };
+            hidden |= self.may_have_a_virtual_base(&def);
+            for field in &def.fields {
+                if !super::bases::is_base(&field.name) {
+                    continue;
+                }
+                let at = at + field.offset;
+                let base = self.canonical(&field.ty, 0);
+                if base != to {
+                    open.push((base, at));
+                } else if at != 0 {
+                    return Some(true);
+                } else {
+                    found = true;
+                }
+            }
+        }
+        (found || !hidden).then_some(false)
+    }
+}
+
+fn word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// How much of `text` is a conversion an edit writes together with the name
+/// behind it: `*(struct T *)&` of `*(struct T *)&find`.
+fn converted(text: &str) -> usize {
+    let mut at = 0;
+    loop {
+        let rest = &text[at..];
+        if rest.starts_with(['*', '&']) {
+            at += 1;
+        } else if rest.starts_with('(')
+            && let Ok(Some((_, close))) = operand::enclosing(text, at + 1, at + 1)
+        {
+            at = close + 1;
+        } else {
+            return at;
+        }
+    }
+}
+
+/// The expression around `at`: up to the bracket it is in, a `;`, a brace or
+/// a comma.
+fn region(code: &str, at: usize) -> (usize, usize) {
+    let bytes = code.as_bytes();
+    let ends = |byte: u8| matches!(byte, b';' | b',' | b'{' | b'}');
+    let (mut from, mut depth) = (at, 0usize);
+    while from > 0 {
+        match bytes[from - 1] {
+            b')' | b']' => depth += 1,
+            b'(' | b'[' if depth == 0 => break,
+            b'(' | b'[' => depth -= 1,
+            byte if depth == 0 && ends(byte) => break,
+            _ => {}
+        }
+        from -= 1;
+    }
+    let (mut to, mut depth) = (at, 0usize);
+    while to < bytes.len() {
+        match bytes[to] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' if depth == 0 => break,
+            b')' | b']' => depth -= 1,
+            byte if depth == 0 && ends(byte) => break,
+            _ => {}
+        }
+        to += 1;
+    }
+    (from, to)
+}
+
+/// Where the expression of `code` begins behind `if (..)`, `else` and
+/// `return`.
+fn statement(code: &str) -> usize {
+    let mut at = 0;
+    loop {
+        at += code[at..].len() - code[at..].trim_start().len();
+        let rest = &code[at..];
+        if let Some(word) = ["else ", "return ", "do "]
+            .iter()
+            .find(|word| rest.starts_with(**word))
+        {
+            at += word.len();
+        } else if let Some(word) = ["if (", "while (", "for (", "switch ("]
+            .iter()
+            .find(|word| rest.starts_with(**word))
+            && let Ok(Some((_, close))) = operand::enclosing(code, at + word.len(), at + word.len())
+        {
+            at = close + 1;
+        } else {
+            return at;
+        }
+    }
+}
+
+/// `from..to` without spaces and parentheses around the whole.
+fn bare(code: &str, mut from: usize, mut to: usize) -> (usize, usize) {
+    loop {
+        let text = &code[from..to];
+        // Nothing but the spaces a comment leaves is nothing.
+        to = from + text.trim_end().len();
+        from = to.min(from + text.len() - text.trim_start().len());
+        if from >= to || !code[from..to].starts_with('(') {
+            return (from, to);
+        }
+        match operand::enclosing(code, from + 1, from + 1) {
+            Ok(Some((_, close))) if close + 1 == to => (from, to) = (from + 1, close),
+            _ => return (from, to),
+        }
+    }
+}
+
+/// The values `code[from..to]` may give: itself, or the two of `c ? a : b`.
+fn arms(code: &str, from: usize, to: usize) -> Vec<(usize, usize)> {
+    let (inner, end) = bare(code, from, to);
+    let all = operand::operators(code, inner, end);
+    if !all.iter().any(|operator| operator.text == "?") {
+        let end = from + code[from..to].trim_end().len();
+        let text = &code[from..end];
+        return vec![(end - text.trim_start().len(), end)];
+    }
+    let mut out = Vec::new();
+    let mut at = inner;
+    for operator in &all {
+        match operator.text {
+            "?" => at = operator.end(),
+            ":" => {
+                out.extend(arms(code, at, operator.at));
+                at = operator.end();
+            }
+            _ => {}
+        }
+    }
+    out.extend(arms(code, at, end));
+    out
+}
+
+/// Where the operand of a conversion that begins at `at` ends.
+fn unary_end(code: &str, mut at: usize) -> Option<usize> {
+    let bytes = code.as_bytes();
+    let close = |at: usize| Some(operand::enclosing(code, at + 1, at + 1).ok()??.1 + 1);
+    while matches!(bytes.get(at), Some(b'&' | b'*')) {
+        at += 1;
+    }
+    let first = *bytes.get(at)?;
+    if first == b'(' {
+        let end = close(at)?;
+        // Another conversion, or a group.
+        let next = bytes.get(end).copied().unwrap_or(b';');
+        if word(next.into()) || matches!(next, b'(' | b'&' | b'*') {
+            return unary_end(code, end);
+        }
+        at = end;
+    } else if word(first.into()) {
+        while at < bytes.len()
+            && (word(bytes[at].into()) || code[at..].starts_with("::") || bytes[at - 1] == b':')
+        {
+            at += if bytes[at] == b':' { 2 } else { 1 };
+        }
+    } else {
+        return None;
+    }
+    loop {
+        match bytes.get(at) {
+            Some(b'(' | b'[') => at = close(at)?,
+            Some(b'.') => at += 1,
+            Some(b'-') if bytes.get(at + 1) == Some(&b'>') => at += 2,
+            Some(&byte) if word(byte.into()) => at += 1,
+            _ => return Some(at),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_values_of_a_text_are_found() {
+        let shown = |code: &str| -> Vec<String> {
+            let all = arms(code, 0, code.len());
+            all.iter()
+                .map(|(from, to)| code[*from..*to].to_owned())
+                .collect()
+        };
+        assert_eq!(shown(" d "), ["d"]);
+        assert_eq!(shown("(c ? d : t)"), ["d", "t"]);
+        assert_eq!(shown("a ? d : b ? (t) : 0"), ["d", "(t)", "0"]);
+        assert_eq!(shown("f(a ? b : c)"), ["f(a ? b : c)"]);
+        // What a comment leaves of an argument.
+        assert_eq!(shown("   "), [""]);
+        assert_eq!(bare("a(   )", 2, 5), (2, 2));
+        assert_eq!(bare("( (d) )", 0, 7), (3, 4));
+    }
+
+    #[test]
+    fn the_operand_of_a_conversion_ends_before_the_next_operator() {
+        for (code, operand) in [
+            ("d->two.x[i + 1] + 1", "d->two.x[i + 1]"),
+            ("&n::f(a, b)->c)", "&n::f(a, b)->c"),
+            ("(uint64_t)d, 1", "(uint64_t)d"),
+            ("((struct T *)d)->m == 2", "((struct T *)d)->m"),
+            ("d", "d"),
+            ("(d)", "(d)"),
+        ] {
+            let end = unary_end(code, 0);
+            assert_eq!(end.map(|end| &code[..end]), Some(operand), "{code}");
+        }
+        assert_eq!(unary_end(") + 1", 0), None);
+    }
+
+    #[test]
+    fn a_name_stands_behind_the_conversion_written_with_it() {
+        for (text, name) in [
+            ("find", "find"),
+            ("*(const struct T *)&find", "find"),
+            ("(struct T *)n::find<int (*)(int)>", "n::find<int (*)(int)>"),
+            ("(struct T *", "(struct T *"),
+        ] {
+            assert_eq!(&text[converted(text)..], name);
+        }
+    }
+
+    #[test]
+    fn a_place_stands_behind_the_condition_of_its_statement() {
+        for (code, rest) in [
+            ("    if (a == b) h->t = d", "h->t = d"),
+            ("else return d", "d"),
+            ("if (a) ? b", "? b"),
+            ("format = d", "format = d"),
+        ] {
+            assert_eq!(&code[statement(code)..], rest);
+        }
+        let code = "f(a[1, 2] = b, c); g()";
+        assert_eq!(region(code, 10), (2, 13));
+    }
+}
