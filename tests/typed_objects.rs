@@ -560,3 +560,75 @@ fn what_a_leaf_constructor_returns_is_its_own() {
         assert!(text.contains("reading->value;"), "{text}");
     }
 }
+
+/// `tests/fixtures/typed_objects/reads.cpp`: what is read before a call is
+/// read before it in the text too, however the call is spelled, and no string
+/// is taken for code. Whether the variable is there or not, the read of the
+/// memory may stand behind the call or beside it in no text.
+#[test]
+fn what_is_read_before_a_call_stays_before_it() {
+    let reads = ["*at", ")at", "*from", "*rcx", "*rdi", "->count", "->used"];
+    for image in ["reads_o1.dll", "reads_o1.so"] {
+        for (view, fixture) in [
+            ("typed", Fixture::typed(image)),
+            ("untyped", Fixture::of(image)),
+        ] {
+            for (function, call) in [
+                ("bracket", "\"size (\""),
+                ("behind_bump", "("),
+                ("behind_scale", "("),
+                ("Shelf::room", "size"),
+                ("Shelf::both", "size"),
+            ] {
+                if view == "untyped" && function.starts_with("Shelf") {
+                    continue;
+                }
+                let text = fixture.text(function, &["--readable"]);
+                let (_, body) = text.split_once(") {\n").expect("a function");
+                let lines: Vec<&str> = body.lines().map(str::trim).collect();
+                let first = (lines.iter())
+                    .position(|line| reads.iter().any(|read| line.contains(read)))
+                    .unwrap_or_else(|| panic!("{image} {view}: {text}"));
+                assert!(
+                    lines[first].contains("v1 = "),
+                    "{image} {view} {function}: {text}"
+                );
+                let called = (lines.iter())
+                    .position(|line| line.contains(call) && !line.contains("v1 = "))
+                    .unwrap();
+                assert!(first < called, "{image} {view} {function}: {text}");
+                assert!(
+                    !(lines[called..].iter())
+                        .any(|line| reads.iter().any(|read| line.contains(read))),
+                    "{image} {view} {function}: {text}"
+                );
+            }
+        }
+    }
+}
+
+/// The strings of `reads.cpp` name a variable of the text, and the volatile
+/// read before them has no other reader.
+#[test]
+fn a_string_that_names_a_variable_stays_as_it_is() {
+    let untyped = Fixture::of("reads_o1.so");
+    for (function, string) in [
+        ("named", "\"v1\""),
+        ("escaped", "\"\\\"v1\\\" \\x2f\\x2f v1 (\""),
+    ] {
+        let text = untyped.text(function, &["--readable"]);
+        assert!(text.contains(string), "{text}");
+        assert!(text.contains("uint32_t v1 = *rdi;"), "{text}");
+    }
+}
+
+/// `(unsigned short)(of->second * 2)` computes with integers alone.
+#[test]
+fn twice_a_short_is_no_floating_point_number() {
+    for image in ["reads_o1.dll", "reads_o1.so"] {
+        for fixture in [Fixture::typed(image), Fixture::of(image)] {
+            let text = fixture.text("doubled", &["--readable"]);
+            assert!(!text.contains("2.0"), "{image}: {text}");
+        }
+    }
+}

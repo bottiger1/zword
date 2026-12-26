@@ -18,6 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::scan::Scan;
 use super::stack_arrays::{Body, is_type, matching, operators, word, words};
 
 /// No line gets longer than this by what it takes in.
@@ -29,6 +30,18 @@ const TABLE_NOTE: &str = "not passed: table pointer";
 
 /// Functions whose value depends on their arguments alone.
 const PURE: [&str; 4] = ["sqrtf", "sqrt", "fabsf", "fabs"];
+
+/// What calls nothing of the program, though it is spelled as a call.
+const HARMLESS: [&str; 8] = [
+    PURE[0],
+    PURE[1],
+    PURE[2],
+    PURE[3],
+    BIT_HELPERS[0],
+    BIT_HELPERS[1],
+    BIT_HELPERS[2],
+    BIT_HELPERS[3],
+];
 
 /// The helpers of the text between a number and its bits, which call nothing.
 pub(crate) const BIT_HELPERS: [&str; 4] = [
@@ -63,7 +76,7 @@ struct Text<'l> {
     references: BTreeMap<String, String>,
     /// The lines that name each identifier.
     named: BTreeMap<String, BTreeSet<usize>>,
-    /// How often the lines name each identifier, comments and all.
+    /// How often the lines name each identifier in code and comments.
     mentions: BTreeMap<String, usize>,
     /// The objects of the program the text declares (`extern`) and their
     /// types.
@@ -129,17 +142,29 @@ fn structures(lines: &[String]) -> Structures {
     found
 }
 
-/// How often comments of `line` say that a call does not pass the table
-/// `name`, and how.
-fn table_notes(line: &str, name: &str) -> (usize, String) {
+/// Where comments of `line` say that a call does not pass the table `name`:
+/// each place of the name with the space before it.
+fn table_notes(line: &str, name: &str) -> Vec<std::ops::Range<usize>> {
     let note = format!("{TABLE_NOTE} {name}");
-    let count = line
-        .match_indices(&note)
-        .filter(|(at, _)| {
-            !line[at + note.len()..].starts_with(|c: char| u8::try_from(c).is_ok_and(word))
+    (Scan::of(line).comments())
+        .flat_map(|comment| {
+            let text = &line[comment.clone()];
+            (text.match_indices(&note))
+                .map(|(at, _)| at + note.len())
+                .filter(|&end| !text[end..].bytes().next().is_some_and(word))
+                .map(|end| comment.start + end - name.len() - 1..comment.start + end)
+                .collect::<Vec<_>>()
         })
-        .count();
-    (count, note)
+        .collect()
+}
+
+/// `line` without what stands at `places`, the last of them first.
+fn without(line: &str, places: &[std::ops::Range<usize>]) -> String {
+    let mut text = line.to_owned();
+    for place in places.iter().rev() {
+        text.replace_range(place.clone(), "");
+    }
+    text
 }
 
 fn number(ty: &str) -> bool {
@@ -165,64 +190,10 @@ fn spelled(ty: &str) -> String {
     format!("{base}{}", "*".repeat(stars))
 }
 
-/// Where the program's functions are called in `code`: from the name or the
-/// pointer called to the closing bracket.
-fn called(code: &str) -> Option<Vec<std::ops::Range<usize>>> {
-    let mut found = Vec::new();
-    for (at, name) in words(code) {
-        let open = at + name.len();
-        if code[open..].starts_with('(')
-            && !PURE.contains(&name)
-            && !BIT_HELPERS.contains(&name)
-            && !["if", "switch"].contains(&name)
-        {
-            found.push(at..matching(code, open)? + 1);
-        }
-    }
-    for (end, _) in code.match_indices(")(") {
-        let mut depth = 0;
-        let open = code[..=end].bytes().rposition(|byte| {
-            match byte {
-                b')' => depth += 1,
-                b'(' => depth -= 1,
-                _ => {}
-            }
-            depth == 0
-        })?;
-        let before = code[..open].bytes().next_back();
-        if before.is_some_and(word) && !code[..open].ends_with("return") {
-            // `f(x)(y)`, or the call `f(x)` itself.
-            return None;
-        }
-        if !is_type(&code[open + 1..end]) {
-            found.push(open..matching(code, end + 1)? + 1);
-        }
-    }
-    Some(found)
-}
-
 /// Whether `code` calls nothing whose value or effect is not that of its
 /// arguments, and steps nothing.
 fn calls_nothing(code: &str) -> bool {
-    let named = words(code).all(|(at, name)| {
-        !code[at + name.len()..].starts_with('(')
-            || PURE.contains(&name)
-            || BIT_HELPERS.contains(&name)
-    });
-    // `(*v1)(rcx)`, unlike the casts of `*(float*)(v1 + 8)`.
-    let through = code.match_indices(")(").any(|(end, _)| {
-        let mut depth = 0;
-        let open = code[..=end].bytes().rposition(|byte| {
-            match byte {
-                b')' => depth += 1,
-                b'(' => depth -= 1,
-                _ => {}
-            }
-            depth == 0
-        });
-        open.is_none_or(|open| !is_type(&code[open + 1..end]))
-    });
-    named && !through && !code.contains("++") && !code.contains("--")
+    Scan::of(code).acts_on_nothing(&HARMLESS)
 }
 
 /// Whether `code` takes the address of the variable `name`: `&rcx->field_8`
@@ -277,7 +248,7 @@ fn places(code: &str, name: &str) -> Vec<usize> {
 impl<'l> Text<'l> {
     fn of(lines: &'l [String], declaration: usize, entered: bool, frame: bool) -> Option<Text<'l>> {
         let body = Body::of(lines, declaration)?;
-        let head = super::stack_objects::without_comments(&lines[declaration]);
+        let head = Scan::of(&lines[declaration]).code();
         let list = head.split_once('(').map_or("", |(_, list)| list);
         let parameters = list
             .trim_end_matches(") {")
@@ -311,8 +282,12 @@ impl<'l> Text<'l> {
             }
         }
         let mut mentions: BTreeMap<String, usize> = BTreeMap::new();
-        for (_, name) in lines[declaration..].iter().flat_map(|line| words(line)) {
-            *mentions.entry(name.to_owned()).or_default() += 1;
+        for line in &lines[declaration..] {
+            let scan = Scan::of(line);
+            let noted = scan.comments().flat_map(|note| words(&line[note]));
+            for (_, name) in scan.words().chain(noted) {
+                *mentions.entry(name.to_owned()).or_default() += 1;
+            }
         }
         let globals = (body.code.iter())
             .filter_map(|code| code.trim().strip_prefix("extern ")?.strip_suffix(';'))
@@ -360,7 +335,7 @@ impl<'l> Text<'l> {
         to: usize,
         line: String,
     ) {
-        self.body.code[to] = super::stack_objects::without_comments(&line);
+        self.body.code[to] = Scan::of(&line).code();
         stored[to] = line;
         let moved = std::mem::take(&mut self.body.code[from]);
         for (_, name) in words(&moved) {
@@ -631,10 +606,11 @@ impl<'l> Text<'l> {
         }
         // A load that is not needed is none, whatever runs in between; the
         // call is the next thing that names the table.
-        let to = (at + 1..stored.len()).find(|&line| table_notes(&stored[line], name).0 > 0)?;
-        let (noted, note) = table_notes(&stored[to], name);
-        (self.mentions.get(name) == Some(&(noted + 1)))
-            .then(|| (to, stored[to].replace(&note, TABLE_NOTE)))
+        let (to, notes) = (at + 1..stored.len())
+            .map(|line| (line, table_notes(&stored[line], name)))
+            .find(|(_, notes)| !notes.is_empty())?;
+        (self.mentions.get(name) == Some(&(notes.len() + 1)))
+            .then(|| (to, without(&stored[to], &notes)))
     }
 
     /// The line `at` is a load into a variable used once: the line that uses
@@ -678,16 +654,17 @@ impl<'l> Text<'l> {
         let old = &stored[to];
         // `(*v1[2])(rcx /*~ not passed: table pointer v1 */)` has the load
         // of the table in it then.
-        let (noted, note) = table_notes(old, name);
+        let noted = table_notes(old, name).len();
         // Or another comment tells of it.
         if self.body.writes(to, name) || self.mentions.get(name) != Some(&(uses.len() + noted + 1))
         {
             return None;
         }
         // The load runs whichever way a condition before it turns out.
+        let code = &self.body.code[to];
         if ["&&", "||", " ? "]
             .iter()
-            .any(|choice| old.get(..start).is_none_or(|left| left.contains(choice)))
+            .any(|choice| code.get(..start).is_none_or(|left| left.contains(choice)))
         {
             return None;
         }
@@ -699,13 +676,18 @@ impl<'l> Text<'l> {
                 }
                 let after = &old[start + name.len()..];
                 // `v1->field_8` of `v1 = *(struct s *)(rcx + 8)`.
-                if load.starts_with(['*', '(']) && after.starts_with(['-', '[', '.', '(']) {
+                let next = code[start + name.len()..].trim_start();
+                if load.starts_with(['*', '('])
+                    && (next.starts_with("->") || next.starts_with(['[', '.', '(']))
+                {
                     format!("{before}({load}){after}")
                 } else {
                     format!("{before}{load}{after}")
                 }
             }
-            [_, (line, second)] if line == to => {
+            // Of integers the sum is one: the product with `2.0` is a
+            // number, and out of its range no integer at all.
+            [_, (line, second)] if line == to && number(ty) => {
                 let twice = format!("({name} + {name})");
                 let open = start.checked_sub(1)?;
                 if !old[open..].starts_with(&twice) || second != start + name.len() + 3 {
@@ -729,7 +711,7 @@ impl<'l> Text<'l> {
         };
         let new = match noted {
             0 => new,
-            _ => new.replace(&note, TABLE_NOTE),
+            _ => without(&new, &table_notes(&new, name)),
         };
         if new.trim_end().len() > LONGEST.max(old.len()) || !self.takes(at, to, Some(name)) {
             return None;
@@ -756,7 +738,7 @@ impl<'l> Text<'l> {
             code.starts_with("if (") && matching(code, 3).is_none_or(|close| start > close)
         };
         let given = |name: &str| {
-            let calls = called(code);
+            let calls = Scan::of(code).calls(&HARMLESS);
             let places = words(code).filter(|(_, word)| *word == name);
             places.map(|(start, _)| start).all(|start| {
                 !behind(start)
@@ -776,7 +758,7 @@ impl<'l> Text<'l> {
                 .any(|start| code.starts_with(start))
             && match name {
                 Some(name) => given(name),
-                None => calls_nothing(code.strip_prefix("if (").unwrap_or(code)),
+                None => calls_nothing(code),
             }
     }
 

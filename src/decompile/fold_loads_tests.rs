@@ -540,3 +540,105 @@ fn a_table_only_a_comment_names_is_not_loaded() {
     let call = "o->__vftable->dim(o /*~ not passed: table pointer v1 */);";
     assert_eq!(shown(&[other, call]), [other, call]);
 }
+
+/// A string says nothing of the variables and brackets of the code: the
+/// variable stays where only a string names it, and the string stays as it
+/// is where the code does.
+#[test]
+fn a_string_is_no_reader_and_no_bracket() {
+    let head = ["void f(uint32_t *rcx, uint32_t *rdx, uint64_t r8) {"];
+    let shown = |body: &[&str]| folded_in(&head, body, true);
+    let load = "uint32_t v1 = *rcx;";
+    for reader in [
+        r#"sub_2000("v1");"#,
+        r#"sub_2000("a \"v1\" // v1 /*");"#,
+        r#"sub_2000('"', "v1", '\'');"#,
+        // What the call returns stands beside the value.
+        r#"if (sub_2000("size (") == v1) {"#,
+        r#"rdx[1] = (sub_2000("\"((") ^ v1) & 255;"#,
+        r#"rdx[1] = sub_2000('(', "\\") + v1;"#,
+        r#"rdx[1] = sub_2000(2 /* ( */) + v1;"#,
+    ] {
+        let body = match reader.ends_with('{') {
+            true => vec![load, reader, "    return 7;", "}"],
+            false => vec![load, reader],
+        };
+        assert_eq!(shown(&body), body);
+    }
+    for (reader, new) in [
+        (r#"sub_2000("v1 (", v1);"#, r#"sub_2000("v1 (", *rcx);"#),
+        (
+            r#"sub_2000(')', v1, "// \"v1");"#,
+            r#"sub_2000(')', *rcx, "// \"v1");"#,
+        ),
+        // `&&` and `?` of a string choose nothing.
+        (
+            r#"sub_2000("a && b ? c", v1);"#,
+            r#"sub_2000("a && b ? c", *rcx);"#,
+        ),
+    ] {
+        assert_eq!(shown(&[load, reader]), [new]);
+    }
+    // A string that spells a note is none.
+    let note = r#"sub_2000("not passed: table pointer v1", 3);"#;
+    assert_eq!(shown(&["uint64_t *v1 = r8->__vftable;", note])[1], note);
+}
+
+/// `v1 + f<int>(p)`: whatever stands before a bracket, it may be a call.
+#[test]
+fn a_load_stays_beside_a_call_of_any_spelling() {
+    let head = [
+        "struct s_1000_1 {",
+        "    uint32_t field_0;",
+        "};",
+        "void f(struct s_1000_1 *rcx, float *rdx, uint64_t r8) {",
+    ];
+    for call in [
+        "f<int>(rcx)",
+        "Shelf::slot_1/*~*/(rcx, 1)",
+        "Shelf::slot_1 /*~*/ (rcx, 1)",
+        "Shelf::operator+(rcx, 1)",
+        "Shelf::operator+=(rcx, 1)",
+        "Shelf::operator*(rcx)",
+        "Shelf::operator()(rcx, 1)",
+        "Shelf::operator[](rcx, 1)",
+        "Shelf::sqrtf(rcx)",
+        "(*(uint64_t*)(r8 + 8))(rcx)",
+        "`f'(rcx)",
+    ] {
+        for (load, result) in [
+            ("uint32_t v1 = rcx->field_0;", "uint32_t"),
+            ("float v1 = *rdx;", "float"),
+        ] {
+            let beside = format!("return {call} + v1;");
+            let passed = format!("{result} v2 = {call};");
+            for body in [&[load, &beside][..], &[load, &passed, "return v2 + v1;"]] {
+                assert_eq!(folded_in(&head, body, true), body);
+            }
+        }
+    }
+    // The arguments are read before any of them runs.
+    assert_eq!(
+        folded_in(
+            &head,
+            &["uint32_t v1 = rcx->field_0;", "f<int>(rcx, v1 + 1);"],
+            true
+        ),
+        ["f<int>(rcx, rcx->field_0 + 1);"]
+    );
+}
+
+/// `(uint16_t)(v1 + v1)` is a sum of integers: `2.0` would make it a number,
+/// which above 65535 is no `uint16_t`.
+#[test]
+fn twice_an_integer_is_no_floating_point_product() {
+    let head = ["uint64_t f(uint16_t *rcx, int8_t *rdx, uint32_t *r8, uint64_t *r9) {"];
+    for body in [
+        ["uint16_t v1 = rcx[2];", "return (uint16_t)(v1 + v1);"],
+        ["int8_t v1 = rdx[2];", "return (uint8_t)(v1 + v1);"],
+        ["uint32_t v1 = r8[2];", "return (v1 + v1) | 1;"],
+        ["uint64_t v1 = r9[2];", "return (v1 + v1);"],
+    ] {
+        assert_eq!(folded_in(&head, &body, true), body);
+    }
+}
