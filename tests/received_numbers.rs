@@ -50,6 +50,40 @@ fn text(function: &str, loaded: bool, readable: bool) -> String {
     text
 }
 
+/// `function` of the image by_value_gcc.so with its own debug information.
+fn by_value(function: &str, readable: bool) -> String {
+    let image = format!(
+        "{}/tests/fixtures/received_numbers/by_value_gcc.so",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let folder = std::env::temp_dir().join(format!(
+        "zword-by-value-{}-{function}-{readable}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&folder);
+    let store = folder.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run(&["types-load", &image, "--store", store]);
+    let mut args = vec!["decompile", &image, function, "--store", store, "--text"];
+    if readable {
+        args.push("--readable");
+    }
+    let text = run(&args);
+    let _ = std::fs::remove_dir_all(&folder);
+    text
+}
+
 /// The function has `to` in XMM2 and the callee's third parameter is a
 /// number, in XMM2: it is passed, though no instruction writes it.
 #[test]
@@ -120,4 +154,35 @@ fn a_number_written_for_a_callee_that_ignores_it_is_shown() {
         .find(|line| line.contains("sub_1800"))
         .unwrap_or_else(|| panic!("{converted}"));
     assert!(!line.contains("/*?*/"), "{converted}");
+}
+
+/// A structure of more than 16 bytes is copied to the stack under System V:
+/// the text lists what the registers hold, and says that this is not all,
+/// also where a structure in two registers fills the count. One in registers
+/// alone that all are listed for gets no such note.
+#[test]
+fn a_structure_passed_on_the_stack_is_not_missing_silently() {
+    const NOTE: &str = "/* the arguments shown could not be checked against the prototype */";
+    for (function, call) in [
+        ("member_only", "->only("),
+        ("member_beside", "->beside(t, "),
+        ("member_before", "->before(t, 7"),
+        ("virtual_only", "only("),
+        ("virtual_beside", "beside("),
+        ("virtual_before", "before("),
+    ] {
+        for readable in [false, true] {
+            let text = by_value(function, readable);
+            let line = text
+                .lines()
+                .find(|line| line.contains(call) && line.contains("return "))
+                .unwrap_or_else(|| panic!("{function} {readable}\n{text}"));
+            let said = line.contains(NOTE) || line.contains("?)") || line.contains("? /*");
+            assert!(said, "{function} {readable}\n{text}");
+        }
+    }
+    for function in ["member_small", "virtual_small"] {
+        let text = by_value(function, false);
+        assert!(!text.contains("the call shows"), "{text}");
+    }
 }

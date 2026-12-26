@@ -662,9 +662,32 @@ impl Context<'_> {
         self.member_values(text, edits);
     }
 
+    /// Whether a parameter of `signature` is an object the caller copies to
+    /// the stack under System V: one of more than 16 bytes, or any where the
+    /// six integer registers do not hold all parameters. The text lists what
+    /// registers hold, `f(s, 7)` for `f(s, big, 7)`, and one of two registers
+    /// may fill the count.
+    fn passes_in_memory(&self, signature: &Signature) -> bool {
+        const REGISTERS: u64 = 6;
+        if self.abi.name != "sysv-x86_64" {
+            return false;
+        }
+        let objects = signature
+            .params
+            .iter()
+            .filter(|(_, ty)| self.aggregate(ty).is_some())
+            .map(|(_, ty)| self.size_of(ty).unwrap_or(u64::MAX))
+            .collect::<Vec<u64>>();
+        let others = (signature.params.len() - objects.len()) as u64;
+        let words = objects
+            .iter()
+            .fold(others, |sum, size| sum.saturating_add(size.div_ceil(8)));
+        objects.iter().any(|&size| size > 16) || !objects.is_empty() && words > REGISTERS
+    }
+
     /// Notes that the call whose callee ends at `after` in `text` lists fewer
-    /// arguments than its prototype has parameters. A `?` in the list says so
-    /// already. `by_slot`: the slot of a class's table tells the callee, which
+    /// arguments than its prototype has parameters, or cannot show one that
+    /// goes on the stack. A `?` in the list says so already. `by_slot`: the slot of a class's table tells the callee, which
     /// a pointer in a structure does not: it may be of another type.
     pub(super) fn fewer_arguments(
         &self,
@@ -688,7 +711,7 @@ impl Context<'_> {
             .any(|&(from, to)| super::more(&text[from..to]));
         if let Some((listed, false)) = listed_arguments(text, after)
             && !open
-            && listed < count
+            && (listed < count || self.passes_in_memory(signature))
         {
             // Where an object goes by value hangs on more than its members.
             if !by_slot || self.hidden_return(signature) != Ok(None) || !self.placeable(signature) {
