@@ -1,0 +1,82 @@
+// Comparisons that no number of the operand's width can satisfy, or that
+// every one does. The limits are held in registers, or come out of a division
+// after inlining, so that the compiler compares with them.
+#ifdef _MSC_VER
+#define EXPORT extern "C" __declspec(dllexport)
+#define register
+#else
+#define EXPORT extern "C" __attribute__((visibility("default")))
+#endif
+typedef unsigned long long u64;
+typedef unsigned int u32;
+typedef unsigned char u8;
+
+int state;
+
+// `unit` is a constant at every call.
+static inline bool too_many(u64 count, u64 unit) {
+    return ~0ull / unit < count;
+}
+
+// Dead branches: the argument is read in any case.
+EXPORT u64 over_64(u64 size) {
+    register u64 most = ~0ull;
+    if (size > most) state = 11;
+    return size + 1;
+}
+EXPORT u64 divided(u64 count) {
+    if (too_many(count, 1)) state = 17;
+    return count + 1;
+}
+EXPORT u64 over_32(u32 size) {
+    register u64 most = 0xffffffffu;
+    if ((u64)size > most) state = 12;
+    return size + 1ull;
+}
+EXPORT int below_zero(u32 count) {
+    register u32 none = 0;
+    if (count < none) state = 13;
+    return count + 1;
+}
+EXPORT int every_byte(u8 value) {
+    register int most = 255;
+    if (value <= most) state = 14;
+    else state = 15;
+    return value + 1;
+}
+EXPORT int never_equal(u8 value) {
+    register int other = 256;
+    if (value == other) state = 16;
+    return value + 1;
+}
+// Ones that some number does satisfy.
+EXPORT u64 almost_64(u64 size) {
+    register u64 most = ~0ull - 1;
+    if (size > most) state = 21;
+    return size + 1;
+}
+EXPORT int below_signed(int count) {
+    register int none = 0;
+    if (count < none) state = 22;
+    return count + 1;
+}
+EXPORT int sign_extended(signed char value) {
+    register u32 most = 255;
+    if ((u32)value > most) state = 23;
+    return value + 1;
+}
+// The comparison is the only reader of what `at` points to.
+EXPORT int only_reader(const volatile u64 *at) {
+    register u64 most = ~0ull;
+    if (*at > most) state = 31;
+    return 7;
+}
+EXPORT int only_divided(const volatile u64 *at) {
+    if (too_many(*at, 1)) state = 33;
+    return 7;
+}
+EXPORT u64 read_again(const u64 *at) {
+    register u64 most = ~0ull;
+    if (*at > most) state = 32;
+    return *at + 1;
+}
