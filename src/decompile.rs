@@ -135,6 +135,7 @@ pub(crate) mod scan;
 #[cfg(test)]
 mod scan_tests;
 pub mod sccp;
+mod set_once;
 mod shared_ends;
 pub mod simplify;
 pub mod ssa_build;
