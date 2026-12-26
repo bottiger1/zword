@@ -6,6 +6,10 @@
 //! * [`Context::default_strings`]: so does what stands for a null pointer,
 //!   `v1 != 0 ? v1 : (uint64_t)&g_5000 /* "" */`, and a result.
 //!
+//! * [`Context::compared_strings`]: what a `const char *` is compared with, and
+//!   another argument of the function is, in the readable view: `p == "door" ||
+//!   same(p, "door")`.
+//!
 //! The type of the place says that it takes characters of one byte: the bytes
 //! `A\0\0\0` are `"A"` or `L"A"`. It says neither that a literal starts there,
 //! `f(p, p + 5)`, nor that it ends at the first NUL, `f("a\0b", n)`. Nor does
@@ -136,7 +140,370 @@ fn cast_literal(text: &str) -> Option<&str> {
     })
 }
 
+/// Whether the value `code` holds, or one of those it chooses from, is computed
+/// by a sum: `v2 + 1`, `v3 != 0 ? v3 : v4 - 8`; not one that is read through a
+/// sum, `*(uint64_t*)(v2 + 8)`, `v2[v3 + 1]`, nor what a call returns. The names
+/// it is a copy of go into `names`. True for what is not understood.
+fn sums(code: &str, names: &mut Vec<String>) -> bool {
+    let bytes = code.as_bytes();
+    // For each open bracket, whether what is in it is none of the value.
+    let mut opaque: Vec<bool> = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let hidden = opaque.last().copied().unwrap_or(false);
+        match bytes[at] {
+            b'(' => {
+                let before = code[..at].trim_end();
+                let read = match operand::conversion(before, before.len()) {
+                    // `(uint64_t)(v2 + 1)` converts, `*(uint64_t*)(v2 + 1)` reads.
+                    Some((open, ty)) if converts(ty) => before[..open].ends_with('*'),
+                    Some(_) => true,
+                    None => {
+                        before.ends_with(|c: char| c.is_ascii_alphanumeric() || "_]>".contains(c))
+                    }
+                };
+                opaque.push(hidden || read);
+            }
+            b'[' => opaque.push(true),
+            b')' | b']' => {
+                if opaque.pop().is_none() {
+                    return true;
+                }
+            }
+            b'+' if !hidden => return true,
+            b'-' if !hidden && bytes.get(at + 1) != Some(&b'>') => return true,
+            byte if !hidden && (byte.is_ascii_alphabetic() || byte == b'_') => {
+                let length = (code[at..].bytes())
+                    .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                    .count();
+                // `&table` is the same address at any time.
+                if !code[..at].ends_with('&') {
+                    names.push(code[at..at + length].to_owned());
+                }
+                at += length;
+                continue;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    !opaque.is_empty()
+}
+
+/// Whether what stands between parentheses is a type of plain words.
+fn converts(ty: &str) -> bool {
+    !ty.is_empty()
+        && ty.trim_end_matches(['*', ' ']).split(' ').all(|part| {
+            part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        })
+        && (ty.ends_with('*')
+            || ty.ends_with("_t")
+            || ["char", "int", "float", "double", "bool", "_Bool", "long"]
+                .iter()
+                .any(|word| ty.ends_with(word)))
+}
+
+/// The value a comparison has on the left of its operator, which ends at `end`.
+fn compared(code: &str, end: usize) -> Option<(usize, usize)> {
+    let open = match operand::enclosing(code, end, end).ok()? {
+        Some((open, _)) => open + 1,
+        None => return None,
+    };
+    let operators = operand::operators(code, open, end);
+    let from = match operators.last() {
+        Some(last) if ["&&", "||", "?", ":"].contains(&last.text) => last.end(),
+        Some(_) => return None,
+        None => open,
+    };
+    let part = &code[from..end];
+    let from = from + part.len() - part.trim_start().len();
+    let to = from + part.trim().len();
+    (from < to).then_some((from, to))
+}
+
+/// A constant with its string in a comment, given to a `const char *`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Given {
+    pub line: usize,
+    /// Where its `&g_` starts.
+    pub start: usize,
+    pub address: u64,
+}
+
 impl Context<'_> {
+    /// Whether `ty` is `float` or `double`.
+    fn is_number(&self, ty: &Ty) -> bool {
+        matches!(
+            self.strip(ty),
+            Ty::Base {
+                encoding: Encoding::Float,
+                ..
+            }
+        )
+    }
+
+    /// Whether `ty` is a pointer to `const char`, or a typedef of one.
+    fn points_to_const_char(&self, ty: &Ty) -> bool {
+        let Ty::Pointer { mut to, .. } = self.strip(ty) else {
+            return false;
+        };
+        let mut fixed = false;
+        for _ in 0..32 {
+            to = match *to {
+                Ty::Qualified { ty, is_const, .. } => {
+                    fixed |= is_const;
+                    ty
+                }
+                other => {
+                    let next = self.strip(&other);
+                    let same = matches!(
+                        next,
+                        Ty::Base {
+                            encoding: Encoding::SignedChar,
+                            size: 1,
+                            ..
+                        }
+                    );
+                    return fixed && same;
+                }
+            };
+        }
+        false
+    }
+
+    /// Keeps the constant in `span`, whose comment has the string there, which
+    /// `parameter` takes. A call that may be told of more bytes than the string
+    /// has takes no literal.
+    fn given_string(
+        &self,
+        text: &str,
+        span: (usize, usize),
+        parameter: &Ty,
+        (arguments, signature): (&[(usize, usize)], &Signature),
+    ) {
+        let Some(line) = self.line_index else {
+            return;
+        };
+        if !self.neighbours.is_some_and(|world| world.readable())
+            || self.abi.name != "win64"
+            || arguments.len() != signature.params.len()
+            || !self.points_to_const_char(parameter)
+        {
+            return;
+        }
+        let (from, to) = bare(text, span);
+        let Some(address) = placeholder(&text[from..to]) else {
+            return;
+        };
+        let Some(literal) = self.text_there(address) else {
+            return;
+        };
+        if !text[to..].starts_with(&format!(" /* {literal} */")) {
+            return;
+        }
+        let Some((bytes, _)) =
+            (self.neighbours).and_then(|world| world.string_at(address, literals::BESIDE_BYTES))
+        else {
+            return;
+        };
+        let Some(length) = bytes.iter().position(|&byte| byte == 0) else {
+            return;
+        };
+        // A number that is not known, or text behind the NUL where no literal
+        // starts: `list("ab\0cd\0")`.
+        let mut counts = Vec::new();
+        for (&argument, (_, ty)) in arguments.iter().zip(&signature.params) {
+            if argument == span || matches!(self.strip(ty), Ty::Pointer { .. }) {
+                continue;
+            }
+            let (from, to) = bare(text, argument);
+            let value = &text[from..to];
+            let value = value.rsplit("*/ ").next().unwrap_or(value);
+            match literal_value(value) {
+                Some(count) => counts.push(count),
+                None if ["true", "false"].contains(&value) || self.is_number(ty) => {}
+                None => return,
+            }
+        }
+        let behind = bytes[length..].iter().position(|&byte| byte != 0);
+        let inside =
+            behind.is_some_and(|behind| !(address + (length + behind) as u64).is_multiple_of(4));
+        let whole = bytes.len() < literals::BESIDE_BYTES;
+        if inside || literals::goes_on(&bytes, (length + 1, 1), address, (whole, false), &counts) {
+            return;
+        }
+        let start = to - text[from..to].len() + text[from..to].find('&').unwrap_or(0);
+        self.given_strings.borrow_mut().push(Given {
+            line,
+            start,
+            address,
+        });
+    }
+
+    /// Shows a string the function gives to a `const char *` and compares a
+    /// value with as the literal in both places. A comparison alone keeps the
+    /// address: `p != a + 4` is one with the end of `a`, and with what the linker
+    /// put behind it. So is every use where
+    ///
+    /// * another use of the address is neither of the two;
+    /// * an object the set names ends there, or the set may not name them all;
+    /// * what is compared is computed by a sum anywhere in the function, or its
+    ///   variable has its address taken.
+    pub(super) fn compared_strings(
+        &self,
+        lines: &[SourceLine],
+        places: &[Vec<own::Place>],
+        edits: &mut [Vec<LineEdit>],
+    ) {
+        let given = self.given_strings.take();
+        if given.is_empty() || !globals::names_every(self.set) {
+            return;
+        }
+        let mut addresses: Vec<u64> = given.iter().map(|given| given.address).collect();
+        addresses.sort_unstable();
+        addresses.dedup();
+        let codes: Vec<Option<String>> = (lines.iter())
+            .map(|line| operand::code(&line.text))
+            .collect();
+        for address in addresses {
+            let changed = self.compared_string(address, lines, &codes, places, &given, edits);
+            for (index, edited) in changed.unwrap_or_default() {
+                edits[index] = edited;
+            }
+        }
+    }
+
+    /// The edits of each line that has the `address`; None where it stays.
+    fn compared_string(
+        &self,
+        address: u64,
+        lines: &[SourceLine],
+        codes: &[Option<String>],
+        places: &[Vec<own::Place>],
+        given: &[Given],
+        edits: &[Vec<LineEdit>],
+    ) -> Option<Vec<(usize, Vec<LineEdit>)>> {
+        const CAST: &str = "(uint64_t)";
+        let literal = self.text_there(address)?;
+        if self.enclosing(address.checked_sub(1)?).is_some() {
+            return None;
+        }
+        let name = format!("&g_{address:x}");
+        let comment = format!(" /* {literal} */");
+        let mut out = Vec::new();
+        let mut compares = false;
+        for (index, line) in lines.iter().enumerate() {
+            let text = line.text.as_str();
+            // Also a line that names it without its address taken.
+            if !text.contains(&name[1..]) || text.trim_start().starts_with("//") {
+                continue;
+            }
+            let code = codes[index].as_deref()?;
+            let mut edited = edits[index].clone();
+            for (at, _) in code.match_indices(&name[1..]) {
+                if code[at + name.len() - 1..]
+                    .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    continue;
+                }
+                let start = at
+                    .checked_sub(1)
+                    .filter(|&at| code[at..].starts_with('&'))?;
+                let end = start + name.len();
+                if !text[end..].starts_with(&comment) {
+                    return None;
+                }
+                let end = end + comment.len();
+                let cast = code[..start].ends_with(CAST);
+                let from = start - if cast { CAST.len() } else { 0 };
+                if (given.iter()).any(|given| (given.line, given.start) == (index, start)) {
+                    let shown = literal.clone();
+                    own::replace(&mut edited, text, from, end, shown, "string").then_some(())?;
+                    continue;
+                }
+                let before = &code[..from];
+                let operator = [" == ", " != "]
+                    .iter()
+                    .find(|sign| before.ends_with(**sign))?;
+                let after = code[end..].trim_start();
+                [")", "&& ", "|| ", "? ", ": "]
+                    .iter()
+                    .any(|next| after.starts_with(next))
+                    .then_some(())?;
+                let value = compared(code, from - operator.len())?;
+                self.stands_still(&code[value.0..value.1], codes)
+                    .then_some(())?;
+                // A pointer the text declares as one is compared as one.
+                let pointer = (places[index].iter()).any(|place| {
+                    (place.start, place.end) == value && self.points_to_char(&place.ty)
+                }) || self.own_declaration(&code[value.0..value.1])
+                    && (self.vars.get(&code[value.0..value.1]))
+                        .is_some_and(|var| self.points_to_char(&var.ty));
+                let cast = if pointer { "" } else { CAST };
+                let shown = format!("{cast}{literal}");
+                own::replace(&mut edited, text, from, end, shown, "string").then_some(())?;
+                compares = true;
+            }
+            out.push((index, edited));
+        }
+        compares.then_some(out)
+    }
+
+    /// Whether no line gives `value`, or a variable it is a copy of, the result
+    /// of a sum, as a pointer that is moved over an array.
+    fn stands_still(&self, value: &str, codes: &[Option<String>]) -> bool {
+        let mut names = Vec::new();
+        if sums(value, &mut names) {
+            return false;
+        }
+        names.push(value.to_owned());
+        let mut at = 0;
+        while let Some(name) = names.get(at).cloned() {
+            at += 1;
+            if names[..at - 1].contains(&name) {
+                continue;
+            }
+            if names.len() > 256 {
+                return false;
+            }
+            for code in codes {
+                let Some(code) = code.as_deref() else {
+                    return false;
+                };
+                if !code.contains(&name) {
+                    continue;
+                }
+                let taken = code.match_indices(&name).any(|(at, _)| {
+                    code[..at].ends_with('&')
+                        && !code[..at].ends_with("&&")
+                        && !code[at + name.len()..]
+                            .starts_with(|c: char| c.is_ascii_alphanumeric() || "_[.-".contains(c))
+                });
+                if taken {
+                    return false;
+                }
+                let values = (stores(code).into_iter())
+                    .map(|store| (store.place, store.value, store.operator == "="))
+                    .chain(
+                        own::moves(code)
+                            .into_iter()
+                            .map(|step| (step.place, step.value, true)),
+                    );
+                for (place, value, plain) in values {
+                    if code[place.0..place.1].trim() == name
+                        && (!plain || sums(&code[value.0..value.1], &mut names))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Whether `ty` is a pointer to plain `char`, `const` or not.
     fn points_to_char(&self, ty: &Ty) -> bool {
         let Ty::Pointer { to, .. } = self.strip(ty) else {
@@ -303,6 +670,7 @@ impl Context<'_> {
                 own::replace(out, text, from, to + said.len(), literal, "string");
                 continue;
             }
+            self.given_string(text, span, ty, (&spans, signature));
             self.strings_of(text, span, false, out);
         }
         // After the `...` of a function, what its format reads as `%s`.
