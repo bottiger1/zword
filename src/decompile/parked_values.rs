@@ -64,7 +64,10 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
-use super::calls::{CalleeSource, entry_stack_offset_through as entry_stack_offset};
+use super::calls::{
+    CalleeSource, MAX_STACK_ARGUMENTS, PAST_STACK_ARGUMENTS,
+    entry_stack_offset_through as entry_stack_offset,
+};
 use super::condense_alias::Aliasing;
 use super::hir::{
     ArgLoc, CallSite, Class, Function, Insn, IntrinsicDef, Op, RetLoc, Target, Terminator, ValueId,
@@ -1370,6 +1373,12 @@ fn mark_arguments(search: &Search, slots: &mut [Slot], callees: &dyn CalleeSourc
             }
             let index = ((slot.at - first) / 8) as u32;
             let taken = match reads {
+                Some((reads, _))
+                    if index as usize >= MAX_STACK_ARGUMENTS
+                        && reads & PAST_STACK_ARGUMENTS != 0 =>
+                {
+                    Taken::Unknown
+                }
                 Some((reads, _)) if index < 32 && reads & (1 << index) != 0 => Taken::Read,
                 Some((_, false)) if index < 32 => continue,
                 _ => Taken::Unknown,

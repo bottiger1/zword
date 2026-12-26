@@ -52,8 +52,8 @@ use crate::ssa::Variable;
 
 use super::argument_losses;
 use super::calls::{
-    Held, MAX_STACK_ARGUMENTS, PartKind, PartOwner, argument_registers, incoming_stack_base,
-    stack_argument_slot_bytes, stack_pointer,
+    Held, MAX_STACK_ARGUMENTS, PAST_STACK_ARGUMENTS, PartKind, PartOwner, argument_registers,
+    incoming_stack_base, stack_argument_slot_bytes, stack_pointer,
 };
 use super::hir::{ArgLoc, Function, Op, RetLoc, Target, Terminator, ValueId};
 use super::library_types::{BodyReturn, BodySignature};
@@ -2395,6 +2395,18 @@ fn stack_reads(function: &Function, convention: CallConvention) -> (u32, u32, [u
         {
             parts |= 1 << (relative / word);
         }
+        // Past the slots of the mask.
+        if relative / word >= MAX_STACK_ARGUMENTS as i64
+            && reads_entry_memory(
+                function,
+                &offsets,
+                mem,
+                base + relative,
+                i64::from(value.bits.div_ceil(8)),
+            )
+        {
+            fresh |= PAST_STACK_ARGUMENTS;
+        }
     }
     for value in &function.values {
         if let Op::Load { addr, .. } = &value.op
@@ -2416,6 +2428,13 @@ fn stack_reads(function: &Function, convention: CallConvention) -> (u32, u32, [u
                     }
                 }
             }
+        }
+        if let Op::Store { addr, .. } = &value.op
+            && offset_of(*addr)
+                .and_then(|at| at.checked_sub(base))
+                .is_some_and(|relative| relative / word >= MAX_STACK_ARGUMENTS as i64)
+        {
+            stored |= PAST_STACK_ARGUMENTS;
         }
         let (addr, mask) = match &value.op {
             Op::Load { addr, .. } => (*addr, &mut loaded),
@@ -2493,6 +2512,9 @@ fn unlifted_stack_reads(
             };
             let bytes = i64::from(read.bytes).max(1);
             let last = (relative + bytes - 1) / word;
+            if last >= MAX_STACK_ARGUMENTS as i64 {
+                reads.stack |= PAST_STACK_ARGUMENTS & !reads.stack_stored;
+            }
             for slot in relative / word..=last.min(MAX_STACK_ARGUMENTS as i64 - 1) {
                 let bit = 1 << slot;
                 if reads.stack_stored & bit != 0 {

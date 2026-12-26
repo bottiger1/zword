@@ -156,9 +156,9 @@ pub(in crate::decompile) fn unlocated(
 /// Whether a call with a fixed number of arguments shows fewer.
 pub(super) fn incomplete(convention: Option<CallConvention>, shown: usize) -> bool {
     match convention {
-        Some(CallConvention::I386(call)) => call.stack_words.is_some_and(|words| {
-            shown < call.kind.argument_registers().len() + usize::from(words).min(MAX_STACK_WORDS)
-        }),
+        Some(CallConvention::I386(call)) => call
+            .stack_words
+            .is_some_and(|words| shown < call.kind.argument_registers().len() + usize::from(words)),
         _ => false,
     }
 }

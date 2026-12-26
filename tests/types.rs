@@ -7137,3 +7137,61 @@ fn a_value_whose_lanes_are_read_one_by_one_is_assigned_before() {
         }
     }
 }
+
+/// `typed_strides`: the source passes 18 and 20 numbers, and the text lists
+/// each. Of 24 it lists the first ones, and says that it stops there.
+#[test]
+fn a_call_lists_every_argument_or_says_where_it_stops() {
+    let scratch = fixtures::Scratch::new("types-many-arguments");
+    let input = scratch.0.join("in");
+    let store = scratch.0.join("store");
+    let file = |ending: &str| fixture(&format!("../typed_strides/strides.{ending}"), &input);
+    let (dll, pdb, so) = (file("dll"), file("pdb"), file("so"));
+    for (files, registers) in [(vec![dll, pdb], 4), (vec![so], 6)] {
+        let mut load = vec!["types-load"];
+        load.extend(files.iter().map(|file| file.to_str().unwrap()));
+        let loaded = run(&store, &load);
+        let id = loaded["binary_id"].as_str().unwrap();
+        for (function, count, last) in [
+            ("pass_many", 18, Some("0x76")),
+            ("pass_most", 20, Some("0x78")),
+            ("pass_more", 24, None),
+        ] {
+            let shown = run(&store, &["decompile", id, function]);
+            let text = shown["pseudocode"].as_str().unwrap();
+            let text = &text.replace("/*low 32*/ ", "");
+            let call = text.split("return").last().unwrap();
+            let start = call.find("e(0x65").or(call.find("y(0x65"));
+            let start = start.or(call.find("t(0x65")).expect(text) + 2;
+            let list = call[start..]
+                .split_once(") ")
+                .or(call[start..].split_once(");"));
+            let mut given: Vec<&str> = list.expect(text).0.split(", ").collect();
+            let known = |at: usize| format!("{:#x}", 0x65 + at);
+            let stops = given.last() == Some(&"?");
+            if stops {
+                given.pop();
+            }
+            // The last but one of all is the sum, there or in a variable.
+            for (at, argument) in given.iter().enumerate() {
+                if at + 2 != count {
+                    assert_eq!(**argument, known(at), "{at}: {text}");
+                } else {
+                    let sum = format!("k + {}", known(at));
+                    assert!(!argument.starts_with("0x") && text.contains(&sum), "{text}");
+                }
+            }
+            match last {
+                Some(last) => {
+                    assert!(!stops && given.len() == count, "{text}");
+                    assert_eq!(given.last(), Some(&last), "{text}");
+                    assert_eq!(shown["status"], "complete", "{text}");
+                }
+                None => {
+                    assert!(stops && given.len() == registers + 16, "{text}");
+                    assert_eq!(shown["status"], "partial", "{text}");
+                }
+            }
+        }
+    }
+}

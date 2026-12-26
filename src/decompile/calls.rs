@@ -33,8 +33,13 @@ use super::ssa_build::integer_return_register;
 #[path = "calls_i386.rs"]
 pub(super) mod i386;
 
-/// Most stack arguments one call shows.
-pub const MAX_STACK_ARGUMENTS: usize = 12;
+/// Most stack arguments one call shows. A call that passes more shows `?`
+/// behind them and makes the function partial. The masks of
+/// `callee_reads` hold no more than 16 slots each.
+pub const MAX_STACK_ARGUMENTS: usize = 16;
+/// In a mask of stack parameter slots a function reads: it reads one past
+/// the most a call shows.
+pub(super) const PAST_STACK_ARGUMENTS: u32 = 1 << MAX_STACK_ARGUMENTS;
 /// Stores walked back from a call while looking for its stack arguments.
 const MAX_STORE_WALK: usize = 256;
 /// Longest callee name printed.
@@ -5235,7 +5240,7 @@ fn read_stack_arguments(
     let reads = callees
         .stack_argument_reads(address, convention)
         .unwrap_or(0);
-    let wanted = (u32::BITS - reads.leading_zeros()) as usize;
+    let wanted = ((u32::BITS - reads.leading_zeros()) as usize).min(MAX_STACK_ARGUMENTS);
     if wanted == 0 {
         return args;
     }
@@ -6205,7 +6210,8 @@ fn ordered_arguments(
         (Source::Prototype, _) => count - registers.len(),
         (_, Some(most)) if !told.by_value => usize::from(most).saturating_sub(registers.len()),
         _ => MAX_STACK_ARGUMENTS,
-    };
+    }
+    .min(MAX_STACK_ARGUMENTS);
     // The slots a declaration says the call fills.
     let declared = match source {
         Source::Prototype => wanted,
@@ -6511,6 +6517,23 @@ fn further_argument_in_doubt(
     let Some(last) = shown.iter().max() else {
         return false;
     };
+    // The list ends where the slots end, and the next one was written for
+    // the call too.
+    if *last + 1 >= MAX_STACK_ARGUMENTS as i64
+        && walked_slots(
+            function,
+            site,
+            Some(frame),
+            convention,
+            MAX_STACK_ARGUMENTS + 1,
+            tail,
+            callees,
+            0,
+        )
+        .is_some_and(|walked| walked.slots.last().is_some_and(Option::is_some))
+    {
+        return true;
+    }
     // Every slot asked for as one the callee takes: whichever way the
     // argument was found, it is in the mask.
     let Some(walked) = walked_slots(
@@ -6642,7 +6665,7 @@ fn walked_slots(
     // Walk the stores that lead to the call's memory state. The walk ends
     // at the previous call, or at anything else that is not a store or a
     // join: beyond it a slot's content is not known to be for this call.
-    let wanted = wanted.min(MAX_STACK_ARGUMENTS);
+    let wanted = wanted.min(MAX_STACK_ARGUMENTS + 1);
     let taken = || match reads_address(function, site, convention) {
         // `tail_stack_arguments` already found what a jump passes there.
         _ if !site.stack.is_empty() => declared,
@@ -8372,8 +8395,17 @@ fn describe(
             && !matches!(prototype.row, ITANIUM_ONE_MORE_ROW | ITANIUM_TWO_MORE_ROW)
             && args.len() >= usize::from(prototype.parameters)
     });
-    let further =
-        !all_declared && further_argument_in_doubt(function, site, frame, &args, tail, callees);
+    let past = prototype.is_some_and(|prototype| {
+        site.convention.is_some_and(|convention| {
+            matches!(
+                convention,
+                CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
+            ) && usize::from(prototype.parameters)
+                > argument_registers(convention).len() + MAX_STACK_ARGUMENTS
+        })
+    });
+    let further = !all_declared
+        && (past || further_argument_in_doubt(function, site, frame, &args, tail, callees));
     let incomplete_arguments = explicit_call_arguments
         && (further
             || i386::incomplete(site.convention, args.len())
