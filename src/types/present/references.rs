@@ -232,7 +232,11 @@ impl Context<'_> {
             let within = if names.iter().any(|name| *name == code[from..to]) {
                 self.place(&code[from..to])
                     .and_then(|own| self.referred(&own))
-                    .and_then(|own| self.at_start(&own, &ty, false, 0))
+                    .and_then(|own| {
+                        let within = self.at_start(&own, &ty, false, 0)?;
+                        (within.is_empty() || self.as_constant(&own, &within, &ty))
+                            .then_some(within)
+                    })
             } else {
                 self.call_object(&calls, line, &shown, &code, (from, to), &ty)
             };
@@ -472,6 +476,7 @@ impl Context<'_> {
         if single
             && let Some(place) = value.strip_prefix('&')
             && let Some(object) = self.object_from(place, ty, bases)
+            && (bases || object == place || self.names_constant(&object, ty))
         {
             let (first, kept) = match object.strip_prefix('*') {
                 Some(pointer) => ("*", pointer),
@@ -492,6 +497,7 @@ impl Context<'_> {
             && let Some(Ty::Pointer { to: object, .. }) =
                 self.place(value).map(|ty| self.strip(&ty))
             && let Some(within) = self.at_start(&object, ty, bases, 0)
+            && (bases || within.is_empty() || self.as_constant(&object, &within, ty))
         {
             // `*p`, or the member `p->m` that is at its start.
             return match within.strip_prefix('.') {
@@ -620,13 +626,65 @@ impl Context<'_> {
                 return None;
             }
             let (_, close) = operand::enclosing(code, open + 1, open + 1).ok()??;
-            (close + 1 == to).then(|| self.at_start(&returned, ty, false, 0))?
+            let within = (close + 1 == to).then(|| self.at_start(&returned, ty, false, 0))??;
+            self.as_constant(&returned, &within, ty).then_some(within)
         })
+    }
+
+    /// Whether what `within` (`.a.b`, or nothing) names of an object of type
+    /// `object` is `const` as `ty` is. Where it is not, `f(s->at.value)` may
+    /// call another function than the one that takes a `const T &`.
+    fn as_constant(&self, object: &Ty, within: &str, ty: &Ty) -> bool {
+        self.place_kept(object.clone(), within)
+            .is_some_and(|(_, constant)| constant == self.constant(ty))
+    }
+
+    /// [`Self::as_constant`] of the place `text` names: `a.b`, `*p`.
+    fn names_constant(&self, text: &str, ty: &Ty) -> bool {
+        if let Some(pointer) = text.strip_prefix('*') {
+            return matches!(
+                self.place(pointer).map(|own| self.strip(&own)),
+                Some(Ty::Pointer { to, .. }) if self.as_constant(&to, "", ty)
+            );
+        }
+        self.variable(text)
+            .is_some_and(|(own, rest)| self.as_constant(&own, rest, ty))
+    }
+
+    /// Whether an object of type `ty` is `const`, by a typedef's name too.
+    fn constant(&self, ty: &Ty) -> bool {
+        let mut ty = ty.clone();
+        for _ in 0..32 {
+            ty = match ty {
+                Ty::Qualified { is_const: true, .. } => return true,
+                Ty::Qualified { ty, .. } => *ty,
+                Ty::Array { of, .. } => *of,
+                Ty::Named {
+                    kind: DefKind::Typedef,
+                    ref name,
+                } => match self
+                    .resolvers
+                    .lookup(DefKind::Typedef, name)
+                    .and_then(|def| def.target)
+                {
+                    Some(target) => target,
+                    None => return false,
+                },
+                _ => return false,
+            };
+        }
+        false
     }
 
     /// The declared type of the variable or member `text` names in the text
     /// shown: `p`, `p->a.b[2]`.
     pub(super) fn place(&self, text: &str) -> Option<Ty> {
+        let (ty, rest) = self.variable(text)?;
+        self.place_from(ty, rest)
+    }
+
+    /// The type of the variable `text` begins with, and what follows it.
+    fn variable<'t>(&self, text: &'t str) -> Option<(Ty, &'t str)> {
         let length = text.bytes().take_while(|&b| word(b.into())).count();
         let (name, rest) = text.split_at(length);
         let mut found = self
@@ -637,20 +695,31 @@ impl Context<'_> {
         if found.next().is_some() {
             return None;
         }
-        self.place_from(ty, rest)
+        Some((ty, rest))
     }
 
     /// The type of what `rest` (`->a.b[2]`) names of an object of type `ty`.
-    pub(super) fn place_from(&self, mut ty: Ty, mut rest: &str) -> Option<Ty> {
+    pub(super) fn place_from(&self, ty: Ty, rest: &str) -> Option<Ty> {
+        self.place_kept(ty, rest).map(|(ty, _)| ty)
+    }
+
+    /// [`Self::place_from`], and whether that is `const`, by its own type or
+    /// as a part of what is.
+    fn place_kept(&self, mut ty: Ty, mut rest: &str) -> Option<(Ty, bool)> {
         let word = |b: u8| word(b.into());
+        let mut constant = self.constant(&ty);
         while !rest.is_empty() {
             if rest.starts_with('[') {
                 let close = operand::enclosing(rest, 1, 1).ok()??.1;
                 ty = match self.strip(&ty) {
                     Ty::Array { of, .. } => *of,
-                    Ty::Pointer { to, .. } => *to,
+                    Ty::Pointer { to, .. } => {
+                        constant = false;
+                        *to
+                    }
                     _ => return None,
                 };
+                constant |= self.constant(&ty);
                 rest = &rest[close + 1..];
                 continue;
             }
@@ -659,6 +728,7 @@ impl Context<'_> {
                     return None;
                 };
                 ty = *to;
+                constant = self.constant(&ty);
                 rest = after;
             } else {
                 rest = rest.strip_prefix('.')?;
@@ -666,9 +736,10 @@ impl Context<'_> {
             let length = rest.bytes().take_while(|&b| word(b)).count();
             let member = self.member_named(&self.aggregate(&ty)?, &rest[..length], 0)?;
             ty = member;
+            constant |= self.constant(&ty);
             rest = &rest[length..];
         }
-        Some(ty)
+        Some((ty, constant))
     }
 
     /// The type of the member of `def` called `name`, or of the one base
