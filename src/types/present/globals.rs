@@ -248,16 +248,6 @@ fn names(set: &AnnotationSet) -> Arc<Names> {
     })
 }
 
-/// Whether the function at `address` has a name no other function or variable
-/// of the set has: no overload is known.
-pub(super) fn one_of_its_name(set: &AnnotationSet, address: u64) -> bool {
-    let name = match names_by_entry(set).get(&address) {
-        Some((name, _)) => Some(crate::ident::display(name).into_owned()),
-        None => public_function(set, address),
-    };
-    name.is_some_and(|name| !names(set).shared.contains_key(&name))
-}
-
 /// What a text says that has `&name` of data only a public symbol names.
 pub(super) const UNSIZED_DATA: &str = "sizes of data are not known (public symbols only): \
      &name may also be the end of the object before it";
