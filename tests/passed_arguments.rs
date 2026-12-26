@@ -220,9 +220,29 @@ fn a_number_read_in_memory_is_an_argument() {
     // System V: the ninth number, `movsd [rsp], xmm1` before the call.
     let gcc = Fixture::of("passed_arguments", "stacked_gcc.so").text("passes_ninth", &[]);
     assert!(
-        gcc.contains("// partial: stack argument of a call is not rendered (at 0x1095)"),
+        gcc.contains("// partial: stack argument of a call is not rendered (at 0x10d5)"),
         "{gcc}"
     );
+}
+
+/// A table above the argument slots indexed by a number that may be negative,
+/// as far as the code says: the callee reads the five slots, and the last
+/// store in each is its argument. Where a store through the index stands
+/// between, only the slot stored after it is known.
+#[test]
+fn stack_arguments_below_an_indexed_table_are_shown() {
+    let msvc = Fixture::of("passed_arguments", "stacked.dll");
+    let first = ", 0x20, /*low 32*/ 0x202400b, ";
+    let all = "r8, /*float*/ 100.0f /* 0x180002140 */, /*low 32*/ 7, ";
+    let known = format!("{first}{all}");
+    msvc.check("passes_beside_table", &[&known], &[&known]);
+    for view in [&[][..], &["--readable"]] {
+        let text = msvc.text("passes_beside_table", view);
+        assert!(!text.contains("// partial"), "{text}");
+        let text = msvc.text("passes_after_a_store", view);
+        assert!(text.contains(&format!("{first}?)")), "{text}");
+        assert!(text.contains("// partial: stack argument"), "{text}");
+    }
 }
 
 /// The declaration of a library function says which registers it takes, in
