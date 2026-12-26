@@ -8917,7 +8917,10 @@ fn one_call_tools_leave_saved_artifacts_and_their_ids_byte_identical() {
                 || name == "quick-references-v4.zwi"
                 || (name.starts_with("strings-") && name.ends_with(".bin"))
                 || path.starts_with("path-cache/")
-                || (path.contains("/classes/v1/") && !path.contains("/classes/v1/tmp/")),
+                || (path.contains("/classes/v1/") && !path.contains("/classes/v1/tmp/"))
+                // Written by the first open more than two seconds after the
+                // import (`snapshot_verify::RACY_WINDOW`): on a busy host.
+                || name == "input.bin.verify",
             "unexpected new file {path}"
         );
     }
