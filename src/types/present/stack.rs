@@ -234,14 +234,22 @@ impl Context<'_> {
             counted: false,
         };
         match ty {
-            Ty::Array { .. } => self.object_member(ty, 0, "", 0, &mut out),
-            _ => self.object_members(ty, 0, "", 0, &mut out),
+            Ty::Array { .. } => self.object_member(ty, 0, ("", false), 0, &mut out),
+            _ => self.object_members(ty, 0, ("", false), 0, &mut out),
         }
         out.shared = overlaps(std::mem::take(&mut out.shared));
         Some(out)
     }
 
-    fn object_members(&self, ty: &Ty, at: i64, path: &str, depth: usize, out: &mut ObjectType) {
+    /// `held`: they are of a `const` or `volatile` object.
+    fn object_members(
+        &self,
+        ty: &Ty,
+        at: i64,
+        (path, held): (&str, bool),
+        depth: usize,
+        out: &mut ObjectType,
+    ) {
         let Some(def) = self.aggregate(ty).filter(|_| depth < 16) else {
             self.unread(ty, at, out);
             return;
@@ -262,7 +270,7 @@ impl Context<'_> {
                 ("", name) => name.to_owned(),
                 (path, name) => format!("{path}.{name}"),
             };
-            self.object_member(&field.ty, offset, &name, depth, out);
+            self.object_member(&field.ty, offset, (&name, held), depth, out);
         }
     }
 
@@ -274,7 +282,15 @@ impl Context<'_> {
         out.shared.extend([(at, end), (at, end)]);
     }
 
-    fn object_member(&self, ty: &Ty, at: i64, name: &str, depth: usize, out: &mut ObjectType) {
+    fn object_member(
+        &self,
+        ty: &Ty,
+        at: i64,
+        (name, held): (&str, bool),
+        depth: usize,
+        out: &mut ObjectType,
+    ) {
+        let held = held || self.qualifiers(ty) != Some((false, false));
         let ty = self.strip(ty);
         let scalar = |spelled: String, enumeration: bool| {
             Some(Scalar {
@@ -282,6 +298,7 @@ impl Context<'_> {
                 spelled,
                 bytes: i64::try_from(self.size_of(&ty)?).ok()?,
                 enumeration,
+                qualified: held,
             })
         };
         let found = match &ty {
@@ -317,7 +334,7 @@ impl Context<'_> {
                     out.parts
                         .push((at, c::render(&ty, "").trim().to_owned(), name.to_owned()));
                 }
-                self.object_members(&ty, at, name, depth + 1, out);
+                self.object_members(&ty, at, (name, held), depth + 1, out);
                 return;
             }
             Ty::Array {
@@ -336,7 +353,13 @@ impl Context<'_> {
                     else {
                         return;
                     };
-                    self.object_member(of, place, &format!("{name}[{index}]"), depth + 1, out);
+                    self.object_member(
+                        of,
+                        place,
+                        (&format!("{name}[{index}]"), held),
+                        depth + 1,
+                        out,
+                    );
                 }
                 return;
             }

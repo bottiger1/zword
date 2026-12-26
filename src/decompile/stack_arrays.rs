@@ -1351,6 +1351,7 @@ fn array(
                         spelled: spelled.clone(),
                         bytes,
                         enumeration: false,
+                        qualified: false,
                     },
                 )
             })
