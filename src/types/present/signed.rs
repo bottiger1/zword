@@ -28,10 +28,32 @@ struct Said<'c, 'a> {
 impl signs::Places for Said<'_, '_> {
     fn place(&self, text: &str) -> Option<Type> {
         let ty = self.typed(text)?;
-        self.context
-            .place(text)
-            .or(Some(ty))
-            .map(|ty| self.context.said(&ty))
+        let ty = self.context.place(text).unwrap_or(ty);
+        Some(match text.ends_with(')') {
+            true => self.context.said_of_result(&ty),
+            false => self.context.said(&ty),
+        })
+    }
+
+    fn overloaded(&self, text: &str) -> bool {
+        let table = format!("{}->", virtuals::TABLE);
+        let found = text.rsplit_once(table.as_str()).and_then(|(path, call)| {
+            let open = call.find('(')?;
+            let (_, close) = operand::enclosing(&call[open..], 1, 1).ok()??;
+            (open + close + 1 == call.len()).then(|| {
+                Some(
+                    self.context
+                        .virtual_results(&self.class(path)?, &call[..open]),
+                )
+            })?
+        });
+        let long = Type::Int(Int {
+            bits: 64,
+            signed: true,
+        });
+        found.is_some_and(|results| {
+            (results.iter()).any(|result| self.context.said_of_result(result) == long)
+        })
     }
 
     fn argument(&self, line: usize, at: usize, index: usize, count: usize) -> Option<Type> {
@@ -50,7 +72,8 @@ impl signs::Places for Said<'_, '_> {
 }
 
 impl Said<'_, '_> {
-    /// The type of `p->a[i].b`, `g.a`, `f(x)->a` and `((struct s *)v1)->a`.
+    /// The type of `p->a[i].b`, `g.a`, `f(x)->a`, `((struct s *)v1)->a`,
+    /// `p->hook(x)`, `(*hook)(x)` and `p->__vftable->name(p, x)`.
     fn typed(&self, text: &str) -> Option<Ty> {
         if let Some(ty) = self.context.place(text) {
             return Some(ty);
@@ -58,13 +81,22 @@ impl Said<'_, '_> {
         if text.starts_with('(') {
             let close = operand::enclosing(text, 1, 1).ok()??.1;
             let inner = text[1..close].trim();
+            if let Some(pointer) = inner.strip_prefix('*') {
+                if !operand::operators(inner, 0, inner.len()).is_empty() {
+                    return None;
+                }
+                // Calling a function and calling what points to it is one.
+                let ty = self.typed(pointer.trim())?;
+                let rest = &text[close + 1..];
+                return rest.starts_with('(').then(|| self.reached(ty, rest))?;
+            }
             let (open, to) = operand::enclosing(inner, 1, 1).ok()??;
             if open != 0 || !operand::operators(inner, 0, inner.len()).is_empty() {
                 return None;
             }
             let ty =
                 c::parse_type(&inner[1..to], &self.context.abi, &self.context.resolvers).ok()?;
-            return self.context.place_from(ty, &text[close + 1..]);
+            return self.reached(ty, &text[close + 1..]);
         }
         let end = text
             .find(['(', '[', '.'])
@@ -73,6 +105,14 @@ impl Said<'_, '_> {
             .min()
             .unwrap_or(text.len());
         let (name, rest) = text.split_at(end);
+        if rest.starts_with('(') && !self.callees.contains_key(name) {
+            // `hook(x)`: a variable, a parameter or a global.
+            let ty = self
+                .context
+                .place(name)
+                .or_else(|| self.roots.get(name).cloned())?;
+            return self.reached(ty, rest);
+        }
         if rest.starts_with('(') {
             let close = operand::enclosing(rest, 1, 1).ok()??.1;
             let after = &rest[close + 1..];
@@ -81,17 +121,11 @@ impl Said<'_, '_> {
             if self.context.result_differs(callee) {
                 return None;
             }
-            let ty = match self.context.callee_signature(callee)?.ret? {
-                Ty::Pointer {
-                    to,
-                    reference: true,
-                    ..
-                } => *to,
-                ty => ty,
-            };
-            return self.context.place_from(ty, after);
+            let ty = object(self.context.callee_signature(callee)?.ret?);
+            return self.reached(ty, after);
         }
-        let ty = match self.roots.get(name)? {
+        let place = self.context.place(name);
+        let ty = match place.as_ref().or_else(|| self.roots.get(name))? {
             // `value.count` of a `const struct rec &value`.
             Ty::Pointer {
                 to,
@@ -100,11 +134,108 @@ impl Said<'_, '_> {
             } if rest.starts_with('.') => (**to).clone(),
             ty => ty.clone(),
         };
-        self.context.place_from(ty, rest)
+        self.reached(ty, rest)
+    }
+
+    /// The type of what `rest` names of an object of type `ty`, as
+    /// `Context::place_from`, and through calls of pointers to functions and
+    /// of the virtual functions the class declares.
+    fn reached(&self, ty: Ty, rest: &str) -> Option<Ty> {
+        let Some(open) = Self::first_call(rest) else {
+            return self.context.place_from(ty, rest);
+        };
+        let close = operand::enclosing(&rest[open..], 1, 1).ok()??.1;
+        let callee = &rest[..open];
+        let table = format!("{}->", virtuals::TABLE);
+        let result = if let Some((path, name)) = callee.rsplit_once(table.as_str()) {
+            let class = self.class_of(path, |path| self.context.place_from(ty.clone(), path))?;
+            let mut results = self.context.virtual_results(&class, name).into_iter();
+            let result = results.next()?;
+            // Overloads of one name need not return one type.
+            results.all(|other| other == result).then_some(result)?
+        } else {
+            let pointer = self.context.place_from(ty, callee)?;
+            let function = match self.context.strip(&pointer) {
+                Ty::Pointer { to, .. } => self.context.strip(&to),
+                ty => ty,
+            };
+            let Ty::Function(signature) = function else {
+                return None;
+            };
+            signature.ret?
+        };
+        self.reached(object(result), &rest[open + close + 1..])
+    }
+
+    /// The class of the object `path` of `path->__vftable` or
+    /// `path.__vftable` leads to.
+    fn class(&self, path: &str) -> Option<Ty> {
+        self.class_of(path, |path| self.typed(path))
+    }
+
+    fn class_of(&self, path: &str, typed: impl Fn(&str) -> Option<Ty>) -> Option<Ty> {
+        let Some(pointer) = path.strip_suffix("->") else {
+            return typed(path.strip_suffix('.')?);
+        };
+        match self.context.strip(&typed(pointer)?) {
+            Ty::Pointer { to, .. } => Some(*to),
+            _ => None,
+        }
+    }
+
+    /// Where the first `(` of `rest` is that stands in no subscript.
+    fn first_call(rest: &str) -> Option<usize> {
+        let mut depth = 0usize;
+        rest.bytes().position(|byte| {
+            match byte {
+                b'[' => depth += 1,
+                b']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            byte == b'(' && depth == 0
+        })
+    }
+}
+
+/// What a value of the type `ty` names: the object a reference is of.
+fn object(ty: Ty) -> Ty {
+    match ty {
+        Ty::Pointer {
+            to,
+            reference: true,
+            ..
+        } => *to,
+        ty => ty,
     }
 }
 
 impl Context<'_> {
+    /// What a call that returns `ty` is: all of the register, whatever the
+    /// constants of an enumeration are called.
+    fn said_of_result(&self, ty: &Ty) -> Type {
+        match (self.said(ty), self.wide_enum(ty)) {
+            (Type::Other, Some(signed)) => Type::Int(Int { bits: 64, signed }),
+            (said, _) => said,
+        }
+    }
+
+    /// Whether an enumeration of 64 bits is one of signed numbers; None for
+    /// another type.
+    fn wide_enum(&self, ty: &Ty) -> Option<bool> {
+        let Ty::Named {
+            kind: DefKind::Enum,
+            name,
+        } = self.strip(ty)
+        else {
+            return None;
+        };
+        let of = self.resolvers.lookup(DefKind::Enum, &name)?.target?;
+        match self.said(&of) {
+            Type::Int(Int { bits: 64, signed }) => Some(signed),
+            _ => None,
+        }
+    }
+
     fn said(&self, ty: &Ty) -> Type {
         match self.strip(ty) {
             Ty::Base { encoding, size, .. } => {

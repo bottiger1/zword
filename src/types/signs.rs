@@ -133,6 +133,11 @@ fn spelled(spelling: &str) -> Type {
 pub(crate) trait Places {
     /// The type of the member or global `text` names.
     fn place(&self, text: &str) -> Option<Type>;
+    /// Whether `text` calls one of several functions of one name, some of
+    /// which return a signed 64-bit integer and some another type.
+    fn overloaded(&self, _text: &str) -> bool {
+        false
+    }
     /// The type the callee named up to `at` of the line `line` takes the
     /// argument `index` of `count` as.
     fn argument(&self, line: usize, at: usize, index: usize, count: usize) -> Option<Type>;
@@ -571,6 +576,16 @@ impl Reader<'_> {
             signed: false,
         };
         let called = code.ends_with(')');
+        // `v->at(x) > 9` has to say which it is, and `(int64_t)v->at(x)` does.
+        let overloaded = ty == Type::Other && called && self.places.overloaded(code);
+        let converted = self.code[..from].ends_with("_t)");
+        let ty = match overloaded {
+            true => Type::Int(Int {
+                signed: !converted,
+                ..register
+            }),
+            false => ty,
+        };
         let node = self.add(from, to, Kind::Path(parts), ty);
         if let Type::Int(
             int @ Int {
