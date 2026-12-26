@@ -2827,8 +2827,15 @@ pub(crate) fn rendered(function: &Function, calls: &CallTable, abi: Abi) -> Site
 
 /// Drop the floating-point issues of the places the recovered text shows
 /// (see [`rendered`]). `function` carries the issues [`report`] gave it
-/// from the same `ir`.
-pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTable, abi: Abi) {
+/// from the same `ir`. With `reached` a call no path reaches has none: the
+/// text does not make it.
+pub(crate) fn discharge(
+    ir: &FunctionIr,
+    function: &mut Function,
+    calls: &CallTable,
+    abi: Abi,
+    reached: bool,
+) {
     // Issues that did not fit were only counted: which ones is not known.
     if function.omitted_issues > 0 {
         return;
@@ -2851,7 +2858,14 @@ pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTa
     // Nor one past the numbers its symbols say it takes.
     let past = masked(|call| call.float_past);
     let alone = function.rax_result == Some(super::return_type::RaxResult::Alone);
-    if shown.is_empty() && untouched.is_empty() && past.is_empty() && !alone {
+    let never = super::hir::Fate::Eliminated {
+        reason: super::hir::Elimination::NeverExecuted,
+    };
+    let gone: BTreeSet<u64> = (function.insns.iter())
+        .filter(|insn| reached && insn.fate == never)
+        .map(|insn| insn.address)
+        .collect();
+    if shown.is_empty() && untouched.is_empty() && past.is_empty() && !alone && gone.is_empty() {
         return;
     }
     // A place the text shows needs nothing more. A register an
@@ -2869,6 +2883,7 @@ pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTa
     let withheld = masked(|call| call.float_withheld);
     let remaining: Vec<Issue> = hidden(ir, &Sites::NONE, abi)
         .iter()
+        .filter(|entry| !gone.contains(&entry.site))
         .filter(|entry| match entry.kind {
             // Nor is a value the code read already a result where RAX is
             // set for the return alone.

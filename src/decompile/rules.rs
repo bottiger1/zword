@@ -233,9 +233,12 @@ pub const XOR_SIGN: RuleId = 129;
 pub const UNSIGNED_CONVERSION: RuleId = 130;
 /// Bits only one side of an `|` can have.
 pub const EXTRACT_PARTS: RuleId = 131;
+/// The test of a branch that every way to it has settled
+/// (`settled_tests`).
+pub const SETTLED_TEST: RuleId = 132;
 
 /// One past the largest rule identifier.
-pub const RULE_ID_LIMIT: usize = 132;
+pub const RULE_ID_LIMIT: usize = 133;
 
 macro_rules! rule {
     ($id:ident, $kind:ident, $apply:ident) => {
@@ -398,6 +401,7 @@ pub fn rule_name(id: RuleId) -> &'static str {
         PHI_CYCLE => "phi_cycle",
         SIGNED_REMAINDER_JOIN => "signed_remainder_join",
         UNSIGNED_CONVERSION => "unsigned_conversion",
+        SETTLED_TEST => "settled_test",
         _ => RULES
             .iter()
             .find(|rule| rule.id == id)

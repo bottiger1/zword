@@ -104,8 +104,11 @@ fn run(graph: &FunctionGraph) -> Run {
 
 /// Decompile a graph with the profile that fits its instructions.
 pub(crate) fn run_graph(graph: &FunctionGraph) -> Run {
-    let selected: &'static SemanticProfile =
-        profile::for_graph(profile::before_inferred_types(), graph);
+    run_graph_with(graph, profile::before_inferred_types())
+}
+
+pub(crate) fn run_graph_with(graph: &FunctionGraph, dispatcher: &'static SemanticProfile) -> Run {
+    let selected = profile::for_graph(dispatcher, graph);
     let options = BuildOptions {
         call_results: true,
         ..BuildOptions::default()
