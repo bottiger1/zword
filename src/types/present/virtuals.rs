@@ -107,6 +107,18 @@ impl Context<'_> {
         named
     }
 
+    /// What the virtual functions called `name` of the table an object of
+    /// the class `ty` begins with return.
+    pub(super) fn virtual_results(&self, ty: &Ty, name: &str) -> Vec<Ty> {
+        (self.table_at_start(ty, &mut { MAX_CLASSES }))
+            .into_iter()
+            .flatten()
+            .flat_map(|class| class.virtuals)
+            .filter(|function| function.name == name)
+            .map(|function| function.signature.ret())
+            .collect()
+    }
+
     /// The object in a `def` that begins at `offset` with the address of its
     /// class's virtual table, and its type; no path and no type for the `def`
     /// itself. Without the bases that begin where the object does, whose

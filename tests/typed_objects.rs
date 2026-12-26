@@ -316,6 +316,44 @@ fn an_unsigned_compare_of_a_signed_result_says_so() {
         ("carry_o2.so", "above", "((uint64_t)balance(of) > 9)"),
         ("carry_o2.so", "within", "((uint64_t)balance(of) - 3 < 7)"),
         ("carry_o2.so", "few", "(balance(of) <= 9)"),
+        // A virtual function, a pointer to a function, an enumeration.
+        (
+            "carry_o1.dll",
+            "account_above",
+            "return (uint64_t)of->__vftable->sum(of, by) > 9;",
+        ),
+        (
+            "carry_o1.dll",
+            "account_more",
+            "return of->__vftable->sum(of, by) > 9;",
+        ),
+        (
+            "carry_o1.dll",
+            "account_mark",
+            "return (int64_t)of->__vftable->mark(of, by) > 9;",
+        ),
+        // `at(int)` returns a signed number and `at(char)` does not.
+        (
+            "carry_o1.dll",
+            "purse_above",
+            "return (uint64_t)of->__vftable->at(of, by) > 9;",
+        ),
+        (
+            "carry_o1.dll",
+            "purse_more",
+            "return (int64_t)of->__vftable->at(of, by) > 9;",
+        ),
+        (
+            "carry_o1.dll",
+            "purse_part",
+            "return (uint64_t)of->__vftable->at(of, by) > 9;",
+        ),
+        ("carry_o1.dll", "hook_above", "return (uint64_t)(*hook)("),
+        ("carry_o1.dll", "hook_more", "return (*hook)("),
+        ("carry_o1.dll", "graded", "return (uint64_t)grade(of) > 5;"),
+        ("carry_o2.so", "hook_above", "return (uint64_t)(*hook)("),
+        ("carry_o2.so", "hook_more", "return (*hook)("),
+        ("carry_o2.so", "graded", "return (uint64_t)grade(of) > 5;"),
     ] {
         let text = Fixture::typed(image).text(function, &["--no-pdb", "--readable"]);
         assert!(text.contains(shown), "{image} {function}:\n{text}");
