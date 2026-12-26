@@ -230,8 +230,8 @@ struct Line {
     nodes: Vec<Node>,
     /// The expressions of the line.
     roots: Vec<(usize, Role)>,
-    /// The type of a declaration, and the names it declares.
-    declares: Option<((usize, usize), Vec<String>)>,
+    /// The type of each declaration, and the names it declares.
+    declares: Vec<((usize, usize), Vec<String>)>,
     /// Names in it that no part read here accounts for.
     unread: HashSet<String>,
 }
@@ -661,6 +661,22 @@ fn declaration(code: &str, from: usize) -> Option<(usize, Type, Vec<String>)> {
     Some((from + ty.len(), spelled(ty), names?))
 }
 
+/// The declarations of `code` from `from` on, where it is nothing but some of
+/// several types: `uint32_t v1, v2; struct T *v3;`.
+fn declarations(code: &str, from: usize) -> Option<Vec<(usize, usize, Type, Vec<String>)>> {
+    let mut at = from;
+    let mut out = Vec::new();
+    for one in code[from..].trim_end().split_inclusive("; ") {
+        let (end, ty, names) = declaration(&code[..at + one.trim_end().len()], at)?;
+        if one.contains(" = ") {
+            return None;
+        }
+        out.push((at, end, ty, names));
+        at += one.len();
+    }
+    (out.len() > 1).then_some(out)
+}
+
 /// The line `text` read as a statement.
 fn line(text: &str, names: &Names, places: &dyn Places) -> Option<Line> {
     if text.len() > MAX_LINE {
@@ -733,7 +749,7 @@ fn line(text: &str, names: &Names, places: &dyn Places) -> Option<Line> {
             let root = reader.read(inside + equals + 3, *first, 0);
             let role = Role::Given(name_at, name_at + name.len(), ty);
             out.roots.push((root, role));
-            out.declares = Some(((inside, inside + ty_end), declared));
+            out.declares.push(((inside, inside + ty_end), declared));
         } else if *first > inside {
             let root = reader.read(inside, *first, 0);
             out.roots.push((root, Role::Whole));
@@ -763,8 +779,13 @@ fn line(text: &str, names: &Names, places: &dyn Places) -> Option<Line> {
             out.roots.push((root, Role::Returned));
             covered.push((at, end));
         }
+    } else if let Some(all) = declarations(&code, at) {
+        out.declares = (all.into_iter())
+            .map(|(from, to, _, declared)| ((from, to), declared))
+            .collect();
+        covered.push((at, end));
     } else if let Some((ty_end, ty, declared)) = declaration(&code, at) {
-        out.declares = Some(((at, ty_end), declared.clone()));
+        out.declares.push(((at, ty_end), declared.clone()));
         covered.push((at, end));
         if let Some(equals) = code[at..end].find(" = ") {
             let [name] = declared.as_slice() else {
@@ -1580,7 +1601,7 @@ impl<'l> Writer<'l> {
             return None;
         }
         let mut parts: Vec<(usize, usize, Out)> = Vec::new();
-        if let Some(((from, to), names)) = &self.line.declares {
+        for ((from, to), names) in &self.line.declares {
             let now: Vec<Option<&Int>> = names.iter().map(|name| self.now.get(name)).collect();
             if let Some(Some(first)) = now.first() {
                 if now.iter().any(|now| *now != Some(first)) {
@@ -1690,7 +1711,8 @@ pub(crate) fn settle(
             None if code[at..].starts_with("extern ") => continue,
             None => &code[at..],
         };
-        if let Some((_, ty, declared)) = declaration(head, 0) {
+        let one = || declaration(head, 0).map(|(end, ty, names)| vec![(0, end, ty, names)]);
+        for (_, _, ty, declared) in declarations(head, 0).or_else(one).unwrap_or_default() {
             for name in &declared {
                 declare(name, ty);
             }
@@ -1741,14 +1763,12 @@ pub(crate) fn settle(
         bits: 32,
         signed: false,
     };
-    for line in lines.iter().flatten() {
-        if let Some((_, declared)) = &line.declares
-            && declared.iter().all(|name| {
-                names.types.get(name) == Some(&Some(Type::Int(unsigned)))
-                    && names.declared.get(name) == Some(&1)
-                    && text.parameters.iter().all(|(other, _)| other != name)
-            })
-        {
+    for (_, declared) in lines.iter().flatten().flat_map(|line| &line.declares) {
+        if declared.iter().all(|name| {
+            names.types.get(name) == Some(&Some(Type::Int(unsigned)))
+                && names.declared.get(name) == Some(&1)
+                && text.parameters.iter().all(|(other, _)| other != name)
+        }) {
             candidates.push((declared.clone(), INT, false));
         }
     }
@@ -2086,6 +2106,42 @@ mod tests {
                 "    if (v1 > 9) return 2;",
             ]
         );
+    }
+
+    /// The types applied put variables of several types on one line; each is
+    /// declared as it says, and only the group read as signed is changed.
+    #[test]
+    fn a_line_declares_the_variables_of_several_types() {
+        let body = [
+            "    v1 = (uint32_t)s->n;",
+            "    v3 = (uint32_t)s->u;",
+            "    v4 = (uint64_t)(uint32_t)((int32_t)v1 >> 31);",
+            "    v2 = at(v4);",
+            "    if ((int32_t)v1 < 3) return 1;",
+            "    return v3 / 3 + (v3 < 9);",
+        ];
+        let settled_with = |declared: &str| {
+            let mut lines = vec![declared];
+            lines.extend(body);
+            settled("int", &lines)
+        };
+        assert_eq!(
+            settled_with(
+                "    uint32_t v1; struct list<int,item<int> > *v2; uint32_t v3; uint64_t v4;"
+            ),
+            [
+                "    int32_t v1; struct list<int,item<int> > *v2; uint32_t v3; uint64_t v4;",
+                "    v1 = s->n;",
+                "    v3 = s->u;",
+                "    v4 = (uint32_t)(v1 >> 31);",
+                "    v2 = at(v4);",
+                "    if (v1 < 3) return 1;",
+                "    return v3 / 3 + (v3 < 9);",
+            ]
+        );
+        // Beside a statement it is not read: what it declares is not known.
+        let kept = settled_with("    uint32_t v1, v3; uint64_t v4; v2 = at(v4);");
+        assert_eq!(kept[3], body[2]);
     }
 
     /// A parameter the prototype declares `int` and the stored text reads
