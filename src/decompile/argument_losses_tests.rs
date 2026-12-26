@@ -213,3 +213,17 @@ fn a_guarded_call_through_a_pointer_loses_every_register() {
     // The padding between them is no function.
     assert_eq!(lost(0x1_8000_1bb2), 0);
 }
+
+/// `tests/fixtures/typed_objects/leaves_o2.dll`: MSVC gives a function that
+/// calls nothing no unwind data, so no table states where it ends. Every
+/// call runs its first block: the constructor writes RAX there (`this`, which
+/// its caller uses), `clear` stores a constant and writes no register.
+#[test]
+fn a_leaf_without_unwind_data_loses_what_its_first_block_writes() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/typed_objects/leaves_o2.dll");
+    let image = Image::open(&path).unwrap();
+    let lost = |address| over_call(&image, address, CallConvention::MicrosoftX64);
+    assert_eq!(lost(0x1_8000_1000), RESULT);
+    assert_eq!(lost(0x1_8000_1020), 0);
+}

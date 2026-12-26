@@ -11,6 +11,8 @@ ever run. SHA-256:
 
 | File | SHA-256 |
 |---|---|
+| `leaves_o2.dll` | `f0d190380025104d84b23d574165351bfea21cf74ef3347634e5f8b7410f5acc` |
+| `leaves_o2.pdb` | `eb94907f1f23a5a89034a1af9885510ab148cbf2134c560612e6c1e5dbd1e741` |
 | `mirrors_o2.dll` | `c008a77356003ff7602fad0b18320a878971d0d49592629ce0f6a43ce664cff3` |
 | `mirrors_o2.pdb` | `46da4968409faac2730850f93a27346bde669e37f3b3a74125b2ade47e8f2d34` |
 | `notes_o2.dll` | `760ee6d64afead7540aecd9d1e4479bcbb56e6a846230d21811909e8fe078896` |

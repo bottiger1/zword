@@ -7,7 +7,7 @@
 # notes_o{d,2}.dll and .pdb: notes.cpp with debug information and notes_lib.cpp
 # without, by the same compiler.
 # mirrors_o2.dll and .pdb: mirrors.cpp by the same compiler; waits_o2: waits.cpp;
-# once_o{d,2}: once.cpp, and once_o2.so by g++.
+# once_o{d,2}: once.cpp, and once_o2.so by g++. leaves_o2: leaves.cpp.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here"
@@ -21,6 +21,10 @@ cl /nologo /c /O2 /GS- /Z7 /Brepro /TP mirrors.cpp
 link /nologo /DLL /NOENTRY /NODEFAULTLIB /DEBUG:FULL /INCREMENTAL:NO /OPT:NOICF /OPT:REF \
     /Brepro /PDB:mirrors_o2.pdb /PDBALTPATH:mirrors_o2.pdb /OUT:mirrors_o2.dll mirrors.obj
 rm -f mirrors.obj mirrors_o2.lib mirrors_o2.exp
+cl /nologo /c /O2 /GS- /Z7 /Brepro /TP leaves.cpp
+link /nologo /DLL /NOENTRY /NODEFAULTLIB /DEBUG:FULL /INCREMENTAL:NO /OPT:NOICF /OPT:REF \
+    /Brepro /PDB:leaves_o2.pdb /PDBALTPATH:leaves_o2.pdb /OUT:leaves_o2.dll leaves.obj
+rm -f leaves.obj leaves_o2.lib leaves_o2.exp
 cl /nologo /c /O2 /GS- /Z7 /Brepro /TP waits.cpp
 link /nologo /DLL /NOENTRY /NODEFAULTLIB /DEBUG:FULL /INCREMENTAL:NO /OPT:NOICF /OPT:REF \
     /Brepro /PDB:waits_o2.pdb /PDBALTPATH:waits_o2.pdb /OUT:waits_o2.dll waits.obj

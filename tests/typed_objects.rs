@@ -466,3 +466,23 @@ fn a_counter_and_a_note_follow_the_value_that_moved() {
         "{text}"
     );
 }
+
+/// The debug information says that a constructor returns nothing; MSVC's
+/// returns `this` in RAX, and `placed` goes on with that. The constructor
+/// calls nothing, so it has no unwind data: its first instructions still say
+/// that no caller keeps a value of its own in RAX, and nothing is open.
+#[test]
+fn what_a_leaf_constructor_returns_is_its_own() {
+    let typed = Fixture::typed("leaves_o2.dll");
+    for flags in [&["--no-pdb"][..], &["--no-pdb", "--readable"]] {
+        let text = typed.text("placed", flags);
+        assert!(!text.contains("// partial"), "{text}");
+        assert!(text.contains("Reading::Reading(at, "), "{text}");
+        assert!(text.contains("v1->unit"), "{text}");
+        // `clear` returns nothing: the value read before the call.
+        let text = typed.text("taken", flags);
+        assert!(!text.contains("// partial"), "{text}");
+        assert!(!text.contains("return Reading::clear"), "{text}");
+        assert!(text.contains("reading->value;"), "{text}");
+    }
+}
