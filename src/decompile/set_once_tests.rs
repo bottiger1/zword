@@ -352,3 +352,56 @@ fn the_readable_view_puts_a_constant_of_the_image_in() {
 ";
     assert_eq!(lines.join("\n"), function(HEADER, after).join("\n"));
 }
+
+/// `catch (int) { v = 3.0f; }`: the body goes on with what `xmm6` has then.
+#[test]
+fn a_continuation_that_sets_the_register_keeps_the_variable() {
+    let number = |note: &str| {
+        format!(
+            "
+    float v1 = 25.0f;
+    th(b);
+    sf(v1);
+    return v1;
+}}
+void exception_continuation_180001024(uint64_t rcx) {{
+    __continue_in_body(0x18000102f); // {note}
+}}
+"
+        )
+    };
+    stays(&number("rbx = stack_40, xmm6 = (uint128_t)stack_50"));
+    let general = number("rbx = stack_40");
+    let put = "\n    float v1 = 25.0f;\n    th(b);\n    sf(v1);\n    return v1;";
+    let done = "\n    th(b);\n    sf(25.0f);\n    return 25.0f;";
+    becomes(&general, &general.replace(put, done));
+    let pointer = "
+    struct Vector *v1 = &by;
+    g(v1);
+    return v1->x;
+}
+void exception_continuation_180001024(uint64_t rcx) {
+    __continue_in_body(0x18000102f); // rbx = stack_40
+}
+";
+    reads(VECTORS, pointer, pointer);
+}
+
+/// The pad hands the register to another one, and no line of the body runs
+/// after it.
+#[test]
+fn a_pad_that_never_returns_sets_no_register_of_the_body() {
+    let pads = "
+}
+void landing_pad_1281() {
+    __continue_in(landing_pad_shared_1290); // xmm6 = (uint128_t)v1
+}
+void landing_pad_shared_1290() {
+    _Unwind_Resume(rbx);
+}
+";
+    becomes(
+        &format!("\n    float v2 = 25.0f;\n    th(b);\n    return v2;{pads}"),
+        &format!("\n    th(b);\n    return 25.0f;{pads}"),
+    );
+}

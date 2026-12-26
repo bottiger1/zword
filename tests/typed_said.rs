@@ -27,18 +27,25 @@ struct Library {
     store: PathBuf,
 }
 
-/// The library, and a store that has its PDB.
+/// The library `typed_said`, and a store that has its PDB.
 fn library(test: &str) -> Library {
+    library_of("said", test)
+}
+
+fn library_of(name: &str, test: &str) -> Library {
     let scratch = fixtures::Scratch::new(&format!("typed-said-{test}"));
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/typed_said");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/typed_{name}"));
     let place = |name: &str| {
         let target = scratch.0.join(name);
         std::fs::copy(source.join(name), &target).unwrap();
         target.to_str().unwrap().to_owned()
     };
     let store = scratch.0.join("store");
-    let dll = place("said.dll");
-    zword(&store, &["types-load", &dll, &place("said.pdb")]);
+    let dll = place(&format!("{name}.dll"));
+    zword(
+        &store,
+        &["types-load", &dll, &place(&format!("{name}.pdb"))],
+    );
     Library {
         _scratch: scratch,
         dll,
@@ -137,4 +144,19 @@ fn a_zero_passed_as_a_number_is_one() {
     }
     let text = library.text("zeros", false);
     assert!(text.contains("mix(0, /*xmm1*/ 0, /*xmm2*/ 0,"), "{text}");
+}
+
+/// The program goes on behind the `catch` with 3.0f or -1.0 in the
+/// register, which the text says of `xmm6` and of no variable.
+#[test]
+fn what_a_catch_changes_keeps_its_variable() {
+    let library = library_of("caught", "caught");
+    for (function, set) in [("changed", " = 25.0f;"), ("changed_wide", " = 0.5;")] {
+        let text = library.text(function, true);
+        assert!(text.contains("__continue_in_body("), "{text}");
+        assert!(text.contains(set), "{text}");
+        assert!(!text.contains("put(25.0f)"), "{text}");
+    }
+    let text = library.text("unchanged", true);
+    assert_eq!(text.matches("put(25.0f)").count(), 2, "{text}");
 }

@@ -13,8 +13,13 @@
 //! read through, passed on, copied or returned; a comparison and an offset
 //! keep it.
 //!
-//! What an exception runs is printed behind the body (`landing_pad_1281`) and
-//! may read a variable the throw came before. A name that is there stays.
+//! What an exception runs is printed behind the body (`landing_pad_1281`,
+//! `exception_continuation_180001024`). It may read a variable the throw came
+//! before, so a name that is there stays. It may also give the body another
+//! value of the variable and say so by the register alone (`xmm6 =
+//! (uint128_t)stack_50`), which the text ties to no variable: where something
+//! behind the body goes back into it, no number is put in if a line there
+//! sets a vector register, and no address if one sets any register.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,6 +28,7 @@ use super::fold_loads::addressed;
 use super::plain_numbers::is_float;
 use super::scan::Scan;
 use super::stack_arrays::{Body, is_type, word, words};
+use crate::annotations::inferred_names::register_name;
 
 /// Variables looked at in one function.
 const MOST: usize = 512;
@@ -69,12 +75,16 @@ pub(super) fn apply(lines: &mut Vec<String>) {
                 }
             }
         }
+        let set_behind = registers_set(&lines[range.end..]);
         // What a constant is put into (`float v12 = v11;`) may be the next.
         let mut left = MOST;
         for at in range.clone() {
             let Some(set) = set(&new[at]) else {
                 continue;
             };
+            if set_behind.may_hold(set.holds) {
+                continue;
+            }
             if left == 0 {
                 break;
             }
@@ -104,6 +114,51 @@ pub(super) fn apply(lines: &mut Vec<String>) {
         });
         *lines = new;
     }
+}
+
+/// The kinds of registers that what stands behind the body gives a value.
+#[derive(Default)]
+struct Registers {
+    vector: bool,
+    general: bool,
+}
+
+impl Registers {
+    /// Whether one of them can be the register of a variable with `holds`.
+    fn may_hold(&self, holds: Holds) -> bool {
+        self.vector || holds == Holds::Address && self.general
+    }
+}
+
+/// The registers `lines`, which stand behind the body, set in code or in a
+/// comment (`xmm6 = ..`) if one of them goes back into the body.
+fn registers_set(lines: &[String]) -> Registers {
+    let mut set = Registers::default();
+    let returns = |line: &String| {
+        line.contains("__continue_in_body(") || line.contains("__continue_in_parent(")
+    };
+    if !lines.iter().any(returns) {
+        return set;
+    }
+    for line in lines {
+        for (at, name) in words(line) {
+            let after = &line[at + name.len()..];
+            // `v1 = ..` sets a variable of the text, and `apply` looks at names.
+            if !after.starts_with(" = ") || !register_name(name) || numbered(name) {
+                continue;
+            }
+            // `xmm6`, and `q8`, `d8` or `s8` of AArch64.
+            let rest = &name[1..];
+            let vector = name.starts_with(['x', 'y', 'z']) && rest.starts_with("mm")
+                || name.starts_with(['q', 'd', 's', 'h', 'b'])
+                    && rest.bytes().all(|byte| byte.is_ascii_digit());
+            match vector {
+                true => set.vector = true,
+                false => set.general = true,
+            }
+        }
+    }
+    set
 }
 
 /// `float v11 = 25.0f;`, `v11 = 25.0f;`, `struct Vector *v1 = &maxs;` or
