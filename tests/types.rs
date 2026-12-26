@@ -6718,3 +6718,48 @@ fn a_call_through_a_typed_pointer_passes_what_its_type_lists() {
         }
     }
 }
+
+/// `typed_copied`: an address the source writes as an element's is one in
+/// the calls that copy memory, and stays a number of bytes where the callee
+/// may not have such a pointer or no whole element is at that place.
+#[test]
+fn an_address_a_copy_is_given_is_of_the_element_the_source_names() {
+    let scratch = fixtures::Scratch::new("types-copied");
+    for text in both_images_as(&scratch.0, "copied", true) {
+        // The first argument of the call of `callee` in `function`.
+        let given = |function: &str, callee: &str| {
+            let text = text(function);
+            let (_, rest) = (text.lines())
+                .find_map(|line| line.trim().split_once(&format!("{callee}(")))
+                .unwrap_or_else(|| panic!("no {callee} in\n{text}"));
+            rest.split(", ").next().unwrap().to_owned()
+        };
+        for (function, callee, element) in [
+            ("clear_items", "memset", "&l->items[at]"),
+            ("copy_fixed", "memcpy", "&l->marks[at]"),
+        ] {
+            assert_eq!(given(function, callee), element, "{function}");
+        }
+        // `l->marks + l->top`, `l->marks + at`: the variable is the member.
+        let moved = text("move_top");
+        let call = moved
+            .lines()
+            .find(|line| line.contains("memmove("))
+            .unwrap();
+        assert_eq!(call.matches("(&v1[").count(), 1, "{moved}");
+        assert!(call.contains(", &v1[at], "), "{moved}");
+        // To what is `const` or `volatile`, half an element, an element
+        // counted in 32 bits, and in memory nothing says anything of.
+        for function in [
+            "break_fixed",
+            "copy_ports",
+            "copy_halves",
+            "copy_short",
+            "copy_any",
+        ] {
+            let to = given(function, "memcpy");
+            assert!(!to.contains('['), "{function}: {to}");
+            assert!(to.contains("at * 4"), "{function}: {to}");
+        }
+    }
+}
