@@ -393,3 +393,116 @@ fn an_object_of_the_program_is_no_variable_whatever_its_name() {
         assert_eq!(folded_with(&head, &body, true, true), body);
     }
 }
+
+/// `draw(s->shade, 2); if (*n == 3) return; g_seen = n[1];`: what is loaded
+/// for one argument, one condition or one store.
+#[test]
+fn an_integer_loaded_for_one_reader_stands_there() {
+    let head = [
+        "struct s_1000_1 {",
+        "    uint32_t field_0;",
+        "    struct s_1000_1 *field_8;",
+        "    int16_t field_10;",
+        "};",
+        "void f(struct s_1000_1 *rcx, uint32_t *rdx, uint64_t r8) {",
+        "    extern uint64_t *g_4000;",
+        "    extern uint64_t g_4008[], g_4018;",
+        "    extern uint32_t g_400c, g_4010;",
+    ];
+    let shown = |body: &[&str]| folded_in(&head, body, true);
+    for (body, line) in [
+        (
+            ["uint32_t v1 = rcx->field_0;", "sub_2000(v1, 2);"],
+            "sub_2000(rcx->field_0, 2);",
+        ),
+        (
+            ["uint32_t v1 = *rdx;", "if (v1 == 3) return;"],
+            "if (*rdx == 3) return;",
+        ),
+        (
+            ["uint32_t v1 = rdx[1];", "rcx->field_0 = v1;"],
+            "rcx->field_0 = rdx[1];",
+        ),
+        (
+            ["int16_t v1 = rcx->field_10;", "return sub_2000(v1);"],
+            "return sub_2000(rcx->field_10);",
+        ),
+        (
+            ["uint64_t *v1 = g_4000;", "sub_2000(v1);"],
+            "sub_2000(g_4000);",
+        ),
+        (
+            ["struct s_1000_1 *v1 = rcx->field_8;", "v1->field_0 = 1;"],
+            "rcx->field_8->field_0 = 1;",
+        ),
+        (
+            [
+                "struct s_1000_1 *v1 = *(struct s_1000_1 **)(r8 + 8);",
+                "v1->field_0 = 1;",
+            ],
+            "(*(struct s_1000_1 **)(r8 + 8))->field_0 = 1;",
+        ),
+        (
+            ["uint32_t v1 = g_4010;", "sub_2000(v1);"],
+            "sub_2000(g_4010);",
+        ),
+        (
+            ["uint32_t *v1 = (uint32_t *)g_4000;", "return v1[5] < 1;"],
+            "return ((uint32_t *)g_4000)[5] < 1;",
+        ),
+        (
+            ["uint64_t *v1 = *(uint64_t **)r8;", "(*v1[4])(r8, 2);"],
+            "(*(*(uint64_t **)r8)[4])(r8, 2);",
+        ),
+        (
+            [
+                "uint64_t *v1 = *(uint64_t **)r8;",
+                "(*v1[4])(r8 /*~ not passed: table pointer v1, ? */);",
+            ],
+            "(*(*(uint64_t **)r8)[4])(r8 /*~ not passed: table pointer, ? */);",
+        ),
+        // The function called is read before the call too.
+        (
+            [
+                "uint64_t v1 = *(uint64_t*)(r8 + 8);",
+                "uint64_t v2 = (*(uint64_t*)(v1 + 0x10))(r8);",
+            ],
+            "uint64_t v2 = (*(uint64_t*)(*(uint64_t*)(r8 + 8) + 0x10))(r8);",
+        ),
+    ] {
+        assert_eq!(shown(&body), [line], "{body:?}");
+    }
+}
+
+/// C does not say whether `v1` in `v1 + g()` is read before `g` runs, nor in
+/// what order two arguments are computed; what is behind a condition may not
+/// run; another type is another number; and what a comment tells of stays.
+#[test]
+fn an_integer_stays_where_its_load_would_be_another() {
+    let head = [
+        "struct s_1000_1 {",
+        "    uint32_t field_0;",
+        "};",
+        "void f(struct s_1000_1 *rcx, uint32_t *rdx, uint64_t r8) {",
+    ];
+    for body in [
+        &["uint32_t v1 = rdx[1];", "return v1 + sub_2000();"][..],
+        &["uint32_t v1 = rdx[1];", "rcx->field_0 = v1 + sub_2000();"],
+        &["uint32_t v1 = rdx[1];", "sub_3000(sub_2000(), v1);"],
+        &["uint32_t v1 = rdx[1];", "sub_3000(r8 && v1);"],
+        &["uint32_t v1 = rdx[1];", "if (r8 == 0) sub_3000(v1);"],
+        &["uint32_t v1 = rdx[1];", "sub_2000();", "sub_3000(v1);"],
+        &[
+            "uint32_t v1 = rdx[1];",
+            "rcx->field_0 = 5;",
+            "sub_3000(v1);",
+        ],
+        &["int32_t v1 = rdx[1];", "sub_3000(v1);"],
+        &["uint64_t v1 = rcx->field_0;", "sub_3000(v1);"],
+        &["uint32_t v1 = rdx[1];", "sub_3000(v1 /* r8=v1? */);"],
+        &["uint32_t v1 = rdx[1];", "sub_3000(v1, v1);"],
+        &["uint32_t *v1 = rdx + 1;", "sub_3000(v1);"],
+    ] {
+        assert_eq!(folded_in(&head, body, true), body);
+    }
+}
