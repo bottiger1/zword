@@ -3260,6 +3260,105 @@ fn an_access_made_only_for_a_test_stays() {
     }
 }
 
+/// `typed_spread`: a `double` for `...` goes into the XMM register and, copied,
+/// into the integer register of its position. The program passes a number:
+/// its text may not name the whole register there, sixteen bytes in C and
+/// so a pointer to them for the callee.
+#[test]
+fn a_number_for_variable_arguments_is_no_register() {
+    let scratch = fixtures::Scratch::new("types-spread");
+    for (view, readable) in [("exact", false), ("readable", true)] {
+        for text in both_images_as(&scratch.0.join(view), "spread", readable) {
+            for name in ["either_constant", "later_number", "changed_sign"] {
+                let text = text(name);
+                // The variable holds a `double` and nothing else.
+                assert!(
+                    text.contains(" double v") && !text.contains("uint128_t"),
+                    "{view}:\n{text}"
+                );
+            }
+            // What the program passes as an integer stays one.
+            let text = text("whole_number");
+            assert!(
+                !text.contains("__m128d") && !text.contains("double"),
+                "{view}:\n{text}"
+            );
+        }
+    }
+}
+
+/// `typed_lookalike`: the callees take an integer or a pointer, by a name the
+/// library's list has too, and the program passes the low half of an XMM
+/// register. No text may make a number of it: C converts a number to an
+/// integer parameter, which then has other bits.
+#[test]
+fn an_integer_cut_from_a_register_is_no_number() {
+    let scratch = fixtures::Scratch::new("types-lookalike");
+    let input = scratch.0.join("bare");
+    let calls = [
+        ("memory_given_back", "free(", 0),
+        ("offset_sought", "_lseeki64(", 1),
+        ("text_shown", "puts(", 0),
+        ("memory_grown", "realloc(", 1),
+        ("size_read", "fread(", 1),
+        ("format_chosen", "printf(", 0),
+        ("size_of_buffer", "snprintf(", 1),
+        ("buffer_written", "snprintf(", 0),
+        ("integer_printed", "snprintf(", 3),
+    ];
+    for (view, readable) in [("exact", false), ("readable", true)] {
+        let typed = both_images_as(&scratch.0.join(view), "lookalike", readable);
+        let bare = ["dll", "so"].map(|ending| {
+            let file = fixture(&format!("../typed_lookalike/lookalike.{ending}"), &input);
+            let store = scratch.0.join(format!("bare-{view}"));
+            Box::new(move |name: &str| {
+                let mut arguments = vec!["decompile", file.to_str().unwrap(), name];
+                arguments.extend(readable.then_some("--readable"));
+                run(&store, &arguments)["pseudocode"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            }) as TextOf
+        });
+        for text in typed.iter().chain(&bare) {
+            for (function, callee, at) in calls {
+                let text = text(function);
+                let (_, after) = (text.lines())
+                    .filter(|line| !line.starts_with("//"))
+                    .find_map(|line| line.split_once(callee))
+                    .unwrap_or_else(|| panic!("{view} {function}:\n{text}"));
+                // The variable's name, behind one cast to an integer or a
+                // pointer at most.
+                let passed = after.split([',', ';']).nth(at).unwrap_or_default().trim();
+                let name = match passed
+                    .strip_prefix('(')
+                    .and_then(|rest| rest.split_once(')'))
+                {
+                    Some((ty, name)) => {
+                        assert!(
+                            !["double", "float", "__m128"]
+                                .iter()
+                                .any(|no| ty.contains(no)),
+                            "{view} {function}:\n{text}"
+                        );
+                        name
+                    }
+                    None => passed,
+                };
+                assert!(
+                    name.starts_with('v') && !text.contains("double"),
+                    "{view} {function}: {passed}\n{text}"
+                );
+                // C knows no type of `...`: the cut is in the text.
+                assert!(
+                    at < 3 || passed.starts_with("(uint64_t)v") || text.contains("uint64_t v2 ="),
+                    "{view} {function}: {passed}\n{text}"
+                );
+            }
+        }
+    }
+}
+
 /// `typed_ends`: a pointer that a condition compares with null behind `&&`,
 /// or loads, is one of its class everywhere.
 #[test]

@@ -2060,6 +2060,25 @@ impl Printer<'_> {
         }
     }
 
+    /// The 128-bit register the 64-bit `id` is the low half of, where the
+    /// text of `id` would be that of the whole register, which C cuts only
+    /// where it knows the type it is given to.
+    fn cut_register(&self, id: ValueId) -> Option<ValueId> {
+        use inferred::Low;
+        if self.bits(id) != 64 || self.function.value(id).class != Class::Int {
+            return None;
+        }
+        let mut at = id;
+        loop {
+            match self.low(at, 64, false).0 {
+                Low::Trunc(v) => at = v,
+                Low::Plain | Low::Op => break,
+                Low::Literal(_) | Low::Zext(_) => return None,
+            }
+        }
+        (self.bits(at) == 128).then_some(at)
+    }
+
     fn float_operand_in(&mut self, line: &mut Line, id: ValueId, lane: FloatLane, min: u8) {
         // A sign idiom or a packed conversion on a register: the bits of
         // `-x`, `fabsf(x)` or `(float)(int32_t)x`.
@@ -4681,6 +4700,19 @@ impl Printer<'_> {
                 // the callee reads the low byte. The byte is passed.
                 self.cast(line, arg.value, "uint8_t");
                 self.give(line, arg.value, Dest::Other, UNARY, false);
+            } else if self.exact_casts
+                && self.narrowed_lane(arg.value).is_none()
+                && !self
+                    .types
+                    .is_some_and(|types| types.named_argument(call.instruction, index))
+                && let Some(register) = self.cut_register(arg.value)
+            {
+                // The low half of an XMM register: named alone, the register
+                // would be an argument of sixteen bytes.
+                let mark = self.lane_read_as(register, lanes::LaneRead::Moved(64));
+                self.cast(line, arg.value, "uint64_t");
+                self.operand(line, register, UNARY);
+                self.lane_read_done(mark);
             } else if self.exact_casts && converts && value.class == Class::Int && value.bits == 64
             {
                 // The exact-casts layer: an argument is its 64-bit register

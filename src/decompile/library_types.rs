@@ -646,6 +646,9 @@ pub struct Typing {
     /// parameters, outside a variadic tail (exact-casts layer).
     prototyped: HashSet<super::origin::InsnIx>,
     integer_args: HashSet<(super::origin::InsnIx, ValueId)>,
+    /// The positions in a call's arguments that its prototype declares an
+    /// integer or a pointer for.
+    named_args: HashSet<(super::origin::InsnIx, usize)>,
     /// The arguments that pass a `bool` parameter of a prototype.
     bool_args: HashSet<(super::origin::InsnIx, ValueId)>,
     /// The results C does not read as the unsigned number of their
@@ -953,11 +956,13 @@ pub fn infer_all(
         pass.bodies = pass.collect_bodies(callee_types);
     }
     pass.index(table);
-    let (prototyped, integer_args, bool_args, results) = pass.prototype_arguments(table);
+    let (prototyped, integer_args, bool_args, named_args, results) =
+        pass.prototype_arguments(table);
     let mut typing = pass.run();
     typing.prototyped = prototyped;
     typing.integer_args = integer_args;
     typing.bool_args = bool_args;
+    typing.named_args = named_args;
     typing.results = results;
     typing
 }
@@ -1152,12 +1157,14 @@ impl<'a> Pass<'a> {
         HashSet<super::origin::InsnIx>,
         HashSet<(super::origin::InsnIx, ValueId)>,
         HashSet<(super::origin::InsnIx, ValueId)>,
+        HashSet<(super::origin::InsnIx, usize)>,
         HashMap<super::origin::InsnIx, CallResult>,
     ) {
         let mut results = HashMap::new();
         let mut prototyped = HashSet::new();
         let mut integer = HashSet::new();
         let mut boolean = HashSet::new();
+        let mut named = HashSet::new();
         for call in &table.calls {
             let Some((signature, mapping, _)) = self.signature(call) else {
                 continue;
@@ -1170,6 +1177,11 @@ impl<'a> Pass<'a> {
             for (index, (_, ty)) in params.into_iter().enumerate() {
                 if mapping == Mapping::ByPlace && matches!(ty.class, TyClass::Other) {
                     break;
+                }
+                if !matches!(ty.class, TyClass::Other)
+                    && let Some(at) = self.argument_index(call, mapping, index)
+                {
+                    named.insert((call.instruction, at));
                 }
                 if ty.canon == "bool"
                     && let Some(value) = self.argument(call, mapping, index)
@@ -1184,7 +1196,7 @@ impl<'a> Pass<'a> {
                 }
             }
         }
-        (prototyped, integer, boolean, results)
+        (prototyped, integer, boolean, named, results)
     }
 
     /// The callee when its prototype declares no result (`void`), or, with
@@ -1379,8 +1391,19 @@ impl<'a> Pass<'a> {
 
     /// The recovered argument that holds parameter `index`.
     fn argument(&self, call: &RecoveredCall, mapping: Mapping, index: usize) -> Option<ValueId> {
+        let at = self.argument_index(call, mapping, index)?;
+        Some(call.args[at].value)
+    }
+
+    /// Where in the arguments of the call that one is.
+    fn argument_index(
+        &self,
+        call: &RecoveredCall,
+        mapping: Mapping,
+        index: usize,
+    ) -> Option<usize> {
         match mapping {
-            Mapping::ByIndex => call.args.get(index).map(|arg| arg.value),
+            Mapping::ByIndex => (index < call.args.len()).then_some(index),
             Mapping::ByPlace => {
                 let convention = call.convention.or(self.convention)?;
                 let registers = calls::argument_registers(convention);
@@ -1396,16 +1419,13 @@ impl<'a> Pass<'a> {
                         Ok(home + 8 * extra)
                     }
                 };
-                call.args
-                    .iter()
-                    .find(|arg| match (arg.place, wanted) {
-                        (ArgPlace::Register(var), Err(register)) => {
-                            self.function.var_name(var) == register
-                        }
-                        (ArgPlace::Stack { offset }, Ok(wanted)) => offset == wanted,
-                        _ => false,
-                    })
-                    .map(|arg| arg.value)
+                call.args.iter().position(|arg| match (arg.place, wanted) {
+                    (ArgPlace::Register(var), Err(register)) => {
+                        self.function.var_name(var) == register
+                    }
+                    (ArgPlace::Stack { offset }, Ok(wanted)) => offset == wanted,
+                    _ => false,
+                })
             }
         }
     }
@@ -2013,6 +2033,7 @@ impl<'a> Pass<'a> {
             prototyped: HashSet::new(),
             integer_args: HashSet::new(),
             bool_args: HashSet::new(),
+            named_args: HashSet::new(),
             results: HashMap::new(),
         };
         self.check(&mut typing);
@@ -3028,6 +3049,13 @@ impl Rendered<'_> {
             }
             None => true,
         }
+    }
+
+    /// Whether the prototype of the call declares an integer or a pointer
+    /// for its argument at position `at`, none of `...`.
+    pub fn named_argument(&self, instruction: super::origin::InsnIx, at: usize) -> bool {
+        self.typing()
+            .is_some_and(|typing| typing.named_args.contains(&(instruction, at)))
     }
 
     /// Whether the value is passed to a `bool` parameter of the call's
