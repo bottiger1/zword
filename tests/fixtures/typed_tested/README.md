@@ -6,9 +6,10 @@ DWARF. Synthetic names only; neither is ever run. SHA-256:
 
 | File | SHA-256 |
 |---|---|
-| `tested.dll` | `99abf5d2dbd04377e99d5de20357b555c43de95e6a7bf377a066c62ae2927adb` |
-| `tested.pdb` | `25f25585b037eb743472d09db2b67dede517ba91ed3567c998e6ee0708eb8cdc` |
-| `tested.so` | `376e7b685afd37755a23efb6c281474b4a9bfc27669bf5e4143a2bf0dc1a9e3c` |
+| `tested.dll` | `18f8b9c874f90a2fa8627b141bd2bfbbbe19a2763b9d0f0df9c245d8ea151e87` |
+| `tested.pdb` | `36b8e870805bfc1f67cc01fe17fda34e65f20a85713998f4236a92ae03985da3` |
+| `tested.so` | `593438bb781625cade2e0527406079fd162caa449bcc9697713a1fb1a91f4bff` |
 
 Loads and divisions made only to test something, where the ways of the test differ in an argument alone that the
-callee does not read. Read by the test `an_access_made_only_for_a_test_stays`.
+callee does not read. Read by the test `an_access_made_only_for_a_test_stays`. The last four functions have a call with a
+`float` that nothing runs, beside others that run: `a_call_nothing_makes_needs_no_number`.
