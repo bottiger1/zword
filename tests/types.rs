@@ -2298,11 +2298,10 @@ fn what_is_read_before_an_object_is_made_is_not_of_it() {
 }
 
 /// `typed_starts`: an object that begins where the place the text names does
-/// is given to a reference as itself, a base of it as the object, and what a
-/// callee returns by reference as the call. Another type at the same address
-/// stays a cast, and so does what C++ would read as another object or give to
-/// another function: a member the class hides, and the base of an object where
-/// the function has an overload.
+/// is given to a reference as itself, and what a callee returns by reference
+/// as the call. Another type at the same address stays a cast, and so does
+/// what C++ would read as another object or give to another function: a member
+/// the class hides, and an object as its base.
 #[test]
 fn an_object_at_the_start_of_a_place_is_given_by_name() {
     let scratch = fixtures::Scratch::new("types-starts");
@@ -2312,8 +2311,8 @@ fn an_object_at_the_start_of_a_place_is_given_by_name() {
             ("of_value", "far_off(s->at.value)"),
             ("of_held", "changes(s->at)"),
             ("of_first", "far_off(held->value)"),
-            ("of_base", "far_off(s->mark)"),
-            ("of_mark", "far_off(*mark)"),
+            ("of_base", "far_off(*(const struct Point *)&s->mark)"),
+            ("of_mark", "far_off(*(const struct Point *)mark)"),
             ("of_picked", "far_off(pick(*a, *b, (int)which))"),
             (
                 "of_held_pick",
@@ -2332,7 +2331,7 @@ fn an_object_at_the_start_of_a_place_is_given_by_name() {
             ),
             ("ref_value", "far_off(h.value)"),
             ("ref_whole", "changes(h)"),
-            ("ref_mark", "far_off(m)"),
+            ("ref_mark", "far_off(*(const struct Point *)&m)"),
             // `n->pos` is another member, `t->at` no one of the two.
             ("hidden", "far_off(*(const struct Point *)n)"),
             ("hiding", "far_off(n->pos)"),
@@ -2355,6 +2354,73 @@ fn an_object_at_the_start_of_a_place_is_given_by_name() {
     // A PDB lists all a class declares; DWARF may leave out what hides it.
     let text = msvc("inherited");
     assert!(text.contains("far_off(p->pos)"), "{text}");
+}
+
+/// `typed_overloads`: a function may have an overload for the class of the
+/// object that no code calls (`d10`), that is a template's (`d3`), always
+/// inlined (`d5`) or defined elsewhere (`d7`), so an object of a derived class
+/// is given to a reference to its base through a cast always. Without one it
+/// is only given where the parameter is of its class.
+#[test]
+fn an_object_of_a_derived_class_is_given_as_its_base() {
+    let scratch = fixtures::Scratch::new("types-overloads");
+    let [msvc, gcc] = both_images(&scratch.0, "overloads");
+    for text in [&msvc, &gcc] {
+        for (name, holds) in [
+            ("a1", "held(*q->r)"),
+            ("a5", "take(s.at.value)"),
+            ("a5", "held(s.at)"),
+            ("a5", "markf(s.mk)"),
+            ("a5", "take(*(const struct Point *)&s.mk)"),
+            ("a13", "take(h.value)"),
+            ("a18", "take(h.value)"),
+            ("b0", "take(*(const struct Point *)d)"),
+            ("b1", "take(d->pos)"),
+            ("b4", "take(*(const struct Point *)&d)"),
+            ("b5", "take(d.d.pos)"),
+            ("b5", "take(*(const struct Point *)&d.d)"),
+            ("b6", "take(*(const struct Point *)t)"),
+            // The class has the name for a function, a static member, a
+            // type, an enumerator, a bit-field and more.
+            ("c0", "take(*(const struct Point *)d)"),
+            ("c1", "take(*(const struct Point *)d)"),
+            ("c2", "take(*(const struct Point *)d)"),
+            ("c3", "take(*(const struct Point *)d)"),
+            ("c4", "take(*(const struct Point *)d)"),
+            ("c5", "take(*(const struct Point *)d)"),
+            ("c6", "take(*(const struct Point *)d)"),
+            ("c7", "take(*(const struct Point *)d)"),
+            ("d0", "feed(*(const struct Ani *)d)"),
+            ("d1", "feed(*d)"),
+            ("d2", "feed(*(const struct Ani *)&d)"),
+            ("d3", "show(*(const struct Ani *)d)"),
+            ("d5", "inl(*(const struct Ani *)d)"),
+            ("d7", "Sv::put(s, *(const struct Ani *)d)"),
+            ("d8", "Sv::one(s, *(const struct Ani *)d)"),
+            ("d9", "Sv::two(s, *(const struct Ani *)d)"),
+            ("d10", "Sv::thr(s, *(const struct Ani *)d)"),
+            ("e4", "na::eat(*(const struct Ani *)a)"),
+            ("e4", "nb::eat(*a)"),
+            ("e5", "Bs::go(b, *(const struct Ani *)a)"),
+            ("e5", "Bd::go(b, *a)"),
+        ] {
+            let text = text(name).replace(" /* arguments inferred */", "");
+            assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
+        }
+    }
+    // Operators and constructors by the names a PDB gives them.
+    for (name, holds) in [
+        ("e0", "*(const struct Ani *)d)"),
+        ("e1", "*(const struct Ani *)d)"),
+        (
+            "e2",
+            "operator==(*(const struct Ani *)a, *(const struct Ani *)b)",
+        ),
+        ("e3", "operator+(*(const struct Ani *)a, 3)"),
+    ] {
+        let text = msvc(name);
+        assert!(text.contains(holds), "{name}: no `{holds}` in\n{text}");
+    }
 }
 
 /// `typed_results`: a callee that returns `T &` gives an address, which C
