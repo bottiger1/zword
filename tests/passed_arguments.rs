@@ -203,8 +203,9 @@ fn a_number_read_in_memory_is_an_argument() {
     let msvc = Fixture::of("passed_arguments", "stacked.dll");
     // `sixth(a + 1, b, c, d, 2.0, e) + a`; `e` is at [rsp + 0x28] on entry.
     let shown = "(uint32_t)(v2 + 1), rdx, /*?*/ r8, /*?*/ r9, /*?*/ __double_bits(2.0 ";
+    // The readable text needs no copy of it.
     let sixth = [shown, "v1 = stack_28;", ", v1)"];
-    msvc.check("passes_sixth", &sixth, &sixth);
+    msvc.check("passes_sixth", &sixth, &[shown, ", stack_28) + v2;"]);
     // The 2.0 and the 31.0, which one 16-byte load reads: their bits.
     let text = msvc.text("passes_constants", &[]);
     let list = text
