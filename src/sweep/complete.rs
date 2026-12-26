@@ -4340,6 +4340,9 @@ mod tests {
                 started.read_exact(&mut [0]).unwrap();
                 stop.store(true, Ordering::SeqCst);
             }
+            // The run looks at the flag between two events only. On a loaded
+            // machine the few functions left would be done before it does.
+            thread::sleep(Duration::from_millis(50));
             None
         })));
         let options = SweepRunOptions {
