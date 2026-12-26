@@ -1459,6 +1459,38 @@ fn a_cleanup_owner_is_whole_only_with_all_its_code_and_every_owners_data() {
     ));
     let found = reasons_of("jumped", jumped, CLEANUP_ONLY);
     assert!(found.contains(by_data), "{found}");
+    // The bytes jumped over start as padding does.
+    let padded = Some((
+        0x4c0,
+        &[0x48, 0x8d, 0x4c, 0x24, 0x40][..],
+        &[0xeb, 0x03, 0xcc, 0x90, 0xc3][..],
+    ));
+    let found = reasons_of("padded", padded, CLEANUP_ONLY);
+    assert!(found.contains(by_data), "{found}");
+    // `cmp eax, 6` before the jump table becomes `cmp eax, 5`: the seventh
+    // entry and the code of its case are left.
+    let short = Some((0x4fd, &[0x83, 0xf8, 0x06][..], &[0x83, 0xf8, 0x05][..]));
+    let found = reasons_of("short", short, CLEANUP_SWITCH);
+    assert!(found.contains(by_data), "{found}");
+    // `cleanup_switch` names another routine as its handler, whose only
+    // owner it is: each of the two is assumed on the data of its own owners,
+    // and with the other's data damaged this one still stands.
+    let other = |name, more: Option<(usize, u8)>| {
+        let mut new = original[0x17d4c..0x17d70].to_vec();
+        assert_eq!(new[0x20..], [0xa8, 0x29, 0, 0]);
+        new[0x20..].copy_from_slice(&[0x50, 0x10, 0, 0]);
+        if let Some((at, byte)) = more {
+            new[at - 0x17d4c] = byte;
+        }
+        let change = Some((0x17d4c, &original[0x17d4c..0x17d70], &new[..]));
+        [CLEANUP_ONLY, CLEANUP_SWITCH].map(|entry| reasons_of(name, change, entry))
+    };
+    for found in other("shared", None) {
+        assert!(!found.contains("source IR"), "{found}");
+    }
+    let [damaged_owner, sound_owner] = other("shared-damaged", Some((0x17d54, 0x70)));
+    assert!(damaged_owner.contains("source IR"), "{damaged_owner}");
+    assert!(!sound_owner.contains("source IR"), "{sound_owner}");
     // The FuncInfo of `cleanup_only` names an unwind map outside the image.
     let damaged = Some((
         0x17d51,
