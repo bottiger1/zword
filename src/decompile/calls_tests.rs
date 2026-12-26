@@ -4135,3 +4135,34 @@ fn explicit_call_arguments_show_only_the_objc_stub_receiver() {
         "{listing}"
     );
 }
+
+struct NeedsNothing;
+
+impl CalleeSource for NeedsNothing {
+    fn ignores_rax(&self, address: u64, _: CallConvention) -> bool {
+        address == 0x9000
+    }
+}
+
+/// `sub_9000` is known not to read RAX: what the code computed there before
+/// the call is no argument of any kind.
+#[test]
+fn a_callee_that_ignores_the_return_register_receives_nothing_in_it() {
+    let ir = || {
+        program(vec![
+            adjust("rsp", -0x28),
+            write("rax", load(based("rcx", 0))),
+            write("rax", load(based("rax", 8))),
+            call(CallConvention::MicrosoftX64, None),
+            adjust("rsp", 0x28),
+            ret(),
+        ])
+    };
+    let shown = text(&row_81(ir(), &NeedsNothing));
+    assert!(
+        shown.contains("sub_9000(") && !shown.contains("rax="),
+        "{shown}"
+    );
+    let shown = text(&row_81(ir(), &VtableSlot));
+    assert!(shown.contains("rax=*(uint64_t*)("), "{shown}");
+}

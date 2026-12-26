@@ -55,6 +55,10 @@ const MAX_DEPTH: usize = 64;
 /// Values after a store that the search for the store overwriting it looks
 /// at: the search ends there, keeping the store printed.
 const MAX_OVERWRITE_SCAN: usize = 64;
+
+/// Blocks after a store looked at for the next call, each the only way on
+/// from the one before.
+const MAX_STRAIGHT_BLOCKS: usize = 4;
 /// Distinct frame offsets of reloaded stack cookies whose stores may be
 /// left out; with more, every cookie store stays printed.
 const MAX_COOKIE_SLOTS: usize = 8;
@@ -1011,7 +1015,7 @@ impl Planner<'_> {
     }
 
     /// Mark the stores that only pass a call its stack argument: a store
-    /// into the frame of the very value the next call of the block shows
+    /// into the frame of the very value the next call after it shows
     /// as a stack-passed argument, into a slot nothing printed loads and no
     /// address at or below which is used as a value, but for the stack pointer
     /// at the call mixed with the stack cookie. The call prints the value; the
@@ -1098,9 +1102,27 @@ impl Planner<'_> {
         let mut quiet: Vec<ValueId> = Vec::new();
         let mut next_call: Vec<Option<ValueId>> = Vec::new();
         for block in &function.blocks {
-            // The first call at or after each position of the block.
+            // The first call at or after each position of the block, or in
+            // the one it goes on in: straight code of many instructions is
+            // several blocks.
             next_call.clear();
             next_call.resize(block.body.len() + 1, None);
+            let mut last = block;
+            for _ in 0..MAX_STRAIGHT_BLOCKS {
+                let Terminator::Jump(next) = last.term else {
+                    break;
+                };
+                last = &function.blocks[next as usize];
+                if last.preds.len() != 1 {
+                    break;
+                }
+                let call =
+                    (last.body.iter()).find(|&&id| matches!(function.value(id).op, Op::Call(_)));
+                if let Some(&call) = call {
+                    next_call[block.body.len()] = Some(call);
+                    break;
+                }
+            }
             for (position, &id) in block.body.iter().enumerate().rev() {
                 next_call[position] = if matches!(function.value(id).op, Op::Call(_)) {
                     Some(id)

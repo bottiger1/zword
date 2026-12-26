@@ -173,9 +173,6 @@ pub enum Candidate {
     StackFrame,
     /// A callee named by the one library function its code resembles.
     LibraryName,
-    /// A virtual call's table pointer, left in an argument register by
-    /// the code that finds the target, taken as no argument.
-    TablePointer,
     /// A last argument the callee does not use or a base address, read by
     /// the function before the call and taken as left over.
     LeftoverArgument,
@@ -205,7 +202,7 @@ pub enum Candidate {
 }
 
 impl Candidate {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 21] = [
         Self::InferredReturn,
         Self::LikelyVoid,
         Self::ByteResult,
@@ -219,7 +216,6 @@ impl Candidate {
         Self::VirtualTarget,
         Self::StackFrame,
         Self::LibraryName,
-        Self::TablePointer,
         Self::LeftoverArgument,
         Self::NoIntegerArguments,
         Self::PositionRegister,
@@ -246,7 +242,6 @@ impl Candidate {
             Self::VirtualTarget => "virtual_target",
             Self::StackFrame => "stack_frame",
             Self::LibraryName => "library_name",
-            Self::TablePointer => "table_pointer",
             Self::LeftoverArgument => "leftover_argument",
             Self::NoIntegerArguments => "no_integer_arguments",
             Self::PositionRegister => "position_register",
@@ -274,7 +269,6 @@ impl Candidate {
             Self::VirtualTarget => "virtual call target",
             Self::StackFrame => "stack frame",
             Self::LibraryName => "library name",
-            Self::TablePointer => "table pointer",
             Self::LeftoverArgument => "left over argument",
             Self::NoIntegerArguments => "no integer arguments",
             Self::PositionRegister => "integer register of a position",
@@ -468,7 +462,6 @@ pub fn apply_framed_with(
             compared_targets(lines, convention),
         );
         guesses.add(Candidate::LibraryName, library_names(lines));
-        guesses.add(Candidate::TablePointer, table_pointers(lines, convention));
         guesses.add(Candidate::ByteArgument, byte_arguments(lines));
         guesses.add(Candidate::FloatResult, float_results(lines));
         let (count, callees) = past_prototypes(lines);
@@ -494,6 +487,7 @@ pub fn apply_framed_with(
             stack.is_some_and(|stack| stack.entered_by_call),
             frame,
         );
+        join_unnamed(lines);
     }
     for name in written {
         if let Some(at) = declaration(lines)
@@ -1042,264 +1036,6 @@ fn leftover_arguments(
     changed
 }
 
-/// Whether `text` is a name.
-fn plain_name(text: &str) -> bool {
-    !text.is_empty() && text.bytes().all(ident_byte) && !text.as_bytes()[0].is_ascii_digit()
-}
-
-/// What a call passes for the object `place` of the text is, where the place
-/// is one the function's own values fix: a variable, with or without a
-/// conversion to a structure (`((struct S *)v2)`, passed as `v2`).
-fn converted_object(place: &str) -> Option<&str> {
-    let inner = place
-        .strip_prefix("((struct ")
-        .and_then(|rest| rest.strip_suffix(')'))
-        .and_then(|rest| rest.split_once(" *)"))
-        .filter(|(name, _)| !name.contains(['(', ')', '"']))
-        .map(|(_, object)| object);
-    inner.or(Some(place)).filter(|object| plain_name(object))
-}
-
-/// Whether `text` is a member at a fixed offset from one variable,
-/// `p->a.b`: no load but the member's own.
-fn member_place(text: &str) -> bool {
-    let Some((base, path)) = text.split_once("->") else {
-        return false;
-    };
-    plain_name(base) && path.split('.').all(plain_name)
-}
-
-/// Whether `text` is an address at a fixed offset from one variable,
-/// `rdi + 0x248`.
-fn offset_address(text: &str) -> bool {
-    text.split_once(" + 0x").is_some_and(|(base, offset)| {
-        plain_name(base)
-            && !offset.is_empty()
-            && offset.bytes().all(|byte| byte.is_ascii_hexdigit())
-    })
-}
-
-/// The table a line loads from an object's first field, and the object as a
-/// call passes it: `uint64_t *T = *(uint64_t **)E;` or, of an object with a
-/// type, `= E->__vftable;`, and of an object in another, `= p->m.__vftable;`
-/// or `= p->m;`, passed as `&p->m`. The table may be declared before
-/// (`T = E->__vftable;`).
-fn table_load(line: &str) -> Option<(&str, String)> {
-    let line = line.trim_start().strip_suffix(';')?;
-    let line = line.strip_prefix("uint64_t *").unwrap_or(line);
-    let (table, value) = line.split_once(" = ")?;
-    if !plain_name(table) {
-        return None;
-    }
-    if let Some(object) = value.strip_prefix("*(uint64_t **)") {
-        let object = match object
-            .strip_prefix('(')
-            .and_then(|inner| inner.strip_suffix(')'))
-        {
-            Some(inner) if closing(object, 0, &code_ranges(object)) == Some(object.len() - 1) => {
-                inner
-            }
-            _ => object,
-        }
-        .trim();
-        // The object is a plain register or variable: one read from
-        // memory (`h->o`, `r8[0x21]`) may be read again after a store or
-        // call that changes it, so the same text need not be the same
-        // object. The address of a member is no such read.
-        // `vftable` is what the text calls the first field of a class.
-        let object = object
-            .strip_prefix('&')
-            .and_then(|field| field.strip_suffix("->vftable"))
-            .unwrap_or(object);
-        return (plain_name(object)
-            || object.strip_prefix('&').is_some_and(member_place)
-            || offset_address(object))
-        .then(|| (table, object.to_owned()));
-    }
-    if let Some(place) = value.strip_suffix("->__vftable") {
-        return converted_object(place).map(|object| (table, object.to_owned()));
-    }
-    let place = value.strip_suffix(".__vftable").unwrap_or(value);
-    member_place(place).then(|| (table, format!("&{place}")))
-}
-
-/// The tables the function loads from an object ([`table_load`]), with the
-/// lines on which both the table and `E` still are what they were at the
-/// load: all of them where neither is assigned again, or else those after the
-/// load that run right after it, one by one, as far as nothing assigns
-/// them.
-fn loaded_tables(lines: &[String]) -> Vec<Table> {
-    let mut out: Vec<Table> = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| !line.starts_with("//"))
-        .filter_map(|(at, line)| {
-            let (name, object) = table_load(line)?;
-            Some(Table {
-                name: name.to_owned(),
-                object,
-                lines: at..lines.len(),
-            })
-        })
-        .collect();
-    // Neither the table nor what the object text names is assigned again
-    // (a loop could load the table from one object and pass another).
-    let assigned = |name: &str| {
-        let assignment = format!("{name} = ");
-        lines.iter().any(|line| {
-            let ranges = code_ranges(line);
-            identifier_places(line, name, &ranges)
-                .into_iter()
-                .any(|at| line[at..].starts_with(&assignment) && !line[..at].ends_with('*'))
-        })
-    };
-    out.retain_mut(|loaded| {
-        let load = loaded.lines.start;
-        let table = &loaded.name;
-        // Of a member's address, the pointer it is made from.
-        let object = loaded.object.trim_start_matches('&');
-        let object = object.split("->").next().unwrap_or(object);
-        let object = object.split(" + ").next().unwrap_or(object);
-        let declared = lines
-            .iter()
-            .filter(|line| line.contains(&format!("*{table} = ")))
-            .count();
-        let single = declared == 1 && !assigned(table);
-        // One name for several tables holds this one until the next.
-        let held = if single {
-            Some(0..lines.len())
-        } else {
-            lines_after(lines, load, table)
-        };
-        let Some(held) = held else {
-            return false;
-        };
-        let stored = format!("{object} = ");
-        // `uint64_t *v1 = g;`, the one definition of a pointer variable, is
-        // no second assignment; `*v1 = x;` is a store through it.
-        let defines = |before: &str| {
-            before
-                .trim_start()
-                .strip_suffix(" *")
-                .is_some_and(|name| !name.is_empty() && name.bytes().all(ident_byte))
-        };
-        let defined = lines
-            .iter()
-            .filter(|line| {
-                line.split_once(&stored)
-                    .is_some_and(|(before, _)| defines(before))
-            })
-            .count();
-        let once = defined <= 1
-            && identifiers(object).iter().all(|name| !assigned(name))
-            && !lines.iter().any(|line| {
-                let ranges = code_ranges(line);
-                line.match_indices(&stored).any(|(at, _)| {
-                    in_code(&ranges, at)
-                        && !line[..at].bytes().next_back().is_some_and(ident_byte)
-                        && !defines(&line[..at])
-                })
-            });
-        let kept = if once {
-            Some(0..lines.len())
-        } else {
-            lines_after(lines, load, object)
-        };
-        let Some(kept) = kept else {
-            return false;
-        };
-        loaded.lines = held.start.max(kept.start)..held.end.min(kept.end);
-        !loaded.lines.is_empty()
-    });
-    out
-}
-
-/// A table a function loads from an object ([`loaded_tables`]).
-struct Table {
-    name: String,
-    object: String,
-    /// Where `object` still names what the table was loaded from.
-    lines: Range<usize>,
-}
-
-/// The lines after line `load` that run one after the other from it, up to
-/// and with the first that may give the variable `name` another value or
-/// that something else runs before or after: what that line reads is still
-/// the old value. None where `name` is no variable of the text's own
-/// (`v2`), or one read by its address.
-fn lines_after(lines: &[String], load: usize, name: &str) -> Option<Range<usize>> {
-    let own = name.strip_prefix('v').is_some_and(|digits| {
-        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
-    });
-    let address = format!("&{name}");
-    if !own
-        || super::unread_text::of_program(lines, name)
-        || lines.iter().any(|line| {
-            line.match_indices(&address).any(|(at, _)| {
-                !line[at + address.len()..]
-                    .bytes()
-                    .next()
-                    .is_some_and(ident_byte)
-            })
-        })
-    {
-        return None;
-    }
-    let mut end = load + 1;
-    while let Some(line) = lines.get(end) {
-        let text = line.trim();
-        // A loop's test runs again, after the body.
-        if text.starts_with(['}', '{'])
-            || text.ends_with(':')
-            || ["while", "for", "do", "case", "default"]
-                .iter()
-                .any(|word| {
-                    text.strip_prefix(word)
-                        .is_some_and(|rest| !rest.bytes().next().is_some_and(ident_byte))
-                })
-        {
-            break;
-        }
-        end += 1;
-        let ranges = code_ranges(line);
-        let assigns = identifier_places(line, name, &ranges)
-            .into_iter()
-            .any(|at| {
-                let rest = line[at + name.len()..].trim_start();
-                rest.starts_with('=') && !rest.starts_with("==")
-            });
-        // Inside an `if` the lines run after what stands before it. What a
-        // comment behind a statement says ends no line.
-        let text = ranges.last().map_or("", |last| line[..last.end].trim());
-        let goes_on = text.ends_with(';') || text.starts_with("if (") && text.ends_with('{');
-        if assigns || !goes_on {
-            break;
-        }
-    }
-    (end > load + 1).then_some(load + 1..end)
-}
-
-/// The identifiers of an expression's text.
-fn identifiers(text: &str) -> Vec<&str> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::new();
-    let mut at = 0;
-    while at < bytes.len() {
-        if ident_byte(bytes[at]) {
-            let start = at;
-            while at < bytes.len() && ident_byte(bytes[at]) {
-                at += 1;
-            }
-            if !bytes[start].is_ascii_digit() {
-                out.push(&text[start..at]);
-            }
-        } else {
-            at += 1;
-        }
-    }
-    out
-}
-
 /// The x86-64 convention an `// assumes:` line names for the function's
 /// calls with inferred arguments; none where it names neither, or both.
 pub fn header_convention(text: &str) -> Option<crate::ir::CallConvention> {
@@ -1325,185 +1061,6 @@ fn argument_registers(convention: crate::ir::CallConvention) -> &'static [&'stat
     }
 }
 
-/// The readable guess that a virtual call does not pass the table its
-/// target is loaded from: in `(*T[k])(o, a, T, ...)` (or `(**T)(...)`,
-/// slot 0), with `T` loaded from
-/// `o`'s first field, and in `o->__vftable->name(o, a, T, ...)`, `T` and every argument after it move into a comment,
-/// `(*T[k])(o, a /*~ not passed: table pointer T, ... */)`, when what
-/// follows `T` is only `?` or the entry value of each position's own
-/// register (a value the function set past `T` makes `T` an argument),
-/// by the convention of the function's calls (`convention`, or the one its
-/// `// assumes:` line names). The code that
-/// finds the target left `T` in a free argument register; a callee taking
-/// an argument there would have kept the compiler from using it. An ops
-/// table passed on purpose (`o->ops->run(o, o->ops)`) compiles to the same
-/// code, which is why the default text keeps it. Returns the number of
-/// calls changed.
-fn table_pointers(lines: &mut [String], convention: Option<crate::ir::CallConvention>) -> usize {
-    let Some(registers) = convention
-        .or_else(|| header_convention(&lines.join("\n")))
-        .map(argument_registers)
-    else {
-        return 0;
-    };
-    let tables = loaded_tables(lines);
-    let mut changed = 0;
-    for table in &tables {
-        for line in lines[table.lines.clone()]
-            .iter_mut()
-            .filter(|line| !line.starts_with("//"))
-        {
-            let mut from = 0;
-            while let Some(text) =
-                table_call(line, &table.name, &table.object, registers, &mut from)
-            {
-                *line = text;
-                changed += 1;
-            }
-        }
-    }
-    changed
-}
-
-/// The end of `(*T[k])`, slot k, or `(**T)`, slot 0, with `T` at `at`.
-fn slot_called(line: &str, at: usize, table: &str, ranges: &[Range<usize>]) -> Option<usize> {
-    let slot_zero = line[..at].ends_with("(**");
-    let close = closing(line, if slot_zero { at - 3 } else { at - 2 }, ranges)?;
-    let inner = &line[at + table.len()..close];
-    let indexed = if slot_zero {
-        inner.is_empty()
-    } else {
-        inner.len() > 2
-            && inner.starts_with('[')
-            && inner.ends_with(']')
-            && inner[1..inner.len() - 1]
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b'x')
-    };
-    indexed.then_some(close + 1)
-}
-
-/// [`table_pointers`] on the first call through `table` in `line` at or
-/// after `*from` that passes it; `*from` moves past each call looked at.
-fn table_call(
-    line: &str,
-    table: &str,
-    object: &str,
-    registers: &[&str],
-    from: &mut usize,
-) -> Option<String> {
-    // `o->__vftable->name(`, `((struct S *)o)->__vftable->name(` and, for
-    // an object in another, `p->m.__vftable->name(`.
-    const NAMED: &str = "__vftable->";
-    let receives = |at: usize| {
-        let before = &line[..at];
-        if let Some(member) = object.strip_prefix('&') {
-            return before
-                .strip_suffix('.')
-                .and_then(|before| before.strip_suffix(member))
-                .is_some_and(|before| {
-                    !before.ends_with(|c: char| {
-                        c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '>')
-                    })
-                });
-        }
-        let Some(before) = before.strip_suffix("->") else {
-            return false;
-        };
-        let place = match before.strip_suffix(')') {
-            Some(inner) => inner.rfind("((struct ").map_or("", |open| &before[open..]),
-            None => {
-                let from = before
-                    .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .map_or(0, |at| at + 1);
-                // A member of something else is another object.
-                if before[..from].ends_with(['.', '>']) {
-                    ""
-                } else {
-                    &before[from..]
-                }
-            }
-        };
-        converted_object(place) == Some(object)
-    };
-    loop {
-        let ranges = code_ranges(line);
-        let (at, named) = identifier_places(line, table, &ranges)
-            .into_iter()
-            .filter(|&at| line[..at].ends_with("(*") || line[..at].ends_with("(**"))
-            .map(|at| (at, false))
-            .chain(
-                line.match_indices(NAMED)
-                    .map(|(at, _)| at)
-                    .filter(|&at| in_code(&ranges, at) && receives(at))
-                    .map(|at| (at, true)),
-            )
-            .filter(|&(at, _)| at >= *from)
-            .min()?;
-        let open = if named {
-            let name = at + NAMED.len();
-            *from = name;
-            let length = line[name..].bytes().take_while(|b| ident_byte(*b)).count();
-            (length > 0).then_some(name + length)
-        } else {
-            *from = at + table.len();
-            slot_called(line, at, table, &ranges)
-        };
-        let Some(open) = open.filter(|&open| line.as_bytes().get(open) == Some(&b'(')) else {
-            continue;
-        };
-        let Some(close) = closing(line, open, &ranges) else {
-            continue;
-        };
-        let shown = arguments(line, open, close, &ranges);
-        let plain: Vec<String> = shown
-            .iter()
-            .map(|argument| without_notes(argument))
-            .collect();
-        let Some(position) = plain.iter().position(|argument| argument.trim() == table) else {
-            continue;
-        };
-        // After the table only `?`, or the entry value of the position's
-        // own register, handed on: a value the function set there (another
-        // register's value moved in, say) is an argument, and so is the
-        // table.
-        let handed_on = |index: usize, argument: &str| {
-            let argument = argument.trim();
-            argument == "?" || registers.get(index).is_some_and(|own| *own == argument)
-        };
-        if position == 0
-            || !plain[..position]
-                .iter()
-                .any(|argument| argument.trim() == object)
-            || !plain
-                .iter()
-                .enumerate()
-                .skip(position + 1)
-                .all(|(index, argument)| handed_on(index, argument))
-        {
-            continue;
-        }
-        let kept = shown[..position].join(", ");
-        // The registers that may pass more (`v1 /* r8=1? */`) stay named.
-        let noted = shown
-            .last()
-            .and_then(|last| last.rsplit_once("/* "))
-            .and_then(|(_, note)| note.strip_suffix("? */"))
-            .map(|note| format!("{note}?"));
-        let past = plain[position + 1..]
-            .iter()
-            .map(|argument| argument.trim().to_owned())
-            .chain(noted)
-            .map(|argument| format!(", {argument}"))
-            .collect::<String>();
-        return Some(format!(
-            "{}({kept} /*~ not passed: table pointer {table}{past} */{}",
-            &line[..open],
-            &line[close..]
-        ));
-    }
-}
-
 /// The readable guess of which register a Microsoft x64 position whose
 /// callee may read either passes: a `?` in a call's list, not its last
 /// argument, at position `i` (of the first four) becomes the register the
@@ -1517,8 +1074,7 @@ fn table_call(
 /// before another argument is only ever such a position
 /// (`calls::RecoveredCall::undecided_positions`): both registers hold the
 /// value this function received there on every path. A last `?` may also
-/// stand for further arguments and is left as it is. Runs after
-/// [`table_pointers`], whose comments hold what they moved. Returns the
+/// stand for further arguments and is left as it is. Returns the
 /// number of positions changed.
 fn position_registers(
     lines: &mut [String],
@@ -1852,6 +1408,39 @@ fn tidy_declarations(lines: &mut Vec<String>) {
         .map(|text| format!("    extern {};", text.trim_start_matches("extern ")))
         .collect();
     lines.splice(from..from + count, tidy);
+}
+
+/// Puts the `extern` declarations of globals only an address names, one a
+/// line, on one for each type: `extern const char *g_5010, *g_5028;`. A
+/// table a function fills would have hundreds of lines before its code.
+fn join_unnamed(lines: &mut Vec<String>) {
+    let mut first: Vec<(String, usize)> = Vec::new();
+    let mut at = 0;
+    while at < lines.len() {
+        let found = lines[at]
+            .strip_prefix("    extern ")
+            .and_then(|line| line.strip_suffix(';'))
+            .and_then(|line| {
+                let (ty, name) = line.split_once("*g_")?;
+                (ty.ends_with(' ') && name.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                    .then(|| (ty.to_owned(), name.to_owned()))
+            });
+        let Some((ty, name)) = found else {
+            at += 1;
+            continue;
+        };
+        match first.iter().find(|(known, _)| *known == ty) {
+            Some(&(_, place)) => {
+                let end = lines[place].len() - 1;
+                lines[place].insert_str(end, &format!(", *g_{name}"));
+                lines.remove(at);
+            }
+            None => {
+                first.push((ty, at));
+                at += 1;
+            }
+        }
+    }
 }
 
 /// Where the string or character literal that starts at `at` in `text` ends;

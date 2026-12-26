@@ -304,7 +304,8 @@ impl Context<'_> {
             };
             let rest = &text[close + 2..];
             let passed = rest.strip_prefix(object.as_str())?;
-            if !passed.starts_with([',', ')']) {
+            // `v1 /* rdx=v2? */`: a register that may pass more.
+            if !passed.starts_with([',', ')']) && !passed.starts_with(" /* ") {
                 return None;
             }
             // Neither has another value since the table was read, and nothing
