@@ -117,7 +117,7 @@ fn a_loop_tested_at_its_end_bounds_what_it_counts() {
     );
     // v2 is 0 to 3, v3 is 1 to 4.
     assert!(text.contains("    uint32_t local_24[4];\n"), "{text}");
-    assert!(text.contains("        local_24[v3 - 1] = v4;\n"), "{text}");
+    assert!(text.contains("        local_24[v3 - 1] = v2;\n"), "{text}");
     assert!(text.contains("    return local_24[3];\n"), "{text}");
 }
 

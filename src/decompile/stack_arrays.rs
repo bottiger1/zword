@@ -279,7 +279,9 @@ pub(super) fn is_type(text: &str) -> bool {
         return false;
     }
     spelling_bytes(text).is_some()
+        // `*v1 = 2;` declares nothing.
         || text.ends_with('*')
+            && text.starts_with(char::is_alphabetic)
             && text
                 .trim_end_matches(['*', ' '])
                 .bytes()

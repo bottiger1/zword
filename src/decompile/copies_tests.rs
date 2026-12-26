@@ -1,0 +1,324 @@
+//! Copies between two variables that are one (`copies`): the expected texts
+//! are the source's, with the variables the source has.
+
+use super::copies::apply;
+
+const HEAD: &str = "void f(uint32_t *rcx, float *rdx, uint64_t r8, uint32_t r9) {";
+
+fn joined(body: &[&str]) -> Vec<String> {
+    let mut lines = vec![HEAD.to_owned()];
+    lines.extend(body.iter().map(|line| format!("    {line}")));
+    lines.push("}".to_owned());
+    apply(&mut lines);
+    assert_eq!(lines[0], HEAD);
+    lines[1..lines.len() - 1]
+        .iter()
+        .map(|line| line[4..].to_owned())
+        .collect()
+}
+
+#[track_caller]
+fn stays(body: &[&str]) {
+    assert_eq!(joined(body), body);
+}
+
+/// `float x = q[0]; while (x == y) x = next(q);`
+#[test]
+fn a_value_copied_into_the_variable_of_a_loop_is_that_variable() {
+    assert_eq!(
+        joined(&[
+            "float v9, v11;",
+            "float v8 = rdx[0];",
+            "v9 = v8;",
+            "v11 = rdx[1];",
+            "rdx[2] = v8;",
+            "while (v11 != v9) {",
+            "    v9 = sub_1000(v9);",
+            "}",
+            "rdx[3] = v9;",
+        ]),
+        [
+            "float v11;",
+            "float v9 = rdx[0];",
+            "v11 = rdx[1];",
+            "rdx[2] = v9;",
+            "while (v11 != v9) {",
+            "    v9 = sub_1000(v9);",
+            "}",
+            "rdx[3] = v9;",
+        ]
+    );
+    // Nothing names it before the value: it is declared there.
+    assert_eq!(
+        joined(&[
+            "uint32_t v2, v5;",
+            "v5 = 1;",
+            "uint32_t v1 = *rcx;",
+            "do {",
+            "    v2 = v1;",
+            "    v5 = v5 + v2;",
+            "    v1 = v2 - 1;",
+            "} while (v1 != 0);",
+            "*rcx = v5;",
+        ]),
+        [
+            "uint32_t v5;",
+            "v5 = 1;",
+            "uint32_t v2 = *rcx;",
+            "do {",
+            "    v5 = v5 + v2;",
+            "    v2 = v2 - 1;",
+            "} while (v2 != 0);",
+            "*rcx = v5;",
+        ]
+    );
+    // The end of the loop asks for the value before the change.
+    stays(&[
+        "uint32_t v2;",
+        "uint32_t v1 = *rcx;",
+        "do {",
+        "    v2 = v1;",
+        "    v1 = v2 - 1;",
+        "} while (v2 != 0);",
+    ]);
+    // `int n = *p; for (i = n; i > 0; i = i - 1)`: `n` is not read again.
+    assert_eq!(
+        joined(&[
+            "uint32_t v1 = *rcx;",
+            "uint32_t v2 = v1;",
+            "while (v2 > 3) {",
+            "    v2 = v2 - 1;",
+            "}",
+            "*rcx = v2;",
+        ]),
+        [
+            "uint32_t v1 = *rcx;",
+            "while (v1 > 3) {",
+            "    v1 = v1 - 1;",
+            "}",
+            "*rcx = v1;",
+        ]
+    );
+}
+
+/// `uint32_t n = r9;` with both unchanged is the parameter.
+#[test]
+fn a_second_name_of_a_parameter_goes() {
+    assert_eq!(
+        joined(&[
+            "uint32_t v1 = r9;",
+            "sub_1000(v1 /* r8=v1? */);",
+            "*rcx = v1;"
+        ]),
+        ["sub_1000(r9 /* r8=r9? */);", "*rcx = r9;"]
+    );
+    // A parameter keeps the caller's value.
+    stays(&["uint32_t v1 = r9;", "v1 = v1 + 1;", "*rcx = v1;"]);
+    stays(&["uint32_t v1 = r9;", "r9 = 5;", "*rcx = v1;"]);
+}
+
+/// Both variables of one list: one name is left.
+#[test]
+fn the_list_loses_the_name() {
+    assert_eq!(
+        joined(&[
+            "uint32_t *v1, *v2, v3;",
+            "v1 = *(uint32_t **)r8;",
+            "*v1 = 2;",
+            "v2 = v1;",
+            "v3 = *v2;",
+            "*v2 = v3 + v3;",
+        ]),
+        [
+            "uint32_t *v2, v3;",
+            "v2 = *(uint32_t **)r8;",
+            "*v2 = 2;",
+            "v3 = *v2;",
+            "*v2 = v3 + v3;",
+        ]
+    );
+}
+
+/// A swap, a value kept over a change of the other in a loop or behind a
+/// jump, an array element read before the change: two variables.
+#[test]
+fn a_value_read_after_the_other_changed_stays_two() {
+    stays(&[
+        "uint32_t v1 = rcx[0];",
+        "uint32_t v2 = rcx[1];",
+        "uint32_t v3 = v1;",
+        "v1 = v2;",
+        "v2 = v3;",
+        "rcx[0] = v1;",
+        "rcx[1] = v2;",
+        "sub_1000(v1, v2, v3);",
+    ]);
+    // `do { old = x; x = next(x); } while (x != old);`
+    stays(&[
+        "uint32_t v1 = *rcx;",
+        "uint32_t v2;",
+        "do {",
+        "    v2 = v1;",
+        "    v1 = sub_1000(v1);",
+        "} while (v1 != v2);",
+    ]);
+    // The last value of the round before is read in the next.
+    stays(&[
+        "uint32_t v1 = *rcx;",
+        "uint32_t v2 = 0;",
+        "while (v1 != 0) {",
+        "    sub_1000(v2);",
+        "    v2 = v1;",
+        "    v1 = rcx[v1];",
+        "}",
+    ]);
+    stays(&[
+        "uint32_t v1 = *rcx;",
+        "uint32_t v2 = v1;",
+        "L_1:",
+        "v2 = v2 + 1;",
+        "sub_1000(v1);",
+        "if (v2 < 9) goto L_1;",
+    ]);
+    stays(&[
+        "uint32_t v1 = *rcx;",
+        "uint32_t v2 = v1;",
+        "if (r8 != 0) v2 = 3;",
+        "sub_1000(v1, v2);",
+    ]);
+    // Written and read by one line, in an order the line does not show.
+    stays(&[
+        "uint32_t v1 = *rcx;",
+        "uint32_t v2 = v1;",
+        "for (v2 = 0; v2 < v1; v2 = v2 + 1) {",
+        "    sub_1000(v2);",
+        "}",
+    ]);
+}
+
+/// Another type or sign is another value; what has an address may change;
+/// and a name the program gave stays.
+#[test]
+fn a_copy_that_converts_or_is_seen_elsewhere_stays() {
+    stays(&[
+        "uint32_t v1 = *rcx;",
+        "int32_t v2 = v1;",
+        "sub_1000(v2, v2);",
+    ]);
+    stays(&[
+        "uint32_t v1 = *rcx;",
+        "uint64_t v2 = v1;",
+        "sub_1000(v2, v2);",
+    ]);
+    stays(&[
+        "uint32_t v1 = *rcx;",
+        "uint32_t v2 = v1;",
+        "sub_1000(&v2);",
+        "*rcx = v1;",
+    ]);
+    stays(&[
+        "uint32_t v1 = *rcx;",
+        "uint32_t v2 = v1;",
+        "__op(rax=3, &rax=v2);",
+        "*rcx = v1;",
+    ]);
+    stays(&[
+        "extern uint32_t v1;",
+        "uint32_t v2 = v1;",
+        "sub_1000();",
+        "*rcx = v2;",
+    ]);
+    stays(&[
+        "uint32_t count = *rcx;",
+        "uint32_t left = count;",
+        "*rcx = left + count;",
+    ]);
+    // `left` never was what the call gives.
+    stays(&[
+        "uint32_t v1 = *rcx;",
+        "uint32_t left = v1;",
+        "v1 = sub_1000(left);",
+        "rcx[1] = v1;",
+    ]);
+    // Its block would be empty.
+    stays(&[
+        "uint32_t v1 = *rcx;",
+        "uint32_t v2;",
+        "if (r8 == 0) {",
+        "    v2 = v1;",
+        "} else {",
+        "    v2 = 7;",
+        "}",
+        "sub_1000(v2);",
+    ]);
+}
+
+/// A name in a string is none; one in a comment tells of the value.
+#[test]
+fn strings_stay_and_comments_are_read() {
+    assert_eq!(
+        joined(&[
+            "uint32_t v1 = *rcx;",
+            "uint32_t v2 = v1;",
+            r#"sub_1000("v2 (\"v1", v2 /* r8=v2? */); // v2"#,
+            "*rcx = v1;",
+        ]),
+        [
+            "uint32_t v1 = *rcx;",
+            r#"sub_1000("v2 (\"v1", v1 /* r8=v1? */); // v1"#,
+            "*rcx = v1;",
+        ]
+    );
+    // The string is no use of `v1` behind the change of `v2`.
+    assert_eq!(
+        joined(&[
+            "uint32_t v1 = *rcx;",
+            "uint32_t v2 = v1;",
+            "v2 = v2 + 1;",
+            r#"sub_1000("v1", v2);"#,
+        ]),
+        [
+            "uint32_t v1 = *rcx;",
+            "v1 = v1 + 1;",
+            r#"sub_1000("v1", v1);"#,
+        ]
+    );
+    // The comment tells of the old value.
+    stays(&[
+        "uint32_t v1 = *rcx;",
+        "uint32_t v2 = v1;",
+        "v2 = v2 + 1;",
+        "sub_1000(v2 /* r8=v1? */);",
+    ]);
+}
+
+/// A value that only one way gives leaves the older one on the other.
+#[test]
+fn a_write_that_may_not_run_ends_no_value() {
+    stays(&[
+        "uint32_t v1 = *rcx;",
+        "uint32_t v2 = v1;",
+        "v1 = rcx[1];",
+        "if (r8 == 0) v1 = 4;",
+        "else v2 = 5;",
+        "sub_1000(v2);",
+        "sub_1000(v1);",
+    ]);
+    stays(&[
+        "uint32_t v1 = *rcx;",
+        "uint32_t v2 = v1;",
+        "switch (r9) {",
+        "case 1: v2 = 5;",
+        "case 2: v1 = 7;",
+        "}",
+        "sub_1000(v2);",
+    ]);
+    // An exchange that failed gives the value found, and the one expected
+    // is still read.
+    stays(&[
+        "uint32_t v1 = *rcx;",
+        "uint32_t v2 = v1;",
+        "v2 = __sync_val_compare_and_swap(rcx, v1, v1 + 1);",
+        "if (v2 != v1) sub_1000(v2);",
+    ]);
+}

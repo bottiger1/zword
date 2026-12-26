@@ -48,6 +48,9 @@ pub mod condense_loads;
 pub mod condense_status;
 pub mod conditions;
 pub mod confidence;
+mod copies;
+#[cfg(test)]
+mod copies_tests;
 mod darwin_stack_check;
 pub mod dce;
 #[cfg(test)]
